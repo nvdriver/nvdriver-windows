@@ -892,7 +892,10 @@ fn handle_bus_pci_bar_info(specs: &ChipSpecs, params: &mut [u8]) -> NvStatus {
         return NvStatus::INVALID_ARGUMENT;
     }
     crate::le::idx::zero(params);
-    // 4 BARs matching live RTX 5090: BAR0 64 MiB, BAR1 full ReBAR VRAM, BAR2 32 MiB, BAR3 IO
+    // Sizes follow the family row (BAR0 from chip_specs, BAR1 is that row's VRAM,
+    // BAR2 stays 32 MiB). The four offsets are one live RTX 5090 capture — host
+    // PA / IO, not a per-GPU measurement — so they stay on 10de:2b85. Other
+    // device ids keep the zero fill.
     wr32(params, 0x00, 4);
     // Each entry is 24 bytes starting at +0x08: [flags:u32, barSizeMB:u32, barSizeBytes:u64, barOffset:u64]
     let bar0_mb: u32 = specs.bar0_mb;
@@ -904,17 +907,19 @@ fn handle_bus_pci_bar_info(specs: &ChipSpecs, params: &mut [u8]) -> NvStatus {
 
     wr32(params, 0x0c, bar0_mb);
     params[0x10..0x18].copy_from_slice(&bar0_bytes.to_le_bytes());
-    params[0x18..0x20].copy_from_slice(&0x0000_0000_8000_0000u64.to_le_bytes());
 
     wr32(params, 0x24, bar1_mb);
     params[0x28..0x30].copy_from_slice(&bar1_bytes.to_le_bytes());
-    params[0x30..0x38].copy_from_slice(&0x0000_3828_0000_0000u64.to_le_bytes());
 
     wr32(params, 0x3c, bar2_mb);
     params[0x40..0x48].copy_from_slice(&bar2_bytes.to_le_bytes());
-    params[0x48..0x50].copy_from_slice(&0x0000_3830_0000_0000u64.to_le_bytes());
 
-    params[0x60..0x68].copy_from_slice(&0x6000u64.to_le_bytes());
+    if specs.pci_device_id == 0x2b85 {
+        params[0x18..0x20].copy_from_slice(&0x0000_0000_8000_0000u64.to_le_bytes());
+        params[0x30..0x38].copy_from_slice(&0x0000_3828_0000_0000u64.to_le_bytes());
+        params[0x48..0x50].copy_from_slice(&0x0000_3830_0000_0000u64.to_le_bytes());
+        params[0x60..0x68].copy_from_slice(&0x6000u64.to_le_bytes());
+    }
     NvStatus::OK
 }
 
