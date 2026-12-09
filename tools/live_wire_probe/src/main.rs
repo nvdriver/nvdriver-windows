@@ -1,9 +1,11 @@
-//! Read-only Wave 14 user-mode live wire probe against stock NVIDIA Windows KMD (`nvlddmkm.sys`).
+//! Read-only user-mode live wire probe against stock NVIDIA Windows KMD (`nvlddmkm.sys`).
 //!
 //! Invokes `gdi32.dll` (`D3DKMTEnumAdapters2`, `D3DKMTCreateDevice`, `D3DKMTQueryAdapterInfo`,
-//! `D3DKMTEscape`, `D3DKMTDestroyDevice`, `D3DKMTCloseAdapter`) and `\\.\NvAdminDevice`
-//! (`IOCTL 0x08DE0004` adapter enumeration + `IOCTL 0x08DE0008` RM escape) strictly read-only
-//! to verify `nv-win-abi` wire codecs byte-for-byte against live RTX 5090 silicon (`[O]`).
+//! `D3DKMTEscape`, `D3DKMTDestroyDevice`, `D3DKMTCloseAdapter`) and, on RTX 5090 only,
+//! `\\.\NvAdminDevice` (`IOCTL 0x08DE0004` + `IOCTL 0x08DE0008`) strictly read-only
+//! to verify `nv-win-abi` wire codecs. The adapter is the first PCI id admitted by
+//! `nv_win_core::hardware::probe_select`, or the id passed as `249d` / `0x249d` / `10de:249d`.
+//! `NvAdminDevice` stays off unless the selected device is `10de:2b85` (issue #6).
 
 use core::ffi::c_void;
 use core::mem::size_of;
@@ -14,6 +16,10 @@ use nv_win_abi::wddm::{
     UMDRIVERPRIVATE_SIZE_621, UMDRIVERPRIVATE_VERSION_1_4,
 };
 use nv_win_abi::{RmFree, Wire};
+use nv_win_core::hardware::{
+    choose_probe_adapter, parse_probe_device_arg, probe_nvadmin_enabled, probe_pci_needles,
+    probe_select,
+};
 
 type NtStatus = i32;
 type Handle = *mut c_void;
@@ -736,11 +742,32 @@ fn probe_nv_admin_device() -> Option<u32> {
     Some(adapter_id)
 }
 
-fn main() {
-    println!("=== Wave 14 Live Read-Only Wire Probe v2 (Stock 621.01 RTX 5090) ===");
+fn close_adapters(adapters: &[D3dkmtAdapterInfo]) {
+    for a in adapters {
+        if a.h_adapter != 0 {
+            let close = D3dkmtCloseAdapter {
+                h_adapter: a.h_adapter,
+            };
+            unsafe {
+                let _ = D3DKMTCloseAdapter(&close);
+            }
+        }
+    }
+}
 
-    // Probe NvAdminDevice first (also gives us live adapter_id)
-    let _admin_adapter_id = probe_nv_admin_device();
+fn main() {
+    println!("=== Live Read-Only Wire Probe ===");
+
+    let requested = match std::env::args().nth(1) {
+        Some(arg) => match parse_probe_device_arg(&arg) {
+            Some(id) => Some(id),
+            None => {
+                eprintln!("device id is not admitted: {arg}");
+                return;
+            }
+        },
+        None => None,
+    };
 
     let mut enum_req = D3dkmtEnumAdapters2 {
         num_adapters: 0,
@@ -760,9 +787,10 @@ fn main() {
         return;
     }
 
-    let mut nv_adapter = None;
+    let mut seen = Vec::new();
     for a in &adapters {
         if a.h_adapter == 0 {
+            seen.push((0, 0));
             continue;
         }
         let mut ids = D3dkmtPhysicalAdapterDeviceIds::default();
@@ -773,18 +801,31 @@ fn main() {
             )
         };
         let _ = query_adapter_info_raw(a.h_adapter, 31, id_bytes);
-        if ids.vendor_id == 0x10DE && ids.device_id == 0x2B85 {
-            nv_adapter = Some(a.h_adapter);
-            break;
-        }
+        seen.push((ids.vendor_id, ids.device_id));
     }
 
-    let Some(h_adapter) = nv_adapter else {
-        eprintln!("RTX 5090 not found");
+    let Some(idx) = choose_probe_adapter(requested, &seen) else {
+        eprintln!("no admitted NVIDIA adapter found");
+        close_adapters(&adapters);
         return;
     };
+    let h_adapter = adapters[idx].h_adapter;
+    let (vendor, device) = seen[idx];
+    let Some(product) = probe_select(vendor, device) else {
+        eprintln!("no admitted NVIDIA adapter found");
+        close_adapters(&adapters);
+        return;
+    };
+    println!("selected {} (10de:{:04x})", product.name, product.device);
 
-    // Create a WDDM device handle on the RTX 5090 so D3DKMTEscape has a valid hDevice!
+    // NvAdmin buffer sizes were checked on 10de:2b85 only (issue #6).
+    if probe_nvadmin_enabled(product.device) {
+        let _admin_adapter_id = probe_nv_admin_device();
+    } else {
+        println!("NvAdminDevice probe skipped (validated on 10de:2b85 only)");
+    }
+
+    // Create a WDDM device handle so D3DKMTEscape has a valid hDevice.
     let mut dev = D3dkmtCreateDevice {
         h_adapter: u64::from(h_adapter),
         flags: 0,
@@ -960,16 +1001,24 @@ fn main() {
     ubuf[0x08..0x0C].copy_from_slice(&(UMDRIVERPRIVATE_SIZE_621 as u32).to_le_bytes());
     ubuf[0x0C..0x10].copy_from_slice(&NVL_ESC_CLIENT_SIGNATURE.to_le_bytes());
     if query_adapter_info_raw(h_adapter, 0, &mut ubuf) == 0 {
-        println!("\n=== [5] UMDRIVERPRIVATE (0xCDF8) live 621.01 field scan ===");
-        // Search for known values: 0x0600 (Board ID), 0x2b85 (PCI dev), 62101 (driver ver)
-        for (label, needle) in [
-            ("PCI_DEV_2B85", 0x0000_2b85u32),
-            ("PCI_VEN_DEV", 0x2b85_10deu32),
-            ("BOARD_ID_600", 0x0000_0600u32),
-            ("DRV_VER_62101", 62101u32),
-            ("ARCH_01B0", 0x0000_01b0u32),
-            ("CHIP_01B2", 0x0000_01b2u32),
-        ] {
+        println!("\n=== [5] UMDRIVERPRIVATE (0xCDF8) field scan ===");
+        let pci = probe_pci_needles(product.device);
+        let dev_label = if product.device == 0x2b85 {
+            "PCI_DEV_2B85"
+        } else {
+            "PCI_DEV"
+        };
+        let mut needles = vec![(dev_label, pci.pci_dev), ("PCI_VEN_DEV", pci.pci_ven_dev)];
+        // Board, driver, arch, and chip words below were read on stock 621.01 RTX 5090.
+        if product.device == 0x2b85 {
+            needles.extend([
+                ("BOARD_ID_600", 0x0000_0600u32),
+                ("DRV_VER_62101", 62101u32),
+                ("ARCH_01B0", 0x0000_01b0u32),
+                ("CHIP_01B2", 0x0000_01b2u32),
+            ]);
+        }
+        for (label, needle) in needles {
             let mut hits = Vec::new();
             for off in (0..ubuf.len() & !3).step_by(4) {
                 if u32::from_le_bytes(ubuf[off..off + 4].try_into().unwrap()) == needle {
@@ -986,14 +1035,5 @@ fn main() {
             let _ = D3DKMTDestroyDevice(&destroy);
         }
     }
-    for a in &adapters {
-        if a.h_adapter != 0 {
-            let close = D3dkmtCloseAdapter {
-                h_adapter: a.h_adapter,
-            };
-            unsafe {
-                let _ = D3DKMTCloseAdapter(&close);
-            }
-        }
-    }
+    close_adapters(&adapters);
 }

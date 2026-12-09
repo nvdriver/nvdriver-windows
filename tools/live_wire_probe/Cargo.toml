@@ -6,3 +6,4 @@ license = "MIT"
 
 [dependencies]
 nv-win-abi = { path = "../../src/common/abi" }
+nv-win-core = { path = "../../src/nvidia" }
