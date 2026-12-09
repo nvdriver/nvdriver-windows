@@ -2700,11 +2700,16 @@ unsafe extern "system" fn dxgk_ddi_query_adapter_info(
                     )
                 };
                 out.fill(0);
-                // DXGK_GPUVERSION: BiosVersion[32] (UTF-16LE @ +0x00), GpuArchitecture[32] (@ +0x40)
-                for (i, &b) in b"98.02.2E.00.01".iter().enumerate() {
+                // DXGK_GPUVERSION: BiosVersion[32] (UTF-16LE @ +0x00), GpuArchitecture[32] (@ +0x40).
+                // The captured GB202 VBIOS stays on pci 10de:2b85. Other rows stay empty.
+                let (bios, arch) = nv_win_core::rmapi::controls::qai_gpu_version(
+                    ctx.adapter.identity,
+                    ctx.adapter.pci_device_id,
+                );
+                for (i, &b) in bios.iter().enumerate() {
                     out[i * 2] = b;
                 }
-                for (i, &b) in b"Blackwell (GB202)".iter().enumerate() {
+                for (i, &b) in arch.iter().enumerate() {
                     out[0x40 + i * 2] = b;
                 }
                 NtStatus::SUCCESS.raw()

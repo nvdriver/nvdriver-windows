@@ -3557,4 +3557,42 @@ mod tests {
             0x0000_7ff0_1234_5678
         );
     }
+
+    #[test]
+    fn qai_gpu_version_stays_on_the_captured_gb202() {
+        let boot42 = (0xa << 16) | (0x1 << 12);
+        let mk = |family: ArchFamily| ProbedIdentity {
+            boot0: 0,
+            boot42,
+            boot_id: BootId::decode(0, boot42),
+            arch_family: family,
+            gsp_abi: GspAbiVersion::R620,
+            gsp_firmware: None,
+        };
+        let ver = |id: Option<ProbedIdentity>, pci: u16| controls::qai_gpu_version(id, pci);
+        let captured = (
+            b"98.02.2E.00.01".as_slice(),
+            b"Blackwell (GB202)".as_slice(),
+        );
+        let empty = (b"".as_slice(), b"".as_slice());
+        assert_eq!(ver(None, 0), captured);
+        assert_eq!(ver(Some(mk(ArchFamily::Blackwell2)), 0x2b85), captured);
+        assert_eq!(ver(Some(mk(ArchFamily::Blackwell2)), 0), captured);
+        for family in [
+            ArchFamily::Ada,
+            ArchFamily::Ampere,
+            ArchFamily::Turing,
+            ArchFamily::Pascal,
+            ArchFamily::Maxwell1,
+            ArchFamily::Maxwell2,
+            ArchFamily::Volta,
+            ArchFamily::Hopper,
+            ArchFamily::Blackwell1,
+            ArchFamily::Rubin,
+        ] {
+            assert_eq!(ver(Some(mk(family)), 0), empty, "{family:?}");
+        }
+        assert_eq!(ver(Some(mk(ArchFamily::Ampere)), 0x2204), empty);
+        assert_eq!(ver(Some(mk(ArchFamily::Ada)), 0x2b85), captured);
+    }
 }

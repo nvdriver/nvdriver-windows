@@ -322,6 +322,25 @@ fn chip_specs(identity: Option<ProbedIdentity>) -> ChipSpecs {
     }
 }
 
+/// WDDM `DXGK_GPUVERSION` strings. VBIOS `98.02.2E.00.01` and `Blackwell (GB202)`
+/// were captured on pci `10de:2b85`. A zero PCI id uses the `chip_specs` row, so a
+/// missing identity stays on that capture. Other rows have no measured version.
+pub fn qai_gpu_version(
+    identity: Option<ProbedIdentity>,
+    pci_device_id: u16,
+) -> (&'static [u8], &'static [u8]) {
+    let pci = if pci_device_id != 0 {
+        pci_device_id
+    } else {
+        chip_specs(identity).pci_device_id
+    };
+    if pci == 0x2b85 {
+        (b"98.02.2E.00.01", b"Blackwell (GB202)")
+    } else {
+        (b"", b"")
+    }
+}
+
 #[inline(always)]
 fn rd32(buf: &[u8], off: usize) -> u32 {
     u32::from_le_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]])
