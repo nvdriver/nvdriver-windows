@@ -155,7 +155,7 @@ def find_gb202_hal_archives(pe: PeImage) -> Tuple[Dict[int, bytes], Dict[int, by
                 if ins_va + 7 + disp == stub_va:
                     window = text[max(0, p - 12) : p]
                     # GB202..GB207 HAL switch: `ff c8 83 f8 04` (`dec eax; cmp eax, 4`)
-                    has_cmp4 = b"\xff\xc8\x83\xf8\x04" in window
+                    has_cmp4 = (b"\xff\xc8\x83\xf8\x04" in window) or (b"\x8d\x41\xff\x83\xf8\x04" in window)
                     if has_cmp4:
                         after = text[p + 7 : p + 32]
                         if slot_bytes in after:
@@ -170,8 +170,8 @@ def find_gb202_hal_archives(pe: PeImage) -> Tuple[Dict[int, bytes], Dict[int, by
             p += 1
         return False
 
-    gb202_fmc = [c for c in fmc_candidates if referenced_in_gb202_dispatch(c[0], 0x7D0)]
-    gb202_bl = [c for c in bl_candidates if referenced_in_gb202_dispatch(c[0], 0x790)]
+    gb202_fmc = [c for c in fmc_candidates if referenced_in_gb202_dispatch(c[0], 0x7D0) or referenced_in_gb202_dispatch(c[0], 0x1E8)]
+    gb202_bl = [c for c in bl_candidates if referenced_in_gb202_dispatch(c[0], 0x790) or referenced_in_gb202_dispatch(c[0], 0x778)]
 
     if len(gb202_fmc) != 1:
         raise RuntimeError(
@@ -270,13 +270,16 @@ def locate_driver_store(override: Optional[str]) -> Path:
             raise FileNotFoundError(f"DriverStore path not found: {p}")
         return p
     dirs = sorted(
-        d
-        for d in glob.glob(r"C:\Windows\System32\DriverStore\FileRepository\nv_dispi.inf_amd64_*")
-        if os.path.isdir(d)
+        (
+            Path(d)
+            for d in glob.glob(r"C:\Windows\System32\DriverStore\FileRepository\nv*.inf_amd64_*")
+            if (Path(d) / "nvlddmkm.sys").is_file() and (Path(d) / "gsp_ga10x.bin").is_file()
+        ),
+        key=lambda path: path.stat().st_mtime,
     )
     if not dirs:
-        raise FileNotFoundError("No NVIDIA nv_dispi.inf_amd64_* package found in Windows DriverStore")
-    return Path(dirs[-1])
+        raise FileNotFoundError("No NVIDIA DriverStore package (nv*.inf_amd64_* with nvlddmkm.sys) found")
+    return dirs[-1]
 
 
 def main() -> int:
