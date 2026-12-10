@@ -664,6 +664,9 @@ fn fill_gr_info_entries_specs(specs: &ChipSpecs, entries: &mut [u8]) {
     let count = entries.len() / 8;
     let warps_per_sm = (specs.max_threads_per_sm / 32).max(32);
     let sm_ver = (specs.cc_major << 8) | specs.cc_minor;
+    // 12 GPCs and 8 TPCs per GPC are the captured GB202 litter counts. A missing
+    // identity uses that row (pci 0x2b85). Other chip_specs rows are not measured.
+    let gb202 = specs.pci_device_id == 0x2b85;
     for i in 0..count {
         let base = i * 8;
         let idx = rd32(entries, base);
@@ -677,10 +680,21 @@ fn fill_gr_info_entries_specs(specs: &ChipSpecs, entries: &mut [u8]) {
             0x08 => specs.sm_count, // SHADER_PIPE_SUB_COUNT
             0x09 => sm_ver,         // SM_VERSION (0x0c00 for GB202)
             0x0b => specs.sm_count * 128, // GPU_CORE_COUNT
-            0x0c => 12,             // LITTER_NUM_GPCS
-            0x0d => 8,              // LITTER_NUM_TPC_PER_GPC
+            0x0c | 0x10 => {
+                if gb202 {
+                    12
+                } else {
+                    0
+                }
+            } // LITTER_NUM_GPCS
+            0x0d => {
+                if gb202 {
+                    8
+                } else {
+                    0
+                }
+            } // LITTER_NUM_TPC_PER_GPC
             0x0e => warps_per_sm,   // MAX_WARPS_PER_SM (48 on GB202)
-            0x10 => 12,             // LITTER_NUM_GPCS
             0x14 => specs.sm_count, // LITTER_NUM_TPC / SHADER_PIPE_COUNT
             0x17 => 1,              // MIN_WARP_PER_SM
             0x1a => 1,              // THREAD_STACK_SCALING_FACTOR
