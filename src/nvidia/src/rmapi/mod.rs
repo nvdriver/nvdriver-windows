@@ -1272,6 +1272,7 @@ pub fn fill_umdriver_private(
         out[0x10..0x14].copy_from_slice(&2u32.to_le_bytes());
         // Engine presence bitmask at +0x1C (parsed by nvcuvid.dll +0x35ff3..+0x36170):
         // bits 0x13..0x14 = 2x NVDEC, bits 0x1B..0x1D = 3x NVENC, bit 0x2B = NVJPG0, bit 0x33 = OFA0.
+        // That mask is the GB202 capture. A missing identity keeps it. Other rows are not measured.
         const GB202_ENGINE_MASK_LO: u64 = (1u64 << 0x13)
             | (1u64 << 0x14)
             | (1u64 << 0x1b)
@@ -1279,14 +1280,20 @@ pub fn fill_umdriver_private(
             | (1u64 << 0x1d)
             | (1u64 << 0x2b)
             | (1u64 << 0x33);
-        out[0x1c..0x24].copy_from_slice(&GB202_ENGINE_MASK_LO.to_le_bytes());
+        let gb202 = identity.is_none_or(|id| {
+            id.arch_family == crate::gpu::chip_arch::ArchFamily::Blackwell2
+        });
+        let engine_mask = if gb202 { GB202_ENGINE_MASK_LO } else { 0 };
+        out[0x1c..0x24].copy_from_slice(&engine_mask.to_le_bytes());
         out[0x34..0x38].copy_from_slice(&pci_dev_id.to_le_bytes());
         out[0x38..0x3c].copy_from_slice(&arch_id.to_le_bytes());
         out[0x3c..0x40].copy_from_slice(&impl_id.to_le_bytes());
         // Compact 0x040D UMDRIVERPRIVATE class list parsed by `nvcuvid.dll` (`+0x3424`/`+0x35a00`)
         // for both `cuvidGetDecoderCaps` (NVDEC) and `nvEncodeAPI64.dll` (NVENC):
         // `+0xE9` = class count, `+0xED..` = RM class IDs.
-        const COMPACT_CLASSES: [u32; 17] = [
+        // GB202 keeps this captured list. Volta, Hopper and Ada use the ids already
+        // stored at +0xb998. Other chip_specs rows keep the three shared ids.
+        const GB202_COMPACT_CLASSES: [u32; 17] = [
             0x0000_0080, // NV01_DEVICE_0
             0x0000_2080, // NV20_SUBDEVICE_0
             0x0000_90f1, // FERMI_VASPACE_A
@@ -1305,8 +1312,21 @@ pub fn fill_umdriver_private(
             0x0000_c9b7, // ADA_NVENC fallback
             0x0000_cdfa, // ADA_OFA fallback
         ];
-        out[0x00e9..0x00ed].copy_from_slice(&(COMPACT_CLASSES.len() as u32).to_le_bytes());
-        for (i, &cls) in COMPACT_CLASSES.iter().enumerate() {
+        let classes: &[u32] = match identity.map(|id| id.arch_family) {
+            None | Some(crate::gpu::chip_arch::ArchFamily::Blackwell2) => &GB202_COMPACT_CLASSES,
+            Some(crate::gpu::chip_arch::ArchFamily::Volta) => {
+                &[0xc3c0, 0xc397, 0xc3b5, 0xc36f, 0x90f1, 0x2080, 0x0080]
+            }
+            Some(crate::gpu::chip_arch::ArchFamily::Hopper) => {
+                &[0xcbc0, 0xcb97, 0xc8b5, 0xc86f, 0x90f1, 0x2080, 0x0080]
+            }
+            Some(crate::gpu::chip_arch::ArchFamily::Ada) => {
+                &[0xc9c0, 0xc997, 0xc8b5, 0xc86f, 0x90f1, 0x2080, 0x0080]
+            }
+            Some(_) => &[0x90f1, 0x2080, 0x0080],
+        };
+        out[0x00e9..0x00ed].copy_from_slice(&(classes.len() as u32).to_le_bytes());
+        for (i, &cls) in classes.iter().enumerate() {
             let off = 0x00ed + i * 4;
             out[off..off + 4].copy_from_slice(&cls.to_le_bytes());
         }
@@ -3556,5 +3576,71 @@ mod tests {
             u64::from_le_bytes(classlist[8..16].try_into().unwrap()),
             0x0000_7ff0_1234_5678
         );
+    }
+
+    #[test]
+    fn compact_umd_keeps_gb202_engines_and_classes() {
+        let boot42 = (0xa << 16) | (0x1 << 12);
+        let mk = |family: ArchFamily| ProbedIdentity {
+            boot0: 0,
+            boot42,
+            boot_id: BootId::decode(0, boot42),
+            arch_family: family,
+            gsp_abi: GspAbiVersion::R620,
+            gsp_firmware: None,
+        };
+        let fill = |id: Option<ProbedIdentity>| {
+            let mut out = vec![0u8; UMDRIVERPRIVATE_COMPACT_SIZE];
+            fill_umdriver_private(id, 1, 0x0600, &mut out).unwrap();
+            out
+        };
+        let mask = |buf: &[u8]| u64::from_le_bytes(buf[0x1c..0x24].try_into().unwrap());
+        let count = |buf: &[u8]| u32::from_le_bytes(buf[0xe9..0xed].try_into().unwrap());
+        let class_at = |buf: &[u8], i: usize| {
+            let off = 0xed + i * 4;
+            u32::from_le_bytes(buf[off..off + 4].try_into().unwrap())
+        };
+        let gb202_mask = (1u64 << 0x13)
+            | (1u64 << 0x14)
+            | (1u64 << 0x1b)
+            | (1u64 << 0x1c)
+            | (1u64 << 0x1d)
+            | (1u64 << 0x2b)
+            | (1u64 << 0x33);
+        for id in [None, Some(mk(ArchFamily::Blackwell2))] {
+            let buf = fill(id);
+            assert_eq!(mask(&buf), gb202_mask);
+            assert_eq!(count(&buf), 17);
+            assert_eq!(class_at(&buf, 0), 0x0080);
+            assert_eq!(class_at(&buf, 9), 0xcec0);
+        }
+        let volta = fill(Some(mk(ArchFamily::Volta)));
+        assert_eq!(mask(&volta), 0);
+        assert_eq!(count(&volta), 7);
+        assert_eq!(class_at(&volta, 0), 0xc3c0);
+        assert_eq!(class_at(&volta, 6), 0x0080);
+        let hopper = fill(Some(mk(ArchFamily::Hopper)));
+        assert_eq!(mask(&hopper), 0);
+        assert_eq!(class_at(&hopper, 0), 0xcbc0);
+        let ada = fill(Some(mk(ArchFamily::Ada)));
+        assert_eq!(mask(&ada), 0);
+        assert_eq!(class_at(&ada, 0), 0xc9c0);
+        for family in [
+            ArchFamily::Ampere,
+            ArchFamily::Turing,
+            ArchFamily::Pascal,
+            ArchFamily::Maxwell1,
+            ArchFamily::Maxwell2,
+            ArchFamily::Blackwell1,
+            ArchFamily::Rubin,
+        ] {
+            let buf = fill(Some(mk(family)));
+            assert_eq!(mask(&buf), 0, "{family:?}");
+            assert_eq!(count(&buf), 3, "{family:?}");
+            assert_eq!(class_at(&buf, 0), 0x90f1, "{family:?}");
+            assert_eq!(class_at(&buf, 1), 0x2080, "{family:?}");
+            assert_eq!(class_at(&buf, 2), 0x0080, "{family:?}");
+            assert_eq!(class_at(&buf, 3), 0, "{family:?}");
+        }
     }
 }
