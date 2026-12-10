@@ -3557,4 +3557,70 @@ mod tests {
             0x0000_7ff0_1234_5678
         );
     }
+
+    fn probed(family: ArchFamily) -> ProbedIdentity {
+        ProbedIdentity {
+            boot0: 0,
+            boot42: 0,
+            boot_id: BootId::decode(0, 0),
+            arch_family: family,
+            gsp_abi: GspAbiVersion::R620,
+            gsp_firmware: None,
+        }
+    }
+
+    #[test]
+    fn bus_pci_info_reserves_5090_board_id() {
+        use controls::cmd;
+        let mut pci = [0u8; 16];
+        assert_eq!(
+            controls::dispatch_rm_control(
+                Some(probed(ArchFamily::Blackwell2)),
+                cmd::NV2080_CTRL_CMD_BUS_GET_PCI_INFO,
+                &mut pci
+            ),
+            NvStatus::OK
+        );
+        assert_eq!(
+            u32::from_le_bytes(pci[0..4].try_into().unwrap()),
+            0x2b85_10de
+        );
+        assert_eq!(
+            u32::from_le_bytes(pci[4..8].try_into().unwrap()),
+            0x1761_19da
+        );
+        assert_eq!(u32::from_le_bytes(pci[8..12].try_into().unwrap()), 0xa1);
+        assert_eq!(u32::from_le_bytes(pci[12..16].try_into().unwrap()), 0x2b85);
+
+        let cases = [
+            (ArchFamily::Ampere, 0x2204u16),
+            (ArchFamily::Turing, 0x1e04),
+            (ArchFamily::Pascal, 0x1b06),
+            (ArchFamily::Maxwell2, 0x17c8),
+            (ArchFamily::Blackwell1, 0x2901),
+            (ArchFamily::Ada, 0x2684),
+            (ArchFamily::Hopper, 0x2330),
+            (ArchFamily::Volta, 0x1db5),
+            (ArchFamily::Rubin, 0x3000),
+        ];
+        for (family, dev) in cases {
+            pci.fill(0);
+            assert_eq!(
+                controls::dispatch_rm_control(
+                    Some(probed(family)),
+                    cmd::NV2080_CTRL_CMD_BUS_GET_PCI_INFO,
+                    &mut pci
+                ),
+                NvStatus::OK
+            );
+            let ven_dev = (u32::from(dev) << 16) | 0x10de;
+            assert_eq!(u32::from_le_bytes(pci[0..4].try_into().unwrap()), ven_dev);
+            assert_eq!(u32::from_le_bytes(pci[4..8].try_into().unwrap()), 0);
+            assert_eq!(u32::from_le_bytes(pci[8..12].try_into().unwrap()), 0);
+            assert_eq!(
+                u32::from_le_bytes(pci[12..16].try_into().unwrap()),
+                u32::from(dev)
+            );
+        }
+    }
 }

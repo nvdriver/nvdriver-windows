@@ -587,8 +587,15 @@ fn handle_bus_pci_info(specs: &ChipSpecs, params: &mut [u8]) -> NvStatus {
     }
     let pci_dev_id = (u32::from(specs.pci_device_id) << 16) | 0x10de;
     wr32(params, 0x00, pci_dev_id);
-    wr32(params, 0x04, 0x1761_19da); // subsys
-    wr32(params, 0x08, 0xa1); // rev
+    // `1761:19da` and revision `0xa1` were read on the RTX 5090. Other families keep their
+    // `chip_specs` device id and do not inherit that board.
+    let (subsys, rev) = if specs.pci_device_id == 0x2b85 {
+        (0x1761_19da, 0xa1)
+    } else {
+        (0, 0)
+    };
+    wr32(params, 0x04, subsys);
+    wr32(params, 0x08, rev);
     wr32(params, 0x0c, u32::from(specs.pci_device_id)); // pciExtDeviceId (live-verified [O])
     NvStatus::OK
 }
