@@ -1356,6 +1356,9 @@ pub fn fill_umdriver_private(
     // Live NVML clock telemetry in kHz (verified via REA on `nvml.dll +0x11a8a3..+0x11a8b5`):
     // +0x00A8 = Graphics/SM clock (kHz), +0x00AC = Memory clock (kHz), +0x00B0 = Video clock (kHz).
     if out.len() >= 0x00b4 {
+        // 2407/14001/1950 MHz is the captured GB202 triple. A missing identity keeps
+        // that row. Volta, Hopper and Ada already have their own triple. Other
+        // chip_specs rows were inheriting the capture and are not measured.
         let (gr_khz, mem_khz, vid_khz) = match identity.map(|id| id.arch_family) {
             Some(crate::gpu::chip_arch::ArchFamily::Volta) => {
                 (1_530_000u32, 877_000u32, 1_350_000u32)
@@ -1366,7 +1369,10 @@ pub fn fill_umdriver_private(
             Some(crate::gpu::chip_arch::ArchFamily::Ada) => {
                 (2_520_000u32, 10_501_000u32, 1_950_000u32)
             }
-            _ => (2_407_000u32, 14_001_000u32, 1_950_000u32), // GB202 RTX 5090
+            Some(crate::gpu::chip_arch::ArchFamily::Blackwell2) | None => {
+                (2_407_000u32, 14_001_000u32, 1_950_000u32)
+            }
+            Some(_) => (0, 0, 0),
         };
         out[0x00a8..0x00ac].copy_from_slice(&gr_khz.to_le_bytes());
         out[0x00ac..0x00b0].copy_from_slice(&mem_khz.to_le_bytes());
@@ -3556,5 +3562,53 @@ mod tests {
             u64::from_le_bytes(classlist[8..16].try_into().unwrap()),
             0x0000_7ff0_1234_5678
         );
+    }
+
+    #[test]
+    fn umd_nvml_clocks_stay_on_the_captured_gb202() {
+        let boot42 = (0xa << 16) | (0x1 << 12);
+        let mk = |family: ArchFamily| ProbedIdentity {
+            boot0: 0,
+            boot42,
+            boot_id: BootId::decode(0, boot42),
+            arch_family: family,
+            gsp_abi: GspAbiVersion::R620,
+            gsp_firmware: None,
+        };
+        let clocks = |id: Option<ProbedIdentity>| {
+            let mut out = vec![0u8; UMDRIVERPRIVATE_SIZE_621];
+            fill_umdriver_private(id, 1, 0x0600, &mut out).unwrap();
+            (
+                u32::from_le_bytes(out[0x00a8..0x00ac].try_into().unwrap()),
+                u32::from_le_bytes(out[0x00ac..0x00b0].try_into().unwrap()),
+                u32::from_le_bytes(out[0x00b0..0x00b4].try_into().unwrap()),
+            )
+        };
+        let captured = (2_407_000u32, 14_001_000u32, 1_950_000u32);
+        assert_eq!(clocks(None), captured);
+        assert_eq!(clocks(Some(mk(ArchFamily::Blackwell2))), captured);
+        assert_eq!(
+            clocks(Some(mk(ArchFamily::Volta))),
+            (1_530_000, 877_000, 1_350_000)
+        );
+        assert_eq!(
+            clocks(Some(mk(ArchFamily::Hopper))),
+            (1_980_000, 2_619_000, 1_650_000)
+        );
+        assert_eq!(
+            clocks(Some(mk(ArchFamily::Ada))),
+            (2_520_000, 10_501_000, 1_950_000)
+        );
+        for family in [
+            ArchFamily::Ampere,
+            ArchFamily::Turing,
+            ArchFamily::Pascal,
+            ArchFamily::Maxwell1,
+            ArchFamily::Maxwell2,
+            ArchFamily::Blackwell1,
+            ArchFamily::Rubin,
+        ] {
+            assert_eq!(clocks(Some(mk(family))), (0, 0, 0), "{family:?}");
+        }
     }
 }
