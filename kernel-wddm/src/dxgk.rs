@@ -4471,11 +4471,10 @@ unsafe extern "system" fn dxgk_ddi_escape(
                         core::ptr::copy_nonoverlapping(ea as *const u8, entry.as_mut_ptr(), 28);
                     }
                     let dom = u32::from_le_bytes(entry[4..8].try_into().unwrap());
-                    let freq_khz: u32 = match dom {
-                        0x0000_0020 | 0x0000_0040 => 14_000_000,
-                        0x0000_0001 | 0x0000_0080 | 0x0001_0000 => 2_407_000,
-                        _ => 1_500_000,
-                    };
+                    let freq_khz = nv_win_core::rmapi::controls::escape_clk_domain_khz(
+                        ctx.adapter.identity,
+                        dom,
+                    );
                     entry[8..12].copy_from_slice(&freq_khz.to_le_bytes());
                     entry[12..16].copy_from_slice(&freq_khz.to_le_bytes());
                     unsafe {
