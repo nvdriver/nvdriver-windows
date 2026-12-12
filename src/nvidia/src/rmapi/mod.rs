@@ -1532,10 +1532,6 @@ pub fn fill_umdriver_private(
             let off = 0x1d02 + node_i * 0x110;
             out[off..off + 4].copy_from_slice(&0x0000_0180u32.to_le_bytes());
         }
-        if out.len() >= 0xcd38 {
-            let gname = b"NVIDIA GeForce RTX 5090\0";
-            out[0xccf8..0xccf8 + gname.len()].copy_from_slice(gname);
-        }
         // Supported GPU RM class list at `+0xb998` (count) and `+0xb99c` (class IDs),
         // copied by `nvdxgdmal64.dll` (`0x1800040da`) and checked for compute class support
         // (`0xcec0` BLACKWELL_COMPUTE_B, `0xc9c0`, `0xcbc0`, etc.) by `nvcuda64.dll` (`0x1804bdffd`).
@@ -1617,12 +1613,19 @@ pub fn fill_umdriver_private(
         out[0xccb4..0xccb8].copy_from_slice(&1u32.to_le_bytes());
         out[0xccf4..0xccf8].copy_from_slice(&1u32.to_le_bytes());
         // UTF-16LE adapter name at `+0xccf8` (`nvdxgdmal64.dll` `0x180003b5a`, max 63 chars).
+        // Clear the field first. An earlier ASCII store of the 5090 name left its tail
+        // in place when the UTF-16 name was shorter than 25 bytes.
         let name: &[u8] = match identity.map(|id| id.arch_family) {
             Some(crate::gpu::chip_arch::ArchFamily::Volta) => b"NVIDIA Tesla V100-SXM2-32GB",
             Some(crate::gpu::chip_arch::ArchFamily::Hopper) => b"NVIDIA H100",
             Some(crate::gpu::chip_arch::ArchFamily::Ada) => b"NVIDIA GeForce RTX 4090",
             _ => b"NVIDIA GeForce RTX 5090",
         };
+        for i in 0..63 {
+            let off = 0xccf8 + i * 2;
+            out[off] = 0;
+            out[off + 1] = 0;
+        }
         for (i, &b) in name.iter().take(63).enumerate() {
             let off = 0xccf8 + i * 2;
             out[off] = b;
@@ -3556,5 +3559,37 @@ mod tests {
             u64::from_le_bytes(classlist[8..16].try_into().unwrap()),
             0x0000_7ff0_1234_5678
         );
+    }
+
+    #[test]
+    fn umd_utf16_name_does_not_keep_an_ascii_tail() {
+        let boot42 = (0xa << 16) | (0x1 << 12);
+        let mk = |family: ArchFamily| ProbedIdentity {
+            boot0: 0,
+            boot42,
+            boot_id: BootId::decode(0, boot42),
+            arch_family: family,
+            gsp_abi: GspAbiVersion::R620,
+            gsp_firmware: None,
+        };
+        let mut out = vec![0u8; UMDRIVERPRIVATE_SIZE_621];
+        out[0xccf8..0xcd78].fill(0xff);
+        fill_umdriver_private(Some(mk(ArchFamily::Hopper)), 1, 0x0600, &mut out).unwrap();
+        let name = b"NVIDIA H100";
+        for (i, &b) in name.iter().enumerate() {
+            assert_eq!(out[0xccf8 + i * 2], b, "{i}");
+            assert_eq!(out[0xccf8 + i * 2 + 1], 0, "{i}");
+        }
+        let tail = 0xccf8 + name.len() * 2;
+        let field_end = 0xccf8 + 63 * 2;
+        assert!(out[tail..field_end].iter().all(|&b| b == 0));
+        assert!(out[0xcd78..].starts_with(b"r620_97-3\0"));
+
+        let mut gb = vec![0u8; UMDRIVERPRIVATE_SIZE_621];
+        fill_umdriver_private(None, 1, 0x0600, &mut gb).unwrap();
+        assert_eq!(gb[0xccf8], b'N');
+        assert_eq!(gb[0xccf9], 0);
+        assert_eq!(gb[0xccfa], b'V');
+        assert_eq!(gb[0xccfb], 0);
     }
 }
