@@ -205,6 +205,18 @@ flowchart TD
 
 ---
 
+## Maintainers
+
+- **Eric Hartford (QuixiAI)** — founder
+- **Chris Or**
+- **Joshua Dorst**
+- **Mike Biggerstaff**
+- **Alexandre N**
+- **LIghtJUNction**
+- **Dino Vitale**
+
+---
+
 ## Contributing & Credits
 
 Interested in pure-Rust Windows WDDM kernel drivers, `#![no_std]` systems programming, 3D graphics/gaming bring-up, or testing on Maxwell–Blackwell hardware? Open an issue or PR!
