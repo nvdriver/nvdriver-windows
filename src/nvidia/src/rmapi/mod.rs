@@ -19,13 +19,23 @@ use nv_win_abi::wddm::{
     RmControlInlineHeader, RmDupObject, RmI2cAccess, RmMapMemory, RmMapMemoryDma, RmShare,
     RmUnmapMemoryDma, RmVidHeapControl, NVL_ESC_CLIENT_SIGNATURE, NVL_ESC_HEADER_BYTES,
     NVL_ESC_KMD_SIGNATURE, NVL_ESC_SIGNATURE, NVL_ESC_STATUS_SUCCESS, NVWIN_ESCAPE_MAGIC,
-    UMDRIVERPRIVATE_COMPACT_SIZE, UMDRIVERPRIVATE_OFF_ADAPTER_ID, UMDRIVERPRIVATE_OFF_ARCH_ID,
-    UMDRIVERPRIVATE_OFF_BOARD_ID_A, UMDRIVERPRIVATE_OFF_BOARD_ID_B,
+    UMDRIVERPRIVATE_COMPACT_SIZE, UMDRIVERPRIVATE_OFF_ADAPTER_ID,
+    UMDRIVERPRIVATE_OFF_ADAPTER_NAME_580, UMDRIVERPRIVATE_OFF_ARCH_ID,
+    UMDRIVERPRIVATE_OFF_BOARD_ID_A, UMDRIVERPRIVATE_OFF_BOARD_ID_A_580,
+    UMDRIVERPRIVATE_OFF_BOARD_ID_B, UMDRIVERPRIVATE_OFF_BOARD_ID_B_580,
+    UMDRIVERPRIVATE_OFF_CHIP_SHORT_NAME_580, UMDRIVERPRIVATE_OFF_CLASS_COUNT_580,
+    UMDRIVERPRIVATE_OFF_CLASS_LIST_580, UMDRIVERPRIVATE_OFF_D3D12_ENABLE_A_580,
+    UMDRIVERPRIVATE_OFF_D3D12_ENABLE_B_580, UMDRIVERPRIVATE_OFF_D3D12_HEAP_TIER2_580,
+    UMDRIVERPRIVATE_OFF_D3D12_TILED_580, UMDRIVERPRIVATE_OFF_DRV_VER_580,
     UMDRIVERPRIVATE_OFF_DRV_VER_621, UMDRIVERPRIVATE_OFF_GPU_COUNT,
-    UMDRIVERPRIVATE_OFF_GPU_COUNT_621, UMDRIVERPRIVATE_OFF_GPU_IDS, UMDRIVERPRIVATE_OFF_PCI_DEV_ID,
+    UMDRIVERPRIVATE_OFF_GPU_COUNT_621, UMDRIVERPRIVATE_OFF_GPU_IDS,
+    UMDRIVERPRIVATE_OFF_GPU_IDS_580, UMDRIVERPRIVATE_OFF_PCI_DEV_ID,
     UMDRIVERPRIVATE_OFF_PCI_REV_ID, UMDRIVERPRIVATE_OFF_PCI_SUBSYS_ID,
-    UMDRIVERPRIVATE_OFF_PCI_VEN_DEV_ID, UMDRIVERPRIVATE_OFF_STATUS, UMDRIVERPRIVATE_SIZE_582,
-    UMDRIVERPRIVATE_SIZE_621, UMDRIVERPRIVATE_VERSION_1_4,
+    UMDRIVERPRIVATE_OFF_PCI_VEN_DEV_ID, UMDRIVERPRIVATE_OFF_SM_ARCH_580,
+    UMDRIVERPRIVATE_OFF_SM_COUNT_580, UMDRIVERPRIVATE_OFF_STATUS,
+    UMDRIVERPRIVATE_OFF_TOTAL_LANES_580, UMDRIVERPRIVATE_OFF_VRAM_BYTES_580,
+    UMDRIVERPRIVATE_OFF_WARPS_PER_SM_580, UMDRIVERPRIVATE_SIZE_582, UMDRIVERPRIVATE_SIZE_621,
+    UMDRIVERPRIVATE_VERSION_1_4,
 };
 use nv_win_abi::{NvStatus, RmAlloc, RmControl, RmFree, Wire, DRIVER_VERSION};
 
@@ -1510,6 +1520,94 @@ pub fn fill_umdriver_private(
             out[0x73f7..0x73fb].copy_from_slice(&0u32.to_le_bytes());
             out[0x73fb..0x73ff].copy_from_slice(&0u32.to_le_bytes());
         }
+    }
+    if out.len() == UMDRIVERPRIVATE_SIZE_582 {
+        // Live-verified [O] R580 (`581.80`, `0xC115` B) field offsets observed simultaneously on
+        // real Volta (`GV100GL-B`, `0x1DF0`, MCDM) and Ada (`AD106-A`, `0x2803`, WDDM).
+        let (sm_arch_id, sm_count, warps_per_sm, cores_per_sm): (u32, u32, u32, u32) =
+            match identity.map(|id| id.arch_family) {
+                Some(crate::gpu::chip_arch::ArchFamily::Volta) => (0x0700, 80, 64, 64),
+                Some(crate::gpu::chip_arch::ArchFamily::Ada) => (0x0809, 128, 48, 128),
+                Some(crate::gpu::chip_arch::ArchFamily::Hopper) => (0x0900, 132, 64, 128),
+                _ => (0x0a04, 170, 48, 128),
+            };
+        let total_lanes = sm_count.saturating_mul(cores_per_sm);
+        out[UMDRIVERPRIVATE_OFF_SM_COUNT_580..UMDRIVERPRIVATE_OFF_SM_COUNT_580 + 4]
+            .copy_from_slice(&sm_count.to_le_bytes());
+        out[UMDRIVERPRIVATE_OFF_SM_ARCH_580..UMDRIVERPRIVATE_OFF_SM_ARCH_580 + 4]
+            .copy_from_slice(&sm_arch_id.to_le_bytes());
+        out[UMDRIVERPRIVATE_OFF_WARPS_PER_SM_580..UMDRIVERPRIVATE_OFF_WARPS_PER_SM_580 + 4]
+            .copy_from_slice(&warps_per_sm.to_le_bytes());
+        out[UMDRIVERPRIVATE_OFF_TOTAL_LANES_580..UMDRIVERPRIVATE_OFF_TOTAL_LANES_580 + 4]
+            .copy_from_slice(&total_lanes.to_le_bytes());
+        out[UMDRIVERPRIVATE_OFF_GPU_IDS_580..UMDRIVERPRIVATE_OFF_GPU_IDS_580 + 4]
+            .copy_from_slice(&gpu_id.to_le_bytes());
+        out[UMDRIVERPRIVATE_OFF_BOARD_ID_A_580..UMDRIVERPRIVATE_OFF_BOARD_ID_A_580 + 4]
+            .copy_from_slice(&gpu_id.to_le_bytes());
+        out[UMDRIVERPRIVATE_OFF_BOARD_ID_B_580..UMDRIVERPRIVATE_OFF_BOARD_ID_B_580 + 4]
+            .copy_from_slice(&gpu_id.to_le_bytes());
+
+        let vram_bytes: u64 = match identity.map(|id| id.arch_family) {
+            Some(crate::gpu::chip_arch::ArchFamily::Ada) => 24u64 * 1024 * 1024 * 1024,
+            Some(crate::gpu::chip_arch::ArchFamily::Hopper) => 80u64 * 1024 * 1024 * 1024,
+            Some(crate::gpu::chip_arch::ArchFamily::Volta) => 32u64 * 1024 * 1024 * 1024,
+            _ => 32_607u64 * 1024 * 1024,
+        };
+        out[UMDRIVERPRIVATE_OFF_VRAM_BYTES_580..UMDRIVERPRIVATE_OFF_VRAM_BYTES_580 + 8]
+            .copy_from_slice(&vram_bytes.to_le_bytes());
+
+        let classes: &[u32] = match identity.map(|id| id.arch_family) {
+            Some(crate::gpu::chip_arch::ArchFamily::Volta) => {
+                &[0xc3c0, 0xc397, 0xc3b5, 0xc36f, 0x90f1, 0x2080, 0x0080]
+            }
+            Some(crate::gpu::chip_arch::ArchFamily::Hopper) => {
+                &[0xcbc0, 0xcb97, 0xc8b5, 0xc86f, 0x90f1, 0x2080, 0x0080]
+            }
+            Some(crate::gpu::chip_arch::ArchFamily::Ada) => {
+                &[0xc9c0, 0xc997, 0xc8b5, 0xc86f, 0x90f1, 0x2080, 0x0080]
+            }
+            _ => &[
+                0xcec0, 0xce97, 0xcab5, 0xca6f, 0xceb5, 0xc96f, 0x902d, 0xa140, 0x90f1, 0x2080,
+                0x0080,
+            ],
+        };
+        out[UMDRIVERPRIVATE_OFF_CLASS_COUNT_580..UMDRIVERPRIVATE_OFF_CLASS_COUNT_580 + 4]
+            .copy_from_slice(&(classes.len() as u32).to_le_bytes());
+        for (i, &cls) in classes.iter().enumerate() {
+            let off = UMDRIVERPRIVATE_OFF_CLASS_LIST_580 + i * 4;
+            out[off..off + 4].copy_from_slice(&cls.to_le_bytes());
+        }
+        out[UMDRIVERPRIVATE_OFF_DRV_VER_580..UMDRIVERPRIVATE_OFF_DRV_VER_580 + 4]
+            .copy_from_slice(&58180u32.to_le_bytes());
+        out[UMDRIVERPRIVATE_OFF_D3D12_TILED_580..UMDRIVERPRIVATE_OFF_D3D12_TILED_580 + 4]
+            .copy_from_slice(&1u32.to_le_bytes());
+        out[UMDRIVERPRIVATE_OFF_D3D12_ENABLE_A_580..UMDRIVERPRIVATE_OFF_D3D12_ENABLE_A_580 + 4]
+            .copy_from_slice(&1u32.to_le_bytes());
+        out[UMDRIVERPRIVATE_OFF_D3D12_ENABLE_B_580..UMDRIVERPRIVATE_OFF_D3D12_ENABLE_B_580 + 4]
+            .copy_from_slice(&1u32.to_le_bytes());
+        out[UMDRIVERPRIVATE_OFF_D3D12_HEAP_TIER2_580..UMDRIVERPRIVATE_OFF_D3D12_HEAP_TIER2_580 + 4]
+            .copy_from_slice(&1u32.to_le_bytes());
+
+        let (name, short_name): (&[u8], &[u8]) = match identity.map(|id| id.arch_family) {
+            Some(crate::gpu::chip_arch::ArchFamily::Volta) => {
+                (b"NVIDIA Tesla V100-SXM2-32GB", b"GV100\0")
+            }
+            Some(crate::gpu::chip_arch::ArchFamily::Hopper) => (b"NVIDIA H100", b"GH100\0"),
+            Some(crate::gpu::chip_arch::ArchFamily::Ada) => {
+                (b"NVIDIA GeForce RTX 4090", b"AD102\0")
+            }
+            _ => (b"NVIDIA GeForce RTX 5090", b"GB202-A\0"),
+        };
+        for (i, &b) in name.iter().take(63).enumerate() {
+            let off = UMDRIVERPRIVATE_OFF_ADAPTER_NAME_580 + i * 2;
+            out[off] = b;
+            out[off + 1] = 0;
+        }
+        let sn_len = short_name.len().min(32);
+        out[UMDRIVERPRIVATE_OFF_CHIP_SHORT_NAME_580
+            ..UMDRIVERPRIVATE_OFF_CHIP_SHORT_NAME_580 + sn_len]
+            .copy_from_slice(&short_name[..sn_len]);
+        return Ok(());
     }
     if out.len() >= UMDRIVERPRIVATE_SIZE_621 {
         // Total local VRAM in bytes at `+0xb968` (`nvdxgdmal64.dll` `0x180004095` -> `cuDeviceTotalMem_v2`).
@@ -3099,6 +3197,62 @@ mod tests {
         assert_eq!(
             u32::from_le_bytes(r580_buf[0x1c..0x20].try_into().unwrap()),
             0
+        );
+        // Live-verified [O] R580 (581.80, 0xC115) field offsets on GV100
+        assert_eq!(
+            u32::from_le_bytes(
+                r580_buf[UMDRIVERPRIVATE_OFF_SM_COUNT_580..UMDRIVERPRIVATE_OFF_SM_COUNT_580 + 4]
+                    .try_into()
+                    .unwrap()
+            ),
+            80
+        );
+        assert_eq!(
+            u32::from_le_bytes(
+                r580_buf[UMDRIVERPRIVATE_OFF_SM_ARCH_580..UMDRIVERPRIVATE_OFF_SM_ARCH_580 + 4]
+                    .try_into()
+                    .unwrap()
+            ),
+            0x0700
+        );
+        assert_eq!(
+            u32::from_le_bytes(
+                r580_buf[UMDRIVERPRIVATE_OFF_GPU_IDS_580..UMDRIVERPRIVATE_OFF_GPU_IDS_580 + 4]
+                    .try_into()
+                    .unwrap()
+            ),
+            0x0100
+        );
+        assert_eq!(
+            u64::from_le_bytes(
+                r580_buf
+                    [UMDRIVERPRIVATE_OFF_VRAM_BYTES_580..UMDRIVERPRIVATE_OFF_VRAM_BYTES_580 + 8]
+                    .try_into()
+                    .unwrap()
+            ),
+            32u64 * 1024 * 1024 * 1024
+        );
+        assert_eq!(
+            u32::from_le_bytes(
+                r580_buf
+                    [UMDRIVERPRIVATE_OFF_CLASS_LIST_580..UMDRIVERPRIVATE_OFF_CLASS_LIST_580 + 4]
+                    .try_into()
+                    .unwrap()
+            ),
+            0xc3c0
+        );
+        assert_eq!(
+            u32::from_le_bytes(
+                r580_buf[UMDRIVERPRIVATE_OFF_DRV_VER_580..UMDRIVERPRIVATE_OFF_DRV_VER_580 + 4]
+                    .try_into()
+                    .unwrap()
+            ),
+            58180
+        );
+        assert_eq!(
+            &r580_buf[UMDRIVERPRIVATE_OFF_CHIP_SHORT_NAME_580
+                ..UMDRIVERPRIVATE_OFF_CHIP_SHORT_NAME_580 + 6],
+            b"GV100\0"
         );
 
         // 3. QueryAdapterInfo GpuMmuCaps (exact WDK 0x18B 4-level 47-bit for GB202) + PageTableLevelDesc + DriverCaps + Segment4 + NodeMetadata

@@ -185,6 +185,26 @@ pub const UMDRIVERPRIVATE_OFF_BOARD_ID_A: usize = 0x3E24;
 pub const UMDRIVERPRIVATE_OFF_BOARD_ID_B: usize = 0x3E44;
 pub const UMDRIVERPRIVATE_OFF_DRV_VER_621: usize = 0xBCC0;
 
+/// Live-verified `[O]` R580 (`581.80`, `0xC115` B) `UMDRIVERPRIVATE` field offsets
+/// observed simultaneously on real Volta (`GV100GL-B`, `0x1DF0`, MCDM) and Ada (`AD106-A`, `0x2803`, WDDM).
+pub const UMDRIVERPRIVATE_OFF_SM_COUNT_580: usize = 0x022E;
+pub const UMDRIVERPRIVATE_OFF_SM_ARCH_580: usize = 0x024E;
+pub const UMDRIVERPRIVATE_OFF_WARPS_PER_SM_580: usize = 0x0256;
+pub const UMDRIVERPRIVATE_OFF_TOTAL_LANES_580: usize = 0x02D6;
+pub const UMDRIVERPRIVATE_OFF_GPU_IDS_580: usize = 0x3C95;
+pub const UMDRIVERPRIVATE_OFF_BOARD_ID_A_580: usize = 0x3CB5;
+pub const UMDRIVERPRIVATE_OFF_BOARD_ID_B_580: usize = 0x3CF4;
+pub const UMDRIVERPRIVATE_OFF_VRAM_BYTES_580: usize = 0xACA3;
+pub const UMDRIVERPRIVATE_OFF_CLASS_COUNT_580: usize = 0xACD3;
+pub const UMDRIVERPRIVATE_OFF_CLASS_LIST_580: usize = 0xACD7;
+pub const UMDRIVERPRIVATE_OFF_DRV_VER_580: usize = 0xAFE3;
+pub const UMDRIVERPRIVATE_OFF_D3D12_TILED_580: usize = 0xBFB9;
+pub const UMDRIVERPRIVATE_OFF_D3D12_ENABLE_A_580: usize = 0xBFC1;
+pub const UMDRIVERPRIVATE_OFF_D3D12_ENABLE_B_580: usize = 0xBFD1;
+pub const UMDRIVERPRIVATE_OFF_D3D12_HEAP_TIER2_580: usize = 0xC011;
+pub const UMDRIVERPRIVATE_OFF_ADAPTER_NAME_580: usize = 0xC015;
+pub const UMDRIVERPRIVATE_OFF_CHIP_SHORT_NAME_580: usize = 0xC095;
+
 /// REA-verified `escape_id` constants observed in `621.47` `nvcuda64.dll`, `nvml.dll`, `nvapi64_impl.dll`.
 pub mod esc_id {
     /// KMD adapter info escape (`0xc0` bytes, live `[O]` `621.01`: version num + branch + adapter name).

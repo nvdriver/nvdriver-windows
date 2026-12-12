@@ -211,6 +211,12 @@ pub const PRODUCTS: &[Product] = &[
         ArchFamily::Volta,
         Route::PreGsp,
     ),
+    p(
+        0x1df0,
+        "NVIDIA Tesla PG500-216",
+        ArchFamily::Volta,
+        Route::PreGsp,
+    ),
     // --- Turing (TU102 / TU104 / TU106 / TU116 / TU117) ---
     p(
         0x1e02,
@@ -633,9 +639,11 @@ mod tests {
             (0x17c8, ArchFamily::Maxwell2, Route::PreGsp),
             (0x1b06, ArchFamily::Pascal, Route::PreGsp),
             (0x1db5, ArchFamily::Volta, Route::PreGsp),
+            (0x1df0, ArchFamily::Volta, Route::PreGsp),
             (0x1e04, ArchFamily::Turing, Route::BothGsp),
             (0x20b2, ArchFamily::Ampere, Route::BothGsp),
             (0x2684, ArchFamily::Ada, Route::BothGsp),
+            (0x2803, ArchFamily::Ada, Route::BothGsp),
             (0x2330, ArchFamily::Hopper, Route::GspOnly),
             (0x2901, ArchFamily::Blackwell1, Route::GspOnly),
             (0x2b85, ArchFamily::Blackwell2, Route::GspOnly),

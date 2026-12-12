@@ -31,9 +31,10 @@ nvdriver_wddm.sys = 1
 %NV_RTX5080_DESC%   = NvDriver_WDDM_Install, PCI\VEN_10DE&DEV_2C02
 ; Blackwell 1 (GB100 / B200) & Rubin (GR100)
 %NV_B200_DESC%      = NvDriver_WDDM_Install, PCI\VEN_10DE&DEV_2901
-; Hopper (GH100) & Ada Lovelace (AD102)
+; Hopper (GH100) & Ada Lovelace (AD102 / AD106)
 %NV_H100_DESC%      = NvDriver_WDDM_Install, PCI\VEN_10DE&DEV_2330
 %NV_RTX4090_DESC%   = NvDriver_WDDM_Install, PCI\VEN_10DE&DEV_2684
+%NV_RTX4060TI_DESC% = NvDriver_WDDM_Install, PCI\VEN_10DE&DEV_2803
 ; Ampere (GA100 / GA102) & Turing (TU102 / TU104)
 %NV_A100_DESC%      = NvDriver_WDDM_Install, PCI\VEN_10DE&DEV_20B0
 %NV_RTX3090_DESC%   = NvDriver_WDDM_Install, PCI\VEN_10DE&DEV_2204
@@ -42,6 +43,7 @@ nvdriver_wddm.sys = 1
 ; Pre-GSP: Volta (GV100), Pascal (GP100 / GP102), Maxwell 2 (GM200)
 %NV_V100_32GB_DESC% = NvDriver_WDDM_Install, PCI\VEN_10DE&DEV_1DB5
 %NV_V100_16GB_DESC% = NvDriver_WDDM_Install, PCI\VEN_10DE&DEV_1DB4
+%NV_PG500_DESC%     = NvDriver_WDDM_Install, PCI\VEN_10DE&DEV_1DF0
 %NV_P100_DESC%      = NvDriver_WDDM_Install, PCI\VEN_10DE&DEV_15F8
 %NV_GTX1080TI_DESC% = NvDriver_WDDM_Install, PCI\VEN_10DE&DEV_1B06
 %NV_GTX980TI_DESC%  = NvDriver_WDDM_Install, PCI\VEN_10DE&DEV_17C8
@@ -100,12 +102,14 @@ NV_RTX5080_DESC   = "NVIDIA GeForce RTX 5080 (nvdriver-windows)"
 NV_B200_DESC      = "NVIDIA B200 (nvdriver-windows)"
 NV_H100_DESC      = "NVIDIA H100 (nvdriver-windows)"
 NV_RTX4090_DESC   = "NVIDIA GeForce RTX 4090 (nvdriver-windows)"
+NV_RTX4060TI_DESC = "NVIDIA GeForce RTX 4060 Ti (nvdriver-windows)"
 NV_A100_DESC      = "NVIDIA A100 (nvdriver-windows)"
 NV_RTX3090_DESC   = "NVIDIA GeForce RTX 3090 (nvdriver-windows)"
 NV_T4_DESC        = "NVIDIA Tesla T4 (nvdriver-windows)"
 NV_RTX2080TI_DESC = "NVIDIA GeForce RTX 2080 Ti (nvdriver-windows)"
 NV_V100_32GB_DESC = "NVIDIA Tesla V100-SXM2-32GB (nvdriver-windows)"
 NV_V100_16GB_DESC = "NVIDIA Tesla V100-PCIE-16GB (nvdriver-windows)"
+NV_PG500_DESC     = "NVIDIA Tesla PG500-216 (nvdriver-windows)"
 NV_P100_DESC      = "NVIDIA Tesla P100-PCIE-16GB (nvdriver-windows)"
 NV_GTX1080TI_DESC = "NVIDIA GeForce GTX 1080 Ti (nvdriver-windows)"
 NV_GTX980TI_DESC  = "NVIDIA GeForce GTX 980 Ti (nvdriver-windows)"
