@@ -70,7 +70,7 @@
     <!-- Install Custom Action: trust cert, pnputil /add-driver /install, wire local DriverStore UMDs -->
     <CustomAction Id="SetInstallDriverCmd"
                   Property="InstallDriverAction"
-                  Value="&quot;[System64Folder]WindowsPowerShell\v1.0\powershell.exe&quot; -NoProfile -NonInteractive -ExecutionPolicy Bypass -File &quot;[INSTALLFOLDER]install_driver.ps1&quot; -PackageDir &quot;[INSTALLFOLDER]&quot; -SkipTestSigningCheck" />
+                  Value="&quot;[System64Folder]WindowsPowerShell\v1.0\powershell.exe&quot; -NoProfile -NonInteractive -ExecutionPolicy Bypass -File &quot;[INSTALLFOLDER]install_driver.ps1&quot; -PackageDir &quot;[INSTALLFOLDER].&quot; -SkipTestSigningCheck" />
 
     <CustomAction Id="InstallDriverAction"
                   BinaryKey="WixCA"
