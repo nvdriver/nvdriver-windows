@@ -2681,7 +2681,11 @@ unsafe extern "system" fn dxgk_ddi_query_adapter_info(
                 };
                 out.fill(0);
                 // DXGK_ADAPTER_PERFDATACAPS (d3dkmdt.h, 0x1c B)
-                out[0x00..0x08].copy_from_slice(&1_792_000_000_000u64.to_le_bytes());
+                let bw = nv_win_core::rmapi::controls::qai_captured_memory_bandwidth(
+                    ctx.adapter.identity,
+                    ctx.adapter.pci_device_id,
+                );
+                out[0x00..0x08].copy_from_slice(&bw.to_le_bytes());
                 out[0x08..0x10].copy_from_slice(&64_000_000_000u64.to_le_bytes());
                 out[0x10..0x14].copy_from_slice(&3200u32.to_le_bytes());
                 out[0x14..0x18].copy_from_slice(&900u32.to_le_bytes());
