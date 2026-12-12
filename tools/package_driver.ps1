@@ -37,7 +37,8 @@ Copy-Item -Force $SysPath (Join-Path $OutDir "nvdriver_wddm.sys")
 Copy-Item -Force $InfPath (Join-Path $OutDir "nvdriver_wddm.inf")
 
 if ($StageHostUmdData) {
-    $hostCubins = Get-ChildItem "C:\Windows\System32\DriverStore\FileRepository\nv_dispi.inf_*\nvcubins.bin" -ErrorAction SilentlyContinue |
+    $hostCubins = Get-ChildItem "C:\Windows\System32\DriverStore\FileRepository\nv*.inf_*\nvcubins.bin" -ErrorAction SilentlyContinue |
+        Sort-Object LastWriteTime -Descending |
         Select-Object -First 1 -ExpandProperty FullName
     if ($hostCubins) {
         $hostUmdDir = Split-Path -Parent $hostCubins
