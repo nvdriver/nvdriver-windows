@@ -171,7 +171,8 @@ if ($LASTEXITCODE -ne 0 -and $LASTEXITCODE -ne 3010) {
 }
 
 # Wire local host DriverStore UMD paths (Direct3D / Vulkan / OpenGL) if stock NVIDIA UMDs exist
-$hostUmdDir = Get-ChildItem "C:\Windows\System32\DriverStore\FileRepository\nv_dispi.inf_*\nvldumdx.dll" -ErrorAction SilentlyContinue |
+$hostUmdDir = Get-ChildItem "C:\Windows\System32\DriverStore\FileRepository\nv*.inf_*\nvldumdx.dll" -ErrorAction SilentlyContinue |
+    Sort-Object LastWriteTime -Descending |
     Select-Object -First 1 | ForEach-Object { Split-Path -Parent $_.FullName }
 if ($hostUmdDir) {
     $nvldumdx = Join-Path $hostUmdDir "nvldumdx.dll"
