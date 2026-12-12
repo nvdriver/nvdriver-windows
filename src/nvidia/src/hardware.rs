@@ -399,6 +399,12 @@ pub const PRODUCTS: &[Product] = &[
         ArchFamily::Ada,
         Route::BothGsp,
     ),
+    p(
+        0x28a1,
+        "NVIDIA GeForce RTX 4050 Laptop GPU",
+        ArchFamily::Ada,
+        Route::BothGsp,
+    ),
     // --- Hopper (GH100) ---
     p(
         0x2330,
@@ -636,9 +642,11 @@ mod tests {
             (0x1e04, ArchFamily::Turing, Route::BothGsp),
             (0x20b2, ArchFamily::Ampere, Route::BothGsp),
             (0x2684, ArchFamily::Ada, Route::BothGsp),
+            (0x28a1, ArchFamily::Ada, Route::BothGsp),
             (0x2330, ArchFamily::Hopper, Route::GspOnly),
             (0x2901, ArchFamily::Blackwell1, Route::GspOnly),
             (0x2b85, ArchFamily::Blackwell2, Route::GspOnly),
+            (0x2c05, ArchFamily::Blackwell2, Route::GspOnly),
             (0x3000, ArchFamily::Rubin, Route::GspOnly),
             (0x1db8, ArchFamily::Volta, Route::PreGsp), // CMP 100-210 unlocked
             (0x20b9, ArchFamily::Ampere, Route::BothGsp), // CMP 170HX unlocked
