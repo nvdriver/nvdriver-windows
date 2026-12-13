@@ -133,6 +133,89 @@ pub fn read_into(out: &mut [u8]) -> usize {
     n
 }
 
+/// Converts a NUL-terminated ASCII byte string into a UTF-16LE array at compile time.
+pub const fn ascii_utf16<const N: usize>(s: &[u8; N]) -> [u16; N] {
+    let mut out = [0u16; N];
+    let mut i = 0;
+    while i < N {
+        out[i] = s[i] as u16;
+        i += 1;
+    }
+    out
+}
+
+/// Writes `len` bytes at `data` to the NUL-terminated UTF-16 NT path `path`, overwriting any
+/// existing file. Returns the NTSTATUS of the create (or write) step; must be called at
+/// PASSIVE_LEVEL and is a no-op (returning `-1`) at or above DISPATCH_LEVEL.
+///
+/// # Safety
+///
+/// `data` must be valid for reads of `len` bytes for the whole call, and `path` must hold a
+/// NUL-terminated NT path.
+#[inline(never)]
+pub unsafe fn write_blob_to_file(path: &[u16], data: *const u8, len: usize) -> i32 {
+    use crate::nt::{
+        Handle, IoStatusBlock, ObjectAttributes, RtlInitUnicodeString, UnicodeString, ZwClose,
+        ZwCreateFile, ZwWriteFile, FILE_ATTRIBUTE_NORMAL, FILE_NON_DIRECTORY_FILE,
+        FILE_OVERWRITE_IF, FILE_SHARE_READ, FILE_SYNCHRONOUS_IO_NONALERT, GENERIC_WRITE,
+        OBJ_CASE_INSENSITIVE, OBJ_KERNEL_HANDLE,
+    };
+
+    if crate::sync::SpinLock::at_or_above_dpc() || data.is_null() || path.last() != Some(&0) {
+        return -1;
+    }
+
+    let mut ustr = UnicodeString::empty();
+    unsafe { RtlInitUnicodeString(&mut ustr, path.as_ptr()) };
+    let mut oa = ObjectAttributes {
+        length: core::mem::size_of::<ObjectAttributes>() as u32,
+        root_directory: core::ptr::null_mut(),
+        object_name: &mut ustr,
+        attributes: OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE,
+        security_descriptor: core::ptr::null_mut(),
+        security_quality_of_service: core::ptr::null_mut(),
+    };
+    let mut handle: Handle = core::ptr::null_mut();
+    let mut iosb = IoStatusBlock::default();
+    let st = unsafe {
+        ZwCreateFile(
+            &mut handle,
+            GENERIC_WRITE,
+            &mut oa,
+            &mut iosb,
+            core::ptr::null(),
+            FILE_ATTRIBUTE_NORMAL,
+            FILE_SHARE_READ,
+            FILE_OVERWRITE_IF,
+            FILE_SYNCHRONOUS_IO_NONALERT | FILE_NON_DIRECTORY_FILE,
+            core::ptr::null_mut(),
+            0,
+        )
+    };
+    if st < 0 || handle.is_null() {
+        return st;
+    }
+    let mut wst = 0;
+    if len > 0 {
+        let offset: i64 = 0;
+        wst = unsafe {
+            ZwWriteFile(
+                handle,
+                core::ptr::null_mut(),
+                core::ptr::null_mut(),
+                core::ptr::null_mut(),
+                &mut iosb,
+                data as *mut core::ffi::c_void,
+                u32::try_from(len).unwrap_or(u32::MAX),
+                &offset,
+                core::ptr::null(),
+            )
+        };
+    }
+    unsafe { ZwClose(handle) };
+    wst
+}
+
 /// Flushes the current kernel log to `\SystemRoot\Temp\nvwin_klog.txt` (must be called at PASSIVE_LEVEL).
 #[inline(never)]
 pub unsafe fn flush_to_file() {

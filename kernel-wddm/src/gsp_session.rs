@@ -551,6 +551,37 @@ impl GspRuntimeSession {
         Ok(Some(msg))
     }
 
+    /// Writes the raw LibOS `LOGINIT` / `LOGINTR` / `LOGRM` rings to
+    /// `\SystemRoot\Temp\nvwin_gsplog_{init,intr,rm}.bin` for offline decoding
+    /// (`tools/decode_gsp_logs.py`). Must run before the DMA buffers are released.
+    #[inline(never)]
+    fn dump_libos_logs(&self) {
+        const INIT: &[u16] = &klog::ascii_utf16(b"\\SystemRoot\\Temp\\nvwin_gsplog_init.bin\0");
+        const INTR: &[u16] = &klog::ascii_utf16(b"\\SystemRoot\\Temp\\nvwin_gsplog_intr.bin\0");
+        const RM: &[u16] = &klog::ascii_utf16(b"\\SystemRoot\\Temp\\nvwin_gsplog_rm.bin\0");
+        let mut st = [1i32; 3];
+        for (i, (path, buf)) in [
+            (INIT, self.log_init_dma.as_ref()),
+            (INTR, self.log_intr_dma.as_ref()),
+            (RM, self.log_rm_dma.as_ref()),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            if let Some(d) = buf {
+                st[i] =
+                    unsafe { klog::write_blob_to_file(path, d.as_ptr(), LIBOS_LOG_BYTES as usize) };
+            }
+        }
+        klog::record(
+            b"GspLogDmp",
+            u64::from(st[0] as u32),
+            u64::from(st[1] as u32),
+            u64::from(st[2] as u32),
+            LIBOS_LOG_BYTES,
+        );
+    }
+
     /// Dumps key FSP / GSP / WPR2 / queue / log diagnostic registers to `klog`.
     #[inline(never)]
     fn log_hw_state(&self, tag: &[u8], bar0: &mut MappedBar0) {
@@ -1756,6 +1787,7 @@ impl GspRuntimeSession {
             // 1401b9687 tests completion before consuming expiry.
             if now_us() >= deadline {
                 self.log_hw_state(b"GspInitTo", bar0);
+                self.dump_libos_logs();
                 return Err(NvStatus::TIMEOUT);
             }
         }
