@@ -327,39 +327,56 @@ unsafe fn handle_admin_rm_control_nvos54(
         &mut dummy
     };
 
+    let active_identity = if !ctx_ptr.is_null() {
+        unsafe { (*ctx_ptr).adapter.identity }
+    } else {
+        None
+    };
+
     let rm_st = if !ctx_ptr.is_null() {
         let ctx = unsafe { &mut *ctx_ptr };
         let identity = ctx.adapter.identity;
         let _state_guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
         let _gsp_guard = crate::dxgk::GspLockGuard::acquire(&ctx.gsp_lock);
-        if !bus_v2_raw.is_null() && !ctx.gsp_session.is_null() {
+        if !bus_v2_raw.is_null() {
             let vslice =
                 unsafe { core::slice::from_raw_parts_mut(bus_v2_raw.cast::<u8>(), bus_v2_len) };
-            let gsp = unsafe { &mut *ctx.gsp_session };
-            match gsp.forward_rm_control_live(&mut ctx.bar0_map, 0x2080_1823, vslice) {
-                Ok(s) => {
-                    if s == NvStatus::OK && vslice.len() >= 12 {
-                        let cnt = u32::from_le_bytes(vslice[0..4].try_into().unwrap()) as usize;
-                        let max_items = (vslice.len() - 4) / 8;
-                        for i in 0..cnt.min(max_items) {
-                            let base = 4 + i * 8;
-                            let idx =
-                                u32::from_le_bytes(vslice[base..base + 4].try_into().unwrap());
-                            let val =
-                                u32::from_le_bytes(vslice[base + 4..base + 8].try_into().unwrap());
-                            if idx == 0x0d && val == 0 {
-                                vslice[base + 4..base + 8]
-                                    .copy_from_slice(&0x0001_0000u32.to_le_bytes());
-                            } else if idx == 0x0f && val == 0 {
-                                let pci_bus = (ctx.rm_server.gpu_id() >> 8) & 0xff;
-                                vslice[base + 4..base + 8].copy_from_slice(&pci_bus.to_le_bytes());
-                            }
-                        }
-                    }
-                    s
+            let gsp_res = if !ctx.gsp_session.is_null() {
+                let gsp = unsafe { &mut *ctx.gsp_session };
+                if gsp.ready {
+                    gsp.forward_rm_control_live(&mut ctx.bar0_map, 0x2080_1823, vslice)
+                        .ok()
+                } else {
+                    None
                 }
-                Err(_) => NvStatus::NOT_SUPPORTED,
+            } else {
+                None
+            };
+            let s = gsp_res.unwrap_or_else(|| {
+                ctx.rm_server.dispatch_control_params(
+                    identity,
+                    req.h_client,
+                    req.h_object,
+                    0x2080_1823,
+                    vslice,
+                )
+            });
+            if s == NvStatus::OK && vslice.len() >= 12 {
+                let cnt = u32::from_le_bytes(vslice[0..4].try_into().unwrap()) as usize;
+                let max_items = (vslice.len() - 4) / 8;
+                for i in 0..cnt.min(max_items) {
+                    let base = 4 + i * 8;
+                    let idx = u32::from_le_bytes(vslice[base..base + 4].try_into().unwrap());
+                    let val = u32::from_le_bytes(vslice[base + 4..base + 8].try_into().unwrap());
+                    if idx == 0x0d && val == 0 {
+                        vslice[base + 4..base + 8].copy_from_slice(&0x0001_0000u32.to_le_bytes());
+                    } else if idx == 0x0f && val == 0 {
+                        let pci_bus = (ctx.rm_server.gpu_id() >> 8) & 0xff;
+                        vslice[base + 4..base + 8].copy_from_slice(&pci_bus.to_le_bytes());
+                    }
+                }
             }
+            s
         } else {
             // When live RTX 5090 GSP-RM is online, prefer live silicon GSP-RM for all flat
             // `NV0080`/`NV2080` telemetry & hardware controls while preserving CPU-local controls
@@ -474,13 +491,32 @@ unsafe fn handle_admin_rm_control_nvos54(
             } else if req.cmd == 0x0000_0202 && psize >= 0x28 {
                 let p_name = u64::from_le_bytes(slice[0x10..0x18].try_into().unwrap());
                 if p_name != 0 {
-                    let _ = unsafe { copy_to_user(p_name, b"NVIDIA GeForce RTX 5090\0") };
+                    let name = nv_win_core::rmapi::controls::chip_name(active_identity);
+                    let _ = unsafe { copy_to_user(p_name, name) };
                 }
             } else if req.cmd == 0x2080_1002 && psize >= 16 {
                 // NV2080_CTRL_CMD_CLK_GET_INFO: +0x00 flags, +0x04 listSize, +0x08 NvP64 list
                 // Each NV2080_CTRL_CLK_INFO entry is 28 bytes (+0x04 domain, +0x08 actualFreq, +0x0c targetFreq).
                 let cnt = u32::from_le_bytes(slice[0x04..0x08].try_into().unwrap()) as usize;
                 let uptr = u64::from_le_bytes(slice[0x08..0x10].try_into().unwrap());
+                let (gpc_khz, mclk_khz) = match active_identity.map(|id| id.arch_family) {
+                    Some(nv_win_core::gpu::chip_arch::ArchFamily::Turing) => {
+                        (1_815_000u32, 7_750_000u32)
+                    }
+                    Some(nv_win_core::gpu::chip_arch::ArchFamily::Ampere) => {
+                        (1_700_000u32, 9_750_000u32)
+                    }
+                    Some(nv_win_core::gpu::chip_arch::ArchFamily::Ada) => {
+                        (2_520_000u32, 10_501_000u32)
+                    }
+                    Some(nv_win_core::gpu::chip_arch::ArchFamily::Hopper) => {
+                        (1_980_000u32, 2_619_000u32)
+                    }
+                    Some(nv_win_core::gpu::chip_arch::ArchFamily::Volta) => {
+                        (1_530_000u32, 877_000u32)
+                    }
+                    _ => (2_407_000u32, 14_000_000u32),
+                };
                 if cnt > 0 && cnt <= 32 && uptr != 0 {
                     let mut entry = [0u8; 28];
                     for i in 0..cnt {
@@ -488,8 +524,8 @@ unsafe fn handle_admin_rm_control_nvos54(
                         if unsafe { copy_from_user(ea, &mut entry) } {
                             let dom = u32::from_le_bytes(entry[0x04..0x08].try_into().unwrap());
                             let freq_khz: u32 = match dom {
-                                0x0000_0020 | 0x0000_0040 => 14_000_000, // MCLK (GDDR7)
-                                0x0000_0001 | 0x0000_0080 | 0x0001_0000 => 2_407_000, // GPC/SYS
+                                0x0000_0020 | 0x0000_0040 => mclk_khz,
+                                0x0000_0001 | 0x0000_0080 | 0x0001_0000 => gpc_khz,
                                 _ => 1_500_000,
                             };
                             entry[0x08..0x0c].copy_from_slice(&freq_khz.to_le_bytes());

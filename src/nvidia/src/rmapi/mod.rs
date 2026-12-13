@@ -94,6 +94,7 @@ pub struct RmServer {
     next_client_handle: u32,
     next_gpu_va: u64,
     vram_total: u64,
+    vram_probed: bool,
     vram_used: u64,
     gpu_id: u32,
     clients: [u32; MAX_CLIENTS],
@@ -107,6 +108,7 @@ impl RmServer {
             next_client_handle: 0xC1D0_0001,
             next_gpu_va: GPU_VA_BASE,
             vram_total: DEFAULT_VRAM_BYTES,
+            vram_probed: false,
             vram_used: 0,
             gpu_id: 0x0100,
             clients: [0; MAX_CLIENTS],
@@ -120,6 +122,7 @@ impl RmServer {
         self.next_client_handle = 0xC1D0_0001;
         self.next_gpu_va = GPU_VA_BASE;
         self.vram_total = DEFAULT_VRAM_BYTES;
+        self.vram_probed = false;
         self.vram_used = 0;
         self.gpu_id = 0x0100;
     }
@@ -135,10 +138,20 @@ impl RmServer {
         self.gpu_id
     }
 
-    /// Updates total usable VRAM reported by live GSP-RM `GspStaticConfigInfo::fb_length`.
+    /// Updates total usable VRAM reported by live GSP-RM `GspStaticConfigInfo::fb_length` or BAR0 probe.
     pub fn set_vram_total(&mut self, bytes: u64) {
         if bytes != 0 {
             self.vram_total = bytes;
+            self.vram_probed = true;
+        }
+    }
+
+    /// Returns the probed VRAM override in bytes, or `0` if using architecture defaults.
+    pub const fn vram_total_override(&self) -> u64 {
+        if self.vram_probed {
+            self.vram_total
+        } else {
+            0
         }
     }
 
@@ -319,12 +332,7 @@ impl RmServer {
         payload[0x00..0x04].copy_from_slice(&62147u32.to_le_bytes());
         const BRANCH: &[u8] = b"r620_97-3\0";
         payload[0x10..0x10 + BRANCH.len()].copy_from_slice(BRANCH);
-        let name: &[u8] = match identity.map(|id| id.arch_family) {
-            Some(crate::gpu::chip_arch::ArchFamily::Volta) => b"NVIDIA Tesla V100-SXM2-32GB\0",
-            Some(crate::gpu::chip_arch::ArchFamily::Hopper) => b"NVIDIA H100\0",
-            Some(crate::gpu::chip_arch::ArchFamily::Ada) => b"NVIDIA GeForce RTX 4090\0",
-            _ => b"NVIDIA GeForce RTX 5090\0",
-        };
+        let name: &[u8] = controls::chip_name(identity);
         let n = name.len().min(64);
         payload[0x50..0x50 + n].copy_from_slice(&name[..n]);
         Ok(())
@@ -600,7 +608,13 @@ impl RmServer {
         if h_client != 0 && !self.has_object(h_client, h_object) {
             return NvStatus::OBJECT_NOT_FOUND;
         }
-        controls::dispatch_rm_control_with_gpu_id(identity, self.gpu_id, cmd, params)
+        controls::dispatch_rm_control_with_gpu_id_and_vram(
+            identity,
+            self.gpu_id,
+            self.vram_total_override(),
+            cmd,
+            params,
+        )
     }
 
     #[inline(never)]
@@ -1236,6 +1250,18 @@ pub fn fill_umdriver_private(
     gpu_id: u32,
     out: &mut [u8],
 ) -> Result<(), NvStatus> {
+    fill_umdriver_private_with_vram(identity, adapter_id, gpu_id, 0, out)
+}
+
+/// Populates a `KMTQAITYPE_UMDRIVERPRIVATE` (`Type = 0`) buffer with an optional probed VRAM
+/// override (bytes; `0` selects architecture defaults).
+pub fn fill_umdriver_private_with_vram(
+    identity: Option<ProbedIdentity>,
+    adapter_id: u32,
+    gpu_id: u32,
+    vram_override_bytes: u64,
+    out: &mut [u8],
+) -> Result<(), NvStatus> {
     let valid_size = matches!(
         out.len(),
         UMDRIVERPRIVATE_SIZE_621 | UMDRIVERPRIVATE_SIZE_582 | UMDRIVERPRIVATE_COMPACT_SIZE
@@ -1248,6 +1274,14 @@ pub fn fill_umdriver_private(
         Some(id) => {
             let dev = match id.arch_family {
                 crate::gpu::chip_arch::ArchFamily::Volta => 0x1db5u32,
+                crate::gpu::chip_arch::ArchFamily::Turing => {
+                    if id.boot_id.implementation == 4 {
+                        0x1e81u32
+                    } else {
+                        0x1e04u32
+                    }
+                }
+                crate::gpu::chip_arch::ArchFamily::Ampere => 0x2204u32,
                 crate::gpu::chip_arch::ArchFamily::Hopper => 0x2330u32,
                 crate::gpu::chip_arch::ArchFamily::Ada => 0x2684u32,
                 _ => 0x2b85u32,
@@ -1353,12 +1387,20 @@ pub fn fill_umdriver_private(
     out[UMDRIVERPRIVATE_OFF_ARCH_ID + 8..UMDRIVERPRIVATE_OFF_ARCH_ID + 12]
         .copy_from_slice(&rev_id.to_le_bytes());
 
+    let specs = controls::chip_specs(identity);
+
     // Live NVML clock telemetry in kHz (verified via REA on `nvml.dll +0x11a8a3..+0x11a8b5`):
     // +0x00A8 = Graphics/SM clock (kHz), +0x00AC = Memory clock (kHz), +0x00B0 = Video clock (kHz).
     if out.len() >= 0x00b4 {
         let (gr_khz, mem_khz, vid_khz) = match identity.map(|id| id.arch_family) {
             Some(crate::gpu::chip_arch::ArchFamily::Volta) => {
                 (1_530_000u32, 877_000u32, 1_350_000u32)
+            }
+            Some(crate::gpu::chip_arch::ArchFamily::Turing) => {
+                (1_815_000u32, 7_750_000u32, 1_650_000u32)
+            }
+            Some(crate::gpu::chip_arch::ArchFamily::Ampere) => {
+                (1_700_000u32, 9_750_000u32, 1_650_000u32)
             }
             Some(crate::gpu::chip_arch::ArchFamily::Hopper) => {
                 (1_980_000u32, 2_619_000u32, 1_650_000u32)
@@ -1394,23 +1436,25 @@ pub fn fill_umdriver_private(
         {
             const FB_CACHE_OFF: usize = 0x11ab;
             const FB_CACHE_COUNT: usize = 69;
-            let vram_kb: u32 = match identity.map(|id| id.arch_family) {
-                Some(crate::gpu::chip_arch::ArchFamily::Ada) => 24 * 1024 * 1024,
-                Some(crate::gpu::chip_arch::ArchFamily::Hopper) => 80 * 1024 * 1024,
-                Some(crate::gpu::chip_arch::ArchFamily::Volta) => 32 * 1024 * 1024,
-                _ => 32_607 * 1024,
+            let vram_kb: u32 = if vram_override_bytes >= (64u64 << 20) {
+                (vram_override_bytes >> 10) as u32
+            } else {
+                match identity.map(|id| id.arch_family) {
+                    Some(crate::gpu::chip_arch::ArchFamily::Blackwell2) | None => 32_607 * 1024,
+                    _ => specs.vram_mb * 1024,
+                }
             };
             for i in 0..FB_CACHE_COUNT {
                 let off = FB_CACHE_OFF + i * 8;
                 let idx = i as u32;
                 let val: u32 = match idx {
                     0x00 | 0x01 | 0x13 | 0x26 => vram_kb, // RAM_SIZE / HEAP_SIZE / USABLE_SIZE (KiB)
-                    0x02 => 18,                           // RAM_TYPE = GDDR7
-                    0x05 => 512,                          // BUS_WIDTH
-                    0x06 => 16,                           // PARTITION_COUNT
+                    0x02 => specs.ram_type,               // RAM_TYPE
+                    0x05 => specs.bus_width_bits,         // BUS_WIDTH
+                    0x06 => specs.fbp_count,              // PARTITION_COUNT
                     0x07 => 256, // RAM_CFG_STRAP (required by D3D12/WinML UMD)
-                    0x10 => 96 * 1024 * 1024, // L2_CACHE_SIZE (96 MiB)
-                    0x15 => 16,  // FBP_COUNT
+                    0x10 => specs.l2_cache_mb * 1024 * 1024, // L2_CACHE_SIZE
+                    0x15 => specs.fbp_count, // FBP_COUNT
                     _ => 0,
                 };
                 out[off..off + 4].copy_from_slice(&idx.to_le_bytes());
@@ -1513,11 +1557,15 @@ pub fn fill_umdriver_private(
     }
     if out.len() >= UMDRIVERPRIVATE_SIZE_621 {
         // Total local VRAM in bytes at `+0xb968` (`nvdxgdmal64.dll` `0x180004095` -> `cuDeviceTotalMem_v2`).
-        let vram_bytes: u64 = match identity.map(|id| id.arch_family) {
-            Some(crate::gpu::chip_arch::ArchFamily::Ada) => 24u64 * 1024 * 1024 * 1024,
-            Some(crate::gpu::chip_arch::ArchFamily::Hopper) => 80u64 * 1024 * 1024 * 1024,
-            Some(crate::gpu::chip_arch::ArchFamily::Volta) => 32u64 * 1024 * 1024 * 1024,
-            _ => 32_607u64 * 1024 * 1024, // 32607 MiB matching live RTX 5090 usable VRAM
+        let vram_bytes: u64 = if vram_override_bytes >= (64u64 << 20) {
+            vram_override_bytes
+        } else {
+            match identity.map(|id| id.arch_family) {
+                Some(crate::gpu::chip_arch::ArchFamily::Blackwell2) | None => {
+                    32_607u64 * 1024 * 1024 // 32607 MiB matching live RTX 5090 usable VRAM
+                }
+                _ => u64::from(specs.vram_mb) << 20,
+            }
         };
         out[0xb968..0xb970].copy_from_slice(&vram_bytes.to_le_bytes());
         // Dedicated/BAR1 & system/GART memory budget in bytes (`nvoglv64.dll` `0x180a7fd67`
@@ -1532,17 +1580,22 @@ pub fn fill_umdriver_private(
             let off = 0x1d02 + node_i * 0x110;
             out[off..off + 4].copy_from_slice(&0x0000_0180u32.to_le_bytes());
         }
-        if out.len() >= 0xcd38 {
-            let gname = b"NVIDIA GeForce RTX 5090\0";
-            out[0xccf8..0xccf8 + gname.len()].copy_from_slice(gname);
-        }
         // Supported GPU RM class list at `+0xb998` (count) and `+0xb99c` (class IDs),
         // copied by `nvdxgdmal64.dll` (`0x1800040da`) and checked for compute class support
-        // (`0xcec0` BLACKWELL_COMPUTE_B, `0xc9c0`, `0xcbc0`, etc.) by `nvcuda64.dll` (`0x1804bdffd`).
+        // (`0xcec0` BLACKWELL_COMPUTE_B, `0xc5c0` TURING_COMPUTE_A, `0xc9c0`, `0xcbc0`, etc.)
+        // by `nvcuda64.dll` (`0x1804bdffd`).
         let classes: &[u32] = match identity.map(|id| id.arch_family) {
             Some(crate::gpu::chip_arch::ArchFamily::Volta) => {
                 &[0xc3c0, 0xc397, 0xc3b5, 0xc36f, 0x90f1, 0x2080, 0x0080]
             }
+            Some(crate::gpu::chip_arch::ArchFamily::Turing) => &[
+                0xc5c0, 0xc597, 0xc5b5, 0xc46f, 0xc461, 0x902d, 0xa140, 0x90f1, 0x2080, 0x0080,
+                0xa0bc, 0xc4b0,
+            ],
+            Some(crate::gpu::chip_arch::ArchFamily::Ampere) => &[
+                0xc7c0, 0xc797, 0xc6b5, 0xc56f, 0x902d, 0xa140, 0x90f1, 0x2080, 0x0080, 0xa0bc,
+                0xc6b0,
+            ],
             Some(crate::gpu::chip_arch::ArchFamily::Hopper) => {
                 &[0xcbc0, 0xcb97, 0xc8b5, 0xc86f, 0x90f1, 0x2080, 0x0080]
             }
@@ -1564,21 +1617,22 @@ pub fn fill_umdriver_private(
         // - `+0xcc9c != 0`: TiledResourcesTier 3/4 (required for FL 12_0 / 12_1 / 12_2)
         // - `+0xcca4 != 0`, `+0xccb4 != 0`: D3D12 adapter enable
         // - `+0xccf4 != 0`: ResourceHeapTier 2
-        // Internal shader/SM architecture IDs read by nvwgf2umx.dll during D3D12 device init:
-        // - +0x024f: SM architecture version (e.g. 0x0809=Ada, 0x0900=Hopper, 0x0A03=Blackwell)
-        // - +0x1893: shader binary ISA arch (e.g. 0x7000=Volta, 0x9000=Ada, 0x9001=Hopper, 0x9003=Blackwell)
+        // Internal shader/SM architecture IDs read by nvwgf2umx.dll / nvgpucomp64.dll during D3D init:
+        // - +0x024f: SM architecture version (e.g. 0x0705=Turing, 0x0806=Ampere, 0x0809=Ada, 0x0900=Hopper, 0x0A04=Blackwell2)
+        // - +0x1893: shader binary ISA arch (verified in 621.47 nvgpucomp64: 0x6001=Turing SM_75, 0x7001=GA100 SM_80, 0x7002=GA102 SM_86, 0x9004=GB202 SM_120)
         let (sm_arch_id, shader_isa_id): (u32, u32) = match identity.map(|id| id.arch_family) {
             Some(crate::gpu::chip_arch::ArchFamily::Volta) => (0x0700, 0x7000),
+            Some(crate::gpu::chip_arch::ArchFamily::Turing) => (0x0705, 0x6001),
+            Some(crate::gpu::chip_arch::ArchFamily::Ampere) => {
+                let isa = if specs.cc_minor == 0 { 0x7001 } else { 0x7002 };
+                (((specs.cc_major << 8) | specs.cc_minor), isa)
+            }
             Some(crate::gpu::chip_arch::ArchFamily::Ada) => (0x0809, 0x9000),
             Some(crate::gpu::chip_arch::ArchFamily::Hopper) => (0x0900, 0x9001),
             _ => (0x0a04, 0x9004),
         };
-        let (sm_count, warps_per_sm): (u32, u32) = match identity.map(|id| id.arch_family) {
-            Some(crate::gpu::chip_arch::ArchFamily::Volta) => (80, 64),
-            Some(crate::gpu::chip_arch::ArchFamily::Ada) => (128, 48),
-            Some(crate::gpu::chip_arch::ArchFamily::Hopper) => (132, 64),
-            _ => (170, 48),
-        };
+        let sm_count = specs.sm_count;
+        let warps_per_sm = (specs.max_threads_per_sm / 32).max(32);
         out[0x022f..0x0233].copy_from_slice(&sm_count.to_le_bytes());
         out[0x024f..0x0253].copy_from_slice(&sm_arch_id.to_le_bytes());
         out[0x0257..0x025b].copy_from_slice(&warps_per_sm.to_le_bytes());
@@ -1596,8 +1650,8 @@ pub fn fill_umdriver_private(
             let off = 0x13d3 + (idx as usize) * 8;
             let val: u32 = match idx {
                 0x00 => 0x03,                 // BUS_TYPE = PCI_EXPRESS
-                0x01 => 16,                   // PCIE_GPU_LINK_LINECAPS (x16)
-                0x02 => 5,                    // PCIE_GEN (Gen5)
+                0x01 => specs.pcie_lanes,     // PCIE_GPU_LINK_LINECAPS (x16)
+                0x02 => specs.pcie_gen,       // PCIE_GEN
                 0x03 => 0x0000_000f,          // P2P caps unlocked
                 0x0b => 0x01,                 // COHERENT_DMA_FLAGS
                 0x0c => 0x01,                 // NONCOHERENT_DMA_FLAGS
@@ -1617,12 +1671,8 @@ pub fn fill_umdriver_private(
         out[0xccb4..0xccb8].copy_from_slice(&1u32.to_le_bytes());
         out[0xccf4..0xccf8].copy_from_slice(&1u32.to_le_bytes());
         // UTF-16LE adapter name at `+0xccf8` (`nvdxgdmal64.dll` `0x180003b5a`, max 63 chars).
-        let name: &[u8] = match identity.map(|id| id.arch_family) {
-            Some(crate::gpu::chip_arch::ArchFamily::Volta) => b"NVIDIA Tesla V100-SXM2-32GB",
-            Some(crate::gpu::chip_arch::ArchFamily::Hopper) => b"NVIDIA H100",
-            Some(crate::gpu::chip_arch::ArchFamily::Ada) => b"NVIDIA GeForce RTX 4090",
-            _ => b"NVIDIA GeForce RTX 5090",
-        };
+        let name = specs.name.strip_suffix(b"\0").unwrap_or(specs.name);
+        out[0xccf8..0xcd78].fill(0);
         for (i, &b) in name.iter().take(63).enumerate() {
             let off = 0xccf8 + i * 2;
             out[off] = b;
@@ -1787,8 +1837,9 @@ pub fn fill_query_segment4_header(out: &mut [u8]) -> Result<(), NvStatus> {
     }
     // +0x00: NbSegment = 2 (Segment 1 = local VRAM BAR1; Segment 2 = coherent SysMem Aperture)
     out[0x00..0x04].copy_from_slice(&2u32.to_le_bytes());
-    // +0x10: PagingBufferSegmentId = 0 (implicit system memory)
-    out[0x10..0x14].copy_from_slice(&0u32.to_le_bytes());
+    // +0x10: PagingBufferSegmentId = 2 (coherent SysMem aperture segment; WDK requires a valid
+    // aperture segment when PagingBufferSize > 0; 0 crashes Windows 10 19044 dxgmms2.sys+0xac159).
+    out[0x10..0x14].copy_from_slice(&2u32.to_le_bytes());
     // +0x14: PagingBufferSize = 64 KiB
     out[0x14..0x18].copy_from_slice(&0x1_0000u32.to_le_bytes());
     // +0x18: PagingBufferPrivateDataSize = 0
@@ -3137,6 +3188,10 @@ mod tests {
         fill_query_segment4_header(&mut seg_hdr).unwrap();
         assert_eq!(u32::from_le_bytes(seg_hdr[0..4].try_into().unwrap()), 2);
         assert_eq!(
+            u32::from_le_bytes(seg_hdr[0x10..0x14].try_into().unwrap()),
+            2
+        );
+        assert_eq!(
             u64::from_le_bytes(seg_hdr[0x20..0x28].try_into().unwrap()),
             0x58
         );
@@ -3555,6 +3610,170 @@ mod tests {
         assert_eq!(
             u64::from_le_bytes(classlist[8..16].try_into().unwrap()),
             0x0000_7ff0_1234_5678
+        );
+    }
+
+    #[test]
+    fn turing_tu104_open_iov_specs_and_umdriver_private() {
+        use controls::cmd;
+        let tu104_boot0 = 0x1640_00a1u32;
+        let tu104_boot42 = (0x164 << 20) | (0xa << 16) | (0x1 << 12);
+        let tu104 = ProbedIdentity {
+            boot0: tu104_boot0,
+            boot42: tu104_boot42,
+            boot_id: BootId::decode(tu104_boot0, tu104_boot42),
+            arch_family: ArchFamily::Turing,
+            gsp_abi: GspAbiVersion::R620,
+            gsp_firmware: Some("gsp_tu10x.bin"),
+        };
+        assert_eq!(tu104.arch_family, ArchFamily::Turing);
+        assert_eq!(tu104.boot_id.implementation, 4);
+
+        let mut umd = vec![0u8; UMDRIVERPRIVATE_SIZE_621];
+        fill_umdriver_private(Some(tu104), 1, 0x0100, &mut umd).unwrap();
+        // PCI device ID must be TU104 (0x1e81), never GB202 (0x2b85).
+        let dev_id = u32::from_le_bytes(
+            umd[UMDRIVERPRIVATE_OFF_PCI_DEV_ID..UMDRIVERPRIVATE_OFF_PCI_DEV_ID + 4]
+                .try_into()
+                .unwrap(),
+        );
+        let ven_dev = u32::from_le_bytes(
+            umd[UMDRIVERPRIVATE_OFF_PCI_VEN_DEV_ID..UMDRIVERPRIVATE_OFF_PCI_VEN_DEV_ID + 4]
+                .try_into()
+                .unwrap(),
+        );
+        assert_eq!(dev_id, 0x1e81);
+        assert_eq!(ven_dev, 0x1e81_10de);
+
+        // RM control BUS_GET_PCI_INFO (0x2080_1801) reports 0x1e81 on TU104.
+        let mut pci_info = [0u8; 16];
+        assert_eq!(
+            controls::dispatch_rm_control_with_gpu_id(
+                Some(tu104),
+                0x0100,
+                cmd::NV2080_CTRL_CMD_BUS_GET_PCI_INFO,
+                &mut pci_info
+            ),
+            NvStatus::OK
+        );
+        assert_eq!(
+            u32::from_le_bytes(pci_info[0..4].try_into().unwrap()),
+            0x1e81_10de
+        );
+
+        // TU104 UMDRIVERPRIVATE must report Turing compute class (0xc5c0), SM 7.5 (0x0705 / 0x7500),
+        // 48 SMs, 32 warps/SM, UTF-16LE TU104 name, and probed 4 GiB VRAM override.
+        let mut umd4g = vec![0u8; UMDRIVERPRIVATE_SIZE_621];
+        fill_umdriver_private_with_vram(Some(tu104), 1, 0x0100, 4u64 << 30, &mut umd4g).unwrap();
+        assert_eq!(
+            u64::from_le_bytes(umd4g[0xb968..0xb970].try_into().unwrap()),
+            4u64 << 30
+        );
+        assert_eq!(
+            u32::from_le_bytes(umd4g[0xb99c..0xb9a0].try_into().unwrap()),
+            0xc5c0
+        );
+        assert_eq!(
+            u32::from_le_bytes(umd4g[0x022f..0x0233].try_into().unwrap()),
+            48
+        );
+        // GR_CACHE index 0x09 (SHADER_PIPE_SUB_COUNT = total TPCs) is at 0x01eb + 9*8 + 4 = 0x0237.
+        assert_eq!(
+            u32::from_le_bytes(umd4g[0x0237..0x023b].try_into().unwrap()),
+            24
+        );
+        assert_eq!(
+            u32::from_le_bytes(umd4g[0x024f..0x0253].try_into().unwrap()),
+            0x0705
+        );
+        assert_eq!(
+            u32::from_le_bytes(umd4g[0x0257..0x025b].try_into().unwrap()),
+            32
+        );
+        assert_eq!(
+            u32::from_le_bytes(umd4g[0x1893..0x1897].try_into().unwrap()),
+            0x6001
+        );
+        // UTF-16LE adapter name starts with "NVIDIA GeForce RTX 2080 SUPER"
+        let expected_name = b"NVIDIA GeForce RTX 2080 SUPER";
+        for (i, &b) in expected_name.iter().enumerate() {
+            assert_eq!(umd4g[0xccf8 + i * 2], b);
+            assert_eq!(umd4g[0xccf8 + i * 2 + 1], 0);
+        }
+        assert_eq!(umd4g[0xccf8 + expected_name.len() * 2], 0);
+        assert_eq!(umd4g[0xccf8 + expected_name.len() * 2 + 1], 0);
+
+        // NV2080_CTRL_CMD_GR_GET_GLOBAL_SM_ORDER (0x2080_121b) R620 layout (0x2818 B)
+        let mut sm_r620 = vec![0u8; 0x2818];
+        assert_eq!(
+            controls::dispatch_rm_control_with_gpu_id(
+                Some(tu104),
+                0x0100,
+                0x2080_121b,
+                &mut sm_r620
+            ),
+            NvStatus::OK
+        );
+        assert_eq!(u16::from_le_bytes([sm_r620[0x2800], sm_r620[0x2801]]), 48);
+        assert_eq!(u16::from_le_bytes([sm_r620[0x2802], sm_r620[0x2803]]), 24);
+        // Last SM (#47) lives in GPC 5, local TPC 3, local SM 1, global TPC 23.
+        let last_off = 47 * 20;
+        assert_eq!(
+            u16::from_le_bytes([sm_r620[last_off], sm_r620[last_off + 1]]),
+            5
+        );
+        assert_eq!(
+            u16::from_le_bytes([sm_r620[last_off + 2], sm_r620[last_off + 3]]),
+            3
+        );
+        assert_eq!(
+            u16::from_le_bytes([sm_r620[last_off + 4], sm_r620[last_off + 5]]),
+            1
+        );
+        assert_eq!(
+            u16::from_le_bytes([sm_r620[last_off + 6], sm_r620[last_off + 7]]),
+            23
+        );
+
+        // Legacy layout (0x2418 B) also works and honors GB202 170-SM cap.
+        let mut sm_legacy = vec![0u8; 0x2418];
+        assert_eq!(
+            controls::dispatch_rm_control_with_gpu_id(None, 0x0100, 0x2080_121b, &mut sm_legacy),
+            NvStatus::OK
+        );
+        assert_eq!(
+            u16::from_le_bytes([sm_legacy[0x2400], sm_legacy[0x2401]]),
+            170
+        );
+        assert_eq!(
+            u16::from_le_bytes([sm_legacy[0x2402], sm_legacy[0x2403]]),
+            85
+        );
+
+        // RmServer::set_vram_total propagates into NV2080_CTRL_CMD_FB_GET_INFO_V2 (0x2080_1302).
+        let mut srv = RmServer::new();
+        srv.set_vram_total(4u64 << 30);
+        let mut fb_info = [0u8; 4 + 2 * 8];
+        fb_info[0..4].copy_from_slice(&2u32.to_le_bytes());
+        fb_info[4..8].copy_from_slice(&0x07u32.to_le_bytes()); // RAM_SIZE (KiB)
+        fb_info[12..16].copy_from_slice(&0x13u32.to_le_bytes()); // HEAP_SIZE (KiB)
+        assert_eq!(
+            srv.dispatch_control_params(
+                Some(tu104),
+                0,
+                0,
+                cmd::NV2080_CTRL_CMD_FB_GET_INFO_V2,
+                &mut fb_info
+            ),
+            NvStatus::OK
+        );
+        assert_eq!(
+            u32::from_le_bytes(fb_info[8..12].try_into().unwrap()),
+            4 * 1024 * 1024
+        );
+        assert_eq!(
+            u32::from_le_bytes(fb_info[16..20].try_into().unwrap()),
+            4 * 1024 * 1024
         );
     }
 }
