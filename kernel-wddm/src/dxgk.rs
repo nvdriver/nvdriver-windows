@@ -12,22 +12,105 @@ use core::sync::atomic::{AtomicU32, Ordering};
 
 static LIVE_ADAPTER_COUNT: AtomicU32 = AtomicU32::new(0);
 
+/// `STATUS_DEVICE_BUSY` (warning severity): returned when the GSP is busy for too long.
+pub(crate) const STATUS_DEVICE_BUSY: NtStatusRaw = 0x8000_0011_u32 as i32;
+
+/// Set once when the GSP lock is ever requested at `DISPATCH_LEVEL` or above (logged once).
+static GSP_LOCK_ELEVATED_SEEN: AtomicU32 = AtomicU32::new(0);
+
+/// Serializes all GSP-RM traffic (`gsp_session`, `rm_server`, `hw_exec` GSP calls).
+///
+/// GSP RPCs poll for their reply for up to hundreds of milliseconds, so this lock must only be
+/// taken at `PASSIVE_LEVEL`/`APC_LEVEL` and never while `state_lock` (a `DISPATCH_LEVEL`
+/// spinlock) is held. Waiters sleep with `KeDelayExecutionThread` instead of spinning; holding a
+/// CPU at `DISPATCH_LEVEL` while another thread runs GSP RPCs caused BUGCHECK 0x133
+/// (`DPC_WATCHDOG_VIOLATION`, `clinfo.exe` escapes) on live RTX 5090 hardware.
 pub(crate) struct GspLockGuard<'a> {
     lock: &'a AtomicU32,
 }
 impl<'a> GspLockGuard<'a> {
-    #[inline(never)]
-    pub(crate) fn acquire(lock: &'a AtomicU32) -> Self {
-        while lock
-            .compare_exchange_weak(0, 1, Ordering::Acquire, Ordering::Relaxed)
-            .is_err()
-        {
-            // IRQL-safe spin (called at both PASSIVE_LEVEL and DISPATCH_LEVEL):
-            // never call KeDelayExecutionThread while state_lock may be held at DISPATCH_LEVEL.
+    #[inline]
+    fn try_take(lock: &AtomicU32) -> bool {
+        lock.compare_exchange(0, 1, Ordering::Acquire, Ordering::Relaxed)
+            .is_ok()
+    }
+
+    #[inline]
+    fn now_us() -> u64 {
+        unsafe { KeQueryUnbiasedInterruptTime() / 10 }
+    }
+
+    /// One wait step: sleep ~100 us at PASSIVE/APC level, short stall if (wrongly) elevated.
+    #[inline]
+    fn wait_step(elevated: bool) {
+        if elevated {
             unsafe { crate::nt::KeStallExecutionProcessor(5) };
             core::hint::spin_loop();
+        } else {
+            let interval_100ns: i64 = -1_000;
+            unsafe {
+                let _ = KeDelayExecutionThread(0, 0, &interval_100ns);
+            }
         }
-        Self { lock }
+    }
+
+    #[inline]
+    fn note_elevated() {
+        if GSP_LOCK_ELEVATED_SEEN.swap(1, Ordering::Relaxed) == 0 {
+            klog::record(
+                b"GspLkDpc",
+                u64::from(crate::sync::SpinLock::current_irql()),
+                0,
+                0,
+                0,
+            );
+        }
+    }
+
+    /// Blocking acquire. Callers must run at `PASSIVE_LEVEL`/`APC_LEVEL`.
+    #[inline(never)]
+    pub(crate) fn acquire(lock: &'a AtomicU32) -> Self {
+        if Self::try_take(lock) {
+            return Self { lock };
+        }
+        let elevated = crate::sync::SpinLock::at_or_above_dpc();
+        if elevated {
+            Self::note_elevated();
+        }
+        loop {
+            Self::wait_step(elevated);
+            if Self::try_take(lock) {
+                return Self { lock };
+            }
+        }
+    }
+
+    /// Acquire with a timeout in microseconds; `None` if the GSP stayed busy. At
+    /// `DISPATCH_LEVEL` or above the wait is additionally capped at 1 ms.
+    #[inline(never)]
+    pub(crate) fn acquire_timeout(lock: &'a AtomicU32, timeout_us: u64) -> Option<Self> {
+        if Self::try_take(lock) {
+            return Some(Self { lock });
+        }
+        let elevated = crate::sync::SpinLock::at_or_above_dpc();
+        if elevated {
+            Self::note_elevated();
+        }
+        let limit = if elevated {
+            timeout_us.min(1_000)
+        } else {
+            timeout_us
+        };
+        let deadline = Self::now_us().saturating_add(limit);
+        loop {
+            Self::wait_step(elevated);
+            if Self::try_take(lock) {
+                return Some(Self { lock });
+            }
+            if Self::now_us() >= deadline {
+                return None;
+            }
+        }
     }
 }
 impl Drop for GspLockGuard<'_> {
@@ -1993,17 +2076,21 @@ unsafe extern "system" fn dxgk_ddi_stop_device(miniport_device_context: Pvoid) -
     }
     ctx.d3d_q_head.store(0, Ordering::Release);
     ctx.d3d_q_tail.store(0, Ordering::Release);
-    if !ctx.hw_exec.is_null() {
-        let gsp_opt = if ctx.gsp_session.is_null() {
-            None
-        } else {
-            Some(unsafe { &mut *ctx.gsp_session })
-        };
-        unsafe { HwExecManager::teardown_and_free(ctx.hw_exec, gsp_opt, &mut ctx.bar0_map) };
-        ctx.hw_exec = core::ptr::null_mut();
-    }
-    if !ctx.gsp_session.is_null() {
-        unsafe { (*ctx.gsp_session).stop_live(&mut ctx.bar0_map) };
+    {
+        // Wait for in-flight escapes / admin IOCTLs to finish their GSP RPCs before teardown.
+        let _gsp_guard = GspLockGuard::acquire(&ctx.gsp_lock);
+        if !ctx.hw_exec.is_null() {
+            let gsp_opt = if ctx.gsp_session.is_null() {
+                None
+            } else {
+                Some(unsafe { &mut *ctx.gsp_session })
+            };
+            unsafe { HwExecManager::teardown_and_free(ctx.hw_exec, gsp_opt, &mut ctx.bar0_map) };
+            ctx.hw_exec = core::ptr::null_mut();
+        }
+        if !ctx.gsp_session.is_null() {
+            unsafe { (*ctx.gsp_session).stop_live(&mut ctx.bar0_map) };
+        }
     }
     ctx.adapter.stop();
     unsafe { ctx.bar0_map.unmap() };
@@ -2636,16 +2723,20 @@ unsafe extern "system" fn dxgk_ddi_query_adapter_info(
                         let scratch = unsafe {
                             core::slice::from_raw_parts_mut(raw.cast::<u8>(), THERM_BUF_LEN)
                         };
-                        let _gsp_guard = GspLockGuard::acquire(&ctx_mut.gsp_lock);
-                        if !ctx_mut.gsp_session.is_null() {
-                            let gsp = unsafe { &mut *ctx_mut.gsp_session };
-                            if let Some(t) = unsafe {
-                                gsp.query_live_temp_deci_c(&mut ctx_mut.bar0_map, scratch)
-                            } {
-                                temp_deci_c = t;
+                        // Periodic perf polling: skip the temperature if the GSP is busy.
+                        if let Some(gsp_guard) =
+                            GspLockGuard::acquire_timeout(&ctx_mut.gsp_lock, 20_000)
+                        {
+                            if !ctx_mut.gsp_session.is_null() {
+                                let gsp = unsafe { &mut *ctx_mut.gsp_session };
+                                if let Some(t) = unsafe {
+                                    gsp.query_live_temp_deci_c(&mut ctx_mut.bar0_map, scratch)
+                                } {
+                                    temp_deci_c = t;
+                                }
                             }
+                            drop(gsp_guard);
                         }
-                        drop(_gsp_guard);
                         unsafe { ExFreePoolWithTag(raw, NVWIN_POOL_TAG) };
                     }
                 }
@@ -4543,7 +4634,8 @@ unsafe extern "system" fn dxgk_ddi_escape(
             }
         }
     }
-    let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
+    // No `state_lock` here: escapes run at PASSIVE_LEVEL and GSP RPCs must not be issued at
+    // DISPATCH_LEVEL. `gsp_lock` alone serializes `gsp_session` and `rm_server`.
     let (esc_id, esc_sub) = if buf.len() >= 0x30 {
         // NvlEscapeHeader: +0x00 sig, +0x04 ver, +0x08 size, +0x0c client_sig, +0x10 escape_id
         let eid = u32::from_le_bytes(buf[0x10..0x14].try_into().unwrap());
@@ -4561,7 +4653,10 @@ unsafe extern "system" fn dxgk_ddi_escape(
         (0, 0)
     };
     let res = {
-        let _gsp_guard = GspLockGuard::acquire(&ctx.gsp_lock);
+        let Some(_gsp_guard) = GspLockGuard::acquire_timeout(&ctx.gsp_lock, 5_000_000) else {
+            klog::record(b"GspLkBsy", u64::from(esc_id), u64::from(esc_sub), 0, 0);
+            return STATUS_DEVICE_BUSY;
+        };
         if !ctx.gsp_session.is_null() {
             let gsp = unsafe { &mut *ctx.gsp_session };
             unsafe {
