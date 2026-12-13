@@ -69,7 +69,7 @@ use nv_win_core::mmu::{
 use nv_win_core::rmapi::{
     dispatch_escape, fill_driver_caps_baseline, fill_gpu_mmu_caps, fill_node_metadata,
     fill_page_table_level_desc, fill_query_segment4_header, fill_segment_descriptor4,
-    fill_umdriver_private, RmServer,
+    fill_umdriver_private_with_vram, RmServer,
 };
 use nv_win_core::wddm_state::{WddmAllocationDesc, WddmState};
 
@@ -1865,9 +1865,15 @@ unsafe extern "system" fn dxgk_ddi_start_device(
             let mut gsp_res = unsafe {
                 gsp.try_start_live(&mut ctx.bar0_map, identity, bar0, bar1, bar2, pci_bus)
             };
-            // If GSP boot failed (e.g. prior FECS/GR fault left GPU dirty even with WPR2 clear),
-            // trigger sanctioned PCIe FLR/SBR via pci.sys and retry GSP boot once.
-            if !gsp.ready && gsp_res.is_err() {
+            // If GB202 GSP boot failed (e.g. prior FECS/GR fault left GPU dirty even with WPR2 clear),
+            // trigger sanctioned PCIe FLR/SBR via pci.sys and retry GSP boot once. Do NOT trigger FLR
+            // or poll Blackwell FSP registers on non-Blackwell2 GPUs where try_start_live cleanly
+            // returns NOT_SUPPORTED for local/Pre-GSP fallback.
+            if identity.arch_family == nv_win_core::gpu::chip_arch::ArchFamily::Blackwell2
+                && !gsp.ready
+                && gsp_res.is_err()
+                && gsp_res != Err(nv_win_abi::NvStatus::NOT_SUPPORTED)
+            {
                 klog::record(b"GspFlr", 1, 0, 0, 0);
                 unsafe { ctx.bar0_map.unmap() };
                 let flr_st = unsafe { try_function_level_reset(ctx.physical_device_object) };
@@ -1905,6 +1911,48 @@ unsafe extern "system" fn dxgk_ddi_start_device(
             }
             if gsp.ready && gsp.static_info.fb_length != 0 {
                 ctx.rm_server.set_vram_total(gsp.static_info.fb_length);
+            } else {
+                // Probe VRAM size from BAR0: prefer NV_USABLE_FB_SIZE_IN_MB (0x1183a4, Ampere+/GB202),
+                // then NV_PFB_PRI_MMU_LOCAL_MEMORY_RANGE (0x100ce0, Turing+ / Open-IOV vGPU),
+                // falling back to legacy NV_PFB_CSTATUS (0x10020c, bits [31:20]) so non-GB202 GPUs
+                // and vGPUs report exact VRAM rather than the 32 GiB GB202 default.
+                let usable_mb = ctx.bar0_map.read32(0x0011_83a4);
+                let lmr = ctx.bar0_map.read32(0x0010_0ce0);
+                let cstatus = ctx.bar0_map.read32(0x0010_020c);
+                let lmr_bytes = if lmr != 0 && lmr != u32::MAX {
+                    let mag = u64::from((lmr >> 4) & 0x3f);
+                    let scale = (lmr & 0xf).min(20);
+                    let ecc = (lmr >> 30) & 1;
+                    let raw = mag.checked_shl(scale + 20).unwrap_or(0);
+                    if ecc != 0 { (raw / 16) * 15 } else { raw }
+                } else {
+                    0
+                };
+                let cstatus_bytes = if cstatus != u32::MAX {
+                    u64::from(cstatus & 0xfff0_0000)
+                } else {
+                    0
+                };
+                let probed_bytes =
+                    if usable_mb >= 64 && usable_mb != u32::MAX && usable_mb <= 512 * 1024 {
+                        u64::from(usable_mb) << 20
+                    } else if lmr_bytes >= (64u64 << 20) && lmr_bytes <= (512u64 << 30) {
+                        lmr_bytes
+                    } else if cstatus_bytes >= (64u64 << 20) {
+                        cstatus_bytes
+                    } else {
+                        0
+                    };
+                klog::record(
+                    b"VramPrb",
+                    u64::from(usable_mb),
+                    u64::from(lmr),
+                    probed_bytes >> 20,
+                    u64::from(cstatus),
+                );
+                if probed_bytes >= (64u64 << 20) {
+                    ctx.rm_server.set_vram_total(probed_bytes);
+                }
             }
             // Ensure GB202 BAR1 is in PHYSICAL VID_MEM mode (base 0) so CPU BAR1 writes
             // (D3DKMTLock2 on Segment 1) land 1:1 at the exact VRAM offset mapped by GPU PTEs.
@@ -2434,7 +2482,13 @@ unsafe extern "system" fn dxgk_ddi_query_adapter_info(
                         unsafe { core::slice::from_raw_parts(q.input_data.cast::<u8>(), 0x10) };
                     out[..0x10].copy_from_slice(inp);
                 }
-                match fill_umdriver_private(ctx.adapter.identity, 1, ctx.rm_server.gpu_id(), out) {
+                match fill_umdriver_private_with_vram(
+                    ctx.adapter.identity,
+                    1,
+                    ctx.rm_server.gpu_id(),
+                    ctx.rm_server.vram_total_override(),
+                    out,
+                ) {
                     Ok(()) => {
                         if out.len() >= 0xccb4 && ctx.adapter_luid != 0 {
                             out[0xccac..0xccb4].copy_from_slice(&ctx.adapter_luid.to_le_bytes());
@@ -2704,7 +2758,18 @@ unsafe extern "system" fn dxgk_ddi_query_adapter_info(
                 for (i, &b) in b"98.02.2E.00.01".iter().enumerate() {
                     out[i * 2] = b;
                 }
-                for (i, &b) in b"Blackwell (GB202)".iter().enumerate() {
+                let arch_str: &[u8] = match ctx.adapter.identity.map(|id| id.arch_family) {
+                    Some(ArchFamily::Turing) => b"Turing (TU10x)",
+                    Some(ArchFamily::Ampere) => b"Ampere (GA10x)",
+                    Some(ArchFamily::Ada) => b"Ada (AD10x)",
+                    Some(ArchFamily::Hopper) => b"Hopper (GH100)",
+                    Some(ArchFamily::Blackwell1) => b"Blackwell (GB10x)",
+                    Some(ArchFamily::Volta) => b"Volta (GV100)",
+                    Some(ArchFamily::Pascal) => b"Pascal (GP10x)",
+                    Some(ArchFamily::Maxwell1) | Some(ArchFamily::Maxwell2) => b"Maxwell (GM20x)",
+                    _ => b"Blackwell (GB202)",
+                };
+                for (i, &b) in arch_str.iter().enumerate() {
                     out[0x40 + i * 2] = b;
                 }
                 NtStatus::SUCCESS.raw()
@@ -3737,7 +3802,11 @@ unsafe extern "system" fn dxgk_ddi_create_context(
         let _ = ctx.wddm_state.destroy_context(handle);
         return NtStatus::INSUFFICIENT_RESOURCES.raw();
     }
-    let is_va = (arg.flags & 0x4) != 0;
+    // On Windows 10 (19044 / WDDM 2.7), the system paging context carries both
+    // SystemContext (bit 0) and VirtualAddressing (bit 2) and requires a non-zero
+    // DmaBufferSize / AllocationListSize so dxgmms2.sys allocates its paging DMA
+    // pool (returning 0 causes BugCheck 0x7E NULL deref in dxgmms2!+0xac159).
+    let is_user_va = (arg.flags & 0x4) != 0 && (arg.flags & 0x1) == 0;
     unsafe {
         let w = raw.cast::<WddmContextWrapper>();
         (*w).adapter = dev.adapter;
@@ -3760,10 +3829,10 @@ unsafe extern "system" fn dxgk_ddi_create_context(
             }
         }
         arg.context_info = DxgkContextInfo {
-            dma_buffer_size: if is_va { 0 } else { 0x10000 },
+            dma_buffer_size: if is_user_va { 0 } else { 0x10000 },
             dma_buffer_segment_set: 0,
             dma_buffer_private_data_size: 0x4000,
-            allocation_list_size: if is_va { 0 } else { 0x200 },
+            allocation_list_size: if is_user_va { 0 } else { 0x200 },
             patch_location_list_size: 0,
             reserved: 0,
             caps: 1, // NoPatchingRequired
@@ -4406,13 +4475,26 @@ unsafe extern "system" fn dxgk_ddi_escape(
                     let rm_st = {
                         let _state_guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
                         let _gsp_guard = GspLockGuard::acquire(&ctx.gsp_lock);
-                        if !ctx.gsp_session.is_null() {
+                        let gsp_ok = if !ctx.gsp_session.is_null() {
                             let gsp = unsafe { &mut *ctx.gsp_session };
-                            gsp.forward_rm_control_live(&mut ctx.bar0_map, 0x2080_1823, vslice)
-                                .unwrap_or(nv_win_abi::NvStatus::OK)
+                            if gsp.ready {
+                                gsp.forward_rm_control_live(&mut ctx.bar0_map, 0x2080_1823, vslice)
+                                    .ok()
+                            } else {
+                                None
+                            }
                         } else {
-                            nv_win_abi::NvStatus::OK
-                        }
+                            None
+                        };
+                        gsp_ok.unwrap_or_else(|| {
+                            ctx.rm_server.dispatch_control_params(
+                                ctx.adapter.identity,
+                                0,
+                                0,
+                                0x2080_1823,
+                                vslice,
+                            )
+                        })
                     };
                     for i in 0..cnt {
                         let base = 4 + i * 8;

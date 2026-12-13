@@ -231,8 +231,20 @@ pub const PRODUCTS: &[Product] = &[
         Route::BothGsp,
     ),
     p(
+        0x1e81,
+        "NVIDIA GeForce RTX 2080 SUPER",
+        ArchFamily::Turing,
+        Route::BothGsp,
+    ),
+    p(
         0x1e82,
         "NVIDIA GeForce RTX 2080",
+        ArchFamily::Turing,
+        Route::BothGsp,
+    ),
+    p(
+        0x1e84,
+        "NVIDIA GeForce RTX 2070 SUPER",
         ArchFamily::Turing,
         Route::BothGsp,
     ),
@@ -243,8 +255,38 @@ pub const PRODUCTS: &[Product] = &[
         Route::BothGsp,
     ),
     p(
+        0x1e90,
+        "NVIDIA GeForce RTX 2080",
+        ArchFamily::Turing,
+        Route::BothGsp,
+    ),
+    p(
+        0x1e91,
+        "NVIDIA GeForce RTX 2070 SUPER",
+        ArchFamily::Turing,
+        Route::BothGsp,
+    ),
+    p(
+        0x1eb0,
+        "NVIDIA Quadro RTX 5000",
+        ArchFamily::Turing,
+        Route::BothGsp,
+    ),
+    p(
+        0x1eb1,
+        "NVIDIA Quadro RTX 4000",
+        ArchFamily::Turing,
+        Route::BothGsp,
+    ),
+    p(
         0x1eb8,
         "NVIDIA Tesla T4",
+        ArchFamily::Turing,
+        Route::BothGsp,
+    ),
+    p(
+        0x1ed3,
+        "NVIDIA GeForce RTX 2080 SUPER with Max-Q Design",
         ArchFamily::Turing,
         Route::BothGsp,
     ),
@@ -634,6 +676,8 @@ mod tests {
             (0x1b06, ArchFamily::Pascal, Route::PreGsp),
             (0x1db5, ArchFamily::Volta, Route::PreGsp),
             (0x1e04, ArchFamily::Turing, Route::BothGsp),
+            (0x1e81, ArchFamily::Turing, Route::BothGsp), // TU104 RTX 2080 SUPER (Open-IOV vGPU)
+            (0x1ed3, ArchFamily::Turing, Route::BothGsp), // TU104 RTX 2080 SUPER Max-Q (Open-IOV default)
             (0x20b2, ArchFamily::Ampere, Route::BothGsp),
             (0x2684, ArchFamily::Ada, Route::BothGsp),
             (0x2330, ArchFamily::Hopper, Route::GspOnly),
