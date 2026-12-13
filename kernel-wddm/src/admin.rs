@@ -539,6 +539,7 @@ unsafe fn handle_admin_device_control(irp: *mut Irp) -> NtStatusRaw {
             return unsafe { complete_irp(irp, NtStatus::INVALID_PARAMETER, 0) };
         }
         let out = unsafe { core::slice::from_raw_parts_mut(sys_buf.cast::<u8>(), out_len) };
+        crate::dxgk::log_status_summary();
         let written = klog::read_into(out);
         return unsafe { complete_irp(irp, NtStatus::SUCCESS, written) };
     }

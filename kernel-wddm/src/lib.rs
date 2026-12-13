@@ -12,6 +12,7 @@ pub mod hw_exec;
 mod intrinsics;
 pub mod klog;
 pub mod nt;
+pub mod paging_fill;
 pub mod pci;
 pub mod sync;
 

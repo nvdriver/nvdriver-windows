@@ -1669,6 +1669,27 @@ pub fn fill_gpu_mmu_caps(
 /// - Level 2 (`PD1`): 9 index bits (`[37:29]`, 512 x 8 B = 4 KiB)
 /// - Level 3 (`PD2` root): 9 index bits (`[46:38]`, 512 x 8 B = 4 KiB)
 pub fn fill_page_table_level_desc(level_index: u16, out: &mut [u8]) -> Result<(), NvStatus> {
+    fill_page_table_level_desc_ex(level_index, false, out)
+}
+
+/// WDDM segment id of the CPU-visible local VRAM segment (`fill_segment_descriptor4` index 0).
+pub const VRAM_SEGMENT_ID: u32 = 1;
+
+/// Same as [`fill_page_table_level_desc`], optionally placing the two lowest levels (level 0
+/// `PT_4K` and level 1 dual `PD0`) in the CPU-visible VRAM segment instead of host memory.
+///
+/// Those are the tables the GMMU reads on nearly every TLB miss. Kept in host memory they are
+/// fetched over PCIe on each miss, which on a Thunderbolt/USB4 eGPU (~1-2 us round trip) cut
+/// large-buffer copy bandwidth from ~1.25 TB/s to ~420 GB/s once the working set exceeded TLB
+/// reach (measured on RTX 5090 over USB4). The upper levels (`PD1`, root `PD2`) stay in host
+/// memory: they are few, cached by the GMMU PDE cache, and the KMD's `PD4 -> PD3 -> PD2` wiring
+/// keys address spaces by the root's host physical address. The paging process keeps all levels
+/// in host memory.
+pub fn fill_page_table_level_desc_ex(
+    level_index: u16,
+    leaf_tables_in_vram: bool,
+    out: &mut [u8],
+) -> Result<(), NvStatus> {
     if out.len() < 0x14 || level_index >= 4 {
         return Err(NvStatus::INVALID_ARGUMENT);
     }
@@ -1676,8 +1697,14 @@ pub fn fill_page_table_level_desc(level_index: u16, out: &mut [u8]) -> Result<()
     let idx_bits: u32 = if level_index == 1 { 8 } else { 9 };
     // +0x00: PageTableIndexBitCount (9, 8, 9, 9 + 12 = 47 VA bits)
     out[0x00..0x04].copy_from_slice(&idx_bits.to_le_bytes());
-    // +0x04: PageTableSegmentId = 0 (implicit CPU-accessible system memory segment)
-    out[0x04..0x08].copy_from_slice(&0u32.to_le_bytes());
+    // +0x04: PageTableSegmentId: 0 (implicit CPU-accessible system memory segment), or the
+    // CPU-visible VRAM segment for levels 0/1 when `leaf_tables_in_vram`.
+    let pt_segment: u32 = if leaf_tables_in_vram && level_index <= 1 {
+        VRAM_SEGMENT_ID
+    } else {
+        0
+    };
+    out[0x04..0x08].copy_from_slice(&pt_segment.to_le_bytes());
     // +0x08: PagingProcessPageTableSegmentId = 0 (implicit system memory segment)
     out[0x08..0x0c].copy_from_slice(&0u32.to_le_bytes());
     // +0x0c: PageTableSizeInBytes = 4096 (512*8B or 256*16B)
@@ -3113,6 +3140,13 @@ mod tests {
         let mut pt_raw = [0u8; 0x14];
         fill_page_table_level_desc(0, &mut pt_raw).unwrap();
         assert_eq!(u32::from_le_bytes(pt_raw[0..4].try_into().unwrap()), 9);
+        assert_eq!(u32::from_le_bytes(pt_raw[4..8].try_into().unwrap()), 0);
+        for (level, want) in [(0u16, 1u32), (1, 1), (2, 0), (3, 0)] {
+            let mut d = [0u8; 0x14];
+            fill_page_table_level_desc_ex(level, true, &mut d).unwrap();
+            assert_eq!(u32::from_le_bytes(d[4..8].try_into().unwrap()), want);
+            assert_eq!(u32::from_le_bytes(d[8..12].try_into().unwrap()), 0);
+        }
         assert_eq!(
             u32::from_le_bytes(pt_raw[12..16].try_into().unwrap()),
             0x1000
