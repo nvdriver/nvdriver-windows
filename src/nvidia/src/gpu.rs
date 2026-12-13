@@ -20,6 +20,7 @@ pub mod ofa_nvjpg;
 pub mod pre_gsp;
 pub mod rc_watchdog;
 pub mod rtd3_pm;
+pub mod submit_fence;
 pub mod sync_timeline;
 pub mod video_falcon;
 
