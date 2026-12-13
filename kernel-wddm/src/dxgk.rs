@@ -8,26 +8,112 @@ use crate::admin::{
     clear_active_adapter_ctx, destroy_admin_device, ensure_admin_device_created,
     hook_major_functions, set_active_adapter_ctx,
 };
-use core::sync::atomic::{AtomicU32, Ordering};
+use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use nv_win_core::gpu::submit_fence::{
+    self, fence_after, raise_watermark, DeferredCompletion, PendingPreemption,
+};
 
 static LIVE_ADAPTER_COUNT: AtomicU32 = AtomicU32::new(0);
 
+/// `STATUS_DEVICE_BUSY` (warning severity): returned when the GSP is busy for too long.
+pub(crate) const STATUS_DEVICE_BUSY: NtStatusRaw = 0x8000_0011_u32 as i32;
+
+/// Set once when the GSP lock is ever requested at `DISPATCH_LEVEL` or above (logged once).
+static GSP_LOCK_ELEVATED_SEEN: AtomicU32 = AtomicU32::new(0);
+
+/// Serializes all GSP-RM traffic (`gsp_session`, `rm_server`, `hw_exec` GSP calls).
+///
+/// GSP RPCs poll for their reply for up to hundreds of milliseconds, so this lock must only be
+/// taken at `PASSIVE_LEVEL`/`APC_LEVEL` and never while `state_lock` (a `DISPATCH_LEVEL`
+/// spinlock) is held. Waiters sleep with `KeDelayExecutionThread` instead of spinning; holding a
+/// CPU at `DISPATCH_LEVEL` while another thread runs GSP RPCs caused BUGCHECK 0x133
+/// (`DPC_WATCHDOG_VIOLATION`, `clinfo.exe` escapes) on live RTX 5090 hardware.
 pub(crate) struct GspLockGuard<'a> {
     lock: &'a AtomicU32,
 }
 impl<'a> GspLockGuard<'a> {
-    #[inline(never)]
-    pub(crate) fn acquire(lock: &'a AtomicU32) -> Self {
-        while lock
-            .compare_exchange_weak(0, 1, Ordering::Acquire, Ordering::Relaxed)
-            .is_err()
-        {
-            // IRQL-safe spin (called at both PASSIVE_LEVEL and DISPATCH_LEVEL):
-            // never call KeDelayExecutionThread while state_lock may be held at DISPATCH_LEVEL.
+    #[inline]
+    fn try_take(lock: &AtomicU32) -> bool {
+        lock.compare_exchange(0, 1, Ordering::Acquire, Ordering::Relaxed)
+            .is_ok()
+    }
+
+    #[inline]
+    fn now_us() -> u64 {
+        unsafe { KeQueryUnbiasedInterruptTime() / 10 }
+    }
+
+    /// One wait step: sleep ~100 us at PASSIVE/APC level, short stall if (wrongly) elevated.
+    #[inline]
+    fn wait_step(elevated: bool) {
+        if elevated {
             unsafe { crate::nt::KeStallExecutionProcessor(5) };
             core::hint::spin_loop();
+        } else {
+            let interval_100ns: i64 = -1_000;
+            unsafe {
+                let _ = KeDelayExecutionThread(0, 0, &interval_100ns);
+            }
         }
-        Self { lock }
+    }
+
+    #[inline]
+    fn note_elevated() {
+        if GSP_LOCK_ELEVATED_SEEN.swap(1, Ordering::Relaxed) == 0 {
+            klog::record(
+                b"GspLkDpc",
+                u64::from(crate::sync::SpinLock::current_irql()),
+                0,
+                0,
+                0,
+            );
+        }
+    }
+
+    /// Blocking acquire. Callers must run at `PASSIVE_LEVEL`/`APC_LEVEL`.
+    #[inline(never)]
+    pub(crate) fn acquire(lock: &'a AtomicU32) -> Self {
+        if Self::try_take(lock) {
+            return Self { lock };
+        }
+        let elevated = crate::sync::SpinLock::at_or_above_dpc();
+        if elevated {
+            Self::note_elevated();
+        }
+        loop {
+            Self::wait_step(elevated);
+            if Self::try_take(lock) {
+                return Self { lock };
+            }
+        }
+    }
+
+    /// Acquire with a timeout in microseconds; `None` if the GSP stayed busy. At
+    /// `DISPATCH_LEVEL` or above the wait is additionally capped at 1 ms.
+    #[inline(never)]
+    pub(crate) fn acquire_timeout(lock: &'a AtomicU32, timeout_us: u64) -> Option<Self> {
+        if Self::try_take(lock) {
+            return Some(Self { lock });
+        }
+        let elevated = crate::sync::SpinLock::at_or_above_dpc();
+        if elevated {
+            Self::note_elevated();
+        }
+        let limit = if elevated {
+            timeout_us.min(1_000)
+        } else {
+            timeout_us
+        };
+        let deadline = Self::now_us().saturating_add(limit);
+        loop {
+            Self::wait_step(elevated);
+            if Self::try_take(lock) {
+                return Some(Self { lock });
+            }
+            if Self::now_us() >= deadline {
+                return None;
+            }
+        }
     }
 }
 impl Drop for GspLockGuard<'_> {
@@ -35,7 +121,9 @@ impl Drop for GspLockGuard<'_> {
         self.lock.store(0, Ordering::Release);
     }
 }
-use crate::gsp_session::GspRuntimeSession;
+use crate::gsp_session::{
+    GspRuntimeSession, PERF_BOOST_CMD_BOOST_TO_MAX, PERF_BOOST_CUDA, PERF_BOOST_DURATION_INFINITE,
+};
 use crate::hw_exec::HwExecManager;
 use crate::klog;
 use crate::nt::{
@@ -68,7 +156,7 @@ use nv_win_core::mmu::{
 };
 use nv_win_core::rmapi::{
     dispatch_escape, fill_driver_caps_baseline, fill_gpu_mmu_caps, fill_node_metadata,
-    fill_page_table_level_desc, fill_query_segment4_header, fill_segment_descriptor4,
+    fill_page_table_level_desc_ex, fill_query_segment4_header, fill_segment_descriptor4,
     fill_umdriver_private, RmServer,
 };
 use nv_win_core::wddm_state::{WddmAllocationDesc, WddmState};
@@ -1655,6 +1743,9 @@ unsafe extern "system" fn dxgk_ddi_start_device(
     for f in &LAST_SUBMITTED_NODE_FENCE {
         f.store(0, Ordering::Release);
     }
+    reset_deferred_completions();
+    reset_returned_fences();
+    reset_pending_preemptions();
     for f in &ctx.last_completed_fence {
         f.store(0, Ordering::Release);
     }
@@ -1993,17 +2084,21 @@ unsafe extern "system" fn dxgk_ddi_stop_device(miniport_device_context: Pvoid) -
     }
     ctx.d3d_q_head.store(0, Ordering::Release);
     ctx.d3d_q_tail.store(0, Ordering::Release);
-    if !ctx.hw_exec.is_null() {
-        let gsp_opt = if ctx.gsp_session.is_null() {
-            None
-        } else {
-            Some(unsafe { &mut *ctx.gsp_session })
-        };
-        unsafe { HwExecManager::teardown_and_free(ctx.hw_exec, gsp_opt, &mut ctx.bar0_map) };
-        ctx.hw_exec = core::ptr::null_mut();
-    }
-    if !ctx.gsp_session.is_null() {
-        unsafe { (*ctx.gsp_session).stop_live(&mut ctx.bar0_map) };
+    {
+        // Wait for in-flight escapes / admin IOCTLs to finish their GSP RPCs before teardown.
+        let _gsp_guard = GspLockGuard::acquire(&ctx.gsp_lock);
+        if !ctx.hw_exec.is_null() {
+            let gsp_opt = if ctx.gsp_session.is_null() {
+                None
+            } else {
+                Some(unsafe { &mut *ctx.gsp_session })
+            };
+            unsafe { HwExecManager::teardown_and_free(ctx.hw_exec, gsp_opt, &mut ctx.bar0_map) };
+            ctx.hw_exec = core::ptr::null_mut();
+        }
+        if !ctx.gsp_session.is_null() {
+            unsafe { (*ctx.gsp_session).stop_live(&mut ctx.bar0_map) };
+        }
     }
     ctx.adapter.stop();
     unsafe { ctx.bar0_map.unmap() };
@@ -2547,8 +2642,12 @@ unsafe extern "system" fn dxgk_ddi_query_adapter_info(
                         q.output_data_size as usize,
                     )
                 };
-                match fill_page_table_level_desc(level_index, out) {
-                    Ok(()) => NtStatus::SUCCESS.raw(),
+                match fill_page_table_level_desc_ex(level_index, LEAF_PAGE_TABLES_IN_VRAM, out) {
+                    Ok(()) => {
+                        let seg = u32::from_le_bytes(out[4..8].try_into().unwrap());
+                        klog::record(b"PtSeg", u64::from(level_index), u64::from(seg), 0, 0);
+                        NtStatus::SUCCESS.raw()
+                    }
                     Err(nv_err) => NtStatus::from_nv_status(nv_err).raw(),
                 }
             }
@@ -2636,16 +2735,20 @@ unsafe extern "system" fn dxgk_ddi_query_adapter_info(
                         let scratch = unsafe {
                             core::slice::from_raw_parts_mut(raw.cast::<u8>(), THERM_BUF_LEN)
                         };
-                        let _gsp_guard = GspLockGuard::acquire(&ctx_mut.gsp_lock);
-                        if !ctx_mut.gsp_session.is_null() {
-                            let gsp = unsafe { &mut *ctx_mut.gsp_session };
-                            if let Some(t) = unsafe {
-                                gsp.query_live_temp_deci_c(&mut ctx_mut.bar0_map, scratch)
-                            } {
-                                temp_deci_c = t;
+                        // Periodic perf polling: skip the temperature if the GSP is busy.
+                        if let Some(gsp_guard) =
+                            GspLockGuard::acquire_timeout(&ctx_mut.gsp_lock, 20_000)
+                        {
+                            if !ctx_mut.gsp_session.is_null() {
+                                let gsp = unsafe { &mut *ctx_mut.gsp_session };
+                                if let Some(t) = unsafe {
+                                    gsp.query_live_temp_deci_c(&mut ctx_mut.bar0_map, scratch)
+                                } {
+                                    temp_deci_c = t;
+                                }
                             }
+                            drop(gsp_guard);
                         }
-                        drop(_gsp_guard);
                         unsafe { ExFreePoolWithTag(raw, NVWIN_POOL_TAG) };
                     }
                 }
@@ -3100,7 +3203,15 @@ unsafe extern "system" fn dxgk_ddi_create_process(
         (*w).handle = handle;
         (*args).h_kmd_process = raw;
     }
-    klog::record(b"CreateProc", u64::from(handle), 0, 0, 0);
+    let flags = unsafe { (*args).flags };
+    crate::paging_fill::note_process_created(raw as usize, flags);
+    klog::record(
+        b"CreateProc",
+        u64::from(handle),
+        0,
+        u64::from(flags),
+        raw as u64,
+    );
     NtStatus::SUCCESS.raw()
 }
 
@@ -3113,6 +3224,7 @@ unsafe extern "system" fn dxgk_ddi_destroy_process(
     }
     let ctx = unsafe { &mut *miniport_device_context.cast::<WddmAdapterContext>() };
     let w = unsafe { &*h_kmd_process.cast::<WddmProcessWrapper>() };
+    crate::paging_fill::note_process_destroyed(h_kmd_process as usize);
     {
         let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
         let _ = ctx.wddm_state.destroy_process(w.handle);
@@ -3158,6 +3270,7 @@ unsafe extern "system" fn sync_notify_dma_completed(context: Pvoid) -> u8 {
                 return 0;
             }
             LAST_NOTIFIED_NODE_FENCE[node].store(fence, Ordering::Release);
+            STAT_NOTIFIES.fetch_add(1, Ordering::Relaxed);
         }
     } else if s.data.interrupt_type == 2 {
         // DXGK_INTERRUPT_DMA_PREEMPTED:
@@ -3203,6 +3316,218 @@ static LAST_SUBMITTED_NODE_FENCE: [AtomicU32; 8] = [
     AtomicU32::new(0),
     AtomicU32::new(0),
 ];
+
+/// Completions found inside `DxgkDdiSubmitCommand*` are NOT reported from within the DDI:
+/// dxgkrnl queues the packet on the node's hardware queue only after the DDI returns, so a
+/// `DMA_COMPLETED` for that fence raised from inside the DDI names a fence the scheduler has
+/// not queued yet and risks BUGCHECK 0x119 Arg1=1. (The 0x119 crashes seen live on RTX 5090
+/// turned out to be the preemption path instead: Arg2 = reported fence, Arg3 = dxgkrnl's
+/// queue head, see `dxgk_ddi_preempt_command`.) The submit paths
+/// record the highest such fence per node here and `hw_completion_poller` reports it once the
+/// DDI has returned.
+static DEFERRED_DONE_FENCE: [AtomicU32; 8] = [const { AtomicU32::new(0) }; 8];
+static DEFERRED_DONE_ENG: [AtomicU32; 8] = [const { AtomicU32::new(0) }; 8];
+static DEFERRED_DONE_US: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+
+/// Records a completion observed inside a submit DDI; reported later by the poller.
+#[inline(never)]
+fn defer_dma_completed(fence_id: u32, node_ordinal: u32, engine_ordinal: u32) {
+    let node = node_ordinal as usize;
+    if node >= DEFERRED_DONE_FENCE.len() {
+        return;
+    }
+    let now_us = unsafe { KeQueryUnbiasedInterruptTime() / 10 };
+    DEFERRED_DONE_ENG[node].store(engine_ordinal, Ordering::Release);
+    DEFERRED_DONE_US[node].store(now_us, Ordering::Release);
+    raise_node_watermark(&DEFERRED_DONE_FENCE[node], fence_id);
+}
+
+/// Raises a per-node fence watermark to `fence_id` unless it is already at or after it.
+fn raise_node_watermark(mark: &AtomicU32, fence_id: u32) {
+    let mut cur = mark.load(Ordering::Acquire);
+    while let Some(new) = raise_watermark(cur, fence_id) {
+        match mark.compare_exchange(cur, new, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => break,
+            Err(v) => cur = v,
+        }
+    }
+}
+
+/// Poller side: reports deferred completions older than `submit_fence::DEFERRED_DONE_MIN_AGE_US`.
+/// Returns true while any deferred completion is still waiting to be reported.
+unsafe fn flush_deferred_completions(ctx: &WddmAdapterContext, now_us: u64) -> bool {
+    let mut pending = false;
+    for node in 0..DEFERRED_DONE_FENCE.len() {
+        let fence = DEFERRED_DONE_FENCE[node].load(Ordering::Acquire);
+        let prev = LAST_NOTIFIED_NODE_FENCE[node].load(Ordering::Acquire);
+        let stamp = DEFERRED_DONE_US[node].load(Ordering::Acquire);
+        let allowed = reportable_fence(node as u32, fence, now_us);
+        match submit_fence::deferred_completion(fence, stamp, prev, allowed, now_us) {
+            DeferredCompletion::Nothing => {}
+            DeferredCompletion::Wait => pending = true,
+            DeferredCompletion::Report { fence, more } => {
+                let eng = DEFERRED_DONE_ENG[node].load(Ordering::Acquire);
+                STAT_N_DEF.fetch_add(1, Ordering::Relaxed);
+                unsafe { notify_dma_completed_sync(ctx, fence, node as u32, eng) };
+                pending |= more;
+            }
+        }
+    }
+    pending
+}
+
+/// Per-node watermark of submission fences whose `DxgkDdiSubmitCommand*` call has returned.
+/// dxgkrnl puts a packet on the node's hardware queue only after the DDI returns, so no
+/// DMA_COMPLETED may name a fence above this mark (BUGCHECK 0x119 Arg1=1 otherwise; seen live
+/// as 0x2/0x3 and 0x32/0x33 when the completion poller saw the GPU semaphore advance while the
+/// submit DDI was still inside its 200 us `submit_async` wait).
+static RETURNED_FENCE: [AtomicU32; 8] = [const { AtomicU32::new(0) }; 8];
+static RETURNED_US: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+
+/// Call as the last step of a successful submit DDI.
+/// Throughput counters, logged once a second by `hw_completion_poller` while work is flowing
+/// (`StatA` / `StatB` klog lines) to find where per-packet latency goes.
+static STAT_SUBMITS: AtomicU32 = AtomicU32::new(0);
+static STAT_NOTIFIES: AtomicU32 = AtomicU32::new(0);
+static STAT_POLLS: AtomicU32 = AtomicU32::new(0);
+static STAT_DDI_US_SUM: AtomicU32 = AtomicU32::new(0);
+static STAT_DDI_US_MAX: AtomicU32 = AtomicU32::new(0);
+static STAT_N_CH: AtomicU32 = AtomicU32::new(0);
+static STAT_N_D3D: AtomicU32 = AtomicU32::new(0);
+static STAT_N_DEF: AtomicU32 = AtomicU32::new(0);
+
+fn stat_ddi_done(t0_us: u64) {
+    let now_us = unsafe { KeQueryUnbiasedInterruptTime() / 10 };
+    let dt = now_us.saturating_sub(t0_us).min(u64::from(u32::MAX)) as u32;
+    STAT_SUBMITS.fetch_add(1, Ordering::Relaxed);
+    STAT_DDI_US_SUM.fetch_add(dt, Ordering::Relaxed);
+    STAT_DDI_US_MAX.fetch_max(dt, Ordering::Relaxed);
+}
+
+/// Logs and resets the counters if any packet was submitted since the last call.
+fn stat_flush(elapsed_ms: u64) {
+    let submits = STAT_SUBMITS.swap(0, Ordering::Relaxed);
+    let notifies = STAT_NOTIFIES.swap(0, Ordering::Relaxed);
+    let polls = STAT_POLLS.swap(0, Ordering::Relaxed);
+    let ddi_sum = STAT_DDI_US_SUM.swap(0, Ordering::Relaxed);
+    let ddi_max = STAT_DDI_US_MAX.swap(0, Ordering::Relaxed);
+    let n_ch = STAT_N_CH.swap(0, Ordering::Relaxed);
+    let n_d3d = STAT_N_D3D.swap(0, Ordering::Relaxed);
+    let n_def = STAT_N_DEF.swap(0, Ordering::Relaxed);
+    if submits == 0 && notifies == 0 {
+        return;
+    }
+    klog::record(
+        b"StatA",
+        u64::from(submits),
+        u64::from(notifies),
+        u64::from(polls),
+        elapsed_ms,
+    );
+    klog::record(
+        b"StatB",
+        u64::from(ddi_sum),
+        u64::from(ddi_max),
+        u64::from(n_ch & 0xffff) | (u64::from(n_d3d & 0xffff) << 16),
+        u64::from(n_def),
+    );
+}
+
+fn mark_submit_returned(node_ordinal: u32, fence_id: u32) {
+    let node = node_ordinal as usize;
+    if node >= RETURNED_FENCE.len() {
+        return;
+    }
+    // Timestamp first: a reader that sees the new fence also sees this (or a newer) time.
+    let now_us = unsafe { KeQueryUnbiasedInterruptTime() / 10 };
+    RETURNED_US[node].store(now_us, Ordering::Release);
+    raise_node_watermark(&RETURNED_FENCE[node], fence_id);
+}
+
+/// Highest fence `<= fence_id` that may be reported on `node_ordinal` right now, or 0 if none.
+fn reportable_fence(node_ordinal: u32, fence_id: u32, now_us: u64) -> u32 {
+    let node = node_ordinal as usize;
+    if node >= RETURNED_FENCE.len() {
+        return fence_id;
+    }
+    let ret = RETURNED_FENCE[node].load(Ordering::Acquire);
+    let stamp = RETURNED_US[node].load(Ordering::Acquire);
+    submit_fence::reportable_fence(ret, stamp, now_us, fence_id)
+}
+
+fn reset_returned_fences() {
+    for node in 0..RETURNED_FENCE.len() {
+        RETURNED_FENCE[node].store(0, Ordering::Release);
+        RETURNED_US[node].store(0, Ordering::Release);
+    }
+}
+
+/// Preemption requests waiting for the node's in-flight work to finish (0 = none pending).
+static PREEMPT_PENDING_FENCE: [AtomicU32; 8] = [const { AtomicU32::new(0) }; 8];
+static PREEMPT_PENDING_ENG: [AtomicU32; 8] = [const { AtomicU32::new(0) }; 8];
+static PREEMPT_PENDING_US: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+fn node_has_work_in_flight(node: usize) -> bool {
+    submit_fence::work_in_flight(
+        LAST_SUBMITTED_NODE_FENCE[node].load(Ordering::Acquire),
+        LAST_NOTIFIED_NODE_FENCE[node].load(Ordering::Acquire),
+    )
+}
+
+/// Reports deferred preemptions whose node has drained. Returns true while any is still pending.
+unsafe fn flush_pending_preemptions(ctx: &WddmAdapterContext, now_us: u64) -> bool {
+    let mut pending = false;
+    for node in 0..PREEMPT_PENDING_FENCE.len() {
+        let fence = PREEMPT_PENDING_FENCE[node].load(Ordering::Acquire);
+        let since = PREEMPT_PENDING_US[node].load(Ordering::Acquire);
+        let timed_out = match submit_fence::pending_preemption(
+            fence,
+            since,
+            fence != 0 && node_has_work_in_flight(node),
+            now_us,
+        ) {
+            PendingPreemption::Nothing => continue,
+            PendingPreemption::Wait => {
+                pending = true;
+                continue;
+            }
+            PendingPreemption::Report { timed_out } => timed_out,
+        };
+        if PREEMPT_PENDING_FENCE[node]
+            .compare_exchange(fence, 0, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            pending = true;
+            continue;
+        }
+        let eng = PREEMPT_PENDING_ENG[node].load(Ordering::Acquire);
+        let last_done = LAST_NOTIFIED_NODE_FENCE[node].load(Ordering::Acquire);
+        if timed_out {
+            klog::record(
+                b"PreTmo",
+                u64::from(fence),
+                node as u64,
+                u64::from(last_done),
+                u64::from(LAST_SUBMITTED_NODE_FENCE[node].load(Ordering::Acquire)),
+            );
+        }
+        unsafe { notify_dma_preempted_sync(ctx, fence, node as u32, eng, last_done) };
+    }
+    pending
+}
+
+fn reset_pending_preemptions() {
+    for node in 0..PREEMPT_PENDING_FENCE.len() {
+        PREEMPT_PENDING_FENCE[node].store(0, Ordering::Release);
+        PREEMPT_PENDING_US[node].store(0, Ordering::Release);
+    }
+}
+
+fn reset_deferred_completions() {
+    for node in 0..DEFERRED_DONE_FENCE.len() {
+        DEFERRED_DONE_FENCE[node].store(0, Ordering::Release);
+        DEFERRED_DONE_US[node].store(0, Ordering::Release);
+    }
+}
 
 #[inline(never)]
 unsafe fn notify_dma_completed_sync(
@@ -3251,12 +3576,24 @@ unsafe fn notify_dma_completed_sync(
 /// and notifies `dxgkrnl` via `DxgkCbNotifyInterrupt(DXGK_INTERRUPT_DMA_COMPLETED)` as soon
 /// as hardware completes each submission. Keeps `DxgkDdiSubmitCommandVirtual` non-blocking
 /// so `GR0` and `COPY0` can pipeline concurrently without deadlocking `dxgmms2`.
+/// Clock tick requested while the completion poller runs: 0.5 ms (100 ns units).
+const POLLER_TIMER_RES_100NS: u32 = 5_000;
+
 unsafe extern "system" fn hw_completion_poller(start_ctx: Pvoid) {
     if start_ctx.is_null() {
         unsafe { PsTerminateSystemThread(0) };
         return;
     }
     let ctx = unsafe { &mut *(start_ctx.cast::<WddmAdapterContext>()) };
+    // The poller's 100 us / 1 ms sleeps below are rounded up to the system clock tick, which is
+    // 15.6 ms unless someone raised it. Every GPU completion is reported from this thread, so
+    // each CPU<->GPU round trip cost up to a full tick (llama.cpp generation measured at
+    // ~31 ms/token = two ticks). Request a 0.5 ms tick for as long as the poller runs.
+    let timer_res = unsafe { crate::nt::ExSetTimerResolution(POLLER_TIMER_RES_100NS, 1) };
+    klog::record(b"PollTmr", u64::from(timer_res), 0, 0, 0);
+    let mut stat_t0_us = unsafe { KeQueryUnbiasedInterruptTime() / 10 };
+    let mut boost_done = false;
+    let mut clk = ClkLogState::default();
     while ctx.poller_stop.load(Ordering::Acquire) == 0 {
         let mut any_pending = false;
         if !ctx.hw_exec.is_null() {
@@ -3290,12 +3627,18 @@ unsafe extern "system" fn hw_completion_poller(start_ctx: Pvoid) {
                         }
                         s += 1;
                     }
-                    if cur != not && cur.wrapping_sub(not) < 0x8000_0000 && all_sibs_done {
-                        let done = if cur.wrapping_sub(sub) < 0x8000_0000 {
-                            sub
-                        } else {
-                            cur
-                        };
+                    // Never report a fence whose submit DDI has not returned yet.
+                    let gpu_done = if cur.wrapping_sub(sub) < 0x8000_0000 {
+                        sub
+                    } else {
+                        cur
+                    };
+                    let done = reportable_fence(ch.node_ordinal, gpu_done, now_us);
+                    if cur != not
+                        && cur.wrapping_sub(not) < 0x8000_0000
+                        && all_sibs_done
+                        && fence_after(done, not)
+                    {
                         if ch
                             .notified_fence
                             .compare_exchange(not, done, Ordering::AcqRel, Ordering::Acquire)
@@ -3305,6 +3648,7 @@ unsafe extern "system" fn hw_completion_poller(start_ctx: Pvoid) {
                                 ch.stall_fence.store(0, Ordering::Release);
                             }
                             let eng = ch.engine_ordinal.load(Ordering::Acquire);
+                            STAT_N_CH.fetch_add(1, Ordering::Relaxed);
                             unsafe { notify_dma_completed_sync(ctx, done, ch.node_ordinal, eng) };
                         }
                     } else {
@@ -3371,7 +3715,9 @@ unsafe extern "system" fn hw_completion_poller(start_ctx: Pvoid) {
             let item = ctx.d3d_q[(head & 63) as usize];
             any_pending = true;
             let poll_now_us = unsafe { KeQueryUnbiasedInterruptTime() / 10 };
-            if poll_now_us.saturating_sub(item.enqueued_us) < 100 {
+            if poll_now_us.saturating_sub(item.enqueued_us) < 100
+                || reportable_fence(item.node_ord, item.fence_id, poll_now_us) != item.fence_id
+            {
                 break;
             }
             let already_aborted = (item.node_ord as usize) < 8 && {
@@ -3399,6 +3745,7 @@ unsafe extern "system" fn hw_completion_poller(start_ctx: Pvoid) {
                     true
                 };
                 if done_now {
+                    STAT_N_D3D.fetch_add(1, Ordering::Relaxed);
                     unsafe {
                         notify_dma_completed_sync(ctx, item.fence_id, item.node_ord, item.eng_ord)
                     };
@@ -3407,6 +3754,25 @@ unsafe extern "system" fn hw_completion_poller(start_ctx: Pvoid) {
             ctx.d3d_q_head
                 .store(head.wrapping_add(1), Ordering::Release);
         }
+        {
+            let flush_now_us = unsafe { KeQueryUnbiasedInterruptTime() / 10 };
+            if unsafe { flush_deferred_completions(ctx, flush_now_us) } {
+                any_pending = true;
+            }
+            if unsafe { flush_pending_preemptions(ctx, flush_now_us) } {
+                any_pending = true;
+            }
+            STAT_POLLS.fetch_add(1, Ordering::Relaxed);
+            let stat_elapsed_us = flush_now_us.saturating_sub(stat_t0_us);
+            if stat_elapsed_us >= 1_000_000 {
+                stat_flush(stat_elapsed_us / 1000);
+                stat_t0_us = flush_now_us;
+            }
+        }
+        if !boost_done {
+            boost_done = unsafe { boost_clocks_once(ctx) };
+        }
+        unsafe { clk_tick(ctx, any_pending, &mut clk) };
         // Low-latency bounded spin (up to 50 us) when work is in flight so D3D12/DirectML
         // avoids 15.6 ms Windows timer-tick quantization; yield cleanly when idle.
         if any_pending {
@@ -3421,6 +3787,7 @@ unsafe extern "system" fn hw_completion_poller(start_ctx: Pvoid) {
             unsafe { KeDelayExecutionThread(0, 0, &interval) };
         }
     }
+    unsafe { crate::nt::ExSetTimerResolution(0, 0) };
     unsafe { PsTerminateSystemThread(0) };
 }
 
@@ -3509,12 +3876,13 @@ unsafe extern "system" fn dxgk_ddi_set_root_page_table(
     // At PASSIVE_LEVEL (outside state_lock): bind Blackwell PD4->PD3->WDDM PD2 into live GSP-RM
     // and ensure this WDDM context owns a scheduled GB202 hardware channel (Node 0 or Node 1).
     if !ctx.hw_exec.is_null() && !ctx.gsp_session.is_null() && arg.segment_offset != 0 {
+        let root_host_pa = root_host_pa_for(ctx, arg.segment_offset, ap);
         let _gsp_guard = GspLockGuard::acquire(&ctx.gsp_lock);
         let hw = unsafe { &mut *ctx.hw_exec };
         let gsp = unsafe { &mut *ctx.gsp_session };
-        if let Some(va_idx) =
-            unsafe { hw.bind_vaspace_live(gsp, &mut ctx.bar0_map, arg.segment_offset, ap) }
-        {
+        if let Some(va_idx) = unsafe {
+            hw.bind_vaspace_live(gsp, &mut ctx.bar0_map, arg.segment_offset, ap, root_host_pa)
+        } {
             if ctx_h != 0 && node_ord < 4 {
                 let _ = unsafe {
                     hw.ensure_channel_live(gsp, &mut ctx.bar0_map, ctx_h, node_ord, va_idx)
@@ -3904,9 +4272,26 @@ unsafe extern "system" fn dxgk_ddi_build_paging_buffer(
                     }
                     i += 1;
                 }
+                if upd.page_table_level == 0 {
+                    // Shadow paging-process PTEs so VIRTUAL_FILL can find the VRAM behind them.
+                    let _ = unsafe {
+                        crate::paging_fill::note_leaf_update(
+                            upd.h_process as usize,
+                            upd.first_pte_virtual_address,
+                            upd.p_page_table_entries,
+                            count,
+                            repeat,
+                        )
+                    };
+                }
                 if upd.page_table_level == 3 && !ctx.hw_exec.is_null() {
-                    let pd2_pa = unsafe { MmGetPhysicalAddress(pt_cpu.cast()) };
-                    unsafe { (*ctx.hw_exec).patch_wddm_pd2(pd2_pa, pt_cpu) };
+                    // The root may live in host memory or in VRAM (seen through BAR1). Key the
+                    // address space by the same GPU-side address `SetRootPageTable` reports: the
+                    // host physical address, or the framebuffer offset (= segment offset, since
+                    // BAR1 runs in physical mode at base 0) for a VRAM root.
+                    let host_pa = unsafe { MmGetPhysicalAddress(pt_cpu.cast()) };
+                    let (key, ap) = root_key_from_host_pa(ctx, host_pa);
+                    unsafe { (*ctx.hw_exec).patch_wddm_pd2(key, host_pa, ap, pt_cpu) };
                 }
                 core::sync::atomic::fence(Ordering::SeqCst);
                 if count > 0 {
@@ -3926,14 +4311,30 @@ unsafe extern "system" fn dxgk_ddi_build_paging_buffer(
             crate::hw_exec::flush_tlb_gb202(&mut ctx.bar0_map);
         }
         9 => {
+            // DXGK_OPERATION_VIRTUAL_FILL: write the pattern into the VRAM behind the paging-process
+            // VA range (see `paging_fill`). Klog "PgFill": a = dest GPU VA, b = size,
+            // c = bytes filled, d = pattern. "PgFillX" (only if anything was skipped):
+            // a = dest VA, b = bytes not mapped in the shadow, c = bytes in system memory.
             let fv = unsafe { &*(arg.payload.as_ptr().cast::<DxgkBuildPagingFillVirtual>()) };
-            let _ = (
-                b"PgFill",
-                fv.destination_virtual_address,
-                fv.fill_size_in_bytes,
-                u64::from(fv.fill_pattern),
-                0,
-            );
+            let r = unsafe {
+                crate::paging_fill::exec_virtual_fill(
+                    ctx.bar1_pa,
+                    ctx.bar1_size,
+                    fv.destination_virtual_address,
+                    fv.fill_size_in_bytes,
+                    fv.fill_pattern,
+                )
+            };
+            crate::paging_fill::note_fill_result(fv.fill_size_in_bytes, &r);
+            if r.unmapped != 0 || r.sysmem != 0 {
+                klog::record(
+                    b"PgFillX",
+                    fv.destination_virtual_address,
+                    r.unmapped,
+                    r.sysmem,
+                    0,
+                );
+            }
         }
         8 => {
             let tv = unsafe {
@@ -3951,13 +4352,18 @@ unsafe extern "system" fn dxgk_ddi_build_paging_buffer(
             );
         }
         _ => {
-            let _ = (
-                b"BuildPg",
-                u64::from(arg.operation),
-                u64::from(arg.dma_size),
-                0,
-                0,
-            );
+            // Any other paging operation is not executed. Klog "BuildPg": a = operation.
+            // DISCARD_CONTENT (2) needs no work and arrives hundreds of times per process, so it
+            // is not logged (it used to push everything else out of the 16 KiB ring).
+            if arg.operation != 2 {
+                klog::record(
+                    b"BuildPg",
+                    u64::from(arg.operation),
+                    u64::from(arg.dma_size),
+                    0,
+                    0,
+                );
+            }
         }
     }
     let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
@@ -3976,6 +4382,7 @@ unsafe extern "system" fn dxgk_ddi_submit_command(
     }
     let ctx = unsafe { &mut *miniport_device_context.cast::<WddmAdapterContext>() };
     let arg = unsafe { &*args };
+    let stat_t0_us = unsafe { KeQueryUnbiasedInterruptTime() / 10 };
     let fence_id = arg.submission_fence_id;
     let node_ord = arg.node_ordinal;
     let eng_ord = arg.engine_ordinal;
@@ -3993,13 +4400,177 @@ unsafe extern "system" fn dxgk_ddi_submit_command(
         let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
         let _ = ctx.wddm_state.submit_command(0, fence_id, false);
     }
-    // Paging buffer work (CPU-virtual page table updates) already completed in BuildPagingBuffer;
-    // notify completion at DIRQL so paging node fences never stall.
+    // Paging buffer work (CPU-virtual page table updates) already completed in BuildPagingBuffer.
+    // Report it after this DDI returns (see `defer_dma_completed`), never from inside it.
     if fence_id != 0 {
-        unsafe { notify_dma_completed_sync(ctx, fence_id, node_ord, eng_ord) };
+        defer_dma_completed(fence_id, node_ord, eng_ord);
+    }
+    stat_ddi_done(stat_t0_us);
+    if fence_id != 0 {
+        mark_submit_returned(node_ord, fence_id);
     }
     NtStatus::SUCCESS.raw()
 }
+
+/// Adapter resets (`DxgkDdiResetFromTimeout`) since the driver loaded, and what the last one did.
+/// Reported by [`log_status_summary`] at the end of every live klog read, so it can never scroll
+/// out of the ring.
+pub static TDR_COUNT: AtomicU32 = AtomicU32::new(0);
+pub static TDR_LAST_HUNG: AtomicU32 = AtomicU32::new(0);
+pub static TDR_LAST_REBUILT: AtomicU32 = AtomicU32::new(0);
+
+/// Status of the startup clock boost, reported by "BoostSum": a = 1 once requested, d = NV status.
+static BOOST_REQUESTED: AtomicU32 = AtomicU32::new(0);
+static BOOST_STATUS: AtomicU32 = AtomicU32::new(0);
+
+/// Requests the highest P-state from GSP-RM until cleared (`request_perf_boost`), once, from the
+/// completion poller (PASSIVE_LEVEL system thread) as soon as GSP-RM is ready. Returns `true`
+/// when done (or when there is no GSP session), `false` to retry on the next iteration.
+///
+/// The boost is never cleared. Measured on RTX 5090 (GSP-RM 620.67.01, USB4 eGPU, llama.cpp
+/// gemma3 4B Q4_K_M): with it, pp512 ~21.9k t/s and tg128 ~181 t/s at ~280 W under load and
+/// ~68 W idle in P0. Variants that were tried and rejected: a timed boost (5 s, renewed) stays
+/// at low clocks (~32 t/s); clearing at idle and boosting again on work never reaches full
+/// clocks again (~35 to 58 t/s); a PFM vPstate request to lower idle power caps GPCCLK at the
+/// 2407 MHz rated boost clock or lower.
+///
+/// Klog "BoostOn": a = NV status, b = 1 if the control reached GSP-RM.
+unsafe fn boost_clocks_once(ctx: &mut WddmAdapterContext) -> bool {
+    if ctx.gsp_session.is_null() {
+        return true;
+    }
+    let Some(_g) = GspLockGuard::acquire_timeout(&ctx.gsp_lock, 200) else {
+        return false;
+    };
+    let gsp = unsafe { &mut *ctx.gsp_session };
+    if !gsp.ready {
+        return false;
+    }
+    let (sent, status) = match gsp.request_perf_boost(
+        &mut ctx.bar0_map,
+        PERF_BOOST_CMD_BOOST_TO_MAX | PERF_BOOST_CUDA,
+        PERF_BOOST_DURATION_INFINITE,
+    ) {
+        Ok(s) => (1u64, s.0),
+        Err(e) => (0u64, e.0),
+    };
+    BOOST_STATUS.store(status, Ordering::Release);
+    BOOST_REQUESTED.store(1, Ordering::Release);
+    klog::record(b"BoostOn", u64::from(status), sent, 0, 0);
+    true
+}
+
+/// Timing of the "Clk" klog line.
+#[derive(Default)]
+struct ClkLogState {
+    /// Last time a sample was logged.
+    last_us: u64,
+    /// Last time the poller saw work in flight.
+    busy_us: u64,
+}
+
+/// Logs the real clocks from the PMU sampler (`clk_sample_latest`): every second while the GPU
+/// is busy and for 10 s after, every 30 s when idle.
+///
+/// Klog "Clk": a = programmed GPC MHz, b = DRAM MHz, c = active GPC MHz,
+/// d = P-state mask (`0x1` = P0 ... `0x100` = P8) << 16 | NVD MHz; a domain the firmware does not
+/// sample reads `0xffff`. "ClkErr": a = NV status of the sample control.
+unsafe fn clk_tick(ctx: &mut WddmAdapterContext, busy: bool, st: &mut ClkLogState) {
+    use nv_win_core::gpu::clk_pmumon::ClkSample;
+    if ctx.gsp_session.is_null() {
+        return;
+    }
+    let now = unsafe { KeQueryUnbiasedInterruptTime() / 10 };
+    if busy {
+        st.busy_us = now;
+    }
+    let active = st.busy_us != 0 && now.saturating_sub(st.busy_us) < 10_000_000;
+    let period = if active { 1_000_000 } else { 30_000_000 };
+    if st.last_us != 0 && now.saturating_sub(st.last_us) < period {
+        return;
+    }
+    let Some(_g) = GspLockGuard::acquire_timeout(&ctx.gsp_lock, 200) else {
+        return;
+    };
+    let gsp = unsafe { &mut *ctx.gsp_session };
+    if !gsp.ready {
+        return;
+    }
+    st.last_us = now;
+    let sample = match gsp.clk_sample_latest(&mut ctx.bar0_map) {
+        Ok(s) => s,
+        Err(e) => {
+            klog::record(b"ClkErr", u64::from(e.0), 0, 0, 0);
+            return;
+        }
+    };
+    let ps = gsp.current_pstate_mask(&mut ctx.bar0_map);
+    let mhz = |khz: u32| u64::from(ClkSample::mhz(khz).unwrap_or(0xffff));
+    klog::record(
+        b"Clk",
+        mhz(sample.gpc_khz),
+        mhz(sample.dram_khz),
+        mhz(sample.active_gpc_khz),
+        (u64::from(ps) << 16) | (mhz(sample.nvd_khz) & 0xffff),
+    );
+}
+
+/// Appends one-line status summaries to the klog (called right before a live read):
+/// "TdrSum": a = resets since load, b = channels stuck at the last reset, c = channels rebuilt.
+/// "FillSum": a = VIRTUAL_FILL requests, b = MiB requested, c = MiB filled, d = MiB skipped.
+/// "BoostSum": a = 1 once the startup clock boost was requested, d = its NV status.
+pub fn log_status_summary() {
+    klog::record(
+        b"TdrSum",
+        u64::from(TDR_COUNT.load(Ordering::Acquire)),
+        u64::from(TDR_LAST_HUNG.load(Ordering::Acquire)),
+        u64::from(TDR_LAST_REBUILT.load(Ordering::Acquire)),
+        0,
+    );
+    let f = crate::paging_fill::fill_totals();
+    klog::record(b"FillSum", f.0, f.1 >> 20, f.2 >> 20, f.3 >> 20);
+    klog::record(
+        b"BoostSum",
+        u64::from(BOOST_REQUESTED.load(Ordering::Acquire)),
+        0,
+        0,
+        u64::from(BOOST_STATUS.load(Ordering::Acquire)),
+    );
+}
+
+/// Maps the CPU physical address of a WDDM root page table to the GPU-side key used for
+/// `HwVaSpace` lookup: `(host_pa, SystemCoherent)` for host memory, or `(fb_offset, Video)` when
+/// `host_pa` falls inside BAR1 (VRAM root; BAR1 is in physical mode at base 0).
+fn root_key_from_host_pa(ctx: &WddmAdapterContext, host_pa: u64) -> (u64, Aperture) {
+    if ctx.bar1_pa != 0 && host_pa >= ctx.bar1_pa && host_pa - ctx.bar1_pa < ctx.bar1_size {
+        (host_pa - ctx.bar1_pa, Aperture::Video)
+    } else {
+        (host_pa, Aperture::SystemCoherent)
+    }
+}
+
+/// Inverse of [`root_key_from_host_pa`]: CPU physical address of a root given its GPU-side
+/// address and aperture.
+fn root_host_pa_for(ctx: &WddmAdapterContext, gpu_pa: u64, ap: Aperture) -> u64 {
+    if ap == Aperture::Video {
+        ctx.bar1_pa.saturating_add(gpu_pa)
+    } else {
+        gpu_pa
+    }
+}
+
+/// Place the two lowest GPU page-table levels (leaf `PT_4K` and dual `PD0`) in the CPU-visible
+/// VRAM segment instead of host memory (see `fill_page_table_level_desc_ex`). On a USB4/TB eGPU
+/// every GMMU TLB miss otherwise reads them across the link. Set to `false` to restore the
+/// previous all-host-memory layout. Klog "PtSeg": a = level, b = segment id reported.
+const LEAF_PAGE_TABLES_IN_VRAM: bool = true;
+
+/// How long `DxgkDdiSubmitCommandVirtual` busy-waits for its own work to finish before
+/// returning. Was 200 us: the DDI then blocked dxgkrnl's submission thread for up to 200 us per
+/// packet, so the GPU idled between back-to-back packets (llama.cpp generation measured at a
+/// rock-steady ~25 ms/token). Completions are reported by `hw_completion_poller` regardless
+/// (see `defer_dma_completed`), so the spin bought nothing but latency.
+const SUBMIT_FAST_SPIN_US: u64 = 0;
 
 unsafe extern "system" fn dxgk_ddi_submit_command_virtual(
     miniport_device_context: Pvoid,
@@ -4010,6 +4581,7 @@ unsafe extern "system" fn dxgk_ddi_submit_command_virtual(
     }
     let ctx = unsafe { &mut *miniport_device_context.cast::<WddmAdapterContext>() };
     let arg = unsafe { &*args };
+    let stat_t0_us = unsafe { KeQueryUnbiasedInterruptTime() / 10 };
     let ch = if arg.h_context.is_null() {
         0
     } else {
@@ -4156,7 +4728,7 @@ unsafe extern "system" fn dxgk_ddi_submit_command_virtual(
                         &gp_entries[..gp_count],
                         fence_id,
                         eng_ord,
-                        200,
+                        SUBMIT_FAST_SPIN_US,
                     )
                 };
             }
@@ -4175,11 +4747,14 @@ unsafe extern "system" fn dxgk_ddi_submit_command_virtual(
         let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
         let _ = ctx.wddm_state.submit_command(ch, fence_id, true);
     }
-    // Fast path: notify completion immediately if hardware already finished within 200 us;
+    // Fast path: hardware already finished within 200 us -> deferred report (poller, ~100 us);
     // otherwise the background completion poller notifies DIRQL as soon as sem_dma advances.
     if completed_now {
-        unsafe { notify_dma_completed_sync(ctx, fence_id, node_ord, eng_ord) };
+        // Reported by `hw_completion_poller` once this DDI has returned.
+        defer_dma_completed(fence_id, node_ord, eng_ord);
     }
+    stat_ddi_done(stat_t0_us);
+    mark_submit_returned(node_ord, fence_id);
     NtStatus::SUCCESS.raw()
 }
 
@@ -4238,16 +4813,32 @@ unsafe extern "system" fn dxgk_ddi_preempt_command(
         u64::from(eng_ord),
         u64::from(arg.flags),
     );
-    let last_done = if (node_ord as usize) < 8 {
-        LAST_NOTIFIED_NODE_FENCE[node_ord as usize].load(Ordering::Acquire)
-    } else {
-        0
-    };
     let st = {
         let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
         ctx.wddm_state.preempt_command(fence)
     };
-    unsafe { notify_dma_preempted_sync(ctx, fence, node_ord, eng_ord, last_done) };
+    // The GPU work already handed to the hardware cannot actually be preempted. Reporting
+    // DMA_PREEMPTED while it is still running makes dxgkrnl drop and resubmit those packets
+    // under new fence IDs; the old fence then completes later and BUGCHECK 0x119 Arg1=1 follows
+    // (reported fence Arg2 below dxgkrnl's queue head Arg3: seen as 0x2/0x3 and 0x33/0x36).
+    // So when work is in flight, `hw_completion_poller` reports the preemption only once every
+    // submitted fence on the node has been reported complete.
+    let node = node_ord as usize;
+    let poller_live = !ctx.hw_exec.is_null() && !ctx.poller_thread.is_null();
+    if node < PREEMPT_PENDING_FENCE.len() && poller_live && node_has_work_in_flight(node) {
+        let now_us = unsafe { KeQueryUnbiasedInterruptTime() / 10 };
+        PREEMPT_PENDING_ENG[node].store(eng_ord, Ordering::Release);
+        PREEMPT_PENDING_US[node].store(now_us, Ordering::Release);
+        PREEMPT_PENDING_FENCE[node].store(fence, Ordering::Release);
+        klog::record(b"PreDefer", u64::from(fence), u64::from(node_ord), 0, 0);
+    } else {
+        let last_done = if node < 8 {
+            LAST_NOTIFIED_NODE_FENCE[node].load(Ordering::Acquire)
+        } else {
+            0
+        };
+        unsafe { notify_dma_preempted_sync(ctx, fence, node_ord, eng_ord, last_done) };
+    }
     NtStatus::from_nv_status(st).raw()
 }
 
@@ -4543,7 +5134,8 @@ unsafe extern "system" fn dxgk_ddi_escape(
             }
         }
     }
-    let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
+    // No `state_lock` here: escapes run at PASSIVE_LEVEL and GSP RPCs must not be issued at
+    // DISPATCH_LEVEL. `gsp_lock` alone serializes `gsp_session` and `rm_server`.
     let (esc_id, esc_sub) = if buf.len() >= 0x30 {
         // NvlEscapeHeader: +0x00 sig, +0x04 ver, +0x08 size, +0x0c client_sig, +0x10 escape_id
         let eid = u32::from_le_bytes(buf[0x10..0x14].try_into().unwrap());
@@ -4561,7 +5153,10 @@ unsafe extern "system" fn dxgk_ddi_escape(
         (0, 0)
     };
     let res = {
-        let _gsp_guard = GspLockGuard::acquire(&ctx.gsp_lock);
+        let Some(_gsp_guard) = GspLockGuard::acquire_timeout(&ctx.gsp_lock, 5_000_000) else {
+            klog::record(b"GspLkBsy", u64::from(esc_id), u64::from(esc_sub), 0, 0);
+            return STATUS_DEVICE_BUSY;
+        };
         if !ctx.gsp_session.is_null() {
             let gsp = unsafe { &mut *ctx.gsp_session };
             unsafe {
@@ -4631,7 +5226,20 @@ unsafe extern "system" fn dxgk_ddi_reset_from_timeout(
         return NtStatus::INVALID_PARAMETER.raw();
     }
     let ctx = unsafe { &mut *miniport_device_context.cast::<WddmAdapterContext>() };
-    klog::record(b"TdrRst", 0, 0, 0, 0);
+    reset_pending_preemptions();
+    // Find the contexts whose work is really stuck on the GPU before the loop below overwrites
+    // their completion semaphores.
+    let mut hung = [(0u32, 0u32, 0usize); crate::hw_exec::MAX_HW_CHANNELS];
+    let n_hung = if ctx.hw_exec.is_null() {
+        0
+    } else {
+        unsafe { (*ctx.hw_exec).collect_hung_channels(&mut hung) }
+    };
+    // Klog "TdrRst": a = number of channels with work stuck on the GPU.
+    klog::record(b"TdrRst", n_hung as u64, 0, 0, 0);
+    TDR_COUNT.fetch_add(1, Ordering::AcqRel);
+    TDR_LAST_HUNG.store(n_hung as u32, Ordering::Release);
+    TDR_LAST_REBUILT.store(0, Ordering::Release);
     if !ctx.hw_exec.is_null() {
         let hw = unsafe { &*ctx.hw_exec };
         for ch in hw.channels.iter() {
@@ -4647,6 +5255,34 @@ unsafe extern "system" fn dxgk_ddi_reset_from_timeout(
                 unsafe { notify_dma_completed_sync(ctx, sub, ch.node_ordinal, eng) };
             }
         }
+    }
+    // Reporting the fences done is not enough: the GPU would keep running (or stay stuck on) the
+    // hung work, so the next submission to that context hangs again or the system freezes.
+    // Tear the stuck channels down in GSP-RM and give their contexts fresh ones.
+    // DxgkDdiResetFromTimeout runs at PASSIVE_LEVEL, which GSP RPCs require; check anyway.
+    if n_hung > 0
+        && !ctx.hw_exec.is_null()
+        && !ctx.gsp_session.is_null()
+        && unsafe { crate::nt::KeGetCurrentIrql() } == 0
+    {
+        let _gsp_guard = GspLockGuard::acquire(&ctx.gsp_lock);
+        let hw = unsafe { &mut *ctx.hw_exec };
+        let gsp = unsafe { &mut *ctx.gsp_session };
+        for &(ctx_h, node, va_idx) in &hung[..n_hung] {
+            let ok = unsafe { hw.rebuild_channel(gsp, &mut ctx.bar0_map, ctx_h, node, va_idx) };
+            if ok {
+                TDR_LAST_REBUILT.fetch_add(1, Ordering::AcqRel);
+            }
+            // Klog "TdrRebld": a = context, b = node, c = 1 if a fresh channel is ready.
+            klog::record(
+                b"TdrRebld",
+                u64::from(ctx_h),
+                u64::from(node),
+                u64::from(ok),
+                va_idx as u64,
+            );
+        }
+        gsp.drain_events_to_klog(&mut ctx.bar0_map);
     }
     let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
     NtStatus::from_nv_status(ctx.wddm_state.reset_from_timeout()).raw()
