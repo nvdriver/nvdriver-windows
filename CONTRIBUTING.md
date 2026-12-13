@@ -31,6 +31,16 @@ powershell -NoProfile -ExecutionPolicy Bypass -File tools\validate_all.ps1
 
 This runs all 6 mandatory gates: `cargo fmt --check` (workspace + `kernel-wddm`), `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`, pure-Rust `nvdriver_wddm.sys` build (`tools/build_sys.ps1`), PE32+ kernel hygiene audit (`tools/check_kernel_module.py`), and PE gate self-tests (see [docs/OFFLINE_TESTING.md](docs/OFFLINE_TESTING.md)).
 
+### Building a test-signed package without Administrator
+
+To build, validate, package and test-sign in one step from a normal (non-elevated) PowerShell:
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File tools\build_driver.ps1
+```
+
+This runs `tools\validate_all.ps1` and then `tools\package_driver.ps1 -StageHostUmdData -Sign -CertStore CurrentUser`. The test certificate (`CN=nvdriver-windows Local Test Signing`, shared with `tools\test_sign.ps1`) is created in `Cert:\CurrentUser\My` on first use (no Administrator needed) and exported to `target\package\nvdriver_wddm_test.cer`. Options: `-SkipChecks` (only the `.sys` build and the kernel hygiene gate, for quick local rebuilds), `-SkipValidate`, `-SkipSign`, and `-UseMachineStore` (sign with an existing certificate in `Cert:\LocalMachine\My`). Installing the package still needs Administrator: run `tools\install_driver.ps1` from an elevated PowerShell; it imports the exported certificate.
+
 ## Hardware Testing Safety & Common VM Setup Gotchas
 
 - **Always prefer a disposable VFIO Windows VM** (QEMU/KVM on Linux host or Hyper-V DDA) with a fallback virtual display (e.g., VirtIO GPU DOD), test-signing, and KDNET WinDbg enabled rather than bare metal (see [docs/GPU_BRINGUP_GUIDE.md](docs/GPU_BRINGUP_GUIDE.md)).

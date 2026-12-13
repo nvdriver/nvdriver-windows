@@ -15,8 +15,18 @@ param(
     [string]$OutDir = "",
     [switch]$Sign,
     [switch]$StageHostUmdData,
-    [string]$CertSubject = "CN=nvdriver-windows Test Signing"
+    [string]$CertSubject = "CN=nvdriver-windows Test Signing",
+    # Certificate store used by -Sign. LocalMachine (default) needs Administrator the first time,
+    # to create the certificate. CurrentUser works without Administrator; use it from a normal,
+    # non-elevated PowerShell (see tools\build_driver.ps1). Unless -CertSubject is given,
+    # CurrentUser uses the subject of tools\test_sign.ps1 ("CN=nvdriver-windows Local Test
+    # Signing"), so the two stores never hold different certificates with the same name.
+    [ValidateSet("LocalMachine", "CurrentUser")]
+    [string]$CertStore = "LocalMachine"
 )
+if ($CertStore -eq "CurrentUser" -and -not $PSBoundParameters.ContainsKey("CertSubject")) {
+    $CertSubject = "CN=nvdriver-windows Local Test Signing"
+}
 
 $ErrorActionPreference = "Stop"
 $RepoRoot = Split-Path -Parent $PSScriptRoot
@@ -163,8 +173,9 @@ if ($Sign) {
     if (-not $SignTool) {
         throw "signtool.exe not found under Windows Kits."
     }
-    $StorePath = "Cert:\LocalMachine\My"
-    $SignStoreArg = "/sm"
+    $StorePath = "Cert:\$CertStore\My"
+    $SignStoreArg = @()
+    if ($CertStore -eq "LocalMachine") { $SignStoreArg = @("/sm") }
     $Cert = Get-ChildItem $StorePath -ErrorAction SilentlyContinue | Where-Object { $_.Subject -eq $CertSubject } | Select-Object -First 1
     if (-not $Cert) {
         Write-Host "Creating self-signed test certificate ($CertSubject) in $StorePath"
@@ -177,7 +188,7 @@ if ($Sign) {
     if (Test-Path $CatPath) { $Targets += $CatPath }
     foreach ($t in $Targets) {
         Write-Host "Test-signing $t"
-        & $SignTool sign /v /fd SHA256 $SignStoreArg /s My /sha1 $Cert.Thumbprint $t
+        & $SignTool sign /v /fd SHA256 @SignStoreArg /s My /sha1 $Cert.Thumbprint $t
         if ($LASTEXITCODE -ne 0) { throw "signtool failed on $t ($LASTEXITCODE)" }
     }
 }

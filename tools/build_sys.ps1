@@ -13,6 +13,9 @@ New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
 
 # Windows x64 kernel ABI requires .pdata unwind tables and baseline SSE2,
 # while forbidding extended AVX/FMA state (which would require KeSaveExtendedProcessorState).
+# The previous RUSTFLAGS are restored afterwards: when this script is run directly in a session,
+# later cargo commands there (for example `cargo test`) are then not built with these kernel flags.
+$PrevRustFlags = $env:RUSTFLAGS
 $env:RUSTFLAGS = "-C target-feature=-avx,-avx2,-fma -C link-arg=/DEBUG:NONE"
 
 Push-Location $KmdDir
@@ -23,6 +26,11 @@ try {
     }
 } finally {
     Pop-Location
+    if ($null -eq $PrevRustFlags) {
+        Remove-Item Env:RUSTFLAGS -ErrorAction SilentlyContinue
+    } else {
+        $env:RUSTFLAGS = $PrevRustFlags
+    }
 }
 
 $BuiltDll = Join-Path $KmdDir "target\release\nvdriver_wddm.dll"
