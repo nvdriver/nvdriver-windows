@@ -146,8 +146,15 @@ const NV_MEMORY_CACHED: u32 = 0;
 /// Per-WDDM-process hardware VASpace wrapping WDDM's 47-bit `PD2` under `PD4[0] -> PD3[0]`.
 pub struct HwVaSpace {
     pub in_use: bool,
+    /// GPU-side address of WDDM's root `PD2`, as encoded in `PD3[0]`: a host physical address
+    /// when `root_ap` is system memory, a framebuffer offset when `root_ap` is `Video`. Also the
+    /// lookup key for this address space.
     pub root_pd2_pa: u64,
     pub root_ap: Aperture,
+    /// CPU physical address of the same root `PD2` page, for `MmMapIoSpaceEx`: equal to
+    /// `root_pd2_pa` for system memory, `BAR1 base + offset` for a root in VRAM. Never map
+    /// `root_pd2_pa` directly: for a VRAM root it is not a host address.
+    pub root_host_pa: u64,
     pub gsp_vaspace_handle: u32,
     pub pd_bound: bool,
     pub pd4_dma: Option<DmaAllocation>,
@@ -393,6 +400,7 @@ impl HwExecManager {
         va.in_use = true;
         va.root_pd2_pa = root_pd2_pa;
         va.root_ap = Aperture::SystemCoherent;
+        va.root_host_pa = root_pd2_pa;
         va.gsp_vaspace_handle = 0;
         va.pd_bound = false;
         va.pd4_dma = Some(pd4);
@@ -406,13 +414,21 @@ impl HwExecManager {
 
     /// Patches `PD2[3]` inside WDDM's CPU-mapped root `PD2` page to point to our KMD subtree.
     #[inline(never)]
-    pub unsafe fn patch_wddm_pd2(&mut self, pd2_pa: u64, pd2_cpu: *mut u8) {
+    pub unsafe fn patch_wddm_pd2(
+        &mut self,
+        pd2_pa: u64,
+        pd2_host_pa: u64,
+        pd2_ap: Aperture,
+        pd2_cpu: *mut u8,
+    ) {
         if pd2_pa == 0 || pd2_cpu.is_null() {
             return;
         }
         let Some(idx) = (unsafe { self.get_or_create_vaspace(pd2_pa) }) else {
             return;
         };
+        self.vaspaces[idx].root_ap = pd2_ap;
+        self.vaspaces[idx].root_host_pa = pd2_host_pa;
         if let Some(ref kmd_pd1) = self.vaspaces[idx].kmd_pd1_dma {
             if let Ok(pde) = encode_pde_v3(kmd_pd1.phys_addr(), Aperture::SystemCoherent, false) {
                 unsafe {
@@ -1198,6 +1214,7 @@ impl HwExecManager {
         bar0: &mut MappedBar0,
         root_pd2_pa: u64,
         root_ap: Aperture,
+        root_host_pa: u64,
     ) -> Option<usize> {
         if !gsp.ready {
             return None;
@@ -1249,6 +1266,7 @@ impl HwExecManager {
             }
         }
         self.vaspaces[idx].root_ap = root_ap;
+        self.vaspaces[idx].root_host_pa = root_host_pa;
 
         let client = gsp.static_info.internal_client;
         let device = gsp.static_info.internal_device;
@@ -1371,7 +1389,7 @@ impl HwExecManager {
         self.map_kmd_pages(va_idx, gpfifo_va, gpfifo_dma.phys_addr(), 16);
         self.map_kmd_pages(va_idx, fence_pb_va, fence_pb_dma.phys_addr(), 1);
         self.map_kmd_pages(va_idx, sem_va, sem_dma.phys_addr(), 1);
-        let rpd2 = self.vaspaces[va_idx].root_pd2_pa;
+        let rpd2 = self.vaspaces[va_idx].root_host_pa;
         if rpd2 != 0 {
             if let Some(ref kmd_pd1) = self.vaspaces[va_idx].kmd_pd1_dma {
                 if let Ok(pde) = encode_pde_v3(kmd_pd1.phys_addr(), Aperture::SystemCoherent, false)
@@ -1791,6 +1809,67 @@ impl HwExecManager {
     }
 
     /// Finds the active `HwChannel` index for `context_handle`.
+    /// Lists channels (primary or GR0 sibling) whose GPU-written completion semaphore is behind
+    /// the last fence submitted to them: the work that is actually stuck on the GPU at TDR time.
+    /// Fills `out` with `(context_handle, node_ordinal, vaspace_idx)` and returns how many.
+    /// Must be called before anything overwrites the semaphores.
+    pub fn collect_hung_channels(&self, out: &mut [(u32, u32, usize)]) -> usize {
+        let lags = |sub: u32, sem_va: u64| -> bool {
+            if sub == 0 || sem_va == 0 {
+                return false;
+            }
+            let done = unsafe { ptr::read_volatile(sem_va as *const u32) };
+            (sub.wrapping_sub(done) as i32) > 0
+        };
+        let mut n = 0usize;
+        for ch in &self.channels {
+            if n >= out.len() {
+                break;
+            }
+            if !ch.in_use || !ch.ready {
+                continue;
+            }
+            let mut hung = lags(
+                ch.submitted_fence.load(Ordering::Acquire),
+                ch.sem_cpu_va.load(Ordering::Acquire),
+            );
+            for sib in &ch.siblings {
+                hung |= lags(
+                    sib.submitted_fence.load(Ordering::Acquire),
+                    sib.sem_cpu_va.load(Ordering::Acquire),
+                );
+            }
+            if hung {
+                out[n] = (ch.context_handle, ch.node_ordinal, ch.vaspace_idx);
+                n += 1;
+            }
+        }
+        n
+    }
+
+    /// Real recovery for one hung context: stop, evict and free its GSP-RM channel(s) (the same
+    /// teardown as `DxgkDdiDestroyContext`: disable -> preempt/idle -> evict GR context -> free,
+    /// mirroring the Linux driver's RC order), then build a fresh channel for the same WDDM
+    /// context in the same address space so the context can keep submitting after the reset.
+    /// Returns whether a new channel is ready.
+    ///
+    /// # Safety
+    ///
+    /// Must run at PASSIVE_LEVEL with the GSP lock held; `bar0` must map the live adapter, and
+    /// `context_handle` / `va_idx` must name a context and address space of this executor.
+    pub unsafe fn rebuild_channel(
+        &mut self,
+        gsp: &mut GspRuntimeSession,
+        bar0: &mut MappedBar0,
+        context_handle: u32,
+        node_ordinal: u32,
+        va_idx: usize,
+    ) -> bool {
+        unsafe { self.destroy_channel(Some(&mut *gsp), bar0, context_handle) };
+        unsafe { self.ensure_channel_live(gsp, bar0, context_handle, node_ordinal, va_idx) }
+            .is_some()
+    }
+
     pub fn find_channel(&self, context_handle: u32) -> Option<usize> {
         for i in 0..MAX_HW_CHANNELS {
             if self.channels[i].in_use
@@ -2419,7 +2498,7 @@ impl HwExecManager {
                 _ => None,
             }
         };
-        let pd2_pa = self.vaspaces[va_i].root_pd2_pa;
+        let pd2_pa = self.vaspaces[va_i].root_host_pa;
         if pd2_pa == 0 {
             return None;
         }

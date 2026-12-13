@@ -17,6 +17,7 @@ use core::ptr;
 use nv_win_abi::wddm::PciResourceBar;
 use nv_win_abi::NvStatus;
 use nv_win_core::gpu::chip_arch::ArchFamily;
+use nv_win_core::gpu::clk_pmumon::{self, ClkSample};
 use nv_win_core::gpu::fsp::{self, COT_PACKET_BYTES, FRTS_BYTES};
 use nv_win_core::gpu::ga10x_gsp::{
     align_up, parse_riscv_bootloader, write_libos3_rmargs_r620_full, LibosR620InitArgs, Queues,
@@ -41,6 +42,13 @@ use nv_win_core::gpu::gsp_rpc::{
 use nv_win_core::gpu::gsp_sequencer::{self, SequencerHost, REG_SAVE_AREA_LEN};
 use nv_win_core::gpu::{MmioAccess, ProbedIdentity};
 use nv_win_core::rmapi::{dispatch_escape_with_gsp, RmServer};
+
+/// `NV2080_CTRL_PERF_BOOST_FLAGS_CMD_BOOST_TO_MAX` (flags bits 1:0).
+pub const PERF_BOOST_CMD_BOOST_TO_MAX: u8 = 0x02;
+/// `NV2080_CTRL_PERF_BOOST_FLAGS_CUDA_YES` (flags bit 4).
+pub const PERF_BOOST_CUDA: u8 = 0x10;
+/// Boost duration meaning "until cleared".
+pub const PERF_BOOST_DURATION_INFINITE: u32 = u32::MAX;
 
 /// Per-queue shared memory size (`256 KiB` = 1 header page + 63 ring pages of 4 KiB).
 const GSP_QUEUE_BYTES: u64 = 0x4_0000;
@@ -2142,6 +2150,68 @@ impl GspRuntimeSession {
                 Some(deci_c)
             }
             _ => None,
+        }
+    }
+
+    /// `NV2080_CTRL_CMD_INTERNAL_PERF_BOOST_SET_2X` (`0x2080_0a9a`): asks GSP-RM to hold the
+    /// clocks at the highest P-state.
+    ///
+    /// GSP-RM owns DVFS. On Linux the kernel RM turns `NV2080_CTRL_CMD_PERF_BOOST` (sent by libcuda
+    /// at context creation) into this internal control (open-gpu-kernel-modules 620.85.02
+    /// `kern_perf_boost.c`); this driver never sent it, so the board stayed at low clocks under
+    /// CUDA load (measured: ~103 GB/s device copy instead of ~1.5 TB/s).
+    ///
+    /// Params `NV2080_CTRL_INTERNAL_PERF_BOOST_SET_PARAMS_2X` (8 B): `flags` at +0x0
+    /// ([`PERF_BOOST_CMD_BOOST_TO_MAX`], [`PERF_BOOST_CUDA`]), `duration` in seconds at +0x4
+    /// ([`PERF_BOOST_DURATION_INFINITE`] = until cleared).
+    #[inline(never)]
+    pub fn request_perf_boost(
+        &mut self,
+        bar0: &mut MappedBar0,
+        flags: u8,
+        duration_s: u32,
+    ) -> Result<NvStatus, NvStatus> {
+        const INTERNAL_PERF_BOOST_SET_2X: u32 = 0x2080_0a9a;
+        let mut params = [0u8; 8];
+        params[0] = flags;
+        params[4..8].copy_from_slice(&duration_s.to_le_bytes());
+        self.forward_rm_control_live(bar0, INTERNAL_PERF_BOOST_SET_2X, &mut params)
+    }
+
+    /// Latest PMU clock sample (`NV2080_CTRL_CMD_CLK_PMUMON_CLK_DOMAINS_GET_SAMPLES`, see
+    /// [`clk_pmumon`]). The 6 KB parameter block comes from non-paged pool, not the kernel stack.
+    /// Returns `INVALID_DATA` when the firmware answered without a sample.
+    #[inline(never)]
+    pub fn clk_sample_latest(&mut self, bar0: &mut MappedBar0) -> Result<ClkSample, NvStatus> {
+        let raw = unsafe {
+            ExAllocatePool2(POOL_FLAG_NON_PAGED, clk_pmumon::PARAMS_SIZE, NVWIN_POOL_TAG)
+        };
+        if raw.is_null() {
+            return Err(NvStatus::INSUFFICIENT_RESOURCES);
+        }
+        let p =
+            unsafe { core::slice::from_raw_parts_mut(raw.cast::<u8>(), clk_pmumon::PARAMS_SIZE) };
+        clk_pmumon::init_latest_request(p);
+        let st = match self.forward_rm_control_live(bar0, clk_pmumon::CMD_GET_SAMPLES, p) {
+            Ok(s) | Err(s) => s,
+        };
+        let out = if st != NvStatus::OK {
+            Err(st)
+        } else {
+            clk_pmumon::latest_sample(p).ok_or(NvStatus::INVALID_DATA)
+        };
+        unsafe { ExFreePoolWithTag(raw, NVWIN_POOL_TAG) };
+        out
+    }
+
+    /// `NV2080_CTRL_CMD_PERF_GET_CURRENT_PSTATE` (`0x2080_2068`): the current P-state as a bit
+    /// mask (`0x1` = P0, `0x2` = P1, ... `0x100` = P8), or 0 on failure.
+    pub fn current_pstate_mask(&mut self, bar0: &mut MappedBar0) -> u32 {
+        const PERF_GET_CURRENT_PSTATE: u32 = 0x2080_2068;
+        let mut p = [0u8; 4];
+        match self.forward_rm_control_live(bar0, PERF_GET_CURRENT_PSTATE, &mut p) {
+            Ok(NvStatus::OK) => u32::from_le_bytes(p),
+            _ => 0,
         }
     }
 

@@ -3,6 +3,7 @@ EXPORTS
     DbgPrintEx
     ExAllocatePool2
     ExFreePoolWithTag
+    ExSetTimerResolution
     IoBuildDeviceIoControlRequest
     IoCreateDevice
     IoCreateSymbolicLink

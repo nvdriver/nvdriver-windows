@@ -330,7 +330,7 @@ unsafe fn handle_admin_rm_control_nvos54(
     let rm_st = if !ctx_ptr.is_null() {
         let ctx = unsafe { &mut *ctx_ptr };
         let identity = ctx.adapter.identity;
-        let _state_guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
+        // PASSIVE_LEVEL only: GSP RPCs must not run under `state_lock` (DISPATCH_LEVEL).
         let _gsp_guard = crate::dxgk::GspLockGuard::acquire(&ctx.gsp_lock);
         if !bus_v2_raw.is_null() && !ctx.gsp_session.is_null() {
             let vslice =
@@ -539,6 +539,7 @@ unsafe fn handle_admin_device_control(irp: *mut Irp) -> NtStatusRaw {
             return unsafe { complete_irp(irp, NtStatus::INVALID_PARAMETER, 0) };
         }
         let out = unsafe { core::slice::from_raw_parts_mut(sys_buf.cast::<u8>(), out_len) };
+        crate::dxgk::log_status_summary();
         let written = klog::read_into(out);
         return unsafe { complete_irp(irp, NtStatus::SUCCESS, written) };
     }
@@ -578,7 +579,7 @@ unsafe fn handle_admin_device_control(irp: *mut Irp) -> NtStatusRaw {
     } else if !ctx_ptr.is_null() {
         let ctx = unsafe { &mut *ctx_ptr };
         let identity = ctx.adapter.identity;
-        let _state_guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
+        // PASSIVE_LEVEL only: GSP RPCs must not run under `state_lock` (DISPATCH_LEVEL).
         let _gsp_guard = crate::dxgk::GspLockGuard::acquire(&ctx.gsp_lock);
         if ioctl == IOCTL_NV_ADMIN_ENUM_ADAPTERS {
             ctx.rm_server.dispatch_admin_enum_adapters(buf)
