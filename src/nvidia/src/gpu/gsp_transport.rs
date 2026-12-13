@@ -757,6 +757,7 @@ mod tests {
                             internal_subdevice: 0x0002_0001,
                             sm_count: 170,
                             gpu_name: name,
+                            ..Default::default()
                         };
                         let mut wire = [0u8; GSP_STATIC_CONFIG_INFO_BYTES];
                         info.encode(&mut wire).unwrap();

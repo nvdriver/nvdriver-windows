@@ -990,6 +990,19 @@ impl GspSystemInfo {
 /// Core `GspStaticConfigInfo` subset returned by `GET_GSP_STATIC_INFO` (`0x41`).
 pub const GSP_STATIC_CONFIG_INFO_BYTES: usize = 0x80;
 
+/// Frame-buffer regions kept from the GSP_INIT response (`NV2080_CTRL_FB_GET_FB_REGION_INFO`
+/// allows 16).
+pub const MAX_FB_REGIONS: usize = 16;
+
+/// One frame-buffer region as GSP-RM reports it (R620 GSP_INIT TLV: count in tag `0x0010`, then per
+/// region tag `0x1011` = base, limit (inclusive), reserved bytes, followed by tag `0x0011` flags).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FbRegion {
+    pub base: u64,
+    pub limit: u64,
+    pub reserved: u64,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct GspStaticConfigInfo {
     pub fb_length: u64,
@@ -1001,6 +1014,9 @@ pub struct GspStaticConfigInfo {
     pub internal_subdevice: u32,
     pub sm_count: u32,
     pub gpu_name: [u8; 64],
+    /// Frame-buffer regions (R620 GSP_INIT only); `fb_region_count` of them are valid.
+    pub fb_regions: [FbRegion; MAX_FB_REGIONS],
+    pub fb_region_count: u32,
 }
 
 impl Default for GspStaticConfigInfo {
@@ -1015,6 +1031,8 @@ impl Default for GspStaticConfigInfo {
             internal_subdevice: 0,
             sm_count: 0,
             gpu_name: [0u8; 64],
+            fb_regions: [FbRegion::default(); MAX_FB_REGIONS],
+            fb_region_count: 0,
         }
     }
 }
@@ -1053,6 +1071,7 @@ impl GspStaticConfigInfo {
             internal_subdevice: rd_u32(bytes, 0x28),
             sm_count: rd_u32(bytes, 0x2c),
             gpu_name,
+            ..Self::default()
         })
     }
 
@@ -1097,6 +1116,23 @@ impl GspStaticConfigInfo {
                         }
                     }
                     wi += extra_words;
+                }
+                2 if tag == 0x1011 && hi32 >= 3 => {
+                    // One frame-buffer region: base, limit (inclusive), reserved bytes.
+                    let count = hi32 as usize;
+                    if wi + count > word_count {
+                        return Err(Error::BadLength);
+                    }
+                    let n = out.fb_region_count as usize;
+                    if n < MAX_FB_REGIONS {
+                        out.fb_regions[n] = FbRegion {
+                            base: rd_u64(bytes, wi * 8),
+                            limit: rd_u64(bytes, wi * 8 + 8),
+                            reserved: rd_u64(bytes, wi * 8 + 16),
+                        };
+                        out.fb_region_count += 1;
+                    }
+                    wi += count;
                 }
                 2 => {
                     // `hi32` contiguous u64 tags (`tag + i`).
@@ -1561,6 +1597,50 @@ mod tests {
         assert_eq!(info.internal_client, 0xc1d0_0001);
         assert_eq!(info.internal_device, 0xc1d0_0002);
         assert_eq!(info.internal_subdevice, 0xc1d0_0003);
+        assert_eq!(info.fb_region_count, 0);
+
+        // Frame-buffer regions: the tail of the GSP_INIT response from GSP-RM 620.67.01 on an RTX
+        // 5090 (count tag 0x0010, then per region tag 0x1011 base/limit/reserved and tag 0x0011
+        // flags).
+        let region_words: [u64; 19] = [
+            0x0000_0004_0000_0010,
+            0x0000_0003_2000_1011,
+            0x0,
+            0x7_ecd4_ffff,
+            0x0,
+            0x0000_0003_1000_0011,
+            0x0000_0003_0000_0010,
+            0x0,
+            0x0000_0003_2000_1011,
+            0x7_ecd5_0000,
+            0x7_efd6_ffff,
+            0x302_0000,
+            0x0000_0003_1000_0011,
+            0x0000_0003_0000_0010,
+            0x5,
+            0x0000_0003_2000_1011,
+            0x7_efdd_0000,
+            0x7_f5ef_ffff,
+            0x613_0000,
+        ];
+        let mut region_bytes = [0u8; 19 * 8];
+        for (i, w) in region_words.iter().enumerate() {
+            region_bytes[i * 8..i * 8 + 8].copy_from_slice(&w.to_le_bytes());
+        }
+        let info = GspStaticConfigInfo::decode_r620_gsp_init_tlv(&region_bytes).unwrap();
+        assert_eq!(info.fb_region_count, 3);
+        assert_eq!(
+            info.fb_regions[0],
+            FbRegion {
+                base: 0,
+                limit: 0x7_ecd4_ffff,
+                reserved: 0
+            }
+        );
+        assert_eq!(info.fb_regions[1].reserved, 0x302_0000);
+        assert_eq!(info.fb_regions[2].base, 0x7_efdd_0000);
+        // fb_length (tag 0x1010) is not touched by the region tags.
+        assert_eq!(info.fb_length, 0);
 
         // Doorbell register offsets
         assert_eq!(cmdq_head_reg(0), Some(0x0011_0c00));
