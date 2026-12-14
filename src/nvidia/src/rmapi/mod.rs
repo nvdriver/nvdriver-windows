@@ -3557,4 +3557,46 @@ mod tests {
             0x0000_7ff0_1234_5678
         );
     }
+
+    #[test]
+    fn gr_gpc_tpc_counts_stay_on_the_captured_gb202() {
+        let boot42 = (0xa << 16) | (0x1 << 12);
+        let mk = |family: ArchFamily| ProbedIdentity {
+            boot0: 0,
+            boot42,
+            boot_id: BootId::decode(0, boot42),
+            arch_family: family,
+            gsp_abi: GspAbiVersion::R620,
+            gsp_firmware: None,
+        };
+        let gr = |id: Option<ProbedIdentity>, idx: u32| {
+            let mut entries = [0u8; 8];
+            entries[0..4].copy_from_slice(&idx.to_le_bytes());
+            fill_gr_info_entries(id, &mut entries);
+            u32::from_le_bytes(entries[4..8].try_into().unwrap())
+        };
+        for idx in [0x0cu32, 0x10] {
+            assert_eq!(gr(None, idx), 12, "{idx:#x}");
+            assert_eq!(gr(Some(mk(ArchFamily::Blackwell2)), idx), 12, "{idx:#x}");
+        }
+        assert_eq!(gr(None, 0x0d), 8);
+        assert_eq!(gr(Some(mk(ArchFamily::Blackwell2)), 0x0d), 8);
+        assert_eq!(gr(Some(mk(ArchFamily::Ampere)), 0x00), 82);
+        assert_eq!(gr(Some(mk(ArchFamily::Turing)), 0x0e), 32);
+        for family in [
+            ArchFamily::Ada,
+            ArchFamily::Ampere,
+            ArchFamily::Turing,
+            ArchFamily::Pascal,
+            ArchFamily::Maxwell2,
+            ArchFamily::Volta,
+            ArchFamily::Hopper,
+            ArchFamily::Blackwell1,
+            ArchFamily::Rubin,
+        ] {
+            assert_eq!(gr(Some(mk(family)), 0x0c), 0, "{family:?}");
+            assert_eq!(gr(Some(mk(family)), 0x0d), 0, "{family:?}");
+            assert_eq!(gr(Some(mk(family)), 0x10), 0, "{family:?}");
+        }
+    }
 }
