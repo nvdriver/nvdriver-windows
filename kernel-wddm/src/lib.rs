@@ -13,6 +13,7 @@ mod intrinsics;
 pub mod klog;
 pub mod nt;
 pub mod pci;
+pub mod promo;
 pub mod sync;
 
 use core::panic::PanicInfo;
