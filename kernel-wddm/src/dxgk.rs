@@ -2871,10 +2871,10 @@ unsafe extern "system" fn dxgk_ddi_create_allocation(
         //                 while CUDA / 0x40 uses ExistingSysMem (pSystemMem!=NULL).
         let sysmem_only = seg_pref == 2 || (seg_pref & 0x40) != 0;
         let existing_sysmem = !is_nvdx && sysmem_only;
-        // VRAM allocations of 64 KiB or more: 64 KiB aligned and sized, so that VidMm maps them
-        // with 64 KiB pages (it uses them only when alignment and size are multiples of 64 KiB).
-        let alloc_align = wddm_allocation_alignment(alloc_size, !sysmem_only);
-        let alloc_size = (alloc_size + alloc_align - 1) & !(alloc_align - 1);
+        // VRAM allocations: 64 KiB aligned and sized from 64 KiB, so that VidMm maps them with
+        // 64 KiB pages, and 2 MiB aligned from 2 MiB, so that whole 2 MiB blocks can be promoted.
+        let (alloc_align, granule) = wddm_allocation_alignment(alloc_size, !sysmem_only);
+        let alloc_size = (alloc_size + granule - 1) & !(granule - 1);
         let handle = {
             let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
             match ctx.wddm_state.create_allocation(&WddmAllocationDesc {
@@ -3488,7 +3488,26 @@ unsafe fn start_hw_completion_poller(ctx: &mut WddmAdapterContext) {
     }
 }
 
+/// Host physical address of a page table VidMm placed at GPU address `addr` (VRAM through BAR1,
+/// which runs in physical mode at base 0; system memory as is).
+fn table_host_pa(ctx: &WddmAdapterContext, addr: u64, video: bool) -> Option<u64> {
+    if !video {
+        return Some(addr);
+    }
+    (ctx.bar1_pa != 0 && addr < ctx.bar1_size).then(|| ctx.bar1_pa + addr)
+}
+
+/// Inverse of [`table_host_pa`]: GPU address of a page table and whether it is in VRAM.
+fn table_gpu_addr(ctx: &WddmAdapterContext, host_pa: u64) -> (u64, bool) {
+    if ctx.bar1_pa != 0 && host_pa >= ctx.bar1_pa && host_pa - ctx.bar1_pa < ctx.bar1_size {
+        (host_pa - ctx.bar1_pa, true)
+    } else {
+        (host_pa, false)
+    }
+}
+
 unsafe fn stop_hw_completion_poller(ctx: &mut WddmAdapterContext) {
+    crate::promo::release_mappings();
     if ctx.poller_thread.is_null() {
         return;
     }
@@ -3911,6 +3930,9 @@ unsafe extern "system" fn dxgk_ddi_build_paging_buffer(
                     }
                 };
                 let mut stats = PtUpdateStats::default();
+                // 64 KiB leaf tables: the entries written by this update (for 2 MiB promotion).
+                let mut vals64 = [0u64; 32];
+                let mut have64 = 0u32;
                 let mut i = 0usize;
                 while i < count {
                     let src = entry(upd.p_page_table_entries, i);
@@ -3923,6 +3945,10 @@ unsafe extern "system" fn dxgk_ddi_build_paging_buffer(
                             });
                             if use_64k && val != 0 {
                                 stats.big_valid += 1;
+                            }
+                            if use_64k {
+                                vals64[idx] = val;
+                                have64 |= 1 << idx;
                             }
                             unsafe {
                                 core::ptr::write_volatile(pt_cpu.cast::<u64>().add(idx), val)
@@ -3938,6 +3964,17 @@ unsafe extern "system" fn dxgk_ddi_build_paging_buffer(
                                 stats.big_valid += 1;
                             }
                             let [lo, hi] = wddm_dual_pde0_v3(src, big);
+                            // Transparent 2 MiB pages: point this PDE0 straight at a 2 MiB page
+                            // while its 64 KiB table maps one contiguous, 2 MiB aligned block.
+                            let big_t = big.filter(|b| b.valid()).and_then(|b| {
+                                let host = table_host_pa(ctx, b.address(), b.segment() == 1)?;
+                                Some((crate::promo::leaf_key(b.address(), b.segment() == 1), host))
+                            });
+                            let slot_pa =
+                                unsafe { MmGetPhysicalAddress(pt_cpu.add(idx * 16).cast()) };
+                            let [lo, hi] = unsafe {
+                                crate::promo::on_pde0(slot_pa, [lo, hi], big_t, src.valid())
+                            };
                             unsafe {
                                 let dst = pt_cpu.cast::<u64>().add(idx * 2);
                                 core::ptr::write_volatile(dst, lo);
@@ -3962,6 +3999,19 @@ unsafe extern "system" fn dxgk_ddi_build_paging_buffer(
                     i += 1;
                 }
                 log_pt_update(upd, use_64k, &stats);
+                if upd.page_table_level == 0 && use_64k {
+                    let host_pa = unsafe { MmGetPhysicalAddress(pt_cpu.cast()) };
+                    let (addr, video) = table_gpu_addr(ctx, host_pa);
+                    // Entries this update did not touch: read them back (partial updates).
+                    for (j, v) in vals64.iter_mut().enumerate() {
+                        if have64 & (1 << j) == 0 {
+                            *v = unsafe { core::ptr::read_volatile(pt_cpu.cast::<u64>().add(j)) };
+                        }
+                    }
+                    // VidMm requests the TLB flush for this update itself (see promo.rs).
+                    let key = crate::promo::leaf_key(addr, video);
+                    let _ = unsafe { crate::promo::on_leaf64_update(key, &vals64) };
+                }
                 if upd.page_table_level == 3 && !ctx.hw_exec.is_null() {
                     let pd2_pa = unsafe { MmGetPhysicalAddress(pt_cpu.cast()) };
                     unsafe { (*ctx.hw_exec).patch_wddm_pd2(pd2_pa, pt_cpu) };

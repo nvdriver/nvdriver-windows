@@ -1653,6 +1653,8 @@ pub fn fill_gpu_mmu_caps(
     let mmu = QueryGpuMmuCaps {
         // ReadOnlyMemorySupported (bit 0) | CacheCoherentMemorySupported (bit 4)
         // | DualPteSupported (bit 7): a Ver3 dual PDE0 points to a 4 KiB and a 64 KiB page table.
+        // Not LargePageSupported (bit 6): with it, CUDA contexts hang on GB202 even when no 2 MiB
+        // page is mapped in them; the kernel driver promotes contiguous 2 MiB blocks itself.
         flags: 0x91,
         page_table_update_mode: 0, // DXGK_PAGETABLEUPDATE_CPU_VIRTUAL
         va_bit_count: 47,

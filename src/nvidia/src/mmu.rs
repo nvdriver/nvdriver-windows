@@ -553,15 +553,40 @@ pub const fn wddm_leaf_entries(use_64k_pages: bool) -> usize {
     }
 }
 
-/// Alignment, and size granule, the driver gives a new allocation: 64 KiB for one that may live
-/// in VRAM and is at least 64 KiB, since VidMm maps an allocation with 64 KiB pages only when its
-/// alignment and size are multiples of 64 KiB; 4 KiB otherwise.
-pub const fn wddm_allocation_alignment(size: u64, may_use_vram: bool) -> u64 {
-    if may_use_vram && size >= 0x1_0000 {
-        0x1_0000
+/// Alignment and size granule the driver gives a new allocation that may live in VRAM: VidMm maps
+/// an allocation with 64 KiB pages only when its alignment and size are multiples of 64 KiB, and
+/// a 2 MiB block can only be promoted to a 2 MiB page (see `promotable_2m_from_64k`) when the
+/// allocation is placed 2 MiB aligned. So 2 MiB alignment (size in 64 KiB steps) from 2 MiB,
+/// 64 KiB from 64 KiB, 4 KiB below that and for system memory. Returns `(alignment, granule)`.
+pub const fn wddm_allocation_alignment(size: u64, may_use_vram: bool) -> (u64, u64) {
+    if !may_use_vram || size < 0x1_0000 {
+        (0x1000, 0x1000)
+    } else if size < 0x20_0000 {
+        (0x1_0000, 0x1_0000)
     } else {
-        0x1000
+        (0x20_0000, 0x1_0000)
     }
+}
+
+/// The Ver3 2 MiB PTE that can replace a 64 KiB leaf table in its `PDE0`, if the table's 32
+/// entries allow it: all valid, identical attribute bits (aperture, PCF, kind), physically
+/// contiguous and 2 MiB aligned. A Ver3 2 MiB PTE (in the low word of the dual `PDE0`, high word
+/// 0) has the same format as a leaf PTE (verified on GB202 for system memory and VRAM), so it is
+/// the first entry itself. `None` otherwise.
+pub fn promotable_2m_from_64k(ptes: &[u64; 32]) -> Option<u64> {
+    let first = ptes[0];
+    if first & 1 == 0 || (first >> 12) & 0x1ff != 0 {
+        return None;
+    }
+    for (i, &p) in ptes.iter().enumerate() {
+        if p & 0xfff != first & 0xfff {
+            return None;
+        }
+        if p & !0xfff != (first & !0xfff).wrapping_add(i as u64 * 0x1_0000) {
+            return None;
+        }
+    }
+    Some(first)
 }
 
 /// Ver3 leaf PTE for a WDDM leaf entry (4 KiB or 64 KiB page; same format). 0 = invalid.
@@ -726,6 +751,53 @@ mod tests {
         assert_ne!(
             wddm_leaf_pte_v3(sys, true).unwrap(),
             wddm_leaf_pte_v3(page, true).unwrap()
+        );
+    }
+}
+
+#[cfg(test)]
+mod promote_tests {
+    use super::*;
+
+    fn table(first: u64) -> [u64; 32] {
+        core::array::from_fn(|i| first + i as u64 * 0x1_0000)
+    }
+
+    #[test]
+    fn contiguous_aligned_table_promotes_to_its_first_entry() {
+        let t = table(0x4_0000_0681);
+        assert_eq!(promotable_2m_from_64k(&t), Some(0x4_0000_0681));
+    }
+
+    #[test]
+    fn rejects_invalid_unaligned_gapped_or_mixed_tables() {
+        let mut t = table(0x4_0000_0681);
+        t[7] = 0;
+        assert_eq!(promotable_2m_from_64k(&t), None);
+        assert_eq!(promotable_2m_from_64k(&table(0x4_0001_0681)), None); // 64 KiB, not 2 MiB aligned
+        let mut t = table(0x4_0000_0681);
+        t[31] += 0x1_0000;
+        assert_eq!(promotable_2m_from_64k(&t), None);
+        let mut t = table(0x4_0000_0681);
+        t[3] = (t[3] & !0xfff) | 0x685; // different aperture
+        assert_eq!(promotable_2m_from_64k(&t), None);
+        assert_eq!(promotable_2m_from_64k(&[0; 32]), None);
+    }
+
+    #[test]
+    fn allocation_alignment_steps() {
+        assert_eq!(wddm_allocation_alignment(0x8000, true), (0x1000, 0x1000));
+        assert_eq!(
+            wddm_allocation_alignment(0x1_0000, true),
+            (0x1_0000, 0x1_0000)
+        );
+        assert_eq!(
+            wddm_allocation_alignment(0x20_0000, true),
+            (0x20_0000, 0x1_0000)
+        );
+        assert_eq!(
+            wddm_allocation_alignment(0x20_0000, false),
+            (0x1000, 0x1000)
         );
     }
 }
