@@ -63,8 +63,8 @@ use nv_win_core::gpu::display::{DisplayEngine, DisplayMode};
 use nv_win_core::gpu::GpuAdapter;
 use nv_win_core::gpu::MmioAccess;
 use nv_win_core::mmu::{
-    encode_dual_pde0_v3, encode_pde_v3, encode_pte_v3_with_kind, Aperture, Protection, Pte,
-    V3_PDE_INVALID,
+    wddm_allocation_alignment, wddm_dual_pde0_v3, wddm_leaf_entries, wddm_leaf_pte_v3, wddm_pde_v3,
+    Aperture, WddmPte,
 };
 use nv_win_core::rmapi::{
     dispatch_escape, fill_driver_caps_baseline, fill_gpu_mmu_caps, fill_node_metadata,
@@ -2871,12 +2871,16 @@ unsafe extern "system" fn dxgk_ddi_create_allocation(
         //                 while CUDA / 0x40 uses ExistingSysMem (pSystemMem!=NULL).
         let sysmem_only = seg_pref == 2 || (seg_pref & 0x40) != 0;
         let existing_sysmem = !is_nvdx && sysmem_only;
+        // VRAM allocations of 64 KiB or more: 64 KiB aligned and sized, so that VidMm maps them
+        // with 64 KiB pages (it uses them only when alignment and size are multiples of 64 KiB).
+        let alloc_align = wddm_allocation_alignment(alloc_size, !sysmem_only);
+        let alloc_size = (alloc_size + alloc_align - 1) & !(alloc_align - 1);
         let handle = {
             let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
             match ctx.wddm_state.create_allocation(&WddmAllocationDesc {
                 device_handle: 0,
                 size: alloc_size,
-                alignment: 0x1000,
+                alignment: alloc_align as u32,
                 prefer_vram: !sysmem_only,
                 width: 0,
                 height: 0,
@@ -2920,7 +2924,7 @@ unsafe extern "system" fn dxgk_ddi_create_allocation(
             info.eviction_segment_set = 0;
             info.flags = 0x0100_0005; // CrossAdapter (bit 24) | Cached | CpuVisible
         } else {
-            info.alignment = 0x1000;
+            info.alignment = alloc_align as u32;
             info.size = alloc_size as usize;
             info.pitch_aligned_size = 0;
             info.hinted_bank = 0;
@@ -3834,6 +3838,45 @@ unsafe extern "system" fn dxgk_ddi_destroy_context(h_context: Pvoid) -> NtStatus
     NtStatus::SUCCESS.raw()
 }
 
+/// What one UPDATE_PAGE_TABLE call wrote, for [`log_pt_update`].
+#[derive(Default)]
+struct PtUpdateStats {
+    /// Valid 64 KiB entries: 64 KiB PTEs, or PDE0s with a valid 64 KiB page table.
+    big_valid: u32,
+    /// 64 KiB pages that were not 64 KiB aligned (written as invalid).
+    misaligned: u32,
+    /// Leaf entries beyond the table (512 for 4 KiB, 32 for 64 KiB pages; not written).
+    out_of_range: u32,
+}
+
+/// UPDATE_PAGE_TABLE calls that involved 64 KiB pages so far (klog "Pt64" for the first few).
+static PT64_UPDATES: AtomicU32 = AtomicU32::new(0);
+
+/// Klog "Pt64" for the first 8 updates with 64 KiB pages: a = level | 0x10 if Use64KBPages,
+/// b = first VA, c = entries | valid 64 KiB entries << 32, d = start index. Klog "Pt64Err" for
+/// every update with a misaligned 64 KiB page or an index beyond the table: a = level,
+/// b = first VA, c = misaligned, d = out of range.
+fn log_pt_update(upd: &DxgkBuildPagingUpdatePageTable, use_64k: bool, st: &PtUpdateStats) {
+    if st.misaligned != 0 || st.out_of_range != 0 {
+        klog::record(
+            b"Pt64Err",
+            u64::from(upd.page_table_level),
+            upd.first_pte_virtual_address,
+            u64::from(st.misaligned),
+            u64::from(st.out_of_range),
+        );
+    }
+    if (use_64k || st.big_valid != 0) && PT64_UPDATES.fetch_add(1, Ordering::Relaxed) < 8 {
+        klog::record(
+            b"Pt64",
+            u64::from(upd.page_table_level) | if use_64k { 0x10 } else { 0 },
+            upd.first_pte_virtual_address,
+            u64::from(upd.num_page_table_entries) | (u64::from(st.big_valid) << 32),
+            u64::from(upd.start_index),
+        );
+    }
+}
+
 unsafe extern "system" fn dxgk_ddi_build_paging_buffer(
     miniport_device_context: Pvoid,
     args: Pvoid,
@@ -3854,55 +3897,47 @@ unsafe extern "system" fn dxgk_ddi_build_paging_buffer(
             };
             let pt_cpu = upd.page_table_address_lo as *mut u8;
             let repeat = (upd.flags & 1) != 0;
+            // DXGK_UPDATEPAGETABLEFLAGS::Use64KBPages (bit 3): a level-0 update of a 64 KiB page
+            // table (32 entries for the 2 MiB of one PDE0).
+            let use_64k = (upd.flags & 8) != 0;
             if upd.update_mode == 0 && !pt_cpu.is_null() && !upd.p_page_table_entries.is_null() {
                 let count = upd.num_page_table_entries as usize;
                 let start = upd.start_index as usize;
+                let entry = |list: *const DxgkPte, i: usize| {
+                    let e = unsafe { *list.add(if repeat { 0 } else { i }) };
+                    WddmPte {
+                        flags: e.flags,
+                        page_address: e.page_address,
+                    }
+                };
+                let mut stats = PtUpdateStats::default();
                 let mut i = 0usize;
                 while i < count {
-                    let src = unsafe { *upd.p_page_table_entries.add(if repeat { 0 } else { i }) };
-                    let valid = (src.flags & 1) != 0 && (src.flags & 2) == 0;
-                    let cached = (src.flags & 4) != 0 || ((src.flags >> 5) & 0x1f) == 1;
-                    let ro = (src.flags & 8) != 0;
-                    let seg = ((src.flags >> 5) & 0x1f) as u32;
-                    let ap = if seg == 1 {
-                        Aperture::Video
-                    } else {
-                        Aperture::SystemCoherent
-                    };
-                    let pa = src.page_address << 12;
+                    let src = entry(upd.p_page_table_entries, i);
                     let idx = start + i;
                     match upd.page_table_level {
-                        0 if idx < 512 => {
-                            let val = if valid {
-                                encode_pte_v3_with_kind(
-                                    Pte {
-                                        address: pa,
-                                        aperture: ap,
-                                        protection: if ro {
-                                            Protection::ReadOnly
-                                        } else {
-                                            Protection::ReadWriteAtomic
-                                        },
-                                        cached,
-                                        access_counters_disabled: true,
-                                    },
-                                    6, // NV_MMU_PTE_KIND_GENERIC_MEMORY (required on GB202 VID_MEM)
-                                )
-                                .unwrap_or(0)
-                            } else {
+                        0 if idx < wddm_leaf_entries(use_64k) => {
+                            let val = wddm_leaf_pte_v3(src, use_64k).unwrap_or_else(|_| {
+                                stats.misaligned += 1;
                                 0
-                            };
+                            });
+                            if use_64k && val != 0 {
+                                stats.big_valid += 1;
+                            }
                             unsafe {
                                 core::ptr::write_volatile(pt_cpu.cast::<u64>().add(idx), val)
                             };
                         }
+                        0 => stats.out_of_range += 1,
                         1 if idx < 256 => {
-                            let [lo, hi] = if valid {
-                                encode_dual_pde0_v3(None, Some((pa, ap, !cached)))
-                                    .unwrap_or([V3_PDE_INVALID, V3_PDE_INVALID])
-                            } else {
-                                [V3_PDE_INVALID, V3_PDE_INVALID]
-                            };
+                            // Dual PDE0: the 64 KiB page table pointer comes from the separate
+                            // pPageTableEntries64KB list (DualPteSupported).
+                            let big = (!upd.p_page_table_entries_64kb.is_null())
+                                .then(|| entry(upd.p_page_table_entries_64kb, i));
+                            if big.is_some_and(|b| b.valid()) {
+                                stats.big_valid += 1;
+                            }
+                            let [lo, hi] = wddm_dual_pde0_v3(src, big);
                             unsafe {
                                 let dst = pt_cpu.cast::<u64>().add(idx * 2);
                                 core::ptr::write_volatile(dst, lo);
@@ -3915,19 +3950,18 @@ unsafe extern "system" fn dxgk_ddi_build_paging_buffer(
                                 i += 1;
                                 continue;
                             }
-                            let val = if valid {
-                                encode_pde_v3(pa, ap, !cached).unwrap_or(V3_PDE_INVALID)
-                            } else {
-                                V3_PDE_INVALID
-                            };
                             unsafe {
-                                core::ptr::write_volatile(pt_cpu.cast::<u64>().add(idx), val)
+                                core::ptr::write_volatile(
+                                    pt_cpu.cast::<u64>().add(idx),
+                                    wddm_pde_v3(src),
+                                )
                             };
                         }
                         _ => {}
                     }
                     i += 1;
                 }
+                log_pt_update(upd, use_64k, &stats);
                 if upd.page_table_level == 3 && !ctx.hw_exec.is_null() {
                     let pd2_pa = unsafe { MmGetPhysicalAddress(pt_cpu.cast()) };
                     unsafe { (*ctx.hw_exec).patch_wddm_pd2(pd2_pa, pt_cpu) };
