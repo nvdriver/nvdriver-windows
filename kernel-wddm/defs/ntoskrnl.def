@@ -10,6 +10,8 @@ EXPORTS
     IoDeleteSymbolicLink
     IoGetCurrentProcess
     IoGetDeviceObjectPointer
+    IoAllocateIrp
+    IoFreeIrp
     IofCallDriver
     IofCompleteRequest
     KeAcquireSpinLockAtDpcLevel
@@ -22,6 +24,7 @@ EXPORTS
     KeQueryUnbiasedInterruptTime
     KeReleaseSpinLock
     KeReleaseSpinLockFromDpcLevel
+    KeSetEvent
     KeWaitForSingleObject
     MmAllocateContiguousMemorySpecifyCache
     MmCopyVirtualMemory
@@ -30,7 +33,10 @@ EXPORTS
     MmGetPhysicalAddress
     MmMapIoSpaceEx
     MmUnmapIoSpace
+    ObReferenceObjectByHandle
     ObfDereferenceObject
+    PsCreateSystemThread
+    PsTerminateSystemThread
     RtlInitUnicodeString
     ZwClose
     ZwCreateFile
