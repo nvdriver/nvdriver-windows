@@ -505,6 +505,105 @@ impl VaSpace {
     }
 }
 
+/// WDDM `DXGK_PTE` view used by `DXGK_OPERATION_UPDATE_PAGE_TABLE` (`Flags`, `PageAddress`).
+/// `PageAddress` counts 4 KiB pages for every page and page-table size.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WddmPte {
+    pub flags: u64,
+    pub page_address: u64,
+}
+
+impl WddmPte {
+    /// `Valid` set and `Zero` clear.
+    pub const fn valid(self) -> bool {
+        self.flags & 1 != 0 && self.flags & 2 == 0
+    }
+
+    /// `SegmentId` (bits 9:5); segment 1 is local VRAM.
+    pub const fn segment(self) -> u32 {
+        ((self.flags >> 5) & 0x1f) as u32
+    }
+
+    pub const fn address(self) -> u64 {
+        self.page_address << 12
+    }
+
+    fn aperture(self) -> Aperture {
+        if self.segment() == 1 {
+            Aperture::Video
+        } else {
+            Aperture::SystemCoherent
+        }
+    }
+
+    /// `CacheCoherent`, or VRAM.
+    fn cached(self) -> bool {
+        self.flags & 4 != 0 || self.segment() == 1
+    }
+}
+
+/// Entries the driver writes in one leaf page table: 512 x 4 KiB pages, or 32 x 64 KiB pages,
+/// both covering the 2 MiB of one `PDE0`. A 64 KiB leaf table is still allocated as one 4 KiB
+/// page (`LeafPageTableSizeFor64KPagesInBytes`), so its address fits `DXGK_PTE::PageAddress`.
+pub const fn wddm_leaf_entries(use_64k_pages: bool) -> usize {
+    if use_64k_pages {
+        32
+    } else {
+        512
+    }
+}
+
+/// Alignment, and size granule, the driver gives a new allocation: 64 KiB for one that may live
+/// in VRAM and is at least 64 KiB, since VidMm maps an allocation with 64 KiB pages only when its
+/// alignment and size are multiples of 64 KiB; 4 KiB otherwise.
+pub const fn wddm_allocation_alignment(size: u64, may_use_vram: bool) -> u64 {
+    if may_use_vram && size >= 0x1_0000 {
+        0x1_0000
+    } else {
+        0x1000
+    }
+}
+
+/// Ver3 leaf PTE for a WDDM leaf entry (4 KiB or 64 KiB page; same format). 0 = invalid.
+/// Returns `Err` for a 64 KiB page that is not 64 KiB aligned.
+pub fn wddm_leaf_pte_v3(e: WddmPte, use_64k_pages: bool) -> Result<u64, Error> {
+    if !e.valid() {
+        return Ok(0);
+    }
+    if use_64k_pages && e.address() & 0xffff != 0 {
+        return Err(Error::Alignment);
+    }
+    encode_pte_v3_with_kind(
+        Pte {
+            address: e.address(),
+            aperture: e.aperture(),
+            protection: if e.flags & 8 != 0 {
+                Protection::ReadOnly
+            } else {
+                Protection::ReadWriteAtomic
+            },
+            cached: e.cached(),
+            access_counters_disabled: true,
+        },
+        6, // NV_MMU_PTE_KIND_GENERIC_MEMORY (required on GB202 VID_MEM)
+    )
+}
+
+/// Ver3 dual `PDE0` for a WDDM level-1 entry: `small` points to the 4 KiB page table, `big` (only
+/// with `DualPteSupported`) to the 64 KiB one. An invalid half becomes `V3_PDE_INVALID`.
+pub fn wddm_dual_pde0_v3(small: WddmPte, big: Option<WddmPte>) -> [u64; 2] {
+    let half = |e: WddmPte| e.valid().then(|| (e.address(), e.aperture(), !e.cached()));
+    encode_dual_pde0_v3(big.and_then(half), half(small)).unwrap_or([V3_PDE_INVALID; 2])
+}
+
+/// Ver3 `PDE` for WDDM levels 2 and 3.
+pub fn wddm_pde_v3(e: WddmPte) -> u64 {
+    if !e.valid() {
+        return V3_PDE_INVALID;
+    }
+    encode_pde_v3(e.address(), e.aperture(), !e.cached()).unwrap_or(V3_PDE_INVALID)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -547,5 +646,86 @@ mod tests {
         let idx = v3_va_indices(va);
         assert_eq!(idx[3], 8); // (1u64 << 32) >> 29 == 8
         let _ = encode_pde_v3(0x0020_0000, Aperture::Video, false).unwrap();
+    }
+
+    #[test]
+    fn wddm_dual_pde0_carries_both_page_table_halves() {
+        let vram = |pa: u64| WddmPte {
+            flags: 1 | (1 << 5),
+            page_address: pa >> 12,
+        };
+        let none = WddmPte {
+            flags: 0,
+            page_address: 0,
+        };
+        // 4 KiB table only (no 64 KiB entry, as before DualPteSupported).
+        let [lo, hi] = wddm_dual_pde0_v3(vram(0x1234_5000), None);
+        assert_eq!(lo, V3_PDE_INVALID);
+        assert_eq!(
+            hi,
+            encode_pde_v3(0x1234_5000, Aperture::Video, false).unwrap()
+        );
+        // Both halves: big in the low word, small in the high word.
+        let [lo, hi] = wddm_dual_pde0_v3(vram(0x1234_5000), Some(vram(0x0abc_d000)));
+        assert_eq!(
+            lo,
+            encode_dual_pde0_v3(Some((0x0abc_d000, Aperture::Video, false)), None).unwrap()[0]
+        );
+        assert_eq!(lo & 0x000f_ffff_ffff_ff00, 0x0abc_d000);
+        assert_eq!(
+            hi,
+            encode_pde_v3(0x1234_5000, Aperture::Video, false).unwrap()
+        );
+        // 64 KiB table only.
+        let [lo, hi] = wddm_dual_pde0_v3(none, Some(vram(0x0abc_d000)));
+        assert_ne!(lo, V3_PDE_INVALID);
+        assert_eq!(hi, V3_PDE_INVALID);
+        // A Zero (bit 1) entry is invalid.
+        let zero = WddmPte {
+            flags: 3 | (1 << 5),
+            page_address: 0x10,
+        };
+        assert_eq!(wddm_dual_pde0_v3(zero, Some(zero)), [V3_PDE_INVALID; 2]);
+        assert_eq!(wddm_pde_v3(zero), V3_PDE_INVALID);
+    }
+
+    #[test]
+    fn wddm_leaf_ptes_for_4k_and_64k_pages() {
+        assert_eq!(wddm_leaf_entries(false), 512);
+        assert_eq!(wddm_leaf_entries(true), 32);
+        assert_eq!(
+            wddm_leaf_entries(true) << 16,
+            wddm_leaf_entries(false) << 12
+        );
+        let page = WddmPte {
+            flags: 1 | (1 << 5),
+            page_address: 0x7_0000 >> 12,
+        };
+        let p4 = wddm_leaf_pte_v3(page, false).unwrap();
+        // Same PTE format for both page sizes.
+        assert_eq!(wddm_leaf_pte_v3(page, true).unwrap(), p4);
+        assert_ne!(p4, 0);
+        // A 64 KiB page must be 64 KiB aligned; a 4 KiB page need not be.
+        let odd = WddmPte {
+            flags: 1 | (1 << 5),
+            page_address: 0x7_1000 >> 12,
+        };
+        assert!(wddm_leaf_pte_v3(odd, false).is_ok());
+        assert_eq!(wddm_leaf_pte_v3(odd, true), Err(Error::Alignment));
+        // Invalid entries write 0.
+        let gone = WddmPte {
+            flags: 0,
+            page_address: 0x70,
+        };
+        assert_eq!(wddm_leaf_pte_v3(gone, true), Ok(0));
+        // System memory pages keep the system aperture.
+        let sys = WddmPte {
+            flags: 1 | 4 | (2 << 5),
+            page_address: 0x8_0000 >> 12,
+        };
+        assert_ne!(
+            wddm_leaf_pte_v3(sys, true).unwrap(),
+            wddm_leaf_pte_v3(page, true).unwrap()
+        );
     }
 }

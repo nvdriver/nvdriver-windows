@@ -1651,10 +1651,14 @@ pub fn fill_gpu_mmu_caps(
         return Err(NvStatus::INVALID_ARGUMENT);
     }
     let mmu = QueryGpuMmuCaps {
-        flags: 0x11, // ReadOnlyMemorySupported (bit 0) | CacheCoherentMemorySupported (bit 4)
+        // ReadOnlyMemorySupported (bit 0) | CacheCoherentMemorySupported (bit 4)
+        // | DualPteSupported (bit 7): a Ver3 dual PDE0 points to a 4 KiB and a 64 KiB page table.
+        flags: 0x91,
         page_table_update_mode: 0, // DXGK_PAGETABLEUPDATE_CPU_VIRTUAL
         va_bit_count: 47,
-        leaf_page_table_size_64k: 0,
+        // 32 x 8 B entries cover a PDE0's 2 MiB in 64 KiB pages; allocated as a whole 4 KiB page
+        // so that its address is a page number like every other page table.
+        leaf_page_table_size_64k: 0x1000,
         page_table_level_count: 4,
         legacy_behaviors: 0,
     };
@@ -1816,11 +1820,11 @@ pub fn fill_segment_descriptor4(
     out.fill(0);
     match seg_index {
         0 => {
-            // CpuVisible (0x4) | LocalBudgetGroup (0x80000)
+            // CpuVisible (0x4) | Use64KBPages (0x800) | LocalBudgetGroup (0x80000)
             let flags: u32 = if bar1_phys != 0 && bar1_size >= 0x10_0000 {
-                0x0008_0004
+                0x0008_0804
             } else {
-                0x0008_0000
+                0x0008_0800
             };
             // Report usable BAR1 VRAM aperture size capped at 30 GiB on 32 GiB RTX 5090
             // so WDDM allocations stay cleanly below top-of-VRAM GSP-RM WPR2/FRTS/heap.
@@ -3109,6 +3113,9 @@ mod tests {
             (mmu_gb.va_bit_count, mmu_gb.page_table_level_count),
             (47, 4)
         );
+        // DualPteSupported with a one-page 64 KiB leaf table.
+        assert_eq!(mmu_gb.flags, 0x91);
+        assert_eq!(mmu_gb.leaf_page_table_size_64k, 0x1000);
 
         let mut pt_raw = [0u8; 0x14];
         fill_page_table_level_desc(0, &mut pt_raw).unwrap();
@@ -3142,6 +3149,11 @@ mod tests {
         );
         let mut seg0 = [0u8; 0x60];
         fill_segment_descriptor4(0, 0x3828_0000_0000, 32u64 << 30, &mut seg0).unwrap();
+        // VRAM: CpuVisible | Use64KBPages | LocalBudgetGroup.
+        assert_eq!(
+            u32::from_le_bytes(seg0[0x00..0x04].try_into().unwrap()),
+            0x0008_0804
+        );
         assert_eq!(
             u64::from_le_bytes(seg0[0x28..0x30].try_into().unwrap()),
             0x3828_0000_0000
