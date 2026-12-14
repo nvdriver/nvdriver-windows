@@ -3557,4 +3557,44 @@ mod tests {
             0x0000_7ff0_1234_5678
         );
     }
+
+    #[test]
+    fn escape_clk_domains_stay_on_the_captured_gb202() {
+        let boot42 = (0x1b2 << 20) | (0xa << 16) | (0x1 << 12);
+        let mk = |family: ArchFamily| ProbedIdentity {
+            boot0: 0,
+            boot42,
+            boot_id: BootId::decode(0, boot42),
+            arch_family: family,
+            gsp_abi: GspAbiVersion::R620,
+            gsp_firmware: None,
+        };
+        let khz = |id: Option<ProbedIdentity>, domain: u32| {
+            controls::escape_clk_domain_khz(id, domain)
+        };
+        assert_eq!(khz(None, 0x1), 2_407_000);
+        assert_eq!(khz(None, 0x20), 14_000_000);
+        assert_eq!(khz(None, 0x40), 14_000_000);
+        assert_eq!(khz(None, 0x80), 2_407_000);
+        assert_eq!(khz(None, 0x1_0000), 2_407_000);
+        assert_eq!(khz(None, 0x2), 0);
+        assert_eq!(khz(Some(mk(ArchFamily::Blackwell2)), 0x1), 2_407_000);
+        assert_eq!(khz(Some(mk(ArchFamily::Blackwell2)), 0x20), 14_000_000);
+        for family in [
+            ArchFamily::Ada,
+            ArchFamily::Ampere,
+            ArchFamily::Turing,
+            ArchFamily::Pascal,
+            ArchFamily::Maxwell1,
+            ArchFamily::Maxwell2,
+            ArchFamily::Volta,
+            ArchFamily::Hopper,
+            ArchFamily::Blackwell1,
+            ArchFamily::Rubin,
+        ] {
+            assert_eq!(khz(Some(mk(family)), 0x1), 0, "{family:?}");
+            assert_eq!(khz(Some(mk(family)), 0x20), 0, "{family:?}");
+            assert_eq!(khz(Some(mk(family)), 0x2), 0, "{family:?}");
+        }
+    }
 }

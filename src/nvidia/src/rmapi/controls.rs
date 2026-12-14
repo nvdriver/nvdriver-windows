@@ -785,6 +785,22 @@ fn handle_gpu_gid_info(specs: &ChipSpecs, params: &mut [u8]) -> NvStatus {
     NvStatus::OK
 }
 
+/// Frequency in kHz for one `NV2080_CTRL_CLK_INFO` domain on the D3DKMTEscape
+/// marshal of pointer `CLK_GET_INFO` (`0x2080_1002`).
+///
+/// 2407 MHz and 14000 MHz were captured on pci `10de:2b85`. A missing identity
+/// uses that row. Other families and other domains are not that capture.
+pub fn escape_clk_domain_khz(identity: Option<ProbedIdentity>, domain: u32) -> u32 {
+    if chip_specs(identity).pci_device_id != 0x2b85 {
+        return 0;
+    }
+    match domain {
+        0x0000_0020 | 0x0000_0040 => 14_000_000,
+        0x0000_0001 | 0x0000_0080 | 0x0001_0000 => 2_407_000,
+        _ => 0,
+    }
+}
+
 #[inline(never)]
 fn handle_clk_info(specs: &ChipSpecs, params: &mut [u8]) -> NvStatus {
     if params.len() < 12 {
