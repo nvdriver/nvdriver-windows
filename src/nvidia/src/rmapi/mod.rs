@@ -1804,10 +1804,15 @@ pub fn fill_query_segment4_header(out: &mut [u8]) -> Result<(), NvStatus> {
 /// Populates one x64 WDK `DXGK_SEGMENTDESCRIPTOR4` entry (`0x58`..`0x68` B):
 /// - `seg_index == 0` (SegmentId 1): Local VRAM segment backed by live PCIe BAR1
 /// - `seg_index == 1` (SegmentId 2): Shared system memory segment (`PopulatedFromSystemMemory | NonLocalBudgetGroup`)
+///
+/// `vram_size` is the size of the local VRAM segment (see
+/// [`crate::gpu::vram_layout::vram_segment_size`]); 0 keeps the previous fixed size (BAR1 capped
+/// at 30 GiB).
 pub fn fill_segment_descriptor4(
     seg_index: u32,
     bar1_phys: u64,
     bar1_size: u64,
+    vram_size: u64,
     out: &mut [u8],
 ) -> Result<(), NvStatus> {
     if out.len() < 0x58 {
@@ -1822,10 +1827,12 @@ pub fn fill_segment_descriptor4(
             } else {
                 0x0008_0000
             };
-            // Report usable BAR1 VRAM aperture size capped at 30 GiB on 32 GiB RTX 5090
-            // so WDDM allocations stay cleanly below top-of-VRAM GSP-RM WPR2/FRTS/heap.
-            let sz: u64 = if bar1_size >= 0x10_0000 {
-                bar1_size.min(0x0000_0007_8000_0000)
+            // VRAM below the GSP-RM regions at the top of the frame buffer (WPR2, FRTS, heaps).
+            // Without a known layout: BAR1 capped at 30 GiB, which also stays below them.
+            let sz: u64 = if vram_size != 0 {
+                vram_size
+            } else if bar1_size >= 0x10_0000 {
+                bar1_size.min(crate::gpu::vram_layout::LEGACY_VRAM_SEGMENT_CAP)
             } else {
                 0x1000_0000
             };
@@ -3141,10 +3148,21 @@ mod tests {
             0x58
         );
         let mut seg0 = [0u8; 0x60];
-        fill_segment_descriptor4(0, 0x3828_0000_0000, 32u64 << 30, &mut seg0).unwrap();
+        fill_segment_descriptor4(0, 0x3828_0000_0000, 32u64 << 30, 0, &mut seg0).unwrap();
         assert_eq!(
             u64::from_le_bytes(seg0[0x28..0x30].try_into().unwrap()),
             0x3828_0000_0000
+        );
+        // Without a known layout the segment keeps the 30 GiB cap; with one it uses that size.
+        assert_eq!(
+            u64::from_le_bytes(seg0[0x10..0x18].try_into().unwrap()),
+            30u64 << 30
+        );
+        fill_segment_descriptor4(0, 0x3828_0000_0000, 32u64 << 30, 0x7_efc0_0000, &mut seg0)
+            .unwrap();
+        assert_eq!(
+            u64::from_le_bytes(seg0[0x10..0x18].try_into().unwrap()),
+            0x7_efc0_0000
         );
 
         let mut node_raw = [0u8; 0x4a];
