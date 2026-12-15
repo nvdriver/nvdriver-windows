@@ -4342,14 +4342,26 @@ unsafe extern "system" fn dxgk_ddi_build_paging_buffer(
             crate::hw_exec::flush_tlb_gb202(&mut ctx.bar0_map);
         }
         9 => {
+            // DXGK_OPERATION_VIRTUAL_FILL: VidMm clears (or pattern-fills) memory before handing it
+            // to a process. Like VIRTUAL_TRANSFER the destination is a paging-process VA, so the
+            // paging context's copy engine fills it. Klog "PgFill" for the first 4 fills and for
+            // every fill that did not run: a = destination VA, b = bytes, c = pattern,
+            // d = status << 28 | microseconds (status as for "PgXfer", plus 4 = copy channel
+            // disabled after a timeout; anything but 0 means the memory was not filled).
             let fv = unsafe { &*(arg.payload.as_ptr().cast::<DxgkBuildPagingFillVirtual>()) };
-            let _ = (
-                b"PgFill",
-                fv.destination_virtual_address,
-                fv.fill_size_in_bytes,
-                u64::from(fv.fill_pattern),
-                0,
-            );
+            let t0 = unsafe { KeQueryUnbiasedInterruptTime() } / 10;
+            let status = unsafe { ce_fill(ctx, arg.h_system_context, fv) };
+            let us = (unsafe { KeQueryUnbiasedInterruptTime() } / 10).saturating_sub(t0);
+            let n = CE_FILL_COUNT.fetch_add(1, Ordering::Relaxed);
+            if n < 4 || status != crate::hw_exec::CeCopyStatus::Done {
+                klog::record(
+                    b"PgFill",
+                    fv.destination_virtual_address,
+                    fv.fill_size_in_bytes,
+                    u64::from(fv.fill_pattern),
+                    ((status as u64) << 28) | us.min(0x0fff_ffff),
+                );
+            }
         }
         8 => {
             // DXGK_OPERATION_VIRTUAL_TRANSFER (WDDM 2.0+)
@@ -4359,12 +4371,22 @@ unsafe extern "system" fn dxgk_ddi_build_paging_buffer(
                     .as_ptr()
                     .cast::<DxgkBuildPagingTransferVirtual>())
             };
+            // DXGK_OPERATION_VIRTUAL_TRANSFER: VidMm moves an allocation between VRAM and system
+            // memory (eviction when VRAM is overcommitted, and back). Both addresses are in the
+            // paging process's address space, where the paging context owns a copy-engine
+            // channel: let the copy engine do it. Klog "PgXfer": a = source VA, b = destination
+            // VA, c = bytes, d = status << 28 | microseconds (status: 0 copied, 1 no copy
+            // channel, 2 timeout, 3 setup failed, 4 copy channel disabled after an earlier timeout;
+            // anything but 0 means the data was not copied).
+            let t0 = unsafe { KeQueryUnbiasedInterruptTime() } / 10;
+            let status = unsafe { ce_transfer(ctx, arg.h_system_context, tv) };
+            let us = (unsafe { KeQueryUnbiasedInterruptTime() } / 10).saturating_sub(t0);
             klog::record(
                 b"PgXfer",
                 tv.source_virtual_address,
                 tv.destination_virtual_address,
                 tv.transfer_size_in_bytes,
-                u64::from(tv.transfer_direction),
+                ((status as u64) << 28) | us.min(0x0fff_ffff),
             );
             crate::hw_exec::flush_tlb_gb202(&mut ctx.bar0_map);
         }
@@ -4483,6 +4505,86 @@ unsafe extern "system" fn dxgk_ddi_build_paging_buffer(
         .build_paging_op(arg.operation, 0, 0, 0, Aperture::Video, None);
     NtStatus::SUCCESS.raw()
 }
+
+/// A 64 MiB paging operation takes about 20 ms on the copy engine over USB4; allow ample margin.
+const CE_PAGING_TIMEOUT_US: u64 = 500_000;
+
+/// Runs `op` on the copy-engine channel of the paging context `h_system_context`, under the GSP
+/// lock, or returns `NoChannel`.
+///
+/// # Safety
+/// Runs at PASSIVE_LEVEL from `DxgkDdiBuildPagingBuffer`; `h_system_context` is the context
+/// handle dxgkrnl passed with the paging buffer (or null).
+unsafe fn with_paging_ce(
+    ctx: &mut WddmAdapterContext,
+    h_system_context: Pvoid,
+    op: impl FnOnce(
+        &mut crate::hw_exec::HwExecManager,
+        &mut MappedBar0,
+        usize,
+    ) -> crate::hw_exec::CeCopyStatus,
+) -> crate::hw_exec::CeCopyStatus {
+    use crate::hw_exec::CeCopyStatus;
+    if h_system_context.is_null() || ctx.hw_exec.is_null() || ctx.gsp_session.is_null() {
+        return CeCopyStatus::NoChannel;
+    }
+    let handle = unsafe { (*h_system_context.cast::<WddmContextWrapper>()).handle };
+    let _gsp_guard = GspLockGuard::acquire(&ctx.gsp_lock);
+    let hw = unsafe { &mut *ctx.hw_exec };
+    let Some(ch_idx) = hw.find_channel(handle) else {
+        return CeCopyStatus::NoChannel;
+    };
+    op(hw, &mut ctx.bar0_map, ch_idx)
+}
+
+/// Copies a `VIRTUAL_TRANSFER` on the copy engine of the paging context `h_system_context`.
+///
+/// # Safety
+/// See [`with_paging_ce`].
+unsafe fn ce_transfer(
+    ctx: &mut WddmAdapterContext,
+    h_system_context: Pvoid,
+    tv: &DxgkBuildPagingTransferVirtual,
+) -> crate::hw_exec::CeCopyStatus {
+    unsafe {
+        with_paging_ce(ctx, h_system_context, |hw, bar0, ch_idx| {
+            hw.ce_copy_and_wait(
+                bar0,
+                ch_idx,
+                tv.source_virtual_address,
+                tv.destination_virtual_address,
+                tv.transfer_size_in_bytes,
+                CE_PAGING_TIMEOUT_US,
+            )
+        })
+    }
+}
+
+/// Runs a `VIRTUAL_FILL` on the copy engine of the paging context `h_system_context`.
+///
+/// # Safety
+/// See [`with_paging_ce`].
+unsafe fn ce_fill(
+    ctx: &mut WddmAdapterContext,
+    h_system_context: Pvoid,
+    fv: &DxgkBuildPagingFillVirtual,
+) -> crate::hw_exec::CeCopyStatus {
+    unsafe {
+        with_paging_ce(ctx, h_system_context, |hw, bar0, ch_idx| {
+            hw.ce_fill_and_wait(
+                bar0,
+                ch_idx,
+                fv.destination_virtual_address,
+                fv.fill_size_in_bytes,
+                fv.fill_pattern,
+                CE_PAGING_TIMEOUT_US,
+            )
+        })
+    }
+}
+
+/// Fills run so far on the copy engine (klog "PgFill" for the first few, and for every failure).
+static CE_FILL_COUNT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
 unsafe extern "system" fn dxgk_ddi_submit_command(
     miniport_device_context: Pvoid,
