@@ -9,6 +9,7 @@ use crate::admin::{
     hook_major_functions, set_active_adapter_ctx,
 };
 use core::sync::atomic::{AtomicU32, Ordering};
+use nv_win_core::gpu::nonstall_intr::{self, NonstallVectors};
 
 static LIVE_ADAPTER_COUNT: AtomicU32 = AtomicU32::new(0);
 
@@ -42,9 +43,9 @@ use crate::nt::{
     CmResourceList, DbgPrintEx, DeviceObject, DriverObject, ExAllocatePool2, ExFreePoolWithTag,
     FileObject, Handle, IoBuildDeviceIoControlRequest, IoGetDeviceObjectPointer, IoStatusBlock,
     IofCallDriver, KEvent, KeDelayExecutionThread, KeInitializeEvent, KeQueryUnbiasedInterruptTime,
-    KeWaitForSingleObject, MmGetPhysicalAddress, NtStatusRaw, ObReferenceObjectByHandle,
-    ObfDereferenceObject, PsCreateSystemThread, PsTerminateSystemThread, Pvoid,
-    RtlInitUnicodeString, UnicodeString, ZwClose, DPFLTR_ERROR_LEVEL, DPFLTR_IHVVIDEO_ID,
+    KeSetEvent, KeWaitForSingleObject, MmGetPhysicalAddress, NtStatusRaw,
+    ObReferenceObjectByHandle, ObfDereferenceObject, PsCreateSystemThread, PsTerminateSystemThread,
+    Pvoid, RtlInitUnicodeString, UnicodeString, ZwClose, DPFLTR_ERROR_LEVEL, DPFLTR_IHVVIDEO_ID,
     NVWIN_POOL_TAG, POOL_FLAG_NON_PAGED,
 };
 use crate::pci::{extract_all_bars_from_cm_resource_list, try_function_level_reset, MappedBar0};
@@ -255,6 +256,14 @@ pub struct WddmAdapterContext {
     pub hw_exec: *mut HwExecManager,
     pub poller_thread: Pvoid,
     pub poller_stop: AtomicU32,
+    /// Signalled from the DPC after a nonstall (fence) interrupt; the completion poller waits on it.
+    pub poller_event: KEvent,
+    /// 1 while the nonstall vectors are enabled and `poller_event` is initialized.
+    pub intr_armed: AtomicU32,
+    /// 1 once the ISR has claimed a nonstall interrupt: only then does the poller rely on it.
+    pub intr_proven: AtomicU32,
+    /// Enabled nonstall vectors (written before `intr_armed` is set).
+    pub intr_vectors: NonstallVectors,
     pub gsp_lock: AtomicU32,
     pub last_completed_fence: [AtomicU32; 8],
     pub adapter: GpuAdapter,
@@ -3683,6 +3692,8 @@ unsafe extern "system" fn hw_completion_poller(start_ctx: Pvoid) {
             }
         }
         // Drain any D3D12 submissions queued from DISPATCH_LEVEL and submit them to the GPU.
+        // Work still in this queue raises no interrupt, so the poller must not wait for one.
+        let mut queue_waiting = false;
         while !ctx.hw_exec.is_null() {
             let head = ctx.d3d_q_head.load(Ordering::Acquire);
             let tail = ctx.d3d_q_tail.load(Ordering::Acquire);
@@ -3693,6 +3704,7 @@ unsafe extern "system" fn hw_completion_poller(start_ctx: Pvoid) {
             any_pending = true;
             let poll_now_us = unsafe { KeQueryUnbiasedInterruptTime() / 10 };
             if poll_now_us.saturating_sub(item.enqueued_us) < 100 {
+                queue_waiting = true;
                 break;
             }
             let already_aborted = (item.node_ord as usize) < 8 && {
@@ -3732,9 +3744,18 @@ unsafe extern "system" fn hw_completion_poller(start_ctx: Pvoid) {
             ctx.d3d_q_head
                 .store(head.wrapping_add(1), Ordering::Release);
         }
-        // Low-latency bounded spin (up to 50 us) when work is in flight so D3D12/DirectML
-        // avoids 15.6 ms Windows timer-tick quantization; yield cleanly when idle.
-        if any_pending {
+        // Once the nonstall interrupt has been seen, wait for it instead of spinning: the ISR
+        // wakes this thread (ISR -> DPC -> event) as soon as a fence release lands, without
+        // keeping a CPU core busy. The timeout is only a fallback. Until the first interrupt has
+        // been claimed, and while D3D12 work is still queued here, keep the previous behaviour.
+        let use_intr = ctx.intr_proven.load(Ordering::Acquire) != 0 && !queue_waiting;
+        if use_intr {
+            let interval: i64 = if any_pending { -5_000 } else { -10_000 };
+            let ev = (&mut ctx.poller_event as *mut KEvent).cast();
+            let _ = unsafe { KeWaitForSingleObject(ev, 0, 0, 0, &interval) };
+        } else if any_pending {
+            // Low-latency bounded spin (up to 50 us) when work is in flight so D3D12/DirectML
+            // avoids 15.6 ms Windows timer-tick quantization; yield cleanly when idle.
             let spin_dl = unsafe { KeQueryUnbiasedInterruptTime() }.saturating_add(500);
             while unsafe { KeQueryUnbiasedInterruptTime() } < spin_dl
                 && ctx.poller_stop.load(Ordering::Acquire) == 0
@@ -3749,10 +3770,61 @@ unsafe extern "system" fn hw_completion_poller(start_ctx: Pvoid) {
     unsafe { PsTerminateSystemThread(0) };
 }
 
+/// Enables the graphics / copy engine nonstall vector in the CPU interrupt tree.
+/// Klog `IntArm`: a = vector count, b = `TOP` subtree mask, c = leaf 0 mask.
+unsafe fn nonstall_intr_arm(ctx: &mut WddmAdapterContext) {
+    use nv_win_core::gpu::MmioAccess;
+    let v = NonstallVectors::default_set();
+    ctx.intr_vectors = v;
+    unsafe { KeInitializeEvent(&mut ctx.poller_event, 1, 0) }; // SynchronizationEvent
+    for leaf in 0..nonstall_intr::INTR_LEAVES {
+        let m = v.leaf_mask[leaf];
+        if m != 0 {
+            let clr = NonstallVectors::leaf_reg(nonstall_intr::INTR_LEAF0, leaf);
+            let en = NonstallVectors::leaf_reg(nonstall_intr::INTR_LEAF_EN_SET0, leaf);
+            ctx.bar0_map.write32(clr, m);
+            ctx.bar0_map.write32(en, m);
+        }
+    }
+    ctx.intr_proven.store(0, Ordering::Release);
+    ctx.intr_armed.store(1, Ordering::Release);
+    ctx.bar0_map
+        .write32(nonstall_intr::INTR_TOP_EN_SET0, v.top_mask);
+    klog::record(
+        b"IntArm",
+        u64::from(v.count),
+        u64::from(v.top_mask),
+        u64::from(v.leaf_mask[0]),
+        0,
+    );
+}
+
+/// Disables the nonstall vectors again (poller stop, adapter stop or power down).
+unsafe fn nonstall_intr_disarm(ctx: &mut WddmAdapterContext) {
+    use nv_win_core::gpu::MmioAccess;
+    if ctx.intr_armed.swap(0, Ordering::AcqRel) == 0 {
+        return;
+    }
+    ctx.intr_proven.store(0, Ordering::Release);
+    let v = ctx.intr_vectors;
+    ctx.bar0_map
+        .write32(nonstall_intr::INTR_TOP_EN_CLEAR0, v.top_mask);
+    for leaf in 0..nonstall_intr::INTR_LEAVES {
+        let m = v.leaf_mask[leaf];
+        if m != 0 {
+            let dis = NonstallVectors::leaf_reg(nonstall_intr::INTR_LEAF_EN_CLEAR0, leaf);
+            let clr = NonstallVectors::leaf_reg(nonstall_intr::INTR_LEAF0, leaf);
+            ctx.bar0_map.write32(dis, m);
+            ctx.bar0_map.write32(clr, m);
+        }
+    }
+}
+
 unsafe fn start_hw_completion_poller(ctx: &mut WddmAdapterContext) {
     if !ctx.poller_thread.is_null() {
         return;
     }
+    unsafe { nonstall_intr_arm(ctx) };
     ctx.poller_stop.store(0, Ordering::Release);
     let mut th: Handle = core::ptr::null_mut();
     let st = unsafe {
@@ -3789,6 +3861,7 @@ unsafe fn stop_hw_completion_poller(ctx: &mut WddmAdapterContext) {
     if ctx.poller_thread.is_null() {
         return;
     }
+    unsafe { nonstall_intr_disarm(ctx) };
     ctx.poller_stop.store(1, Ordering::Release);
     let _ = unsafe { KeWaitForSingleObject(ctx.poller_thread, 0, 0, 0, core::ptr::null()) };
     unsafe { ObfDereferenceObject(ctx.poller_thread) };
@@ -5123,7 +5196,7 @@ unsafe extern "system" fn dxgk_ddi_escape(
 }
 
 unsafe extern "system" fn dxgk_ddi_interrupt_routine(
-    _miniport_device_context: Pvoid,
+    miniport_device_context: Pvoid,
     _message_number: u32,
 ) -> u8 {
     // All DMA_COMPLETED notifications are serialized at DIRQL through
@@ -5132,7 +5205,48 @@ unsafe extern "system" fn dxgk_ddi_interrupt_routine(
     // queue here -- doing so at DIRQL races with `state_lock` (DISPATCH_LEVEL)
     // and can report a fence already notified via `notify_dma_completed_sync`,
     // triggering BUGCHECK 0x119 (Arg1=1, Arg2==Arg3).
-    0
+    //
+    // The ISR only acknowledges the nonstall (fence release) interrupt and wakes the completion
+    // poller through the DPC; the poller still decides what is reported.
+    use nv_win_core::gpu::MmioAccess;
+    if miniport_device_context.is_null() {
+        return 0;
+    }
+    let ctx = unsafe { &mut *miniport_device_context.cast::<WddmAdapterContext>() };
+    if ctx.intr_armed.load(Ordering::Acquire) == 0 {
+        return 0;
+    }
+    let v = ctx.intr_vectors;
+    let top = ctx.bar0_map.read32(nonstall_intr::INTR_TOP0);
+    if top == u32::MAX || top & v.top_mask == 0 {
+        return 0;
+    }
+    let mut claimed = false;
+    for leaf in 0..nonstall_intr::INTR_LEAVES {
+        let m = v.leaf_mask[leaf];
+        if m == 0 || top & (1 << (leaf / 2)) == 0 {
+            continue;
+        }
+        let reg = NonstallVectors::leaf_reg(nonstall_intr::INTR_LEAF0, leaf);
+        let pending = ctx.bar0_map.read32(reg) & m;
+        if pending != 0 {
+            ctx.bar0_map.write32(reg, pending);
+            claimed = true;
+        }
+    }
+    if !claimed {
+        return 0;
+    }
+    ctx.intr_proven.store(1, Ordering::Release);
+    if let Some(queue_dpc) = ctx.dxgk_interface.dxgk_cb_queue_dpc {
+        let _ = unsafe { queue_dpc(ctx.dxgk_interface.device_handle) };
+    }
+    // Hopper and later with MSI: clear, then set the serviced TOP enables to re-arm delivery.
+    ctx.bar0_map
+        .write32(nonstall_intr::INTR_TOP_EN_CLEAR0, v.top_mask);
+    ctx.bar0_map
+        .write32(nonstall_intr::INTR_TOP_EN_SET0, v.top_mask);
+    1
 }
 
 unsafe extern "system" fn dxgk_ddi_dpc_routine(miniport_device_context: Pvoid) {
@@ -5140,6 +5254,9 @@ unsafe extern "system" fn dxgk_ddi_dpc_routine(miniport_device_context: Pvoid) {
         return;
     }
     let ctx = unsafe { &mut *miniport_device_context.cast::<WddmAdapterContext>() };
+    if ctx.intr_armed.load(Ordering::Acquire) != 0 {
+        let _ = unsafe { KeSetEvent(&mut ctx.poller_event, 0, 0) };
+    }
     {
         let _guard = unsafe { ctx.state_lock.lock_at_dpc() };
         if !ctx.gsp_session.is_null() {
