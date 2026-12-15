@@ -143,6 +143,25 @@ const ENGINE_COPY0: u32 = 9;
 const ADDR_SYSMEM: u32 = 1;
 const NV_MEMORY_CACHED: u32 = 0;
 
+/// Kernel copies on a copy channel (`ce_copy_and_wait`): push-buffer page at this offset inside
+/// the channel's 128 KiB KMD VA window (after GPFIFO, fence push buffer and semaphore), and its own
+/// semaphore slot inside `sem_dma`, apart from the channel fence at offset 0.
+const COPY_PB_VA_OFF: u64 = 0x1_2000;
+const COPY_SEM_OFF: usize = 0x100;
+
+/// Result of [`HwExecManager::ce_copy_and_wait`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CeCopyStatus {
+    /// The copy engine finished the copy.
+    Done = 0,
+    /// The channel is not a ready copy channel.
+    NoChannel = 1,
+    /// The copy did not finish within the timeout.
+    Timeout = 2,
+    /// The push buffer could not be set up (allocation, size).
+    SetupFailed = 3,
+}
+
 /// Per-WDDM-process hardware VASpace wrapping WDDM's 47-bit `PD2` under `PD4[0] -> PD3[0]`.
 pub struct HwVaSpace {
     pub in_use: bool,
@@ -244,6 +263,10 @@ pub struct HwChannel {
     pub patch_ctx_dma: Option<DmaAllocation>,
     pub num_siblings: u8,
     pub siblings: [SiblingChannel; GR0_SIBLING_COUNT],
+    /// Kernel copy push buffer (copy channels only, created on first use; see `ce_copy_and_wait`).
+    pub copy_pb_dma: Option<DmaAllocation>,
+    /// Last semaphore value released by a kernel copy (`sem_dma + COPY_SEM_OFF`).
+    pub copy_seq: u32,
 }
 
 /// Adapter-wide NonPagedPool manager for live Blackwell VASpaces and hardware channels.
@@ -1930,6 +1953,129 @@ impl HwExecManager {
         (cur_sem, gp_get, elapsed)
     }
 
+    /// Copies `len` bytes from GPU VA `src_va` to `dst_va` (in channel `ch_idx`'s address space)
+    /// on the channel's copy engine and waits up to `timeout_us` for it to finish. Used for
+    /// `DXGK_OPERATION_VIRTUAL_TRANSFER` on the paging context's copy channel. Must run at
+    /// PASSIVE_LEVEL with the GSP lock held (the channel's GPFIFO is shared state).
+    ///
+    /// # Safety
+    /// `bar0` must be the adapter's mapped BAR0, and `src_va`/`dst_va` must be mapped for `len`
+    /// bytes in the channel's address space (VidMm's paging window for a transfer).
+    #[inline(never)]
+    pub unsafe fn ce_copy_and_wait(
+        &mut self,
+        bar0: &mut MappedBar0,
+        ch_idx: usize,
+        src_va: u64,
+        dst_va: u64,
+        len: u64,
+        timeout_us: u64,
+    ) -> CeCopyStatus {
+        use nv_win_core::gpu::ce_copy::{copy_words, encode_copy};
+        if ch_idx >= MAX_HW_CHANNELS {
+            return CeCopyStatus::NoChannel;
+        }
+        {
+            let ch = &self.channels[ch_idx];
+            if !ch.in_use || !ch.ready || ch.copy_handle == 0 || ch.sem_dma.is_none() {
+                return CeCopyStatus::NoChannel;
+            }
+        }
+        if len == 0 || copy_words(len) * 4 > 0x1000 {
+            return CeCopyStatus::SetupFailed;
+        }
+        // The channel's KMD window starts 0x1_0000 below its fence push buffer.
+        let pb_va = self.channels[ch_idx].fence_pb_va - 0x1_0000 + COPY_PB_VA_OFF;
+        if self.channels[ch_idx].copy_pb_dma.is_none() {
+            let Some(pb) = (unsafe { DmaAllocation::alloc_coherent(0x1000, DEFAULT_DMA_MAX_PHYS) })
+            else {
+                return CeCopyStatus::SetupFailed;
+            };
+            let va_idx = self.channels[ch_idx].vaspace_idx;
+            self.map_kmd_pages(va_idx, pb_va, pb.phys_addr(), 1);
+            self.channels[ch_idx].copy_pb_dma = Some(pb);
+        }
+        // VidMm rewrote the paging window's page tables (on the CPU) just before this transfer.
+        flush_tlb_gb202(bar0);
+
+        let ch = &mut self.channels[ch_idx];
+        let seq = match ch.copy_seq.wrapping_add(1) {
+            0 => 1,
+            v => v,
+        };
+        let sem_va = ch.sem_va + COPY_SEM_OFF as u64;
+        let (Some(pb), Some(gpfifo), Some(userd), Some(sem)) = (
+            ch.copy_pb_dma.as_mut(),
+            ch.gpfifo_dma.as_mut(),
+            ch.userd_dma.as_mut(),
+            ch.sem_dma.as_ref(),
+        ) else {
+            return CeCopyStatus::NoChannel;
+        };
+        let mut words = [0u32; 64];
+        let Some(n) = encode_copy(src_va, dst_va, len, sem_va, seq, &mut words) else {
+            return CeCopyStatus::SetupFailed;
+        };
+        let pb_ptr = pb.as_mut_ptr().cast::<u32>();
+        for (i, w) in words[..n].iter().enumerate() {
+            unsafe { ptr::write_volatile(pb_ptr.add(i), *w) };
+        }
+        let Ok(gp) = GpEntry::encode(
+            HostFormat::Hopper { segment_base: 0 },
+            pb_va,
+            (n * 4) as u32,
+            false,
+        ) else {
+            return CeCopyStatus::SetupFailed;
+        };
+        let gp_ptr = gpfifo.as_mut_ptr().cast::<u64>();
+        let put = ch.gp_put;
+        unsafe { ptr::write_volatile(gp_ptr.add((put & GPFIFO_MASK) as usize), gp.0) };
+        let put = (put + 1) & GPFIFO_MASK;
+        ch.gp_put = put;
+        ch.copy_seq = seq;
+        fence(Ordering::SeqCst);
+        unsafe {
+            ptr::write_volatile(
+                userd.as_mut_ptr().add(USERD_GP_PUT as usize).cast::<u32>(),
+                put,
+            );
+        }
+        fence(Ordering::SeqCst);
+        bar0.write32(NV_VIRTUAL_FUNCTION_DOORBELL_BAR0, ch.work_submit_token);
+
+        let sem_ptr = unsafe { sem.as_ptr().add(COPY_SEM_OFF).cast::<u64>() };
+        let target = u64::from(seq);
+        let start = now_us();
+        let spin_dl = start.saturating_add(2_000);
+        let dl = start.saturating_add(timeout_us);
+        loop {
+            let v = unsafe { ptr::read_volatile(sem_ptr) };
+            if v == target {
+                return CeCopyStatus::Done;
+            }
+            let now = now_us();
+            if now >= dl {
+                break;
+            }
+            if now >= spin_dl {
+                sleep_100us();
+            } else {
+                core::hint::spin_loop();
+            }
+        }
+        let gp_get =
+            unsafe { ptr::read_volatile(userd.as_ptr().add(USERD_GP_GET as usize).cast::<u32>()) };
+        klog::record(
+            b"CeTout",
+            u64::from(seq),
+            unsafe { ptr::read_volatile(sem_ptr) },
+            u64::from(gp_get),
+            u64::from(put),
+        );
+        CeCopyStatus::Timeout
+    }
+
     /// Non-blocking submission with short fast-path spin (`fast_spin_us`).
     /// Returns `true` if hardware already completed `fence_id` (caller notifies immediately),
     /// or `false` if left pending for the background completion poller thread (preventing
@@ -2327,6 +2473,8 @@ impl HwExecManager {
                 self.channels[i].gpfifo_dma.take();
                 self.channels[i].fence_pb_dma.take();
                 self.channels[i].sem_dma.take();
+                self.channels[i].copy_pb_dma.take();
+                self.channels[i].copy_seq = 0;
                 self.channels[i].main_ctx_dma.take();
                 self.channels[i].patch_ctx_dma.take();
                 self.channels[i].num_siblings = 0;

@@ -4359,12 +4359,21 @@ unsafe extern "system" fn dxgk_ddi_build_paging_buffer(
                     .as_ptr()
                     .cast::<DxgkBuildPagingTransferVirtual>())
             };
+            // DXGK_OPERATION_VIRTUAL_TRANSFER: VidMm moves an allocation between VRAM and system
+            // memory (eviction when VRAM is overcommitted, and back). Both addresses are in the
+            // paging process's address space, where the paging context owns a copy-engine
+            // channel: let the copy engine do it. Klog "PgXfer": a = source VA, b = destination
+            // VA, c = bytes, d = status << 28 | microseconds (status: 0 copied, 1 no copy
+            // channel, 2 timeout, 3 setup failed; anything but 0 means the data was not copied).
+            let t0 = unsafe { KeQueryUnbiasedInterruptTime() } / 10;
+            let status = unsafe { ce_transfer(ctx, arg.h_system_context, tv) };
+            let us = (unsafe { KeQueryUnbiasedInterruptTime() } / 10).saturating_sub(t0);
             klog::record(
                 b"PgXfer",
                 tv.source_virtual_address,
                 tv.destination_virtual_address,
                 tv.transfer_size_in_bytes,
-                u64::from(tv.transfer_direction),
+                ((status as u64) << 28) | us.min(0x0fff_ffff),
             );
             crate::hw_exec::flush_tlb_gb202(&mut ctx.bar0_map);
         }
@@ -4482,6 +4491,40 @@ unsafe extern "system" fn dxgk_ddi_build_paging_buffer(
         .wddm_state
         .build_paging_op(arg.operation, 0, 0, 0, Aperture::Video, None);
     NtStatus::SUCCESS.raw()
+}
+
+/// Copies a `VIRTUAL_TRANSFER` on the copy engine of the paging context `h_system_context`.
+///
+/// # Safety
+/// Runs at PASSIVE_LEVEL from `DxgkDdiBuildPagingBuffer`; `h_system_context` is the context
+/// handle dxgkrnl passed with the paging buffer (or null).
+unsafe fn ce_transfer(
+    ctx: &mut WddmAdapterContext,
+    h_system_context: Pvoid,
+    tv: &DxgkBuildPagingTransferVirtual,
+) -> crate::hw_exec::CeCopyStatus {
+    use crate::hw_exec::CeCopyStatus;
+    /// A 64 MiB transfer takes milliseconds on the copy engine; allow ample margin.
+    const CE_TRANSFER_TIMEOUT_US: u64 = 2_000_000;
+    if h_system_context.is_null() || ctx.hw_exec.is_null() || ctx.gsp_session.is_null() {
+        return CeCopyStatus::NoChannel;
+    }
+    let handle = unsafe { (*h_system_context.cast::<WddmContextWrapper>()).handle };
+    let _gsp_guard = GspLockGuard::acquire(&ctx.gsp_lock);
+    let hw = unsafe { &mut *ctx.hw_exec };
+    let Some(ch_idx) = hw.find_channel(handle) else {
+        return CeCopyStatus::NoChannel;
+    };
+    unsafe {
+        hw.ce_copy_and_wait(
+            &mut ctx.bar0_map,
+            ch_idx,
+            tv.source_virtual_address,
+            tv.destination_virtual_address,
+            tv.transfer_size_in_bytes,
+            CE_TRANSFER_TIMEOUT_US,
+        )
+    }
 }
 
 unsafe extern "system" fn dxgk_ddi_submit_command(
