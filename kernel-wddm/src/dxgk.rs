@@ -2425,6 +2425,18 @@ unsafe fn start_runtime(
         );
     }
 
+    // Fail closed for every family without a live start path (issues #55, #86). Returning
+    // STATUS_SUCCESS here let dxgkrnl/VidMm initialise a half-started adapter (0x7E in
+    // `dxgmms2!VIDMM_GLOBAL::InitPagingProcessVaSpace` on GA106). Nothing below has run yet: no
+    // GSP DMA, no FLR/SBR. The error status reaches `finish_start`, whose `stop_runtime` is the
+    // single failed-start unwind (group end, BAR0 unmap, adapter stop, log flush). Blackwell2
+    // is unaffected.
+    if let Err(status) =
+        nv_win_core::gpu::start_gate::admit_or_refuse(&identity, &mut KernelStartRefusal)
+    {
+        return status.raw();
+    }
+
     // The live session implementation supports Blackwell2. A terminal
     // error on this path cannot fall through to adapter publication.
     let mut uuid = None;
@@ -2486,6 +2498,38 @@ unsafe fn start_runtime(
         ctx.model.adapter(),
     );
     NtStatus::SUCCESS.raw()
+}
+
+/// Kernel side of the StartDevice fail-closed refusal (`start_gate::admit_or_refuse`). Runs at
+/// PASSIVE_LEVEL inside `start_runtime`, before any GSP/FLR work.
+struct KernelStartRefusal;
+
+impl nv_win_core::gpu::start_gate::StartRefusalOps for KernelStartRefusal {
+    fn log_unsupported(
+        &mut self,
+        identity: &nv_win_core::gpu::ProbedIdentity,
+        reason: nv_win_core::gpu::start_gate::UnsupportedReason,
+        status: NtStatus,
+        line: &[u8],
+    ) {
+        klog::record(
+            b"StartUnsup",
+            u64::from(identity.boot_id.chip_id),
+            u64::from(identity.arch_family as u32),
+            u64::from(reason.code()),
+            u64::from(status.raw() as u32),
+        );
+        klog::record_str(b"StartUnsup", line);
+        unsafe {
+            DbgPrintEx(
+                DPFLTR_IHVVIDEO_ID,
+                DPFLTR_ERROR_LEVEL,
+                c"[nvdriver_wddm] StartDevice: %.*s\n".as_ptr().cast(),
+                line.len() as i32,
+                line.as_ptr(),
+            );
+        }
+    }
 }
 
 unsafe extern "system" fn dxgk_ddi_stop_device(miniport_device_context: Pvoid) -> NtStatusRaw {
