@@ -335,6 +335,14 @@ pub const PRODUCTS: &[Product] = &[
         ArchFamily::Ampere,
         Route::BothGsp,
     ),
+    // GA104M. Same id, name, and BothGsp route as nvdriver `hardware/generated.rs`.
+    // Issue #6 stock baseline: PCI\VEN_10DE&DEV_249D, rev A1.
+    p(
+        0x249d,
+        "NVIDIA GeForce RTX 3070 Laptop GPU",
+        ArchFamily::Ampere,
+        Route::BothGsp,
+    ),
     p(
         0x2504,
         "NVIDIA GeForce RTX 3060",
@@ -616,6 +624,64 @@ pub fn pci_admitted(class: u8, subclass: u8, vendor: u16, device: u16) -> bool {
     admit_pci_device(vendor, device).is_some()
 }
 
+/// PCI id words the stock `UMDRIVERPRIVATE` blob stores for one device.
+/// `pci_ven_dev` is `(device << 16) | 0x10de`, the same packing as `rmapi`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProbePciNeedles {
+    pub pci_dev: u32,
+    pub pci_ven_dev: u32,
+}
+
+/// Selects an admitted NVIDIA device for the read-only wire probe.
+/// KMT physical-adapter ids are 32-bit; a value that does not fit a PCI id is rejected.
+pub fn probe_select(vendor: u32, device: u32) -> Option<&'static Product> {
+    let vendor = u16::try_from(vendor).ok()?;
+    let device = u16::try_from(device).ok()?;
+    admit_pci_device(vendor, device)
+}
+
+pub fn probe_pci_needles(device: u16) -> ProbePciNeedles {
+    ProbePciNeedles {
+        pci_dev: u32::from(device),
+        pci_ven_dev: (u32::from(device) << 16) | u32::from(NVIDIA_PCI_VENDOR_ID),
+    }
+}
+
+/// `\\.\NvAdminDevice` sizes in the probe were checked on the RTX 5090 only.
+pub fn probe_nvadmin_enabled(device: u16) -> bool {
+    device == 0x2b85
+}
+
+/// Parses `249d`, `0x249d`, or `10de:249d`. An id that is not admitted is rejected.
+pub fn parse_probe_device_arg(arg: &str) -> Option<u16> {
+    let s = arg.trim();
+    let hex = if let Some(rest) = s.strip_prefix("10de:").or_else(|| s.strip_prefix("10DE:")) {
+        rest
+    } else if let Some(rest) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
+        rest
+    } else {
+        s
+    };
+    if hex.is_empty() {
+        return None;
+    }
+    let id = u16::from_str_radix(hex, 16).ok()?;
+    admit_pci_device(NVIDIA_PCI_VENDOR_ID, id)?;
+    Some(id)
+}
+
+/// Index into `seen` `(vendor, device)` pairs.
+/// A requested id must be admitted and present. With no request, the first admitted device wins.
+pub fn choose_probe_adapter(requested: Option<u16>, seen: &[(u32, u32)]) -> Option<usize> {
+    if let Some(want) = requested {
+        return seen.iter().position(|&(vendor, device)| {
+            probe_select(vendor, device).is_some_and(|prod| prod.device == want)
+        });
+    }
+    seen.iter()
+        .position(|&(vendor, device)| probe_select(vendor, device).is_some())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -635,6 +701,7 @@ mod tests {
             (0x1db5, ArchFamily::Volta, Route::PreGsp),
             (0x1e04, ArchFamily::Turing, Route::BothGsp),
             (0x20b2, ArchFamily::Ampere, Route::BothGsp),
+            (0x249d, ArchFamily::Ampere, Route::BothGsp),
             (0x2684, ArchFamily::Ada, Route::BothGsp),
             (0x2330, ArchFamily::Hopper, Route::GspOnly),
             (0x2901, ArchFamily::Blackwell1, Route::GspOnly),
@@ -653,5 +720,47 @@ mod tests {
         assert!(admit_pci_device(0x1af4, 0x1050).is_none()); // VirtIO GPU
         assert!(admit_pci_device(0x1002, 0x13c0).is_none()); // AMD iGPU
         assert!(!pci_admitted(0x02, 0x00, 0x10de, 0x2b85)); // non-display PCI class
+    }
+
+    #[test]
+    fn admits_rtx_3070_laptop_and_selects_it_for_the_probe() {
+        let laptop = admit_pci_device(0x10de, 0x249d).expect("RTX 3070 Laptop must be admitted");
+        assert_eq!(laptop.name, "NVIDIA GeForce RTX 3070 Laptop GPU");
+        assert_eq!(laptop.family, ArchFamily::Ampere);
+        assert_eq!(laptop.route, Route::BothGsp);
+        assert!(pci_admitted(0x03, 0x00, 0x10de, 0x249d));
+
+        assert_eq!(
+            probe_pci_needles(0x249d),
+            ProbePciNeedles {
+                pci_dev: 0x0000_249d,
+                pci_ven_dev: 0x249d_10de,
+            }
+        );
+        assert_eq!(
+            probe_pci_needles(0x2b85),
+            ProbePciNeedles {
+                pci_dev: 0x0000_2b85,
+                pci_ven_dev: 0x2b85_10de,
+            }
+        );
+
+        // Issue #6 capture: Intel Iris Xe first, then the NVIDIA dGPU.
+        let seen = [(0x8086u32, 0x46a6u32), (0x10deu32, 0x249du32)];
+        assert!(probe_select(0x8086, 0x46a6).is_none());
+        assert_eq!(choose_probe_adapter(None, &seen), Some(1));
+        assert_eq!(choose_probe_adapter(Some(0x249d), &seen), Some(1));
+        assert_eq!(choose_probe_adapter(Some(0x2b85), &seen), None);
+        assert_eq!(choose_probe_adapter(None, &[(0x10de, 0x2b85)]), Some(0));
+
+        assert_eq!(parse_probe_device_arg("249d"), Some(0x249d));
+        assert_eq!(parse_probe_device_arg("0x249D"), Some(0x249d));
+        assert_eq!(parse_probe_device_arg("10de:249d"), Some(0x249d));
+        assert_eq!(parse_probe_device_arg("2b85"), Some(0x2b85));
+        assert!(parse_probe_device_arg("46a6").is_none());
+        assert!(parse_probe_device_arg("249c").is_none());
+
+        assert!(!probe_nvadmin_enabled(0x249d));
+        assert!(probe_nvadmin_enabled(0x2b85));
     }
 }

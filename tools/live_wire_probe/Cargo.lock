@@ -7,8 +7,16 @@ name = "live-wire-probe"
 version = "0.1.0"
 dependencies = [
  "nv-win-abi",
+ "nv-win-core",
 ]
 
 [[package]]
 name = "nv-win-abi"
 version = "0.1.0"
+
+[[package]]
+name = "nv-win-core"
+version = "0.1.0"
+dependencies = [
+ "nv-win-abi",
+]
