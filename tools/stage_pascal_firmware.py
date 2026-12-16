@@ -4,9 +4,9 @@
 Reads the stock NVIDIA R580 Windows kernel driver already installed on this
 machine (DriverStore `nv_dispi.inf_amd64_*\\nvlddmkm.sys`, or `--sys PATH`),
 finds the GP10x falcon firmware records that the nvdriver Linux GP102 path
-loads, and writes them, still in their stored (packed) form, into one
-`NVRSFW01` container at `%SystemRoot%\\System32\\drivers\\pascal_gp10x.bin`
-(`--out` to change).
+loads (the complete GP102 set, nothing from linux-firmware), and writes them,
+still in their stored (packed) form, into one `NVRSFW01` container at
+`%SystemRoot%\\System32\\drivers\\pascal_gp10x.bin` (`--out` to change).
 
 Both defaults (the DriverStore that is searched and the output path) are
 derived from the `SystemRoot` environment variable, so they follow the active
@@ -25,9 +25,25 @@ Selection
 Every role is identified by the SHA-256 of its decoded payload (and of its
 stored bytes). The digests were taken from the records that
 `nvdriver/tools/extract_gv100_firmware.py` writes for the Linux 580.178.04
-packs `gp107-acr.fw`, `gp107-pmu.fw` and `gp10x.fw`, which are exactly the
-NVIDIA-sourced packs the Linux GP102 bring-up requests. Windows 582.78 carries
-byte-identical stored bytes for all 22 records.
+packs:
+
+  gp107-acr.fw, gp107-pmu.fw, gp10x.fw   the NVIDIA-sourced packs production
+                                         nvdriver requests for GP102 (22 roles)
+  gp102-gr.fw                            GP102 GR netlist and FECS/GPCCS boot
+                                         loaders, metadata, LSF signatures (7)
+  gp102-r580-l2.fw                       acr/bl, acr/ucode_unload and
+                                         nvdec/scrubber bundles (14 roles; its
+                                         two unload_bl records are already in
+                                         gp10x.fw and are not repeated)
+
+The last two replace everything the Linux GP102 path otherwise reads from
+linux-firmware `nvidia/gp102/*` (bench/gp102-r580-gr, run end to end on two
+GTX 1080 Ti with the Linux driver). Windows 582.78 carries byte-identical
+stored bytes for all 43 records.
+
+All records go into one container. Descriptors are unique across the five
+Linux packs, so `descriptor()` and `tagged(bundle, tag)` lookups return the same
+record as in the pack it came from.
 
 Records that belong to a tagged bundle are only accepted from a BINDATA
 archive group that holds exactly the same tags with the same payloads, so the
@@ -173,6 +189,75 @@ ROLES: Tuple[Role, ...] = (
     Role("acr_unload_bl_code", "gp10x", 0x114fb18, 0x11432e0, 0x23, 0xb, 768, 303,
          "18328b687f89e21857dddffc7ed8d41b6554367b95660af0b158e9dd3bba8293",
          "ea3086fd925c20a9c91cc554fa93ce61c9287b9ece2ee09a2959c0edbc992a7b"),
+    # gp102-gr.fw: GP102 (chip HAL 0x1e) GR LS firmware, selected directly by descriptor.
+    # GR +0x12b0 -> netlist (FECS/GPCCS code+data in regions 1/0/3/2, sw_* tables in 4-7);
+    # FECS +0x130/+0x138/+0xb8 and GPCCS +0x140/+0x148/+0xc8 -> loader, metadata, signature.
+    Role("gr_netlist", "gp102-gr", 0x11482d0, 0, 0, 0xb, 90504, 34212,
+         "0cdb9b0c351dd24a2ab4d0c493384d37151375b6cf649e2743ec193a6807f436",
+         "08c047c5f61309cd92dc58f4454b483ff528ee13496da74e945c06966ed1d604"),
+    Role("fecs_bl", "gp102-gr", 0x11492f0, 0, 0, 0xb, 512, 200,
+         "a350776acb6d80ac30594f962aa6e02f9ae8080960773914648aeae7aadc504c",
+         "5103b032b721c889965053038e25196d220330eb67f0e433cbb520952406f196"),
+    Role("fecs_bl_desc", "gp102-gr", 0x11493f8, 0, 0, 0x2, 24, 24,
+         "b84cbd2a302f66b68073378c9a9989ef22b4e0e6771263c2b5478d1072b9a011",
+         "b84cbd2a302f66b68073378c9a9989ef22b4e0e6771263c2b5478d1072b9a011"),
+    Role("fecs_sig", "gp102-gr", 0x1148ae0, 0, 0, 0x2, 192, 192,
+         "b344315ce4f60ab5541349b222df47d5235a95795f6f92a163a9fa6e814b0d37",
+         "b344315ce4f60ab5541349b222df47d5235a95795f6f92a163a9fa6e814b0d37"),
+    Role("gpccs_bl", "gp102-gr", 0x114a478, 0, 0, 0xb, 512, 199,
+         "7f78dd896c0efef9eac0c2db7e7f9f10682394b5a16478a306ab7188aeea9e39",
+         "85ed3f85a9b72750fd13c59e68c5242e22ed90229a38e5836659791505946fbd"),
+    Role("gpccs_bl_desc", "gp102-gr", 0x114a568, 0, 0, 0x2, 24, 24,
+         "8dfd044c4ebd59782df05899d29447161e388adfa935e1d1bfe5b516b14d23ae",
+         "8dfd044c4ebd59782df05899d29447161e388adfa935e1d1bfe5b516b14d23ae"),
+    Role("gpccs_sig", "gp102-gr", 0x1149c98, 0, 0, 0x2, 192, 192,
+         "76a023f9dc2a69895a3878b3f2d3f29767d97720803ff3280400e5a61a76065a",
+         "76a023f9dc2a69895a3878b3f2d3f29767d97720803ff3280400e5a61a76065a"),
+    # gp102-r580-l2.fw: SEC2 +0x3a0 HS boot loader bundle (acr/bl)
+    Role("acr_bl_code", "gp102-r580-l2", 0x1153d60, 0x11401d8, 0x23, 0xb, 768, 303,
+         "f21f1cfbb8fffa8067685314367fc4c50f3f84dd99eda7c19db4292d9269b9d9",
+         "915b865b03c81a41f2682fbcea0788127a408972186ad2eabab39db59f6840a4"),
+    Role("acr_bl_header", "gp102-r580-l2", 0x1153d78, 0x11401d8, 0x12, 0x2, 24, 24,
+         "3196d0c5e8817736651f0d888951d4f7aca10dfa4dedd908bac760e8c3335faf",
+         "3196d0c5e8817736651f0d888951d4f7aca10dfa4dedd908bac760e8c3335faf"),
+    # gp102-r580-l2.fw: OBJACR +0x308 HS unload bundle (acr/ucode_unload)
+    Role("acr_unload_image", "gp102-r580-l2", 0x1152e48, 0x1140dd8, 0x23, 0xb, 2816, 1775,
+         "c957f3876bf0bed1229140cb7cb7bc364bb0d4456e8a4a5c8d5cc9ac7a13f7a3",
+         "e886fc905b7d129be427c2624e692d90dad4133ae3e031beef366aa3e434ad95"),
+    Role("acr_unload_layout", "gp102-r580-l2", 0x1152e60, 0x1140dd8, 0x18, 0xb, 36, 25,
+         "6d7e899c576031f4b7c8449d3ad72e764f8f6ae6624d8e075e245e175e0b1cd8",
+         "0ad38039513d68e743c53bb52574637eb084f39bc1bc32a7a5fc11ab0f32c6cc"),
+    Role("acr_unload_sig_prod", "gp102-r580-l2", 0x1152e78, 0x1140dd8, 0x3d, 0xa, 16, 16,
+         "d970abff09af139e9b16d6f0842d783ef4e01b8f789a5432b6ceb609e7586d1e",
+         "d970abff09af139e9b16d6f0842d783ef4e01b8f789a5432b6ceb609e7586d1e"),
+    Role("acr_unload_sig_debug", "gp102-r580-l2", 0x1152e90, 0x1140dd8, 0x39, 0xa, 16, 16,
+         "fa79fe7e2fc5c64a9ebda456ca0ed20bc1aa5be4fbe2d977c4e8884d945aa4a4",
+         "fa79fe7e2fc5c64a9ebda456ca0ed20bc1aa5be4fbe2d977c4e8884d945aa4a4"),
+    Role("acr_unload_patch_location", "gp102-r580-l2", 0x1152ea8, 0x1140dd8, 0x3b, 0xa, 4, 4,
+         "f4655d86259e078f8fcd27d2c9da5af6cff89c68b655e861aa523730bf7b05e7",
+         "f4655d86259e078f8fcd27d2c9da5af6cff89c68b655e861aa523730bf7b05e7"),
+    Role("acr_unload_patch_index", "gp102-r580-l2", 0x1152ec0, 0x1140dd8, 0x3a, 0xa, 4, 4,
+         "df3f619804a92fdb4057192dc43dd748ea778adc52bc498ce80524c014b81119",
+         "df3f619804a92fdb4057192dc43dd748ea778adc52bc498ce80524c014b81119"),
+    # gp102-r580-l2.fw: OBJBSP +0x260 NVDEC HS bundle (nvdec/scrubber; 0xe prod, 0xd debug)
+    Role("scrubber_image", "gp102-r580-l2", 0x114b318, 0x1146f18, 0x23, 0xb, 3584, 2038,
+         "c581260c32738792a606c437d4b25b55014de6969f7d3aa084a54d3a5e434dc2",
+         "ad1661372038246349529276eb3feb70c4d1acb78e4e8f99d1aa3fbc3bba7d8b"),
+    Role("scrubber_layout", "gp102-r580-l2", 0x114b330, 0x1146f18, 0x18, 0xb, 36, 25,
+         "d9742ed92f02dcaa5cf2f4e35aeefa509daddbfe39ec0e22342c6c07f3098d84",
+         "00e66cbbcedac5f27f1a7baf8cc0dbb5351856af909451089d8dd6594b8409f4"),
+    Role("scrubber_patch_location", "gp102-r580-l2", 0x114b348, 0x1146f18, 0x31, 0xa, 4, 4,
+         "adc671d807e961c3ca7feeed16a7be28f816664fd7932c9202ba6640df96e6db",
+         "adc671d807e961c3ca7feeed16a7be28f816664fd7932c9202ba6640df96e6db"),
+    Role("scrubber_patch_index", "gp102-r580-l2", 0x114b360, 0x1146f18, 0x32, 0xa, 4, 4,
+         "df3f619804a92fdb4057192dc43dd748ea778adc52bc498ce80524c014b81119",
+         "df3f619804a92fdb4057192dc43dd748ea778adc52bc498ce80524c014b81119"),
+    Role("scrubber_sig_debug", "gp102-r580-l2", 0x114b378, 0x1146f18, 0xd, 0xa, 16, 16,
+         "f25c2b207901a0db3885f59cdde8e465aba8bb827e6a91335cacf5a34c8f783c",
+         "f25c2b207901a0db3885f59cdde8e465aba8bb827e6a91335cacf5a34c8f783c"),
+    Role("scrubber_sig_prod", "gp102-r580-l2", 0x114b390, 0x1146f18, 0xe, 0xa, 16, 16,
+         "86137d85fb8abe8b37338815a849562e71e4216ccb0fc008934d517b69797647",
+         "86137d85fb8abe8b37338815a849562e71e4216ccb0fc008934d517b69797647"),
 )
 # fmt: on
 
@@ -509,15 +594,15 @@ def main(argv: Optional[List[str]] = None) -> int:
     known = KNOWN_SOURCES.get(digest.hex())
     print(f"Source build: {known}" if known else "Source build: not in the verified list; selecting by digest")
     if missing:
-        print(f"error: {len(missing)} of {len(ROLES)} GP10x firmware roles are not in this driver:", file=sys.stderr)
+        print(f"error: {len(missing)} of {len(ROLES)} GP10x/GP102 firmware roles are not in this driver:", file=sys.stderr)
         for name in missing:
             role = next(r for r in ROLES if r.name == name)
-            print(f"  {name:<24} {role.decoded_size:>7} B  sha256 {role.decoded_sha256[:16]}", file=sys.stderr)
-        print("This driver build does not carry the R580 images the GP10x path was verified with.", file=sys.stderr)
+            print(f"  {name:<26} {role.pack:<14} {role.decoded_size:>7} B  sha256 {role.decoded_sha256[:16]}", file=sys.stderr)
+        print("This driver build does not carry the R580 images the GP10x/GP102 path was verified with.", file=sys.stderr)
         return 1
     for item in selected:
         role = item.role
-        print(f"  {role.name:<24} desc {role.descriptor:#x} tag {role.tag:#04x} "
+        print(f"  {role.name:<26} desc {role.descriptor:#x} tag {role.tag:#04x} "
               f"{role.decoded_size:>7} B (stored {len(item.stored):>6}) @ file {item.record.offset:#x}")
     blob = pack_container(digest, selected)
     print(f"Container: {len(selected)} records, {len(blob)} bytes, SHA-256 {hashlib.sha256(blob).hexdigest()}")

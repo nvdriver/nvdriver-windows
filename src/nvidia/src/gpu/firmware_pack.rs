@@ -6,6 +6,9 @@
 //! writes it from the user's own installed R580 `nvlddmkm.sys` into
 //! `\SystemRoot\System32\drivers\pascal_gp10x.bin`. Both carry the same records with the
 //! same descriptor/bundle/tag/flags values, so lookups are identical on both platforms.
+//! The staged file holds the 22 [`Gp10xRole`] records followed by the 21 [`Gp102Role`]
+//! records (the Linux `gp102-gr.fw` and `gp102-r580-l2.fw` packs); descriptors are unique
+//! across all five Linux packs, so one container answers every Linux lookup.
 //!
 //! Layout, little endian:
 //!
@@ -189,7 +192,29 @@ impl<'a> Pack<'a> {
 
     /// The record that fills a GP10x role, if present with the expected identity and size.
     pub fn gp10x(&self, role: Gp10xRole) -> Option<Record<'a>> {
-        let spec = role.spec();
+        self.role(role.spec())
+    }
+
+    /// The record that fills a GP102 role, if present with the expected identity and size.
+    pub fn gp102(&self, role: Gp102Role) -> Option<Record<'a>> {
+        self.role(role.spec())
+    }
+
+    /// Check that every GP102-specific role is present; returns the first missing role.
+    /// A complete GP102 container also needs [`Pack::validate_gp10x`].
+    pub fn validate_gp102(&self) -> Result<(), Gp102Role> {
+        match Gp102Role::ALL
+            .iter()
+            .find(|role| self.gp102(**role).is_none())
+        {
+            Some(role) => Err(*role),
+            None => Ok(()),
+        }
+    }
+
+    /// Look a role up the way nvdriver does (by descriptor, or by bundle and tag) and
+    /// accept it only with the expected identity, header and stored size.
+    fn role(&self, spec: RoleSpec) -> Option<Record<'a>> {
         let record = if spec.bundle == 0 {
             self.descriptor(spec.descriptor)?
         } else {
@@ -215,7 +240,7 @@ impl<'a> Pack<'a> {
     }
 }
 
-/// Identity of one GP10x record in the Linux 580.178.04 packs.
+/// Identity of one GP10x or GP102 record in the Linux 580.178.04 packs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RoleSpec {
     pub name: &'static str,
@@ -416,6 +441,185 @@ impl Gp10xRole {
     }
 }
 
+/// The GP102 (chip HAL 0x1e) records that replace linux-firmware `nvidia/gp102/*`,
+/// from nvdriver's Linux 580.178.04 packs `gp102-gr.fw` (GR netlist, FECS/GPCCS boot
+/// loaders, metadata and LSF signatures) and `gp102-r580-l2.fw` (acr/bl, acr/ucode_unload
+/// and nvdec/scrubber bundles). The `gp102-r580-l2.fw` pack also carries the acr/unload_bl
+/// bundle 0x11432e0; those two records are [`GP102_SHARED_GP10X_ROLES`] and are not
+/// repeated here. Only identity and lookup are covered: netlist regions are not parsed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Gp102Role {
+    /// GR netlist 0x11482d0: FECS/GPCCS code and data (regions 1/0/3/2) and the
+    /// sw_bundle_init/sw_ctx/sw_nonctx/sw_method_init tables (regions 4-7).
+    GrNetlist,
+    FecsBl,
+    /// 24-byte FECS boot-loader metadata (six-word loader descriptor).
+    FecsBlDesc,
+    FecsSig,
+    GpccsBl,
+    GpccsBlDesc,
+    GpccsSig,
+    AcrBlCode,
+    AcrBlHeader,
+    AcrUnloadImage,
+    AcrUnloadLayout,
+    AcrUnloadSigProd,
+    AcrUnloadSigDebug,
+    AcrUnloadPatchLocation,
+    AcrUnloadPatchIndex,
+    ScrubberImage,
+    ScrubberLayout,
+    ScrubberPatchLocation,
+    ScrubberPatchIndex,
+    /// NVDEC HS signature tag 0xd (debug).
+    ScrubberSigDebug,
+    /// NVDEC HS signature tag 0xe (production).
+    ScrubberSigProd,
+}
+
+/// Records of `gp102-r580-l2.fw` that are already GP10x roles (acr/unload_bl, bundle 0x11432e0).
+pub const GP102_SHARED_GP10X_ROLES: [Gp10xRole; 2] =
+    [Gp10xRole::AcrUnloadBlHeader, Gp10xRole::AcrUnloadBlCode];
+
+impl Gp102Role {
+    /// All roles, in the order `tools/stage_pascal_firmware.py` writes them after the GP10x roles.
+    pub const ALL: [Self; 21] = [
+        Self::GrNetlist,
+        Self::FecsBl,
+        Self::FecsBlDesc,
+        Self::FecsSig,
+        Self::GpccsBl,
+        Self::GpccsBlDesc,
+        Self::GpccsSig,
+        Self::AcrBlCode,
+        Self::AcrBlHeader,
+        Self::AcrUnloadImage,
+        Self::AcrUnloadLayout,
+        Self::AcrUnloadSigProd,
+        Self::AcrUnloadSigDebug,
+        Self::AcrUnloadPatchLocation,
+        Self::AcrUnloadPatchIndex,
+        Self::ScrubberImage,
+        Self::ScrubberLayout,
+        Self::ScrubberPatchLocation,
+        Self::ScrubberPatchIndex,
+        Self::ScrubberSigDebug,
+        Self::ScrubberSigProd,
+    ];
+
+    /// The Linux 580.178.04 pack the record comes from.
+    pub const fn linux_pack(self) -> &'static str {
+        match self {
+            Self::GrNetlist
+            | Self::FecsBl
+            | Self::FecsBlDesc
+            | Self::FecsSig
+            | Self::GpccsBl
+            | Self::GpccsBlDesc
+            | Self::GpccsSig => "gp102-gr",
+            _ => "gp102-r580-l2",
+        }
+    }
+
+    pub const fn spec(self) -> RoleSpec {
+        match self {
+            Self::GrNetlist => spec("gr_netlist", 0x11482d0, 0, 0, 0xb, 90504, 34212),
+            Self::FecsBl => spec("fecs_bl", 0x11492f0, 0, 0, 0xb, 512, 200),
+            Self::FecsBlDesc => spec("fecs_bl_desc", 0x11493f8, 0, 0, 0x2, 24, 24),
+            Self::FecsSig => spec("fecs_sig", 0x1148ae0, 0, 0, 0x2, 192, 192),
+            Self::GpccsBl => spec("gpccs_bl", 0x114a478, 0, 0, 0xb, 512, 199),
+            Self::GpccsBlDesc => spec("gpccs_bl_desc", 0x114a568, 0, 0, 0x2, 24, 24),
+            Self::GpccsSig => spec("gpccs_sig", 0x1149c98, 0, 0, 0x2, 192, 192),
+            Self::AcrBlCode => spec("acr_bl_code", 0x1153d60, 0x11401d8, 0x23, 0xb, 768, 303),
+            Self::AcrBlHeader => spec("acr_bl_header", 0x1153d78, 0x11401d8, 0x12, 0x2, 24, 24),
+            Self::AcrUnloadImage => spec(
+                "acr_unload_image",
+                0x1152e48,
+                0x1140dd8,
+                0x23,
+                0xb,
+                2816,
+                1775,
+            ),
+            Self::AcrUnloadLayout => {
+                spec("acr_unload_layout", 0x1152e60, 0x1140dd8, 0x18, 0xb, 36, 25)
+            }
+            Self::AcrUnloadSigProd => spec(
+                "acr_unload_sig_prod",
+                0x1152e78,
+                0x1140dd8,
+                0x3d,
+                0xa,
+                16,
+                16,
+            ),
+            Self::AcrUnloadSigDebug => spec(
+                "acr_unload_sig_debug",
+                0x1152e90,
+                0x1140dd8,
+                0x39,
+                0xa,
+                16,
+                16,
+            ),
+            Self::AcrUnloadPatchLocation => spec(
+                "acr_unload_patch_location",
+                0x1152ea8,
+                0x1140dd8,
+                0x3b,
+                0xa,
+                4,
+                4,
+            ),
+            Self::AcrUnloadPatchIndex => spec(
+                "acr_unload_patch_index",
+                0x1152ec0,
+                0x1140dd8,
+                0x3a,
+                0xa,
+                4,
+                4,
+            ),
+            Self::ScrubberImage => spec(
+                "scrubber_image",
+                0x114b318,
+                0x1146f18,
+                0x23,
+                0xb,
+                3584,
+                2038,
+            ),
+            Self::ScrubberLayout => {
+                spec("scrubber_layout", 0x114b330, 0x1146f18, 0x18, 0xb, 36, 25)
+            }
+            Self::ScrubberPatchLocation => spec(
+                "scrubber_patch_location",
+                0x114b348,
+                0x1146f18,
+                0x31,
+                0xa,
+                4,
+                4,
+            ),
+            Self::ScrubberPatchIndex => spec(
+                "scrubber_patch_index",
+                0x114b360,
+                0x1146f18,
+                0x32,
+                0xa,
+                4,
+                4,
+            ),
+            Self::ScrubberSigDebug => {
+                spec("scrubber_sig_debug", 0x114b378, 0x1146f18, 0xd, 0xa, 16, 16)
+            }
+            Self::ScrubberSigProd => {
+                spec("scrubber_sig_prod", 0x114b390, 0x1146f18, 0xe, 0xa, 16, 16)
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     extern crate std;
@@ -521,16 +725,15 @@ mod tests {
         assert_eq!(Pack::parse(&unequal).unwrap_err(), Error::Size(7));
     }
 
-    fn synthetic_gp10x() -> Vec<u8> {
-        let payloads: Vec<Vec<u8>> = Gp10xRole::ALL
+    fn synthetic(specs: &[RoleSpec]) -> Vec<u8> {
+        let payloads: Vec<Vec<u8>> = specs
             .iter()
-            .map(|role| std::vec![0x3c; role.spec().stored_size as usize])
+            .map(|s| std::vec![0x3c; s.stored_size as usize])
             .collect();
-        let rows: Vec<Row<'_>> = Gp10xRole::ALL
+        let rows: Vec<Row<'_>> = specs
             .iter()
             .zip(&payloads)
-            .map(|(role, payload)| {
-                let s = role.spec();
+            .map(|(s, payload)| {
                 (
                     s.descriptor,
                     s.bundle,
@@ -542,6 +745,21 @@ mod tests {
             })
             .collect();
         build(&rows)
+    }
+
+    fn gp10x_specs() -> Vec<RoleSpec> {
+        Gp10xRole::ALL.iter().map(|role| role.spec()).collect()
+    }
+
+    /// Every role in staging order: the 22 GP10x roles, then the 21 GP102 roles.
+    fn pascal_specs() -> Vec<RoleSpec> {
+        let mut specs = gp10x_specs();
+        specs.extend(Gp102Role::ALL.iter().map(|role| role.spec()));
+        specs
+    }
+
+    fn synthetic_gp10x() -> Vec<u8> {
+        synthetic(&gp10x_specs())
     }
 
     #[test]
@@ -626,29 +844,177 @@ mod tests {
         assert_eq!(pack.validate_gp10x(), Err(Gp10xRole::PmuLsImage));
     }
 
+    #[test]
+    fn pascal_role_tables_are_consistent_across_gp10x_and_gp102() {
+        let specs = pascal_specs();
+        assert_eq!(specs.len(), 43);
+        for (index, s) in specs.iter().enumerate() {
+            assert!(s.stored_size <= s.decoded_size, "{}", s.name);
+            assert_eq!(
+                s.flags & 1 == 0,
+                s.stored_size == s.decoded_size,
+                "{}",
+                s.name
+            );
+            assert_eq!(s.bundle == 0, s.tag == 0, "{}", s.name);
+            // One container holds both sets: descriptors, names and (bundle, tag)
+            // pairs must stay unique so every lookup matches its Linux pack.
+            for o in &specs[..index] {
+                assert_ne!(o.descriptor, s.descriptor, "{}", s.name);
+                assert_ne!(o.name, s.name);
+                if s.bundle != 0 {
+                    assert!(o.bundle != s.bundle || o.tag != s.tag, "{}", s.name);
+                }
+            }
+        }
+        // Linux pack membership: gp102-gr.fw has 7 records, gp102-r580-l2.fw has 16
+        // (14 GP102 roles plus the two shared acr/unload_bl records).
+        let count = |pack: &str| {
+            Gp102Role::ALL
+                .iter()
+                .filter(|role| role.linux_pack() == pack)
+                .count()
+        };
+        assert_eq!(count("gp102-gr"), 7);
+        assert_eq!(count("gp102-r580-l2") + GP102_SHARED_GP10X_ROLES.len(), 16);
+        for role in GP102_SHARED_GP10X_ROLES {
+            assert_eq!(role.spec().bundle, 0x11432e0);
+        }
+        // Bundle tag sets equal the archive groups the Linux extractor reads
+        // (GP102_L2_BUNDLES: 0x11401d8 x2, 0x1140dd8 x6, 0x1146f18 x6).
+        for (bundle, entries) in [(0x11401d8, 2), (0x1140dd8, 6), (0x1146f18, 6)] {
+            let members = Gp102Role::ALL
+                .iter()
+                .filter(|role| role.spec().bundle == bundle)
+                .count();
+            assert_eq!(members, entries, "bundle {bundle:#x}");
+        }
+    }
+
+    #[test]
+    fn gp102_roles_resolve_in_a_complete_container() {
+        let bytes = synthetic(&pascal_specs());
+        let pack = Pack::parse(&bytes).unwrap();
+        assert_eq!(pack.len(), 43);
+        assert_eq!(pack.validate_gp10x(), Ok(()));
+        assert_eq!(pack.validate_gp102(), Ok(()));
+        for role in Gp102Role::ALL {
+            let s = role.spec();
+            let record = pack.gp102(role).unwrap();
+            assert_eq!(record.descriptor, s.descriptor);
+            // Same record through either Linux lookup path.
+            if s.bundle == 0 {
+                assert_eq!(
+                    pack.descriptor(s.descriptor).unwrap().descriptor,
+                    s.descriptor
+                );
+            } else {
+                assert_eq!(
+                    pack.tagged(s.bundle, s.tag).unwrap().descriptor,
+                    s.descriptor
+                );
+            }
+        }
+        // The three zero patch-index words share content; each resolves by its own bundle.
+        assert_eq!(
+            pack.gp10x(Gp10xRole::AcrLoadPatchIndex).unwrap().descriptor,
+            0x114fd28
+        );
+        assert_eq!(
+            pack.gp102(Gp102Role::AcrUnloadPatchIndex)
+                .unwrap()
+                .descriptor,
+            0x1152ec0
+        );
+        assert_eq!(
+            pack.gp102(Gp102Role::ScrubberPatchIndex)
+                .unwrap()
+                .descriptor,
+            0x114b360
+        );
+        // NVDEC HS signatures: 0xe production, 0xd debug.
+        assert_eq!(
+            pack.tagged(0x1146f18, 0xe).unwrap().descriptor,
+            Gp102Role::ScrubberSigProd.spec().descriptor
+        );
+    }
+
+    #[test]
+    fn gp102_validation_reports_missing_or_altered_roles() {
+        // A step-2 container (GP10x roles only) is complete for GP10x but not for GP102.
+        let bytes = synthetic_gp10x();
+        let pack = Pack::parse(&bytes).unwrap();
+        assert_eq!(pack.validate_gp10x(), Ok(()));
+        assert_eq!(pack.validate_gp102(), Err(Gp102Role::GrNetlist));
+
+        // Drop the last GP102 role.
+        let specs = pascal_specs();
+        let bytes = synthetic(&specs[..specs.len() - 1]);
+        let pack = Pack::parse(&bytes).unwrap();
+        assert_eq!(pack.validate_gp10x(), Ok(()));
+        assert_eq!(pack.validate_gp102(), Err(Gp102Role::ScrubberSigProd));
+
+        // Wrong stored size on the netlist, wrong flags on the unload layout,
+        // and a scrubber signature filed under the other tag.
+        let netlist = specs
+            .iter()
+            .position(|s| s.descriptor == Gp102Role::GrNetlist.spec().descriptor)
+            .unwrap();
+        let mut bad = specs.clone();
+        bad[netlist].stored_size -= 1;
+        let bytes = synthetic(&bad);
+        let pack = Pack::parse(&bytes).unwrap();
+        assert!(pack.gp102(Gp102Role::GrNetlist).is_none());
+        assert_eq!(pack.validate_gp102(), Err(Gp102Role::GrNetlist));
+
+        let layout = specs
+            .iter()
+            .position(|s| s.descriptor == Gp102Role::AcrUnloadLayout.spec().descriptor)
+            .unwrap();
+        let mut bytes = synthetic(&specs);
+        let at = PREFIX + RECORD * layout + 20;
+        bytes[at..at + 4].copy_from_slice(&0x9u32.to_le_bytes());
+        let pack = Pack::parse(&bytes).unwrap();
+        assert_eq!(pack.validate_gp102(), Err(Gp102Role::AcrUnloadLayout));
+
+        let prod = specs
+            .iter()
+            .position(|s| s.descriptor == Gp102Role::ScrubberSigProd.spec().descriptor)
+            .unwrap();
+        let mut bytes = synthetic(&specs);
+        let at = PREFIX + RECORD * prod + 8;
+        bytes[at..at + 4].copy_from_slice(&0xfu32.to_le_bytes());
+        let pack = Pack::parse(&bytes).unwrap();
+        assert!(pack.gp102(Gp102Role::ScrubberSigProd).is_none());
+        assert!(pack.gp102(Gp102Role::ScrubberSigDebug).is_some());
+        assert_eq!(pack.validate_gp102(), Err(Gp102Role::ScrubberSigProd));
+    }
+
     /// Parses a container staged by `tools/stage_pascal_firmware.py` from a real
     /// `nvlddmkm.sys`. Skipped unless `NV_WIN_PASCAL_FIRMWARE` names the file.
     #[test]
-    fn staged_container_from_env_parses_and_holds_every_gp10x_role() {
+    fn staged_container_from_env_parses_and_holds_every_pascal_role() {
         let Some(path) = std::env::var_os("NV_WIN_PASCAL_FIRMWARE") else {
             std::eprintln!("NV_WIN_PASCAL_FIRMWARE unset; skipping");
             return;
         };
         let bytes = std::fs::read(path).unwrap();
         let pack = Pack::parse(&bytes).unwrap();
-        assert_eq!(pack.len() as usize, Gp10xRole::ALL.len());
+        let specs = pascal_specs();
+        assert_eq!(pack.len() as usize, specs.len());
         assert_eq!(pack.validate_gp10x(), Ok(()));
-        for (index, role) in Gp10xRole::ALL.iter().enumerate() {
+        assert_eq!(pack.validate_gp102(), Ok(()));
+        for (index, s) in specs.iter().enumerate() {
             let record = pack.record(index as u32).unwrap();
-            assert_eq!(
-                record.descriptor,
-                role.spec().descriptor,
-                "{}",
-                role.spec().name
-            );
+            assert_eq!(record.descriptor, s.descriptor, "{}", s.name);
+            assert_eq!(record.header, s.header(), "{}", s.name);
+            assert_eq!(record.stored.len(), s.stored_size as usize, "{}", s.name);
             let offset = record.stored.as_ptr() as usize - bytes.as_ptr() as usize;
-            assert_eq!(offset % 8, 0, "{}", role.spec().name);
+            assert_eq!(offset % 8, 0, "{}", s.name);
         }
+        // The netlist stays packed (raw DEFLATE); it is not parsed in this crate yet.
+        let netlist = pack.gp102(Gp102Role::GrNetlist).unwrap();
+        assert!(netlist.header.is_deflated());
         std::eprintln!(
             "staged container: {} records, source sha256 prefix {:02x}{:02x}{:02x}{:02x}",
             pack.len(),
