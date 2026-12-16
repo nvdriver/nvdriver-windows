@@ -589,6 +589,22 @@ pub const CMP_UNLOCK_PRODUCTS: &[Product] = &[
     ),
 ];
 
+/// Device ID the GSP-RM boot path sent for *every* card before it was plumbed through
+/// (`0x2b85`, the RTX 5090 test board). Still used when no device ID was probed.
+pub const GSP_FALLBACK_PCI_DEVICE_ID: u16 = 0x2b85;
+
+/// `GspSystemInfo.pci_vendor_device_id` (`(device << 16) | vendor`) for the probed device ID,
+/// or the historical RTX 5090 value when the BAR0 PCI-config mirror yielded no ID (`0`), so the
+/// verified RTX 5090 path stays bit-identical.
+pub const fn gsp_pci_vendor_device_id(device: u16) -> u32 {
+    let device = if device == 0 {
+        GSP_FALLBACK_PCI_DEVICE_ID
+    } else {
+        device
+    };
+    ((device as u32) << 16) | NVIDIA_PCI_VENDOR_ID as u32
+}
+
 /// Looks up a PCI `(vendor, device)` pair in the static admission + CMP unlock tables.
 pub fn admit_pci_device(vendor: u16, device: u16) -> Option<&'static Product> {
     if vendor != NVIDIA_PCI_VENDOR_ID {
@@ -619,6 +635,22 @@ pub fn pci_admitted(class: u8, subclass: u8, vendor: u16, device: u16) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gsp_sysinfo_device_id_follows_the_probed_card_and_keeps_the_rtx_5090_value() {
+        // Verified RTX 5090 path: bit-identical to the old hard-coded `(0x2b85 << 16) | 0x10de`.
+        assert_eq!(gsp_pci_vendor_device_id(0x2b85), 0x2b85_10de);
+        // No probed ID (PCI-config mirror unreadable): unchanged historical behavior.
+        assert_eq!(gsp_pci_vendor_device_id(0), 0x2b85_10de);
+        // Other admitted cards now report their own ID instead of a 5090's.
+        assert_eq!(gsp_pci_vendor_device_id(0x2b87), 0x2b87_10de); // 5090 D (GB202, already in INF)
+        assert_eq!(gsp_pci_vendor_device_id(0x2c05), 0x2c05_10de); // 5070 Ti (GB203)
+        for prod in PRODUCTS {
+            let packed = gsp_pci_vendor_device_id(prod.device);
+            assert_eq!((packed & 0xffff) as u16, NVIDIA_PCI_VENDOR_ID);
+            assert_eq!((packed >> 16) as u16, prod.device);
+        }
+    }
 
     #[test]
     fn admits_rtx_5090_and_rejects_non_nvidia() {

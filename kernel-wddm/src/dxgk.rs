@@ -2100,8 +2100,17 @@ unsafe extern "system" fn dxgk_ddi_start_device(
                 ctx.rm_server.set_gpu_id(pci_bus << 8);
             }
             let gsp = unsafe { &mut *ctx.gsp_session };
+            let pci_device_id = ctx.adapter.pci_device_id;
             let mut gsp_res = unsafe {
-                gsp.try_start_live(&mut ctx.bar0_map, identity, bar0, bar1, bar2, pci_bus)
+                gsp.try_start_live(
+                    &mut ctx.bar0_map,
+                    identity,
+                    bar0,
+                    bar1,
+                    bar2,
+                    pci_bus,
+                    pci_device_id,
+                )
             };
             // If GSP boot failed (e.g. prior FECS/GR fault left GPU dirty even with WPR2 clear),
             // trigger sanctioned PCIe FLR/SBR via pci.sys and retry GSP boot once.
@@ -2136,6 +2145,7 @@ unsafe extern "system" fn dxgk_ddi_start_device(
                                 bar1,
                                 bar2,
                                 pci_bus,
+                                pci_device_id,
                             )
                         };
                     }
