@@ -5,8 +5,16 @@ Reads the stock NVIDIA R580 Windows kernel driver already installed on this
 machine (DriverStore `nv_dispi.inf_amd64_*\\nvlddmkm.sys`, or `--sys PATH`),
 finds the GP10x falcon firmware records that the nvdriver Linux GP102 path
 loads, and writes them, still in their stored (packed) form, into one
-`NVRSFW01` container at `C:\\Windows\\System32\\drivers\\pascal_gp10x.bin`
+`NVRSFW01` container at `%SystemRoot%\\System32\\drivers\\pascal_gp10x.bin`
 (`--out` to change).
+
+Both defaults (the DriverStore that is searched and the output path) are
+derived from the `SystemRoot` environment variable, so they follow the active
+Windows installation; the kernel loader reads the same
+`\\SystemRoot\\System32\\drivers\\pascal_gp10x.bin`. `--sys`,
+`--driver-store` and `--out` override them independently. When the DriverStore
+holds several `nv_dispi.inf_amd64_*` packages, automatic discovery uses the
+newest-sorted one that carries every required role.
 
 Nothing proprietary lives in this repository or in this script: the role table
 below holds only sizes, descriptor/bundle/tag identifiers and SHA-256 digests.
@@ -72,8 +80,8 @@ MAGIC = b"NVRSFW01"
 VERSION = 1
 PREFIX = 48
 RECORD = 64
-DEFAULT_OUT = r"C:\Windows\System32\drivers\pascal_gp10x.bin"
-DRIVER_STORE_GLOB = r"C:\Windows\System32\DriverStore\FileRepository\nv_dispi.inf_amd64_*"
+OUT_NAME = "pascal_gp10x.bin"
+DRIVER_STORE_PACKAGES = "nv_dispi.inf_amd64_*"
 # nvlddmkm.sys of 582.78 (R580 WDDM), the build the role table was verified against.
 KNOWN_SOURCES = {
     "ae93846067fbb17327d0fc970ce23c533922e811199830d5ac469523c9ca78a3": "582.78",
@@ -365,27 +373,91 @@ def pack_container(source_sha256: bytes, selected: List[Selected]) -> bytes:
     return MAGIC + struct.pack("<II", VERSION, len(selected)) + source_sha256 + bytes(table) + bytes(payload)
 
 
-def locate_sys(sys_path: Optional[str], driver_store: Optional[str]) -> Path:
+def system_root() -> str:
+    """The active Windows directory (%SystemRoot%), for the default paths."""
+    for name in ("SystemRoot", "SYSTEMROOT", "windir"):
+        value = os.environ.get(name)
+        if value:
+            return value
+    raise SystemExit(
+        "SystemRoot is not set, so there is no default Windows directory.\n"
+        "Pass --sys PATH (or --driver-store DIR) and --out PATH."
+    )
+
+
+def default_out() -> Path:
+    return Path(os.path.join(system_root(), "System32", "drivers", OUT_NAME))
+
+
+def driver_store_glob() -> str:
+    return os.path.join(system_root(), "System32", "DriverStore", "FileRepository", DRIVER_STORE_PACKAGES)
+
+
+class Source(NamedTuple):
+    path: Path
+    data: bytes
+    selected: List[Selected]
+    missing: List[str]
+
+
+def load_source(path: Path) -> Source:
+    data = path.read_bytes()
+    try:
+        pe = PeImage(data)
+    except ValueError as error:
+        raise SystemExit(f"{path}: {error}")
+    selected, missing = select(pe)
+    return Source(path, data, selected, missing)
+
+
+def locate_sys(sys_path: Optional[str], driver_store: Optional[str]) -> Source:
+    """Explicit --sys / --driver-store are used as given; otherwise search the DriverStore."""
     if sys_path:
         path = Path(sys_path)
         if not path.is_file():
             raise SystemExit(f"nvlddmkm.sys not found: {path}")
-        return path
+        return load_source(path)
     if driver_store:
-        dirs = [driver_store]
-    else:
-        dirs = sorted(d for d in glob.glob(DRIVER_STORE_GLOB) if os.path.isdir(d))
+        path = Path(driver_store) / "nvlddmkm.sys"
+        if not path.is_file():
+            raise SystemExit(f"nvlddmkm.sys not found: {path}")
+        return load_source(path)
+    pattern = driver_store_glob()
+    dirs = sorted(d for d in glob.glob(pattern) if os.path.isdir(d))
     candidates = [Path(d) / "nvlddmkm.sys" for d in dirs if (Path(d) / "nvlddmkm.sys").is_file()]
     if not candidates:
         raise SystemExit(
-            "No nvlddmkm.sys found in the Windows DriverStore (nv_dispi.inf_amd64_*).\n"
+            f"No nvlddmkm.sys found in the Windows DriverStore ({pattern}).\n"
             "Install the stock NVIDIA R580 driver or pass --sys PATH."
         )
+    return discover(candidates)
+
+
+def discover(candidates: List[Path]) -> Source:
+    """Newest-sorted DriverStore candidate that carries every role.
+
+    If none does, the newest-sorted readable candidate is returned so the caller
+    reports its missing roles.
+    """
     if len(candidates) > 1:
-        print("Several DriverStore packages found; using the newest-sorted one:", file=sys.stderr)
-        for c in candidates:
-            print(f"  {c}", file=sys.stderr)
-    return candidates[-1]
+        print("Several DriverStore packages found; checking each for the required roles:", file=sys.stderr)
+    fallback: Optional[Source] = None
+    for path in reversed(candidates):
+        try:
+            source = load_source(path)
+        except SystemExit as error:
+            print(f"  {path}: skipped ({error})", file=sys.stderr)
+            continue
+        if len(candidates) > 1:
+            status = "all roles" if not source.missing else f"{len(source.missing)} roles missing"
+            print(f"  {path}: {status}", file=sys.stderr)
+        if not source.missing:
+            return source
+        if fallback is None:
+            fallback = source
+    if fallback is None:
+        raise SystemExit("No DriverStore nvlddmkm.sys could be read as a PE32+ image; pass --sys PATH.")
+    return fallback
 
 
 def write_atomic(path: Path, data: bytes) -> None:
@@ -411,24 +483,19 @@ def main(argv: Optional[List[str]] = None) -> int:
     src = ap.add_mutually_exclusive_group()
     src.add_argument("--sys", help="path to an R580 nvlddmkm.sys (default: search the DriverStore)")
     src.add_argument("--driver-store", help="DriverStore nv_dispi.inf_amd64_* folder to read nvlddmkm.sys from")
-    ap.add_argument("--out", default=DEFAULT_OUT, help=f"container path (default: {DEFAULT_OUT})")
+    ap.add_argument("--out", help=f"container path (default: %%SystemRoot%%\\System32\\drivers\\{OUT_NAME})")
     ap.add_argument("--dry-run", action="store_true", help="select and report, but write nothing")
     args = ap.parse_args(argv)
 
-    sys_path = locate_sys(args.sys, args.driver_store)
-    out = Path(args.out)
-    if out.exists() and out.resolve() == sys_path.resolve():
+    # --dry-run writes nothing, so it needs no output path (and no SystemRoot off Windows).
+    out: Optional[Path] = Path(args.out) if args.out else (None if args.dry_run else default_out())
+    sys_path, data, selected, missing = locate_sys(args.sys, args.driver_store)
+    if out is not None and out.exists() and out.resolve() == sys_path.resolve():
         raise SystemExit("--out must not replace the source driver")
-    data = sys_path.read_bytes()
     digest = hashlib.sha256(data).digest()
     print(f"Source: {sys_path} ({len(data)} bytes, SHA-256 {digest.hex()})")
     known = KNOWN_SOURCES.get(digest.hex())
     print(f"Source build: {known}" if known else "Source build: not in the verified list; selecting by digest")
-    try:
-        pe = PeImage(data)
-    except ValueError as error:
-        raise SystemExit(f"{sys_path}: {error}")
-    selected, missing = select(pe)
     if missing:
         print(f"error: {len(missing)} of {len(ROLES)} GP10x firmware roles are not in this driver:", file=sys.stderr)
         for name in missing:
@@ -442,7 +509,7 @@ def main(argv: Optional[List[str]] = None) -> int:
               f"{role.decoded_size:>7} B (stored {len(item.stored):>6}) @ file {item.record.offset:#x}")
     blob = pack_container(digest, selected)
     print(f"Container: {len(selected)} records, {len(blob)} bytes, SHA-256 {hashlib.sha256(blob).hexdigest()}")
-    if args.dry_run:
+    if args.dry_run or out is None:
         return 0
     write_atomic(out, blob)
     print(f"Staged {out}")
