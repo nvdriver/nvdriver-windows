@@ -9,7 +9,10 @@
 //! bugchecked `0x7E` in `dxgmms2!VIDMM_GLOBAL::InitPagingProcessVaSpace` on GA106 (issue #55).
 
 use crate::gpu::chip_arch::ArchFamily;
-use crate::gpu::ProbedIdentity;
+use crate::gpu::pre_gsp::state_probe::{
+    format_probe_line, PreGspStateProbe, ProbeLine, PROBE_LINE_CAP,
+};
+use crate::gpu::{MmioAccess, ProbedIdentity};
 use nv_win_abi::NtStatus;
 
 /// NTSTATUS `DxgkDdiStartDevice` returns for an adapter it has no start path for.
@@ -70,6 +73,10 @@ pub const fn start_device_gate(family: ArchFamily) -> StartGate {
 /// `DbgPrintEx`; host tests record it). Teardown is not part of the gate: the error status
 /// returns through `finish_start`, whose `stop_runtime` is the one failed-start unwind.
 pub trait StartRefusalOps {
+    /// BAR0 register access, still mapped while the refusal is logged.
+    type Bar0: MmioAccess;
+    /// Shared (read-only) view of the BAR0 mapping: the probe can only read.
+    fn bar0(&self) -> &Self::Bar0;
     /// Emit the diagnostic records for a refused adapter (`line` is ASCII, not NUL-terminated).
     fn log_unsupported(
         &mut self,
@@ -78,13 +85,17 @@ pub trait StartRefusalOps {
         status: NtStatus,
         line: &[u8],
     );
+    /// Emit one read-only pre-GSP state probe line (`line` is ASCII, not NUL-terminated).
+    fn log_pre_gsp_probe(&mut self, line: &[u8]);
 }
 
 /// StartDevice admission step, run right after the `PMC_BOOT_42` probe and before any GSP boot
 /// step, FLR/SBR or GSP DMA.
 ///
 /// - Admitted (`Blackwell2`): returns `Ok(())` and touches nothing; StartDevice continues unchanged.
-/// - Refused: logs the named chip line and returns the NTSTATUS StartDevice must return.
+/// - Refused: logs the named chip line; for pre-GSP families (Maxwell/Pascal/Volta) also logs the
+///   read-only card-state probe ([`log_pre_gsp_state`]: BAR0 reads only, no writes); then returns
+///   the NTSTATUS StartDevice must return.
 ///
 /// Out of line so the 128-byte line buffer never lands in StartDevice's own stack frame.
 #[inline(never)]
@@ -99,7 +110,23 @@ pub fn admit_or_refuse(
     let mut line = [0u8; UNSUPPORTED_LINE_CAP];
     let n = format_unsupported_line(identity, reason, &mut line);
     ops.log_unsupported(identity, reason, status, &line[..n]);
+    if reason == UnsupportedReason::NoPreGspStartPath {
+        log_pre_gsp_state(ops);
+    }
     Err(status)
+}
+
+/// Reads the pre-GSP card state through the still-mapped BAR0 (shared borrow: reads only) and logs
+/// it as two lines. PASSIVE_LEVEL, no waits. Out of line so its 160-byte line buffer and the
+/// 40-byte probe stay out of [`admit_or_refuse`]'s frame.
+#[inline(never)]
+pub fn log_pre_gsp_state(ops: &mut impl StartRefusalOps) {
+    let probe = PreGspStateProbe::read(ops.bar0());
+    let mut line = [0u8; PROBE_LINE_CAP];
+    for which in [ProbeLine::Card, ProbeLine::Protection] {
+        let n = format_probe_line(&probe, which, &mut line);
+        ops.log_pre_gsp_probe(&line[..n]);
+    }
 }
 
 /// Human-readable family name for diagnostics.
@@ -226,6 +253,7 @@ pub fn format_unsupported_line(
 mod tests {
     use super::*;
     use crate::gpu::chip_arch::{NV_PMC_BOOT_0, NV_PMC_BOOT_42};
+    use crate::gpu::pre_gsp::state_probe::tests::{FakeBar0, GP102_COLD, GP102_POSTED};
     use crate::gpu::{AdapterLifecycle, GpuAdapter, MmioAccess};
     use nv_win_abi::wddm::PciResourceBar;
 
@@ -436,20 +464,42 @@ mod tests {
         logged: Option<(u32, UnsupportedReason, NtStatus)>,
         line: [u8; UNSUPPORTED_LINE_CAP],
         line_len: usize,
+        probe_lines: [([u8; PROBE_LINE_CAP], usize); 2],
+        probe_n: usize,
+        bar0: FakeBar0,
     }
 
     impl Recorder {
         fn new() -> Self {
+            Self::with_bar0(GP102_COLD)
+        }
+        fn with_bar0(values: [u32; 10]) -> Self {
             Self {
                 calls: 0,
                 logged: None,
                 line: [0; UNSUPPORTED_LINE_CAP],
                 line_len: 0,
+                probe_lines: [([0; PROBE_LINE_CAP], 0); 2],
+                probe_n: 0,
+                bar0: FakeBar0::new(values),
             }
+        }
+        fn probe_line(&self, i: usize) -> &[u8] {
+            &self.probe_lines[i].0[..self.probe_lines[i].1]
         }
     }
 
     impl StartRefusalOps for Recorder {
+        type Bar0 = FakeBar0;
+        fn bar0(&self) -> &FakeBar0 {
+            &self.bar0
+        }
+        fn log_pre_gsp_probe(&mut self, line: &[u8]) {
+            let slot = &mut self.probe_lines[self.probe_n];
+            slot.0[..line.len()].copy_from_slice(line);
+            slot.1 = line.len();
+            self.probe_n += 1;
+        }
         fn log_unsupported(
             &mut self,
             identity: &ProbedIdentity,
@@ -493,6 +543,13 @@ mod tests {
         assert!(
             ops.line[..ops.line_len].starts_with(b"Pascal GP102 (chip_id 0x132) not yet supported")
         );
+        // Pre-GSP refusal logs the two read-only probe lines, with zero BAR0 writes.
+        assert_eq!(ops.probe_n, 2);
+        assert_eq!(ops.bar0.nwrites, 0, "the refusal path must not write BAR0");
+        assert!(ops
+            .probe_line(0)
+            .starts_with(b"card: boot0=0x132000a1 post=0x00000000 posted=no"));
+        assert!(ops.probe_line(1).ends_with(b"(read-only, no index writes)"));
 
         // The gate does no teardown itself: the failed start is unwound by `stop_runtime`.
         assert_eq!(adapter.lifecycle, AdapterLifecycle::Started);
@@ -516,6 +573,8 @@ mod tests {
         let mut ops = Recorder::new();
         assert_eq!(admit_or_refuse(&id, &mut ops), Ok(()));
         assert_eq!(ops.calls, 0, "Blackwell2 must not log here");
+        assert_eq!(ops.probe_n, 0, "Blackwell2 must not probe");
+        assert_eq!(ops.bar0.nwrites, 0);
         assert_eq!(adapter.lifecycle, AdapterLifecycle::Started);
         assert_eq!(adapter.identity, Some(id));
     }
@@ -539,6 +598,26 @@ mod tests {
             let mut ops = Recorder::new();
             assert_eq!(admit_or_refuse(&id, &mut ops), Err(NtStatus::NOT_SUPPORTED));
             assert_eq!(ops.calls, 1);
+            // Pre-GSP families add the two read-only probe lines; GSP-era families log only the
+            // refusal line.
+            assert_eq!(ops.probe_n, if family.is_pre_gsp() { 2 } else { 0 });
+            assert_eq!(ops.bar0.nwrites, 0);
         }
+    }
+
+    #[test]
+    fn startdevice_gp102_posted_probe_is_logged_then_refused() {
+        let mut adapter = GpuAdapter::new_added();
+        let id = probe(&mut adapter, &GP102);
+        let mut ops = Recorder::with_bar0(GP102_POSTED);
+        assert_eq!(admit_or_refuse(&id, &mut ops), Err(NtStatus::NOT_SUPPORTED));
+        assert_eq!(ops.calls, 1);
+        assert_eq!(ops.probe_n, 2);
+        assert_eq!(ops.bar0.nwrites, 0);
+        assert_eq!(
+            ops.probe_line(0),
+            b"card: boot0=0x132000a1 post=0x00000002 posted=yes pmc=0x5c6cf1e1 \
+fb=0x000000ba vram=11264MiB strap=0x00400080 r10ebb0=0x40210f02"
+        );
     }
 }

@@ -2585,10 +2585,15 @@ unsafe fn start_runtime(
     // `dxgmms2!VIDMM_GLOBAL::InitPagingProcessVaSpace` on GA106). Nothing below has run yet: no
     // GSP DMA, no FLR/SBR. The error status reaches `finish_start`, whose `stop_runtime` is the
     // single failed-start unwind (group end, BAR0 unmap, adapter stop, log flush). Blackwell2
-    // is unaffected.
-    if let Err(status) =
-        nv_win_core::gpu::start_gate::admit_or_refuse(&identity, &mut KernelStartRefusal)
-    {
+    // is unaffected. Pre-GSP families first log a read-only BAR0 state probe (`PreGspProbe`
+    // lines; reads only, through a shared borrow of the still-mapped BAR0) and are then refused
+    // exactly as before.
+    if let Err(status) = nv_win_core::gpu::start_gate::admit_or_refuse(
+        &identity,
+        &mut KernelStartRefusal {
+            bar0: &ctx.bar0_map,
+        },
+    ) {
         return status.raw();
     }
 
@@ -2657,9 +2662,17 @@ unsafe fn start_runtime(
 
 /// Kernel side of the StartDevice fail-closed refusal (`start_gate::admit_or_refuse`). Runs at
 /// PASSIVE_LEVEL inside `start_runtime`, before any GSP/FLR work.
-struct KernelStartRefusal;
+struct KernelStartRefusal<'a> {
+    bar0: &'a MappedBar0,
+}
 
-impl nv_win_core::gpu::start_gate::StartRefusalOps for KernelStartRefusal {
+impl nv_win_core::gpu::start_gate::StartRefusalOps for KernelStartRefusal<'_> {
+    type Bar0 = MappedBar0;
+
+    fn bar0(&self) -> &MappedBar0 {
+        self.bar0
+    }
+
     fn log_unsupported(
         &mut self,
         identity: &nv_win_core::gpu::ProbedIdentity,
@@ -2680,6 +2693,23 @@ impl nv_win_core::gpu::start_gate::StartRefusalOps for KernelStartRefusal {
                 DPFLTR_IHVVIDEO_ID,
                 DPFLTR_ERROR_LEVEL,
                 c"[nvdriver_wddm] StartDevice: %.*s\n".as_ptr().cast(),
+                line.len() as i32,
+                line.as_ptr(),
+            );
+        }
+    }
+
+    /// Pre-GSP refusal only: one line of the read-only BAR0 state probe
+    /// (`pre_gsp::state_probe`). PASSIVE_LEVEL.
+    fn log_pre_gsp_probe(&mut self, line: &[u8]) {
+        klog::record_str(b"PreGspProbe", line);
+        unsafe {
+            DbgPrintEx(
+                DPFLTR_IHVVIDEO_ID,
+                DPFLTR_ERROR_LEVEL,
+                c"[nvdriver_wddm] StartDevice: pre-GSP %.*s\n"
+                    .as_ptr()
+                    .cast(),
                 line.len() as i32,
                 line.as_ptr(),
             );
