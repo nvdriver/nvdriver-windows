@@ -188,6 +188,13 @@ class Storage(NamedTuple):
 
 class PeImage:
     def __init__(self, data: bytes) -> None:
+        try:
+            self._parse(data)
+        except struct.error:
+            # A header that passes the first checks but ends early.
+            raise ValueError("not a PE image (truncated headers)") from None
+
+    def _parse(self, data: bytes) -> None:
         if len(data) < 0x40 or data[:2] != b"MZ":
             raise ValueError("not a PE image (no MZ header)")
         pe = struct.unpack_from("<I", data, 0x3C)[0]
@@ -401,7 +408,12 @@ class Source(NamedTuple):
 
 
 def load_source(path: Path) -> Source:
-    data = path.read_bytes()
+    """Read and select one driver. Read and PE-format failures become SystemExit, which
+    discovery treats as "skip this package" and an explicit --sys/--driver-store reports."""
+    try:
+        data = path.read_bytes()
+    except OSError as error:
+        raise SystemExit(f"{path}: cannot read ({error.strerror or error})")
     try:
         pe = PeImage(data)
     except ValueError as error:

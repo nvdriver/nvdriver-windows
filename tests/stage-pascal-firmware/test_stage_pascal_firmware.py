@@ -52,6 +52,15 @@ def fake_loader(missing_by_package: Dict[str, List[str]]):
     return load, calls
 
 
+def truncated_pe() -> bytes:
+    """88 bytes: MZ, e_lfanew = 0x40, PE signature, and no optional header."""
+    data = bytearray(88)
+    data[:2] = b"MZ"
+    data[0x3C:0x40] = (0x40).to_bytes(4, "little")
+    data[0x40:0x44] = b"PE\0\0"
+    return bytes(data)
+
+
 def run_main(argv: List[str]) -> int:
     with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
         return stage.main(argv)
@@ -168,6 +177,51 @@ class DriverStoreDiscovery(unittest.TestCase):
             ), mock.patch.object(stage, "select", lambda pe: ([], [])), redirect_stderr(io.StringIO()):
                 source = stage.locate_sys(None, None)
             self.assertEqual(source.path, paths[PACKAGE_A])
+
+    def test_truncated_or_unreadable_packages_are_skipped(self) -> None:
+        # Real PeImage: an 88-byte MZ/PE image (e_lfanew 0x40) passes the first header
+        # checks and ends inside the optional header. Plus a newer package that cannot be
+        # read. Discovery must pass over both and use the older complete package.
+        package_c = "nv_dispi.inf_amd64_ff00000000000000"  # sorts last
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            paths = make_windows_tree(root, [PACKAGE_A, PACKAGE_B, package_c])
+            paths[PACKAGE_B].write_bytes(truncated_pe())
+            real_read = Path.read_bytes
+            real_pe = stage.PeImage
+
+            def read_bytes(path: Path) -> bytes:
+                if path == paths[package_c]:
+                    raise PermissionError(13, "Permission denied")
+                return real_read(path)
+
+            def pe_image(data: bytes) -> object:
+                return real_pe(data) if data.startswith(b"MZ") else object()
+
+            err = io.StringIO()
+            with mock.patch.dict(os.environ, {"SystemRoot": str(root)}, clear=True), mock.patch.object(
+                Path, "read_bytes", read_bytes
+            ), mock.patch.object(stage, "PeImage", pe_image), mock.patch.object(
+                stage, "select", lambda pe: ([], [])
+            ), redirect_stderr(err):
+                source = stage.locate_sys(None, None)
+            self.assertEqual(source.path, paths[PACKAGE_A])
+            self.assertIn("cannot read", err.getvalue())
+            self.assertIn("truncated headers", err.getvalue())
+
+    def test_explicit_truncated_or_unreadable_sys_fails_cleanly(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            sys_path = Path(tmp) / "nvlddmkm.sys"
+            sys_path.write_bytes(truncated_pe())
+            out = Path(tmp) / "out.bin"
+            with self.assertRaises(SystemExit) as ctx:
+                run_main(["--sys", str(sys_path), "--out", str(out)])
+            self.assertIn("truncated headers", str(ctx.exception.code))
+            with mock.patch.object(Path, "read_bytes", side_effect=PermissionError(13, "Permission denied")):
+                with self.assertRaises(SystemExit) as ctx:
+                    run_main(["--sys", str(sys_path), "--out", str(out)])
+            self.assertIn("cannot read", str(ctx.exception.code))
+            self.assertFalse(out.exists())
 
     def test_no_package_fails(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
