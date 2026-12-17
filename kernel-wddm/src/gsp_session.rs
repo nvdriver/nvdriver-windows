@@ -884,6 +884,7 @@ impl GspRuntimeSession {
         bar1_info: PciResourceBar,
         bar2_info: PciResourceBar,
         pci_bus: u32,
+        pci_device_id: u16,
     ) -> Result<(), NvStatus> {
         self.release_dma();
 
@@ -1083,7 +1084,14 @@ impl GspRuntimeSession {
         };
 
         // 9. Pre-queue R620 `GMCAPI_CMD_GSP_INIT` (`0x0001_0001`) into `shm` `cmdq`.
-        self.queue_boot_sysinfo_and_registry(bar0, bar0_info, bar1_info, bar2_info, pci_bus)?;
+        self.queue_boot_sysinfo_and_registry(
+            bar0,
+            bar0_info,
+            bar1_info,
+            bar2_info,
+            pci_bus,
+            pci_device_id,
+        )?;
 
         // 10-14. Execute FSP CoT -> GSP release -> BCR done -> GSP_INIT_DONE -> STATIC_INFO -> POST_OBJGPU.
         let res = self.execute_fsp_and_gsp_handshake(bar0, &fmc, fmc_addr, fmc_args_addr);
@@ -1358,6 +1366,7 @@ impl GspRuntimeSession {
         bar1_info: PciResourceBar,
         bar2_info: PciResourceBar,
         pci_bus: u32,
+        pci_device_id: u16,
     ) -> Result<(), NvStatus> {
         // Probe BAR0 PCI config mirror (`NV_EP_PCFGM_BASE`): Hopper/Blackwell (`GB202`) uses
         // `0x0009_2000` (`621.01` `0x1409b5880`); legacy pre-Hopper uses `0x0008_8000` (`0x140616780`).
@@ -1399,7 +1408,8 @@ impl GspRuntimeSession {
             } else {
                 0x1000
             },
-            pci_vendor_device_id: (0x2b85 << 16) | 0x10de,
+            // Real PCI device ID of the probed card (`0` -> the historical RTX 5090 value).
+            pci_vendor_device_id: nv_win_core::hardware::gsp_pci_vendor_device_id(pci_device_id),
             pci_sub_id: (0x1761 << 16) | 0x19da,
             pci_rev_id: 0xa1,
             cl_pdb_properties: 1,
