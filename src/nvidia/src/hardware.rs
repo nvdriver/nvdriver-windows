@@ -248,6 +248,8 @@ pub const PRODUCTS: &[Product] = &[
         ArchFamily::Turing,
         Route::BothGsp,
     ),
+    // TU106 IDs: nvdriver/nvdriver@297b1eeaac9d generated.rs,
+    // cross-checked against pciutils v3.8.0 pci.ids. Do not admit an entire ID range.
     p(
         0x1f02,
         "NVIDIA GeForce RTX 2070",
@@ -255,8 +257,110 @@ pub const PRODUCTS: &[Product] = &[
         Route::BothGsp,
     ),
     p(
+        0x1f03,
+        "NVIDIA GeForce RTX 2060",
+        ArchFamily::Turing,
+        Route::BothGsp,
+    ),
+    p(
+        0x1f06,
+        "NVIDIA GeForce RTX 2060 SUPER",
+        ArchFamily::Turing,
+        Route::BothGsp,
+    ),
+    p(
+        0x1f07,
+        "NVIDIA GeForce RTX 2070",
+        ArchFamily::Turing,
+        Route::BothGsp,
+    ),
+    p(
         0x1f08,
         "NVIDIA GeForce RTX 2060",
+        ArchFamily::Turing,
+        Route::BothGsp,
+    ),
+    p(
+        0x1f0a,
+        "NVIDIA GeForce GTX 1650",
+        ArchFamily::Turing,
+        Route::BothGsp,
+    ),
+    p(
+        0x1f10,
+        "NVIDIA GeForce RTX 2070",
+        ArchFamily::Turing,
+        Route::BothGsp,
+    ),
+    p(
+        0x1f11,
+        "NVIDIA GeForce RTX 2060",
+        ArchFamily::Turing,
+        Route::BothGsp,
+    ),
+    p(
+        0x1f12,
+        "NVIDIA GeForce RTX 2060",
+        ArchFamily::Turing,
+        Route::BothGsp,
+    ),
+    p(
+        0x1f14,
+        "NVIDIA GeForce RTX 2070",
+        ArchFamily::Turing,
+        Route::BothGsp,
+    ),
+    p(
+        0x1f15,
+        "NVIDIA GeForce RTX 2060",
+        ArchFamily::Turing,
+        Route::BothGsp,
+    ),
+    p(
+        0x1f36,
+        "Quadro RTX 3000",
+        ArchFamily::Turing,
+        Route::BothGsp,
+    ),
+    p(
+        0x1f42,
+        "NVIDIA GeForce RTX 2060 SUPER",
+        ArchFamily::Turing,
+        Route::BothGsp,
+    ),
+    p(
+        0x1f47,
+        "NVIDIA GeForce RTX 2060 SUPER",
+        ArchFamily::Turing,
+        Route::BothGsp,
+    ),
+    p(
+        0x1f50,
+        "NVIDIA GeForce RTX 2070",
+        ArchFamily::Turing,
+        Route::BothGsp,
+    ),
+    p(
+        0x1f51,
+        "NVIDIA GeForce RTX 2060",
+        ArchFamily::Turing,
+        Route::BothGsp,
+    ),
+    p(
+        0x1f54,
+        "NVIDIA GeForce RTX 2070",
+        ArchFamily::Turing,
+        Route::BothGsp,
+    ),
+    p(
+        0x1f55,
+        "NVIDIA GeForce RTX 2060",
+        ArchFamily::Turing,
+        Route::BothGsp,
+    ),
+    p(
+        0x1f76,
+        "Quadro RTX 3000",
         ArchFamily::Turing,
         Route::BothGsp,
     ),
@@ -619,6 +723,49 @@ pub fn pci_admitted(class: u8, subclass: u8, vendor: u16, device: u16) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn admits_rtx_2070_pci_ids_with_turing_route() {
+        // NVIDIA's supported-GPU list confirms these four IDs; subsystem IDs
+        // distinguish some mobile / Max-Q variants.
+        for dev in [0x1f02, 0x1f07, 0x1f10, 0x1f14, 0x1f50, 0x1f54] {
+            let product = admit_pci_device(NVIDIA_PCI_VENDOR_ID, dev)
+                .expect("RTX 2070 device ID must be admitted");
+            assert_eq!(product.name, "NVIDIA GeForce RTX 2070");
+            assert_eq!(product.family, ArchFamily::Turing);
+            assert_eq!(product.route, Route::BothGsp);
+            assert!(pci_admitted(0x03, 0x00, NVIDIA_PCI_VENDOR_ID, dev));
+            assert!(pci_admitted(0x03, 0x02, NVIDIA_PCI_VENDOR_ID, dev));
+            assert!(!pci_admitted(0x04, 0x00, NVIDIA_PCI_VENDOR_ID, dev));
+            assert!(admit_pci_device(0x1002, dev).is_none());
+        }
+    }
+
+    #[test]
+    fn admits_documented_tu106_siblings_without_admitting_unknown_ids() {
+        for (dev, name) in [
+            (0x1f03, "NVIDIA GeForce RTX 2060"),
+            (0x1f06, "NVIDIA GeForce RTX 2060 SUPER"),
+            (0x1f08, "NVIDIA GeForce RTX 2060"),
+            (0x1f0a, "NVIDIA GeForce GTX 1650"),
+            (0x1f11, "NVIDIA GeForce RTX 2060"),
+            (0x1f12, "NVIDIA GeForce RTX 2060"),
+            (0x1f15, "NVIDIA GeForce RTX 2060"),
+            (0x1f36, "Quadro RTX 3000"),
+            (0x1f42, "NVIDIA GeForce RTX 2060 SUPER"),
+            (0x1f47, "NVIDIA GeForce RTX 2060 SUPER"),
+            (0x1f51, "NVIDIA GeForce RTX 2060"),
+            (0x1f55, "NVIDIA GeForce RTX 2060"),
+            (0x1f76, "Quadro RTX 3000"),
+        ] {
+            let product = admit_pci_device(NVIDIA_PCI_VENDOR_ID, dev).unwrap();
+            assert_eq!(product.name, name);
+            assert_eq!(product.family, ArchFamily::Turing);
+            assert_eq!(product.route, Route::BothGsp);
+        }
+        assert!(admit_pci_device(NVIDIA_PCI_VENDOR_ID, 0x1f04).is_none());
+        assert!(admit_pci_device(NVIDIA_PCI_VENDOR_ID, 0x1f2e).is_none());
+    }
 
     #[test]
     fn admits_rtx_5090_and_rejects_non_nvidia() {

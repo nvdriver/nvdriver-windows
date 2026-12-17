@@ -1,0 +1,42 @@
+name: Turing offline validation
+
+on:
+  push:
+    branches:
+      - turing/rtx-2070-bringup
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  windows-offline:
+    runs-on: windows-2025
+    timeout-minutes: 35
+    steps:
+      - name: Checkout exact commit
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - name: Prepare Rust and LLVM
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          rustup toolchain install 1.100.0 --profile minimal --component rustfmt --component clippy
+          if ($LASTEXITCODE -ne 0) { throw 'Rust installation failed' }
+          rustup override set 1.100.0
+          if ($LASTEXITCODE -ne 0) { throw 'Rust override failed' }
+          $llvm = 'C:\Program Files\LLVM\bin'
+          if (Test-Path (Join-Path $llvm 'llvm-objdump.exe')) {
+            $llvm | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          }
+      - name: Verify prerequisites
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Get-Command python, llvm-objdump, llvm-dlltool -ErrorAction Stop | Out-Host
+          rustc --version
+          if ($LASTEXITCODE -ne 0) { throw 'Rust version check failed' }
+      - name: Run the repository's six offline gates
+        shell: powershell
+        run: |
+          powershell -NoProfile -ExecutionPolicy Bypass -File tools\validate_all.ps1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

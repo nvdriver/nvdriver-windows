@@ -184,6 +184,7 @@ mod tests {
     struct MockMmio {
         boot0: u32,
         boot42: u32,
+        pci_config: u32,
     }
 
     impl MmioAccess for MockMmio {
@@ -191,10 +192,51 @@ mod tests {
             match offset {
                 NV_PMC_BOOT_0 => self.boot0,
                 NV_PMC_BOOT_42 => self.boot42,
+                NV_PCFG_VENDOR_DEVICE => self.pci_config,
                 _ => 0,
             }
         }
         fn write32(&mut self, _offset: u32, _value: u32) {}
+    }
+
+    #[test]
+    fn tu106_probe_admits_rtx2070_and_2060_with_turing_firmware() {
+        let bar0 = PciResourceBar {
+            bar_index: 0,
+            flags: 0,
+            physical_address: 0xf600_0000,
+            size: 0x0100_0000,
+        };
+        let bar1 = PciResourceBar::default();
+
+        // Synthetic TU106 BOOT_ID vector from upstream Linux chip_arch.rs.
+        // This verifies only the OS-agnostic probe, never hardware execution.
+        for device in [0x1f02_u32, 0x1f08, 0x1f10, 0x1f50, 0x1f54] {
+            let mut adapter = GpuAdapter::new_added();
+            let mmio = MockMmio {
+                boot0: 0x1660_00a1,
+                boot42: 0x1660_00a1,
+                pci_config: (device << 16) | u32::from(PCI_VENDOR_ID_NVIDIA),
+            };
+            let id = adapter.start_with_mmio(bar0, bar1, &mmio).unwrap();
+            assert_eq!(adapter.pci_device_id, device as u16);
+            assert_eq!(id.boot_id.chip_id, 0x166);
+            assert_eq!(id.arch_family, ArchFamily::Turing);
+            assert_eq!(id.arch_family.mmu_format(), chip_arch::MmuFormat::Ver2);
+            assert_eq!(id.gsp_firmware, Some("gsp_tu10x.bin"));
+        }
+
+        let mut adapter = GpuAdapter::new_added();
+        let unlisted = MockMmio {
+            boot0: 0x1660_00a1,
+            boot42: 0x1660_00a1,
+            pci_config: (0x1f04 << 16) | u32::from(PCI_VENDOR_ID_NVIDIA),
+        };
+        assert_eq!(
+            adapter.start_with_mmio(bar0, bar1, &unlisted),
+            Err(NvStatus::NOT_SUPPORTED)
+        );
+        assert_eq!(adapter.lifecycle, AdapterLifecycle::Added);
     }
 
     #[test]
@@ -216,6 +258,7 @@ mod tests {
         let bad_mmio = MockMmio {
             boot0: u32::MAX,
             boot42: u32::MAX,
+            pci_config: 0,
         };
         assert_eq!(
             adapter.start_with_mmio(bar0, bar1, &bad_mmio),
@@ -226,6 +269,7 @@ mod tests {
         let gb202 = MockMmio {
             boot0: 0,
             boot42: (0x1b2 << 20) | (0xa << 16) | (0x1 << 12),
+            pci_config: 0,
         };
         let id = adapter.start_with_mmio(bar0, bar1, &gb202).unwrap();
         assert_eq!(id.arch_family, ArchFamily::Blackwell2);
