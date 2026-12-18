@@ -13,6 +13,8 @@ EXPORTS
     IoDeleteSymbolicLink
     IoGetCurrentProcess
     IoGetDeviceObjectPointer
+    IoAllocateIrp
+    IoFreeIrp
     IofCallDriver
     IofCompleteRequest
     KeAcquireSpinLockAtDpcLevel
@@ -27,6 +29,7 @@ EXPORTS
     KeQueryUnbiasedInterruptTime
     KeReleaseSpinLock
     KeReleaseSpinLockFromDpcLevel
+    KeSetEvent
     KeWaitForSingleObject
     KeWaitForMultipleObjects
     KeReadStateEvent
@@ -45,6 +48,9 @@ EXPORTS
     MmUnmapIoSpace
     MmUnmapLockedPages
     ObfDereferenceObject
+    ObReferenceObjectByHandle
+    PsCreateSystemThread
+    PsTerminateSystemThread
     RtlInitUnicodeString
     IoOpenDeviceRegistryKey
     IoOpenDriverRegistryKey
