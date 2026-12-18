@@ -31,9 +31,22 @@ nvdriver_wddm.sys = 1
 %NV_RTX5080_DESC%   = NvDriver_WDDM_Install, PCI\VEN_10DE&DEV_2C02
 ; Blackwell 1 (GB100 / B200) & Rubin (GR100)
 %NV_B200_DESC%      = NvDriver_WDDM_Install, PCI\VEN_10DE&DEV_2901
-; Hopper (GH100) & Ada Lovelace (AD102)
+; Hopper (GH100)
 %NV_H100_DESC%      = NvDriver_WDDM_Install, PCI\VEN_10DE&DEV_2330
-%NV_RTX4090_DESC%   = NvDriver_WDDM_Install, PCI\VEN_10DE&DEV_2684
+; Ada Lovelace - GeForce RTX 40 Series desktop (AD102 / AD103 / AD104 / AD106 / AD107).
+; RTX 4090 is the reference Ada target; every other ID below is offline-validated only.
+; Keep in step with PRODUCTS in src/nvidia/src/hardware.rs (checked by the hardware.rs tests).
+%NV_RTX4090_DESC%     = NvDriver_WDDM_Install, PCI\VEN_10DE&DEV_2684
+%NV_RTX4090D_DESC%    = NvDriver_WDDM_Install, PCI\VEN_10DE&DEV_2685
+%NV_RTX4080S_DESC%    = NvDriver_WDDM_Install, PCI\VEN_10DE&DEV_2702
+%NV_RTX4080_DESC%     = NvDriver_WDDM_Install, PCI\VEN_10DE&DEV_2704
+%NV_RTX4070TIS_DESC%  = NvDriver_WDDM_Install, PCI\VEN_10DE&DEV_2705
+%NV_RTX4070TI_DESC%   = NvDriver_WDDM_Install, PCI\VEN_10DE&DEV_2782
+%NV_RTX4070S_DESC%    = NvDriver_WDDM_Install, PCI\VEN_10DE&DEV_2783
+%NV_RTX4070_DESC%     = NvDriver_WDDM_Install, PCI\VEN_10DE&DEV_2786
+%NV_RTX4060TI_DESC%   = NvDriver_WDDM_Install, PCI\VEN_10DE&DEV_2803
+%NV_RTX4060TI16_DESC% = NvDriver_WDDM_Install, PCI\VEN_10DE&DEV_2805
+%NV_RTX4060_DESC%     = NvDriver_WDDM_Install, PCI\VEN_10DE&DEV_2882
 ; Ampere (GA100 / GA102) & Turing (TU102 / TU104)
 %NV_A100_DESC%      = NvDriver_WDDM_Install, PCI\VEN_10DE&DEV_20B0
 %NV_RTX3090_DESC%   = NvDriver_WDDM_Install, PCI\VEN_10DE&DEV_2204
@@ -99,7 +112,17 @@ NV_RTX5090D_DESC  = "NVIDIA GeForce RTX 5090 D (nvdriver-windows)"
 NV_RTX5080_DESC   = "NVIDIA GeForce RTX 5080 (nvdriver-windows)"
 NV_B200_DESC      = "NVIDIA B200 (nvdriver-windows)"
 NV_H100_DESC      = "NVIDIA H100 (nvdriver-windows)"
-NV_RTX4090_DESC   = "NVIDIA GeForce RTX 4090 (nvdriver-windows)"
+NV_RTX4090_DESC     = "NVIDIA GeForce RTX 4090 (nvdriver-windows)"
+NV_RTX4090D_DESC    = "NVIDIA GeForce RTX 4090 D (nvdriver-windows)"
+NV_RTX4080S_DESC    = "NVIDIA GeForce RTX 4080 SUPER (nvdriver-windows)"
+NV_RTX4080_DESC     = "NVIDIA GeForce RTX 4080 (nvdriver-windows)"
+NV_RTX4070TIS_DESC  = "NVIDIA GeForce RTX 4070 Ti SUPER (nvdriver-windows)"
+NV_RTX4070TI_DESC   = "NVIDIA GeForce RTX 4070 Ti (nvdriver-windows)"
+NV_RTX4070S_DESC    = "NVIDIA GeForce RTX 4070 SUPER (nvdriver-windows)"
+NV_RTX4070_DESC     = "NVIDIA GeForce RTX 4070 (nvdriver-windows)"
+NV_RTX4060TI_DESC   = "NVIDIA GeForce RTX 4060 Ti (nvdriver-windows)"
+NV_RTX4060TI16_DESC = "NVIDIA GeForce RTX 4060 Ti 16GB (nvdriver-windows)"
+NV_RTX4060_DESC     = "NVIDIA GeForce RTX 4060 (nvdriver-windows)"
 NV_A100_DESC      = "NVIDIA A100 (nvdriver-windows)"
 NV_RTX3090_DESC   = "NVIDIA GeForce RTX 3090 (nvdriver-windows)"
 NV_T4_DESC        = "NVIDIA Tesla T4 (nvdriver-windows)"

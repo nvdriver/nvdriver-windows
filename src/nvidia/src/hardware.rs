@@ -351,9 +351,16 @@ pub const PRODUCTS: &[Product] = &[
         Route::BothGsp,
     ),
     // --- Ada Lovelace (AD102 / AD103 / AD104 / AD106 / AD107) ---
+    // GeForce RTX 40 Series desktop lineup (kept in step with packaging/inf/nvdriver_wddm.inf).
     p(
         0x2684,
         "NVIDIA GeForce RTX 4090",
+        ArchFamily::Ada,
+        Route::BothGsp,
+    ),
+    p(
+        0x2685,
+        "NVIDIA GeForce RTX 4090 D",
         ArchFamily::Ada,
         Route::BothGsp,
     ),
@@ -378,8 +385,20 @@ pub const PRODUCTS: &[Product] = &[
         Route::BothGsp,
     ),
     p(
+        0x2705,
+        "NVIDIA GeForce RTX 4070 Ti SUPER",
+        ArchFamily::Ada,
+        Route::BothGsp,
+    ),
+    p(
         0x2782,
         "NVIDIA GeForce RTX 4070 Ti",
+        ArchFamily::Ada,
+        Route::BothGsp,
+    ),
+    p(
+        0x2783,
+        "NVIDIA GeForce RTX 4070 SUPER",
         ArchFamily::Ada,
         Route::BothGsp,
     ),
@@ -393,6 +412,12 @@ pub const PRODUCTS: &[Product] = &[
     p(
         0x2803,
         "NVIDIA GeForce RTX 4060 Ti",
+        ArchFamily::Ada,
+        Route::BothGsp,
+    ),
+    p(
+        0x2805,
+        "NVIDIA GeForce RTX 4060 Ti 16GB",
         ArchFamily::Ada,
         Route::BothGsp,
     ),
@@ -656,5 +681,86 @@ mod tests {
         assert!(admit_pci_device(0x1af4, 0x1050).is_none()); // VirtIO GPU
         assert!(admit_pci_device(0x1002, 0x13c0).is_none()); // AMD iGPU
         assert!(!pci_admitted(0x02, 0x00, 0x10de, 0x2b85)); // non-display PCI class
+    }
+
+    /// Desktop GeForce RTX 40 Series lineup (AD102 / AD103 / AD104 / AD106 / AD107).
+    ///
+    /// `[V]` Cross-checks `packaging/inf/nvdriver_wddm.inf` against `PRODUCTS`: every
+    /// `PCI\VEN_10DE&DEV_xxxx` model line must be admitted, every `%STRING%` token must be
+    /// defined in `[Strings]`, and the full desktop RTX 40 lineup (issue #93) must be bound.
+    #[test]
+    fn inf_binds_desktop_rtx_40_series_and_every_bound_id_is_admitted() {
+        const INF: &str = include_str!("../../../packaging/inf/nvdriver_wddm.inf");
+        const RTX40_DESKTOP: [u16; 11] = [
+            0x2684, // RTX 4090
+            0x2685, // RTX 4090 D
+            0x2702, // RTX 4080 SUPER
+            0x2704, // RTX 4080
+            0x2705, // RTX 4070 Ti SUPER
+            0x2782, // RTX 4070 Ti
+            0x2783, // RTX 4070 SUPER
+            0x2786, // RTX 4070
+            0x2803, // RTX 4060 Ti
+            0x2805, // RTX 4060 Ti 16GB
+            0x2882, // RTX 4060
+        ];
+
+        let mut inf_ids = [0u16; 64];
+        let mut n_inf = 0usize;
+        for line in INF.lines() {
+            let line = line.trim();
+            let Some(rest) = line.split("PCI\\VEN_10DE&DEV_").nth(1) else {
+                continue;
+            };
+            let Some(hex) = rest.get(..4) else { continue };
+            let Ok(dev) = u16::from_str_radix(hex, 16) else {
+                continue;
+            };
+
+            let prod = admit_pci_device(0x10de, dev)
+                .expect("every PCI\\VEN_10DE&DEV_ id bound by the INF must be admitted");
+            assert!(pci_admitted(0x03, 0x00, 0x10de, dev));
+
+            // The display name on the model line is a %STRING% that [Strings] must define.
+            let token = line.split('=').next().unwrap_or("").trim();
+            assert!(
+                token.starts_with('%') && token.ends_with('%'),
+                "INF model line must start with a %STRING% token: {line}"
+            );
+            let name = token.trim_matches('%');
+            let strings = INF.split("[Strings]").nth(1).unwrap_or("");
+            let defined = strings.lines().any(|l| {
+                l.trim()
+                    .strip_prefix(name)
+                    .is_some_and(|rest| rest.trim_start().starts_with('='))
+            });
+            assert!(defined, "INF [Strings] does not define {name}");
+            assert!(!prod.name.is_empty());
+
+            inf_ids[n_inf] = dev;
+            n_inf += 1;
+        }
+
+        for dev in RTX40_DESKTOP {
+            let prod =
+                admit_pci_device(0x10de, dev).expect("RTX 40 desktop ID missing from PRODUCTS");
+            assert_eq!(
+                prod.family,
+                ArchFamily::Ada,
+                "{} must map to Ada",
+                prod.name
+            );
+            assert_eq!(
+                prod.route,
+                Route::BothGsp,
+                "{} must use the BothGsp route",
+                prod.name
+            );
+            assert!(
+                inf_ids[..n_inf].contains(&dev),
+                "RTX 40 desktop ID 0x{dev:04x} ({}) is not bound by the INF",
+                prod.name
+            );
+        }
     }
 }
