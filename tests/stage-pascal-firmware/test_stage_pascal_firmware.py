@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
-"""Unit tests for tools/stage_pascal_firmware.py: default paths and DriverStore discovery.
+"""Unit tests for tools/stage_pascal_firmware.py: default paths, DriverStore discovery and
+firmware selection.
 
-The mock tests need no NVIDIA files. Set NV_WIN_PASCAL_SYS to an R580
+The mock and synthetic-image tests need no NVIDIA files: selection runs against a small
+hand-built PE image whose test-only roles and hashes are made up here. Set NV_WIN_PASCAL_SYS to an R580
 nvlddmkm.sys (582.78) to also run the discovery path end to end against the
 real driver; that test is skipped otherwise and stages only into a temp dir.
 """
@@ -12,6 +14,7 @@ import hashlib
 import io
 import os
 import shutil
+import struct
 import sys
 import tempfile
 import unittest
@@ -257,6 +260,146 @@ class DriverStoreDiscovery(unittest.TestCase):
             self.assertEqual(rc, 1)
             self.assertEqual(calls, [paths[PACKAGE_A]])
             self.assertFalse(out.exists())
+
+
+BASE = 0x1_4000_0000
+SEC_RVA = 0x1000
+SEC_RAW = 0x400
+
+
+def synthetic_pe(blobs: Dict[str, bytes], groups: List[List[tuple]], loose: List[str]) -> bytes:
+    """A minimal PE32+ with one data section holding made-up firmware-shaped records.
+
+    Every blob is stored uncompressed and gets a storage record {decoded, stored, data VA,
+    flags}. Each entry of `groups` is a list of (tag, blob name) written as an archive group
+    {count, 0, count x {tag, 0, storage VA}}. `loose` blobs get a storage record only.
+    """
+    sec = bytearray()
+
+    def align() -> None:
+        while len(sec) % 8:
+            sec.append(0)
+
+    def va(off: int) -> int:
+        return BASE + SEC_RVA + off
+
+    blob_off = {}
+    for name, data in blobs.items():
+        align()
+        blob_off[name] = len(sec)
+        sec += data
+    rec_off = {}
+    for name in sorted({n for g in groups for _, n in g} | set(loose)):
+        align()
+        rec_off[name] = len(sec)
+        sec += struct.pack("<IIQII", len(blobs[name]), len(blobs[name]), va(blob_off[name]), 0, 0)
+    for group in groups:
+        align()
+        sec += struct.pack("<II", len(group), 0)
+        for tag, name in group:
+            sec += struct.pack("<IIQ", tag, 0, va(rec_off[name]))
+    align()
+    sec += bytes(8)
+    while len(sec) % 0x200:
+        sec.append(0)
+
+    pe = 0x80
+    head = bytearray(SEC_RAW)
+    head[:2] = b"MZ"
+    head[0x3C:0x40] = struct.pack("<I", pe)
+    head[pe : pe + 4] = b"PE\0\0"
+    struct.pack_into("<HHIIIHH", head, pe + 4, 0x8664, 1, 0, 0, 0, 240, 0x22)
+    opt = pe + 24
+    struct.pack_into("<H", head, opt, 0x20B)
+    struct.pack_into("<Q", head, opt + 24, BASE)
+    struct.pack_into("<I", head, opt + 56, SEC_RVA + len(sec))
+    table = opt + 240
+    head[table : table + 8] = b".data\0\0\0"
+    struct.pack_into("<IIIIIIHHI", head, table + 8, len(sec), SEC_RVA, len(sec), SEC_RAW, 0, 0, 0, 0, 0x4000_0040)
+    return bytes(head) + bytes(sec)
+
+
+def test_role(name: str, bundle: int, tag: int, payload: bytes) -> stage.Role:
+    digest = hashlib.sha256(payload).hexdigest()
+    return stage.Role(name, "test-pack", 0x1000 + tag, bundle, tag, 0x2, len(payload), len(payload), digest, digest)
+
+
+PAYLOADS = {
+    "x": bytes(range(0x40, 0x50)),  # 16 bytes
+    "y": bytes(range(0x60, 0x78)),  # 24 bytes
+    "z": bytes(range(0x80, 0xA0)),  # 32 bytes
+}
+TEST_ROLES = (
+    test_role("bundled_x", 0x7000, 0x11, PAYLOADS["x"]),
+    test_role("bundled_y", 0x7000, 0x22, PAYLOADS["y"]),
+    test_role("standalone_z", 0, 0, PAYLOADS["z"]),
+)
+
+
+class SyntheticSelection(unittest.TestCase):
+    """select() and pack_container() on a hand-built image; no NVIDIA bytes involved."""
+
+    def select(self, blobs, groups, loose):
+        pe = stage.PeImage(synthetic_pe(blobs, groups, loose))
+        with mock.patch.object(stage, "ROLES", TEST_ROLES):
+            return stage.select(pe)
+
+    def test_complete_bundle_and_standalone_are_selected(self) -> None:
+        selected, missing = self.select(PAYLOADS, [[(0x11, "x"), (0x22, "y")]], ["z"])
+        self.assertEqual(missing, [])
+        self.assertEqual([item.role.name for item in selected], ["bundled_x", "bundled_y", "standalone_z"])
+        self.assertEqual([item.stored for item in selected], [PAYLOADS["x"], PAYLOADS["y"], PAYLOADS["z"]])
+
+    def test_container_records_carry_the_role_fields(self) -> None:
+        selected, _ = self.select(PAYLOADS, [[(0x11, "x"), (0x22, "y")]], ["z"])
+        source = hashlib.sha256(b"source").digest()
+        blob = stage.pack_container(source, selected)
+        self.assertEqual(blob[:8], stage.MAGIC)
+        version, count = struct.unpack_from("<II", blob, 8)
+        self.assertEqual((version, count), (stage.VERSION, 3))
+        self.assertEqual(blob[16:48], source)
+        for index, item in enumerate(selected):
+            base = stage.PREFIX + stage.RECORD * index
+            descriptor, bundle, tag, decoded, stored, flags, offset, zero = struct.unpack_from("<8I", blob, base)
+            role = item.role
+            self.assertEqual(
+                (descriptor, bundle, tag, decoded, stored, flags, zero),
+                (role.descriptor, role.bundle, role.tag, role.decoded_size, len(item.stored), role.flags, 0),
+            )
+            self.assertEqual(offset % 8, 0)
+            self.assertEqual(blob[offset : offset + stored], item.stored)
+            self.assertEqual(blob[base + 32 : base + 64], hashlib.sha256(item.stored).digest())
+
+    def test_a_group_missing_a_tag_is_not_accepted(self) -> None:
+        selected, missing = self.select(PAYLOADS, [[(0x11, "x")]], ["y", "z"])
+        self.assertEqual(missing, ["bundled_x", "bundled_y"])
+        self.assertEqual([item.role.name for item in selected], ["standalone_z"])
+
+    def test_a_group_with_an_extra_tag_is_not_accepted(self) -> None:
+        blobs = dict(PAYLOADS, extra=bytes(range(0xB0, 0xC0)))
+        _, missing = self.select(blobs, [[(0x11, "x"), (0x22, "y"), (0x33, "extra")]], ["z"])
+        self.assertEqual(missing, ["bundled_x", "bundled_y"])
+
+    def test_a_changed_payload_rejects_the_whole_bundle(self) -> None:
+        blobs = dict(PAYLOADS)
+        blobs["y"] = bytes([blobs["y"][0] ^ 0xFF]) + blobs["y"][1:]
+        selected, missing = self.select(blobs, [[(0x11, "x"), (0x22, "y")]], ["z"])
+        self.assertEqual(missing, ["bundled_x", "bundled_y"])
+        self.assertEqual([item.role.name for item in selected], ["standalone_z"])
+
+    def test_a_changed_standalone_payload_is_missing(self) -> None:
+        blobs = dict(PAYLOADS)
+        blobs["z"] = blobs["z"][:-1] + b"\xff"
+        _, missing = self.select(blobs, [[(0x11, "x"), (0x22, "y")]], ["z"])
+        self.assertEqual(missing, ["standalone_z"])
+
+    def test_the_intact_group_wins_over_a_damaged_one_with_the_same_tags(self) -> None:
+        bad = dict(PAYLOADS, x2=bytes([PAYLOADS["x"][0] ^ 0xFF]) + PAYLOADS["x"][1:])
+        selected, missing = self.select(
+            bad, [[(0x11, "x2"), (0x22, "y")], [(0x11, "x"), (0x22, "y")]], ["z"]
+        )
+        self.assertEqual(missing, [])
+        self.assertEqual(selected[0].stored, PAYLOADS["x"])
 
 
 @unittest.skipUnless(os.environ.get("NV_WIN_PASCAL_SYS"), "NV_WIN_PASCAL_SYS not set")
