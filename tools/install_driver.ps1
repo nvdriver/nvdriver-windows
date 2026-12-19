@@ -159,8 +159,14 @@ if (-not $SkipTestSigningCheck) {
 # Trust test-signing certificate
 if (Test-Path $CerPath) {
     Write-Host "==> Importing test-signing certificate into LocalMachine Root & TrustedPublisher..." -ForegroundColor Cyan
-    Import-Certificate -FilePath $CerPath -CertStoreLocation Cert:\LocalMachine\Root | Out-Null
-    Import-Certificate -FilePath $CerPath -CertStoreLocation Cert:\LocalMachine\TrustedPublisher | Out-Null
+    foreach ($store in @("Root", "TrustedPublisher")) {
+        try {
+            Import-Certificate -FilePath $CerPath -CertStoreLocation "Cert:\LocalMachine\$store" -ErrorAction Stop | Out-Null
+        } catch {
+            & certutil -f -addstore $store $CerPath | Out-Null
+            if ($LASTEXITCODE -ne 0) { throw }
+        }
+    }
 } else {
     Write-Warning "nvdriver_wddm_test.cer not found in $PackageDir; assuming signing certificate is already trusted."
 }
