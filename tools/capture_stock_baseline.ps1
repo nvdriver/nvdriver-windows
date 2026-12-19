@@ -26,8 +26,15 @@ $Summary = [ordered]@{
     gpus      = @()
 }
 
-$PnP = Get-PnpDevice -Class Display -ErrorAction SilentlyContinue |
-    Select-Object Status, FriendlyName, InstanceId, DriverVersion
+$PnP = Get-PnpDevice -Class Display -ErrorAction SilentlyContinue | ForEach-Object {
+    $drvVer = (Get-PnpDeviceProperty -InstanceId $_.InstanceId -KeyName 'DEVPKEY_Device_DriverVersion' -ErrorAction SilentlyContinue).Data
+    [PSCustomObject]@{
+        Status        = $_.Status.ToString()
+        FriendlyName  = $_.FriendlyName
+        InstanceId    = $_.InstanceId
+        DriverVersion = $drvVer
+    }
+}
 $Summary.gpus = $PnP
 $PnP | ConvertTo-Json -Depth 4 | Set-Content (Join-Path $OutDir "pnp_display.json")
 
