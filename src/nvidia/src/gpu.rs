@@ -23,6 +23,7 @@ pub mod pre_gsp;
 pub mod rc_watchdog;
 pub mod registers;
 pub mod rtd3_pm;
+pub mod start_gate;
 pub mod startup;
 pub mod sync_timeline;
 pub mod video_falcon;
