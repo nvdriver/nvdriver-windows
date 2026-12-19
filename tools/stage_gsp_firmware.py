@@ -2,8 +2,9 @@
 """Stages local NVIDIA DriverStore GSP/FMC/Bootloader firmware for live GB202 bring-up.
 
 Reads the locally installed stock NVIDIA DriverStore package on the host machine
-(`C:\\Windows\\System32\\DriverStore\\FileRepository\\nv_dispi.inf_amd64_*\\`) and writes
-three runtime firmware artifacts into `C:\\Windows\\System32\\drivers\\`:
+(`C:\\Windows\\System32\\DriverStore\\FileRepository\\nv*.inf_amd64_*\\`, the newest one that
+holds `gsp_ga10x.bin` and `nvlddmkm.sys`, so OEM and DCH packages are found too) and writes
+four runtime firmware artifacts into `C:\\Windows\\System32\\drivers\\`:
 
   1. `gsp_ga10x.bin`        - Direct copy of the DriverStore GSP-RM ELF64 image.
   2. `fmc_gb202.bin`        - Clean ELF32 container (`image`, `hash`, `publickey`, `signature`)
@@ -12,6 +13,10 @@ three runtime firmware artifacts into `C:\\Windows\\System32\\drivers\\`:
   3. `bootloader_gb202.bin` - `nvfw_bin_hdr` + `RM_RISCV_UCODE_DESC` + RISC-V bootloader image
                               extracted from the local `nvlddmkm.sys` GB202 PROD bootloader
                               `BINDATA_ARCHIVE`.
+  4. `ucodes_ga10x.bin`     - Direct copy of the DriverStore "NVUCODES" microcode archive (header
+                              checked). GSP-RM 620 gets it through `GSP_ARGUMENTS_CACHED`
+                              (`load_driver_store_ucodes_ga10x`); without it GSP_INIT never
+                              completes and the driver logs `GspUcNo` followed by `GspInitTo`.
 
 NEVER commits or writes proprietary firmware into the repository tree.
 """
@@ -21,7 +26,6 @@ from __future__ import annotations
 import argparse
 import glob
 import hashlib
-import os
 import shutil
 import struct
 import sys
@@ -269,14 +273,39 @@ def locate_driver_store(override: Optional[str]) -> Path:
         if not p.is_dir():
             raise FileNotFoundError(f"DriverStore path not found: {p}")
         return p
-    dirs = sorted(
-        d
-        for d in glob.glob(r"C:\Windows\System32\DriverStore\FileRepository\nv_dispi.inf_amd64_*")
-        if os.path.isdir(d)
-    )
+    # nv_dispi.inf on standard installs; OEM / DCH packages use other nv*.inf names. Keep only
+    # folders that hold the files this script needs, newest nvlddmkm.sys first.
+    dirs = [
+        Path(d)
+        for d in glob.glob(r"C:\Windows\System32\DriverStore\FileRepository\nv*.inf_amd64_*")
+        if (Path(d) / "gsp_ga10x.bin").is_file() and (Path(d) / "nvlddmkm.sys").is_file()
+    ]
     if not dirs:
-        raise FileNotFoundError("No NVIDIA nv_dispi.inf_amd64_* package found in Windows DriverStore")
-    return Path(dirs[-1])
+        raise FileNotFoundError(
+            "No NVIDIA nv*.inf_amd64_* package with gsp_ga10x.bin and nvlddmkm.sys found in the"
+            " Windows DriverStore"
+        )
+    return max(dirs, key=lambda d: (d / "nvlddmkm.sys").stat().st_mtime)
+
+
+NVUCODES_MAGIC = b"NVUCODES"
+
+
+def check_nvucodes(data: bytes) -> Tuple[int, int]:
+    """Validates an NVUCODES archive header and returns `(entry_count, build_hash)`.
+
+    Header: `+0x00 "NVUCODES"`, `+0x08 u32 version (1)`, `+0x0c u32 entry count`,
+    `+0x10 u64 build hash`, then 24-byte entries. GSP-RM rejects an archive whose build hash
+    does not match its own, which is why the archive is always taken from the same package as
+    `gsp_ga10x.bin`.
+    """
+    if len(data) < 0x18 or data[:8] != NVUCODES_MAGIC:
+        raise ValueError("not an NVUCODES archive")
+    version, count = struct.unpack_from("<II", data, 8)
+    (build_hash,) = struct.unpack_from("<Q", data, 0x10)
+    if version != 1 or count == 0 or 0x18 + count * 24 > len(data):
+        raise ValueError(f"unexpected NVUCODES header (version {version}, {count} entries)")
+    return count, build_hash
 
 
 def main() -> int:
@@ -317,12 +346,27 @@ def main() -> int:
     gsp_dst = out_dir / "gsp_ga10x.bin"
     fmc_dst = out_dir / "fmc_gb202.bin"
     bl_dst = out_dir / "bootloader_gb202.bin"
+    uc_src = store_dir / "ucodes_ga10x.bin"
+    uc_dst = out_dir / "ucodes_ga10x.bin"
 
     shutil.copy2(gsp_src, gsp_dst)
     fmc_dst.write_bytes(fmc_elf)
     bl_dst.write_bytes(bl_nvfw)
+    staged = [gsp_dst, fmc_dst, bl_dst]
 
-    for p in (gsp_dst, fmc_dst, bl_dst):
+    if uc_src.is_file():
+        count, build_hash = check_nvucodes(uc_src.read_bytes())
+        print(f"NVUCODES archive: {count} entries, build hash 0x{build_hash:016x}")
+        shutil.copy2(uc_src, uc_dst)
+        staged.append(uc_dst)
+    else:
+        print(
+            f"WARNING: {uc_src} not found. GSP-RM 620 needs it: without it GSP_INIT never"
+            " completes (driver klog: GspUcNo, then GspInitTo).",
+            file=sys.stderr,
+        )
+
+    for p in staged:
         raw = p.read_bytes()
         print(f"Staged {p} ({len(raw)} bytes, SHA-256: {hashlib.sha256(raw).hexdigest()})")
     return 0
