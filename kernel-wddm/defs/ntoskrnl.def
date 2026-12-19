@@ -1,42 +1,48 @@
-LIBRARY ntoskrnl.exe
+﻿LIBRARY ntoskrnl.exe
 EXPORTS
     DbgPrintEx
     ExAllocatePool2
     ExFreePoolWithTag
+    IoAllocateIrp
     IoBuildDeviceIoControlRequest
     IoBuildSynchronousFsdRequest
-    IoGetAttachedDeviceReference
-    IoEnumerateDeviceObjectList
-    IoGetDeviceAttachmentBaseRef
-    IoGetDeviceProperty
     IoCreateDevice
     IoCreateSymbolicLink
     IoDeleteDevice
     IoDeleteSymbolicLink
+    IoEnumerateDeviceObjectList
+    IoFreeIrp
+    IoGetAttachedDeviceReference
     IoGetCurrentProcess
+    IoGetDeviceAttachmentBaseRef
     IoGetDeviceObjectPointer
+    IoGetDeviceProperty
+    IoOpenDeviceRegistryKey
+    IoOpenDriverRegistryKey
     IofCallDriver
     IofCompleteRequest
+    KeAcquireInStackQueuedSpinLock
     KeAcquireSpinLockAtDpcLevel
     KeAcquireSpinLockRaiseToDpc
     KeBugCheckEx
+    KeClearEvent
     KeDelayExecutionThread
     KeGetCurrentIrql
-    KfRaiseIrql
-    KeLowerIrql
-    KeInitializeMutex
-    KeReleaseMutex
     KeInitializeEvent
+    KeInitializeMutex
     KeInitializeSpinLock
+    KeLowerIrql
+    KeQueryActiveProcessorCountEx
     KeQueryUnbiasedInterruptTime
+    KeReadStateEvent
+    KeReleaseInStackQueuedSpinLock
+    KeReleaseMutex
     KeReleaseSpinLock
     KeReleaseSpinLockFromDpcLevel
-    KeWaitForSingleObject
+    KeSetEvent
     KeWaitForMultipleObjects
-    KeReadStateEvent
-    PsCreateSystemThread
-    PsTerminateSystemThread
-    PsGetCurrentThread
+    KeWaitForSingleObject
+    KfRaiseIrql
     MmAllocateContiguousMemorySpecifyCache
     MmCopyVirtualMemory
     MmFreeContiguousMemory
@@ -45,20 +51,23 @@ EXPORTS
     MmMapIoSpace
     MmMapIoSpaceEx
     MmMapLockedPagesSpecifyCache
-    RtlCmDecodeMemIoResource
     MmUnmapIoSpace
     MmUnmapLockedPages
+    ObReferenceObjectByHandle
     ObfDereferenceObject
-    RtlInitUnicodeString
-    IoOpenDeviceRegistryKey
-    IoOpenDriverRegistryKey
+    PsCreateSystemThread
+    PsGetCurrentProcessId
+    PsGetCurrentThread
+    PsTerminateSystemThread
+    RtlCmDecodeMemIoResource
     RtlGetVersion
-    ZwOpenKey
-    ZwQueryKey
-    ZwEnumerateValueKey
-    ZwQueryValueKey
+    RtlInitUnicodeString
     ZwClose
     ZwCreateFile
+    ZwEnumerateValueKey
+    ZwOpenKey
     ZwQueryInformationFile
+    ZwQueryKey
+    ZwQueryValueKey
     ZwReadFile
     ZwWriteFile
