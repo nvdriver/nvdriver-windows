@@ -358,6 +358,12 @@ pub const PRODUCTS: &[Product] = &[
         Route::BothGsp,
     ),
     p(
+        0x28a1,
+        "NVIDIA GeForce RTX 4050 Laptop GPU",
+        ArchFamily::Ada,
+        Route::BothGsp,
+    ),
+    p(
         0x26b1,
         "NVIDIA RTX 6000 Ada Generation",
         ArchFamily::Ada,
@@ -639,6 +645,7 @@ mod tests {
             (0x1e04, ArchFamily::Turing, Route::BothGsp),
             (0x20b2, ArchFamily::Ampere, Route::BothGsp),
             (0x2684, ArchFamily::Ada, Route::BothGsp),
+            (0x28a1, ArchFamily::Ada, Route::BothGsp),
             (0x2330, ArchFamily::Hopper, Route::GspOnly),
             (0x2901, ArchFamily::Blackwell1, Route::GspOnly),
             (0x2b85, ArchFamily::Blackwell2, Route::FirmwarePolicy),
