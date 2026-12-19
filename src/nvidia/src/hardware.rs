@@ -460,6 +460,12 @@ pub const PRODUCTS: &[Product] = &[
         Route::FirmwarePolicy,
     ),
     p(
+        0x2b8c,
+        "NVIDIA GeForce RTX 5090 D v2",
+        ArchFamily::Blackwell2,
+        Route::GspOnly,
+    ),
+    p(
         0x2bb1,
         "NVIDIA RTX PRO 6000 Blackwell",
         ArchFamily::Blackwell2,
@@ -478,6 +484,12 @@ pub const PRODUCTS: &[Product] = &[
         Route::FirmwarePolicy,
     ),
     p(
+        0x2c09,
+        "NVIDIA GeForce RTX 5070",
+        ArchFamily::Blackwell2,
+        Route::GspOnly,
+    ),
+    p(
         0x2f04,
         "NVIDIA GeForce RTX 5070",
         ArchFamily::Blackwell2,
@@ -494,6 +506,18 @@ pub const PRODUCTS: &[Product] = &[
         "NVIDIA GeForce RTX 5060",
         ArchFamily::Blackwell2,
         Route::FirmwarePolicy,
+    ),
+    p(
+        0x2d83,
+        "NVIDIA GeForce RTX 5050",
+        ArchFamily::Blackwell2,
+        Route::GspOnly,
+    ),
+    p(
+        0x2f06,
+        "NVIDIA GeForce RTX 5060",
+        ArchFamily::Blackwell2,
+        Route::GspOnly,
     ),
     // --- Rubin (GR100) ---
     p(
@@ -656,5 +680,77 @@ mod tests {
         assert!(admit_pci_device(0x1af4, 0x1050).is_none()); // VirtIO GPU
         assert!(admit_pci_device(0x1002, 0x13c0).is_none()); // AMD iGPU
         assert!(!pci_admitted(0x02, 0x00, 0x10de, 0x2b85)); // non-display PCI class
+    }
+
+    // The WDDM INF is what makes Windows PnP offer this driver for a card, and
+    // `GpuAdapter::start_with_bars_mmio` then refuses any device `admit_pci_device` does not
+    // know. The two lists must therefore agree, otherwise a card is either never offered the
+    // driver or is bound and then rejected at `StartDevice`.
+    const WDDM_INF: &str = include_str!("../../../packaging/inf/nvdriver_wddm.inf");
+
+    /// Device IDs from the INF's `PCI\VEN_10DE&DEV_xxxx` hardware-ID lines (comments skipped).
+    fn inf_device_ids() -> impl Iterator<Item = u16> {
+        WDDM_INF.lines().filter_map(|line| {
+            if line.trim_start().starts_with(';') {
+                return None;
+            }
+            let (_, rest) = line.split_once("PCI\\VEN_10DE&DEV_")?;
+            u16::from_str_radix(rest.get(..4)?, 16).ok()
+        })
+    }
+
+    #[test]
+    fn inf_device_ids_are_all_admitted() {
+        let mut count = 0;
+        for dev in inf_device_ids() {
+            count += 1;
+            assert!(
+                admit_pci_device(NVIDIA_PCI_VENDOR_ID, dev).is_some(),
+                "INF lists PCI\\VEN_10DE&DEV_{dev:04X} but PRODUCTS/CMP_UNLOCK_PRODUCTS do not admit it"
+            );
+        }
+        assert!(
+            count > 0,
+            "no PCI hardware IDs parsed from nvdriver_wddm.inf"
+        );
+    }
+
+    #[test]
+    fn every_geforce_rtx_50_product_is_listed_in_the_inf() {
+        let mut checked = 0;
+        // Desktop cards only: the INF deliberately leaves laptop (Max-Q / Mobile) IDs out.
+        for prod in PRODUCTS.iter().filter(|prod| {
+            prod.family == ArchFamily::Blackwell2
+                && prod.name.contains("GeForce RTX 50")
+                && !prod.name.contains("Laptop")
+        }) {
+            checked += 1;
+            assert!(
+                inf_device_ids().any(|dev| dev == prod.device),
+                "{} (0x{:04x}) is admitted by PRODUCTS but missing from nvdriver_wddm.inf",
+                prod.name,
+                prod.device
+            );
+        }
+        // Guard against the filter silently matching nothing (e.g. after a rename).
+        assert!(checked > 0, "no GeForce RTX 50 products matched the filter");
+    }
+
+    #[test]
+    fn product_device_ids_are_unique() {
+        // `admit_pci_device` returns the first match, so a duplicate would silently shadow
+        // the later entry.
+        let all = || PRODUCTS.iter().chain(CMP_UNLOCK_PRODUCTS);
+        for (i, a) in all().enumerate() {
+            for b in all().skip(i + 1) {
+                assert!(
+                    a.device != b.device,
+                    "duplicate PCI device ID 0x{:04x}: {:?} and {:?}",
+                    a.device,
+                    a.name,
+                    b.name
+                );
+            }
+        }
     }
 }
