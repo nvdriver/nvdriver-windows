@@ -270,6 +270,12 @@ pub const PRODUCTS: &[Product] = &[
         Route::BothGsp,
     ),
     p(
+        0x2187,
+        "NVIDIA GeForce GTX 1650 SUPER",
+        ArchFamily::Turing,
+        Route::BothGsp,
+    ),
+    p(
         0x1f82,
         "NVIDIA GeForce GTX 1650",
         ArchFamily::Turing,
@@ -641,7 +647,9 @@ mod tests {
             (0x2684, ArchFamily::Ada, Route::BothGsp),
             (0x2330, ArchFamily::Hopper, Route::GspOnly),
             (0x2901, ArchFamily::Blackwell1, Route::GspOnly),
+            (0x2187, ArchFamily::Turing, Route::BothGsp),
             (0x2b85, ArchFamily::Blackwell2, Route::FirmwarePolicy),
+            (0x2f04, ArchFamily::Blackwell2, Route::FirmwarePolicy),
             (0x3000, ArchFamily::Rubin, Route::GspOnly),
             (0x1db8, ArchFamily::Volta, Route::PreGsp), // CMP 100-210 unlocked
             (0x20b9, ArchFamily::Ampere, Route::BothGsp), // CMP 170HX unlocked
