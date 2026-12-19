@@ -88,6 +88,14 @@ fn main() {
     println!("cargo:rerun-if-changed=defs/ntoskrnl.def");
     println!("cargo:rerun-if-changed=defs/hal.def");
     println!("cargo:rerun-if-env-changed=WDK_KM_LIB_DIR");
+    for kits_dir in [
+        r"C:\Program Files (x86)\Windows Kits\10\Lib",
+        r"C:\Program Files (x86)\Windows Kits\10\bin",
+    ] {
+        if Path::new(kits_dir).exists() {
+            println!("cargo:rerun-if-changed={kits_dir}");
+        }
+    }
 
     if let Some(wdk_dir) = find_wdk_km_x64_dir() {
         println!("cargo:rustc-link-search=native={}", wdk_dir.display());
