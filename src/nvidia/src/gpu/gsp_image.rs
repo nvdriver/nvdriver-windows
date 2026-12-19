@@ -238,4 +238,36 @@ mod tests {
         let gr100 = GspElfImage::parse(&bytes, ArchFamily::Rubin, false).unwrap();
         assert_eq!(gr100.signature.len(), 0x1000);
     }
+
+    #[test]
+    fn parses_local_driverstore_gsp_ga10x_for_ada_and_blackwell_when_present() {
+        let candidate = std::env::var("NVDRIVER_GSP_GA10X_PATH")
+            .ok()
+            .map(std::path::PathBuf::from)
+            .or_else(|| {
+                let repo = Path::new(r"C:\Windows\System32\DriverStore\FileRepository");
+                let entries = std::fs::read_dir(repo).ok()?;
+                for entry in entries.flatten() {
+                    let name = entry.file_name();
+                    let s = name.to_string_lossy();
+                    if s.starts_with("nv") && s.contains(".inf_amd64_") {
+                        let gsp = entry.path().join("gsp_ga10x.bin");
+                        if gsp.is_file() {
+                            return Some(gsp);
+                        }
+                    }
+                }
+                None
+            });
+        let Some(p) = candidate else {
+            return;
+        };
+        let bytes = std::fs::read(&p).unwrap();
+        for arch in [ArchFamily::Ada, ArchFamily::Blackwell2, ArchFamily::Rubin] {
+            let parsed = GspElfImage::parse(&bytes, arch, false).unwrap();
+            assert!(!parsed.fw_version.is_empty());
+            assert_eq!(parsed.signature.len(), 0x1000);
+            assert!(parsed.fw_image.len() > 0x0100_0000);
+        }
+    }
 }
