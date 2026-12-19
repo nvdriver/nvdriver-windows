@@ -177,7 +177,8 @@ if ($LASTEXITCODE -ne 0 -and $LASTEXITCODE -ne 3010) {
 # Do not overwrite them with another version from the DriverStore.
 $hostUmdDir = $null
 if (!(Test-Path (Join-Path $PackageDir 'nvcubins.bin'))) {
-    $hostUmdDir = Get-ChildItem "C:\Windows\System32\DriverStore\FileRepository\nv_dispi.inf_*\nvldumdx.dll" -ErrorAction SilentlyContinue |
+    $hostUmdDir = Get-ChildItem "C:\Windows\System32\DriverStore\FileRepository\nv*.inf_*\nvldumdx.dll" -ErrorAction SilentlyContinue |
+        Sort-Object LastWriteTime -Descending |
         Select-Object -First 1 | ForEach-Object { Split-Path -Parent $_.FullName }
 }
 if ($hostUmdDir) {
