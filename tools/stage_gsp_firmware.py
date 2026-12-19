@@ -22,6 +22,7 @@ import argparse
 import glob
 import hashlib
 import os
+import re
 import shutil
 import struct
 import sys
@@ -139,10 +140,15 @@ def find_gb202_hal_archives(pe: PeImage) -> Tuple[Dict[int, bytes], Dict[int, by
                         bl_candidates.append((stub_va, arch_va, arch))
         pos += 1
 
-    def referenced_in_gb202_dispatch(stub_va: int, target_slot: int) -> bool:
-        """Checks whether `stub_va` is loaded by `lea reg, [rip+disp]` near a GB202 `cmp reg, 4`
-        and stored into `KernelGsp` HAL slot `target_slot` (directly or via short `jmp rel8`)."""
-        slot_bytes = struct.pack("<I", target_slot)
+    # R620/R621 (621.01) vs R617 (617.14) KernelGsp HAL vtable slot offsets for (FMC, Bootloader).
+    slot_pairs = ((0x7D0, 0x790), (0x7B0, 0x778))
+    # MSVC GB202..GB207 HAL range check (`cmp eax, 4` preceded by `dec eax` or `lea eax, [rcx + disp8]`).
+    cmp4_re = re.compile(rb"(?:\xff\xc8|\x8d\x41.)\x83\xf8\x04", re.DOTALL)
+
+    def referenced_in_gb202_dispatch(stub_va: int, target_slots: Tuple[int, ...]) -> bool:
+        """Checks whether `stub_va` is loaded by `lea reg, [rip+disp]` near a GB202 `cmp eax, 4`
+        and stored into `KernelGsp` HAL slot `target_slot` (directly or via short `jmp`/`jbe`)."""
+        slot_bytes_list = [struct.pack("<I", slot) for slot in target_slots]
         p = 0
         while True:
             p = text.find(b"\x48\x8d", p)
@@ -153,25 +159,28 @@ def find_gb202_hal_archives(pe: PeImage) -> Tuple[Dict[int, bytes], Dict[int, by
                 disp = struct.unpack_from("<i", text, p + 3)[0]
                 ins_va = pe.image_base + t_rva + p
                 if ins_va + 7 + disp == stub_va:
-                    window = text[max(0, p - 12) : p]
-                    # GB202..GB207 HAL switch: `ff c8 83 f8 04` (`dec eax; cmp eax, 4`)
-                    has_cmp4 = b"\xff\xc8\x83\xf8\x04" in window
-                    if has_cmp4:
+                    # If `jbe rel8` (`76 xx`) sits immediately before `lea`, this `lea` is
+                    # the `> 4` fallthrough path that `jbe` (`<= 4`, GB202..GB207) skips.
+                    if p >= 2 and text[p - 2] == 0x76:
+                        p += 1
+                        continue
+                    window = text[max(0, p - 24) : p]
+                    if cmp4_re.search(window) is not None:
                         after = text[p + 7 : p + 32]
-                        if slot_bytes in after:
+                        if any(sb in after for sb in slot_bytes_list):
                             return True
-                        # Follow single short `jmp rel8` (`eb xx`) to the shared slot store.
-                        if len(after) >= 2 and after[0] == 0xEB:
+                        # Follow single short `jmp rel8` (`eb xx`) or `jbe rel8` (`76 xx`).
+                        if len(after) >= 2 and after[0] in (0xEB, 0x76):
                             rel8 = struct.unpack_from("<b", after, 1)[0]
                             jmp_dst = p + 7 + 2 + rel8
                             if 0 <= jmp_dst < len(text) - 24:
-                                if slot_bytes in text[jmp_dst : jmp_dst + 24]:
+                                if any(sb in text[jmp_dst : jmp_dst + 24] for sb in slot_bytes_list):
                                     return True
             p += 1
         return False
 
-    gb202_fmc = [c for c in fmc_candidates if referenced_in_gb202_dispatch(c[0], 0x7D0)]
-    gb202_bl = [c for c in bl_candidates if referenced_in_gb202_dispatch(c[0], 0x790)]
+    gb202_fmc = [c for c in fmc_candidates if referenced_in_gb202_dispatch(c[0], tuple(s[0] for s in slot_pairs))]
+    gb202_bl = [c for c in bl_candidates if referenced_in_gb202_dispatch(c[0], tuple(s[1] for s in slot_pairs))]
 
     if len(gb202_fmc) != 1:
         raise RuntimeError(
@@ -263,20 +272,30 @@ def build_nvfw_bootloader(desc: bytes, image: bytes) -> bytes:
     return hdr + desc + pad + image
 
 
-def locate_driver_store(override: Optional[str]) -> Path:
+def locate_driver_store(
+    override: Optional[str],
+    repo_root: str = r"C:\Windows\System32\DriverStore\FileRepository",
+) -> Path:
     if override:
         p = Path(override)
         if not p.is_dir():
             raise FileNotFoundError(f"DriverStore path not found: {p}")
         return p
     dirs = sorted(
-        d
-        for d in glob.glob(r"C:\Windows\System32\DriverStore\FileRepository\nv_dispi.inf_amd64_*")
-        if os.path.isdir(d)
+        (
+            Path(d)
+            for d in glob.glob(os.path.join(repo_root, "nv*.inf_amd64_*"))
+            if os.path.isdir(d)
+            and os.path.isfile(os.path.join(d, "gsp_ga10x.bin"))
+            and os.path.isfile(os.path.join(d, "nvlddmkm.sys"))
+        ),
+        key=lambda p: ((p / "nvlddmkm.sys").stat().st_mtime, p.name),
     )
     if not dirs:
-        raise FileNotFoundError("No NVIDIA nv_dispi.inf_amd64_* package found in Windows DriverStore")
-    return Path(dirs[-1])
+        raise FileNotFoundError(
+            "No NVIDIA DriverStore package containing gsp_ga10x.bin and nvlddmkm.sys found"
+        )
+    return dirs[-1]
 
 
 def main() -> int:
