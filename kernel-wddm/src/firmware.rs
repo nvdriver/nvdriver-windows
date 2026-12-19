@@ -15,7 +15,8 @@ use core::{
 };
 use nv_win_abi::{NtStatus, NvStatus};
 use nv_win_core::gpu::{
-    chip_arch::ArchFamily, gsp_boot::driver_store_gsp_filename, startup::FirmwarePolicy,
+    chip_arch::ArchFamily, firmware_pack::DRIVER_STORE_PASCAL_FILENAME,
+    gsp_boot::driver_store_gsp_filename, startup::FirmwarePolicy,
 };
 
 const TAG: u32 = u32::from_le_bytes(*b"NVRM");
@@ -601,6 +602,96 @@ pub unsafe fn load_driver_store_ucodes_ga10x() -> Result<FirmwareBuffer, NtStatu
     let mut name = UnicodeString::empty();
     unsafe { RtlInitUnicodeString(&mut name, UCODES_PATH.as_ptr()) };
     unsafe { load_firmware_file(&mut name) }
+}
+
+/// `\SystemRoot\System32\drivers\` prefix length in UTF-16 code units.
+const DRIVERS_PREFIX_UNITS: usize = 29;
+
+/// Loads the staged Pascal GP10x pre-GSP firmware container
+/// (`\SystemRoot\System32\drivers\pascal_gp10x.bin`, `NVRSFW01` layout) written by
+/// `tools/stage_pascal_firmware.py` from the user's own installed R580 `nvlddmkm.sys`.
+///
+/// Returns the raw file; callers validate it with
+/// `nv_win_core::gpu::firmware_pack::Pack::parse` and `Pack::validate_gp10x`.
+///
+/// # Safety
+/// Must be called at `PASSIVE_LEVEL` (`ZwCreateFile` / `ZwReadFile`), like the other
+/// `load_driver_store_*` readers. Not wired into `StartDevice` yet.
+#[inline(never)]
+pub unsafe fn load_driver_store_pascal_fw() -> Result<FirmwareBuffer, NtStatus> {
+    const PASCAL_PATH: [u16; 48] = [
+        b'\\' as u16,
+        b'S' as u16,
+        b'y' as u16,
+        b's' as u16,
+        b't' as u16,
+        b'e' as u16,
+        b'm' as u16,
+        b'R' as u16,
+        b'o' as u16,
+        b'o' as u16,
+        b't' as u16,
+        b'\\' as u16,
+        b'S' as u16,
+        b'y' as u16,
+        b's' as u16,
+        b't' as u16,
+        b'e' as u16,
+        b'm' as u16,
+        b'3' as u16,
+        b'2' as u16,
+        b'\\' as u16,
+        b'd' as u16,
+        b'r' as u16,
+        b'i' as u16,
+        b'v' as u16,
+        b'e' as u16,
+        b'r' as u16,
+        b's' as u16,
+        b'\\' as u16,
+        b'p' as u16,
+        b'a' as u16,
+        b's' as u16,
+        b'c' as u16,
+        b'a' as u16,
+        b'l' as u16,
+        b'_' as u16,
+        b'g' as u16,
+        b'p' as u16,
+        b'1' as u16,
+        b'0' as u16,
+        b'x' as u16,
+        b'.' as u16,
+        b'b' as u16,
+        b'i' as u16,
+        b'n' as u16,
+        0,
+        0,
+        0,
+    ];
+    const _: () = assert!(path_names_file(
+        &PASCAL_PATH,
+        DRIVERS_PREFIX_UNITS,
+        DRIVER_STORE_PASCAL_FILENAME.as_bytes()
+    ));
+    let mut name = UnicodeString::empty();
+    unsafe { RtlInitUnicodeString(&mut name, PASCAL_PATH.as_ptr()) };
+    unsafe { load_firmware_file(&mut name) }
+}
+
+/// Compile-time check that `path[prefix..]` spells `file` followed by a NUL.
+const fn path_names_file(path: &[u16], prefix: usize, file: &[u8]) -> bool {
+    if prefix + file.len() >= path.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i < file.len() {
+        if path[prefix + i] != file[i] as u16 {
+            return false;
+        }
+        i += 1;
+    }
+    path[prefix + file.len()] == 0
 }
 
 #[cfg(test)]
