@@ -125,6 +125,10 @@ if ($BuildFromSource) {
     Export-Certificate -Cert $Cert -FilePath (Join-Path $PackageDir "nvdriver_wddm_test.cer") -Force | Out-Null
 }
 
+$PackageDir = $PackageDir.Trim('"')
+if ($PackageDir.Length -gt 3 -or ($PackageDir.Length -gt 1 -and -not $PackageDir.EndsWith(':\'))) {
+    $PackageDir = $PackageDir.TrimEnd('\')
+}
 $InfPath = Join-Path $PackageDir "nvdriver_wddm.inf"
 $SysFile = Join-Path $PackageDir "nvdriver_wddm.sys"
 $CerPath = Join-Path $PackageDir "nvdriver_wddm_test.cer"
