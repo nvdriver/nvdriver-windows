@@ -42,7 +42,7 @@ if (-not (Test-Path $InfPath)) {
 # registered for D3D. Use the same locally installed branch for both ABIs.
 function Find-LocalUmdPackage {
     $store = Join-Path $env:windir 'System32\DriverStore\FileRepository'
-    $packages = Get-ChildItem "$store\nv_dispi.inf_*\nvcubins.bin" -File -ErrorAction SilentlyContinue
+    $packages = Get-ChildItem "$store\nv*.inf_*\nvcubins.bin" -File -ErrorAction SilentlyContinue
     if (!$packages) { return }
     $loaders = @{
         'nvapi64.dll' = "$env:windir\System32\nvapi64.dll"
