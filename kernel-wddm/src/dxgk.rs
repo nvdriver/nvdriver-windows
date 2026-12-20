@@ -2186,6 +2186,54 @@ fn configure_tracking(ctx: &mut WddmAdapterContext, config: scheduler::TrackingC
     })
 }
 
+type DxgkCbWriteDeviceSpaceFn =
+    unsafe extern "system" fn(Handle, u32, Pvoid, u32, u32, *mut u32) -> NtStatusRaw;
+
+/// Sets PCI Command Memory Space Enable through `DxgkCbWriteDeviceSpace`
+/// when the captured header shows it clear. Logs `PrbCfg` (Vendor/Device,
+/// Command/Status) and `PrbMemEn` (status, old, new Command). Returns true
+/// when it wrote, so the caller re-captures the header.
+///
+/// # Safety
+/// StartDevice at PASSIVE_LEVEL after the DXGK interface and PCI snapshot
+/// are captured.
+#[inline(never)]
+unsafe fn ensure_memory_decode(ctx: &WddmAdapterContext) -> bool {
+    let c = &ctx.pci_snapshot.config;
+    let id = u32::from_le_bytes([c[0], c[1], c[2], c[3]]);
+    let cmd_status = u32::from_le_bytes([c[4], c[5], c[6], c[7]]);
+    klog::record(b"PrbCfg", u64::from(id), u64::from(cmd_status), 0, 0);
+    let Some(new_cmd) = nv_win_core::gpu::pci_cfg::memory_decode_fix(cmd_status) else {
+        return false;
+    };
+    let write = ctx.dxgk_interface.dxgk_cb_write_device_space;
+    if write.is_null() {
+        return false;
+    }
+    let write_fn: DxgkCbWriteDeviceSpaceFn = unsafe { core::mem::transmute(write) };
+    let mut value = new_cmd;
+    let mut written = 0u32;
+    // DXGK_WHICHSPACE_CONFIG = 0; only the 16-bit Command register.
+    let st = unsafe {
+        write_fn(
+            ctx.dxgk_interface.device_handle,
+            0,
+            core::ptr::from_mut(&mut value).cast(),
+            0x04,
+            2,
+            &mut written,
+        )
+    };
+    klog::record(
+        b"PrbMemEn",
+        u64::from(st as u32),
+        u64::from(cmd_status & 0xffff),
+        u64::from(new_cmd),
+        u64::from(written),
+    );
+    st >= 0 && written == 2
+}
+
 unsafe extern "system" fn dxgk_ddi_start_device(
     miniport_device_context: Pvoid,
     dxgk_start_info: *const DxgkStartInfo,
@@ -2290,6 +2338,15 @@ unsafe fn start_runtime(
     let st = unsafe { ctx.pci_snapshot.capture(ctx.physical_device_object) };
     if st < 0 {
         return st;
+    }
+    // An RTX 5090 behind a USB4/Thunderbolt bridge reaches StartDevice with
+    // Memory Space Enable clear (Command 0x0404). Every BAR0 read is then
+    // all ones and the probe fails with Code 43. Enable decoding first.
+    if unsafe { ensure_memory_decode(ctx) } {
+        let st = unsafe { ctx.pci_snapshot.capture(ctx.physical_device_object) };
+        if st < 0 {
+            return st;
+        }
     }
     if let Err(err) = unsafe { ctx.resources.decode() } {
         return err.raw();

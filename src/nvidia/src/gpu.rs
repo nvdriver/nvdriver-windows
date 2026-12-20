@@ -21,6 +21,7 @@ pub mod interrupts;
 pub mod inventory;
 pub mod nvlink;
 pub mod ofa_nvjpg;
+pub mod pci_cfg;
 pub mod pci_inventory;
 pub mod pre_gsp;
 pub mod rc_watchdog;
