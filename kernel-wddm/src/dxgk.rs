@@ -4343,15 +4343,24 @@ unsafe extern "system" fn hw_completion_poller(start_ctx: Pvoid) {
             unsafe { KeDelayExecutionThread(0, 0, &interval) };
             continue;
         }
-        let mut any_pending = unsafe { scan_channel_fences(ptr) };
+        static LAST_ACTIVE_US: core::sync::atomic::AtomicU64 =
+            core::sync::atomic::AtomicU64::new(0);
+        static LAST_RETIRE_US: core::sync::atomic::AtomicU64 =
+            core::sync::atomic::AtomicU64::new(0);
+        let cur_us = unsafe { KeQueryUnbiasedInterruptTime() / 10 };
+        let (fences_pending, fences_advanced) = unsafe { scan_channel_fences_ex(ptr) };
+        let periodic_retire =
+            cur_us.saturating_sub(LAST_RETIRE_US.load(Ordering::Relaxed)) >= 1_000;
+        let run_retire = fences_advanced || periodic_retire;
+        if run_retire {
+            LAST_RETIRE_US.store(cur_us, Ordering::Relaxed);
+        }
         let ctx = unsafe { &mut *ptr };
-        any_pending |= unsafe { service_deferred_submissions(ctx) };
+        let mut any_pending = fences_pending;
+        any_pending |= unsafe { service_deferred_submissions_ex(ctx, run_retire) };
         // Low-latency bounded spin (up to 50 us) when work is in flight or recently active
         // (20 ms burst window) so D3D12 multi-pass frames never hit 15.6 ms timer-tick stalls;
         // yield cleanly via KeDelayExecutionThread when genuinely idle.
-        static LAST_ACTIVE_US: core::sync::atomic::AtomicU64 =
-            core::sync::atomic::AtomicU64::new(0);
-        let cur_us = unsafe { KeQueryUnbiasedInterruptTime() / 10 };
         if any_pending {
             LAST_ACTIVE_US.store(cur_us, Ordering::Relaxed);
         }
@@ -4379,15 +4388,21 @@ unsafe extern "system" fn hw_completion_poller(start_ctx: Pvoid) {
 /// serialize software withdrawal separately from a device release.
 /// Obtain the manager guard before loading any primary or sibling
 /// address. Never wait for the dispatcher or notify Windows under it.
-#[inline(never)]
+#[cfg(test)]
 unsafe fn scan_channel_fences(ptr: *mut WddmAdapterContext) -> bool {
+    unsafe { scan_channel_fences_ex(ptr).0 }
+}
+
+#[inline(never)]
+unsafe fn scan_channel_fences_ex(ptr: *mut WddmAdapterContext) -> (bool, bool) {
     let Some(_owner) = GspLockGuard::try_acquire(unsafe { &(*ptr).gsp_lock }) else {
-        return false;
+        return (false, false);
     };
     let manager = unsafe { (*ptr).hw_exec };
     let session = unsafe { (*ptr).gsp_session };
     let bar = unsafe { &mut (*ptr).bar0_map };
     let mut any_pending = false;
+    let mut any_advanced = false;
     if !manager.is_null() {
         let hw = unsafe { &*manager };
         let now_us = unsafe { KeQueryUnbiasedInterruptTime() / 10 };
@@ -4452,6 +4467,7 @@ unsafe fn scan_channel_fences(ptr: *mut WddmAdapterContext) -> bool {
                         )
                         .is_ok()
                     {
+                        any_advanced = true;
                         ch.pending_since_us.store(now_us, Ordering::Release);
                         ch.hung_logged.store(0, Ordering::Release);
                         if done == sub {
@@ -4565,7 +4581,7 @@ unsafe fn scan_channel_fences(ptr: *mut WddmAdapterContext) -> bool {
         }
     }
 
-    any_pending
+    (any_pending, any_advanced)
 }
 
 unsafe fn start_hw_completion_poller(ctx: &mut WddmAdapterContext) -> NtStatusRaw {
@@ -6571,10 +6587,20 @@ fn retire_submissions(
 // Only the poller consumes the adapter FIFO. An unresolved GSP lifetime
 // or a transient lack of ring space leaves the slot with the consumer.
 // A failed channel lookup ends this dispatch, without completing the DMA.
-#[inline(never)]
+#[cfg(test)]
 unsafe fn service_deferred_submissions(ctx: &mut WddmAdapterContext) -> bool {
+    unsafe { service_deferred_submissions_ex(ctx, true) }
+}
+
+#[inline(never)]
+unsafe fn service_deferred_submissions_ex(
+    ctx: &mut WddmAdapterContext,
+    fences_advanced: bool,
+) -> bool {
     let mut any_pending = false;
+    let mut drained_any = false;
     if ctx.d3d_q_head.load(Ordering::Acquire) != ctx.d3d_q_tail.load(Ordering::Acquire) {
+        drained_any = true;
         // 141932e63..e74 shares this guard with ResetEngine. Acquire
         // before reading the consumer, release before reporting DMA.
         let Some(_dispatch) = (unsafe { ctx.dispatch_mutex.acquire() }) else {
@@ -6820,29 +6846,35 @@ unsafe fn service_deferred_submissions(ctx: &mut WddmAdapterContext) -> bool {
     }
     // 140e405c0 uses the completed *record*. Neither an arbitrary
     // predecessor fence nor the latest accepted fence is an observation.
+    let should_retire = fences_advanced || drained_any;
     for (index, lane) in ctx.lanes.iter().enumerate() {
         if lane.submitted.load(Ordering::Acquire) != lane.completed.load(Ordering::Acquire)
             || lane.tracked.load(Ordering::Acquire)
         {
-            if let Some(_owner) = GspLockGuard::try_acquire(&ctx.gsp_lock) {
-                let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
-                let hw = unsafe { ctx.hw_exec.as_ref() };
-                let records = &mut ctx.tracking[index];
-                retire_submissions(
-                    CompletionTarget {
-                        interface: &ctx.dxgk_interface,
-                        dpc: &ctx.dpc,
-                        lane: lane,
-                        index: index,
-                        emulator: ctx.emulator,
-                    },
-                    records,
-                    hw,
-                    &mut ctx.paging_batches.progress,
-                    &ctx.paging_events,
-                );
-                let live = records.outstanding() != 0;
-                any_pending |= live;
+            let is_paging_primary = index == (nv_win_core::wddm_state::PAGING_NODE as usize) * 8;
+            if should_retire || is_paging_primary {
+                if let Some(_owner) = GspLockGuard::try_acquire(&ctx.gsp_lock) {
+                    let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
+                    let hw = unsafe { ctx.hw_exec.as_ref() };
+                    let records = &mut ctx.tracking[index];
+                    retire_submissions(
+                        CompletionTarget {
+                            interface: &ctx.dxgk_interface,
+                            dpc: &ctx.dpc,
+                            lane: lane,
+                            index: index,
+                            emulator: ctx.emulator,
+                        },
+                        records,
+                        hw,
+                        &mut ctx.paging_batches.progress,
+                        &ctx.paging_events,
+                    );
+                    let live = records.outstanding() != 0;
+                    any_pending |= live;
+                }
+            } else {
+                any_pending = true;
             }
         }
         if lane.preemption.ready(Observation::Synchronized).is_some() {
