@@ -3341,11 +3341,12 @@ unsafe extern "system" fn dxgk_ddi_set_power_state(
     }
     let ctx = unsafe { &mut *miniport_device_context.cast::<WddmAdapterContext>() };
     let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
+    let gated = ctx.wddm_state.sleep_hibernate_gated;
     match ctx.wddm_state.apply_power_transition(
         hardware_uid,
         device_power_state,
         action_type,
-        false,
+        gated,
     ) {
         Ok(_) => NtStatus::SUCCESS.raw(),
         Err(status) => status as NtStatusRaw,

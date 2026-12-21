@@ -7180,5 +7180,15 @@ fn set_power_state_distinguishes_adapter_child_and_zero_uid() {
         assert_eq!(ctx.wddm_state.power_state, 4);
         assert_eq!(unsafe { dxgk_ddi_set_power_state(arg, u32::MAX, 1, 0) }, 0);
         assert_eq!(ctx.wddm_state.power_state, 1);
+        // Sleep/hibernate gate runs through the DDI callback before UID dispatch.
+        ctx.wddm_state.sleep_hibernate_gated = true;
+        assert_eq!(
+            unsafe { dxgk_ddi_set_power_state(arg, 0, 1, 2) },
+            nv_win_core::wddm_state::WddmState::STATUS_POWER_SLEEP_GATED as NtStatusRaw
+        );
+        assert_eq!(
+            unsafe { dxgk_ddi_set_power_state(arg, 0x100, 1, 3) },
+            nv_win_core::wddm_state::WddmState::STATUS_POWER_HIBERNATE_GATED as NtStatusRaw
+        );
     });
 }

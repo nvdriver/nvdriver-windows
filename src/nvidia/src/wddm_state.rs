@@ -1890,6 +1890,7 @@ pub struct WddmState {
     next_hw_queue_handle: u32,
     pub power_state: u32,
     pub power_machine: AdapterPowerMachine,
+    pub sleep_hibernate_gated: bool,
     pub stable_power_state: bool,
     pub interrupt_mask: u32,
     pub paging_ops_built: u64,
@@ -1927,6 +1928,7 @@ impl WddmState {
             next_hw_queue_handle: 0xE000_0001,
             power_state: 1, // PowerDeviceD0
             power_machine: AdapterPowerMachine::new(),
+            sleep_hibernate_gated: false,
             stable_power_state: false,
             interrupt_mask: 0,
             paging_ops_built: 0,
@@ -1959,6 +1961,7 @@ impl WddmState {
         self.next_hw_queue_handle = 0xE000_0001;
         self.power_state = 1; // D0
         self.power_machine = AdapterPowerMachine::new();
+        self.sleep_hibernate_gated = false;
         self.stable_power_state = false;
         self.watchdog = RcWatchdog::new();
         self.sync_timeline = SyncTimeline::new();
