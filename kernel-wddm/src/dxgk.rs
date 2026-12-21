@@ -5877,6 +5877,7 @@ unsafe extern "system" fn dxgk_ddi_submit_command(
         } else if let Some(r) = records.record(ticket) {
             r.check_channel(false, true);
         }
+        mark_lane_active(&ctx.lane_mask_used, &ctx.active_lanes_mask, i);
         retire_submissions(
             CompletionTarget {
                 interface: &ctx.dxgk_interface,
@@ -6271,6 +6272,7 @@ unsafe extern "system" fn dxgk_ddi_submit_command_virtual(
         }
         let seq = reserve_gp_sequence(&mut ctx.gp_sequences, lane).unwrap();
         let ticket = source.queue(&ctx.lanes[queue_index], records, seq, fence_id, ch, false);
+        mark_lane_active(&ctx.lane_mask_used, &ctx.active_lanes_mask, queue_index);
         records.begin_issue(ticket, 0, scheduler_ticks());
         records.end_issue(ticket, true);
         let _ = ctx.wddm_state.submit_command(ch, fence_id, true);
@@ -6909,14 +6911,18 @@ unsafe fn service_deferred_submissions_ex(
                     service_preemption(ctx, index);
                 }
             }
-            if use_mask
-                && !lane_busy
-                && lane.queued.load(Ordering::Acquire) == 0
-                && lane.submitted.load(Ordering::Acquire) == lane.completed.load(Ordering::Acquire)
-                && !lane.tracked.load(Ordering::Acquire)
-                && lane.preemption.ready(Observation::Synchronized).is_none()
-            {
-                ctx.active_lanes_mask[word_idx].fetch_and(!(1u64 << bit), Ordering::AcqRel);
+            if use_mask && !lane_busy {
+                // Re-check under state_lock so clearing the bit cannot race with a
+                // concurrent submission or preemption setting it under state_lock.
+                let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
+                if lane.queued.load(Ordering::Acquire) == 0
+                    && lane.submitted.load(Ordering::Acquire)
+                        == lane.completed.load(Ordering::Acquire)
+                    && !lane.tracked.load(Ordering::Acquire)
+                    && lane.preemption.ready(Observation::Synchronized).is_none()
+                {
+                    ctx.active_lanes_mask[word_idx].fetch_and(!(1u64 << bit), Ordering::AcqRel);
+                }
             }
         }
     }
