@@ -6331,6 +6331,46 @@ fn fresh_channel_first_fence_zero_and_sibling_arm_seed_baseline() {
 }
 
 #[test]
+fn active_lanes_mask_tracks_and_clears_retired_lane() {
+    with_adapter(|ctx| {
+        ctx.adapter.lifecycle = nv_win_core::gpu::AdapterLifecycle::Started;
+        ctx.access.bind();
+        let mut trace = InterruptTrace::default();
+        set_trace(ctx, &mut trace);
+        ctx.hw_exec = unsafe { HwExecManager::alloc_uninit() };
+        assert!(!ctx.hw_exec.is_null());
+        let hw = unsafe { &mut *ctx.hw_exec };
+        let mut sem: u64 = 1;
+        let ch = &mut hw.channels[0];
+        ch.context_handle = 9;
+        ch.chan_handle = 2;
+        ch.node_ordinal = 0;
+        ch.in_use = true;
+        ch.ready = true;
+        ch.engine_ordinal.store(0, Ordering::Release);
+        ch.sem_cpu_va
+            .store(from_mut(&mut sem) as u64, Ordering::Release);
+        hw.active_channel_mask.store(1, Ordering::Release);
+        ch.submitted_fence.store(1, Ordering::Release);
+        ch.notified_fence.store(1, Ordering::Release);
+        let ticket = accept_submission(&ctx.lanes[0], &mut ctx.tracking[0], 1, 1, 9, true);
+        assert!(ctx.tracking[0].begin_issue(ticket, 2, 10));
+        assert!(ctx.tracking[0].end_issue(ticket, false));
+        mark_lane_active(&ctx.lane_mask_used, &ctx.active_lanes_mask, 0);
+        assert_eq!(ctx.active_lanes_mask[0].load(Ordering::Acquire), 1);
+
+        // Retiring lane 0 clears its bit in active_lanes_mask once drained.
+        assert!(!unsafe { service_deferred_submissions_ex(ctx, true) });
+        assert_eq!(ctx.tracking[0].outstanding(), 0);
+        assert_eq!(ctx.active_lanes_mask[0].load(Ordering::Acquire), 0);
+        assert_eq!(trace.packets, [[1, 1, 0, 0, 0, 0]]);
+
+        unsafe { ExFreePoolWithTag(ctx.hw_exec.cast(), NVWIN_POOL_TAG) };
+        ctx.hw_exec = null_mut();
+    });
+}
+
+#[test]
 fn poller_retire_gate_skips_non_paging_lanes_until_fence_advances() {
     with_adapter(|ctx| {
         ctx.adapter.lifecycle = nv_win_core::gpu::AdapterLifecycle::Started;

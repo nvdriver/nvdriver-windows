@@ -344,6 +344,10 @@ pub struct WddmAdapterContext {
     pub gsp_lock: AtomicU32,
     // Owned by this adapter. gp_lane uses 8 * NodeOrdinal + EngineOrdinal.
     lanes: [SchedulerLane; GP_LANES],
+    /// Bitmask of lanes with active tracked/submitted/preemption work so the
+    /// poller avoids scanning all `GP_LANES` on every spin iteration.
+    active_lanes_mask: [AtomicU64; GP_LANES.div_ceil(64)],
+    lane_mask_used: AtomicBool,
     dpc: scheduler::dpc::Delivery,
     pub adapter: GpuAdapter,
     pub rm_server: RmServer,
@@ -5835,6 +5839,7 @@ unsafe extern "system" fn dxgk_ddi_submit_command(
             slot.pre_n = u16::from(entry.is_some());
             slot.pre_gp[0] = entry.unwrap_or(0);
             ctx.lanes[i].queued.fetch_add(1, Ordering::AcqRel);
+            mark_lane_active(&ctx.lane_mask_used, &ctx.active_lanes_mask, i);
             ctx.d3d_q_tail
                 .store(tail.wrapping_add(1), Ordering::Release);
             return NtStatus::SUCCESS.raw();
@@ -6259,6 +6264,7 @@ unsafe extern "system" fn dxgk_ddi_submit_command_virtual(
             slot.sub_offsets = d3d_sub_offsets;
             let _ = ctx.wddm_state.submit_command(ch, fence_id, true);
             ctx.lanes[queue_index].queued.fetch_add(1, Ordering::AcqRel);
+            mark_lane_active(&ctx.lane_mask_used, &ctx.active_lanes_mask, queue_index);
             ctx.d3d_q_tail
                 .store(tail.wrapping_add(1), Ordering::Release);
             return NtStatus::SUCCESS.raw();
@@ -6614,6 +6620,7 @@ unsafe fn service_deferred_submissions_ex(
                     .store(head.wrapping_add(1), Ordering::Release);
                 continue;
             };
+            mark_lane_active(&ctx.lane_mask_used, &ctx.active_lanes_mask, i);
             let lane = &ctx.lanes[i];
             match scheduler::dispatch(!ctx.hw_exec.is_null(), true, false, item.kind) {
                 scheduler::Dispatch::Wait => break,
@@ -6843,44 +6850,85 @@ unsafe fn service_deferred_submissions_ex(
     // 140e405c0 uses the completed *record*. Neither an arbitrary
     // predecessor fence nor the latest accepted fence is an observation.
     let should_retire = fences_advanced || drained_any;
-    for (index, lane) in ctx.lanes.iter().enumerate() {
-        if lane.submitted.load(Ordering::Acquire) != lane.completed.load(Ordering::Acquire)
-            || lane.tracked.load(Ordering::Acquire)
-        {
-            let is_paging_primary = index == (nv_win_core::wddm_state::PAGING_NODE as usize) * 8;
-            if should_retire || is_paging_primary {
-                if let Some(_owner) = GspLockGuard::try_acquire(&ctx.gsp_lock) {
-                    let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
-                    let hw = unsafe { ctx.hw_exec.as_ref() };
-                    let records = &mut ctx.tracking[index];
-                    retire_submissions(
-                        CompletionTarget {
-                            interface: &ctx.dxgk_interface,
-                            dpc: &ctx.dpc,
-                            lane: lane,
-                            index: index,
-                            emulator: ctx.emulator,
-                        },
-                        records,
-                        hw,
-                        &mut ctx.paging_batches.progress,
-                        &ctx.paging_events,
-                    );
-                    let live = records.outstanding() != 0;
-                    any_pending |= live;
-                }
-            } else {
-                any_pending = true;
+    let use_mask = ctx.lane_mask_used.load(Ordering::Acquire);
+    let words = ctx.active_lanes_mask.len();
+    for word_idx in 0..words {
+        let mut rem = if use_mask {
+            ctx.active_lanes_mask[word_idx].load(Ordering::Acquire)
+        } else {
+            u64::MAX
+        };
+        while rem != 0 {
+            let bit = rem.trailing_zeros() as usize;
+            rem &= rem - 1;
+            let index = (word_idx << 6) + bit;
+            if index >= GP_LANES {
+                break;
             }
-        }
-        if lane.preemption.ready(Observation::Synchronized).is_some() {
-            any_pending = true;
-            unsafe {
-                service_preemption(ctx, index);
+            let lane = &ctx.lanes[index];
+            let mut lane_busy = false;
+            if lane.submitted.load(Ordering::Acquire) != lane.completed.load(Ordering::Acquire)
+                || lane.tracked.load(Ordering::Acquire)
+            {
+                let is_paging_primary =
+                    index == (nv_win_core::wddm_state::PAGING_NODE as usize) * 8;
+                if should_retire || is_paging_primary {
+                    if let Some(_owner) = GspLockGuard::try_acquire(&ctx.gsp_lock) {
+                        let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
+                        let hw = unsafe { ctx.hw_exec.as_ref() };
+                        let records = &mut ctx.tracking[index];
+                        retire_submissions(
+                            CompletionTarget {
+                                interface: &ctx.dxgk_interface,
+                                dpc: &ctx.dpc,
+                                lane: lane,
+                                index: index,
+                                emulator: ctx.emulator,
+                            },
+                            records,
+                            hw,
+                            &mut ctx.paging_batches.progress,
+                            &ctx.paging_events,
+                        );
+                        let live = records.outstanding() != 0;
+                        lane_busy |= live;
+                        any_pending |= live;
+                    } else {
+                        lane_busy = true;
+                        any_pending = true;
+                    }
+                } else {
+                    lane_busy = true;
+                    any_pending = true;
+                }
+            }
+            if lane.preemption.ready(Observation::Synchronized).is_some() {
+                lane_busy = true;
+                any_pending = true;
+                unsafe {
+                    service_preemption(ctx, index);
+                }
+            }
+            if use_mask
+                && !lane_busy
+                && lane.queued.load(Ordering::Acquire) == 0
+                && lane.submitted.load(Ordering::Acquire) == lane.completed.load(Ordering::Acquire)
+                && !lane.tracked.load(Ordering::Acquire)
+                && lane.preemption.ready(Observation::Synchronized).is_none()
+            {
+                ctx.active_lanes_mask[word_idx].fetch_and(!(1u64 << bit), Ordering::AcqRel);
             }
         }
     }
     any_pending
+}
+
+#[inline]
+fn mark_lane_active(lane_mask_used: &AtomicBool, active_lanes_mask: &[AtomicU64], index: usize) {
+    if index < GP_LANES {
+        lane_mask_used.store(true, Ordering::Release);
+        active_lanes_mask[index >> 6].fetch_or(1u64 << (index & 63), Ordering::AcqRel);
+    }
 }
 
 #[inline(never)]
@@ -6951,6 +6999,7 @@ unsafe extern "system" fn dxgk_ddi_preempt_command(
             let slot = &mut ctx.d3d_q[scheduler::dispatch_slot(tail)];
             slot.kind = scheduler::PREEMPT;
             slot.preempt_ticket = ctx.lanes[index].preemption.defer(fence);
+            mark_lane_active(&ctx.lane_mask_used, &ctx.active_lanes_mask, index);
             slot.fence_id = fence;
             slot.node_ord = node_ord;
             slot.eng_ord = eng_ord;
@@ -6960,6 +7009,7 @@ unsafe extern "system" fn dxgk_ddi_preempt_command(
             return NtStatus::SUCCESS.raw();
         }
         ctx.lanes[index].preemption.request(fence);
+        mark_lane_active(&ctx.lane_mask_used, &ctx.active_lanes_mask, index);
     }
     unsafe {
         service_preemption(ctx, index);
