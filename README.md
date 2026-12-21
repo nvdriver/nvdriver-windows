@@ -88,8 +88,8 @@ Measured live on the same physical **NVIDIA GeForce RTX 5090 (`GB202`)** and **M
 | Workload | NVIDIA 621.01 FPS | `nvdriver_wddm.sys` (`20.0.16.2511`) | Comparison & Notes |
 |---|---:|---:|---|
 | **Cyberpunk 2077 2.51** (D3D12, `SUITE`: High + FSR2 Q) | 69.75 (`57.44` 1% low) | **71.49** (`70.46–71.61`, **`57.97`** 1% low) | **1.025× stock** (exact `SUITE` verified via `compare_cyberpunk.py`), **3.49×** vs `2471` (`20.45`), `1.61%` spread |
-| **Togges** (UE4 D3D12, 1080p uncapped) | 744.71–791.11 (`557.88–619.08` 1% low) | **797.78** (`797.55–801.63`, **`633.07`** 1% low) | `sync=0`, `0.512%` spread, **1.071×** Dec 18 stock, **13.27×** vs `2471` (`60.12`) |
-| **Untitled Goose Game** (Unity D3D11, 1080p) | 59.99 default (`51.81` 1% low) | **60.00** (**`52.23`** 1% low) | `sync=1`, **higher 1% low than stock**, **3.00×** vs `2458` (`20.00`) |
+| **Togges** (UE4 D3D12, 1080p uncapped) | 744.71–791.11 (Walk tutorial) | **797.78** (`797.55–801.63`, **`633.07`** 1% low, title/menu `sync=0`) | `0.512%` spread, **+61.0%** vs Exp 4 (`495.56`, same title/menu scene); stock row is Walk tutorial (different scene) |
+| **Untitled Goose Game** (Unity D3D11, 1080p) | 59.99 default (`51.81` 1% low) | **60.00** (**`52.23`** 1% low) | `sync=1` (60 Hz paced; matches stock refresh plateau with higher 1% low; resolves `2458` 20 FPS pacing bug) |
 | **Wobbly Life** (Unity D3D11, 1080p) | 161.42–167.79 (VSync off) | **60.00** (**`57.13`** 1% low, `sync=1`) | `0.004%` spread, 0 crashes (previously stopped at loading on `2471`) |
 
 #### 4-Panel Live Capture Montage on Pure-Rust `nvdriver_wddm.sys` (RTX 5090 · 1920×1080)
