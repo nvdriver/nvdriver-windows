@@ -4336,6 +4336,8 @@ unsafe extern "system" fn hw_completion_poller(start_ctx: Pvoid) {
         unsafe { PsTerminateSystemThread(NtStatus::INSUFFICIENT_RESOURCES.raw()) };
         return;
     }
+    let mut last_active_us: u64 = 0;
+    let mut last_retire_us: u64 = 0;
     while !unsafe { (*ptr).poller.stopping() } {
         // The creator finishes output initialization before publication.
         if !unsafe { (*ptr).access.bound() } {
@@ -4343,17 +4345,12 @@ unsafe extern "system" fn hw_completion_poller(start_ctx: Pvoid) {
             unsafe { KeDelayExecutionThread(0, 0, &interval) };
             continue;
         }
-        static LAST_ACTIVE_US: core::sync::atomic::AtomicU64 =
-            core::sync::atomic::AtomicU64::new(0);
-        static LAST_RETIRE_US: core::sync::atomic::AtomicU64 =
-            core::sync::atomic::AtomicU64::new(0);
         let cur_us = unsafe { KeQueryUnbiasedInterruptTime() / 10 };
         let (fences_pending, fences_advanced) = unsafe { scan_channel_fences_ex(ptr) };
-        let periodic_retire =
-            cur_us.saturating_sub(LAST_RETIRE_US.load(Ordering::Relaxed)) >= 1_000;
+        let periodic_retire = cur_us.saturating_sub(last_retire_us) >= 1_000;
         let run_retire = fences_advanced || periodic_retire;
         if run_retire {
-            LAST_RETIRE_US.store(cur_us, Ordering::Relaxed);
+            last_retire_us = cur_us;
         }
         let ctx = unsafe { &mut *ptr };
         let mut any_pending = fences_pending;
@@ -4362,10 +4359,9 @@ unsafe extern "system" fn hw_completion_poller(start_ctx: Pvoid) {
         // (20 ms burst window) so D3D12 multi-pass frames never hit 15.6 ms timer-tick stalls;
         // yield cleanly via KeDelayExecutionThread when genuinely idle.
         if any_pending {
-            LAST_ACTIVE_US.store(cur_us, Ordering::Relaxed);
+            last_active_us = cur_us;
         }
-        let recently_active =
-            any_pending || cur_us.saturating_sub(LAST_ACTIVE_US.load(Ordering::Relaxed)) < 250_000;
+        let recently_active = any_pending || cur_us.saturating_sub(last_active_us) < 250_000;
         if any_pending {
             core::hint::spin_loop();
         } else if recently_active {

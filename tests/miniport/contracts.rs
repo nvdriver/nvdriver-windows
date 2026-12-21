@@ -6331,6 +6331,75 @@ fn fresh_channel_first_fence_zero_and_sibling_arm_seed_baseline() {
 }
 
 #[test]
+fn poller_retire_gate_skips_non_paging_lanes_until_fence_advances() {
+    with_adapter(|ctx| {
+        ctx.adapter.lifecycle = nv_win_core::gpu::AdapterLifecycle::Started;
+        ctx.access.bind();
+        let mut trace = InterruptTrace::default();
+        set_trace(ctx, &mut trace);
+        let mem = unsafe {
+            ExAllocatePool2(
+                POOL_FLAG_NON_PAGED,
+                core::mem::size_of::<crate::hw_exec::HwExecManager>(),
+                NVWIN_POOL_TAG,
+            )
+        };
+        assert!(!mem.is_null());
+        unsafe {
+            core::ptr::write_bytes(
+                mem.cast::<u8>(),
+                0,
+                core::mem::size_of::<crate::hw_exec::HwExecManager>(),
+            );
+        }
+        ctx.hw_exec = mem.cast();
+        let hw = unsafe { &mut *ctx.hw_exec };
+        let mut sem: u64 = 0;
+        let ch = &mut hw.channels[0];
+        ch.context_handle = 7;
+        ch.chan_handle = 1;
+        ch.node_ordinal = 0;
+        ch.in_use = true;
+        ch.ready = true;
+        ch.engine_ordinal.store(0, Ordering::Release);
+        ch.sem_cpu_va
+            .store(from_mut(&mut sem) as u64, Ordering::Release);
+        hw.active_channel_mask.store(1, Ordering::Release);
+        ch.submitted_fence.store(1, Ordering::Release);
+        let ticket = accept_submission(&ctx.lanes[0], &mut ctx.tracking[0], 1, 1, 7, true);
+        assert!(ctx.tracking[0].begin_issue(ticket, 1, 10));
+        assert!(ctx.tracking[0].end_issue(ticket, false));
+
+        // Before GPU writes fence 1: pending=true, advanced=false.
+        assert_eq!(
+            unsafe { scan_channel_fences_ex(from_mut(ctx)) },
+            (true, false)
+        );
+        // Even if notified_fence is already populated, fences_advanced=false with empty d3d_q
+        // skips retiring non-paging lane 0 while keeping any_pending=true.
+        ch.notified_fence.store(1, Ordering::Release);
+        assert!(unsafe { service_deferred_submissions_ex(ctx, false) });
+        assert_eq!(ctx.tracking[0].outstanding(), 1);
+        assert!(trace.packets.is_empty());
+
+        // Reset notified_fence and let GPU complete fence 1: scan_channel_fences_ex reports
+        // advanced=true and service_deferred_submissions_ex(ctx, true) retires lane 0.
+        ch.notified_fence.clear();
+        unsafe { core::ptr::write_volatile(&mut sem, 1) };
+        assert_eq!(
+            unsafe { scan_channel_fences_ex(from_mut(ctx)) },
+            (true, true)
+        );
+        assert!(!unsafe { service_deferred_submissions_ex(ctx, true) });
+        assert_eq!(ctx.tracking[0].outstanding(), 0);
+        assert_eq!(trace.packets, [[1, 1, 0, 0, 0, 0]]);
+
+        unsafe { ExFreePoolWithTag(ctx.hw_exec.cast(), NVWIN_POOL_TAG) };
+        ctx.hw_exec = null_mut();
+    });
+}
+
+#[test]
 fn fresh_channel_does_not_falsely_retire_zero_or_high_half_fence() {
     for fence in [0u32, u32::MAX, 0x8000_0001] {
         with_adapter(|ctx| {
