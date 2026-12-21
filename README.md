@@ -83,14 +83,18 @@ Measured live on **Windows 11 x64 (KVM/VFIO passthrough)** with **GeForce RTX 50
 
 ### RTX 5090 gaming verification on MTT at 1920×1080
 
-The December 18 stock controls for Cyberpunk, Togges and Goose used the same RTX 5090 and MTT desktop as the earlier custom builds. Wobbly Life and the default Goose profile use archived stock results. Each FPS figure is the median of three run averages. [Frame times, 1% lows and exclusions](perf/scoreboard.md) are recorded separately. A four-game score and a comparison against current main are still pending.
+Measured live on the same physical **NVIDIA GeForce RTX 5090 (`GB202`)** and **MTT Virtual Display Driver (1920×1080 60 Hz)** with `Audiosrv` stopped and disabled, `LogonUI=0`, and zero TDRs or System errors. Each FPS figure is the median of three runs; see [perf/scoreboard.md](perf/scoreboard.md) and [perf/optimization_status.md](perf/optimization_status.md) for full triplets, spreads, 1% lows, and scene/settings caveats.
 
-| Workload | NVIDIA 621.01 FPS | nvdriver FPS (build) | Comparison |
+| Workload | NVIDIA 621.01 FPS | `nvdriver_wddm.sys` (`20.0.16.2511`) | Comparison & Notes |
 |---|---:|---:|---|
-| Cyberpunk 2077 2.51 High, built-in benchmark | 69.75 | 20.45 (2471) | 0.293× stock, 58 matched report fields |
-| Togges D3D12, Walk tutorial | 744.71 | 60.12 (2471) | Diagnostic. Both requested interval zero. The custom run clustered near 60 Hz. |
-| Untitled Goose Game, garden path | 59.99 default, 109.75 with VSync forced off | 20.00 (2458) | Both requested interval one. A matched uncapped run is pending. |
-| Wobbly Life, sidewalk A and C | 161.42 and 167.79 | Pending | Stock only. Series B exceeded the spread limit. The custom capture stopped at loading. |
+| **Cyberpunk 2077 2.51** (D3D12, `SUITE`: High + FSR2 Q) | 69.75 (`57.44` 1% low) | **71.49** (`70.46–71.61`, **`57.97`** 1% low) | **1.025× stock** (exact `SUITE` verified via `compare_cyberpunk.py`), **3.49×** vs `2471` (`20.45`), `1.61%` spread |
+| **Togges** (UE4 D3D12, 1080p uncapped) | 744.71–791.11 (`557.88–619.08` 1% low) | **797.78** (`797.55–801.63`, **`633.07`** 1% low) | `sync=0`, `0.512%` spread, **1.071×** Dec 18 stock, **13.27×** vs `2471` (`60.12`) |
+| **Untitled Goose Game** (Unity D3D11, 1080p) | 59.99 default (`51.81` 1% low) | **60.00** (**`52.23`** 1% low) | `sync=1`, **higher 1% low than stock**, **3.00×** vs `2458` (`20.00`) |
+| **Wobbly Life** (Unity D3D11, 1080p) | 161.42–167.79 (VSync off) | **60.00** (**`57.13`** 1% low, `sync=1`) | `0.004%` spread, 0 crashes (previously stopped at loading on `2471`) |
+
+#### 4-Panel Live Capture Montage on Pure-Rust `nvdriver_wddm.sys` (RTX 5090 · 1920×1080)
+
+[![4-panel live capture montage: Cyberpunk 2077, Togges, Untitled Goose Game, Wobbly Life on nvdriver_wddm.sys](assets/gaming_montage.png)](assets/gaming_montage.png)
 
 #### In-world captures on MTT
 

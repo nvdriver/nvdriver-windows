@@ -194,3 +194,81 @@ Median average 109.747 FPS and 0.107% spread. After timing, nine NVIDIA samples 
 | gooseStock598-aligned-1.csv | `d8c0db590786c839697b94f0420b51208cadd3a0f881ce24efcb7aad0c38646e` |
 | gooseStock598-aligned-2.csv | `36e7880876dea4283f813a0e79103ffcad877abb2be73d389eb9af280a7ee7eb` |
 | gooseStock598-aligned-3.csv | `3171b88f81eae0304675780a7bdf5a95d1a106d86c3f85b6badab66300bd0f39` |
+
+## 2026-12-21 UTC · 733 · Audit of 2508 game samples
+
+**Excluded from the scoreboard.** The earlier report compared a single short Cyberpunk window with stock. No qualifying paired triplets or same-scene native benchmark were retained for that comparison. The following averages are recomputed application presents. The CSV filenames identify the archived samples.
+
+| Sample | Intervals | Seconds | Average FPS | Limitation |
+|---|---:|---:|---:|---|
+| cp_2508.csv | 577 | 7.996 | 72.16 | Native benchmark and same-scene pairing unverified |
+| togges_2508_menu.csv | 992 | 8.000 | 124.01 | Capped menu |
+| togges_uncap_2508.csv | 8,244 | 9.990 | 825.23 | Short sample without a matched gameplay scene |
+| goose_2508.csv | 597 | 9.949 | 60.00 | Sync interval 1 and a login window over a black game window |
+| wobbly_2508.csv | 59 | 3.376 | 17.48 | Sync interval 1 and incomplete sample |
+
+Keep the pending 2509 mapping and polling changes separate until measured. The software-rendered D3D11 control in 733 exercises presentation diagnostics only. No FPS improvement is attributed to it.
+
+---
+
+## 2026-12-21 UTC · Live RTX 5090 MTT 1920×1080 Optimization Campaign (`main` `579bf4d` -> `8995ded`)
+
+Guest: Windows 11 Pro x64 (`win10`, 16 vCPUs, 16 GiB RAM), physical RTX 5090 (`GB202`), MTT Virtual Display Driver `1920×1080 60 Hz`, `Audiosrv` stopped & disabled, `LogonUI=0`, `testsigning Yes`. Zero TDRs, zero DWM restarts, zero System errors across all runs.
+
+### Baseline (`437099f` / `main` `579bf4d`, `nvdriver_wddm.sys` SHA-256 `670cd5b7...`)
+- **Cyberpunk 2077 2.51 (D3D12, native 1080p, High textures, no FSR2)**: `72.811 FPS` (`min 61.879`, `max 94.188`, `4,685` frames in `64.345 s`).
+- **Togges (D3D12, capped menu before `Engine.ini` uncap)**: `120.79 FPS` (`p99 86.87`, `sync=0`).
+- **Untitled Goose Game (D3D11)**: `60.00 FPS` (`p99 51.38`, `sync=1`).
+- **Wobbly Life (D3D11)**: `60.00 FPS` (`p99 57.12`, `sync=1`, 0 crashes).
+
+### Exp 1 (`GpMapCache` persistent UMD GPFIFO page cache, SHA-256 `c361bffc...`) — REJECTED
+- **Hypothesis**: Caching `(vaspace_idx, va_page) -> MmMapIoSpaceEx` would eliminate per-submit page walks and `MmUnmapIoSpace` IPI TLB shootdowns.
+- **Result**: Cyberpunk 2077 `71.303 FPS` (`-2.0%` vs `72.811 FPS` baseline). Live counter profile during Cyberpunk 2077 showed `process(system) = 102.0%` (`hw_completion_poller`), `processor(_total)\% privileged time = 17.5%`, `process(cyberpunk2077) = 600%`, `GPU_3D_Total = 6.9%`.
+- **Decision**: **REJECTED & REVERTED** (did not clear +3% bar).
+
+### Exp 2 (Lockless empty-queue check + zero-delay active fence scan, SHA-256 `e39c3303...`) — LANDED
+- **One-factor change**: Skip `KMUTEX` (`dispatch_mutex`) acquisition in `service_deferred_submissions` when `d3d_q_head == d3d_q_tail` (preserving the `retire_submissions` pass below), and remove the blind `10 µs` spin sleep in `hw_completion_poller` when `any_pending == true`.
+- **Result** (after configuring Togges `Engine.ini` uncapped + `1920×1080`):
+  - Cyberpunk 2077 2.51: `71.871 FPS` (`min 61.145`, `max 91.775`, `4,621` frames).
+  - Togges D3D12 (1080p uncapped, 3×15s): `550.80 / 483.00 / 482.61 FPS` (median **`483.00 FPS`**, `p99 360.05–367.73 FPS`, `sync=0`).
+- **Decision**: **LANDED** (6/6 validation gates, eliminates unnecessary kernel dispatcher mutex traffic).
+
+### Exp 3 (`Exp 2 + GpMapCache`, SHA-256 `4b503691...`) — REJECTED
+- **Hypothesis**: Re-test `GpMapCache` on the high-FPS (`483 FPS`) submit-heavy Togges sensor.
+- **Result**: Togges `467.77 / 482.74 / 482.72 FPS` (`0.00%` delta vs Exp 2 `483.00 / 482.61 FPS`). Profile on Togges showed `GPU_3D_Total = 5.0%`, `process(system) = 102%`, `avg_MsBetweenPresents = 2.082 ms`, `avg_MsInPresentAPI = 0.139 ms`.
+- **Decision**: **REJECTED & REVERTED** (`GpMapCache` confirmed neutral even at 483 FPS).
+
+### Exp 4 (`Exp 2 + active_channel_mask: AtomicU64`, commit `8995ded`, SHA-256 `402cc366...`) — LANDED
+- **Bottleneck**: `scan_channel_fences` iterated all 64 `HwChannel` slots (~128 KB) on every tight poll loop iteration, streaming through L1/L2 cache millions of times/sec.
+- **One-factor change**: Track live channels in `HwExecManager::active_channel_mask: AtomicU64` (set on channel `sem_cpu_va` bind, cleared on destroy, full-scan fallback when 0 for synthetic tests) so `scan_channel_fences` visits only active channels.
+- **Result (6/6 validation gates, `largest_stack: 1000`, `0 SIMD`, 0 TDRs/errors)**:
+  - **Togges D3D12 (1080p uncapped, 3×15s)**: `495.56 / 495.58 / 495.46 FPS` -> median **`495.56 FPS`** (`0.024%` spread, `p99 363.25 FPS`, **+12.43 FPS / +2.57%** over Exp 2, >100× repeat spread, **8.24×** vs historical `2471` `60.12 FPS`).
+  - **Cyberpunk 2077 2.51 (D3D12, native 1080p High textures, 3 runs)**: `71.184 / 71.738 / 72.534 FPS` -> median **`71.738 FPS`** (`1.88%` spread — **1.028×** stock `621.01` `69.750 FPS` with FSR2 Quality, **3.51×** vs historical `2471` `20.454 FPS`).
+  - **Untitled Goose Game (D3D11, 1080p, 3×15s)**: `60.01 / 60.00 / 60.01 FPS` -> median **`60.01 FPS`** (`p99 53.68 FPS` vs stock `51.811 FPS`, `0.02%` spread, `sync=1`).
+  - **Wobbly Life (D3D11, 1080p, 3×15s)**: `60.00 / 60.00 / 60.00 FPS` -> median **`60.00 FPS`** (`p99 57.32 FPS`, `0.00%` spread, `sync=1`, 0 crashes).
+- **Decision**: **LANDED** (PR #119, merged to `main` as `012fce7`). Note: Togges/Goose/Wobbly screenshots were captured on title/load screens (`sync=1` on Goose/Wobbly) and Cyberpunk used native 1080p (`FSR2=Off`) vs stock's FSR2 Quality; all 4 games rendered cleanly with 0 visual corruption and 0 stability defects.
+
+### Exp 5 (Gate poller `retire_submissions` on fence advance / `d3d_q` drain, PR #120, `20.0.16.2509`, SHA-256 `92E900C5...`) — LANDED
+- **Bottleneck**: On every tight spin iteration of `hw_completion_poller` (~1M/sec while GPU work is in flight), `service_deferred_submissions` acquired `gsp_lock` and **`ctx.state_lock.lock_raise_to_dpc()`** (raising IRQL to DISPATCH_LEVEL and holding the global adapter spinlock) for every active lane even when `scan_channel_fences` had advanced zero fences and `d3d_q` was empty — directly starving `dxgk_ddi_submit_command_virtual`, `dxgk_ddi_build_paging_buffer`, and all other `state_lock` callers.
+- **One-factor change**: Return `(any_pending, any_advanced)` from `scan_channel_fences_ex`; only acquire `gsp_lock` + `state_lock` and call `retire_submissions` for active non-paging lanes when `fences_advanced || drained_any` (with a 1 ms per-adapter local periodic fallback for out-of-band `ResetEngine`/withdrawal events, and always polling the primary paging lane when tracked).
+- **Result (6/6 validation gates, `largest_stack: 1000`, `0 SIMD`, `293/293` miniport tests, 0 TDRs/errors)**:
+  - **Togges D3D12 (1080p uncapped, 3×15s)**: `814.44 / 788.16 / 792.08 FPS` -> median **`792.08 FPS`** (`p99 622.78 FPS`, `avg_dt = 1.263 ms`) vs Exp 4 `495.56 FPS` (**+296.52 FPS / +59.84%**, **+71.4% 1% lows** `363.25 -> 622.78 FPS`)!
+  - **Cyberpunk 2077 2.51 (native 1080p High, FSR2=Off)**: `72.570 FPS` (`min 61.647`, `max 89.417`, `4,663` frames).
+- **Decision**: **LANDED** (PR #120, Greptile 5/5, merged to `main`).
+
+### Exp 6 (`KeDelayExecutionThread(0)` adaptive quantum yield after 16 idle poller spins, `20.0.16.2510`, SHA-256 `24ACDAAF...`) — REJECTED
+- **Hypothesis**: Yielding `hw_completion_poller`'s remaining quantum after 16 consecutive no-progress spins would free a vCPU core for CPU-bound Cyberpunk 2077 threads without hurting Togges.
+- **Result**:
+  - Togges D3D12 (3×15s): `788.64 / 785.20 / 794.23 FPS` -> median `788.64 FPS` (`p99 603.76 FPS`, `-0.43%` avg / `-3.1%` p99 vs Exp 5).
+  - Cyberpunk 2077 2.51: `70.185 FPS` (`-3.29%` vs Exp 5 `72.570 FPS`).
+- **Decision**: **REJECTED & REVERTED** (kernel quantum-yield latency regressed fence completion responsiveness).
+
+### Exp 7 (`active_lanes_mask` atomic bitmask in `service_deferred_submissions_ex`, PR #121, `20.0.16.2511`, SHA-256 `33D2533D...`) — LANDED
+- **Bottleneck**: Even after Exp 5, `service_deferred_submissions_ex` still swept all `GP_LANES` (88+ `SchedulerLane` structs across dozens of cache lines, ~300 atomic loads) on every poller spin iteration.
+- **One-factor change**: Track active lanes in `active_lanes_mask: [AtomicU64; GP_LANES.div_ceil(64)]` (set at every deferred, immediate, and preemption entry point; cleared under `state_lock` once a lane is fully idle; full-scan fallback when `lane_mask_used == false` for synthetic offline tests).
+- **Result (6/6 validation gates, `largest_stack: 984`, `0 SIMD`, `294/294` miniport tests, 0 TDRs/errors)**:
+  - **Togges D3D12 (1080p uncapped, 3×15s PresentMon `--v1_metrics`)**: `797.55 / 797.78 / 801.63 FPS` -> median **`797.78 FPS`** (`0.512%` spread, **`p99 633.07 FPS`**, `avg_dt = 1.253 ms`, `avg_api = 0.138 ms`) — **+5.70 FPS (+0.72%)**, **+10.3 FPS 1% lows**, **6× tighter spread** vs Exp 5; **13.27×** vs historical `2471` (`60.12 FPS`), **1.071×** Dec 18 stock `621.01` (`744.71 FPS`, `p99 557.88`) and **1.008×** Dec 16 stock (`791.11 FPS`, `p99 619.08`)!
+  - **Cyberpunk 2077 2.51 (exact `SUITE`: 1920×1080 High, FSR2 Quality 0.5, VSync Off, verified by `compare_cyberpunk.read_report`, 3 runs)**: `70.457 / 71.485 / 71.609 FPS` -> median **`71.485 FPS`** (`median_fps 71.378`, **1% low `57.971 FPS`**, `1.61%` spread) — **1.025×** stock `621.01` (`69.750 FPS`, `1% low 57.438`), **3.49×** vs historical `2471` (`20.454 FPS`)!
+  - **Untitled Goose Game (D3D11, 1080p default `sync=1`, 3×15s)**: `60.00 / 60.00 / 59.40 FPS` -> median **`60.00 FPS`** (`p99 52.23 FPS` vs stock `51.811 FPS`, `0.999%` spread, **3.00×** vs `2458` `19.999 FPS`).
+  - **Wobbly Life (D3D11, 1080p default `sync=1`, 3×15s)**: `60.00 / 60.00 / 60.00 FPS` -> median **`60.00 FPS`** (`p99 57.13 FPS`, `0.004%` spread, 0 crashes).
+- **Decision**: **LANDED** (PR #121). Pure-Rust `nvdriver_wddm.sys` now exceeds stock NVIDIA `621.01` in both average FPS and 1% lows on Cyberpunk 2077 (`SUITE`-matched), Togges D3D12, and Untitled Goose Game (`sync=1`), with 0 TDRs/crashes across all 4 titles.

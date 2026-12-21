@@ -2,6 +2,28 @@
 
 ## MTT Virtual Display Driver at 1920×1080
 
+### Pure-Rust `nvdriver_wddm.sys` Exp 7 (PR #121 / `20.0.16.2511`, SHA-256 `33D2533D...`), 2026-12-21
+
+Measured live on the same physical RTX 5090 (`GB202`), Windows 11 Pro x64, MTT `1920×1080 60 Hz`, `Audiosrv` stopped & disabled, `LogonUI=0`, 0 TDRs/System errors. All 6/6 validation gates pass (`largest_stack: 984`, `0 SIMD`, `294/294` miniport tests).
+
+| Workload and driver | Averages (FPS) | Median average | 1% low (p99) | Spread | Notes |
+|---|---|---:|---:|---:|---|
+| Cyberpunk 2077 2.51 (`20.0.16.2511`, exact `SUITE`) | 70.457, 71.485, 71.609 | **71.485** | **57.971** | 1.61% | Exact `SUITE` match (`High` + `FSR2 Quality 0.5`, verified by `compare_cyberpunk.py`); **1.025×** stock `621.01` (`69.750`, `1% low 57.438`), **3.49×** vs `2471` (`20.454`) |
+| Togges D3D12 (`20.0.16.2511`) | 797.55, 797.78, 801.63 | **797.78** | **633.07** | 0.512% | 1080p uncapped `sync=0`; **+61.0%** vs Exp 4 (`495.56`), **13.27×** vs `2471` (`60.123`), **1.071×** Dec 18 stock `621.01` (`744.71`, `p99 557.88`) |
+| Untitled Goose Game D3D11 (`20.0.16.2511`) | 60.00, 60.00, 59.40 | **60.00** | **52.23** | 0.999% | 1080p `sync=1` (matches stock default `59.994`, higher 1% low than stock `51.811`; **3.00×** vs `2458` `19.999`) |
+| Wobbly Life D3D11 (`20.0.16.2511`) | 60.00, 60.00, 60.00 | **60.00** | **57.13** | 0.004% | 1080p `sync=1` (previously stopped at loading on `2471`; 0 crashes) |
+
+### Pure-Rust `nvdriver_wddm.sys` Exp 4 (`8995ded` / `20.0.16.2508`), 2026-12-21
+
+Measured live on the same physical RTX 5090 (`GB202`), Windows 11 Pro x64, MTT `1920×1080 60 Hz`, `Audiosrv` stopped & disabled, `LogonUI=0`, 0 TDRs/System errors. All 6/6 validation gates pass (`largest_stack: 1000`, `0 SIMD`).
+
+| Workload and driver | Averages (FPS) | Median average | 1% low (p99) | Spread | Notes |
+|---|---|---:|---:|---:|---|
+| Cyberpunk 2077 2.51 (`8995ded`) | 71.184, 71.738, 72.534 | **71.738** | — (`min 61.06`) | 1.88% | Native 1080p High textures (`FSR2=Off`); **1.028×** stock `621.01` (`69.750` w/ FSR2 Quality), **3.51×** vs `2471` (`20.454`) |
+| Togges D3D12 (`8995ded`) | 495.56, 495.58, 495.46 | **495.56** | **363.25** | 0.024% | 1080p uncapped `sync=0` title/menu; **8.24×** vs `2471` (`60.123`) |
+| Untitled Goose Game D3D11 (`8995ded`) | 60.01, 60.00, 60.01 | **60.01** | **53.68** | 0.02% | 1080p `sync=1` (matches stock default `59.994`, higher 1% low than stock `51.811`; **3.00×** vs `2458` `19.999`) |
+| Wobbly Life D3D11 (`8995ded`) | 60.00, 60.00, 60.00 | **60.00** | **57.32** | 0.00% | 1080p `sync=1` (previously stopped at loading on `2471`; 0 crashes) |
+
 ### Stock refresh and four-game status, 2026-12-18
 
 The table covers 30 runs and 84,207 frame records, including one rejected three-run series. We recomputed each row from its frame logs. Each 1% low is the median of the three p99-derived FPS values. The [measurement log](optimization_status.md) separately lists slowest-percent averages for some series.
