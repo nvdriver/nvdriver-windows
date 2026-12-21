@@ -469,6 +469,9 @@ pub struct HwExecManager {
     /// Off-stack scratch buffer for GSP-RM alloc/control payloads (`0x700` B >= `0x680` KGR_GET_CTX_BUFS).
     pub rpc_buf: [u8; 0x700],
     last_copy_failure: u64,
+    /// Bitmask of channels (0..64) with a live `sem_cpu_va` so `scan_channel_fences`
+    /// only touches active channel cache lines instead of streaming all 64 slots.
+    pub active_channel_mask: AtomicU64,
 }
 
 #[inline(never)]
@@ -2294,6 +2297,8 @@ impl HwExecManager {
                 self.channels[ch_idx]
                     .sem_cpu_va
                     .store(p as u64, Ordering::Release);
+                self.active_channel_mask
+                    .fetch_or(1u64 << ch_idx, Ordering::Release);
             }
             if init_cnt > 0 {
                 let ch = &mut self.channels[ch_idx];
@@ -2722,6 +2727,8 @@ impl HwExecManager {
                 self.channels[i].ready = false;
                 self.channels[i].primary = primary::Queue::Empty;
                 // Disarm poller thread cleanly before freeing sem_dma / GSP channel state.
+                self.active_channel_mask
+                    .fetch_and(!(1u64 << i), Ordering::Release);
                 self.channels[i].sem_cpu_va.store(0, Ordering::Release);
                 self.channels[i].submitted_fence.clear();
                 self.channels[i].notified_fence.clear();

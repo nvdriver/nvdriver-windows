@@ -4357,7 +4357,9 @@ unsafe extern "system" fn hw_completion_poller(start_ctx: Pvoid) {
         }
         let recently_active =
             any_pending || cur_us.saturating_sub(LAST_ACTIVE_US.load(Ordering::Relaxed)) < 250_000;
-        if recently_active {
+        if any_pending {
+            core::hint::spin_loop();
+        } else if recently_active {
             let spin_dl = unsafe { KeQueryUnbiasedInterruptTime() }.saturating_add(100);
             while unsafe { KeQueryUnbiasedInterruptTime() } < spin_dl
                 && !ctx.poller.stopping()
@@ -4389,7 +4391,12 @@ unsafe fn scan_channel_fences(ptr: *mut WddmAdapterContext) -> bool {
     if !manager.is_null() {
         let hw = unsafe { &*manager };
         let now_us = unsafe { KeQueryUnbiasedInterruptTime() / 10 };
-        for ch in hw.channels.iter() {
+        let mask = hw.active_channel_mask.load(Ordering::Acquire);
+        let mut rem = if mask != 0 { mask } else { u64::MAX };
+        while rem != 0 {
+            let idx = rem.trailing_zeros() as usize;
+            rem &= rem - 1;
+            let ch = &hw.channels[idx];
             let sem_va = ch.sem_cpu_va.load(Ordering::Acquire);
             if sem_va == 0 {
                 continue;
@@ -6567,7 +6574,7 @@ fn retire_submissions(
 #[inline(never)]
 unsafe fn service_deferred_submissions(ctx: &mut WddmAdapterContext) -> bool {
     let mut any_pending = false;
-    {
+    if ctx.d3d_q_head.load(Ordering::Acquire) != ctx.d3d_q_tail.load(Ordering::Acquire) {
         // 141932e63..e74 shares this guard with ResetEngine. Acquire
         // before reading the consumer, release before reporting DMA.
         let Some(_dispatch) = (unsafe { ctx.dispatch_mutex.acquire() }) else {
