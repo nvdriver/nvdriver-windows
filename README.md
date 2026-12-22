@@ -29,13 +29,13 @@
 
 ## Live RTX 5090 In-World Screenshots & Comparative Benchmarks
 
-All screenshots and benchmarks below were captured live on a physical **NVIDIA GeForce RTX 5090 (`GB202`, 32 GiB GDDR7)** running Windows 11 Pro x64 (KVM/VFIO, 1920×1080 60 Hz MTT) on pure `#![no_std]` Rust **`nvdriver_wddm.sys` (`v0.3.0` / `20.0.16.2511`)** with **zero TDRs, zero DWM restarts, and zero System display errors**.
+All screenshots and benchmarks below were captured live on a physical **NVIDIA GeForce RTX 5090 (`GB202`, 32 GiB GDDR7)** running Windows 11 Pro x64 (KVM/VFIO, 1920×1080 60 Hz MTT) on pure `#![no_std]` Rust **`nvdriver_wddm.sys`** with **zero TDRs, zero DWM restarts, and zero System display errors**.
 
-[![Cyberpunk 2077 2.51 rendered live on pure-Rust nvdriver_wddm.sys (RTX 5090, 71.49 FPS median — 1.025x stock NVIDIA 621.01)](assets/cyberpunk-2511.png)](assets/cyberpunk-2511.png)
+[![Cyberpunk 2077 2.51 rendered live on pure-Rust nvdriver_wddm.sys 20.0.16.2511 (RTX 5090, 71.49 FPS median — 1.025x stock NVIDIA 621.01)](assets/cyberpunk-2511.png)](assets/cyberpunk-2511.png)
 
-| **Togges** (UE4 D3D12 · 797.78 FPS uncapped) | **Untitled Goose Game** (Unity D3D11 · Live 3D) |
+| **Togges** (UE4 D3D12 · `nvdriver` `2471`) | **Untitled Goose Game** (Unity D3D11 · `nvdriver` `2458`) |
 |---|---|
-| [![Togges Walk platform rendered on nvdriver_wddm.sys](assets/togges-2471.png)](assets/togges-2471.png) | [![Untitled Goose Game garden path rendered on nvdriver_wddm.sys](assets/goose-2458.png)](assets/goose-2458.png) |
+| [![Togges Walk platform rendered on nvdriver_wddm.sys 2471](assets/togges-2471.png)](assets/togges-2471.png) | [![Untitled Goose Game garden path rendered on nvdriver_wddm.sys 2458](assets/goose-2458.png)](assets/goose-2458.png) |
 
 ### Current Uncapped Gaming Benchmarks (`nvdriver_wddm.sys` `v0.3.0` vs. Stock NVIDIA `621.01`)
 
