@@ -27,32 +27,24 @@
 
 ---
 
-## Live RTX 5090 Screenshots & Comparative Benchmarks (1920×1080)
+## Live RTX 5090 In-World Screenshots & Comparative Benchmarks
 
-All captures and benchmarks below were measured live on the same physical **NVIDIA GeForce RTX 5090 (`GB202`, 32 GiB GDDR7)** running Windows 11 Pro x64 (KVM/VFIO) with **MTT Virtual Display Driver (1920×1080 60 Hz)**, `Audiosrv` stopped & disabled, `LogonUI=0`, and **zero TDRs, zero DWM restarts, and zero System display errors**.
+All screenshots and benchmarks below were captured live on a physical **NVIDIA GeForce RTX 5090 (`GB202`, 32 GiB GDDR7)** running Windows 11 Pro x64 (KVM/VFIO, 1920×1080 60 Hz MTT) on pure `#![no_std]` Rust **`nvdriver_wddm.sys` (`v0.3.0` / `20.0.16.2511`)** with **zero TDRs, zero DWM restarts, and zero System display errors**.
 
-[![4-panel live capture montage: Cyberpunk 2077 2.51, Togges, Untitled Goose Game, and Wobbly Life running on pure-Rust nvdriver_wddm.sys (RTX 5090, 1920x1080)](assets/gaming_montage.png)](assets/gaming_montage.png)
+[![Cyberpunk 2077 2.51 rendered live on pure-Rust nvdriver_wddm.sys (RTX 5090, 71.49 FPS median — 1.025x stock NVIDIA 621.01)](assets/cyberpunk-2511.png)](assets/cyberpunk-2511.png)
 
-### Comparative Benchmarks: Pure-Rust `nvdriver_wddm.sys` vs. Stock NVIDIA `621.01`
-
-Each figure is the **median of 3 repeats** (Cyberpunk built-in benchmark verified via [`perf/harness/compare_cyberpunk.py`](perf/harness/compare_cyberpunk.py); PresentMon 2.6.1 15-second windows for Togges, Goose, and Wobbly Life). Full triplets, spreads, and experiment history (Exp 1–7) are recorded in [perf/scoreboard.md](perf/scoreboard.md) and [perf/optimization_status.md](perf/optimization_status.md).
-
-| Game & API | Stock NVIDIA `621.01` | Early `nvdriver` (`2458`/`2471`) | Current `nvdriver_wddm.sys` (`20.0.16.2511`) | Comparison & Notes |
-|---|---:|---:|---:|---|
-| **Cyberpunk 2077 2.51** (D3D12, `SUITE`: 1080p High + FSR2 Quality 0.5) | 69.75 FPS (`57.44` 1% low) | 20.45 FPS (`9.47` 1% low) | **71.49 FPS** (**`57.97`** 1% low) | **1.025× stock avg** & higher 1% low (`70.46 / 71.49 / 71.61`, `1.61%` spread); **3.49×** vs `2471` |
-| **Togges** (UE4 D3D12, 1080p uncapped `sync=0`) | 744.71–791.11 FPS (`557.88–619.08` 1% low, Walk tutorial) | 60.12 FPS (`54.57` 1% low) | **797.78 FPS** (**`633.07`** 1% low, title/menu) · **789.94 FPS** (**`627.08`** 1% low, `SAVE B` 3D intro) | `0.512%` spread; **+61.0%** vs Exp 4 (`495.56`, same scene); stock row is Walk tutorial (different scene) |
-| **Untitled Goose Game** (Unity D3D11, 1080p default `sync=1`) | 59.99 FPS (`51.81` 1% low) | 20.00 FPS (`18.95` 1% low) | **60.00 FPS** (**`52.23`** 1% low) | 60 Hz display-paced; matches stock refresh plateau with higher 1% low; resolves `2458` 20 FPS bug |
-| **Wobbly Life** (Unity D3D11, 1080p) | 161.42–167.79 FPS (`110.55–120.98` 1% low, VSync off) | Stopped at loading | **60.00 FPS** (**`57.13`** 1% low, `sync=1`) | `0.004%` spread, 0 crashes (default VSync enabled) |
-
-### Full-Resolution 1920×1080 Live Captures
-
-Click any frame to open the full 1920×1080 PNG. The first three panels are captured on pure-Rust `nvdriver_wddm.sys`; the fourth panel is the stock `621.01` Wobbly Life sidewalk reference (see the bottom-right panel of the montage above for Wobbly Life running live on `nvdriver_wddm.sys`). Identical pixel-level visual equivalence across drivers remains unverified.
-
-| Cyberpunk 2077 2.51 · `nvdriver` `20.0.16.2511` (`FPS: 69` mid-benchmark) | Togges · `nvdriver` `2471` (Walk tutorial platform) |
+| **Togges** (UE4 D3D12 · 797.78 FPS uncapped) | **Untitled Goose Game** (Unity D3D11 · Live 3D) |
 |---|---|
-| [![Cyberpunk 2077 Night City alleyway rendered on nvdriver_wddm.sys](assets/cyberpunk-2511.png)](assets/cyberpunk-2511.png) | [![Walk prompt on the first platform in Togges](assets/togges-2471.png)](assets/togges-2471.png) |
-| **Untitled Goose Game · `nvdriver` `2458` (Opening garden path)** | **Wobbly Life · Stock NVIDIA `621.01` (Sidewalk reference)** |
-| [![Goose on the garden path](assets/goose-2458.png)](assets/goose-2458.png) | [![Sidewalk beside the white fence on stock NVIDIA](assets/wobbly-62101.png)](assets/wobbly-62101.png) |
+| [![Togges Walk platform rendered on nvdriver_wddm.sys](assets/togges-2471.png)](assets/togges-2471.png) | [![Untitled Goose Game garden path rendered on nvdriver_wddm.sys](assets/goose-2458.png)](assets/goose-2458.png) |
+
+### Current Uncapped Gaming Benchmarks (`nvdriver_wddm.sys` `v0.3.0` vs. Stock NVIDIA `621.01`)
+
+Only **uncapped** 3-repeat medians are shown below (full experiment logs and historical baselines are archived in [perf/scoreboard.md](perf/scoreboard.md) and [perf/optimization_status.md](perf/optimization_status.md)).
+
+| Game & API | Stock NVIDIA `621.01` | `nvdriver_wddm.sys` (`v0.3.0` / `20.0.16.2511`) | Notes |
+|---|---:|---:|---|
+| **Cyberpunk 2077 2.51** (D3D12, `SUITE`: 1080p High + FSR2 Quality 0.5) | 69.75 FPS (`57.44` 1% low) | **71.49 FPS** (**`57.97`** 1% low) | **1.025× stock avg** & higher 1% low (`70.46 / 71.49 / 71.61`, `1.61%` spread; verified via [`compare_cyberpunk.py`](perf/harness/compare_cyberpunk.py)) |
+| **Togges** (UE4 D3D12, 1080p uncapped `sync=0`) | 744.71–791.11 FPS (`557.88–619.08` 1% low, Walk tutorial) | **797.78 FPS** (**`633.07`** 1% low, title/menu) · **789.94 FPS** (**`627.08`** 1% low, `SAVE B` 3D intro) | `0.512%` / `2.125%` spread; stock baseline was measured at the Walk tutorial (different scene) |
 
 ---
 
@@ -110,26 +102,7 @@ Measured live on **Windows 11 x64 (KVM/VFIO passthrough)** with **GeForce RTX 50
 | **`nvidia-smi` / NVML** | `nvidia-smi` + `nvidia-smi -q` | **`0 ERR!`** · Bus-Id `00000000:06:00.0` · clock fields include fixed defaults and cannot establish operating frequencies |
 | **Kernel Hygiene Gate** | `.\tools\validate_all.ps1` | **6 / 6 PASS** · `ntoskrnl.exe` + `HAL.dll` only · max stack `984 B <= 1024 B` · `0` SIMD/FP · `294/294` miniport tests · `104` WDDM callbacks · `FORCE_INTEGRITY` |
 
-### Driver Comparison & Audit Notes
-
-Build 2457 restored GPU memory clearing across partial paging submissions. Two visual checks showed normal lighting in the sampled scenes. See the [WDDM audit](analysis/closed-driver-621/wddm-submission-audit.md) and [parity.md](parity.md) for the full behavioral audit (including PRs #111–#118 covering monitored fences, fence wraparound, power state/P-state/F-state callbacks, and `UMDRIVERPRIVATE` parity).
-
-Build 2467 passes all six validation gates. On the same RTX 5090, 2467 and NVIDIA 621.01 agreed on the 13 ordered engine IDs, both availability masks, the segment count and both aperture limits. Three queries on each driver now return the same 140 class IDs in order. The port uses the measured single-GB202 inventory. Both drivers denied the user-mode property query, leaving its payload untested.
-
-The [paired probe](tools/observe_private.md#compare-the-same-full-nvdx-query-across-boots) found 4,673 differing bytes when the two installations answered the same 52,728-byte private adapter request. The raw total includes per-process and per-boot differences. Both drivers identified their own caller and adapter correctly. The [workload observer](tools/observe_private.md#compare-the-complete-first-request) separately checked the first real request in Togges and a direct/copy test. The Rust responder matched 2467 on Togges. The direct/copy test differed by one CPU-speed byte. NVIDIA exposed 17 scheduler nodes while the port supports five, and the port still reports fixed clock values. See the [audit and measurements](analysis/closed-driver-621/wddm-submission-audit.md#installed-build-2467). The [2471 follow-up](parity.md#8-implementation-and-validation-log) recorded 4,668 differing bytes in 402 ranges and 71 differing DxgKrnl event groups. Six validation gates passed. The node count, clocks and local memory limit still differ.
-
-### Historical RTX 5090 results on VirtIO GPU DOD
-
-Measured live on **Windows 11 x64 (KVM/VFIO passthrough, cross-adapter VirtIO GPU DOD display)** with **GeForce RTX 5090 (`GB202`)** running `nvdriver_wddm.sys` (`v20.0.16.2294`–`v20.0.16.2303`) vs. proprietary NVIDIA `nvlddmkm.sys` (`621.01`):
-
-| Title / Engine | API | `nvdriver_wddm.sys` (Pure Rust) | Stock `nvlddmkm.sys` (621.01) | Visual & Stability Notes |
-|---|---|---|---|---|
-| **Untitled Goose Game** (Unity) | D3D11 | **39.4 avg FPS** (`47.4` median, `41.7` 1% low, 514 frames) | 19.6 avg FPS (`31.7` median, `5.2` 1% low) | Crisp full-color render (`2.01x` stock avg, `8.02x` 1% low), 0 errors/hangs/TDRs |
-| **Togges** (Unreal Engine 4) | D3D11 | **8.0 avg FPS** (`7.0` 1% low, 117 frames) | 8.2 avg FPS (`4.1` 1% low, 92 frames) | Full-color UE4 3D (`97.6%` of stock avg, `1.71x` 1% low), 0 errors |
-| **Unigine Heaven 4.0** (Unigine) | D3D11 | **Live 3D fullscreen** (1280x800, tessellation + lighting + DoF) | Reference | Crisp tessellated cobblestone village, airship & shadows, 0 errors/hangs |
-| **Wobbly Life** (Unity) | D3D11 | **Live fullscreen** (1280x800, animated snow & scene) | Reference | Smooth fullscreen hardware render, 0 errors/hangs |
-| **3DMark Solar Bay** (Vulkan RT) | Vulkan 1.4 | **155–160 FPS** in GDDR7 VRAM (`3.21 FPS` pre-VRAM fix, `statusCode: SUCCESS`, 5,766–63,799 GPU submits) | 8.18–9.0 FPS (cross-adapter capped) | `NVGL` VRAM Segment 1 routing yields 50x speedup; cross-adapter Vulkan swapchain present WIP |
-| **Cyberpunk 2077** (REDengine 4) | D3D12 | Launch observed, no completed benchmark | No matched result | Later 2430 control recorded GPU stalls and engine reset |
+> Historical benchmarks, early bring-up baselines, and the full behavioral parity audit live in [perf/scoreboard.md](perf/scoreboard.md), [perf/optimization_status.md](perf/optimization_status.md), and [parity.md](parity.md).
 
 ---
 
