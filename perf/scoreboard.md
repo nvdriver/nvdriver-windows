@@ -2,6 +2,14 @@
 
 ## MTT Virtual Display Driver at 1920×1080
 
+### Pure-Rust `nvdriver_wddm.sys` `v0.3.0` (`be5ec90` / `20.0.16.2512`, SHA-256 `5373086A...`), 2026-12-22
+
+Measured live on the same physical RTX 5090 (`GB202`), Windows 11 Pro x64 (`26300`), MTT `1920×1080 60 Hz`, paired with local Windows DriverStore UMD `32.0.16.2147` (`nv_dispi.inf_amd64_da51e5796702c926`), `LogonUI=0`, 0 TDRs during the benchmark run.
+
+| Workload and driver | Averages (FPS) | Median average | 5th pct / 1% low | Spread | Notes |
+|---|---|---:|---:|---:|---|
+| Black Myth: Wukong Benchmark Tool (`20.0.16.2512`, UE5 D3D12) | 91 *(single run)* | **91** | **82** *(5th pct)* | — | 1920×1080 Borderless, **Cinematic** preset (all Cinematic), Super Resolution 100, Frame Gen On, Full Ray Tracing Off, DX12 On, 5 GB VRAM used, max 111 FPS, min 15 FPS; [in-world screenshot](../assets/wukong-2512.png) & [official scorecard](../assets/wukong-2512-results.png) (not yet paired with stock `621.01`) |
+
 ### Pure-Rust `nvdriver_wddm.sys` Exp 7 (PR #121 / `20.0.16.2511`, SHA-256 `33D2533D...`), 2026-12-21
 
 Measured live on the same physical RTX 5090 (`GB202`), Windows 11 Pro x64, MTT `1920×1080 60 Hz`, `Audiosrv` stopped & disabled, `LogonUI=0`, 0 TDRs/System errors. All 6/6 validation gates pass (`largest_stack: 984`, `0 SIMD`, `294/294` miniport tests).
@@ -9,7 +17,6 @@ Measured live on the same physical RTX 5090 (`GB202`), Windows 11 Pro x64, MTT `
 | Workload and driver | Averages (FPS) | Median average | 1% low (p99) | Spread | Notes |
 |---|---|---:|---:|---:|---|
 | Cyberpunk 2077 2.51 (`20.0.16.2511`, exact `SUITE`) | 70.457, 71.485, 71.609 | **71.485** | **57.971** | 1.61% | Exact `SUITE` match (`High` + `FSR2 Quality 0.5`, verified by `compare_cyberpunk.py`); **1.025×** stock `621.01` (`69.750`, `1% low 57.438`), **3.49×** vs `2471` (`20.454`) |
-| Black Myth: Wukong Benchmark Tool (`v0.3.0` / `20.0.16.2512`, UE5 D3D12) | 91 *(single run)* | **91** | **82** *(5th pct)* | — | 1920×1080 Borderless, **Cinematic** preset (all Cinematic), Super Resolution 100, Frame Gen On, Full Ray Tracing Off, DX12 On, 5 GB VRAM used, max 111 FPS, min 15 FPS; UMD `32.0.16.2147`; [in-world screenshot](../assets/wukong-2512.png) & [official scorecard](../assets/wukong-2512-results.png) (not yet paired with stock `621.01`) |
 | Togges D3D12 (`20.0.16.2511`, title/menu) | 797.55, 797.78, 801.63 | **797.78** | **633.07** | 0.512% | 1080p uncapped `sync=0` title/menu; **+61.0%** vs Exp 4 (`495.56`, same scene); stock `744.71–791.11` was Walk tutorial (different scene, no paired ratio) |
 | Togges D3D12 (`20.0.16.2511`, `SAVE B` 3D intro) | 789.94, 802.24, 785.45 | **789.94** | **627.08** | 2.125% | 1080p uncapped `sync=0` live 3D `SAVE B` intro (`11,852 / 12,043 / 11,782` frames); stock row is Walk tutorial (different scene) |
 | Untitled Goose Game D3D11 (`20.0.16.2511`) | 60.00, 60.00, 59.40 | **60.00** | **52.23** | 0.999% | 1080p `sync=1` (60 Hz paced; matches stock default `59.994` with higher 1% low than stock `51.811`; resolves `2458` 20 FPS bug) |
