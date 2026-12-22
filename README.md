@@ -21,7 +21,7 @@
 **A 100% Rust (`#![no_std]`), clean-room, open-source NVIDIA WDDM 3.3 kernel-mode driver (`nvdriver_wddm.sys`) for Windows — built on the architecture and hardware research of [`nvdriver/nvdriver`](https://github.com/nvdriver/nvdriver).**
 
 > **Project Status: Alpha Release ([`v0.3.0`](https://github.com/nvdriver/nvdriver-windows/releases/tag/v0.3.0) · WDDM 3.3 `20.0.16.2511`) — Installable (`.msi`) & Live-Verified on RTX 5090**
-> `nvdriver_wddm.sys` is **installable today** via our standard Windows Installer (**`.msi`**) or PowerShell installer ([`tools/install_driver.ps1`](tools/install_driver.ps1)) and is **live-verified on an NVIDIA GeForce RTX 5090 (`GB202`)** running **D3D12 & D3D11 3D games** (Cyberpunk 2077 2.51, Togges, Untitled Goose Game, Wobbly Life), CUDA 13.5 (`llama.cpp`), ONNX Runtime CUDA/cuDNN 9, DirectML/Windows ML (D3D12), Vulkan 1.4, OpenGL 4.6, hardware NVDEC (H.264/HEVC/AV1), **unlocked concurrent NVENC (10/10 sessions)**, and full `nvidia-smi` telemetry (`0 ERR!`).
+> `nvdriver_wddm.sys` is **installable today** via our standard Windows Installer (**`.msi`**) or PowerShell installer ([`tools/install_driver.ps1`](tools/install_driver.ps1)) and is **live-verified on an NVIDIA GeForce RTX 5090 (`GB202`)** running **D3D12 & D3D11 3D games** (Cyberpunk 2077 2.51, Black Myth: Wukong, Togges, Untitled Goose Game, Wobbly Life), CUDA 13.5 (`llama.cpp`), ONNX Runtime CUDA/cuDNN 9, DirectML/Windows ML (D3D12), Vulkan 1.4, OpenGL 4.6, hardware NVDEC (H.264/HEVC/AV1), **unlocked concurrent NVENC (10/10 sessions)**, and full `nvidia-smi` telemetry (`0 ERR!`).
 >
 > **Honest alpha caveats:** Bare-metal HDMI/DP monitor scanout and non-`GB202` live Windows silicon bring-up are still in active development — see [Known Limitations](#known-limitations) below.
 
@@ -33,18 +33,19 @@ All screenshots and benchmarks below were captured live on a physical **NVIDIA G
 
 [![Cyberpunk 2077 2.51 rendered live on pure-Rust nvdriver_wddm.sys 20.0.16.2511 (RTX 5090, 71.49 FPS median — 1.025x stock NVIDIA 621.01)](assets/cyberpunk-2511.png)](assets/cyberpunk-2511.png)
 
-| **Togges** (UE4 D3D12 · `nvdriver` `2471`) | **Untitled Goose Game** (Unity D3D11 · `nvdriver` `2458`) |
+| **Black Myth: Wukong** (UE5 D3D12 · 1080p Cinematic · `91 FPS` avg) | **Untitled Goose Game** (Unity D3D11 · `nvdriver` `2458`) |
 |---|---|
-| [![Togges Walk platform rendered on nvdriver_wddm.sys 2471](assets/togges-2471.png)](assets/togges-2471.png) | [![Untitled Goose Game garden path rendered on nvdriver_wddm.sys 2458](assets/goose-2458.png)](assets/goose-2458.png) |
+| [![Black Myth: Wukong UE5 temple gate rendered live on pure-Rust nvdriver_wddm.sys v0.3.0 (RTX 5090, 1080p Cinematic, 91 FPS)](assets/wukong-2512.png)](assets/wukong-2512.png) | [![Untitled Goose Game garden path rendered on nvdriver_wddm.sys 2458](assets/goose-2458.png)](assets/goose-2458.png) |
 
 ### Current Uncapped Gaming Benchmarks (`nvdriver_wddm.sys` `v0.3.0` vs. Stock NVIDIA `621.01`)
 
-Only **uncapped** 3-repeat medians are shown below (full experiment logs and historical baselines are archived in [perf/scoreboard.md](perf/scoreboard.md) and [perf/optimization_status.md](perf/optimization_status.md)).
+Only **uncapped** current results are shown below (full experiment logs and historical baselines are archived in [perf/scoreboard.md](perf/scoreboard.md) and [perf/optimization_status.md](perf/optimization_status.md)).
 
-| Game & API | Stock NVIDIA `621.01` | `nvdriver_wddm.sys` (`v0.3.0` / `20.0.16.2511`) | Notes |
+| Game & API | Stock NVIDIA `621.01` | `nvdriver_wddm.sys` (`v0.3.0`) | Notes |
 |---|---:|---:|---|
-| **Cyberpunk 2077 2.51** (D3D12, `SUITE`: 1080p High + FSR2 Quality 0.5) | 69.75 FPS (`57.44` 1% low) | **71.49 FPS** (**`57.97`** 1% low) | **1.025× stock avg** & higher 1% low (`70.46 / 71.49 / 71.61`, `1.61%` spread; verified via [`compare_cyberpunk.py`](perf/harness/compare_cyberpunk.py)) |
-| **Togges** (UE4 D3D12, 1080p uncapped `sync=0`) | 744.71–791.11 FPS (`557.88–619.08` 1% low, Walk tutorial) | **797.78 FPS** (**`633.07`** 1% low, title/menu) · **789.94 FPS** (**`627.08`** 1% low, `SAVE B` 3D intro) | `0.512%` / `2.125%` spread; stock baseline was measured at the Walk tutorial (different scene) |
+| **Cyberpunk 2077 2.51** (D3D12, `SUITE`: 1080p High + FSR2 Quality 0.5) | 69.75 FPS (`57.44` 1% low) | **71.49 FPS** (**`57.97`** 1% low) | **1.025× stock avg** & higher 1% low (3-repeat median `70.46 / 71.49 / 71.61`, `1.61%` spread; verified via [`compare_cyberpunk.py`](perf/harness/compare_cyberpunk.py)) |
+| **Black Myth: Wukong** (UE5 D3D12, 1080p Cinematic, SR 100, FG On, RT Off) | — *(not yet paired)* | **91 FPS** (**`82`** 5th pct · `111` max) | Built-in Benchmark Tool (`NVIDIA GeForce RTX 5090 (nvdriver-windows)`, single run; [official scorecard](assets/wukong-2512-results.png)) |
+| **Togges** (UE4 D3D12, 1080p uncapped `sync=0`) | 744.71–791.11 FPS (`557.88–619.08` 1% low, Walk tutorial) | **797.78 FPS** (**`633.07`** 1% low, title/menu) · **789.94 FPS** (**`627.08`** 1% low, `SAVE B` 3D intro) | 3-repeat medians (`0.512%` / `2.125%` spread); stock baseline was measured at the Walk tutorial (different scene) |
 
 ---
 
