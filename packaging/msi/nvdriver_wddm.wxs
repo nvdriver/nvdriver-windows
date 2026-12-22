@@ -3,7 +3,7 @@
      xmlns:util="http://schemas.microsoft.com/wix/UtilExtension">
 
   <?ifndef ProductVersion ?>
-    <?define ProductVersion = "0.2.0" ?>
+    <?define ProductVersion = "0.3.0" ?>
   <?endif?>
 
   <Product Id="*"

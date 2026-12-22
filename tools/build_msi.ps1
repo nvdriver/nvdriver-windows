@@ -4,7 +4,7 @@
 #>
 [CmdletBinding()]
 param(
-    [string]$Version = "0.2.0",
+    [string]$Version = "0.3.0",
     [string]$PkgDir = "",
     [string]$OutMsi = "",
     [string]$CertThumbprint = "79C3D85E73F49167B12C12177BBB24FE9DA85C58",
