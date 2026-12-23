@@ -827,7 +827,7 @@ fn segment_provider_exports_the_coherent_aperture_before_bar1() {
 #[test]
 fn descriptor_writes_preserve_caller_flags_and_unused_fields() {
     let mut desc = [0x55; 0x68];
-    fill_segment_descriptor4(0, 0, 0, Some(0x4_0000_0000), &mut desc).unwrap();
+    fill_segment_descriptor4(0, 0, 0, Some(0x4_0000_0000), None, &mut desc).unwrap();
     assert_eq!(&desc[4..8], &[0x55; 4]);
     assert_eq!(desc[3], 0x55);
     assert_eq!(&desc[0x30..0x38], &[0x55; 8]);

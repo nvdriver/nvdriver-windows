@@ -325,6 +325,9 @@ pub struct WddmAdapterContext {
     preemption_caps: scheduler::capabilities::Capabilities,
     pub bar1_pa: u64,
     pub bar1_size: u64,
+    /// Size of the local VRAM segment from GSP-RM's frame-buffer regions (`None`: not known,
+    /// `segments::local_bytes` keeps its 30 GiB cap).
+    pub local_segment_bytes: Option<u64>,
     // Reserved under state_lock across physical and virtual submission.
     gp_sequences: [u32; GP_LANES],
     // Nonpaged. Its all-zero representation denotes no outstanding builds.
@@ -2620,6 +2623,31 @@ unsafe fn start_runtime(
         if gsp.ready && gsp.static_info.fb_length != 0 {
             ctx.rm_server.set_vram_total(gsp.static_info.fb_length);
         }
+        // Local VRAM segment: the unreserved frame buffer from address 0, as GSP-RM reports it,
+        // instead of the fixed 30 GiB cap. Klog "VramSeg" (MiB): a = segment size (0 = cap kept),
+        // b = region count, c = end of the first region, d = BAR1 size.
+        {
+            use nv_win_core::gpu::vram_layout::{vram_segment_size, FbRegion, MAX_FB_REGIONS};
+            let mut regions = [FbRegion::default(); MAX_FB_REGIONS];
+            let n = if gsp.ready {
+                gsp.fb_regions(&mut regions)
+            } else {
+                0
+            };
+            let bar1_size = ctx.adapter.bar1.size;
+            ctx.local_segment_bytes = (n != 0)
+                .then(|| vram_segment_size(bar1_size, &regions[..n]))
+                .filter(|&b| {
+                    b != nv_win_core::gpu::vram_layout::LEGACY_VRAM_SEGMENT_CAP.min(bar1_size)
+                });
+            klog::record(
+                b"VramSeg",
+                ctx.local_segment_bytes.unwrap_or(0) >> 20,
+                n as u64,
+                regions[0].limit.wrapping_add(1) >> 20,
+                bar1_size >> 20,
+            );
+        }
         // PASSIVE_LEVEL, after the internal subdevice has been negotiated
         // and before publishing this adapter to the admin interface.
         if gsp.ready && identity.gsp_abi == nv_win_core::gpu::gsp_rpc::GspAbiVersion::R620 {
@@ -3342,9 +3370,17 @@ unsafe fn query_segments(ctx: &WddmAdapterContext, q: &mut DxgkArgQueryAdapterIn
         for i in 0..segments::COUNT {
             let d = unsafe { core::slice::from_raw_parts_mut(ptr.add(i as usize * stride), len) };
             let result = if modern {
-                fill_segment_descriptor4(i, 0, bar.size, aperture, d)
+                fill_segment_descriptor4(i, 0, bar.size, aperture, ctx.local_segment_bytes, d)
             } else {
-                fill_legacy_segment(i, 0, bar.size, aperture, q.r#type == 5, d)
+                fill_legacy_segment(
+                    i,
+                    0,
+                    bar.size,
+                    aperture,
+                    ctx.local_segment_bytes,
+                    q.r#type == 5,
+                    d,
+                )
             };
             if let Err(status) = result {
                 return NtStatus::from_nv_status(status).raw();
@@ -4170,7 +4206,7 @@ unsafe fn create_allocation_record(
     );
     if !placement.fits(
         input.size,
-        segments::local_bytes(ctx.adapter.bar1.size),
+        segments::local_bytes(ctx.adapter.bar1.size, ctx.local_segment_bytes),
         segments::aperture_bytes(aperture),
     ) {
         return Err(NtStatus::NO_MEMORY);

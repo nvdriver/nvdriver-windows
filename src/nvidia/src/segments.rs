@@ -23,9 +23,14 @@ pub const fn gmmu_aperture(segment_id: u32) -> Aperture {
     }
 }
 
-/// Preserve the current WPR2/FRTS/heap exclusion pending a complete
-/// reservation inventory. The measured stock local limit is different.
-pub const fn local_bytes(bar1_bytes: u64) -> u64 {
+/// Size of the local segment. `measured` is the unreserved frame buffer below GSP-RM's own
+/// regions (WPR2, FRTS, heaps), from the regions GSP-RM reports at GSP_INIT
+/// (`gpu::vram_layout::vram_segment_size`). Without it, the earlier fixed exclusion: BAR1 capped at
+/// 30 GiB.
+pub const fn local_bytes(bar1_bytes: u64, measured: Option<u64>) -> u64 {
+    if let Some(bytes) = measured {
+        return bytes;
+    }
     if bar1_bytes < 1 << 20 {
         0x1000_0000
     } else if bar1_bytes < 30 << 30 {

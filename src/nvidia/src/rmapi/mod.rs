@@ -3314,6 +3314,7 @@ fn segment_description(
     bar1_phys: u64,
     bar1_size: u64,
     coherent_bytes: Option<u64>,
+    local_measured: Option<u64>,
 ) -> Result<SegmentDescription, NvStatus> {
     use crate::segments;
     if seg_index >= segments::COUNT {
@@ -3332,7 +3333,7 @@ fn segment_description(
             let flags = 0x0008_0800 | if visible { 4 } else { 0 };
             (
                 flags,
-                segments::local_bytes(bar1_size),
+                segments::local_bytes(bar1_size, local_measured),
                 0,
                 if visible { bar1_phys } else { 0 },
             )
@@ -3354,6 +3355,7 @@ pub fn fill_legacy_segment(
     bar1_phys: u64,
     bar1_size: u64,
     coherent_bytes: Option<u64>,
+    local_measured: Option<u64>,
     version3: bool,
     out: &mut [u8],
 ) -> Result<(), NvStatus> {
@@ -3365,7 +3367,13 @@ pub fn fill_legacy_segment(
     if out.len() < stride {
         return Err(NvStatus::INVALID_ARGUMENT);
     }
-    let d = segment_description(seg_index, bar1_phys, bar1_size, coherent_bytes)?;
+    let d = segment_description(
+        seg_index,
+        bar1_phys,
+        bar1_size,
+        coherent_bytes,
+        local_measured,
+    )?;
     out[base..base + 8].fill(0);
     out[base + 8..base + 16].copy_from_slice(&d.cpu.to_le_bytes());
     out[base + 16..base + 24].copy_from_slice(&d.size.to_le_bytes());
@@ -3388,6 +3396,7 @@ pub fn fill_segment_descriptor4(
     bar1_phys: u64,
     bar1_size: u64,
     coherent_bytes: Option<u64>,
+    local_measured: Option<u64>,
     out: &mut [u8],
 ) -> Result<(), NvStatus> {
     if out.len() < 0x58 {
@@ -3398,7 +3407,13 @@ pub fn fill_segment_descriptor4(
         size,
         limit,
         cpu,
-    } = segment_description(seg_index, bar1_phys, bar1_size, coherent_bytes)?;
+    } = segment_description(
+        seg_index,
+        bar1_phys,
+        bar1_size,
+        coherent_bytes,
+        local_measured,
+    )?;
     // 1419b5c1a..5d52 owns bits 0..13, 16..20 on this interface.
     let saved = u32::from_le_bytes(out[0..4].try_into().unwrap());
     out[..4].copy_from_slice(&((saved & !0x001f_3fff) | flags).to_le_bytes());
@@ -4879,10 +4894,28 @@ mod tests {
             0
         );
         let mut seg0 = [0u8; 0x60];
-        fill_segment_descriptor4(1, 0x3828_0000_0000, 32u64 << 30, None, &mut seg0).unwrap();
+        fill_segment_descriptor4(1, 0x3828_0000_0000, 32u64 << 30, None, None, &mut seg0).unwrap();
         assert_eq!(
             u64::from_le_bytes(seg0[0x28..0x30].try_into().unwrap()),
             0x3828_0000_0000
+        );
+        // The local segment: 30 GiB cap without a measured size, the measured size with one.
+        assert_eq!(
+            u64::from_le_bytes(seg0[0x10..0x18].try_into().unwrap()),
+            30u64 << 30
+        );
+        fill_segment_descriptor4(
+            1,
+            0x3828_0000_0000,
+            32u64 << 30,
+            None,
+            Some(0x7_ecc0_0000),
+            &mut seg0,
+        )
+        .unwrap();
+        assert_eq!(
+            u64::from_le_bytes(seg0[0x10..0x18].try_into().unwrap()),
+            0x7_ecc0_0000
         );
 
         let mut node_raw = [0u8; 0x4a];
@@ -4907,7 +4940,8 @@ mod tests {
                 let id = u32_at(0x10);
                 assert!((1..=u32_at(0)).contains(&id));
                 let mut desc = [0u8; 0x68];
-                fill_segment_descriptor4(id - 1, 0, 0, None, &mut desc[..stride as usize]).unwrap();
+                fill_segment_descriptor4(id - 1, 0, 0, None, None, &mut desc[..stride as usize])
+                    .unwrap();
                 assert_eq!(
                     u32::from_le_bytes(desc[..4].try_into().unwrap()) & 0x100011,
                     0x100011
@@ -4944,7 +4978,7 @@ mod tests {
             let size = coherent_aperture_bytes(identity, raw);
             assert_eq!(size, Some(expected));
             let mut descriptor = [0xcc; 0x68];
-            fill_segment_descriptor4(0, 0, 0, size, &mut descriptor).unwrap();
+            fill_segment_descriptor4(0, 0, 0, size, None, &mut descriptor).unwrap();
             for i in [0x10, 0x18] {
                 assert_eq!(descriptor[i..i + 8], expected.to_le_bytes());
             }

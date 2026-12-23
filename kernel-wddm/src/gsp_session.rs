@@ -1793,6 +1793,11 @@ impl GspRuntimeSession {
         }
     }
 
+    /// Frame-buffer regions from the last GSP_INIT reply (see `R620StaticConfig::fb_regions`).
+    pub fn fb_regions(&self, out: &mut [nv_win_core::gpu::vram_layout::FbRegion]) -> usize {
+        self.config.fb_regions(out)
+    }
+
     /// 1401b9dad..1401b9e51. External effects apply in stream order and
     /// survive a later bad record. Publish the projection only on success.
     #[inline(never)]

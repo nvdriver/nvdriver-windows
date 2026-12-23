@@ -60,6 +60,22 @@ impl R620StaticConfig {
         info
     }
 
+    /// Frame-buffer regions (instance tags `0x1011` base, `0x1012` inclusive limit, `0x1013`
+    /// reserved bytes, one 0x38-byte slot per instance; `0x10` holds the count). Writes up to
+    /// `out.len()` regions and returns how many were reported (at most 16).
+    pub fn fb_regions(&self, out: &mut [crate::gpu::vram_layout::FbRegion]) -> usize {
+        let count = (rd_u32(&self.data, 0x140) as usize).min(16);
+        for (i, r) in out.iter_mut().enumerate().take(count) {
+            let slot = i * 0x38;
+            *r = crate::gpu::vram_layout::FbRegion {
+                base: rd_u64(&self.data, slot + 0x148),
+                limit: rd_u64(&self.data, slot + 0x150),
+                reserved: rd_u64(&self.data, slot + 0x158),
+            };
+        }
+        count
+    }
+
     /// Walk the complete words reported by the transport. The payload extent
     /// of each record is checked before invoking its first callback. Only
     /// successful completion permits the caller to publish the projection.
@@ -265,5 +281,62 @@ impl R620StaticConfig {
 fn flags(d: &mut [u8], base: usize, offsets: &[usize], value: u64) {
     for (bit, &offset) in offsets.iter().enumerate() {
         d[base + offset] = ((value >> bit) & 1) as u8;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::gpu::vram_layout::{FbRegion, MAX_FB_REGIONS};
+
+    fn words<const N: usize, const B: usize>(w: [u64; N]) -> [u8; B] {
+        let mut out = [0u8; B];
+        for (i, v) in w.iter().enumerate() {
+            out[i * 8..i * 8 + 8].copy_from_slice(&v.to_le_bytes());
+        }
+        out
+    }
+
+    #[test]
+    fn fb_regions_come_from_the_indexed_region_tags() {
+        // Count 3 (tag 0x10), then per instance one array record of three u64 (tags
+        // 0x1011..0x1013): base, inclusive limit, reserved bytes. Values from GSP-RM 620.67.01 on
+        // an RTX 5090.
+        let bytes: [u8; 13 * 8] = words([
+            0x0000_0003_0000_0010,
+            0x0000_0003_2000_1011,
+            0x0,
+            0x7_ecd4_ffff,
+            0x0,
+            0x0000_0003_2001_1011,
+            0x7_ecd5_0000,
+            0x7_efd6_ffff,
+            0x302_0000,
+            0x0000_0003_2002_1011,
+            0x7_efdd_0000,
+            0x7_f5ef_ffff,
+            0x613_0000,
+        ]);
+        let mut cfg = R620StaticConfig::default();
+        cfg.decode(&bytes, |_| {}).unwrap();
+        let mut regions = [FbRegion::default(); MAX_FB_REGIONS];
+        assert_eq!(cfg.fb_regions(&mut regions), 3);
+        assert_eq!(
+            regions[0],
+            FbRegion {
+                base: 0,
+                limit: 0x7_ecd4_ffff,
+                reserved: 0
+            }
+        );
+        assert_eq!(regions[1].reserved, 0x302_0000);
+        assert_eq!(regions[2].base, 0x7_efdd_0000);
+    }
+
+    #[test]
+    fn no_regions_without_the_count() {
+        let cfg = R620StaticConfig::default();
+        let mut regions = [FbRegion::default(); MAX_FB_REGIONS];
+        assert_eq!(cfg.fb_regions(&mut regions), 0);
     }
 }
