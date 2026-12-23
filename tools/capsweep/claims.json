@@ -1,0 +1,949 @@
+{
+ "preamble": "Each row is a capability or unlock statement made in the nvdriver-windows `README.md` or `docs/PARITY_AND_UNLOCKS.md` (read-only inputs; line numbers refer to those files at repository commit 15af8af). The sweep says nothing about nvdriver's behaviour: the right-hand columns only report what the driver measured in this JSON shows for the same capability. Coverage is MEASURED (a sweep test exercises that capability directly), PARTIAL (the sweep measures a narrower thing than the claim; the note says what is missing) or `not covered by the sweep`.",
+ "claims": [
+  {
+   "source": "README.md:21,23,116,128",
+   "claim": "WDDM 3.3 kernel-mode miniport",
+   "coverage": "MEASURED",
+   "keys": [
+    {
+     "id": "wddm.driver_model_version",
+     "path": [
+      "wddm_version"
+     ]
+    },
+    {
+     "id": "wddm.driver_model_version",
+     "path": [
+      "KMT_DRIVERVERSION_raw"
+     ]
+    }
+   ],
+   "note": "WDDM driver-model version the installed driver reports through D3DKMTQueryAdapterInfo(KMTQAITYPE_DRIVERVERSION)."
+  },
+  {
+   "source": "PARITY_AND_UNLOCKS.md:29,40,44,55,59",
+   "claim": "WDDM 2.4 miniport (`0x9006`/`0x2400`), Wave 16 status rows",
+   "coverage": "MEASURED",
+   "keys": [
+    {
+     "id": "wddm.driver_model_version",
+     "path": [
+      "wddm_version"
+     ]
+    }
+   ],
+   "note": "Same measurement as the row above; the two documents state different WDDM versions."
+  },
+  {
+   "source": "README.md:192",
+   "claim": "HAGS (hardware-accelerated GPU scheduling) in the miniport",
+   "coverage": "MEASURED",
+   "keys": [
+    {
+     "id": "wddm.hardware_scheduling_caps",
+     "path": [
+      "HwSchSupported"
+     ]
+    },
+    {
+     "id": "wddm.hardware_scheduling_caps",
+     "path": [
+      "HwSchEnabled"
+     ]
+    }
+   ],
+   "note": "KMTQAITYPE_WDDM_2_7_CAPS bits."
+  },
+  {
+   "source": "PARITY_AND_UNLOCKS.md:44,55",
+   "claim": "`DXGKQAITYPE_ADAPTERPERFDATA` live temperature",
+   "coverage": "MEASURED",
+   "keys": [
+    {
+     "id": "wddm.adapter_perfdata",
+     "path": [
+      "temperature_c"
+     ]
+    },
+    {
+     "id": "wddm.adapter_perfdata",
+     "path": [
+      "NTSTATUS"
+     ]
+    }
+   ],
+   "note": ""
+  },
+  {
+   "source": "README.md:24,102,206; PARITY_AND_UNLOCKS.md:80",
+   "claim": "Vulkan 1.4; live RTX 5090 enumeration (`physical_devices = 1`)",
+   "coverage": "MEASURED",
+   "keys": [
+    {
+     "id": "vulkan.api_version",
+     "path": [
+      "api_version"
+     ]
+    },
+    {
+     "id": "vulkan.physical_device",
+     "path": [
+      "physical_device_count"
+     ]
+    },
+    {
+     "id": "vulkan.physical_device",
+     "path": [
+      "name"
+     ]
+    },
+    {
+     "id": "vulkan.create_device",
+     "path": [
+      "vkCreateDevice"
+     ]
+    },
+    {
+     "id": "vulkan.device_extensions",
+     "path": [
+      "count"
+     ]
+    },
+    {
+     "id": "vulkan.compute_smoke",
+     "path": []
+    }
+   ],
+   "note": "physical_device_count is the loader's total (all vendors); see all_devices in the JSON."
+  },
+  {
+   "source": "PARITY_AND_UNLOCKS.md:29,43,60",
+   "claim": "Vulkan `nvoglv64.dll` ICD init",
+   "coverage": "MEASURED",
+   "keys": [
+    {
+     "id": "vulkan.driver_properties",
+     "path": [
+      "driver_name"
+     ]
+    },
+    {
+     "id": "vulkan.driver_properties",
+     "path": [
+      "driver_info"
+     ]
+    }
+   ],
+   "note": "The sweep records the ICD's VkPhysicalDeviceDriverProperties; it does not record the ICD DLL file name."
+  },
+  {
+   "source": "README.md:24,102,206; PARITY_AND_UNLOCKS.md:80",
+   "claim": "OpenGL 4.6 (WGL probe)",
+   "coverage": "MEASURED",
+   "keys": [
+    {
+     "id": "opengl.context",
+     "path": [
+      "GL_VERSION"
+     ]
+    },
+    {
+     "id": "opengl.context",
+     "path": [
+      "GL_RENDERER"
+     ]
+    },
+    {
+     "id": "opengl.core_profile_context",
+     "path": [
+      "core_version_requested"
+     ]
+    },
+    {
+     "id": "opengl.fbo_smoke",
+     "path": []
+    }
+   ],
+   "note": ""
+  },
+  {
+   "source": "README.md:24,34-48,130,178; PARITY_AND_UNLOCKS.md:80",
+   "claim": "D3D12 3D graphics / D3D12 games (Cyberpunk 2077, Black Myth: Wukong, Togges) and their FPS figures",
+   "coverage": "PARTIAL",
+   "keys": [
+    {
+     "id": "d3d12.create_device",
+     "path": [
+      "created_at_feature_level"
+     ]
+    },
+    {
+     "id": "d3d12.max_feature_level",
+     "path": [
+      "max_feature_level"
+     ]
+    },
+    {
+     "id": "d3d12.shader_model",
+     "path": [
+      "highest_shader_model"
+     ]
+    },
+    {
+     "id": "d3d12.dxr_tier",
+     "path": [
+      "meaning"
+     ]
+    },
+    {
+     "id": "d3d12.mesh_shader_tier",
+     "path": [
+      "meaning"
+     ]
+    },
+    {
+     "id": "d3d12.vrs_tier",
+     "path": [
+      "meaning"
+     ]
+    },
+    {
+     "id": "d3d12.sampler_feedback_tier",
+     "path": [
+      "meaning"
+     ]
+    },
+    {
+     "id": "d3d12.enhanced_barriers",
+     "path": [
+      "value"
+     ]
+    },
+    {
+     "id": "d3d12.gpu_upload_heaps",
+     "path": [
+      "value"
+     ]
+    },
+    {
+     "id": "d3d12.tiled_resources_tier",
+     "path": [
+      "value"
+     ]
+    },
+    {
+     "id": "d3d12.compute_smoke",
+     "path": []
+    }
+   ],
+   "note": "The sweep measures device creation, feature tiers and a compute dispatch. It runs no game, renders no rasterised frame and measures no FPS; game and benchmark figures are not covered."
+  },
+  {
+   "source": "README.md:24,130; PARITY_AND_UNLOCKS.md:80",
+   "claim": "D3D11 compute + 3D graphics / D3D11 games (Untitled Goose Game, Wobbly Life)",
+   "coverage": "PARTIAL",
+   "keys": [
+    {
+     "id": "d3d11.create_device",
+     "path": [
+      "feature_level"
+     ]
+    },
+    {
+     "id": "d3d11.compute_smoke",
+     "path": []
+    }
+   ],
+   "note": "Device creation and a compute shader only; no D3D11 rasterisation and no game."
+  },
+  {
+   "source": "PARITY_AND_UNLOCKS.md:60",
+   "claim": "DXGI adapter 'RTX 5090' with `30720 MiB`",
+   "coverage": "MEASURED",
+   "keys": [
+    {
+     "id": "dxgi.adapter_desc",
+     "path": [
+      "description"
+     ]
+    },
+    {
+     "id": "dxgi.adapter_desc",
+     "path": [
+      "dedicated_video_memory_mib"
+     ]
+    },
+    {
+     "id": "dxgi.video_memory_info",
+     "path": [
+      "local",
+      "budget_mib"
+     ]
+    },
+    {
+     "id": "dxgi.video_memory_info",
+     "path": [
+      "non_local",
+      "budget_mib"
+     ]
+    }
+   ],
+   "note": ""
+  },
+  {
+   "source": "README.md:24,96,129,206; PARITY_AND_UNLOCKS.md:29,43,58,80",
+   "claim": "CUDA 13.5: `cuInit=0`, compute capability 12.0, 170 SMs, 32,607 MiB, PCI bus 6; context + kernel launch",
+   "coverage": "MEASURED",
+   "keys": [
+    {
+     "id": "cuda.init",
+     "path": [
+      "cuInit"
+     ]
+    },
+    {
+     "id": "cuda.init",
+     "path": [
+      "driver_api_version"
+     ]
+    },
+    {
+     "id": "cuda.device",
+     "path": [
+      "name"
+     ]
+    },
+    {
+     "id": "cuda.device",
+     "path": [
+      "compute_capability"
+     ]
+    },
+    {
+     "id": "cuda.device",
+     "path": [
+      "multiprocessor_count"
+     ]
+    },
+    {
+     "id": "cuda.device",
+     "path": [
+      "total_memory_mib"
+     ]
+    },
+    {
+     "id": "cuda.device",
+     "path": [
+      "pci_bus_id"
+     ]
+    },
+    {
+     "id": "cuda.context",
+     "path": [
+      "cuCtxCreate_v2"
+     ]
+    },
+    {
+     "id": "cuda.ptx_kernel",
+     "path": []
+    }
+   ],
+   "note": "The PCI bus number is a property of the VM topology, not of the driver."
+  },
+  {
+   "source": "README.md:24,96,97; PARITY_AND_UNLOCKS.md:51,58",
+   "claim": "`llama.cpp` tok/s, CUDA Graphs, `strata`, ONNX Runtime CUDA EP + cuDNN 9 results",
+   "keys": [],
+   "note": "No CUDA toolkit, cuDNN, model or llama.cpp is installed by the sweep; only the driver-level CUDA API and one PTX kernel are exercised (previous row)."
+  },
+  {
+   "source": "README.md:24,98,130,206; PARITY_AND_UNLOCKS.md:51,60,80",
+   "claim": "DirectML (ONNX Runtime DirectML EP on D3D12): PASS, `cos_sim = 1.00000000`",
+   "coverage": "MEASURED",
+   "keys": [
+    {
+     "id": "directml.inference",
+     "path": []
+    },
+    {
+     "id": "directml.inference",
+     "path": [
+      "max_abs_err_vs_cpu"
+     ]
+    },
+    {
+     "id": "directml.inference",
+     "path": [
+      "cos_sim_vs_cpu"
+     ]
+    },
+    {
+     "id": "directml.inference",
+     "path": [
+      "avg_ms_over_20_runs"
+     ]
+    },
+    {
+     "id": "directml.runtime",
+     "path": [
+      "onnxruntime_version"
+     ]
+    }
+   ],
+   "note": "A different, much smaller model than the one behind the documents' 31.59 ms / 31.66 ms figures, so the timings are not comparable; only 'an inference runs on the NVIDIA adapter and matches CPU' is the same capability."
+  },
+  {
+   "source": "README.md:99; PARITY_AND_UNLOCKS.md:51,60",
+   "claim": "Inbox Windows ML (`Windows.AI.MachineLearning.dll`) inference",
+   "keys": [],
+   "note": "The sweep has no WinRT Windows.AI.MachineLearning test."
+  },
+  {
+   "source": "README.md:24,100,206",
+   "claim": "Hardware NVDEC H.264 / HEVC / AV1; `nvcuvid.dll` capability probe: `2x NVDEC`, up to `8192x8192`",
+   "coverage": "MEASURED",
+   "keys": [
+    {
+     "id": "nvdec.cuvid_caps",
+     "path": [
+      "num_nvdecs_max"
+     ]
+    },
+    {
+     "id": "nvdec.cuvid_caps",
+     "path": [
+      "caps",
+      "H264_420_8bit"
+     ]
+    },
+    {
+     "id": "nvdec.cuvid_caps",
+     "path": [
+      "caps",
+      "HEVC_420_8bit"
+     ]
+    },
+    {
+     "id": "nvdec.cuvid_caps",
+     "path": [
+      "caps",
+      "AV1_420_8bit"
+     ]
+    },
+    {
+     "id": "nvdec.cuda.h264",
+     "path": []
+    },
+    {
+     "id": "nvdec.cuda.hevc",
+     "path": []
+    },
+    {
+     "id": "nvdec.cuda.av1",
+     "path": []
+    },
+    {
+     "id": "nvdec.d3d11va.h264",
+     "path": []
+    },
+    {
+     "id": "nvdec.d3d11va.hevc",
+     "path": []
+    },
+    {
+     "id": "nvdec.d3d11va.av1",
+     "path": []
+    },
+    {
+     "id": "nvdec.d3d12va.h264",
+     "path": []
+    },
+    {
+     "id": "nvdec.d3d12va.hevc",
+     "path": []
+    },
+    {
+     "id": "nvdec.d3d12va.av1",
+     "path": []
+    },
+    {
+     "id": "video.d3d11_decoder_profiles",
+     "path": [
+      "count"
+     ]
+    },
+    {
+     "id": "video.d3d12_decode_profiles",
+     "path": [
+      "count"
+     ]
+    }
+   ],
+   "note": ""
+  },
+  {
+   "source": "README.md:24,101,118,206; PARITY_AND_UNLOCKS.md:42,74,81",
+   "claim": "Unlimited / unlocked concurrent NVENC sessions (`10 / 10`), no consumer GeForce session cap, `NVENC_SESSIONS_UNLIMITED = 0xFFFF`",
+   "coverage": "MEASURED",
+   "keys": [
+    {
+     "id": "nvenc.session_limit",
+     "path": [
+      "max_concurrent_sessions"
+     ]
+    },
+    {
+     "id": "nvenc.session_limit",
+     "path": [
+      "refused_at_session"
+     ]
+    },
+    {
+     "id": "nvenc.session_limit",
+     "path": [
+      "max_tested"
+     ]
+    },
+    {
+     "id": "nvenc.session_limit",
+     "path": [
+      "limit_hit"
+     ]
+    },
+    {
+     "id": "nvenc.h264",
+     "path": []
+    },
+    {
+     "id": "nvenc.hevc",
+     "path": []
+    },
+    {
+     "id": "nvenc.av1",
+     "path": []
+    },
+    {
+     "id": "nvenc.api_version",
+     "path": [
+      "max_supported_version"
+     ]
+    }
+   ],
+   "note": "Ramp of concurrent 1280x720 H.264 sessions through ffmpeg, ceiling 12. The documents' test used nvEncodeAPI64.dll directly and stopped at 10."
+  },
+  {
+   "source": "PARITY_AND_UNLOCKS.md:74",
+   "claim": "Full encoder telemetry (no brand-based telemetry throttling)",
+   "coverage": "PARTIAL",
+   "keys": [
+    {
+     "id": "nvml.encoder",
+     "path": []
+    },
+    {
+     "id": "nvml.encoder",
+     "path": [
+      "encoder_stats"
+     ]
+    },
+    {
+     "id": "nvenc.session_limit",
+     "path": [
+      "nvidia_smi_at_peak(sessionCount, averageFps, utilization.encoder)"
+     ]
+    }
+   ],
+   "note": "The sweep reads the NVML encoder getters and the nvidia-smi session count while sessions are open; it does not define what 'full' telemetry is."
+  },
+  {
+   "source": "README.md:24,103,120,206; PARITY_AND_UNLOCKS.md:29,43,57,80",
+   "claim": "`nvidia-smi` / `nvidia-smi -q` with `rc = 0` and `0 ERR!`; unrestricted NVML telemetry",
+   "coverage": "MEASURED",
+   "keys": [
+    {
+     "id": "nvidia_smi.summary",
+     "path": [
+      "rc"
+     ]
+    },
+    {
+     "id": "nvidia_smi.summary",
+     "path": [
+      "ERR_cells"
+     ]
+    },
+    {
+     "id": "nvidia_smi.query_full",
+     "path": [
+      "rc"
+     ]
+    },
+    {
+     "id": "nvidia_smi.query_full",
+     "path": [
+      "ERR_cells"
+     ]
+    },
+    {
+     "id": "nvidia_smi.query_full",
+     "path": [
+      "NA_cells"
+     ]
+    },
+    {
+     "id": "nvidia_smi.query_gpu_csv",
+     "path": [
+      "fields_reporting_NA"
+     ]
+    },
+    {
+     "id": "nvml.init",
+     "path": [
+      "nvml_version"
+     ]
+    }
+   ],
+   "note": ""
+  },
+  {
+   "source": "PARITY_AND_UNLOCKS.md:29,57",
+   "claim": "nvidia-smi values: GPU temp, `T.Limit`, power `41-43W / 575W`, `P0`, VRAM `0MiB / 32607MiB`, UUID, part number, GSP firmware version",
+   "coverage": "MEASURED",
+   "keys": [
+    {
+     "id": "nvml.temperature",
+     "path": [
+      "gpu_temp_c"
+     ]
+    },
+    {
+     "id": "nvml.power_draw",
+     "path": [
+      "power_draw_w"
+     ]
+    },
+    {
+     "id": "nvml.power_limits",
+     "path": [
+      "limit_w"
+     ]
+    },
+    {
+     "id": "nvml.power_limits",
+     "path": [
+      "default_limit_w"
+     ]
+    },
+    {
+     "id": "nvml.power_limits",
+     "path": [
+      "min_limit_w"
+     ]
+    },
+    {
+     "id": "nvml.power_limits",
+     "path": [
+      "max_limit_w"
+     ]
+    },
+    {
+     "id": "nvml.pstate",
+     "path": [
+      "performance_state"
+     ]
+    },
+    {
+     "id": "nvml.memory",
+     "path": [
+      "total_mib"
+     ]
+    },
+    {
+     "id": "nvml.memory",
+     "path": [
+      "used_mib"
+     ]
+    },
+    {
+     "id": "nvml.identity",
+     "path": [
+      "uuid"
+     ]
+    },
+    {
+     "id": "nvml.identity",
+     "path": [
+      "board_part_number"
+     ]
+    },
+    {
+     "id": "nvidia_smi.query_full",
+     "path": [
+      "fields",
+      "GSP Firmware Version"
+     ]
+    },
+    {
+     "id": "nvidia_smi.query_full",
+     "path": [
+      "fields",
+      "Temperature / GPU Current T.Limit Temp"
+     ]
+    }
+   ],
+   "note": "Temperature, power draw and memory use are instantaneous readings taken during the sweep."
+  },
+  {
+   "source": "README.md:103; PARITY_AND_UNLOCKS.md:57",
+   "claim": "nvidia-smi Bus-Id; clock fields",
+   "coverage": "MEASURED",
+   "keys": [
+    {
+     "id": "nvml.pci_info",
+     "path": [
+      "bus_id"
+     ]
+    },
+    {
+     "id": "nvml.clocks",
+     "path": [
+      "current_graphics_mhz"
+     ]
+    },
+    {
+     "id": "nvml.clocks",
+     "path": [
+      "current_mem_mhz"
+     ]
+    },
+    {
+     "id": "nvml.clocks",
+     "path": [
+      "max_graphics_mhz"
+     ]
+    },
+    {
+     "id": "nvml.clocks",
+     "path": [
+      "max_mem_mhz"
+     ]
+    },
+    {
+     "id": "nvapi.all_clock_frequencies",
+     "path": [
+      "current_khz"
+     ]
+    }
+   ],
+   "note": "Clock readings are instantaneous. The bus id depends on the VM topology."
+  },
+  {
+   "source": "README.md:128; PARITY_AND_UNLOCKS.md:43",
+   "claim": "NVAPI controls / telemetry, clocks and power",
+   "coverage": "MEASURED",
+   "keys": [
+    {
+     "id": "nvapi.initialize",
+     "path": []
+    },
+    {
+     "id": "nvapi.interface_version",
+     "path": [
+      "interface_version"
+     ]
+    },
+    {
+     "id": "nvapi.full_name",
+     "path": [
+      "full_name"
+     ]
+    },
+    {
+     "id": "nvapi.thermal_settings",
+     "path": []
+    },
+    {
+     "id": "nvapi.all_clock_frequencies",
+     "path": []
+    },
+    {
+     "id": "nvapi.pstates20",
+     "path": []
+    },
+    {
+     "id": "nvapi.power_policies_topology",
+     "path": []
+    }
+   ],
+   "note": "Read-only NVAPI getters only."
+  },
+  {
+   "source": "README.md:119; PARITY_AND_UNLOCKS.md:73",
+   "claim": "VFIO / virtualization restrictions removed (no Error 43 / hypervisor throttling); no vGPU / hypervisor CPUID penalties or GRID timers",
+   "coverage": "PARTIAL",
+   "keys": [
+    {
+     "id": "nvidia_smi.summary",
+     "path": [
+      "rc"
+     ]
+    },
+    {
+     "id": "nvidia_smi.query_full",
+     "path": [
+      "fields",
+      "GPU Virtualization Mode / Virtualization Mode"
+     ]
+    },
+    {
+     "id": "cuda.ptx_kernel",
+     "path": []
+    }
+   ],
+   "note": "The sweep ran inside a VM (a VirtIO display adapter is listed in header.win32_video_controllers) and the measured driver was loaded and working there. There is no dedicated test for hypervisor gating, throttling timers or vGPU licensing."
+  },
+  {
+   "source": "README.md:120; PARITY_AND_UNLOCKS.md:70,71",
+   "claim": "PCIe P2P / BAR1 P2P without brand gating; Resizable BAR1",
+   "keys": [],
+   "note": "No P2P or BAR-size test in the sweep."
+  },
+  {
+   "source": "README.md:120",
+   "claim": "TCC / Datacenter mode",
+   "coverage": "PARTIAL",
+   "keys": [
+    {
+     "id": "cuda.device",
+     "path": [
+      "tcc_driver"
+     ]
+    },
+    {
+     "id": "nvidia_smi.query_full",
+     "path": [
+      "fields",
+      "Driver Model / Current"
+     ]
+    }
+   ],
+   "note": "Only the current driver model is read; switching models is a driver-state change the sweep must not make."
+  },
+  {
+   "source": "PARITY_AND_UNLOCKS.md:42,81",
+   "claim": "Blackwell video engine classes `NVDEC` / `NVENC` / `OFA` / `NVJPG` advertised",
+   "coverage": "PARTIAL",
+   "keys": [
+    {
+     "id": "nvdec.cuvid_caps",
+     "path": []
+    },
+    {
+     "id": "nvenc.h264",
+     "path": []
+    },
+    {
+     "id": "vulkan.ext.nv_optical_flow",
+     "path": []
+    },
+    {
+     "id": "nvdec.cuvid_caps",
+     "path": [
+      "caps",
+      "JPEG_420_8bit"
+     ]
+    }
+   ],
+   "note": "NVDEC and NVENC are exercised. For OFA only the Vulkan VK_NV_optical_flow extension's presence is read, and for JPEG only the cuvid capability answer; RM engine-class lists are not queried."
+  },
+  {
+   "source": "PARITY_AND_UNLOCKS.md:75,76",
+   "claim": "No workstation / perf-mode brand downgrades; opt-in memory / clock tuning",
+   "keys": [],
+   "note": "Tuning needs set-type calls, which the sweep never makes. Related read-only data: `nvapi.pstates20` (editable flags and delta ranges as reported)."
+  },
+  {
+   "source": "README.md:131,179,192; PARITY_AND_UNLOCKS.md:42,59",
+   "claim": "Windows desktop output: VidPn, multi-monitor, DP/HDMI/eDP, HDR, VRR/G-Sync, MPO3, HDCP, DP-AUX/EDID",
+   "coverage": "NOT TESTABLE HERE",
+   "keys": [
+    {
+     "id": "display.hdr_output",
+     "path": []
+    },
+    {
+     "id": "display.vrr_gsync",
+     "path": []
+    },
+    {
+     "id": "display.physical_scanout_mpo",
+     "path": []
+    },
+    {
+     "id": "display.hdcp",
+     "path": []
+    },
+    {
+     "id": "display.multi_monitor",
+     "path": []
+    },
+    {
+     "id": "display.attached_outputs",
+     "path": [
+      "desktop_display_devices"
+     ]
+    }
+   ],
+   "note": "The only desktop display enumerated is on the adapter named in the evidence (a virtual display driver); the sweep has no physical-sink tests."
+  },
+  {
+   "source": "(not claimed in either document)",
+   "claim": "DLSS / NGX, OpenCL, D3D12 video encode, Vulkan ray tracing / video extensions",
+   "coverage": "MEASURED (no claim to compare)",
+   "keys": [
+    {
+     "id": "ngx.d3d12_init",
+     "path": []
+    },
+    {
+     "id": "ngx.dlss_super_resolution",
+     "path": []
+    },
+    {
+     "id": "opencl.device",
+     "path": [
+      "device_version"
+     ]
+    },
+    {
+     "id": "opencl.kernel_smoke",
+     "path": []
+    },
+    {
+     "id": "video.d3d12_encoder_codecs",
+     "path": []
+    },
+    {
+     "id": "vulkan.ext.ray_tracing",
+     "path": []
+    },
+    {
+     "id": "vulkan.ext.video_decode",
+     "path": []
+    },
+    {
+     "id": "vulkan.ext.video_encode",
+     "path": []
+    }
+   ],
+   "note": "Listed so the same rows exist when the sweep is run on another driver."
+  },
+  {
+   "source": "README.md:104,112-114; PARITY_AND_UNLOCKS.md:39",
+   "claim": "Kernel hygiene gate, pure `#![no_std]` Rust, import/stack/SIMD properties of `nvdriver_wddm.sys`",
+   "keys": [],
+   "note": "Build properties of a driver binary, not runtime capabilities; outside the sweep."
+  }
+ ]
+}

@@ -1,0 +1,3079 @@
+{
+ "header": {
+  "tool": "capsweep",
+  "schema": 1,
+  "date_utc": "2026-12-24T01:27:09Z",
+  "driver_version": "20.0.16.2534",
+  "driver_version_nvidia_style": null,
+  "gpu_name": "NVIDIA GeForce RTX 5090 (nvdriver-windows)",
+  "gpu_pnp_device_id": "PCI\\VEN_10DE&DEV_2B85&SUBSYS_176119DA&REV_A1\\4&253C4BB5&0&0015",
+  "win32_video_controllers": [
+   {
+    "Name": "Virtual Display Driver",
+    "DriverVersion": "26.12.3.103",
+    "DriverDate": "/Date(1796256000000)/",
+    "PNPDeviceID": "ROOT\\DISPLAY\\0000",
+    "AdapterCompatibility": "MikeTheTech",
+    "VideoProcessor": null
+   },
+   {
+    "Name": "NVIDIA GeForce RTX 5090 (nvdriver-windows)",
+    "DriverVersion": "20.0.16.2534",
+    "DriverDate": "/Date(1797984000000)/",
+    "PNPDeviceID": "PCI\\VEN_10DE&DEV_2B85&SUBSYS_176119DA&REV_A1\\4&253C4BB5&0&0015",
+    "AdapterCompatibility": "nvdriver-windows (Open Source)",
+    "VideoProcessor": "NVIDIA Discrete GPU (nvdriver-windows)"
+   },
+   {
+    "Name": "Red Hat VirtIO GPU DOD controller",
+    "DriverVersion": "100.103.104.30200",
+    "DriverDate": "/Date(1784678400000)/",
+    "PNPDeviceID": "PCI\\VEN_1AF4&DEV_1050&SUBSYS_11001AF4&REV_01\\3&11583659&0&08",
+    "AdapterCompatibility": "Red Hat, Inc.",
+    "VideoProcessor": "QEMU VIRTIO GPU"
+   }
+  ],
+  "python": "3.14.7",
+  "os_build": "10.0.26300",
+  "groups_requested": [
+   "display",
+   "nvml",
+   "nvapi",
+   "vulkan",
+   "d3d12",
+   "d3d11",
+   "opengl",
+   "opencl",
+   "cuda",
+   "directml",
+   "ngx",
+   "video_decode",
+   "nvenc"
+  ],
+  "group_seconds": {
+   "display": 0.1,
+   "nvml": 2.2,
+   "nvapi": 0.1,
+   "vulkan": 0.2,
+   "d3d12": 0.4,
+   "d3d11": 0.2,
+   "opengl": 0.2,
+   "directml": 1.1,
+   "ngx": 6.2
+  },
+  "summary": {
+   "display": {
+    "PASS": 6,
+    "FAIL": 1,
+    "NOT TESTABLE HERE": 11
+   },
+   "nvml": {
+    "PASS": 20,
+    "FAIL": 3,
+    "NOT TESTABLE HERE": 0
+   },
+   "nvapi": {
+    "PASS": 3,
+    "FAIL": 1,
+    "NOT TESTABLE HERE": 0
+   },
+   "vulkan": {
+    "PASS": 18,
+    "FAIL": 1,
+    "NOT TESTABLE HERE": 0
+   },
+   "d3d12": {
+    "PASS": 16,
+    "FAIL": 0,
+    "NOT TESTABLE HERE": 0
+   },
+   "d3d11": {
+    "PASS": 3,
+    "FAIL": 0,
+    "NOT TESTABLE HERE": 0
+   },
+   "opengl": {
+    "PASS": 3,
+    "FAIL": 1,
+    "NOT TESTABLE HERE": 0
+   },
+   "opencl": {
+    "PASS": 3,
+    "FAIL": 1,
+    "NOT TESTABLE HERE": 0
+   },
+   "cuda": {
+    "PASS": 2,
+    "FAIL": 4,
+    "NOT TESTABLE HERE": 0
+   },
+   "directml": {
+    "PASS": 3,
+    "FAIL": 0,
+    "NOT TESTABLE HERE": 0
+   },
+   "ngx": {
+    "PASS": 3,
+    "FAIL": 5,
+    "NOT TESTABLE HERE": 0
+   },
+   "video_decode": {
+    "PASS": 3,
+    "FAIL": 12,
+    "NOT TESTABLE HERE": 0
+   },
+   "nvenc": {
+    "PASS": 2,
+    "FAIL": 7,
+    "NOT TESTABLE HERE": 0
+   }
+  },
+  "assembled": "Assemble capsweep\nvdriver_2534.json from the partial runs (the full unchanged sweep bugchecks the guest in `cuda`).\nSources: work/nv_safe.json (orchestrator run of display,nvml,nvapi,vulkan,d3d12,d3d11,opengl,directml,ngx),\nwork/crashrun_1713/group_opencl.json + group_cuda.json (first full run, up to the bugcheck),\nwork/group_video_decode_nv.json (a3/nvdec_nocuda.py), work/group_nvenc_nv.json if present."
+ },
+ "capabilities": [
+  {
+   "id": "wddm.open_adapter",
+   "group": "display",
+   "status": "PASS",
+   "evidence": {
+    "D3DKMTOpenAdapterFromLuid": "0x00000000"
+   },
+   "detail": ""
+  },
+  {
+   "id": "wddm.driver_model_version",
+   "group": "display",
+   "status": "PASS",
+   "evidence": {
+    "NTSTATUS": "0x00000000",
+    "KMT_DRIVERVERSION_raw": 2600,
+    "wddm_version": "2.6"
+   },
+   "detail": ""
+  },
+  {
+   "id": "wddm.adapter_type",
+   "group": "display",
+   "status": "PASS",
+   "evidence": {
+    "NTSTATUS": "0x00000000",
+    "raw": "0x0000031B",
+    "flags": {
+     "RenderSupported": 1,
+     "DisplaySupported": 1,
+     "SoftwareDevice": 0,
+     "PostDevice": 1,
+     "HybridDiscrete": 1,
+     "HybridIntegrated": 0,
+     "IndirectDisplayDevice": 0,
+     "Paravirtualized": 0,
+     "ACGSupported": 1,
+     "SupportSetTimingsFromVidPn": 1,
+     "Detachable": 0,
+     "ComputeOnly": 0,
+     "Prototype": 0,
+     "RuntimePowerManagement": 0
+    }
+   },
+   "detail": ""
+  },
+  {
+   "id": "wddm.hardware_scheduling_caps",
+   "group": "display",
+   "status": "FAIL",
+   "evidence": {
+    "NTSTATUS": "0x00000000",
+    "raw": "0x00000000",
+    "HwSchSupported": 0,
+    "HwSchEnabled": 0,
+    "HwSchEnabledByDefault": 0,
+    "IndependentVidPnVSyncControl": 0
+   },
+   "detail": "HwSchSupported = 0"
+  },
+  {
+   "id": "wddm.adapter_perfdata",
+   "group": "display",
+   "status": "PASS",
+   "evidence": {
+    "NTSTATUS": "0x00000000",
+    "PhysicalAdapterIndex": 0,
+    "MemoryFrequency": 0,
+    "MaxMemoryFrequency": 0,
+    "MaxMemoryFrequencyOC": 0,
+    "MemoryBandwidth": 0,
+    "PCIEBandwidth": 0,
+    "FanRPM": 0,
+    "Power": 0,
+    "Temperature": 326,
+    "PowerStateOverride": 0,
+    "temperature_c": 32.6,
+    "power_percent_of_max": 0.0
+   },
+   "detail": ""
+  },
+  {
+   "id": "display.attached_outputs",
+   "group": "display",
+   "status": "PASS",
+   "evidence": {
+    "desktop_display_devices": [
+     {
+      "device": "\\\\.\\DISPLAY2",
+      "adapter_string": "Virtual Display Driver",
+      "monitor_string": "Generic PnP Monitor",
+      "primary": true
+     }
+    ],
+    "dxgi_outputs_by_adapter": [
+     {
+      "adapter": "NVIDIA GeForce RTX 5090 (nvdriver-windows)",
+      "vendor_id": "0x10DE",
+      "outputs": [
+       {
+        "name": "\\\\.\\DISPLAY2",
+        "rect": [
+         0,
+         0,
+         1920,
+         1080
+        ],
+        "attached": true
+       }
+      ]
+     },
+     {
+      "adapter": "NVIDIA GeForce RTX 5090 (nvdriver-windows)",
+      "vendor_id": "0x10DE",
+      "outputs": []
+     },
+     {
+      "adapter": "Microsoft Basic Render Driver",
+      "vendor_id": "0x1414",
+      "outputs": []
+     }
+    ],
+    "nvidia_adapter_dxgi_output_count": 1
+   },
+   "detail": "1 desktop display device(s); DXGI outputs enumerated on the NVIDIA adapter: 1"
+  },
+  {
+   "id": "display.hdr_output",
+   "group": "display",
+   "status": "NOT TESTABLE HERE",
+   "evidence": {
+    "desktop_display_devices": [
+     {
+      "device": "\\\\.\\DISPLAY2",
+      "adapter_string": "Virtual Display Driver",
+      "monitor_string": "Generic PnP Monitor",
+      "primary": true
+     }
+    ],
+    "nvidia_adapter_dxgi_output_count": 1
+   },
+   "detail": "HDR10 / scRGB output (HDR metadata to a sink) needs a physical display sink driven by an NVIDIA output. Desktop displays on this machine as enumerated by EnumDisplayDevices: \\\\.\\DISPLAY2 on adapter 'Virtual Display Driver'. The sweep has no test for this feature and changes no display settings."
+  },
+  {
+   "id": "display.vrr_gsync",
+   "group": "display",
+   "status": "NOT TESTABLE HERE",
+   "evidence": {
+    "desktop_display_devices": [
+     {
+      "device": "\\\\.\\DISPLAY2",
+      "adapter_string": "Virtual Display Driver",
+      "monitor_string": "Generic PnP Monitor",
+      "primary": true
+     }
+    ],
+    "nvidia_adapter_dxgi_output_count": 1
+   },
+   "detail": "VRR / G-SYNC / G-SYNC Compatible needs a physical display sink driven by an NVIDIA output. Desktop displays on this machine as enumerated by EnumDisplayDevices: \\\\.\\DISPLAY2 on adapter 'Virtual Display Driver'. The sweep has no test for this feature and changes no display settings."
+  },
+  {
+   "id": "display.dsc",
+   "group": "display",
+   "status": "NOT TESTABLE HERE",
+   "evidence": {
+    "desktop_display_devices": [
+     {
+      "device": "\\\\.\\DISPLAY2",
+      "adapter_string": "Virtual Display Driver",
+      "monitor_string": "Generic PnP Monitor",
+      "primary": true
+     }
+    ],
+    "nvidia_adapter_dxgi_output_count": 1
+   },
+   "detail": "Display Stream Compression needs a physical display sink driven by an NVIDIA output. Desktop displays on this machine as enumerated by EnumDisplayDevices: \\\\.\\DISPLAY2 on adapter 'Virtual Display Driver'. The sweep has no test for this feature and changes no display settings."
+  },
+  {
+   "id": "display.dp_mst",
+   "group": "display",
+   "status": "NOT TESTABLE HERE",
+   "evidence": {
+    "desktop_display_devices": [
+     {
+      "device": "\\\\.\\DISPLAY2",
+      "adapter_string": "Virtual Display Driver",
+      "monitor_string": "Generic PnP Monitor",
+      "primary": true
+     }
+    ],
+    "nvidia_adapter_dxgi_output_count": 1
+   },
+   "detail": "DisplayPort MST topologies needs a physical display sink driven by an NVIDIA output. Desktop displays on this machine as enumerated by EnumDisplayDevices: \\\\.\\DISPLAY2 on adapter 'Virtual Display Driver'. The sweep has no test for this feature and changes no display settings."
+  },
+  {
+   "id": "display.hdmi21_frl",
+   "group": "display",
+   "status": "NOT TESTABLE HERE",
+   "evidence": {
+    "desktop_display_devices": [
+     {
+      "device": "\\\\.\\DISPLAY2",
+      "adapter_string": "Virtual Display Driver",
+      "monitor_string": "Generic PnP Monitor",
+      "primary": true
+     }
+    ],
+    "nvidia_adapter_dxgi_output_count": 1
+   },
+   "detail": "HDMI 2.1 FRL link training / 4K120, 8K60 modes needs a physical display sink driven by an NVIDIA output. Desktop displays on this machine as enumerated by EnumDisplayDevices: \\\\.\\DISPLAY2 on adapter 'Virtual Display Driver'. The sweep has no test for this feature and changes no display settings."
+  },
+  {
+   "id": "display.physical_scanout_mpo",
+   "group": "display",
+   "status": "NOT TESTABLE HERE",
+   "evidence": {
+    "desktop_display_devices": [
+     {
+      "device": "\\\\.\\DISPLAY2",
+      "adapter_string": "Virtual Display Driver",
+      "monitor_string": "Generic PnP Monitor",
+      "primary": true
+     }
+    ],
+    "nvidia_adapter_dxgi_output_count": 1
+   },
+   "detail": "scanout and multi-plane overlays on a physical NVIDIA head needs a physical display sink driven by an NVIDIA output. Desktop displays on this machine as enumerated by EnumDisplayDevices: \\\\.\\DISPLAY2 on adapter 'Virtual Display Driver'. The sweep has no test for this feature and changes no display settings."
+  },
+  {
+   "id": "display.deep_color_scanout",
+   "group": "display",
+   "status": "NOT TESTABLE HERE",
+   "evidence": {
+    "desktop_display_devices": [
+     {
+      "device": "\\\\.\\DISPLAY2",
+      "adapter_string": "Virtual Display Driver",
+      "monitor_string": "Generic PnP Monitor",
+      "primary": true
+     }
+    ],
+    "nvidia_adapter_dxgi_output_count": 1
+   },
+   "detail": "10-bit / 12-bit per component scanout needs a physical display sink driven by an NVIDIA output. Desktop displays on this machine as enumerated by EnumDisplayDevices: \\\\.\\DISPLAY2 on adapter 'Virtual Display Driver'. The sweep has no test for this feature and changes no display settings."
+  },
+  {
+   "id": "display.hdmi_dp_audio",
+   "group": "display",
+   "status": "NOT TESTABLE HERE",
+   "evidence": {
+    "desktop_display_devices": [
+     {
+      "device": "\\\\.\\DISPLAY2",
+      "adapter_string": "Virtual Display Driver",
+      "monitor_string": "Generic PnP Monitor",
+      "primary": true
+     }
+    ],
+    "nvidia_adapter_dxgi_output_count": 1
+   },
+   "detail": "audio over HDMI / DisplayPort needs a physical display sink driven by an NVIDIA output. Desktop displays on this machine as enumerated by EnumDisplayDevices: \\\\.\\DISPLAY2 on adapter 'Virtual Display Driver'. The sweep has no test for this feature and changes no display settings."
+  },
+  {
+   "id": "display.hdcp",
+   "group": "display",
+   "status": "NOT TESTABLE HERE",
+   "evidence": {
+    "desktop_display_devices": [
+     {
+      "device": "\\\\.\\DISPLAY2",
+      "adapter_string": "Virtual Display Driver",
+      "monitor_string": "Generic PnP Monitor",
+      "primary": true
+     }
+    ],
+    "nvidia_adapter_dxgi_output_count": 1
+   },
+   "detail": "HDCP 1.4 / 2.3 link protection needs a physical display sink driven by an NVIDIA output. Desktop displays on this machine as enumerated by EnumDisplayDevices: \\\\.\\DISPLAY2 on adapter 'Virtual Display Driver'. The sweep has no test for this feature and changes no display settings."
+  },
+  {
+   "id": "display.multi_monitor",
+   "group": "display",
+   "status": "NOT TESTABLE HERE",
+   "evidence": {
+    "desktop_display_devices": [
+     {
+      "device": "\\\\.\\DISPLAY2",
+      "adapter_string": "Virtual Display Driver",
+      "monitor_string": "Generic PnP Monitor",
+      "primary": true
+     }
+    ],
+    "nvidia_adapter_dxgi_output_count": 1
+   },
+   "detail": "multi-monitor modesetting / hot-plug on NVIDIA heads needs a physical display sink driven by an NVIDIA output. Desktop displays on this machine as enumerated by EnumDisplayDevices: \\\\.\\DISPLAY2 on adapter 'Virtual Display Driver'. The sweep has no test for this feature and changes no display settings."
+  },
+  {
+   "id": "display.edid_dpaux",
+   "group": "display",
+   "status": "NOT TESTABLE HERE",
+   "evidence": {
+    "desktop_display_devices": [
+     {
+      "device": "\\\\.\\DISPLAY2",
+      "adapter_string": "Virtual Display Driver",
+      "monitor_string": "Generic PnP Monitor",
+      "primary": true
+     }
+    ],
+    "nvidia_adapter_dxgi_output_count": 1
+   },
+   "detail": "EDID / DP-AUX / DDC reads from a real monitor needs a physical display sink driven by an NVIDIA output. Desktop displays on this machine as enumerated by EnumDisplayDevices: \\\\.\\DISPLAY2 on adapter 'Virtual Display Driver'. The sweep has no test for this feature and changes no display settings."
+  },
+  {
+   "id": "display.__process__",
+   "group": "display",
+   "status": "PASS",
+   "evidence": {
+    "exit_code": 0,
+    "exit_code_hex": "0x00000000",
+    "seconds": 0.1,
+    "records_written": 17,
+    "log_tail": []
+   },
+   "detail": "group subprocess completed"
+  },
+  {
+   "id": "nvidia_smi.summary",
+   "group": "nvml",
+   "status": "PASS",
+   "evidence": {
+    "rc": 0,
+    "ERR_cells": 0,
+    "stdout_head": [
+     "Wed Dec 23 17:27:09 2026       ",
+     "+-----------------------------------------------------------------------------------------+",
+     "| NVIDIA-SMI 621.47                 KMD Version: 621.47        CUDA UMD Version: 13.5     |",
+     "+-----------------------------------------+------------------------+----------------------+",
+     "| GPU  Name                  Driver-Model | Bus-Id          Disp.A | Volatile Uncorr. ECC |",
+     "| Fan  Temp   Perf          Pwr:Usage/Cap |           Memory-Usage | GPU-Util  Compute M. |",
+     "|                                         |                        |               MIG M. |",
+     "|=========================================+========================+======================|",
+     "|   0  NVIDIA GeForce RTX 5090      WDDM  |   00000000:06:00.0 N/A |                  N/A |",
+     "|  0%   32C    P8             12W /  575W |       0MiB /  32607MiB |      0%      Default |",
+     "|                                         |                        |                  N/A |",
+     "+-----------------------------------------+------------------------+----------------------+",
+     "",
+     "+-----------------------------------------------------------------------------------------+"
+    ]
+   },
+   "detail": ""
+  },
+  {
+   "id": "nvidia_smi.query_full",
+   "group": "nvml",
+   "status": "PASS",
+   "evidence": {
+    "rc": 0,
+    "ERR_cells": 0,
+    "NA_cells": 94,
+    "line_count": 265,
+    "fields": {
+     "Timestamp": "Wed Dec 23 17:27:09 2026",
+     "Driver Version": "621.47 [Deprecated; will be removed in CUDA 14.0. Use KMD Version instead]",
+     "CUDA Version": "13.5 [Deprecated; will be removed in CUDA 14.0. Use CUDA UMD Version instead]",
+     "KMD Version": "621.47",
+     "CUDA UMD Version": "13.5",
+     "Attached GPUs": "1",
+     "Product Name": "NVIDIA GeForce RTX 5090",
+     "Product Brand": "GeForce",
+     "Product Architecture": "Blackwell",
+     "Display Mode": "Requested functionality has been deprecated",
+     "Display Attached": "N/A",
+     "Display Active": "N/A",
+     "Persistence Mode": "N/A",
+     "Addressing Mode": "N/A",
+     "MIG Mode / Current": "N/A",
+     "MIG Mode / Pending": "N/A",
+     "Accounting Mode": "N/A",
+     "Accounting Mode Buffer Size": "4000",
+     "Driver Model / Current": "WDDM",
+     "Driver Model / Pending": "WDDM",
+     "Serial Number": "0",
+     "GPU UUID": "GPU-<redacted>",
+     "GPU PDI": "Invalid Argument",
+     "Minor Number": "N/A",
+     "VBIOS Version": "98.02.2E.00.01",
+     "MultiGPU Board": "No",
+     "Board ID": "0x600",
+     "Board Part Number": "N/A",
+     "GPU Part Number": "2B85-300-A1",
+     "FRU Part Number": "N/A",
+     "Platform Info / Chassis Serial Number": "",
+     "Platform Info / Slot Number": "0",
+     "Platform Info / Tray Index": "0",
+     "Platform Info / Host ID": "1",
+     "Platform Info / Peer Type": "Direct Connected",
+     "Platform Info / Module Id": "1",
+     "Platform Info / GPU Fabric GUID": "0x0000000000000000",
+     "Inforom Version / Image Version": "G005.0000.98.01",
+     "Inforom Version / OEM Object": "2.1",
+     "Inforom Version / ECC Object": "N/A",
+     "Inforom Version / Power Management Object": "N/A",
+     "Inforom BBX Object Flush / Latest Timestamp": "N/A",
+     "Inforom BBX Object Flush / Latest Duration": "N/A",
+     "Inforom Time Data / Time Run": "N/A",
+     "GPU Uptime": "Invalid Argument",
+     "GPU Operation Mode / Current": "N/A",
+     "GPU Operation Mode / Pending": "N/A",
+     "GPU C2C Mode": "Disabled",
+     "GPU Virtualization Mode / Virtualization Mode": "Pass-Through",
+     "GPU Virtualization Mode / Host VGPU Mode": "N/A",
+     "GPU Virtualization Mode / vGPU Heterogeneous Mode": "N/A",
+     "GPU Recovery Action": "None",
+     "GSP Firmware Version": "620.67.01",
+     "IBMNPU / Relaxed Ordering Mode": "N/A",
+     "PCI / Bus": "0x06",
+     "PCI / Device": "0x00",
+     "PCI / Domain": "0x0000",
+     "PCI / Device Id": "0x2B8510DE",
+     "PCI / Bus Id": "00000000:06:00.0",
+     "PCI / CXL Device": "No",
+     "PCI / Sub System Id": "0x176119DA",
+     "PCI / GPU Link Info / PCIe Generation / Max": "5",
+     "PCI / GPU Link Info / PCIe Generation / Current": "5",
+     "PCI / GPU Link Info / PCIe Generation / Device Current": "5",
+     "PCI / GPU Link Info / PCIe Generation / Device Max": "5",
+     "PCI / GPU Link Info / PCIe Generation / Host Max": "N/A",
+     "PCI / GPU Link Info / Link Width / Max": "16x",
+     "PCI / GPU Link Info / Link Width / Current": "16x",
+     "PCI / Bridge Chip / Type": "N/A",
+     "PCI / Bridge Chip / Firmware": "N/A",
+     "PCI / Replays Since Reset": "2",
+     "PCI / Replay Number Rollovers": "0",
+     "PCI / Tx Throughput": "305 KB/s",
+     "PCI / Rx Throughput": "273 KB/s",
+     "PCI / Atomic Caps Outbound": "N/A",
+     "PCI / Atomic Caps Inbound": "N/A",
+     "Fan Speed": "0 %",
+     "Performance State": "P8",
+     "Clocks Event Reasons / Idle": "Not Active",
+     "Clocks Event Reasons / Applications Clocks Setting": "Not Active",
+     "Clocks Event Reasons / SW Power Cap": "Not Active",
+     "Clocks Event Reasons / HW Slowdown": "Not Active",
+     "Clocks Event Reasons / HW Thermal Slowdown": "Not Active",
+     "Clocks Event Reasons / HW Power Brake Slowdown": "Not Active",
+     "Clocks Event Reasons / Sync Boost": "Not Active",
+     "Clocks Event Reasons / SW Thermal Slowdown": "Not Active",
+     "Clocks Event Reasons / Display Clock Setting": "Not Active",
+     "Clocks Event Reasons / Board Limit": "Not Active",
+     "Clocks Event Reasons / Reliability": "Active",
+     "Clocks Event Reasons Counters / SW Power Capping": "218980 us",
+     "Clocks Event Reasons Counters / Sync Boost": "0 us",
+     "Clocks Event Reasons Counters / SW Thermal Slowdown": "0 us",
+     "Clocks Event Reasons Counters / HW Thermal Slowdown": "0 us",
+     "Clocks Event Reasons Counters / HW Power Braking": "0 us",
+     "Sparse Operation Mode": "N/A",
+     "FB Memory Usage / Total": "32607 MiB",
+     "FB Memory Usage / Reserved": "420 MiB",
+     "FB Memory Usage / Used": "0 MiB",
+     "FB Memory Usage / Free": "32187 MiB",
+     "BAR1 Memory Usage / Total": "32768 MiB",
+     "BAR1 Memory Usage / Used": "0 MiB",
+     "BAR1 Memory Usage / Free": "32768 MiB",
+     "Conf Compute Protected Memory Usage / Total": "N/A",
+     "Conf Compute Protected Memory Usage / Used": "N/A",
+     "Conf Compute Protected Memory Usage / Free": "N/A",
+     "Compute Mode": "Default",
+     "Utilization / GPU": "0 %",
+     "Utilization / Memory": "1 %",
+     "Utilization / Encoder": "0 %",
+     "Utilization / Decoder": "0 %",
+     "Utilization / JPEG": "0 %",
+     "Utilization / OFA": "0 %",
+     "Encoder Stats / Active Sessions": "0",
+     "Encoder Stats / Average FPS": "0",
+     "Encoder Stats / Average Latency": "0",
+     "FBC Stats / Active Sessions": "0",
+     "FBC Stats / Average FPS": "0",
+     "FBC Stats / Average Latency": "0",
+     "DRAM Encryption Mode / Current": "Disabled",
+     "DRAM Encryption Mode / Pending": "Disabled",
+     "ECC Mode / Current": "N/A",
+     "ECC Mode / Pending": "N/A",
+     "ECC Errors / Volatile / SRAM Correctable": "N/A",
+     "ECC Errors / Volatile / SRAM Uncorrectable Parity": "N/A",
+     "ECC Errors / Volatile / SRAM Uncorrectable SEC-DED": "N/A",
+     "ECC Errors / Volatile / DRAM Correctable": "N/A",
+     "ECC Errors / Volatile / DRAM Uncorrectable": "N/A",
+     "ECC Errors / Aggregate / SRAM Correctable": "N/A",
+     "ECC Errors / Aggregate / SRAM Uncorrectable Parity": "N/A",
+     "ECC Errors / Aggregate / SRAM Uncorrectable SEC-DED": "N/A",
+     "ECC Errors / Aggregate / DRAM Correctable": "N/A",
+     "ECC Errors / Aggregate / DRAM Uncorrectable": "N/A",
+     "ECC Errors / Aggregate / SRAM Threshold Exceeded": "N/A",
+     "ECC Errors / Aggregate Uncorrectable SRAM Sources / SRAM L2": "N/A",
+     "ECC Errors / Aggregate Uncorrectable SRAM Sources / SRAM SM": "N/A",
+     "ECC Errors / Aggregate Uncorrectable SRAM Sources / SRAM Microcontroller": "N/A",
+     "ECC Errors / Aggregate Uncorrectable SRAM Sources / SRAM PCIE": "N/A",
+     "ECC Errors / Aggregate Uncorrectable SRAM Sources / SRAM Other": "N/A",
+     "ECC Errors / Channel Repair Pending": "No",
+     "ECC Errors / TPC Repair Pending": "No",
+     "ECC Errors / Unrepairable Memory": "N/A",
+     "Retired Pages / Single Bit ECC": "N/A",
+     "Retired Pages / Double Bit ECC": "N/A",
+     "Retired Pages / Pending Page Blacklist": "N/A",
+     "Remapped Rows": "N/A",
+     "Remapped Banks": "N/A",
+     "Temperature / GPU Current Temp": "32.60 C",
+     "Temperature / GPU Current Max Temp": "N/A",
+     "Temperature / GPU Current T.Limit Temp": "57 C",
+     "Temperature / GPU Shutdown T.Limit Temp Specification": "-5 C",
+     "Temperature / GPU Slowdown T.Limit Temp Specification": "-2 C",
+     "Temperature / GPU Max Operating T.Limit Temp Specification": "0 C",
+     "Temperature / GPU Target Temperature Specification": "N/A",
+     "Temperature / Memory Current Temp": "N/A",
+     "GPU Power Readings / Average Power Draw": "12.19 W",
+     "GPU Power Readings / Instantaneous Power Draw": "12.41 W",
+     "GPU Power Readings / GPU Ceiling Power Limit / Current Power Limit": "575.00 W",
+     "GPU Power Readings / GPU Ceiling Power Limit / Requested Power Limit": "575.00 W",
+     "GPU Power Readings / GPU Ceiling Power Limit / Default Power Limit": "575.00 W",
+     "GPU Power Readings / GPU Base Power / Current Base Power": "N/A",
+     "GPU Power Readings / GPU Base Power / Requested Base Power": "N/A",
+     "GPU Power Readings / GPU Base Power / Default Base Power": "N/A",
+     "GPU Power Readings / Min Power Limit": "400.00 W",
+     "GPU Power Readings / Max Power Limit": "600.00 W",
+     "GPU Memory Power Readings / Average Power Draw": "N/A",
+     "GPU Memory Power Readings / Instantaneous Power Draw": "N/A",
+     "Module Power Readings / Average Power Draw": "N/A",
+     "Module Power Readings / Instantaneous Power Draw": "N/A",
+     "Module Power Readings / Current Power Limit": "N/A",
+     "Module Power Readings / Requested Power Limit": "N/A",
+     "Module Power Readings / Default Power Limit": "N/A",
+     "Module Power Readings / Min Power Limit": "N/A",
+     "Module Power Readings / Max Power Limit": "N/A",
+     "Power Smoothing": "N/A",
+     "Workload Power Profiles / Requested Profiles": "N/A",
+     "Workload Power Profiles / Enforced Profiles": "N/A",
+     "EDPp Multiplier": "N/A",
+     "Clocks / Graphics": "2407 MHz",
+     "Clocks / SM": "2407 MHz",
+     "Clocks / Memory": "14001 MHz",
+     "Clocks / Video": "1950 MHz",
+     "Applications Clocks / Graphics": "Requested functionality has been deprecated",
+     "Applications Clocks / Memory": "Requested functionality has been deprecated",
+     "Default Applications Clocks / Graphics": "Requested functionality has been deprecated",
+     "Default Applications Clocks / Memory": "Requested functionality has been deprecated",
+     "Deferred Clocks / Memory": "N/A",
+     "Max Clocks / Graphics": "0 MHz",
+     "Max Clocks / SM": "0 MHz",
+     "Max Clocks / Memory": "0 MHz",
+     "Max Clocks / Video": "0 MHz",
+     "Max Customer Boost Clocks / Graphics": "N/A",
+     "Clock Policy / Auto Boost": "N/A",
+     "Clock Policy / Auto Boost Default": "N/A",
+     "DLA Clocks / Engine": "N/A",
+     "DLA Clocks / Max Engine": "N/A",
+     "Fabric / State": "N/A",
+     "Fabric / Status": "N/A",
+     "Fabric / CliqueId": "N/A",
+     "Fabric / ClusterUUID": "N/A",
+     "Fabric / Health / Summary": "N/A",
+     "Fabric / Health / Bandwidth": "N/A",
+     "Fabric / Health / Route Recovery in progress": "N/A",
+     "Fabric / Health / Route Unhealthy": "N/A",
+     "Fabric / Health / Access Timeout Recovery": "N/A",
+     "Fabric / Health / Access Capacity": "N/A",
+     "Fabric / Health / Incorrect Configuration": "N/A",
+     "Fabric / Health / Partition Assigned": "N/A",
+     "Fabric / Health / Global Fabric Manager State": "N/A",
+     "Fabric / Cliques": "N/A",
+     "Processes": "None",
+     "Capabilities / EGM": "N/A"
+    },
+    "fields_NA": [
+     "Accounting Mode",
+     "Addressing Mode",
+     "Board Part Number",
+     "Capabilities / EGM",
+     "Clock Policy / Auto Boost",
+     "Clock Policy / Auto Boost Default",
+     "Conf Compute Protected Memory Usage / Free",
+     "Conf Compute Protected Memory Usage / Total",
+     "Conf Compute Protected Memory Usage / Used",
+     "DLA Clocks / Engine",
+     "DLA Clocks / Max Engine",
+     "Deferred Clocks / Memory",
+     "Display Active",
+     "Display Attached",
+     "ECC Errors / Aggregate / DRAM Correctable",
+     "ECC Errors / Aggregate / DRAM Uncorrectable",
+     "ECC Errors / Aggregate / SRAM Correctable",
+     "ECC Errors / Aggregate / SRAM Threshold Exceeded",
+     "ECC Errors / Aggregate / SRAM Uncorrectable Parity",
+     "ECC Errors / Aggregate / SRAM Uncorrectable SEC-DED",
+     "ECC Errors / Aggregate Uncorrectable SRAM Sources / SRAM L2",
+     "ECC Errors / Aggregate Uncorrectable SRAM Sources / SRAM Microcontroller",
+     "ECC Errors / Aggregate Uncorrectable SRAM Sources / SRAM Other",
+     "ECC Errors / Aggregate Uncorrectable SRAM Sources / SRAM PCIE",
+     "ECC Errors / Aggregate Uncorrectable SRAM Sources / SRAM SM",
+     "ECC Errors / Unrepairable Memory",
+     "ECC Errors / Volatile / DRAM Correctable",
+     "ECC Errors / Volatile / DRAM Uncorrectable",
+     "ECC Errors / Volatile / SRAM Correctable",
+     "ECC Errors / Volatile / SRAM Uncorrectable Parity",
+     "ECC Errors / Volatile / SRAM Uncorrectable SEC-DED",
+     "ECC Mode / Current",
+     "ECC Mode / Pending",
+     "EDPp Multiplier",
+     "FRU Part Number",
+     "Fabric / CliqueId",
+     "Fabric / Cliques",
+     "Fabric / ClusterUUID",
+     "Fabric / Health / Access Capacity",
+     "Fabric / Health / Access Timeout Recovery",
+     "Fabric / Health / Bandwidth",
+     "Fabric / Health / Global Fabric Manager State",
+     "Fabric / Health / Incorrect Configuration",
+     "Fabric / Health / Partition Assigned",
+     "Fabric / Health / Route Recovery in progress",
+     "Fabric / Health / Route Unhealthy",
+     "Fabric / Health / Summary",
+     "Fabric / State",
+     "Fabric / Status",
+     "GPU Memory Power Readings / Average Power Draw",
+     "GPU Memory Power Readings / Instantaneous Power Draw",
+     "GPU Operation Mode / Current",
+     "GPU Operation Mode / Pending",
+     "GPU Power Readings / GPU Base Power / Current Base Power",
+     "GPU Power Readings / GPU Base Power / Default Base Power",
+     "GPU Power Readings / GPU Base Power / Requested Base Power",
+     "GPU Virtualization Mode / Host VGPU Mode",
+     "GPU Virtualization Mode / vGPU Heterogeneous Mode",
+     "IBMNPU / Relaxed Ordering Mode",
+     "Inforom BBX Object Flush / Latest Duration",
+     "Inforom BBX Object Flush / Latest Timestamp",
+     "Inforom Time Data / Time Run",
+     "Inforom Version / ECC Object",
+     "Inforom Version / Power Management Object",
+     "MIG Mode / Current",
+     "MIG Mode / Pending",
+     "Max Customer Boost Clocks / Graphics",
+     "Minor Number",
+     "Module Power Readings / Average Power Draw",
+     "Module Power Readings / Current Power Limit",
+     "Module Power Readings / Default Power Limit",
+     "Module Power Readings / Instantaneous Power Draw",
+     "Module Power Readings / Max Power Limit",
+     "Module Power Readings / Min Power Limit",
+     "Module Power Readings / Requested Power Limit",
+     "PCI / Atomic Caps Inbound",
+     "PCI / Atomic Caps Outbound",
+     "PCI / Bridge Chip / Firmware",
+     "PCI / Bridge Chip / Type",
+     "PCI / GPU Link Info / PCIe Generation / Host Max",
+     "Persistence Mode",
+     "Power Smoothing",
+     "Remapped Banks",
+     "Remapped Rows",
+     "Retired Pages / Double Bit ECC",
+     "Retired Pages / Pending Page Blacklist",
+     "Retired Pages / Single Bit ECC",
+     "Sparse Operation Mode",
+     "Temperature / GPU Current Max Temp",
+     "Temperature / GPU Target Temperature Specification",
+     "Temperature / Memory Current Temp",
+     "Workload Power Profiles / Enforced Profiles",
+     "Workload Power Profiles / Requested Profiles"
+    ]
+   },
+   "detail": ""
+  },
+  {
+   "id": "nvidia_smi.query_gpu_csv",
+   "group": "nvml",
+   "status": "PASS",
+   "evidence": {
+    "fields": {
+     "name": "NVIDIA GeForce RTX 5090",
+     "driver_version": "621.47",
+     "vbios_version": "98.02.2E.00.01",
+     "pci.bus_id": "00000000:06:00.0",
+     "pstate": "P8",
+     "temperature.gpu": "32.60",
+     "fan.speed": "0 %",
+     "power.draw": "12.19 W",
+     "power.limit": "575.00 W",
+     "power.default_limit": "575.00 W",
+     "power.min_limit": "400.00 W",
+     "power.max_limit": "600.00 W",
+     "enforced.power.limit": "575.00 W",
+     "clocks.current.graphics": "2407 MHz",
+     "clocks.current.sm": "2407 MHz",
+     "clocks.current.memory": "14001 MHz",
+     "clocks.current.video": "1950 MHz",
+     "clocks.max.graphics": "0 MHz",
+     "clocks.max.sm": "0 MHz",
+     "clocks.max.memory": "0 MHz",
+     "memory.total": "32607 MiB",
+     "memory.used": "0 MiB",
+     "memory.free": "32187 MiB",
+     "memory.reserved": "420 MiB",
+     "utilization.gpu": "0 %",
+     "utilization.memory": "1 %",
+     "utilization.encoder": "0 %",
+     "utilization.decoder": "0 %",
+     "encoder.stats.sessionCount": "0",
+     "encoder.stats.averageFps": "0",
+     "pcie.link.gen.current": "5",
+     "pcie.link.gen.max": "5",
+     "pcie.link.width.current": "16",
+     "pcie.link.width.max": "16",
+     "display_mode": "[Requested functionality has been deprecated]",
+     "display_active": "[N/A]"
+    },
+    "fields_not_readable": [],
+    "fields_reporting_NA": [
+     "display_active"
+    ]
+   },
+   "detail": ""
+  },
+  {
+   "id": "nvml.init",
+   "group": "nvml",
+   "status": "PASS",
+   "evidence": {
+    "nvmlInit_v2": 0,
+    "nvmlSystemGetDriverVersion": 0,
+    "driver_version": "621.47",
+    "nvmlSystemGetNVMLVersion": 0,
+    "nvml_version": "13.621.47",
+    "nvmlDeviceGetCount_v2": 0,
+    "device_count": 1,
+    "nvmlDeviceGetHandleByIndex_v2": 0
+   },
+   "detail": ""
+  },
+  {
+   "id": "nvml.name",
+   "group": "nvml",
+   "status": "PASS",
+   "evidence": {
+    "name": "NVIDIA GeForce RTX 5090",
+    "return_codes": {
+     "nvmlDeviceGetName": 0
+    }
+   },
+   "detail": ""
+  },
+  {
+   "id": "nvml.identity",
+   "group": "nvml",
+   "status": "PASS",
+   "evidence": {
+    "uuid": "GPU-<redacted>",
+    "vbios_version": "98.02.2E.00.01",
+    "board_part_number": "",
+    "serial": "0",
+    "architecture_enum": 10,
+    "return_codes": {
+     "nvmlDeviceGetUUID": 0,
+     "nvmlDeviceGetVbiosVersion": 0,
+     "nvmlDeviceGetBoardPartNumber": 0,
+     "nvmlDeviceGetSerial": 0,
+     "nvmlDeviceGetArchitecture": 0
+    }
+   },
+   "detail": ""
+  },
+  {
+   "id": "nvml.pci_info",
+   "group": "nvml",
+   "status": "PASS",
+   "evidence": {
+    "bus_id": "00000000:06:00.0",
+    "domain": 0,
+    "bus": 6,
+    "device": 0,
+    "pci_device_id": "0x2B8510DE",
+    "pci_subsystem_id": "0x176119DA",
+    "link_gen_current": 5,
+    "link_gen_max": 5,
+    "link_width_current": 16,
+    "link_width_max": 16,
+    "return_codes": {
+     "nvmlDeviceGetPciInfo_v3": 0,
+     "nvmlDeviceGetCurrPcieLinkGeneration": 0,
+     "nvmlDeviceGetMaxPcieLinkGeneration": 0,
+     "nvmlDeviceGetCurrPcieLinkWidth": 0,
+     "nvmlDeviceGetMaxPcieLinkWidth": 0
+    }
+   },
+   "detail": ""
+  },
+  {
+   "id": "nvml.temperature",
+   "group": "nvml",
+   "status": "PASS",
+   "evidence": {
+    "gpu_temp_c": 32,
+    "return_codes": {
+     "nvmlDeviceGetTemperature": 0
+    }
+   },
+   "detail": ""
+  },
+  {
+   "id": "nvml.temperature_thresholds",
+   "group": "nvml",
+   "status": "PASS",
+   "evidence": {
+    "shutdown_c": 96,
+    "slowdown_c": 93,
+    "gpu_max_c": 90,
+    "return_codes": {
+     "threshold_shutdown": 0,
+     "threshold_slowdown": 0,
+     "threshold_gpu_max": 0
+    }
+   },
+   "detail": ""
+  },
+  {
+   "id": "nvml.temperature_thresholds_memory_acoustic",
+   "group": "nvml",
+   "status": "FAIL",
+   "evidence": {
+    "mem_max_c": null,
+    "acoustic_min_c": null,
+    "acoustic_curr_c": null,
+    "acoustic_max_c": null,
+    "return_codes": {
+     "threshold_mem_max": "3 (Not Supported)",
+     "threshold_acoustic_min": "3 (Not Supported)",
+     "threshold_acoustic_curr": "3 (Not Supported)",
+     "threshold_acoustic_max": "3 (Not Supported)"
+    }
+   },
+   "detail": "non-zero NVML return: threshold_mem_max=3 (Not Supported), threshold_acoustic_min=3 (Not Supported), threshold_acoustic_curr=3 (Not Supported), threshold_acoustic_max=3 (Not Supported)"
+  },
+  {
+   "id": "nvml.power_draw",
+   "group": "nvml",
+   "status": "PASS",
+   "evidence": {
+    "power_draw_mw": 12197,
+    "power_draw_w": 12.2,
+    "return_codes": {
+     "nvmlDeviceGetPowerUsage": 0
+    }
+   },
+   "detail": ""
+  },
+  {
+   "id": "nvml.power_limits",
+   "group": "nvml",
+   "status": "PASS",
+   "evidence": {
+    "limit_mw": 575000,
+    "default_limit_mw": 575000,
+    "enforced_limit_mw": 575000,
+    "min_limit_mw": 400000,
+    "max_limit_mw": 600000,
+    "limit_w": 575.0,
+    "default_limit_w": 575.0,
+    "enforced_limit_w": 575.0,
+    "min_limit_w": 400.0,
+    "max_limit_w": 600.0,
+    "return_codes": {
+     "nvmlDeviceGetPowerManagementLimit": 0,
+     "nvmlDeviceGetPowerManagementDefaultLimit": 0,
+     "nvmlDeviceGetEnforcedPowerLimit": 0,
+     "nvmlDeviceGetPowerManagementLimitConstraints": 0
+    }
+   },
+   "detail": ""
+  },
+  {
+   "id": "nvml.total_energy",
+   "group": "nvml",
+   "status": "PASS",
+   "evidence": {
+    "total_energy_mj": 4767289,
+    "return_codes": {
+     "nvmlDeviceGetTotalEnergyConsumption": 0
+    }
+   },
+   "detail": ""
+  },
+  {
+   "id": "nvml.clocks",
+   "group": "nvml",
+   "status": "PASS",
+   "evidence": {
+    "current_graphics_mhz": 2407,
+    "max_graphics_mhz": 0,
+    "current_sm_mhz": 2407,
+    "max_sm_mhz": 0,
+    "current_mem_mhz": 14001,
+    "max_mem_mhz": 0,
+    "current_video_mhz": 1950,
+    "max_video_mhz": 0,
+    "return_codes": {
+     "nvmlDeviceGetClockInfo(graphics)": 0,
+     "nvmlDeviceGetMaxClockInfo(graphics)": 0,
+     "nvmlDeviceGetClockInfo(sm)": 0,
+     "nvmlDeviceGetMaxClockInfo(sm)": 0,
+     "nvmlDeviceGetClockInfo(mem)": 0,
+     "nvmlDeviceGetMaxClockInfo(mem)": 0,
+     "nvmlDeviceGetClockInfo(video)": 0,
+     "nvmlDeviceGetMaxClockInfo(video)": 0
+    }
+   },
+   "detail": ""
+  },
+  {
+   "id": "nvml.pstate",
+   "group": "nvml",
+   "status": "PASS",
+   "evidence": {
+    "performance_state": "P8",
+    "raw": 8,
+    "return_codes": {
+     "nvmlDeviceGetPerformanceState": 0
+    }
+   },
+   "detail": ""
+  },
+  {
+   "id": "nvml.fan",
+   "group": "nvml",
+   "status": "PASS",
+   "evidence": {
+    "num_fans": 3,
+    "fan_speed_percent": 0,
+    "per_fan": [
+     {
+      "fan": 0,
+      "rc": 0,
+      "percent": 0
+     },
+     {
+      "fan": 1,
+      "rc": 0,
+      "percent": 0
+     },
+     {
+      "fan": 2,
+      "rc": 0,
+      "percent": 0
+     }
+    ],
+    "return_codes": {
+     "nvmlDeviceGetNumFans": 0,
+     "nvmlDeviceGetFanSpeed": 0
+    }
+   },
+   "detail": ""
+  },
+  {
+   "id": "nvml.memory",
+   "group": "nvml",
+   "status": "PASS",
+   "evidence": {
+    "total_mib": 32607,
+    "free_mib": 32187,
+    "used_mib": 420,
+    "v2": {
+     "total_mib": 32607,
+     "reserved_mib": 420,
+     "free_mib": 32187,
+     "used_mib": 0
+    },
+    "return_codes": {
+     "nvmlDeviceGetMemoryInfo": 0,
+     "nvmlDeviceGetMemoryInfo_v2": 0
+    }
+   },
+   "detail": ""
+  },
+  {
+   "id": "nvml.utilization",
+   "group": "nvml",
+   "status": "PASS",
+   "evidence": {
+    "gpu_percent": 0,
+    "memory_percent": 1,
+    "return_codes": {
+     "nvmlDeviceGetUtilizationRates": 0
+    }
+   },
+   "detail": ""
+  },
+  {
+   "id": "nvml.encoder",
+   "group": "nvml",
+   "status": "FAIL",
+   "evidence": {
+    "encoder_utilization_percent": 0,
+    "sampling_period_us": 200000,
+    "encoder_capacity_h264_percent": 100,
+    "encoder_capacity_hevc_percent": 100,
+    "encoder_capacity_av1_percent": 100,
+    "encoder_stats": {
+     "session_count": 0,
+     "average_fps": 0,
+     "average_latency_us": 0
+    },
+    "encoder_sessions_count": 0,
+    "return_codes": {
+     "nvmlDeviceGetEncoderUtilization": 0,
+     "nvmlDeviceGetEncoderStats": 0,
+     "nvmlDeviceGetEncoderSessions": "3 (Not Supported)"
+    }
+   },
+   "detail": "non-zero NVML return: nvmlDeviceGetEncoderSessions=3 (Not Supported)"
+  },
+  {
+   "id": "nvml.decoder",
+   "group": "nvml",
+   "status": "PASS",
+   "evidence": {
+    "decoder_utilization_percent": 0,
+    "sampling_period_us": 200000,
+    "return_codes": {
+     "nvmlDeviceGetDecoderUtilization": 0
+    }
+   },
+   "detail": ""
+  },
+  {
+   "id": "nvml.process_lists",
+   "group": "nvml",
+   "status": "FAIL",
+   "evidence": {
+    "nvmlDeviceGetComputeRunningProcesses_v3_count_reported": 0,
+    "nvmlDeviceGetComputeRunningProcesses_v3_raw_rc": 3,
+    "nvmlDeviceGetGraphicsRunningProcesses_v3_count_reported": 0,
+    "nvmlDeviceGetGraphicsRunningProcesses_v3_raw_rc": 3,
+    "return_codes": {
+     "nvmlDeviceGetComputeRunningProcesses_v3": "3 (Not Supported)",
+     "nvmlDeviceGetGraphicsRunningProcesses_v3": "3 (Not Supported)"
+    }
+   },
+   "detail": "non-zero NVML return: nvmlDeviceGetComputeRunningProcesses_v3=3 (Not Supported), nvmlDeviceGetGraphicsRunningProcesses_v3=3 (Not Supported)"
+  },
+  {
+   "id": "nvml.shutdown",
+   "group": "nvml",
+   "status": "PASS",
+   "evidence": {
+    "nvmlShutdown": 0
+   },
+   "detail": ""
+  },
+  {
+   "id": "nvml.__process__",
+   "group": "nvml",
+   "status": "PASS",
+   "evidence": {
+    "exit_code": 0,
+    "exit_code_hex": "0x00000000",
+    "seconds": 2.2,
+    "records_written": 22,
+    "log_tail": []
+   },
+   "detail": "group subprocess completed"
+  },
+  {
+   "id": "nvapi.initialize",
+   "group": "nvapi",
+   "status": "PASS",
+   "evidence": {
+    "NvAPI_Initialize": "0 (NVAPI_OK)"
+   },
+   "detail": ""
+  },
+  {
+   "id": "nvapi.interface_version",
+   "group": "nvapi",
+   "status": "PASS",
+   "evidence": {
+    "NvAPI_GetInterfaceVersionString": "0 (NVAPI_OK)",
+    "interface_version": "NVidia Complete Version 1.10",
+    "NvAPI_SYS_GetDriverAndBranchVersion": "0 (NVAPI_OK)",
+    "driver_version": 62147,
+    "build_branch": "r621_44"
+   },
+   "detail": ""
+  },
+  {
+   "id": "nvapi.enum_physical_gpus",
+   "group": "nvapi",
+   "status": "FAIL",
+   "evidence": {
+    "NvAPI_EnumPhysicalGPUs": "0 (NVAPI_OK)",
+    "gpu_count": 0
+   },
+   "detail": "NvAPI_EnumPhysicalGPUs = 0 (NVAPI_OK), count 0"
+  },
+  {
+   "id": "nvapi.__process__",
+   "group": "nvapi",
+   "status": "PASS",
+   "evidence": {
+    "exit_code": 0,
+    "exit_code_hex": "0x00000000",
+    "seconds": 0.1,
+    "records_written": 3,
+    "log_tail": []
+   },
+   "detail": "group subprocess completed"
+  },
+  {
+   "id": "vulkan.loader",
+   "group": "vulkan",
+   "status": "PASS",
+   "evidence": {
+    "vkEnumerateInstanceVersion": 0,
+    "instance_api_version": "1.4.357"
+   },
+   "detail": ""
+  },
+  {
+   "id": "vulkan.instance",
+   "group": "vulkan",
+   "status": "PASS",
+   "evidence": {
+    "vkCreateInstance": 0,
+    "requested_api_version": "1.4.0"
+   },
+   "detail": ""
+  },
+  {
+   "id": "vulkan.physical_device",
+   "group": "vulkan",
+   "status": "PASS",
+   "evidence": {
+    "vkEnumeratePhysicalDevices": 0,
+    "physical_device_count": 1,
+    "name": "NVIDIA GeForce RTX 5090",
+    "vendor_id": "0x10DE",
+    "device_id": "0x2B85",
+    "device_type": 2,
+    "api_version": "1.4.357",
+    "driver_version_raw": "0x9B4BC000",
+    "driver_version_nvidia_decoding": "621.47.0.0",
+    "all_devices": [
+     {
+      "name": "NVIDIA GeForce RTX 5090",
+      "vendor_id": "0x10DE",
+      "device_id": "0x2B85",
+      "device_type": 2,
+      "api_version": "1.4.357",
+      "driver_version_raw": "0x9B4BC000",
+      "driver_version_nvidia_decoding": "621.47.0.0"
+     }
+    ]
+   },
+   "detail": ""
+  },
+  {
+   "id": "vulkan.api_version",
+   "group": "vulkan",
+   "status": "PASS",
+   "evidence": {
+    "api_version": "1.4.357",
+    "major": 1,
+    "minor": 4,
+    "patch": 357
+   },
+   "detail": "physical-device apiVersion 1.4.357"
+  },
+  {
+   "id": "vulkan.driver_properties",
+   "group": "vulkan",
+   "status": "PASS",
+   "evidence": {
+    "driver_id": 4,
+    "driver_name": "NVIDIA",
+    "driver_info": "621.47",
+    "conformance_version": "1.4.3.3"
+   },
+   "detail": ""
+  },
+  {
+   "id": "vulkan.device_extensions",
+   "group": "vulkan",
+   "status": "PASS",
+   "evidence": {
+    "vkEnumerateDeviceExtensionProperties": 0,
+    "count": 293,
+    "names": [
+     "VK_AMD_buffer_marker",
+     "VK_EXT_4444_formats",
+     "VK_EXT_attachment_feedback_loop_dynamic_state",
+     "VK_EXT_attachment_feedback_loop_layout",
+     "VK_EXT_blend_operation_advanced",
+     "VK_EXT_border_color_swizzle",
+     "VK_EXT_buffer_device_address",
+     "VK_EXT_calibrated_timestamps",
+     "VK_EXT_color_write_enable",
+     "VK_EXT_conditional_rendering",
+     "VK_EXT_conservative_rasterization",
+     "VK_EXT_cooperative_matrix_maintenance1",
+     "VK_EXT_custom_border_color",
+     "VK_EXT_custom_resolve",
+     "VK_EXT_depth_bias_control",
+     "VK_EXT_depth_clamp_control",
+     "VK_EXT_depth_clamp_zero_one",
+     "VK_EXT_depth_clip_control",
+     "VK_EXT_depth_clip_enable",
+     "VK_EXT_depth_range_unrestricted",
+     "VK_EXT_descriptor_buffer",
+     "VK_EXT_descriptor_heap",
+     "VK_EXT_descriptor_indexing",
+     "VK_EXT_device_address_binding_report",
+     "VK_EXT_device_fault",
+     "VK_EXT_device_generated_commands",
+     "VK_EXT_device_memory_report",
+     "VK_EXT_discard_rectangles",
+     "VK_EXT_dynamic_rendering_unused_attachments",
+     "VK_EXT_extended_dynamic_state",
+     "VK_EXT_extended_dynamic_state2",
+     "VK_EXT_extended_dynamic_state3",
+     "VK_EXT_external_memory_host",
+     "VK_EXT_fragment_shader_interlock",
+     "VK_EXT_full_screen_exclusive",
+     "VK_EXT_graphics_pipeline_library",
+     "VK_EXT_hdr_metadata",
+     "VK_EXT_host_image_copy",
+     "VK_EXT_host_query_reset",
+     "VK_EXT_image_2d_view_of_3d",
+     "VK_EXT_image_robustness",
+     "VK_EXT_image_sliced_view_of_3d",
+     "VK_EXT_image_view_min_lod",
+     "VK_EXT_index_type_uint8",
+     "VK_EXT_inline_uniform_block",
+     "VK_EXT_legacy_vertex_attributes",
+     "VK_EXT_line_rasterization",
+     "VK_EXT_load_store_op_none",
+     "VK_EXT_memory_budget",
+     "VK_EXT_memory_decompression",
+     "VK_EXT_memory_priority",
+     "VK_EXT_mesh_shader",
+     "VK_EXT_multi_draw",
+     "VK_EXT_mutable_descriptor_type",
+     "VK_EXT_nested_command_buffer",
+     "VK_EXT_non_seamless_cube_map",
+     "VK_EXT_opacity_micromap",
+     "VK_EXT_pageable_device_local_memory",
+     "VK_EXT_pci_bus_info",
+     "VK_EXT_pipeline_creation_cache_control",
+     "VK_EXT_pipeline_creation_feedback",
+     "VK_EXT_pipeline_library_group_handles",
+     "VK_EXT_pipeline_robustness",
+     "VK_EXT_post_depth_coverage",
+     "VK_EXT_present_mode_fifo_latest_ready",
+     "VK_EXT_present_timing",
+     "VK_EXT_primitive_restart_index",
+     "VK_EXT_primitive_topology_list_restart",
+     "VK_EXT_primitives_generated_query",
+     "VK_EXT_private_data",
+     "VK_EXT_provoking_vertex",
+     "VK_EXT_queue_family_foreign",
+     "VK_EXT_ray_tracing_invocation_reorder",
+     "VK_EXT_robustness2",
+     "VK_EXT_sample_locations",
+     "VK_EXT_sampler_filter_minmax",
+     "VK_EXT_scalar_block_layout",
+     "VK_EXT_separate_stencil_usage",
+     "VK_EXT_shader_64bit_indexing",
+     "VK_EXT_shader_atomic_float",
+     "VK_EXT_shader_demote_to_helper_invocation",
+     "VK_EXT_shader_float8",
+     "VK_EXT_shader_image_atomic_int64",
+     "VK_EXT_shader_long_vector",
+     "VK_EXT_shader_module_identifier",
+     "VK_EXT_shader_object",
+     "VK_EXT_shader_ocp_microscaling_types",
+     "VK_EXT_shader_replicated_composites",
+     "VK_EXT_shader_split_barrier",
+     "VK_EXT_shader_subgroup_ballot",
+     "VK_EXT_shader_subgroup_partitioned",
+     "VK_EXT_shader_subgroup_vote",
+     "VK_EXT_shader_uniform_buffer_unsized_array",
+     "VK_EXT_shader_viewport_index_layer",
+     "VK_EXT_subgroup_size_control",
+     "VK_EXT_swapchain_maintenance1",
+     "VK_EXT_texel_buffer_alignment",
+     "VK_EXT_tooling_info",
+     "VK_EXT_transform_feedback",
+     "VK_EXT_vertex_attribute_divisor",
+     "VK_EXT_vertex_attribute_robustness",
+     "VK_EXT_vertex_input_dynamic_state",
+     "VK_EXT_ycbcr_2plane_444_formats",
+     "VK_EXT_ycbcr_image_arrays",
+     "VK_EXT_zero_initialize_device_memory",
+     "VK_GOOGLE_hlsl_functionality1",
+     "VK_GOOGLE_user_type",
+     "VK_KHR_16bit_storage",
+     "VK_KHR_8bit_storage",
+     "VK_KHR_acceleration_structure",
+     "VK_KHR_bind_memory2",
+     "VK_KHR_buffer_device_address",
+     "VK_KHR_calibrated_timestamps",
+     "VK_KHR_compute_shader_derivatives",
+     "VK_KHR_cooperative_matrix",
+     "VK_KHR_copy_commands2",
+     "VK_KHR_copy_memory_indirect",
+     "VK_KHR_create_renderpass2",
+     "VK_KHR_dedicated_allocation",
+     "VK_KHR_deferred_host_operations",
+     "VK_KHR_depth_clamp_zero_one",
+     "VK_KHR_depth_stencil_resolve",
+     "VK_KHR_descriptor_update_template",
+     "VK_KHR_device_address_commands",
+     "VK_KHR_device_fault",
+     "VK_KHR_device_group",
+     "VK_KHR_draw_indirect_count",
+     "VK_KHR_driver_properties",
+     "VK_KHR_dynamic_rendering",
+     "VK_KHR_dynamic_rendering_local_read",
+     "VK_KHR_extended_flags",
+     "VK_KHR_external_fence",
+     "VK_KHR_external_fence_win32",
+     "VK_KHR_external_memory",
+     "VK_KHR_external_memory_win32",
+     "VK_KHR_external_semaphore",
+     "VK_KHR_external_semaphore_win32",
+     "VK_KHR_format_feature_flags2",
+     "VK_KHR_fragment_shader_barycentric",
+     "VK_KHR_fragment_shading_rate",
+     "VK_KHR_get_memory_requirements2",
+     "VK_KHR_global_priority",
+     "VK_KHR_image_format_list",
+     "VK_KHR_imageless_framebuffer",
+     "VK_KHR_index_type_uint8",
+     "VK_KHR_internally_synchronized_queues",
+     "VK_KHR_line_rasterization",
+     "VK_KHR_load_store_op_none",
+     "VK_KHR_maintenance1",
+     "VK_KHR_maintenance10",
+     "VK_KHR_maintenance11",
+     "VK_KHR_maintenance2",
+     "VK_KHR_maintenance3",
+     "VK_KHR_maintenance4",
+     "VK_KHR_maintenance5",
+     "VK_KHR_maintenance6",
+     "VK_KHR_maintenance7",
+     "VK_KHR_maintenance8",
+     "VK_KHR_maintenance9",
+     "VK_KHR_map_memory2",
+     "VK_KHR_multiview",
+     "VK_KHR_opacity_micromap",
+     "VK_KHR_pipeline_binary",
+     "VK_KHR_pipeline_executable_properties",
+     "VK_KHR_pipeline_library",
+     "VK_KHR_present_id",
+     "VK_KHR_present_id2",
+     "VK_KHR_present_mode_fifo_latest_ready",
+     "VK_KHR_present_wait",
+     "VK_KHR_present_wait2",
+     "VK_KHR_push_descriptor",
+     "VK_KHR_ray_query",
+     "VK_KHR_ray_tracing_maintenance1",
+     "VK_KHR_ray_tracing_pipeline",
+     "VK_KHR_ray_tracing_position_fetch",
+     "VK_KHR_relaxed_block_layout",
+     "VK_KHR_robustness2",
+     "VK_KHR_sampler_mirror_clamp_to_edge",
+     "VK_KHR_sampler_ycbcr_conversion",
+     "VK_KHR_separate_depth_stencil_layouts",
+     "VK_KHR_shader_abort",
+     "VK_KHR_shader_atomic_int64",
+     "VK_KHR_shader_bfloat16",
+     "VK_KHR_shader_clock",
+     "VK_KHR_shader_constant_data",
+     "VK_KHR_shader_draw_parameters",
+     "VK_KHR_shader_expect_assume",
+     "VK_KHR_shader_float16_int8",
+     "VK_KHR_shader_float_controls",
+     "VK_KHR_shader_float_controls2",
+     "VK_KHR_shader_fma",
+     "VK_KHR_shader_integer_dot_product",
+     "VK_KHR_shader_maximal_reconvergence",
+     "VK_KHR_shader_non_semantic_info",
+     "VK_KHR_shader_quad_control",
+     "VK_KHR_shader_relaxed_extended_instruction",
+     "VK_KHR_shader_subgroup_extended_types",
+     "VK_KHR_shader_subgroup_rotate",
+     "VK_KHR_shader_subgroup_uniform_control_flow",
+     "VK_KHR_shader_terminate_invocation",
+     "VK_KHR_shader_untyped_pointers",
+     "VK_KHR_spirv_1_4",
+     "VK_KHR_storage_buffer_storage_class",
+     "VK_KHR_swapchain",
+     "VK_KHR_swapchain_maintenance1",
+     "VK_KHR_swapchain_mutable_format",
+     "VK_KHR_synchronization2",
+     "VK_KHR_timeline_semaphore",
+     "VK_KHR_unified_image_layouts",
+     "VK_KHR_uniform_buffer_standard_layout",
+     "VK_KHR_variable_pointers",
+     "VK_KHR_vertex_attribute_divisor",
+     "VK_KHR_video_decode_av1",
+     "VK_KHR_video_decode_h264",
+     "VK_KHR_video_decode_h265",
+     "VK_KHR_video_decode_queue",
+     "VK_KHR_video_decode_vp9",
+     "VK_KHR_video_encode_av1",
+     "VK_KHR_video_encode_feedback2",
+     "VK_KHR_video_encode_h264",
+     "VK_KHR_video_encode_h265",
+     "VK_KHR_video_encode_intra_refresh",
+     "VK_KHR_video_encode_quantization_map",
+     "VK_KHR_video_encode_queue",
+     "VK_KHR_video_maintenance1",
+     "VK_KHR_video_maintenance2",
+     "VK_KHR_video_queue",
+     "VK_KHR_vulkan_memory_model",
+     "VK_KHR_win32_keyed_mutex",
+     "VK_KHR_workgroup_memory_explicit_layout",
+     "VK_KHR_zero_initialize_workgroup_memory",
+     "VK_NVX_binary_import",
+     "VK_NVX_image_view_handle",
+     "VK_NVX_multiview_per_view_attributes",
+     "VK_NV_acquire_winrt_display",
+     "VK_NV_clip_space_w_scaling",
+     "VK_NV_cluster_acceleration_structure",
+     "VK_NV_compute_occupancy_priority",
+     "VK_NV_compute_shader_derivatives",
+     "VK_NV_cooperative_matrix",
+     "VK_NV_cooperative_matrix2",
+     "VK_NV_cooperative_matrix_decode_vector",
+     "VK_NV_cooperative_vector",
+     "VK_NV_copy_memory_indirect",
+     "VK_NV_corner_sampled_image",
+     "VK_NV_coverage_reduction_mode",
+     "VK_NV_cuda_kernel_launch",
+     "VK_NV_dedicated_allocation",
+     "VK_NV_dedicated_allocation_image_aliasing",
+     "VK_NV_descriptor_pool_overallocation",
+     "VK_NV_device_diagnostic_checkpoints",
+     "VK_NV_device_diagnostics_config",
+     "VK_NV_device_generated_commands",
+     "VK_NV_device_generated_commands_compute",
+     "VK_NV_disk_cache_utils",
+     "VK_NV_extended_sparse_address_space",
+     "VK_NV_external_compute_queue",
+     "VK_NV_external_memory",
+     "VK_NV_external_memory_win32",
+     "VK_NV_fill_rectangle",
+     "VK_NV_fragment_coverage_to_color",
+     "VK_NV_fragment_shader_barycentric",
+     "VK_NV_fragment_shading_rate_enums",
+     "VK_NV_framebuffer_mixed_samples",
+     "VK_NV_geometry_shader_passthrough",
+     "VK_NV_inherited_viewport_scissor",
+     "VK_NV_internal_handle",
+     "VK_NV_internal_nvpresent",
+     "VK_NV_linear_color_attachment",
+     "VK_NV_low_latency",
+     "VK_NV_low_latency2",
+     "VK_NV_memory_decompression",
+     "VK_NV_mesh_shader",
+     "VK_NV_optical_flow",
+     "VK_NV_partitioned_acceleration_structure",
+     "VK_NV_present_metering",
+     "VK_NV_push_constant_bank",
+     "VK_NV_raw_access_chains",
+     "VK_NV_ray_tracing",
+     "VK_NV_ray_tracing_invocation_reorder",
+     "VK_NV_ray_tracing_linear_swept_spheres",
+     "VK_NV_ray_tracing_motion_blur",
+     "VK_NV_representative_fragment_test",
+     "VK_NV_sample_mask_override_coverage",
+     "VK_NV_scissor_exclusive",
+     "VK_NV_shader_atomic_float16_vector",
+     "VK_NV_shader_image_footprint",
+     "VK_NV_shader_sm_builtins",
+     "VK_NV_shader_subgroup_partitioned",
+     "VK_NV_shading_rate_image",
+     "VK_NV_viewport_array2",
+     "VK_NV_viewport_swizzle",
+     "VK_NV_win32_keyed_mutex"
+    ]
+   },
+   "detail": ""
+  },
+  {
+   "id": "vulkan.ext.swapchain",
+   "group": "vulkan",
+   "status": "PASS",
+   "evidence": {
+    "present": [
+     "VK_KHR_swapchain"
+    ],
+    "missing": []
+   },
+   "detail": ""
+  },
+  {
+   "id": "vulkan.ext.ray_tracing",
+   "group": "vulkan",
+   "status": "PASS",
+   "evidence": {
+    "present": [
+     "VK_KHR_ray_tracing_pipeline",
+     "VK_KHR_acceleration_structure",
+     "VK_KHR_ray_query",
+     "VK_KHR_deferred_host_operations"
+    ],
+    "missing": []
+   },
+   "detail": ""
+  },
+  {
+   "id": "vulkan.ext.mesh_shader",
+   "group": "vulkan",
+   "status": "PASS",
+   "evidence": {
+    "present": [
+     "VK_EXT_mesh_shader"
+    ],
+    "missing": []
+   },
+   "detail": ""
+  },
+  {
+   "id": "vulkan.ext.fragment_shading_rate",
+   "group": "vulkan",
+   "status": "PASS",
+   "evidence": {
+    "present": [
+     "VK_KHR_fragment_shading_rate"
+    ],
+    "missing": []
+   },
+   "detail": ""
+  },
+  {
+   "id": "vulkan.ext.video_decode",
+   "group": "vulkan",
+   "status": "PASS",
+   "evidence": {
+    "present": [
+     "VK_KHR_video_queue",
+     "VK_KHR_video_decode_queue",
+     "VK_KHR_video_decode_h264",
+     "VK_KHR_video_decode_h265",
+     "VK_KHR_video_decode_av1"
+    ],
+    "missing": []
+   },
+   "detail": ""
+  },
+  {
+   "id": "vulkan.ext.video_encode",
+   "group": "vulkan",
+   "status": "PASS",
+   "evidence": {
+    "present": [
+     "VK_KHR_video_queue",
+     "VK_KHR_video_encode_queue",
+     "VK_KHR_video_encode_h264",
+     "VK_KHR_video_encode_h265",
+     "VK_KHR_video_encode_av1"
+    ],
+    "missing": []
+   },
+   "detail": ""
+  },
+  {
+   "id": "vulkan.ext.hdr_metadata",
+   "group": "vulkan",
+   "status": "PASS",
+   "evidence": {
+    "present": [
+     "VK_EXT_hdr_metadata"
+    ],
+    "missing": []
+   },
+   "detail": ""
+  },
+  {
+   "id": "vulkan.ext.external_memory_win32",
+   "group": "vulkan",
+   "status": "PASS",
+   "evidence": {
+    "present": [
+     "VK_KHR_external_memory_win32"
+    ],
+    "missing": []
+   },
+   "detail": ""
+  },
+  {
+   "id": "vulkan.ext.nv_low_latency2",
+   "group": "vulkan",
+   "status": "PASS",
+   "evidence": {
+    "present": [
+     "VK_NV_low_latency2"
+    ],
+    "missing": []
+   },
+   "detail": ""
+  },
+  {
+   "id": "vulkan.ext.nv_optical_flow",
+   "group": "vulkan",
+   "status": "PASS",
+   "evidence": {
+    "present": [
+     "VK_NV_optical_flow"
+    ],
+    "missing": []
+   },
+   "detail": ""
+  },
+  {
+   "id": "vulkan.ext.nv_cuda_kernel_launch",
+   "group": "vulkan",
+   "status": "PASS",
+   "evidence": {
+    "present": [
+     "VK_NV_cuda_kernel_launch"
+    ],
+    "missing": []
+   },
+   "detail": ""
+  },
+  {
+   "id": "vulkan.create_device",
+   "group": "vulkan",
+   "status": "FAIL",
+   "evidence": {
+    "queue_families": [
+     {
+      "flags": "0x000F",
+      "count": 16
+     },
+     {
+      "flags": "0x000E",
+      "count": 8
+     },
+     {
+      "flags": "0x002C",
+      "count": 2
+     },
+     {
+      "flags": "0x004C",
+      "count": 2
+     },
+     {
+      "flags": "0x010C",
+      "count": 1
+     }
+    ],
+    "vkCreateDevice": -3,
+    "queue_family_index": 0
+   },
+   "detail": "vkCreateDevice VkResult -3"
+  },
+  {
+   "id": "vulkan.__process__",
+   "group": "vulkan",
+   "status": "PASS",
+   "evidence": {
+    "exit_code": 0,
+    "exit_code_hex": "0x00000000",
+    "seconds": 0.2,
+    "records_written": 18,
+    "log_tail": []
+   },
+   "detail": "group subprocess completed"
+  },
+  {
+   "id": "dxgi.adapter_desc",
+   "group": "d3d12",
+   "status": "PASS",
+   "evidence": {
+    "all_adapters": [
+     {
+      "description": "NVIDIA GeForce RTX 5090 (nvdriver-windows)",
+      "vendor_id": "0x10DE",
+      "device_id": "0x2B85",
+      "subsys_id": "0x176119DA",
+      "revision": 161,
+      "dedicated_video_memory": 32212254720,
+      "dedicated_system_memory": 0,
+      "shared_system_memory": 8554504192,
+      "dedicated_video_memory_mib": 30720,
+      "shared_system_memory_mib": 8158,
+      "luid": "00000000:00009a18",
+      "flags": 0,
+      "index": 0
+     },
+     {
+      "description": "NVIDIA GeForce RTX 5090 (nvdriver-windows)",
+      "vendor_id": "0x10DE",
+      "device_id": "0x2B85",
+      "subsys_id": "0x176119DA",
+      "revision": 161,
+      "dedicated_video_memory": 32212254720,
+      "dedicated_system_memory": 0,
+      "shared_system_memory": 8554504192,
+      "dedicated_video_memory_mib": 30720,
+      "shared_system_memory_mib": 8158,
+      "luid": "00000000:000128c9",
+      "flags": 0,
+      "index": 1
+     },
+     {
+      "description": "Microsoft Basic Render Driver",
+      "vendor_id": "0x1414",
+      "device_id": "0x008C",
+      "subsys_id": "0x00000000",
+      "revision": 0,
+      "dedicated_video_memory": 0,
+      "dedicated_system_memory": 0,
+      "shared_system_memory": 8554504192,
+      "dedicated_video_memory_mib": 0,
+      "shared_system_memory_mib": 8158,
+      "luid": "00000000:00009b3a",
+      "flags": 2,
+      "index": 2
+     }
+    ],
+    "description": "NVIDIA GeForce RTX 5090 (nvdriver-windows)",
+    "vendor_id": "0x10DE",
+    "device_id": "0x2B85",
+    "subsys_id": "0x176119DA",
+    "revision": 161,
+    "dedicated_video_memory": 32212254720,
+    "dedicated_system_memory": 0,
+    "shared_system_memory": 8554504192,
+    "dedicated_video_memory_mib": 30720,
+    "shared_system_memory_mib": 8158,
+    "luid": "00000000:00009a18",
+    "flags": 0,
+    "dxgi_adapter_index": 0
+   },
+   "detail": ""
+  },
+  {
+   "id": "dxgi.video_memory_info",
+   "group": "d3d12",
+   "status": "PASS",
+   "evidence": {
+    "QueryInterface_IDXGIAdapter3": "0x00000000",
+    "local": {
+     "hr": "0x00000000",
+     "budget": 31406948352,
+     "budget_mib": 29952,
+     "current_usage": 0,
+     "available_for_reservation": 15837691904,
+     "current_reservation": 0
+    },
+    "non_local": {
+     "hr": "0x00000000",
+     "budget": 7858343527,
+     "budget_mib": 7494,
+     "current_usage": 0,
+     "available_for_reservation": 4063389491,
+     "current_reservation": 0
+    }
+   },
+   "detail": ""
+  },
+  {
+   "id": "d3d12.create_device",
+   "group": "d3d12",
+   "status": "PASS",
+   "evidence": {
+    "created_at_feature_level": "12_2",
+    "D3D12CreateDevice_hr_by_min_feature_level": {
+     "12_2": "0x00000000",
+     "12_1": "0x00000000",
+     "12_0": "0x00000000",
+     "11_1": "0x00000000",
+     "11_0": "0x00000000"
+    }
+   },
+   "detail": ""
+  },
+  {
+   "id": "d3d12.max_feature_level",
+   "group": "d3d12",
+   "status": "PASS",
+   "evidence": {
+    "hr": "0x00000000",
+    "max_feature_level": "12_2",
+    "max_feature_level_raw": "0xC200"
+   },
+   "detail": ""
+  },
+  {
+   "id": "d3d12.shader_model",
+   "group": "d3d12",
+   "status": "PASS",
+   "evidence": {
+    "requests": {
+     "6.9": "0x00000000"
+    },
+    "highest_shader_model": "6.8",
+    "raw": "0x68"
+   },
+   "detail": ""
+  },
+  {
+   "id": "d3d12.options",
+   "group": "d3d12",
+   "status": "PASS",
+   "evidence": {
+    "hr": "0x00000000",
+    "DoublePrecisionFloatShaderOps": 1,
+    "OutputMergerLogicOp": 1,
+    "MinPrecisionSupport": 2,
+    "TiledResourcesTier": 4,
+    "ResourceBindingTier": 3,
+    "PSSpecifiedStencilRefSupported": 0,
+    "TypedUAVLoadAdditionalFormats": 1,
+    "ROVsSupported": 1,
+    "ConservativeRasterizationTier": 3,
+    "MaxGPUVirtualAddressBitsPerResource": 40,
+    "StandardSwizzle64KBSupported": 0,
+    "CrossNodeSharingTier": 0,
+    "CrossAdapterRowMajorTextureSupported": 0,
+    "VPAndRTArrayIndexFromAnyShaderFeedingRasterizerSupportedWithoutGSEmulation": 1,
+    "ResourceHeapTier": 2
+   },
+   "detail": ""
+  },
+  {
+   "id": "d3d12.tiled_resources_tier",
+   "group": "d3d12",
+   "status": "PASS",
+   "evidence": {
+    "value": 4,
+    "resource_binding_tier": 3,
+    "resource_heap_tier": 2,
+    "conservative_rasterization_tier": 3
+   },
+   "detail": ""
+  },
+  {
+   "id": "d3d12.dxr_tier",
+   "group": "d3d12",
+   "status": "PASS",
+   "evidence": {
+    "feature_id": 27,
+    "hr": "0x00000000",
+    "SRGBTiledResourceTier3": 1,
+    "RenderPassesTier": 0,
+    "RaytracingTier": 12,
+    "value": 12,
+    "meaning": "TIER_1_2"
+   },
+   "detail": "RaytracingTier = 12 (TIER_1_2)"
+  },
+  {
+   "id": "d3d12.vrs_tier",
+   "group": "d3d12",
+   "status": "PASS",
+   "evidence": {
+    "feature_id": 30,
+    "hr": "0x00000000",
+    "AdditionalShadingRatesSupported": 1,
+    "PerPrimitiveShadingRateSupportedWithViewportIndexing": 1,
+    "VariableShadingRateTier": 2,
+    "ShadingRateImageTileSize": 16,
+    "BackgroundProcessingSupported": 1,
+    "value": 2,
+    "meaning": "TIER_2"
+   },
+   "detail": "VariableShadingRateTier = 2 (TIER_2)"
+  },
+  {
+   "id": "d3d12.mesh_shader_tier",
+   "group": "d3d12",
+   "status": "PASS",
+   "evidence": {
+    "feature_id": 32,
+    "hr": "0x00000000",
+    "MeshShaderTier": 10,
+    "SamplerFeedbackTier": 90,
+    "value": 10,
+    "meaning": "TIER_1"
+   },
+   "detail": "MeshShaderTier = 10 (TIER_1)"
+  },
+  {
+   "id": "d3d12.sampler_feedback_tier",
+   "group": "d3d12",
+   "status": "PASS",
+   "evidence": {
+    "feature_id": 32,
+    "hr": "0x00000000",
+    "MeshShaderTier": 10,
+    "SamplerFeedbackTier": 90,
+    "value": 90,
+    "meaning": "TIER_0_9"
+   },
+   "detail": "SamplerFeedbackTier = 90 (TIER_0_9)"
+  },
+  {
+   "id": "d3d12.enhanced_barriers",
+   "group": "d3d12",
+   "status": "PASS",
+   "evidence": {
+    "feature_id": 41,
+    "hr": "0x00000000",
+    "MSPrimitivesPipelineStatisticIncludesCulledPrimitives": 1,
+    "EnhancedBarriersSupported": 1,
+    "RelaxedFormatCastingSupported": 1,
+    "value": 1,
+    "meaning": "supported"
+   },
+   "detail": "EnhancedBarriersSupported = 1 (supported)"
+  },
+  {
+   "id": "d3d12.gpu_upload_heaps",
+   "group": "d3d12",
+   "status": "PASS",
+   "evidence": {
+    "feature_id": 45,
+    "hr": "0x00000000",
+    "DynamicDepthBiasSupported": 1,
+    "GPUUploadHeapSupported": 1,
+    "value": 1,
+    "meaning": "supported"
+   },
+   "detail": "GPUUploadHeapSupported = 1 (supported)"
+  },
+  {
+   "id": "d3d12.work_graphs_tier",
+   "group": "d3d12",
+   "status": "PASS",
+   "evidence": {
+    "feature_id": 53,
+    "hr": "0x00000000",
+    "WorkGraphsTier": 10,
+    "ExecuteIndirectTier": 11,
+    "SampleCmpGradientAndBiasSupported": 1,
+    "ExtendedCommandInfoSupported": 1,
+    "value": 10,
+    "meaning": "TIER_1_0"
+   },
+   "detail": "WorkGraphsTier = 10 (TIER_1_0)"
+  },
+  {
+   "id": "d3d12.compute_smoke",
+   "group": "d3d12",
+   "status": "PASS",
+   "evidence": {
+    "fence_wait": 0,
+    "GetDeviceRemovedReason": "0x00000000",
+    "elements": 1024,
+    "mismatches": 0,
+    "first_values": [
+     7,
+     10,
+     13,
+     16,
+     19,
+     22
+    ]
+   },
+   "detail": "cs_5_0 compute shader wrote 1024 uints to a UAV buffer, readback identical"
+  },
+  {
+   "id": "d3d12.__process__",
+   "group": "d3d12",
+   "status": "PASS",
+   "evidence": {
+    "exit_code": 0,
+    "exit_code_hex": "0x00000000",
+    "seconds": 0.4,
+    "records_written": 15,
+    "log_tail": []
+   },
+   "detail": "group subprocess completed"
+  },
+  {
+   "id": "d3d11.create_device",
+   "group": "d3d11",
+   "status": "PASS",
+   "evidence": {
+    "adapter": "NVIDIA GeForce RTX 5090 (nvdriver-windows)",
+    "feature_level": "12_1",
+    "feature_level_raw": "0xC100",
+    "attempts": [
+     {
+      "requested": [
+       "12_1",
+       "12_0",
+       "11_1",
+       "11_0"
+      ],
+      "hr": "0x00000000",
+      "feature_level": "12_1"
+     }
+    ]
+   },
+   "detail": ""
+  },
+  {
+   "id": "d3d11.compute_smoke",
+   "group": "d3d11",
+   "status": "PASS",
+   "evidence": {
+    "GetDeviceRemovedReason": "0x00000000",
+    "elements": 1024,
+    "mismatches": 0,
+    "first_values": [
+     7,
+     10,
+     13,
+     16,
+     19,
+     22
+    ]
+   },
+   "detail": "cs_5_0 compute shader wrote 1024 uints, staging readback identical"
+  },
+  {
+   "id": "d3d11.__process__",
+   "group": "d3d11",
+   "status": "PASS",
+   "evidence": {
+    "exit_code": 0,
+    "exit_code_hex": "0x00000000",
+    "seconds": 0.2,
+    "records_written": 2,
+    "log_tail": []
+   },
+   "detail": "group subprocess completed"
+  },
+  {
+   "id": "opengl.context",
+   "group": "opengl",
+   "status": "PASS",
+   "evidence": {
+    "RegisterClassW": 49709,
+    "CreateWindowExW": true,
+    "ChoosePixelFormat": 11,
+    "GL_VENDOR": "NVIDIA Corporation",
+    "GL_RENDERER": "NVIDIA GeForce RTX 5090/PCIe/SSE2",
+    "GL_VERSION": "4.6.0 NVIDIA 621.47",
+    "GL_SHADING_LANGUAGE_VERSION": "4.60 NVIDIA"
+   },
+   "detail": "4.6.0 NVIDIA 621.47 / NVIDIA GeForce RTX 5090/PCIe/SSE2"
+  },
+  {
+   "id": "opengl.core_profile_context",
+   "group": "opengl",
+   "status": "PASS",
+   "evidence": {
+    "core_version_requested": "4.6",
+    "GL_VERSION": "4.6.0 NVIDIA 621.47",
+    "GL_RENDERER": "NVIDIA GeForce RTX 5090/PCIe/SSE2",
+    "GL_NUM_EXTENSIONS": 404,
+    "GL_MAJOR_VERSION": 4,
+    "GL_MINOR_VERSION": 6,
+    "attempts": {
+     "4.6": true
+    }
+   },
+   "detail": ""
+  },
+  {
+   "id": "opengl.fbo_smoke",
+   "group": "opengl",
+   "status": "FAIL",
+   "evidence": {
+    "framebuffer_status": "0x8CDD",
+    "traceback_tail": [
+     "Traceback (most recent call last):\n",
+     "  File \"C:\\Temp\\stockwork\\capsweep\\helpers\\g_opengl.py\", line 133, in <module>\n    raise RuntimeError(\"framebuffer incomplete %s\" % hx(st, 16))\n",
+     "RuntimeError: framebuffer incomplete 0x8CDD\n"
+    ]
+   },
+   "detail": "exception: RuntimeError: framebuffer incomplete 0x8CDD"
+  },
+  {
+   "id": "opengl.__process__",
+   "group": "opengl",
+   "status": "PASS",
+   "evidence": {
+    "exit_code": 0,
+    "exit_code_hex": "0x00000000",
+    "seconds": 0.2,
+    "records_written": 3,
+    "log_tail": []
+   },
+   "detail": "group subprocess completed"
+  },
+  {
+   "id": "opencl.platforms",
+   "group": "opencl",
+   "status": "PASS",
+   "evidence": {
+    "clGetPlatformIDs": 0,
+    "platform_count": 1,
+    "nvidia_platform_name": "NVIDIA CUDA",
+    "nvidia_platform_vendor": "NVIDIA Corporation",
+    "nvidia_platform_version": "OpenCL 3.0 CUDA 13.5.78",
+    "platforms": [
+     {
+      "name": "NVIDIA CUDA",
+      "vendor": "NVIDIA Corporation",
+      "version": "OpenCL 3.0 CUDA 13.5.78"
+     }
+    ]
+   },
+   "detail": ""
+  },
+  {
+   "id": "opencl.device",
+   "group": "opencl",
+   "status": "PASS",
+   "evidence": {
+    "clGetDeviceIDs": 0,
+    "gpu_device_count": 1,
+    "name": "NVIDIA GeForce RTX 5090",
+    "vendor": "NVIDIA Corporation",
+    "driver_version": "621.47",
+    "device_version": "OpenCL 3.0 CUDA",
+    "opencl_c_version": "OpenCL C 1.2 ",
+    "global_mem_size": 34190917632,
+    "max_compute_units": 170,
+    "extension_count": 26,
+    "extensions": [
+     "cl_khr_3d_image_writes",
+     "cl_khr_byte_addressable_store",
+     "cl_khr_d3d10_sharing",
+     "cl_khr_device_uuid",
+     "cl_khr_external_memory",
+     "cl_khr_external_memory_win32",
+     "cl_khr_external_semaphore",
+     "cl_khr_external_semaphore_win32",
+     "cl_khr_fp64",
+     "cl_khr_gl_sharing",
+     "cl_khr_global_int32_base_atomics",
+     "cl_khr_global_int32_extended_atomics",
+     "cl_khr_icd",
+     "cl_khr_int64_base_atomics",
+     "cl_khr_int64_extended_atomics",
+     "cl_khr_local_int32_base_atomics",
+     "cl_khr_local_int32_extended_atomics",
+     "cl_khr_pci_bus_info",
+     "cl_khr_semaphore",
+     "cl_nv_compiler_options",
+     "cl_nv_copy_opts",
+     "cl_nv_create_buffer",
+     "cl_nv_d3d10_sharing",
+     "cl_nv_d3d11_sharing",
+     "cl_nv_device_attribute_query",
+     "cl_nv_pragma_unroll"
+    ]
+   },
+   "detail": ""
+  },
+  {
+   "id": "opencl.kernel_smoke",
+   "group": "opencl",
+   "status": "FAIL",
+   "evidence": {
+    "traceback_tail": [
+     "Traceback (most recent call last):\n",
+     "  File \"C:\\Temp\\stockwork\\capsweep\\helpers\\g_opencl.py\", line 80, in <module>\n    ctx = cl.clCreateContext(None, 1, devs, None, None, C.byref(err))\n",
+     "OSError: exception: access violation reading 0x0000000000000070\n"
+    ]
+   },
+   "detail": "exception: OSError: exception: access violation reading 0x0000000000000070"
+  },
+  {
+   "id": "opencl.__process__",
+   "group": "opencl",
+   "status": "PASS",
+   "evidence": {
+    "exit_code": 0,
+    "exit_code_hex": "0x00000000",
+    "seconds": 40.9,
+    "records_written": 3,
+    "log_tail": []
+   },
+   "detail": "group subprocess completed (first full run 17:13; exit code not kept, 3 PASS 1 FAIL printed by the orchestrator; 40.9 s against 0.2 s on stock)"
+  },
+  {
+   "id": "cuda.init",
+   "group": "cuda",
+   "status": "PASS",
+   "evidence": {
+    "cuInit": 0,
+    "cuDriverGetVersion": 0,
+    "driver_api_version_raw": 13050,
+    "driver_api_version": "13.5"
+   },
+   "detail": ""
+  },
+  {
+   "id": "cuda.device",
+   "group": "cuda",
+   "status": "PASS",
+   "evidence": {
+    "cuDeviceGetCount": 0,
+    "device_count": 1,
+    "cuDeviceGet": 0,
+    "cuDeviceGetName": 0,
+    "name": "NVIDIA GeForce RTX 5090",
+    "cuDeviceTotalMem_v2": 0,
+    "total_memory": 34190917632,
+    "total_memory_mib": 32607,
+    "compute_capability_major": 12,
+    "compute_capability_minor": 0,
+    "multiprocessor_count": 170,
+    "max_threads_per_block": 1024,
+    "clock_rate_khz": 0,
+    "pci_bus_id": 6,
+    "pci_device_id": 0,
+    "pci_domain_id": 0,
+    "unified_addressing": 1,
+    "tcc_driver": 0,
+    "global_memory_bus_width": 512,
+    "memory_clock_rate_khz": 0,
+    "compute_capability": "12.0"
+   },
+   "detail": ""
+  },
+  {
+   "id": "cuda.context",
+   "group": "cuda",
+   "status": "FAIL",
+   "evidence": {
+    "HwHung": "node 0 context of the CUDA process, fence 0x3e5 submitted / 0x3e4 done",
+    "USERD": "GP_GET 0, GP_PUT 3 (channel never fetched)",
+    "reset": "RstEngine -> RstTimeout -> RstTmoWhy 2 (GSP owner lock busy) -> DxgkDdiResetFromTimeout returns C0000001 -> dxgkrnl TdrBugcheckOnTimeout",
+    "bugcheck": "0x116",
+    "runs": 2
+   },
+   "detail": "guest bugcheck 0x116 VIDEO_TDR_FAILURE (nvdriver_wddm.sys) during cuCtxCreate_v2; reproduced 2 of 2 (2026-12-23 17:14 and 17:21 local, minidumps 122326-7078-01.dmp and 122326-6187-01.dmp)"
+  },
+  {
+   "id": "cuda.ptx_kernel",
+   "group": "cuda",
+   "status": "FAIL",
+   "evidence": {},
+   "detail": "not reached: the guest bugchecked in the first context test (see the first FAIL record of this group)"
+  },
+  {
+   "id": "cuda.context_destroy",
+   "group": "cuda",
+   "status": "FAIL",
+   "evidence": {},
+   "detail": "not reached: the guest bugchecked in the first context test (see the first FAIL record of this group)"
+  },
+  {
+   "id": "cuda.__process__",
+   "group": "cuda",
+   "status": "FAIL",
+   "evidence": {
+    "exit_code": null,
+    "exit_code_hex": null,
+    "seconds": null,
+    "records_written": 2,
+    "log_tail": [],
+    "guest_bugcheck": "0x116"
+   },
+   "detail": "group subprocess did not finish: guest bugcheck 0x116 VIDEO_TDR_FAILURE (nvdriver_wddm.sys) during cuCtxCreate_v2; reproduced 2 of 2 (2026-12-23 17:14 and 17:21 local, minidumps 122326-7078-01.dmp and 122326-6187-01.dmp)"
+  },
+  {
+   "id": "directml.runtime",
+   "group": "directml",
+   "status": "PASS",
+   "evidence": {
+    "package_dir_present": true,
+    "onnxruntime_version": "1.24.4",
+    "numpy_version": "2.5.5",
+    "available_providers": [
+     "DmlExecutionProvider",
+     "CPUExecutionProvider"
+    ],
+    "bundled_DirectML_dll": true
+   },
+   "detail": ""
+  },
+  {
+   "id": "directml.inference",
+   "group": "directml",
+   "status": "PASS",
+   "evidence": {
+    "dxgi_adapter_index": 0,
+    "adapter": "NVIDIA GeForce RTX 5090 (nvdriver-windows)",
+    "session_providers": [
+     "DmlExecutionProvider",
+     "CPUExecutionProvider"
+    ],
+    "avg_ms_over_20_runs": 0.288,
+    "output_dml": [
+     0.33150964975357056,
+     0.15880420804023743,
+     0.06137790530920029,
+     0.13682395219802856
+    ],
+    "output_cpu": [
+     0.3315097391605377,
+     0.1588042676448822,
+     0.061377834528684616,
+     0.13682399690151215
+    ],
+    "max_abs_err_vs_cpu": 8.940696716308594e-08,
+    "cos_sim_vs_cpu": 1.0000001192092896,
+    "cpu_fallback_disabled": true
+   },
+   "detail": "Conv/Relu/GlobalAveragePool/Flatten/MatMul ran on DirectML (CPU fallback disabled), max_abs_err=8.94e-08"
+  },
+  {
+   "id": "directml.__process__",
+   "group": "directml",
+   "status": "PASS",
+   "evidence": {
+    "exit_code": 0,
+    "exit_code_hex": "0x00000000",
+    "seconds": 1.1,
+    "records_written": 2,
+    "log_tail": []
+   },
+   "detail": "group subprocess completed"
+  },
+  {
+   "id": "ngx.core_dll",
+   "group": "ngx",
+   "status": "PASS",
+   "evidence": {
+    "candidates": [
+     "C:\\WINDOWS\\System32\\DriverStore\\FileRepository\\nv_dispi.inf_amd64_da51e5796702c926\\_nvngx.dll"
+    ],
+    "path": "C:\\WINDOWS\\System32\\DriverStore\\FileRepository\\nv_dispi.inf_amd64_da51e5796702c926\\_nvngx.dll",
+    "file_version": "32.0.16.2147",
+    "bytes": 1438952,
+    "exports_present": [
+     "NVSDK_NGX_D3D12_Init",
+     "NVSDK_NGX_D3D12_Init_Ext",
+     "NVSDK_NGX_D3D12_Init_ProjectID",
+     "NVSDK_NGX_D3D12_Shutdown",
+     "NVSDK_NGX_D3D12_Shutdown1",
+     "NVSDK_NGX_D3D12_GetCapabilityParameters",
+     "NVSDK_NGX_D3D12_GetParameters",
+     "NVSDK_NGX_D3D12_AllocateParameters",
+     "NVSDK_NGX_D3D12_DestroyParameters",
+     "NVSDK_NGX_D3D12_CreateFeature",
+     "NVSDK_NGX_D3D12_EvaluateFeature",
+     "NVSDK_NGX_D3D12_ReleaseFeature",
+     "NVSDK_NGX_D3D12_GetFeatureRequirements",
+     "NVSDK_NGX_D3D11_Init",
+     "NVSDK_NGX_VULKAN_Init",
+     "NVSDK_NGX_CUDA_Init"
+    ],
+    "exports_missing": []
+   },
+   "detail": ""
+  },
+  {
+   "id": "ngx.dlss_feature_dll_search",
+   "group": "ngx",
+   "status": "PASS",
+   "evidence": {
+    "roots_searched": [
+     "C:\\Program Files (x86)\\Steam\\steamapps",
+     "C:\\XboxGames",
+     "C:\\Program Files (x86)",
+     "C:\\Program Files",
+     "C:\\ProgramData\\NVIDIA"
+    ],
+    "search_complete": true,
+    "seconds": 5.7,
+    "found": [
+     {
+      "path": "C:\\Program Files (x86)\\Steam\\steamapps\\common\\3DMark\\bin\\x64\\nvngx_dlss.dll",
+      "file_version": "2.4.0.0"
+     },
+     {
+      "path": "C:\\Program Files (x86)\\Steam\\steamapps\\common\\3DMark\\bin\\x64\\nvngx_dlssg.dll",
+      "file_version": "310.1.0.0"
+     },
+     {
+      "path": "C:\\Program Files (x86)\\Steam\\steamapps\\common\\3DMark\\bin\\x64\\dxr\\nvngx_dlss.dll",
+      "file_version": "1.0.9.0"
+     },
+     {
+      "path": "C:\\Program Files (x86)\\Steam\\steamapps\\common\\3DMark\\bin\\x64\\dxr2\\nvngx_dlss.dll",
+      "file_version": "2.4.0.0"
+     },
+     {
+      "path": "C:\\Program Files (x86)\\Steam\\steamapps\\common\\3DMark\\bin\\x64\\slinfo\\nvngx_dlss.dll",
+      "file_version": "310.1.0.0"
+     },
+     {
+      "path": "C:\\Program Files (x86)\\Steam\\steamapps\\common\\3DMark\\bin\\x64\\slinfo\\nvngx_dlssg.dll",
+      "file_version": "310.1.0.0"
+     },
+     {
+      "path": "C:\\Program Files (x86)\\Steam\\steamapps\\common\\Black Myth Wukong Benchmark Tool\\Engine\\Plugins\\Runtime\\Nvidia\\DLSS\\Binaries\\ThirdParty\\Win64\\nvngx_dlss.dll",
+      "file_version": "3.1.30.0"
+     },
+     {
+      "path": "C:\\Program Files (x86)\\Steam\\steamapps\\common\\Black Myth Wukong Benchmark Tool\\Engine\\Plugins\\Runtime\\Nvidia\\DLSS\\Binaries\\ThirdParty\\Win64\\nvngx_dlssd.dll",
+      "file_version": "3.7.1.0"
+     },
+     {
+      "path": "C:\\Program Files (x86)\\Steam\\steamapps\\common\\Black Myth Wukong Benchmark Tool\\Engine\\Plugins\\Runtime\\Nvidia\\Streamline\\Binaries\\ThirdParty\\Win64\\nvngx_dlssg.dll",
+      "file_version": "3.6.0.0"
+     },
+     {
+      "path": "C:\\Program Files (x86)\\Steam\\steamapps\\common\\Cyberpunk 2077\\bin\\x64\\nvngx_dlss.dll",
+      "file_version": "310.9.1.0"
+     },
+     {
+      "path": "C:\\Program Files (x86)\\Steam\\steamapps\\common\\Cyberpunk 2077\\bin\\x64\\nvngx_dlssd.dll",
+      "file_version": "310.9.1.0"
+     },
+     {
+      "path": "C:\\Program Files (x86)\\Steam\\steamapps\\common\\Cyberpunk 2077\\bin\\x64\\nvngx_dlssg.dll",
+      "file_version": "310.9.1.0"
+     },
+     {
+      "path": "C:\\Program Files (x86)\\Steam\\steamapps\\common\\Japanese Ramen Simulator\\RealRamenSimulator\\Plugins\\DLSS\\Binaries\\ThirdParty\\Win64\\nvngx_dlss.dll",
+      "file_version": "310.6.0.0"
+     },
+     {
+      "path": "C:\\Program Files (x86)\\Steam\\steamapps\\common\\Japanese Ramen Simulator\\RealRamenSimulator\\Plugins\\DLSS\\Binaries\\ThirdParty\\Win64\\nvngx_dlssd.dll",
+      "file_version": "310.6.0.0"
+     },
+     {
+      "path": "C:\\Program Files (x86)\\Steam\\steamapps\\common\\Japanese Ramen Simulator\\RealRamenSimulator\\Plugins\\StreamlineCore\\Binaries\\ThirdParty\\Win64\\nvngx_dlssg.dll",
+      "file_version": "310.6.0.0"
+     },
+     {
+      "path": "C:\\Program Files (x86)\\Steam\\steamapps\\common\\No Man's Sky\\Binaries\\nvngx_dlss.dll",
+      "file_version": "310.9.16.0"
+     },
+     {
+      "path": "C:\\Program Files (x86)\\Steam\\steamapps\\common\\No Man's Sky\\Binaries\\nvngx_dlssg.dll",
+      "file_version": "310.9.16.0"
+     },
+     {
+      "path": "C:\\Program Files (x86)\\Steam\\steamapps\\common\\Togges\\Togges\\Plugins\\DLSS\\Binaries\\ThirdParty\\Win64\\nvngx_dlss.dll",
+      "file_version": "2.3.11.0"
+     }
+    ],
+    "found_count": 18
+   },
+   "detail": ""
+  },
+  {
+   "id": "ngx.d3d12_init",
+   "group": "ngx",
+   "status": "FAIL",
+   "evidence": {
+    "abi_source": "INFERRED (see header of helpers\\g_ngx.py); not taken from the NGX SDK",
+    "feature_dll_search_paths_passed": [
+     "C:\\Program Files (x86)\\Steam\\steamapps\\common\\3DMark\\bin\\x64",
+     "C:\\Program Files (x86)\\Steam\\steamapps\\common\\3DMark\\bin\\x64\\dxr",
+     "C:\\Program Files (x86)\\Steam\\steamapps\\common\\3DMark\\bin\\x64\\dxr2",
+     "C:\\Program Files (x86)\\Steam\\steamapps\\common\\3DMark\\bin\\x64\\slinfo",
+     "C:\\Program Files (x86)\\Steam\\steamapps\\common\\Black Myth Wukong Benchmark Tool\\Engine\\Plugins\\Runtime\\Nvidia\\DLSS\\Binaries\\ThirdParty\\Win64",
+     "C:\\Program Files (x86)\\Steam\\steamapps\\common\\Cyberpunk 2077\\bin\\x64",
+     "C:\\Program Files (x86)\\Steam\\steamapps\\common\\Japanese Ramen Simulator\\RealRamenSimulator\\Plugins\\DLSS\\Binaries\\ThirdParty\\Win64",
+     "C:\\Program Files (x86)\\Steam\\steamapps\\common\\No Man's Sky\\Binaries"
+    ],
+    "NVSDK_NGX_D3D12_Init_Ext": {
+     "0x15": "0xBAD00001 (Fail_FeatureNotSupported)",
+     "0x14": "0xBAD00001 (Fail_FeatureNotSupported)",
+     "0x13": "0xBAD00001 (Fail_FeatureNotSupported)"
+    }
+   },
+   "detail": "NVSDK_NGX_D3D12_Init_Ext = 0xBAD00001 (Fail_FeatureNotSupported)"
+  },
+  {
+   "id": "ngx.dlss_super_resolution",
+   "group": "ngx",
+   "status": "FAIL",
+   "evidence": {},
+   "detail": "NGX did not initialise (see ngx.core_dll / ngx.d3d12_init)"
+  },
+  {
+   "id": "ngx.dlss_frame_generation",
+   "group": "ngx",
+   "status": "FAIL",
+   "evidence": {},
+   "detail": "NGX did not initialise (see ngx.core_dll / ngx.d3d12_init)"
+  },
+  {
+   "id": "ngx.dlss_ray_reconstruction",
+   "group": "ngx",
+   "status": "FAIL",
+   "evidence": {},
+   "detail": "NGX did not initialise (see ngx.core_dll / ngx.d3d12_init)"
+  },
+  {
+   "id": "ngx.shutdown",
+   "group": "ngx",
+   "status": "FAIL",
+   "evidence": {
+    "abi_source": "INFERRED",
+    "NVSDK_NGX_D3D12_Shutdown": "0xBAD00007 (Fail_NotInitialized)"
+   },
+   "detail": "0xBAD00007 (Fail_NotInitialized)"
+  },
+  {
+   "id": "ngx.__process__",
+   "group": "ngx",
+   "status": "PASS",
+   "evidence": {
+    "exit_code": 0,
+    "exit_code_hex": "0x00000000",
+    "seconds": 6.2,
+    "records_written": 7,
+    "log_tail": []
+   },
+   "detail": "group subprocess completed"
+  },
+  {
+   "id": "nvdec.cuvid_caps",
+   "group": "video_decode",
+   "status": "FAIL",
+   "evidence": {
+    "traceback_tail": [
+     "Traceback (most recent call last):\n",
+     "  File \"C:\\Temp\\stockwork\\capsweep\\helpers\\g_nvdec.py\", line 57, in <module>\n    cu = ctypes.WinDLL(\"nvcuda.dll\")\n",
+     "RuntimeError: NOT RUN on nvdriver 2534: cuCtxCreate_v2 bugchecks the guest (0x116), see cuda.context\n"
+    ]
+   },
+   "detail": "exception: RuntimeError: NOT RUN on nvdriver 2534: cuCtxCreate_v2 bugchecks the guest (0x116), see cuda.context"
+  },
+  {
+   "id": "nvdec.sample_clips",
+   "group": "video_decode",
+   "status": "PASS",
+   "evidence": {
+    "h264": {
+     "software_encoder": "libx264",
+     "bytes": 675613
+    },
+    "hevc": {
+     "software_encoder": "libx265",
+     "bytes": 519344
+    },
+    "av1_errors": [
+     {
+      "encoder": "libsvtav1",
+      "rc": 3165764104,
+      "stderr": [
+       "Error opening output files: Encoder not found"
+      ]
+     }
+    ],
+    "av1": {
+     "software_encoder": "libaom-av1",
+     "bytes": 608943
+    }
+   },
+   "detail": "software-encoded (CPU) 60-frame 1280x720 4:2:0 8-bit clips, independent of NVENC"
+  },
+  {
+   "id": "nvdec.cuda.h264",
+   "group": "video_decode",
+   "status": "FAIL",
+   "evidence": {
+    "path": "NVDEC through CUDA (cuvid/nvdec hwaccel)"
+   },
+   "detail": "NOT RUN on nvdriver 2534: ffmpeg -hwaccel cuda creates a CUDA context, which bugchecks the guest (0x116), see cuda.context"
+  },
+  {
+   "id": "nvdec.d3d11va.h264",
+   "group": "video_decode",
+   "status": "FAIL",
+   "evidence": {
+    "path": "D3D11 video decode (DXVA2 on D3D11)",
+    "ffmpeg_hw_args": "-hwaccel d3d11va -hwaccel_device 0 -hwaccel_output_format d3d11 -vf hwdownload,format=nv12",
+    "software_decode_md5": "d7daea6d94e985673934f7dd1a21a2c9",
+    "ffmpeg_rc": 4294967256,
+    "hw_decode_md5": null,
+    "stderr_tail": [
+     "[vost#0:0/rawvideo @ 0000020b3a302300] Task finished with error: Invalid argument",
+     "[vost#0:0/rawvideo @ 0000020b3a302300] Terminating thread with error: Invalid argument",
+     "[out#0/md5 @ 0000020b384ce100] Nothing was written into output file, because at least one of its streams received no packets."
+    ]
+   },
+   "detail": "ffmpeg exited 4294967256: [vost#0:0/rawvideo @ 0000020b3a302300] Terminating thread with error: Invalid argument | [out#0/md5 @ 0000020b384ce100] Nothing was written into output file, because at least one of its streams received no packets."
+  },
+  {
+   "id": "nvdec.d3d12va.h264",
+   "group": "video_decode",
+   "status": "FAIL",
+   "evidence": {
+    "path": "D3D12 video decode",
+    "ffmpeg_hw_args": "-hwaccel d3d12va -hwaccel_device 0 -hwaccel_output_format d3d12 -vf hwdownload,format=nv12",
+    "software_decode_md5": "d7daea6d94e985673934f7dd1a21a2c9",
+    "ffmpeg_rc": 4294967274,
+    "hw_decode_md5": null,
+    "stderr_tail": [
+     "[vist#0:0/h264 @ 0000015caa1dc7c0] [dec:h264 @ 0000015caa170200] Hardware device setup failed for decoder: Invalid argument",
+     "Error opening output file -.",
+     "Error opening output files: Invalid argument"
+    ]
+   },
+   "detail": "ffmpeg exited 4294967274: Error opening output file -. | Error opening output files: Invalid argument"
+  },
+  {
+   "id": "nvdec.cuda.hevc",
+   "group": "video_decode",
+   "status": "FAIL",
+   "evidence": {
+    "path": "NVDEC through CUDA (cuvid/nvdec hwaccel)"
+   },
+   "detail": "NOT RUN on nvdriver 2534: ffmpeg -hwaccel cuda creates a CUDA context, which bugchecks the guest (0x116), see cuda.context"
+  },
+  {
+   "id": "nvdec.d3d11va.hevc",
+   "group": "video_decode",
+   "status": "FAIL",
+   "evidence": {
+    "path": "D3D11 video decode (DXVA2 on D3D11)",
+    "ffmpeg_hw_args": "-hwaccel d3d11va -hwaccel_device 0 -hwaccel_output_format d3d11 -vf hwdownload,format=nv12",
+    "software_decode_md5": "ac5a415609e27f8c3ee3a8caa377326a",
+    "ffmpeg_rc": 4294967256,
+    "hw_decode_md5": null,
+    "stderr_tail": [
+     "[vost#0:0/rawvideo @ 000001cd40039d00] Terminating thread with error: Invalid argument",
+     "[vf#0:0 @ 000001cd4003a340] Terminating thread with error: Function not implemented",
+     "[out#0/md5 @ 000001cd3ffbf3c0] Nothing was written into output file, because at least one of its streams received no packets."
+    ]
+   },
+   "detail": "ffmpeg exited 4294967256: [vf#0:0 @ 000001cd4003a340] Terminating thread with error: Function not implemented | [out#0/md5 @ 000001cd3ffbf3c0] Nothing was written into output file, because at least one of its streams received no packets."
+  },
+  {
+   "id": "nvdec.d3d12va.hevc",
+   "group": "video_decode",
+   "status": "FAIL",
+   "evidence": {
+    "path": "D3D12 video decode",
+    "ffmpeg_hw_args": "-hwaccel d3d12va -hwaccel_device 0 -hwaccel_output_format d3d12 -vf hwdownload,format=nv12",
+    "software_decode_md5": "ac5a415609e27f8c3ee3a8caa377326a",
+    "ffmpeg_rc": 4294967274,
+    "hw_decode_md5": null,
+    "stderr_tail": [
+     "[vist#0:0/hevc @ 0000022edcb2d380] [dec:hevc @ 0000022edcb5bf40] Hardware device setup failed for decoder: Invalid argument",
+     "Error opening output file -.",
+     "Error opening output files: Invalid argument"
+    ]
+   },
+   "detail": "ffmpeg exited 4294967274: Error opening output file -. | Error opening output files: Invalid argument"
+  },
+  {
+   "id": "nvdec.cuda.av1",
+   "group": "video_decode",
+   "status": "FAIL",
+   "evidence": {
+    "path": "NVDEC through CUDA (cuvid/nvdec hwaccel)"
+   },
+   "detail": "NOT RUN on nvdriver 2534: ffmpeg -hwaccel cuda creates a CUDA context, which bugchecks the guest (0x116), see cuda.context"
+  },
+  {
+   "id": "nvdec.d3d11va.av1",
+   "group": "video_decode",
+   "status": "FAIL",
+   "evidence": {
+    "path": "D3D11 video decode (DXVA2 on D3D11)",
+    "ffmpeg_hw_args": "-hwaccel d3d11va -hwaccel_device 0 -hwaccel_output_format d3d11 -vf hwdownload,format=nv12",
+    "software_decode_md5": "51e3298844633366ebf5eda8dcc6101b",
+    "ffmpeg_rc": 69,
+    "hw_decode_md5": null,
+    "stderr_tail": [
+     "[vost#0:0/rawvideo @ 0000015418682d00] Task finished with error: Invalid argument",
+     "[vost#0:0/rawvideo @ 0000015418682d00] Terminating thread with error: Invalid argument",
+     "[out#0/md5 @ 000001541862f400] Nothing was written into output file, because at least one of its streams received no packets."
+    ]
+   },
+   "detail": "ffmpeg exited 69: [vost#0:0/rawvideo @ 0000015418682d00] Terminating thread with error: Invalid argument | [out#0/md5 @ 000001541862f400] Nothing was written into output file, because at least one of its streams received no packets."
+  },
+  {
+   "id": "nvdec.d3d12va.av1",
+   "group": "video_decode",
+   "status": "FAIL",
+   "evidence": {
+    "path": "D3D12 video decode",
+    "ffmpeg_hw_args": "-hwaccel d3d12va -hwaccel_device 0 -hwaccel_output_format d3d12 -vf hwdownload,format=nv12",
+    "software_decode_md5": "51e3298844633366ebf5eda8dcc6101b",
+    "ffmpeg_rc": 4294967274,
+    "hw_decode_md5": null,
+    "stderr_tail": [
+     "[vist#0:0/av1 @ 0000023dbcf22a40] [dec:av1 @ 0000023dbcf9ee80] Hardware device setup failed for decoder: Invalid argument",
+     "Error opening output file -.",
+     "Error opening output files: Invalid argument"
+    ]
+   },
+   "detail": "ffmpeg exited 4294967274: Error opening output file -. | Error opening output files: Invalid argument"
+  },
+  {
+   "id": "video.d3d11_decoder_profiles",
+   "group": "video_decode",
+   "status": "PASS",
+   "evidence": {
+    "D3D11CreateDevice(VIDEO_SUPPORT)": "0x00000000",
+    "QueryInterface_ID3D11VideoDevice": "0x00000000",
+    "count": 27,
+    "profiles": [
+     {
+      "guid": "86695f12-340e-4f04-9fd3-9253dd327460",
+      "name": "MPEG2and1_VLD"
+     },
+     {
+      "guid": "ee27417f-5e28-4e65-beea-1d26b508adc9",
+      "name": "MPEG2_VLD"
+     },
+     {
+      "guid": "6f3ec719-3735-42cc-8063-65cc3cb36616",
+      "name": "MPEG1_VLD"
+     },
+     {
+      "guid": "1b81bea4-a0c7-11d3-b984-00c04f2e73c5",
+      "name": "VC1_D2010"
+     },
+     {
+      "guid": "1b81bea3-a0c7-11d3-b984-00c04f2e73c5",
+      "name": "VC1_VLD"
+     },
+     {
+      "guid": "32fcfe3f-de46-4a49-861b-ac71110649d5",
+      "name": "(not in the sweep's name table)"
+     },
+     {
+      "guid": "d79be8da-0cf1-4c81-b82a-69a4e236f43d",
+      "name": "H264_VLD_STEREO_PROGRESSIVE_NOFGT"
+     },
+     {
+      "guid": "f9aaccbb-c2b6-4cfc-8779-5707b1760552",
+      "name": "H264_VLD_STEREO_NOFGT"
+     },
+     {
+      "guid": "1b81be68-a0c7-11d3-b984-00c04f2e73c5",
+      "name": "H264_VLD_NOFGT"
+     },
+     {
+      "guid": "0bac4fe5-1532-4429-a854-f84de0264422",
+      "name": "(not in the sweep's name table)"
+     },
+     {
+      "guid": "5b11d51b-2f4c-4452-bcc3-09f2a1160cc0",
+      "name": "HEVC_VLD_MAIN"
+     },
+     {
+      "guid": "107af0e0-ef1a-4d19-aba8-67a163073d13",
+      "name": "HEVC_VLD_MAIN10"
+     },
+     {
+      "guid": "1a72925f-0c2c-4f15-96fb-b17d1473603f",
+      "name": "HEVC_VLD_MAIN12"
+     },
+     {
+      "guid": "15df9b21-06c4-47f1-841e-a67c97d7f312",
+      "name": "(not in the sweep's name table)"
+     },
+     {
+      "guid": "0bac4fe5-1532-4429-a854-f84de04953db",
+      "name": "HEVC_VLD_MAIN10_422"
+     },
+     {
+      "guid": "55bcac81-f311-4093-a7d0-1cbc0b849bee",
+      "name": "HEVC_VLD_MAIN12_422"
+     },
+     {
+      "guid": "4008018f-f537-4b36-98cf-61af8a2c1a33",
+      "name": "HEVC_VLD_MAIN_444"
+     },
+     {
+      "guid": "0dabeffa-4458-4602-bc03-0795659d617c",
+      "name": "HEVC_VLD_MAIN10_444"
+     },
+     {
+      "guid": "9798634d-fe9d-48e5-b4da-dbec45b3df01",
+      "name": "HEVC_VLD_MAIN12_444"
+     },
+     {
+      "guid": "efd64d74-c9e8-41d7-a5e9-e9b0e39fa319",
+      "name": "MPEG4PT2_VLD_SIMPLE"
+     },
+     {
+      "guid": "ed418a9f-010d-4eda-9ae3-9a65358d8d2e",
+      "name": "MPEG4PT2_VLD_ADVSIMPLE_NOGMC"
+     },
+     {
+      "guid": "9947ec6f-689b-11dc-a320-0019dbbc4184",
+      "name": "(not in the sweep's name table)"
+     },
+     {
+      "guid": "33fcfe41-de46-4a49-861b-ac71110649d5",
+      "name": "(not in the sweep's name table)"
+     },
+     {
+      "guid": "b8be4ccb-cf53-46ba-8d59-d6b8a6da5d2a",
+      "name": "AV1_VLD_PROFILE0"
+     },
+     {
+      "guid": "6affd11e-1d96-42b1-a215-93a31f09a53d",
+      "name": "(not in the sweep's name table)"
+     },
+     {
+      "guid": "914c84a3-4078-4fa9-984c-e2f262cb5c9c",
+      "name": "(not in the sweep's name table)"
+     },
+     {
+      "guid": "8a1a1031-29bc-46d0-a007-e9b092ca6767",
+      "name": "(not in the sweep's name table)"
+     }
+    ]
+   },
+   "detail": ""
+  },
+  {
+   "id": "video.d3d12_decode_profiles",
+   "group": "video_decode",
+   "status": "FAIL",
+   "evidence": {
+    "QueryInterface_ID3D12VideoDevice": "0x80004002"
+   },
+   "detail": "ID3D12VideoDevice not available"
+  },
+  {
+   "id": "video.d3d12_encoder_codecs",
+   "group": "video_decode",
+   "status": "FAIL",
+   "evidence": {
+    "traceback_tail": [
+     "Traceback (most recent call last):\n",
+     "  File \"C:\\Temp\\stockwork\\capsweep\\helpers\\g_nvdec.py\", line 230, in <module>\n    r = vcall(vd, 3, c_long, [c_uint, c_void_p, c_uint], 33, d, 12)\n    ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n",
+     "RuntimeError: ID3D12VideoDevice not available\n"
+    ]
+   },
+   "detail": "exception: RuntimeError: ID3D12VideoDevice not available"
+  },
+  {
+   "id": "video_decode.__process__",
+   "group": "video_decode",
+   "status": "PASS",
+   "evidence": {
+    "exit_code": 0,
+    "exit_code_hex": "0x00000000",
+    "seconds": null,
+    "records_written": 14,
+    "log_tail": []
+   },
+   "detail": "derived run (a3/nvdec_nocuda.py): the three CUDA-context tests were NOT RUN because cuCtxCreate_v2 bugchecks the guest; all other tests ran unchanged"
+  },
+  {
+   "id": "nvenc.api_version",
+   "group": "nvenc",
+   "status": "PASS",
+   "evidence": {
+    "NvEncodeAPIGetMaxSupportedVersion": 0,
+    "max_supported_version_raw": "0x00D1",
+    "max_supported_version": "13.1"
+   },
+   "detail": ""
+  },
+  {
+   "id": "nvenc.ffmpeg_tool",
+   "group": "nvenc",
+   "status": "PASS",
+   "evidence": {
+    "path_relative": "tools\\ffmpeg\\ffmpeg-9.1-essentials_build\\bin\\ffmpeg.exe",
+    "version_line": "ffmpeg version 9.1-essentials_build-www.gyan.dev Copyright (c) 2000-2026 the FFmpeg developers",
+    "nvenc_encoders_built_in": [
+     "av1_nvenc",
+     "h264_nvenc",
+     "hevc_nvenc"
+    ]
+   },
+   "detail": ""
+  },
+  {
+   "id": "nvenc.h264",
+   "group": "nvenc",
+   "status": "FAIL",
+   "evidence": {
+    "bugcheck": "0x116",
+    "runs": 1
+   },
+   "detail": "guest bugcheck 0x116 VIDEO_TDR_FAILURE (nvdriver_wddm.sys) in the first ffmpeg h264_nvenc encode (it opens a CUDA context); one run, 2026-12-23 17:30 local, minidump 122326-5500-01.dmp; same klog signature as the cuda group (HwHung node 0 fence 0x441 submitted / 0x440 done, RstTmoWhy 2 -> ResetFromTimeout C0000001)"
+  },
+  {
+   "id": "nvenc.hevc",
+   "group": "nvenc",
+   "status": "FAIL",
+   "evidence": {},
+   "detail": "not reached: the guest bugchecked in the first encode test (see the first FAIL record of this group)"
+  },
+  {
+   "id": "nvenc.hevc_main10",
+   "group": "nvenc",
+   "status": "FAIL",
+   "evidence": {},
+   "detail": "not reached: the guest bugchecked in the first encode test (see the first FAIL record of this group)"
+  },
+  {
+   "id": "nvenc.av1",
+   "group": "nvenc",
+   "status": "FAIL",
+   "evidence": {},
+   "detail": "not reached: the guest bugchecked in the first encode test (see the first FAIL record of this group)"
+  },
+  {
+   "id": "nvenc.av1_10bit",
+   "group": "nvenc",
+   "status": "FAIL",
+   "evidence": {},
+   "detail": "not reached: the guest bugchecked in the first encode test (see the first FAIL record of this group)"
+  },
+  {
+   "id": "nvenc.session_limit",
+   "group": "nvenc",
+   "status": "FAIL",
+   "evidence": {},
+   "detail": "not reached: the guest bugchecked in the first encode test (see the first FAIL record of this group)"
+  },
+  {
+   "id": "nvenc.__process__",
+   "group": "nvenc",
+   "status": "FAIL",
+   "evidence": {
+    "exit_code": null,
+    "exit_code_hex": null,
+    "seconds": null,
+    "records_written": 2,
+    "log_tail": [],
+    "guest_bugcheck": "0x116"
+   },
+   "detail": "group subprocess did not finish: guest bugcheck 0x116 VIDEO_TDR_FAILURE (nvdriver_wddm.sys) in the first ffmpeg h264_nvenc encode (it opens a CUDA context); one run, 2026-12-23 17:30 local, minidump 122326-5500-01.dmp; same klog signature as the cuda group (HwHung node 0 fence 0x441 submitted / 0x440 done, RstTmoWhy 2 -> ResetFromTimeout C0000001)"
+  }
+ ]
+}

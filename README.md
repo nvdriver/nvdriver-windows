@@ -18,7 +18,7 @@
 
 > **Platform:** This is the **Windows** driver repository. For Linux, see **[`nvdriver/nvdriver`](https://github.com/nvdriver/nvdriver)**.
 
-**A 100% Rust (`#![no_std]`), clean-room, open-source NVIDIA WDDM 3.3 kernel-mode driver (`nvdriver_wddm.sys`) for Windows — built on the architecture and hardware research of [`nvdriver/nvdriver`](https://github.com/nvdriver/nvdriver).**
+**A 100% Rust (`#![no_std]`), clean-room, open-source NVIDIA WDDM kernel-mode driver (`nvdriver_wddm.sys`) for Windows — built on the architecture and hardware research of [`nvdriver/nvdriver`](https://github.com/nvdriver/nvdriver).**
 
 ## Mission
 
@@ -31,10 +31,15 @@ Parity comes first: an unlock is only worth having on a driver that already matc
 
 **Where we are today.** Not at parity: see the [paired benchmarks](#paired-benchmarks-nvdriver_wddmsys-vs-stock-nvidia-62147) for measured performance against stock and the [open issues](https://github.com/nvdriver/nvdriver-windows/issues) for missing capabilities. The restrictions targeted and lifted so far are listed in [docs/PARITY_AND_UNLOCKS.md](docs/PARITY_AND_UNLOCKS.md); that inventory is incomplete.
 
-> **Project Status: Alpha Release ([`v0.3.0`](https://github.com/nvdriver/nvdriver-windows/releases/tag/v0.3.0) · WDDM 3.3 `20.0.16.2511`) — Installable (`.msi`) & Live-Verified on RTX 5090**
-> `nvdriver_wddm.sys` is **installable today** via our standard Windows Installer (**`.msi`**) or PowerShell installer ([`tools/install_driver.ps1`](tools/install_driver.ps1)) and is **live-verified on an NVIDIA GeForce RTX 5090 (`GB202`)** running **D3D12 & D3D11 3D games and benchmarks** (Cyberpunk 2077 2.51, Black Myth: Wukong, 3DMark Steel Nomad and Solar Bay Extreme incl. DXR ray tracing, Togges, Untitled Goose Game, Wobbly Life), CUDA 13.5 (`llama.cpp`), ONNX Runtime CUDA/cuDNN 9, DirectML/Windows ML (D3D12), OpenGL 4.6, Vulkan 1.4 device enumeration, hardware NVDEC (H.264/HEVC/AV1), **unlocked concurrent NVENC (10/10 sessions)**, and full `nvidia-smi` telemetry (`0 ERR!`).
+> **Project Status: Alpha Release ([`v0.3.0`](https://github.com/nvdriver/nvdriver-windows/releases/tag/v0.3.0), `20.0.16.2511`; `main` is at `20.0.16.2534`), installable (`.msi`), measured on one RTX 5090**
+> `nvdriver_wddm.sys` is **installable today** via our standard Windows Installer (**`.msi`**) or PowerShell installer ([`tools/install_driver.ps1`](tools/install_driver.ps1)). It is measured on an NVIDIA GeForce RTX 5090 (`GB202`) in a KVM/VFIO guest, where it runs **D3D12 and D3D11 games and benchmarks** (Cyberpunk 2077 2.51, Black Myth: Wukong, 3DMark Steel Nomad and Solar Bay Extreme with DXR ray tracing, Togges, Untitled Goose Game, Wobbly Life) and DirectML inference, with the same Direct3D 12 feature tiers as stock (feature level 12_2, shader model 6.8, DXR 1.2).
 >
-> **Honest alpha caveats:** GPU-bound workloads currently reach 86–89% of the stock driver's frame rate ([paired benchmarks](#paired-benchmarks-nvdriver_wddmsys-vs-stock-nvidia-62147)), Vulkan device creation and DLSS do not work yet, and bare-metal HDMI/DP monitor scanout and non-`GB202` live Windows silicon bring-up are still in active development — see [Known Limitations](#known-limitations) below.
+> **Honest alpha caveats.** A capability sweep run on both drivers on 2026-12-23 ([results](docs/capsweep/2026-12-23/DIFF.md)) passes 85 checks on `20.0.16.2534` against 135 on stock. Not working on this build:
+> - **CUDA contexts, NVENC and OpenCL** hang the GPU, and the failed recovery currently ends in a Windows bugcheck ([#150](https://github.com/nvdriver/nvdriver-windows/issues/150), [#151](https://github.com/nvdriver/nvdriver-windows/issues/151)). Do not run them on a machine you care about.
+> - **Vulkan** device creation ([#130](https://github.com/nvdriver/nvdriver-windows/issues/130)), **OpenGL** framebuffer objects ([#159](https://github.com/nvdriver/nvdriver-windows/issues/159)), hardware **video decode** through Direct3D ([#160](https://github.com/nvdriver/nvdriver-windows/issues/160), [#161](https://github.com/nvdriver/nvdriver-windows/issues/161)), **NVAPI** ([#158](https://github.com/nvdriver/nvdriver-windows/issues/158)) and **DLSS** ([#129](https://github.com/nvdriver/nvdriver-windows/issues/129)).
+> - **Hardware-accelerated GPU scheduling** ([#153](https://github.com/nvdriver/nvdriver-windows/issues/153)) and **idle power management** ([#154](https://github.com/nvdriver/nvdriver-windows/issues/154)); several `nvidia-smi` / NVML fields ([#155](https://github.com/nvdriver/nvdriver-windows/issues/155), [#156](https://github.com/nvdriver/nvdriver-windows/issues/156), [#157](https://github.com/nvdriver/nvdriver-windows/issues/157)).
+> - GPU-bound workloads reach 86–89% of the stock driver's frame rate ([paired benchmarks](#paired-benchmarks-nvdriver_wddmsys-vs-stock-nvidia-62147)).
+> - Bare-metal HDMI/DP monitor output and GPUs other than `GB202` are not verified. See [Known Limitations](#known-limitations) and the [hardening plan](harden-plan.md).
 
 ---
 
@@ -105,37 +110,44 @@ After validating the SYS, run `tools/test_package_driver.ps1` to check staging a
 
 ---
 
-## Live Verified RTX 5090 Workloads & Benchmarks
+## Measured Capabilities: `nvdriver_wddm.sys` `20.0.16.2534` vs. Stock NVIDIA `621.47`
 
-Measured live on **Windows 11 x64 (KVM/VFIO passthrough)** with **GeForce RTX 5090 (`GB202`, 32 GiB GDDR7)** running pure-Rust `nvdriver_wddm.sys` (`v20.0.16.2167`–`v20.0.16.2171`):
+One capability sweep ([`tools/capsweep`](tools/capsweep/)), run unchanged on both drivers on the same RTX 5090 in the same VM on 2026-12-23. Each check records pass or fail with its evidence; full results and the per-capability diff are in [docs/capsweep/2026-12-23](docs/capsweep/2026-12-23/DIFF.md). Counts are checks passed out of checks defined for the group.
 
-| Workload / Subsystem | Test Configuration | Live Result on `nvdriver_wddm.sys` |
+| Area | Stock `621.47` | `nvdriver_wddm.sys` `20.0.16.2534` |
 |---|---|---|
-| **`llama.cpp` CUDA 13.5** | `Qwen4-35B-A3B-UD-Q4_K_XL`, `-ngl 99 -fa on`, `n_ctx=201216`, `sm_120` | **`57.58 tok/s`** · 15 CUDA Graphs reused · 0 reallocs |
-| **ONNX Runtime CUDA 13 + cuDNN 9** | `NVIDIA_TF32_OVERRIDE=0`, FP32 validation (`verify_all_gpu.ps1`) | **`2.996 ms`** · `cos_sim = 1.00000000` (PASS) |
-| **ONNX Runtime DirectML (D3D12)** | `NVIDIA_TF32_OVERRIDE=0`, D3D12 compute (`verify_all_gpu.ps1`) | **`31.66 ms`** · `cos_sim = 1.00000000` (PASS) |
-| **Inbox Windows ML (D3D12)** | `Windows.AI.MachineLearning` (`verify_all_gpu.ps1`) | **`63.29 ms`** · `cos_sim = 1.00000000` (PASS) |
-| **NVDEC Hardware Decode** | `nvcuvid.dll` capability & decoder probe | **H.264 / HEVC / AV1** (`2x NVDEC`, up to `8192×8192`) |
-| **NVENC Hardware Encode (Unlocked)** | `nvEncodeAPI64.dll` concurrent session stress test | **10 / 10 concurrent sessions** (GeForce consumer cap bypassed) |
-| **Vulkan 1.4 & OpenGL 4.6** | `vkCreateInstance` / `vkEnumeratePhysicalDevices` & WGL probe | **Live RTX 5090 enumeration** (`physical_devices = 1`, ray tracing extensions listed with the 621.47 ICD on `20.0.16.2519`); `vkCreateDevice` does not succeed yet ([#130](https://github.com/nvdriver/nvdriver-windows/issues/130)) |
-| **`nvidia-smi` / NVML** | `nvidia-smi` + `nvidia-smi -q` | **`0 ERR!`** · Bus-Id `00000000:06:00.0` · clock fields include fixed defaults and cannot establish operating frequencies |
-| **Kernel Hygiene Gate** | `.\tools\validate_all.ps1` | **6 / 6 PASS** · `ntoskrnl.exe` + `HAL.dll` only · max stack `984 B <= 1024 B` · `0` SIMD/FP · `294/294` miniport tests · `104` WDDM callbacks · `FORCE_INTEGRITY` |
+| **Direct3D 12** (feature level 12_2, shader model 6.8, DXR 1.2, mesh shaders, VRS, compute) | 16 / 16 | **16 / 16**, same evidence |
+| **Direct3D 11** (device, compute) | 3 / 3 | **3 / 3** |
+| **DirectML** (ONNX Runtime, GPU adapter, compared with CPU) | 3 / 3 | **3 / 3** |
+| **Vulkan 1.4** | 20 / 20 | 18 / 20: enumeration and extension sets equal; `vkCreateDevice` fails ([#130](https://github.com/nvdriver/nvdriver-windows/issues/130)) |
+| **OpenGL 4.6** | 4 / 4 | 3 / 4: context works; framebuffer object unsupported ([#159](https://github.com/nvdriver/nvdriver-windows/issues/159)) |
+| **CUDA 13.5** | 6 / 6 | 2 / 6: device query works; context creation hangs the GPU and bugchecks ([#150](https://github.com/nvdriver/nvdriver-windows/issues/150), [#151](https://github.com/nvdriver/nvdriver-windows/issues/151)) |
+| **OpenCL 3.0** | 4 / 4 | 3 / 4: kernel run fails ([#150](https://github.com/nvdriver/nvdriver-windows/issues/150)) |
+| **NVENC** (H.264 / HEVC / AV1, concurrent sessions) | 9 / 9, 12 of 12 sessions | 2 / 9: the first encode hangs the GPU and bugchecks ([#150](https://github.com/nvdriver/nvdriver-windows/issues/150)) |
+| **Video decode** (NVDEC through CUDA, D3D11, D3D12) | 15 / 15 | 3 / 15: Direct3D decodes fail ([#160](https://github.com/nvdriver/nvdriver-windows/issues/160), [#161](https://github.com/nvdriver/nvdriver-windows/issues/161)); the CUDA path cannot run |
+| **NGX / DLSS** | 9 / 9 | 3 / 9: initialisation fails ([#129](https://github.com/nvdriver/nvdriver-windows/issues/129)) |
+| **NVML / `nvidia-smi`** | 22 / 23 | 20 / 23: returns 0 with no `ERR!`; maximum clocks, encoder sessions and process lists missing ([#155](https://github.com/nvdriver/nvdriver-windows/issues/155), [#156](https://github.com/nvdriver/nvdriver-windows/issues/156), [#157](https://github.com/nvdriver/nvdriver-windows/issues/157)) |
+| **NVAPI** | 17 / 18 | 3 / 4 reached: no GPU enumerated ([#158](https://github.com/nvdriver/nvdriver-windows/issues/158)) |
+| **WDDM queries** (driver model, scheduling caps, perf data) | 7 / 7 testable; model 3.2, hardware scheduling on | 6 / 7: model 2.6 ([#152](https://github.com/nvdriver/nvdriver-windows/issues/152)), no hardware scheduling ([#153](https://github.com/nvdriver/nvdriver-windows/issues/153)), no idle power management ([#154](https://github.com/nvdriver/nvdriver-windows/issues/154)) |
+| **Display features** (HDR, VRR, multi-monitor and eight more) | not testable on a virtual display | not testable on a virtual display |
+| **Kernel hygiene gate** (`tools\validate_all.ps1`) | not applicable | **6 / 6**: `ntoskrnl.exe` + `HAL.dll` imports only, largest stack frame 984 B, no SIMD/FP instructions, `FORCE_INTEGRITY` |
+
+Earlier releases published CUDA (`llama.cpp`, ONNX Runtime), NVDEC and NVENC results. They are not reproduced on `20.0.16.2534` and are withdrawn until they are; whether this is a regression is being established in [#150](https://github.com/nvdriver/nvdriver-windows/issues/150).
 
 > Historical benchmarks, early bring-up baselines, and the full behavioral parity audit live in [perf/scoreboard.md](perf/scoreboard.md), [perf/optimization_status.md](perf/optimization_status.md), and [parity.md](parity.md).
 
 ---
 
-## Core Objectives & Unlocked Capabilities
+## Core Objectives
 
 1. **100% Pure `#![no_std]` Rust Kernel Miniport (`nvdriver_wddm.sys`)**
    - Zero C/C++ driver code. `#![forbid(unsafe_code)]` enforced in `nv-win-abi` and `nv-win-core`.
    - Every build passes `validate_all.ps1` (6/6): `ntoskrnl.exe` + `HAL.dll` imports only, strict per-function stack frame limit (`<= 1024 B`), zero kernel-mode SIMD/FP instructions, and `FORCE_INTEGRITY`.
 2. **4-Branch Wire-Protocol Parity (R580 + R620 Desktop & Datacenter)**
-   - Implements WDDM 3.3 DDIs, `D3DKMTQueryAdapterInfo`, `D3DKMTEscape`, `\\.\NvAdminDevice` IOCTLs, `UMDRIVERPRIVATE` (`0xCDF8`), and GSP-RM / Pre-GSP controls spanning R580 (`582.78` / `582.99`) and R620 (`621.14` / `621.47`) Desktop and Datacenter/Tesla branches — tracked in [docs/REA_4DRIVER_PARITY_MATRIX.md](docs/REA_4DRIVER_PARITY_MATRIX.md).
-3. **No Artificial Software Locks**
-   - Unlimited concurrent **NVENC** encode sessions (consumer GeForce limit unlocked).
-   - **VFIO / virtualization** restrictions removed (no Error 43 / hypervisor throttling).
-   - **PCIe P2P**, **Resizable BAR**, **TCC / Datacenter**, and unrestricted **NVML / `nvidia-smi`** hardware telemetry enabled where supported by silicon.
+   - Implements the WDDM DDIs (the driver currently reports driver model 2.6 where stock reports 3.2, [#152](https://github.com/nvdriver/nvdriver-windows/issues/152)), `D3DKMTQueryAdapterInfo`, `D3DKMTEscape`, `\\.\NvAdminDevice` IOCTLs, `UMDRIVERPRIVATE` (`0xCDF8`), and GSP-RM / Pre-GSP controls spanning R580 (`582.78` / `582.99`) and R620 (`621.14` / `621.47`) Desktop and Datacenter/Tesla branches — tracked in [docs/REA_4DRIVER_PARITY_MATRIX.md](docs/REA_4DRIVER_PARITY_MATRIX.md).
+3. **No Artificial Software Locks (goal, see the [Mission](#mission))**
+   - The restrictions we target are listed in [docs/PARITY_AND_UNLOCKS.md](docs/PARITY_AND_UNLOCKS.md). **None is confirmed as delivered by the 2026-12-23 measurements**: NVENC cannot encode on this build, and in the tested range (12 concurrent sessions) stock did not refuse any; stock also runs in the same passthrough VM without Error 43. PCIe peer-to-peer, Resizable BAR and TCC mode have not been measured on either driver.
+   - Overclocking is part of this goal: control of power, voltage and clocks beyond the ranges stock allows, as an opt-in with a safety shutdown. The first step, a map of where each limit is enforced, is in [docs/PARITY_AND_UNLOCKS.md](docs/PARITY_AND_UNLOCKS.md#where-stock-enforces-its-limits).
 
 ---
 
@@ -143,7 +155,7 @@ Measured live on **Windows 11 x64 (KVM/VFIO passthrough)** with **GeForce RTX 50
 
 Every discrete NVIDIA GPU series this driver targets, ordered newest (Rubin) to oldest (Maxwell 1), split by silicon family and whether the card has physical display outputs.
 
-- **Core:** WDDM 3.3 kernel miniport bring-up, Pre-GSP/GSP-RM boot, `nvidia-smi`/NVML, telemetry, clocks and power
+- **Core:** WDDM kernel miniport bring-up, Pre-GSP/GSP-RM boot, `nvidia-smi`/NVML, telemetry, clocks and power
 - **CUDA:** compute, PyTorch, `llama.cpp`, NVENC/NVDEC
 - **Graphics:** Direct3D 11/12, DirectML/WinML, Vulkan, and OpenGL rendering
 - **Display:** Windows desktop video output (WDDM VidPn, DWM, DP/HDMI/eDP, HDR, VRR/G-Sync)
@@ -157,7 +169,7 @@ Every discrete NVIDIA GPU series this driver targets, ordered newest (Rubin) to 
 | **Blackwell Datacenter** (`GB300`, `GB200`, `B300`, `B200`, `B100`) | Blackwell 1 (`GB100`/`GB102`) | <img src="assets/dial-25.svg" width="16" height="16" alt="25%" /> | <img src="assets/dial-25.svg" width="16" height="16" alt="25%" /> | <img src="assets/dial-25.svg" width="16" height="16" alt="25%" /> | `n/a` | *awaiting HW* |
 | **RTX PRO Blackwell Server** (`RTX PRO 6000 Blackwell Server`) | Blackwell 2 (`GB202`) | <img src="assets/dial-25.svg" width="16" height="16" alt="25%" /> | <img src="assets/dial-25.svg" width="16" height="16" alt="25%" /> | <img src="assets/dial-25.svg" width="16" height="16" alt="25%" /> | `n/a` | *awaiting HW* |
 | **RTX PRO Blackwell Workstation** (`6000`-`500`, Desktop & Laptop) | Blackwell 2 (`GB202`-`GB207`) | <img src="assets/dial-25.svg" width="16" height="16" alt="25%" /> | <img src="assets/dial-25.svg" width="16" height="16" alt="25%" /> | <img src="assets/dial-25.svg" width="16" height="16" alt="25%" /> | <img src="assets/dial-25.svg" width="16" height="16" alt="25%" /> | *awaiting HW* |
-| **GeForce RTX 50 Series** (`5090`-`5050`, Desktop & Laptop; `GB10`) | Blackwell 2 (`GB202`-`GB207`/`GB10B`) | <img src="assets/dial-100.svg" width="16" height="16" alt="100%" /> | <img src="assets/dial-100.svg" width="16" height="16" alt="100%" /> | <img src="assets/dial-75.svg" width="16" height="16" alt="75%" /> | <img src="assets/dial-25.svg" width="16" height="16" alt="25%" /> | *RTX 5090: 1.04× CPU-bound, 0.77–0.84× GPU-bound* |
+| **GeForce RTX 50 Series** (`5090`-`5050`, Desktop & Laptop; `GB10`) | Blackwell 2 (`GB202`-`GB207`/`GB10B`) | <img src="assets/dial-75.svg" width="16" height="16" alt="75%" /> | <img src="assets/dial-25.svg" width="16" height="16" alt="25%" /> | <img src="assets/dial-50.svg" width="16" height="16" alt="50%" /> | <img src="assets/dial-25.svg" width="16" height="16" alt="25%" /> | *RTX 5090: 1.02× CPU-bound, 0.86–0.89× GPU-bound* |
 | **Hopper Datacenter** (`GH200`, `H200`, `H100`, `H800`, `H20`) | Hopper (`GH100`) | <img src="assets/dial-25.svg" width="16" height="16" alt="25%" /> | <img src="assets/dial-25.svg" width="16" height="16" alt="25%" /> | <img src="assets/dial-25.svg" width="16" height="16" alt="25%" /> | `n/a` | *awaiting HW* |
 | **Ada Datacenter Headless** (`L20`, `L4`, `L2`) | Ada (`AD104`/`AD107`) | <img src="assets/dial-25.svg" width="16" height="16" alt="25%" /> | <img src="assets/dial-25.svg" width="16" height="16" alt="25%" /> | <img src="assets/dial-25.svg" width="16" height="16" alt="25%" /> | `n/a` | *awaiting HW* |
 | **Ada Workstation & Display Datacenter** (`L40S`, `L40`, `RTX 6000`-`500 Ada`) | Ada (`AD102`-`AD107`) | <img src="assets/dial-25.svg" width="16" height="16" alt="25%" /> | <img src="assets/dial-25.svg" width="16" height="16" alt="25%" /> | <img src="assets/dial-25.svg" width="16" height="16" alt="25%" /> | <img src="assets/dial-25.svg" width="16" height="16" alt="25%" /> | *awaiting HW* |
@@ -186,19 +198,23 @@ Every discrete NVIDIA GPU series this driver targets, ordered newest (Rubin) to 
 | **GeForce GTX 750 Ti / 750 / 745 & `800M`/`900M`** (`MX130`/`MX110`) | Maxwell 1 (`GM107`-`GM108`) | <img src="assets/dial-25.svg" width="16" height="16" alt="25%" /> | <img src="assets/dial-25.svg" width="16" height="16" alt="25%" /> | <img src="assets/dial-25.svg" width="16" height="16" alt="25%" /> | <img src="assets/dial-25.svg" width="16" height="16" alt="25%" /> | *awaiting HW* |
 
 Notes:
-- **Live Silicon Verification:** GeForce RTX 5090 (`GB202`, Blackwell 2) is the first die verified end-to-end on physical Windows hardware. All other architectures (`GR100`, `GB100`–`GB207`, `GH100`, `AD102`–`AD107`, `GA100`–`GA107`, `TU102`–`TU117`, `GV100`, `GP100`–`GP108`, `GM107`–`GM206`) have offline HAL, Pre-GSP/GSP-RM firmware/wire-protocol support, and unit tests wired (`25%`) and are ready for community hardware testing.
+- **Live Silicon Verification:** GeForce RTX 5090 (`GB202`, Blackwell 2) is the only die run on real hardware so far; what works on it is in [Measured Capabilities](#measured-capabilities-nvdriver_wddmsys-200162534-vs-stock-nvidia-62147). All other architectures (`GR100`, `GB100`–`GB207`, `GH100`, `AD102`–`AD107`, `GA100`–`GA107`, `TU102`–`TU117`, `GV100`, `GP100`–`GP108`, `GM107`–`GM206`) have offline HAL, Pre-GSP/GSP-RM firmware/wire-protocol support, and unit tests wired (`25%`) and are ready for community hardware testing.
 - **Older GPUs:** Pre-Maxwell GPUs (Kepler, Fermi, Tesla) are outside the driver scope.
 
 ---
 
 ## Known Limitations
 
-- **GPU-bound performance:** D3D12 games and 3DMark render correctly, with the per-context ZCull image bound (`0x2080_1208`) and the GR main image in video memory as on stock, but GPU-limited workloads run at 77–84% of stock 621.47 ([#131](https://github.com/nvdriver/nvdriver-windows/issues/131)).
-- **Vulkan:** the 621.47 Vulkan ICD enumerates the GPU, but device creation fails, so Vulkan applications do not run yet ([#130](https://github.com/nvdriver/nvdriver-windows/issues/130)).
-- **DLSS:** not offered to games yet, even when the user's own NVIDIA package is installed ([#129](https://github.com/nvdriver/nvdriver-windows/issues/129)).
-- **Telemetry parity:** `nvidia-smi` reports 0 MiB used memory, fixed clocks and a different driver version than stock, and games see 30,720 MiB of VRAM instead of 32,187 MiB ([#132](https://github.com/nvdriver/nvdriver-windows/issues/132), [#133](https://github.com/nvdriver/nvdriver-windows/issues/133)).
-- **Physical Display Scanout:** WDDM 3.3 VidPn / MPO3 / VRR / HDR DDIs are implemented and unit-tested, but bare-metal HDMI/DisplayPort monitor scanout has not yet been hardware-verified (current CI/bring-up uses KVM/VFIO RTX 5090 passthrough).
-- **Test-Signing Required:** Pre-WHQL alpha releases require `bcdedit /set testsigning on` (with Secure Boot disabled).
+- **Stability:** a GPU hang is not recovered: the timeout reset fails and Windows bugchecks ([#151](https://github.com/nvdriver/nvdriver-windows/issues/151)). CUDA, NVENC and OpenCL trigger exactly that today ([#150](https://github.com/nvdriver/nvdriver-windows/issues/150)). The [hardening plan](harden-plan.md) defines what has to pass before the driver is called stable.
+- **GPU-bound performance:** D3D12 games and 3DMark render correctly, but GPU-limited workloads run at 86–89% of stock 621.47 ([#131](https://github.com/nvdriver/nvdriver-windows/issues/131)). Stock uses hardware-accelerated GPU scheduling with interrupt-driven completion; nvdriver polls and does not offer hardware scheduling ([#153](https://github.com/nvdriver/nvdriver-windows/issues/153)).
+- **Compute and video:** no CUDA contexts, NVENC, OpenCL kernels ([#150](https://github.com/nvdriver/nvdriver-windows/issues/150)) or hardware video decode ([#160](https://github.com/nvdriver/nvdriver-windows/issues/160), [#161](https://github.com/nvdriver/nvdriver-windows/issues/161)) on the current build.
+- **Vulkan and OpenGL:** the 621.47 Vulkan ICD enumerates the GPU but device creation fails ([#130](https://github.com/nvdriver/nvdriver-windows/issues/130)); OpenGL creates a 4.6 context but framebuffer objects are unsupported ([#159](https://github.com/nvdriver/nvdriver-windows/issues/159)).
+- **DLSS and NVAPI:** NGX initialisation fails and NVAPI enumerates no GPU ([#129](https://github.com/nvdriver/nvdriver-windows/issues/129), [#158](https://github.com/nvdriver/nvdriver-windows/issues/158)).
+- **Power:** no idle down-clocking or link power management: about 12 W at idle against 3.7 W on stock ([#154](https://github.com/nvdriver/nvdriver-windows/issues/154)).
+- **Telemetry parity:** `nvidia-smi` reports 0 MiB used memory and no maximum clocks, process lists or encoder sessions, and games see 30,720 MiB of VRAM instead of 32,187 MiB ([#132](https://github.com/nvdriver/nvdriver-windows/issues/132), [#133](https://github.com/nvdriver/nvdriver-windows/issues/133), [#155](https://github.com/nvdriver/nvdriver-windows/issues/155), [#156](https://github.com/nvdriver/nvdriver-windows/issues/156), [#157](https://github.com/nvdriver/nvdriver-windows/issues/157)).
+- **Driver model:** reported as WDDM 2.6; stock reports 3.2 ([#152](https://github.com/nvdriver/nvdriver-windows/issues/152)).
+- **Physical Display Scanout:** the VidPn / MPO / VRR / HDR DDIs are implemented and unit-tested, but bare-metal HDMI/DisplayPort monitor output has not been hardware-verified (testing uses KVM/VFIO RTX 5090 passthrough with a virtual display).
+- **Test-Signing Required:** Pre-WHQL alpha releases require `bcdedit /set testsigning on` (with Secure Boot disabled). Games with kernel anti-cheat commonly refuse to run in that mode.
 - **Multi-GPU Hardware Testing:** Live Windows silicon verification is currently RTX 5090 (`GB202`) only. Have an RTX 40/30/20 or GTX 10/900 card in a test VM? Open an issue with your bring-up logs!
 
 ---
@@ -210,7 +226,7 @@ flowchart TD
     UM["Windows User-Mode Clients<br/>(Desktop / DWM · Direct3D 11/12 · DirectML · Vulkan · OpenGL · CUDA / AI)"]
     UMD["User-Mode Driver Layer (UMD)<br/>(WDDM Graphics UMD · Vulkan ICD · OpenGL · CUDA / NVENC / NVDEC)"]
     DXG["Windows Graphics Kernel<br/>(dxgkrnl.sys - WDDM 3.3)"]
-    KMD["nvdriver_wddm.sys - Pure #![no_std] Rust<br/>(WDDM 3.3 Miniport: PCIe/DMA/MSI-X, VidPn, VidMm/VidSch, HAGS, NvAdminDevice)"]
+    KMD["nvdriver_wddm.sys - Pure #![no_std] Rust<br/>(WDDM Miniport: PCIe/DMA/MSI-X, VidPn, VidMm/VidSch, NvAdminDevice)"]
     CORE["Pure #![no_std] Rust GPU Core (#![forbid(unsafe_code)])<br/>(HALs, MMU, FIFO/Runlists, GSP-RM & Pre-GSP, NVENC/NVDEC, Telemetry)"]
     HW["NVIDIA Discrete PCIe GPUs<br/>(Maxwell · Pascal · Volta · Turing · Ampere · Ada · Hopper · Blackwell · Rubin)"]
 
@@ -222,12 +238,13 @@ flowchart TD
 ## Roadmap
 
 - [x] **Phase 1 — Foundation & All-Rust WDK Build Infrastructure**
-  - Pure `#![no_std]` Rust WDDM 3.3 miniport (`nvdriver_wddm.sys`), zero C/C++ code, 6/6 kernel hygiene gate (`validate_all.ps1`), test-signed packaging, and one-click PowerShell installer (`tools/install_driver.ps1`).
-- [x] **Phase 2 — Live Device Bring-Up, Telemetry, CUDA & Media (RTX 5090)**
-  - Live GSP-RM boot, `nvidia-smi` / NVML (`0 ERR!`), CUDA 13.5 (`llama.cpp` `57.58 tok/s` w/ CUDA Graphs), ONNX Runtime CUDA/cuDNN 9, DirectML & Windows ML (D3D12), Vulkan 1.4 & OpenGL 4.6 enumeration, NVDEC (H.264/HEVC/AV1), and unlocked 10/10 concurrent NVENC.
+  - Pure `#![no_std]` Rust WDDM miniport (`nvdriver_wddm.sys`), zero C/C++ code, 6/6 kernel hygiene gate (`validate_all.ps1`), test-signed packaging, and one-click PowerShell installer (`tools/install_driver.ps1`).
+- [ ] **Phase 2 — Live Device Bring-Up, Telemetry, CUDA & Media (RTX 5090)**
+  - [x] Live GSP-RM boot, `nvidia-smi` / NVML (`0 ERR!`), DirectML (D3D12), Vulkan 1.4 & OpenGL 4.6 enumeration.
+  - [ ] Reopened by the 2026-12-23 capability sweep: CUDA contexts, NVENC and hardware video decode do not work on `20.0.16.2534` ([#150](https://github.com/nvdriver/nvdriver-windows/issues/150), [#160](https://github.com/nvdriver/nvdriver-windows/issues/160), [#161](https://github.com/nvdriver/nvdriver-windows/issues/161)).
 - [ ] **Phase 3 — Full 3D Gaming & Head-to-Head Benchmarks**
   - [x] Head-to-head, paired benchmarks vs. proprietary `nvlddmkm.sys` published ([perf/scoreboard.md](perf/scoreboard.md)).
-  - [ ] Close the GPU-bound gap to stock (#131), Vulkan device creation (#130), DLSS (#129), and D3D11/OpenGL 3D pipeline coverage.
+  - [ ] Close the GPU-bound gap to stock (#131, #153), Vulkan device creation (#130), DLSS (#129), OpenGL framebuffer objects (#159), and the stability gate of the [hardening plan](harden-plan.md).
 - [ ] **Phase 4 — Bare-Metal Display Scanout & Multi-Generation Hardware Verification**
   - Bare-metal HDMI/DP multi-monitor DWM/HDR/VRR verification, WHQL/EV signing path, and live Windows verification across Ada, Ampere, Turing, Volta, Pascal, and Maxwell hardware.
 
@@ -237,7 +254,7 @@ flowchart TD
 
 - [docs/INSTALL.md](docs/INSTALL.md): Windows WDK build prerequisites, test-VM setup, and safe rollback to stock `nvlddmkm.sys`.
 - [docs/REA_4DRIVER_PARITY_MATRIX.md](docs/REA_4DRIVER_PARITY_MATRIX.md): Machine-checked 4-driver parity matrix across R580 (`582.78`/`582.99`) and R620 (`621.14`/`621.47`) Desktop & Datacenter branches.
-- [docs/PARITY_AND_UNLOCKS.md](docs/PARITY_AND_UNLOCKS.md): Full 43-chip + Rubin architecture table, Windows verification status, and unlocked hardware capabilities.
+- [docs/PARITY_AND_UNLOCKS.md](docs/PARITY_AND_UNLOCKS.md): Full 43-chip + Rubin architecture table, Windows verification status, measured capability status, targeted restrictions, and where stock enforces its limits.
 - [docs/GPU_BRINGUP_GUIDE.md](docs/GPU_BRINGUP_GUIDE.md): Safe Windows GPU bring-up via disposable VFIO Windows VMs, KDNET WinDbg debugging, and crash dump capture.
 - [docs/WDK_COMPAT.md](docs/WDK_COMPAT.md): Windows 10/11 WDDM & WDK compatibility rules and IRQL constraints.
 - [docs/OFFLINE_TESTING.md](docs/OFFLINE_TESTING.md) & [docs/REPLAY_TESTING.md](docs/REPLAY_TESTING.md): Offline unit/oracle testing and stock Windows driver replay methodology.
