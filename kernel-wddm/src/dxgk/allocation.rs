@@ -119,6 +119,9 @@ pub(super) struct Backing {
     residency: residency::Resident,
     charge: accounting::Charge,
     rows: u32,
+    /// 621.47 B+7c..7e and the 1400a6710 predicate. Written once before
+    /// the allocation is published to VidMm.
+    kinds: model::kinds::PteKinds,
     // state_lock protects next. The resident mutex protects the
     // per-allocation list and retirement against a pinned concurrent Open.
     next: *mut Backing,
@@ -174,13 +177,45 @@ pub(super) unsafe fn register(
     ctx: *mut WddmAdapterContext,
     a: *mut Backing,
     entry: WddmAllocationEntry,
-    input: AllocationInput,
+    mut input: AllocationInput,
     p: &mut Private,
+    rm: Option<model::kinds::Rm>,
 ) {
     unsafe {
+        addr_of_mut!((*a).metadata).write(model::Metadata::capture(p));
+        // 621.47 1418db5f0 and 1418df110, before publication (1418d5a30).
+        // The options provider (1418cdb70) values other than capability 0
+        // do not reach the kind. A refused query leaves the allocation as
+        // it was before this build: kind 6, nothing published.
+        let kinds = match rm {
+            Some(rm) => {
+                let options = model::layout::Options {
+                    cap0: true,
+                    cap88: false,
+                    extended_mask: false,
+                    preserve_cache: false,
+                    align_pitch: false,
+                    granularity: 0,
+                };
+                match (*a).metadata.pte_kinds(&mut input, options, &rm) {
+                    Ok(kinds) => kinds,
+                    Err(e) => {
+                        klog::record(
+                            b"KindErr",
+                            e.0 as u32 as u64,
+                            u64::from(u32::from_le_bytes(p[0x11e..0x122].try_into().unwrap())),
+                            u64::from_le_bytes(p[0x10..0x18].try_into().unwrap()),
+                            input.size,
+                        );
+                        model::kinds::PteKinds::PLAIN
+                    }
+                }
+            }
+            None => model::kinds::PteKinds::PLAIN,
+        };
+        addr_of_mut!((*a).kinds).write(kinds);
         addr_of_mut!((*a).input).write(input);
         addr_of_mut!((*a).entry).write(entry);
-        addr_of_mut!((*a).metadata).write(model::Metadata::capture(p));
         addr_of_mut!((*a).charge).write(accounting::Charge::default());
         addr_of_mut!((*a).residency).write((*a).metadata.initial_residency());
         (*a).rows = u32::from_le_bytes(p[0x6a..0x6e].try_into().unwrap());
@@ -233,6 +268,18 @@ unsafe fn lookup(ctx: *mut WddmAdapterContext, value: Pvoid) -> Option<Pin> {
             a = (*a).next;
         }
         None
+    }
+}
+
+/// The PTE kinds of a registered allocation and whether it asked for a
+/// compressible mapping. A handle that is no longer registered has none.
+pub(super) unsafe fn pte_kinds(
+    ctx: *mut WddmAdapterContext,
+    value: Pvoid,
+) -> Option<(model::kinds::PteKinds, u32)> {
+    unsafe {
+        let pin = lookup(ctx, value)?;
+        Some(((*pin.0).kinds, (*pin.0).metadata.surface.usage()))
     }
 }
 

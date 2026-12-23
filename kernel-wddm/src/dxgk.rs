@@ -354,6 +354,10 @@ pub struct WddmAdapterContext {
     device_group: rm_pool::DeviceGroup,
     pub wddm_state: WddmState,
     pub display: DisplayEngine,
+    /// Memory-system static configuration (`0x2080_0a1c`), read once per
+    /// start at PASSIVE_LEVEL. State 0 is not read, 1 valid, 2 refused.
+    memsys_state: AtomicU32,
+    memsys: [u8; 0x28],
 }
 
 /// NonPagedPool wrapper handed back to `dxgkrnl` as `hDevice` from `DxgkDdiCreateDevice`.
@@ -2215,6 +2219,7 @@ unsafe fn admit_start(
     ctx.d3d_q_head.store(0, Ordering::Release);
     ctx.d3d_q_tail.store(0, Ordering::Release);
     ctx.gsp_lock.store(0, Ordering::Release);
+    ctx.memsys_state.store(0, Ordering::Release);
     rm_pool::initialize(&mut ctx.rm_server);
     Ok(true)
 }
@@ -4044,6 +4049,66 @@ unsafe extern "system" fn dxgk_ddi_create_allocation(
     NtStatus::SUCCESS.raw()
 }
 
+/// RM inputs of the layout control `0x2080_1342` on GB202.
+///
+/// 621.47 1403e027d issues `0x2080_0a1c` (28h bytes) and keeps the
+/// answer for the memory manager. Only the GB202 rows of the kind
+/// selection are derived, so every other chip keeps kind 6. The MMU
+/// page set is the one this adapter publishes (64 KiB, 2 MiB, 512 MiB).
+/// IRQL: PASSIVE_LEVEL (takes `gsp_lock`).
+#[inline(never)]
+unsafe fn layout_rm(
+    ctx: &mut WddmAdapterContext,
+) -> Option<nv_win_core::wddm_state::allocation::kinds::Rm> {
+    use nv_win_core::surface::layout::{Compression, Kinds, Mmu, Policy};
+    let family = ctx.adapter.identity.map(|id| id.arch_family);
+    if family != Some(ArchFamily::Blackwell2) {
+        return None;
+    }
+    match ctx.memsys_state.load(Ordering::Acquire) {
+        1 => {}
+        0 if !ctx.gsp_session.is_null() => {
+            let mut answer = [0u8; 0x28];
+            let status = {
+                let _gsp_guard = GspLockGuard::acquire(&ctx.gsp_lock);
+                // SAFETY: the session outlives StartDevice..StopDevice and
+                // gsp_lock serialises every RPC on it.
+                let gsp = unsafe { &mut *ctx.gsp_session };
+                gsp.forward_rm_control_live(&mut ctx.bar0_map, 0x2080_0a1c, &mut answer)
+                    .unwrap_or_else(|status| status)
+            };
+            klog::record(
+                b"MemSys",
+                u64::from(status.0),
+                u64::from_le_bytes(answer[0..8].try_into().unwrap()),
+                u64::from_le_bytes(answer[0x10..0x18].try_into().unwrap()),
+                u64::from_le_bytes(answer[0x18..0x20].try_into().unwrap()),
+            );
+            if status != nv_win_abi::NvStatus::OK {
+                ctx.memsys_state.store(2, Ordering::Release);
+                return None;
+            }
+            ctx.memsys = answer;
+            ctx.memsys_state.store(1, Ordering::Release);
+        }
+        _ => return None,
+    }
+    let mut layout = Policy {
+        mmu: Some(Mmu {
+            big_page: 65536,
+            large: [true, true, false],
+        }),
+        force_small: false,
+        prefer_2m: false,
+        compression_quantum: 0,
+        compression_floor: false,
+        round_small_compressed: false,
+    };
+    let mut kinds = Kinds::default();
+    Compression(ctx.memsys).apply(&mut layout, &mut kinds);
+    Some(nv_win_core::wddm_state::allocation::kinds::Rm { layout, kinds })
+}
+
 /// The private buffer in info must be valid for the lifetime of this DDI.
 unsafe fn create_allocation_record(
     ctx: &mut WddmAdapterContext,
@@ -4063,7 +4128,7 @@ unsafe fn create_allocation_record(
             .p_private_driver_data
             .cast::<[u8; AllocationInput::PRIVATE_BYTES]>()
     };
-    let input = AllocationInput::decode_for(
+    let mut input = AllocationInput::decode_for(
         pdata,
         nv_win_core::wddm_state::allocation::access::Versions {
             major: ctx.platform.os.major,
@@ -4071,6 +4136,25 @@ unsafe fn create_allocation_record(
             provider: ctx.model.provider(),
         },
     )?;
+    let rm = unsafe { layout_rm(ctx) };
+    // 621.47 page selection after the layout query: a compressed local
+    // allocation takes the 64 KiB page class, which rounds its size and
+    // alignment to that granularity. A 4 KiB mapping is never eligible
+    // for the compressible kind (1419b2330). The request bits are tested
+    // before normalisation, so a request that loses compression there is
+    // rounded as well.
+    let compression_requested =
+        u32::from_le_bytes(pdata[0x11e..0x122].try_into().unwrap()) & 0x3000 != 0;
+    if rm.is_some()
+        && compression_requested
+        && input.policy.placement.preferred & 31 == segments::LOCAL
+    {
+        input.size = input
+            .size
+            .checked_add(0xffff)
+            .ok_or(NtStatus::INVALID_PARAMETER)?
+            & !0xffff;
+    }
     let policy = &input.policy;
     let placement = policy.placement;
     let aperture = nv_win_core::rmapi::coherent_aperture_bytes(
@@ -4147,7 +4231,7 @@ unsafe fn create_allocation_record(
         unsafe { core::ptr::addr_of_mut!((*raw.cast::<allocation::Backing>()).usage_hint).cast() };
     info.allocation_priority = input.priority;
     unsafe {
-        allocation::register(adapter_ptr, raw.cast(), entry, input, pdata);
+        allocation::register(adapter_ptr, raw.cast(), entry, input, pdata, rm);
     }
     Ok(entry.handle)
 }

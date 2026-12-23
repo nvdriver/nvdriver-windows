@@ -2,6 +2,7 @@
 //! by AcquireHandleData and the persistent references here are independent.
 
 pub mod access;
+pub mod kinds;
 pub mod layout;
 pub mod placement;
 pub mod query;
@@ -165,6 +166,11 @@ pub struct Surface {
 }
 
 impl Surface {
+    /// B+20, the usage word at private +20.
+    pub fn usage(&self) -> u32 {
+        self.words[0]
+    }
+
     pub fn capture(p: &Private) -> Self {
         let mut words = [0; 16];
         for (i, n) in words.iter_mut().enumerate() {
