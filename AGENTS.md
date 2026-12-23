@@ -12,7 +12,7 @@ How this orders the work:
 - Parity comes first. Rank work by parity gaps (capability and performance alike), then by unlocks.
 - Every observed disparity with stock gets a GitHub issue. Never describe a goal as achieved: state what was measured and what was not.
 - Every lock found gets an entry in [`docs/PARITY_AND_UNLOCKS.md`](docs/PARITY_AND_UNLOCKS.md) (what is locked, where stock enforces it, the evidence category) before it is enabled.
-- Overclocking is an unlock, not something to protect the user from: clock, power and voltage controls beyond stock's ranges are in scope. They are opt-in and non-persistent by default, and every run that raises a limit monitors temperature and backs off automatically when it gets too high. Leave the card's own firmware thermal shutdown alone.
+- Overclocking is an unlock, and all control goes to the user: voltage, clocks, power and the other performance settings are theirs to set, beyond stock's ranges. The one thing that stays is a safety shutdown that prevents hardware damage: every raised limit runs with temperature monitoring and automatic back-off, and the card's own firmware thermal shutdown is never disabled. Raised limits are opt-in and non-persistent by default.
 
 ## Repository Layout Map (Aligned 1:1 with `nvdriver`)
 

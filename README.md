@@ -25,7 +25,7 @@
 We are working toward two goals. **Neither is achieved yet.**
 
 1. **Parity.** Our goal is that everything the stock NVIDIA driver can do on your card, this driver does, at the same speed: every feature stock enables, and every benchmark, measured against stock on the same machine. Until then, each gap in capability or performance is a tracked defect.
-2. **Unlocks.** Our goal is to find where NVIDIA's driver holds your hardware back by policy rather than by physics (a feature switched off, a function restricted, performance capped), document exactly what is locked and how, and enable it. The card you bought should do everything its silicon can do. That includes overclocking: clock, power and voltage controls beyond the ranges stock allows are in scope, as an explicit opt-in with temperature monitoring and automatic back-off.
+2. **Unlocks.** Our goal is to find where NVIDIA's driver holds your hardware back by policy rather than by physics (a feature switched off, a function restricted, performance capped), document exactly what is locked and how, and enable it. The card you bought should do everything its silicon can do. That includes overclocking: control of the performance settings (voltage, clocks, power and the rest) belongs to the user, beyond the ranges stock allows, with a safety shutdown kept in place to prevent hardware damage.
 
 Parity comes first: an unlock is only worth having on a driver that already matches stock.
 
