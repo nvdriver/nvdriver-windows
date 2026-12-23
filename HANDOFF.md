@@ -15,6 +15,50 @@ Running engineering log for `nvdriver-windows` (latest status at the top). Updat
 
 ---
 
+## 2026-12-22 · 736 · GPU-bound gap split by kind of work; compressible PTE kinds wired from the allocation (build 20.0.16.2520, pre-flight)
+
+- Commit `5d1dce7`. Not yet run on the card. Before: `2519` Steel Nomad 12,055..12,097, stock 14,139..14,325.
+- VM run, D3D12 microbenchmarks (`C:\Temp\agentwork\gap\gpubench.py`, offscreen, wall time from `ExecuteCommandLists` to fence, median of the timed repetitions, two runs per driver, same 621.47 UMD, same VM):
+
+  | Test | stock 32.0.16.2147 ms | nvdriver 20.0.16.2519 ms | nvdriver / stock |
+  |---|---:|---:|---:|
+  | compute ALU | 152.4 | 152.5 | 1.00 |
+  | compute 2 GiB sequential copy | 133.2 | 133.0 | 1.00 |
+  | compute random reads in 2 GiB | 117.5 | 118.9 | 1.01 |
+  | compute random reads in 16 MiB | 73.3 | 73.1 | 1.00 |
+  | fill RGBA8 4K | 134.3 | 134.2 | 1.00 |
+  | fill RGBA16F 4K | 133.7 | 133.7 | 1.00 |
+  | 8M small triangles | 34.7 | 34.6 | 1.00 |
+  | texture random / neighbouring loads | 110.7..125.5 / 128.0 | 111.3..126.8 / 127.0..128.7 | 1.00 |
+  | depth test, random order | 62.8 | 64.0 | 1.02 |
+  | alpha blend RGBA16F 4K | 100.4 | 112.9 | 1.12 |
+  | depth write, back to front | 67.6 | 140.0 | 2.07 |
+  | 4x MSAA colour + depth | 17.3 | 141.0 | 8.2 |
+
+  Compute, memory, TLB reach, fill, geometry and texturing are equal. The gap is in depth writes, multisampled targets and blending. That rules out page size, clocks, power and the PCIe link as causes and points at framebuffer compression.
+- `[D]` 621.47 `nvlddmkm.sys` (cdb static disassembly, listings in `C:\Temp\agentwork\gap`):
+  - PTE kind, `1419b1fb0` (wrapper `1419b21b0`, tables `140ec5b60` / `140ec5b48`): with `DriverProtection` 0 the kind is the allocation's virtual `+2B8h`, `1400a64d0`, which returns allocation byte `+7Dh` for an eligible mapping and `+7Eh` otherwise.
+  - Eligibility, `1419b22a0`: capability `58h` clear, local segment, and either usage bit 25 with adapter `+C18Ch` non-zero and `1400a6710` true, or `1400a6710` true, page size not `1000h`, and capability `37h` set (or placement metadata `+10h` not `-1`). `1400a6710` is allocation `+E8h` bit 19 and `+1C0h & 3000h`.
+  - Capabilities, `1418bf6e0`: an `RTL_BITMAP` at adapter `+1B8h`. Bits `0`, `2`, `10h`, `11h`, `16h`, `25h`, `14h` are set first. Bit `37h` is set at `1418bf9fb` and cleared only when bit `35h`, the global at `14141986c` and bit `12h` are all set, or for architecture `1C0h` (which sets `58h`), or by the virtual-GPU routine `1418b5990`. Bit `12h` is not set for architecture `1B0h`. Adapter `+C18Ch` is 5 only for a virtual GPU guest (`1418c1dee`). So on GB202: `37h` set, `58h` clear, usage-bit-25 allocations never eligible.
+  - The three kinds, `1418df110` (called from `1418dda18`): a B8h packet, function `12h`, type `+28h`, attributes `+2Ch`, flags `+30h`, size `+38h`, second attributes `+5Ch`. `141970300` -> `140e5ade0` -> `14015da40` turns it into control `0x2080_1342` (38h bytes). Answer byte `+54h` goes to `+7Ch`. When the allocation has a physical pitch or asks for compression, `+7Dh` is the answer for attributes `& F9FFFFFFh` (or `+7Ch` when that changes nothing) and `+7Eh` the answer for `(attributes & FA7FC3FFh) | 02000000h`. Otherwise all three are `+7Ch`, which must be 0 or 6.
+  - Descriptor, `1418db5f0`: attributes are allocation `+94h` / `+98h`, which the constructor `1418d7090` reads from private data `+11Eh` / `+122h`. The type comes from the flag qword at private `+10h` (bit 1 -> 8, bit 3 -> 0, bit 4 -> 1, bit 5 -> 2, else 2 or 3 by bit 7). Compression bits 13:12 are cleared for flag bit 10, capability `58h`, and with capability 0 for flags `40002h` or usage bit 2 unless the second flag qword has bit 9.
+  - Placement without metadata, `1418d81ff`: allocation `+E8h` bit 19 set, `+9Ch` / `+A0h` take the normalised attributes, which is what the UMD reads back.
+  - RM kind selection, `1403de297..1403de34d`: forced kind 5 -> 6; type table `1403de37c` sends types 1 and 10h to the depth routine, 4, 7 and 9 to kind 7, the rest to 6 without compression, 9 when the request is 3 or the memory system byte `+4` is set, else 8. Memory system byte `+3` disables compression.
+  - `0x2080_0a1c` is 28h bytes in 621.47 (export record `140edfa30`).
+- The repository already held an offline model of all of this from 621.01 (`surface/layout.rs`, `wddm_state/allocation/{layout,query,placement}.rs`, `mmu/update.rs`), with no caller in the miniport. `dxgk/page_table.rs` passed a fixed kind 6.
+- Implemented:
+  - `wddm_state/allocation/kinds.rs`, `Metadata::pte_kinds`: normalises the descriptor, runs the three `0x2080_1342` queries against the layout model and commits the kinds, the two attribute words and the descriptor flags, so the published private data carries the granted compression bits and the plane kinds.
+  - Miniport: `layout_rm` reads `0x2080_0a1c` from GSP-RM once per start (`MemSys` in klog). `allocation::register` stores the kinds in the backing. `page_table::apply` looks the allocation up and passes `kind = +7Eh`, `alternate_kind = +7Dh`, the compression flag and usage bit 25, with capability `37h`.
+  - A local allocation that asks for compression has its size rounded to 64 KiB, as stock's page selection does, so every mapping of it uses the 64 KiB page class.
+  - GB202 only. Any other chip, a refused `0x2080_0a1c` or a refused query keeps kind 6 (`KindErr` in klog).
+- Different from stock: the query's geometry (size, pitch, alignment, page class) is discarded and the existing sizing is kept; the client value given to the page-size normaliser is 0 (not derived); the layout options other than capability 0 are the defaults; MMU page set and `round_small_compressed` are the values of the offline fixture, not read from the adapter.
+- Not derived: the depth-type routine behind RM `+1B0h` / `+1B8h` on 621.47 (the model answers 8 with compression, 6 without), the consumers of `0x2080_0a1c` on 621.47 (field meaning is from 621.01), whether capability bits 0 and `10h` are cleared later.
+- `[V]` `tools\validate_all.ps1` 6/6 on `5d1dce7` (log `C:\Temp\agentwork\gap\validate_2.log`, largest stack 984). New tests: six in `wddm_state::allocation::kinds`.
+- VM run, stock `32.0.16.2147` thermal baseline for later comparison: four Steel Nomad runs in 9 minutes (14,325 / 14,240 / 14,139 / 14,249, label `gap-stock-therm`), peak 70 C, 68 C in the last third, 574 W mean under load (limit 575 W, firmware maximum 600 W), fan 52% peak, graphics clock 2565..2707 MHz (`C:\Temp\agentwork\thermal_stock_base.csv`).
+- Next: package `C:\Temp\pkg_gap`, install over stock, cold boot, klog `MemSys` / `KindErr`, depth probe, `gpubench.py` (4x MSAA, depth write and blend must move), then the suite. Rollback: `C:\Temp\pkg_ctx` (`2519`).
+
+---
+
 ## 2026-12-22 · 736 · `MAIN` image in video memory measured: Steel Nomad +3.7% (build 20.0.16.2519)
 
 - VM run, `20.0.16.2519` (`80fbdf3`, `.sys` SHA-256 `B798D3397B59147E05C474948BC84E156A6FCAB2C8E81D700015B4E07D0B48CE`), installed in place and then cold-booted (boot 14:44 PST), MTT 1920x1080 only:
