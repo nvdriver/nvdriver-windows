@@ -15,6 +15,33 @@ Running engineering log for `nvdriver-windows` (latest status at the top). Updat
 
 ---
 
+## 2026-12-22 · 736 · Compressible PTE kinds measured: Steel Nomad +5.8%, Solar Bay +12.5%, Wukong unchanged; the completion poller spins a core and the GPU is starved in Wukong (build 20.0.16.2520)
+
+- VM run, `20.0.16.2520` (`5d1dce7`, `.sys` SHA-256 `4B1A21368CEC35E4798AD4924E92FB66B663B401ED69908652285F5CB7E3C709`, package `C:\Temp\pkg_gap`), installed over stock and cold-booted (boot 16:41 PST), MTT 1920x1080 only:
+  - klog after boot (`C:\Temp\agentwork\gap\klog_2520_boot.txt`): no `KindErr`, `GrMainFb` / `GrCtxOk` / `GrZcOk` as on `2519`. The `MemSys` record is older than the reader window and was not seen. D3D12 depth probe pixel `0x00ff00`. No TDR.
+  - Microbenchmarks (`gpubench.py`, `nv2520_a.json`), ms, stock / `2519` / `2520`: alpha blend RGBA16F 100.4 / 112.9 / **100.4**; depth write back to front 67.6 / 140.0 / **67.6**; 4x MSAA colour + depth 17.3 / 141.0 / **17.2**; depth test random order 62.8 / 64.0 / 62.8. The other ten tests are unchanged and equal to stock. Every test of this set now equals stock.
+  - Suite (labels `gap-2520-sn`, `gap-2520-rest`; stock and `2519` from the earlier entries):
+
+    | Workload | stock 32.0.16.2147 | 2519 | 2520 | 2520 / stock |
+    |---|---:|---:|---:|---:|
+    | Steel Nomad | 14,147 | 12,055..12,097 | 12,789 / 12,763 (warm-up 12,800) | 0.90 |
+    | Solar Bay Extreme DX12 | 51,483 | 39,408 | 44,266 / 44,325 / 44,538 | 0.86 |
+    | Wukong 1080p Cinematic | 121 FPS (5th pct 108, min 75..77) | 100 (89, 58..63) | 101 / 101 / 101 (89..90, 62..63) | 0.83 |
+    | Cyberpunk 2077 | 67.56 FPS | 70.35 | 70.24 / 69.68 / 69.21 | 1.03 |
+
+    Screenshots of Steel Nomad and Solar Bay are correct.
+- Compression accounts for the microbenchmark differences and about a third of the 3DMark gap. Wukong does not move, so its gap has another cause.
+- VM run, second probe set on `2520` (`C:\Temp\agentwork\gap\gpubench2.py`, `nv2520_b2.json`; stock numbers not taken yet): submission round trip 0.13 ms (0.09 ms polling the fence), 1000 queued 0.1 ms submissions 0.147 ms each, 200 queued 1 ms submissions 205.4 ms against 201.9 ms as one submission, paced 7 ms frames 141 FPS, 3 ms frames 348 FPS, 400 colour + depth clears 2.26 ms, 600 full-screen passes reading the previous 4K target 10.9 ms (RGBA8) / 20.9 ms (RGBA16F), 400 4K copies 10.1 ms, create + release of a 256x256 texture 572 us, of a 64 MiB buffer 2,066 us.
+- VM run, Wukong on `2520` with one `typeperf` and one `nvidia-smi -l 1` logger (label `gap-2520-wkprof`, `perf_nv2520_wk.csv`, `smi_nv2520_wk.csv`, window 17:36:30..17:38:30 of the scored run):
+  - GPU utilisation 88% mean (71..91), 352 W mean. The GPU is not the limit in this workload.
+  - The `System` process uses 99% of one core for as long as the game runs, menus included, and 1.5% when it does not. Game process 338% user + 81% kernel of 16 logical processors. 94,000 context switches/s, 57,000 interrupts/s, 86,000 page faults/s system-wide of which 3,800/s are the game's.
+  - `NtQuerySystemInformation` thread sample under a synthetic D3D12 load (`sysprof.py`): the thread that starts at `nvdriver_wddm.sys+0x2a340` takes 96% of a core with 2 context switches/s. That is `hw_completion_poller` (`kernel-wddm/src/dxgk.rs`), the only system thread the miniport creates.
+- What the poller does, from the source: `DxgkDdiSubmitCommandVirtual` queues the submission; the poller thread takes it off the queue, writes the GPFIFO entries and rings the doorbell; the same thread reads every channel's semaphore in a loop and calls `DxgkCbNotifyInterrupt` when one advances. `DxgkDdiInterruptRoutine` returns 0 without looking at the device. Both the submit step and the fence scan use `GspLockGuard::try_acquire` and skip the pass when any RM control is in flight on GSP-RM. The thread runs at PASSIVE_LEVEL at the default priority. 2026-12-18 entry: "They do not establish ... a stock equivalent to the busy poller."
+- Not measured yet: the same counters on stock; how long a submission waits in the queue and how often the poller finds the GSP lock taken.
+- Next: stock capture of the second probe set and of the Wukong counters, then counters in the poller (queue wait, lock misses), then REA of stock's submission and completion-interrupt path.
+
+---
+
 ## 2026-12-22 · 736 · GPU-bound gap split by kind of work; compressible PTE kinds wired from the allocation (build 20.0.16.2520, pre-flight)
 
 - Commit `5d1dce7`. Not yet run on the card. Before: `2519` Steel Nomad 12,055..12,097, stock 14,139..14,325.
