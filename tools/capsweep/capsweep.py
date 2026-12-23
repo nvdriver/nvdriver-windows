@@ -67,9 +67,24 @@ def boot_time():
     return time.time() - ctypes.windll.kernel32.GetTickCount64() / 1000.0
 
 
+def _k32():
+    import ctypes
+    k = ctypes.WinDLL("kernel32", use_last_error=True)
+    k.OpenProcess.restype = ctypes.c_void_p
+    k.OpenProcess.argtypes = [ctypes.c_ulong, ctypes.c_int, ctypes.c_ulong]
+    k.GetExitCodeProcess.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_ulong)]
+    k.CloseHandle.argtypes = [ctypes.c_void_p]
+    k.CreateMutexW.restype = ctypes.c_void_p
+    k.CreateMutexW.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_wchar_p]
+    k.WaitForSingleObject.argtypes = [ctypes.c_void_p, ctypes.c_ulong]
+    k.ReleaseMutex.argtypes = [ctypes.c_void_p]
+    return k
+
+
 def lock_is_stale(owner):
-    """True only when owner.txt names a sweep that cannot be running: another boot, or a dead process.
-    A lock without owner.txt was taken by something else (a probe using plain mkdir); it is never judged stale."""
+    """True only on proof that owner.txt names a sweep that cannot be running: another boot, or a process id
+    that no longer exists or has exited. Anything that cannot be determined (no owner.txt, which is how a lock
+    taken by a plain mkdir looks; unreadable content; access denied on the process) counts as a live owner."""
     import ctypes
     try:
         with open(owner) as f:
@@ -78,15 +93,47 @@ def lock_is_stale(owner):
         return False
     if abs(boot - boot_time()) > 30:
         return True
-    k = ctypes.windll.kernel32
-    k.OpenProcess.restype = ctypes.c_void_p
+    k = _k32()
     h = k.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
     if not h:
-        return True
+        return ctypes.get_last_error() == 87  # ERROR_INVALID_PARAMETER: no such process id
     code = ctypes.c_ulong(0)
-    alive = bool(k.GetExitCodeProcess(ctypes.c_void_p(h), ctypes.byref(code))) and code.value == 259  # STILL_ACTIVE
-    k.CloseHandle(ctypes.c_void_p(h))
-    return not alive
+    got = k.GetExitCodeProcess(h, ctypes.byref(code))
+    k.CloseHandle(h)
+    return bool(got) and code.value != 259  # 259 = STILL_ACTIVE
+
+
+def try_take_lock(path):
+    """One attempt to take the mkdir lock, including the takeover of an abandoned one. Every sweep does its
+    check, removal and mkdir while holding one named mutex, so a waiter can never delete the lock that another
+    sweep has just created. Returns True when the lock is now ours."""
+    k = _k32()
+    owner = os.path.join(path, "owner.txt")
+    m = k.CreateMutexW(None, False, "capsweep-gpu-lock-acquire")
+    if not m:
+        raise OSError("CreateMutexW failed")
+    r = k.WaitForSingleObject(m, 60000)
+    if r not in (0, 0x80):  # WAIT_OBJECT_0, WAIT_ABANDONED
+        k.CloseHandle(m)
+        return False
+    try:
+        if os.path.isdir(path) and lock_is_stale(owner):
+            print("gpu lock left by a sweep that no longer exists (crash or reboot); taking it over", flush=True)
+            try:
+                os.remove(owner)
+                os.rmdir(path)
+            except OSError:
+                return False
+        try:
+            os.mkdir(path)
+        except FileExistsError:
+            return False
+        with open(owner, "w") as f:
+            f.write("%d %d\n" % (os.getpid(), int(boot_time())))
+        return True
+    finally:
+        k.ReleaseMutex(m)
+        k.CloseHandle(m)
 
 
 def run_group(name, script, timeout):
@@ -146,34 +193,18 @@ def main():
 
     locked = False
     if a.gpu_lock:
-        owner = os.path.join(a.gpu_lock, "owner.txt")
         waited = 0
         while True:
-            try:
-                os.mkdir(a.gpu_lock)
-                with open(owner, "w") as f:
-                    f.write("%d %d\n" % (os.getpid(), int(boot_time())))
+            if try_take_lock(a.gpu_lock):
                 locked = True
                 break
-            except FileExistsError:
-                if lock_is_stale(owner):
-                    print("gpu lock left by a process that no longer exists (crash or reboot); taking it over", flush=True)
-                    try:
-                        os.remove(owner)
-                    except OSError:
-                        pass
-                    try:
-                        os.rmdir(a.gpu_lock)
-                    except OSError:
-                        pass
-                    continue
-                if waited >= a.lock_timeout:
-                    print("gpu lock %s still held after %d s; if no sweep or probe is running, delete that directory "
-                          "and start again" % (a.gpu_lock, waited), flush=True)
-                    return 3
-                print("gpu lock busy, waiting 30 s ...", flush=True)
-                time.sleep(30)
-                waited += 30
+            if waited >= a.lock_timeout:
+                print("gpu lock %s still held after %d s; if no sweep or probe is running, delete that directory "
+                      "and start again" % (a.gpu_lock, waited), flush=True)
+                return 3
+            print("gpu lock busy, waiting 30 s ...", flush=True)
+            time.sleep(30)
+            waited += 30
     try:
         vcs = video_controllers()
         nv = next((v for v in vcs if "NVIDIA" in str(v.get("Name", "")).upper() or "VEN_10DE" in str(v.get("PNPDeviceID", "")).upper()), None)
