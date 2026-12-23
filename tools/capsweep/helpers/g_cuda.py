@@ -80,13 +80,18 @@ with R.test("cuda.device") as t:
                  "max_threads_per_block": 1, "clock_rate_khz": 13, "pci_bus_id": 33, "pci_device_id": 34,
                  "pci_domain_id": 50, "unified_addressing": 41, "tcc_driver": 35, "global_memory_bus_width": 37,
                  "memory_clock_rate_khz": 36}
+        bad = ["%s=%d" % (n, t.ev[n]) for n in ("cuDeviceGet", "cuDeviceGetName", "cuDeviceTotalMem_v2") if t.ev[n] != 0]
         for k, a in attrs.items():
             v = i32(0)
             rr = cu.cuDeviceGetAttribute(C.byref(v), a, d)
             t.ev[k] = v.value if rr == 0 else "CUresult %d" % rr
+            if rr != 0:
+                bad.append("cuDeviceGetAttribute(%s)=%d" % (k, rr))
         t.ev["compute_capability"] = "%s.%s" % (t.ev["compute_capability_major"], t.ev["compute_capability_minor"])
         if r == 0:
             dev = d
+        if bad:
+            t.fail("non-zero CUresult: " + ", ".join(bad))
 
 ctx = None
 if dev is not None:

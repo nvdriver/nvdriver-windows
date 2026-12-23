@@ -60,6 +60,35 @@ def nvidia_marketing_version(drv):
         return None
 
 
+def boot_time():
+    """Seconds since the epoch at which Windows booted (stable to a second or two within one boot)."""
+    import ctypes
+    ctypes.windll.kernel32.GetTickCount64.restype = ctypes.c_uint64
+    return time.time() - ctypes.windll.kernel32.GetTickCount64() / 1000.0
+
+
+def lock_is_stale(owner):
+    """True only when owner.txt names a sweep that cannot be running: another boot, or a dead process.
+    A lock without owner.txt was taken by something else (a probe using plain mkdir); it is never judged stale."""
+    import ctypes
+    try:
+        with open(owner) as f:
+            pid, boot = (int(x) for x in f.read().split()[:2])
+    except (OSError, ValueError):
+        return False
+    if abs(boot - boot_time()) > 30:
+        return True
+    k = ctypes.windll.kernel32
+    k.OpenProcess.restype = ctypes.c_void_p
+    h = k.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+    if not h:
+        return True
+    code = ctypes.c_ulong(0)
+    alive = bool(k.GetExitCodeProcess(ctypes.c_void_p(h), ctypes.byref(code))) and code.value == 259  # STILL_ACTIVE
+    k.CloseHandle(ctypes.c_void_p(h))
+    return not alive
+
+
 def run_group(name, script, timeout):
     out = os.path.join(WORK, "group_%s.json" % name)
     log = os.path.join(WORK, "group_%s.log" % name)
@@ -105,6 +134,7 @@ def main():
     ap.add_argument("--out", required=True, help="result JSON path")
     ap.add_argument("--only", default="", help="comma-separated group names: " + ",".join(g[0] for g in GROUPS))
     ap.add_argument("--gpu-lock", default="", help="directory used as a mkdir-lock; held for the whole sweep")
+    ap.add_argument("--lock-timeout", type=int, default=3600, help="seconds to wait for a busy --gpu-lock before giving up")
     ap.add_argument("--md", default="", help="also write a Markdown report (see report.py)")
     ap.add_argument("--claims", default=os.path.join(ROOT, "claims.json"), help="claims table for the report")
     a = ap.parse_args()
@@ -116,14 +146,34 @@ def main():
 
     locked = False
     if a.gpu_lock:
+        owner = os.path.join(a.gpu_lock, "owner.txt")
+        waited = 0
         while True:
             try:
                 os.mkdir(a.gpu_lock)
+                with open(owner, "w") as f:
+                    f.write("%d %d\n" % (os.getpid(), int(boot_time())))
                 locked = True
                 break
             except FileExistsError:
+                if lock_is_stale(owner):
+                    print("gpu lock left by a process that no longer exists (crash or reboot); taking it over", flush=True)
+                    try:
+                        os.remove(owner)
+                    except OSError:
+                        pass
+                    try:
+                        os.rmdir(a.gpu_lock)
+                    except OSError:
+                        pass
+                    continue
+                if waited >= a.lock_timeout:
+                    print("gpu lock %s still held after %d s; if no sweep or probe is running, delete that directory "
+                          "and start again" % (a.gpu_lock, waited), flush=True)
+                    return 3
                 print("gpu lock busy, waiting 30 s ...", flush=True)
                 time.sleep(30)
+                waited += 30
     try:
         vcs = video_controllers()
         nv = next((v for v in vcs if "NVIDIA" in str(v.get("Name", "")).upper() or "VEN_10DE" in str(v.get("PNPDeviceID", "")).upper()), None)
@@ -157,11 +207,16 @@ def main():
     finally:
         if locked:
             try:
+                try:
+                    os.remove(os.path.join(a.gpu_lock, "owner.txt"))
+                except OSError:
+                    pass
                 os.rmdir(a.gpu_lock)
             except OSError as e:
                 print("WARNING: could not remove gpu lock: %s" % e, flush=True)
     if a.md:
-        subprocess.run([sys.executable, os.path.join(ROOT, "report.py"), a.out, a.md, "--claims", a.claims])
+        # The JSON is already saved; a failed report must still be visible to the caller.
+        return subprocess.run([sys.executable, os.path.join(ROOT, "report.py"), a.out, a.md, "--claims", a.claims]).returncode
     return 0
 
 

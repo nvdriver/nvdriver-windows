@@ -141,22 +141,22 @@ here**.
 
 | # | Claim (source) | Stock 621.47 | nvdriver 2534 | Verdict |
 |---:|---|---|---|---|
-| [#150](https://github.com/nvdriver/nvdriver-windows/issues/150) | WDDM 3.3 miniport (README:21,23,116,128) | 3.2 | 2.6 | does not hold; stock itself is 3.2 |
-| [#151](https://github.com/nvdriver/nvdriver-windows/issues/151) | WDDM 2.4 miniport (PARITY:29,40,44,55,59) | 3.2 | 2.6 | does not hold as written; the two documents disagree with each other and with the measurement |
-| [#152](https://github.com/nvdriver/nvdriver-windows/issues/152) | Hardware-accelerated GPU scheduling (README:192) | supported 1, enabled 1 | 0, 0 | does not hold |
-| [#153](https://github.com/nvdriver/nvdriver-windows/issues/153) | Adapter perf data live temperature (PARITY:44,55) | 31.8 C | 32.6 C | holds; stock does this too. Memory frequency and power fields are 0 on nvdriver |
-| [#154](https://github.com/nvdriver/nvdriver-windows/issues/154) | Vulkan 1.4, RTX 5090 enumerated (README:24,102,206; PARITY:80) | 1.4.357, 1 device, `vkCreateDevice` 0, compute PASS | 1.4.357, 1 device, `vkCreateDevice` -3 | enumeration holds; device creation does not work |
-| [#155](https://github.com/nvdriver/nvdriver-windows/issues/155) | Vulkan ICD init (PARITY:29,43,60) | NVIDIA 621.47 | NVIDIA 621.47 | holds; stock does this too |
-| [#156](https://github.com/nvdriver/nvdriver-windows/issues/156) | OpenGL 4.6 (README:24,102,206; PARITY:80) | 4.6.0, FBO PASS | 4.6.0, FBO FAIL | context holds; the FBO test fails |
-| [#157](https://github.com/nvdriver/nvdriver-windows/issues/157) | D3D12 3D graphics and games (README:24,34-48,130,178; PARITY:80) | FL 12_2, SM 6.8, DXR 1.2, compute PASS | identical | holds for capability tiers and compute; games and FPS are not in the sweep |
-| [#158](https://github.com/nvdriver/nvdriver-windows/issues/158) | D3D11 compute and games (README:24,130; PARITY:80) | FL 12_1, compute PASS | identical | holds for what the sweep measures |
-| [#130](https://github.com/nvdriver/nvdriver-windows/issues/130) | DXGI adapter with 30,720 MiB (PARITY:60) | 32,187 MiB | 30,720 MiB | holds as a number; it is 1,467 MiB less than stock |
-| [#159](https://github.com/nvdriver/nvdriver-windows/issues/159) | CUDA 13.5, context and kernel launch (README:24,96,129,206; PARITY:29,43,58,80) | all PASS | `cuInit` 0, 13.5, CC 12.0, 170 SMs, bus 6; context creation bugchecks the guest | device query holds; context and kernel launch do not hold on 2534 |
-| [#132](https://github.com/nvdriver/nvdriver-windows/issues/132) | llama.cpp, CUDA Graphs, ONNX Runtime CUDA results | not covered | not covered | not measurable here (cannot run: needs a CUDA context) |
-| [#160](https://github.com/nvdriver/nvdriver-windows/issues/160) | DirectML PASS, cos_sim 1.0 (README:24,98,130,206; PARITY:51,60,80) | PASS, 1.0000001 | PASS, 1.0000001 | holds; stock does this too |
-| [#161](https://github.com/nvdriver/nvdriver-windows/issues/161) | Inbox Windows ML inference | not covered | not covered | not measurable here |
-| [#129](https://github.com/nvdriver/nvdriver-windows/issues/129) | Hardware NVDEC H.264 / HEVC / AV1, 2 NVDEC, 8192x8192 (README:24,100,206) | 2 NVDEC, 9 of 9 decodes PASS | D3D11 and D3D12 decodes FAIL (6 of 6); CUDA path not run (bugcheck) | does not hold on 2534 |
-| [#162](https://github.com/nvdriver/nvdriver-windows/issues/162) | Unlimited NVENC sessions, no consumer cap (README:24,101,118,206; PARITY:42,74,81) | 12 of 12 sessions, no refusal up to the test ceiling | first encode bugchecks the guest | not measurable on 2534; up to 12 sessions stock does this too, so the tested range is not an unlock |
+| 1 | WDDM 3.3 miniport (README:21,23,116,128) | 3.2 | 2.6 | does not hold; stock itself is 3.2 |
+| 2 | WDDM 2.4 miniport (PARITY:29,40,44,55,59) | 3.2 | 2.6 | does not hold as written; the two documents disagree with each other and with the measurement |
+| 3 | Hardware-accelerated GPU scheduling (README:192) | supported 1, enabled 1 | 0, 0 | does not hold |
+| 4 | Adapter perf data live temperature (PARITY:44,55) | 31.8 C | 32.6 C | holds; stock does this too. Memory frequency and power fields are 0 on nvdriver |
+| 5 | Vulkan 1.4, RTX 5090 enumerated (README:24,102,206; PARITY:80) | 1.4.357, 1 device, `vkCreateDevice` 0, compute PASS | 1.4.357, 1 device, `vkCreateDevice` -3 | enumeration holds; device creation does not work |
+| 6 | Vulkan ICD init (PARITY:29,43,60) | NVIDIA 621.47 | NVIDIA 621.47 | holds; stock does this too |
+| 7 | OpenGL 4.6 (README:24,102,206; PARITY:80) | 4.6.0, FBO PASS | 4.6.0, FBO FAIL | context holds; the FBO test fails |
+| 8 | D3D12 3D graphics and games (README:24,34-48,130,178; PARITY:80) | FL 12_2, SM 6.8, DXR 1.2, compute PASS | identical | holds for capability tiers and compute; games and FPS are not in the sweep |
+| 9 | D3D11 compute and games (README:24,130; PARITY:80) | FL 12_1, compute PASS | identical | holds for what the sweep measures |
+| 10 | DXGI adapter with 30,720 MiB (PARITY:60) | 32,187 MiB | 30,720 MiB | holds as a number; it is 1,467 MiB less than stock |
+| 11 | CUDA 13.5, context and kernel launch (README:24,96,129,206; PARITY:29,43,58,80) | all PASS | `cuInit` 0, 13.5, CC 12.0, 170 SMs, bus 6; context creation bugchecks the guest | device query holds; context and kernel launch do not hold on 2534 |
+| 12 | llama.cpp, CUDA Graphs, ONNX Runtime CUDA results | not covered | not covered | not measurable here (cannot run: needs a CUDA context) |
+| 13 | DirectML PASS, cos_sim 1.0 (README:24,98,130,206; PARITY:51,60,80) | PASS, 1.0000001 | PASS, 1.0000001 | holds; stock does this too |
+| 14 | Inbox Windows ML inference | not covered | not covered | not measurable here |
+| 15 | Hardware NVDEC H.264 / HEVC / AV1, 2 NVDEC, 8192x8192 (README:24,100,206) | 2 NVDEC, 9 of 9 decodes PASS | D3D11 and D3D12 decodes FAIL (6 of 6); CUDA path not run (bugcheck) | does not hold on 2534 |
+| 16 | Unlimited NVENC sessions, no consumer cap (README:24,101,118,206; PARITY:42,74,81) | 12 of 12 sessions, no refusal up to the test ceiling | first encode bugchecks the guest | not measurable on 2534; up to 12 sessions stock does this too, so the tested range is not an unlock |
 | 17 | Full encoder telemetry (PARITY:74) | encoder sessions query OK; 12 sessions, 30 fps seen at peak | encoder sessions query returns Not Supported | does not hold; stock does this |
 | 18 | nvidia-smi and `-q` rc 0, 0 ERR! (README:24,103,120,206; PARITY:29,43,57,80) | rc 0, 0 ERR!, 99 N/A | rc 0, 0 ERR!, 94 N/A, two fields "Invalid Argument" | holds; stock does this too |
 | 19 | nvidia-smi values: temperature, T.Limit, power, VRAM, UUID, GSP firmware version (PARITY:29,57) | all present, GSP version N/A | all present, GSP version 620.67.01 | holds; the GSP version is the one field nvdriver shows and stock does not |
@@ -173,7 +173,7 @@ here**.
 
 ## Issues filed from this diff
 
-| # | Title | Area | Size |
+| Issue | Title | Area | Size |
 |---:|---|---|---|
 | [#150](https://github.com/nvdriver/nvdriver-windows/issues/150) | Compute-process channel never runs: CUDA context, NVENC and OpenCL hang the node 0 channel (GP_GET stays 0) | A | L |
 | [#151](https://github.com/nvdriver/nvdriver-windows/issues/151) | `DxgkDdiResetFromTimeout` returns C0000001 when the GSP lock is busy, turning a hang into bugcheck 0x116 | A | M |

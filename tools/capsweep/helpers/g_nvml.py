@@ -272,6 +272,7 @@ def f_fan(t):
     for i in range(min(n, 8)):
         r2, v2 = u_get("nvmlDeviceGetFanSpeed_v2", u32(i))
         per.append({"fan": i, "rc": r2, "percent": v2})
+        out.append(("nvmlDeviceGetFanSpeed_v2[%d]" % i, r2))
     t.ev["per_fan"] = per
     return out
 
@@ -312,6 +313,7 @@ def f_enc(t):
     for i, name in enumerate(("h264", "hevc", "av1")):
         r2, v = u_get("nvmlDeviceGetEncoderCapacity", u32(i))
         t.ev["encoder_capacity_%s_percent" % name] = v if r2 == 0 else "rc %d (%s)" % (r2, estr(r2))
+        out.append(("nvmlDeviceGetEncoderCapacity[%s]" % name, r2))
     c, f, l = u32(0), u32(0), u32(0)
     r = call("nvmlDeviceGetEncoderStats", C.cast(C.pointer(c), vp), C.cast(C.pointer(f), vp), C.cast(C.pointer(l), vp))
     t.ev["encoder_stats"] = {"session_count": c.value, "average_fps": f.value, "average_latency_us": l.value}

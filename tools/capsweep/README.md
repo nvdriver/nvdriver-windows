@@ -19,8 +19,13 @@ C:\Python314\python.exe capsweep.py --out <name>.json --md <name>.md --gpu-lock 
 - `--only vulkan,d3d12,...` restricts the run to some groups. Groups: `display` (WDDM queries + display list),
   `nvml` (includes nvidia-smi), `nvapi`, `vulkan`, `d3d12` (includes DXGI), `d3d11`, `opengl`, `opencl`, `cuda`,
   `directml`, `ngx`, `video_decode` (alias `nvdec`), `nvenc`.
-- `--gpu-lock <dir>` takes the mkdir lock for the whole run (waits 30 s between attempts) and removes it at the end,
-  including when a group fails. Without the option the caller must hold the lock.
+- `--gpu-lock <dir>` takes the mkdir lock for the whole run (waits 30 s between attempts, gives up after
+  `--lock-timeout` seconds, default 3600) and removes it at the end, including when a group fails. The sweep writes
+  `owner.txt` (process id and boot time) into the lock; a lock whose owner is from an earlier boot or is no longer
+  running, for example after a bugcheck, is taken over. A lock without `owner.txt` belongs to something else and is
+  only waited for. Without the option the caller must hold the lock.
+- Thermal guard of the NVENC session ramp: it stops before a new session at 83 C, kills all sessions at once at
+  87 C, and also stops when `nvidia-smi` gives no temperature reading.
 - `--md` renders the Markdown report through `report.py`; `python report.py a.json a.md --claims claims.json` does the
   same later. The claims section is driven by `claims.json` and always reports the driver that the JSON was taken on.
 - The full run took 28 s of group time on the stock driver (`header.group_seconds` in the JSON).

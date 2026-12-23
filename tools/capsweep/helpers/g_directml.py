@@ -108,8 +108,8 @@ if ort is not None and np is not None:
         t.ev["cpu_fallback_disabled"] = True
         if sess.get_providers()[0] != "DmlExecutionProvider":
             t.fail("session did not bind DmlExecutionProvider: %s" % sess.get_providers())
-        elif err > 1e-3:
-            t.fail("DirectML output differs from CPU reference, max_abs_err=%g" % err)
+        elif not np.all(np.isfinite(y)) or not np.all(np.isfinite(ref)) or not np.isfinite(err) or err > 1e-3:
+            t.fail("DirectML output differs from CPU reference or is not finite, max_abs_err=%g" % err)
         else:
             t.ok("Conv/Relu/GlobalAveragePool/Flatten/MatMul ran on DirectML (CPU fallback disabled), max_abs_err=%.3g" % err)
 

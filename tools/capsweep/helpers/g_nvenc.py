@@ -40,7 +40,7 @@ def err_tail(err, n=4):
     return [l for l in err.strip().splitlines() if l.strip()][-n:]
 
 
-def encode_test(cid, codec, extra, expect_codec):
+def encode_test(cid, codec, extra, expect_codec, expect_pix_fmt=None, expect_profile=None):
     with R.test(cid) as t:
         out = os.path.join(WORK, cid.replace(".", "_") + ".mkv")
         if os.path.exists(out):
@@ -62,15 +62,21 @@ def encode_test(cid, codec, extra, expect_codec):
         t.ev["ffprobe"] = st
         if st.get("codec_name") != expect_codec or str(st.get("nb_read_frames")) != "60":
             t.fail("ffprobe saw codec=%s frames=%s (expected %s / 60)" % (st.get("codec_name"), st.get("nb_read_frames"), expect_codec))
+        elif expect_pix_fmt and st.get("pix_fmt") != expect_pix_fmt:
+            t.fail("ffprobe saw pix_fmt=%s (expected %s)" % (st.get("pix_fmt"), expect_pix_fmt))
+        elif expect_profile and expect_profile.lower() not in str(st.get("profile", "")).lower():
+            t.fail("ffprobe saw profile=%s (expected %s)" % (st.get("profile"), expect_profile))
         else:
             t.ok("60 frames 1280x720 encoded, %s %s %s" % (st.get("codec_name"), st.get("profile"), st.get("pix_fmt")))
 
 
 encode_test("nvenc.h264", "h264_nvenc", ["-preset", "p4", "-b:v", "4M"], "h264")
 encode_test("nvenc.hevc", "hevc_nvenc", ["-preset", "p4", "-b:v", "4M"], "hevc")
-encode_test("nvenc.hevc_main10", "hevc_nvenc", ["-preset", "p4", "-b:v", "4M", "-pix_fmt", "p010le", "-profile:v", "main10"], "hevc")
+encode_test("nvenc.hevc_main10", "hevc_nvenc", ["-preset", "p4", "-b:v", "4M", "-pix_fmt", "p010le", "-profile:v", "main10"], "hevc",
+            expect_pix_fmt="yuv420p10le", expect_profile="Main 10")
 encode_test("nvenc.av1", "av1_nvenc", ["-preset", "p4", "-b:v", "4M"], "av1")
-encode_test("nvenc.av1_10bit", "av1_nvenc", ["-preset", "p4", "-b:v", "4M", "-pix_fmt", "p010le"], "av1")
+encode_test("nvenc.av1_10bit", "av1_nvenc", ["-preset", "p4", "-b:v", "4M", "-pix_fmt", "p010le"], "av1",
+            expect_pix_fmt="yuv420p10le")
 
 
 def smi_sessions():
@@ -88,6 +94,12 @@ def last_frame(path):
         return 0
 
 
+def fresh_temp():
+    """One retry: a missing reading must stop the ramp, not disable the guard."""
+    tc = gpu_temp()
+    return tc if tc is not None else gpu_temp()
+
+
 with R.test("nvenc.session_limit") as t:
     procs = []
     refused_at = None
@@ -99,9 +111,12 @@ with R.test("nvenc.session_limit") as t:
     t.ev["max_tested"] = MAX_SESSIONS
     try:
         for k in range(1, MAX_SESSIONS + 1):
-            tc = gpu_temp()
+            tc = fresh_temp()
             temps.append(tc)
-            if tc is not None and tc >= T_STOP:
+            if tc is None:
+                thermal = "no GPU temperature reading before session %d; ramp stopped (the guard needs one)" % k
+                break
+            if tc >= T_STOP:
                 thermal = "GPU %.1f C >= %d C before starting session %d; ramp stopped" % (tc, T_STOP, k)
                 break
             prog = os.path.join(WORK, "ramp_%02d.progress" % k)
@@ -124,8 +139,11 @@ with R.test("nvenc.session_limit") as t:
                     ok = True
                     break
                 time.sleep(0.5)
-                tc = gpu_temp()
-                if tc is not None and tc >= T_KILL:
+                tc = fresh_temp()
+                if tc is None:
+                    thermal = "GPU temperature reading lost during ramp; stopped"
+                    break
+                if tc >= T_KILL:
                     thermal = "GPU %.1f C >= %d C during ramp; killed, test not repeated" % (tc, T_KILL)
                     break
             if thermal:
@@ -143,15 +161,22 @@ with R.test("nvenc.session_limit") as t:
                 if p.poll() is None:
                     p.kill()
                 break
-        # all sessions that were opened must still be alive and advancing
-        alive_before = [last_frame(pr) for (p, pr, e) in procs]
-        time.sleep(2.5)
-        alive_after = [last_frame(pr) for (p, pr, e) in procs]
-        advancing = sum(1 for (p, pr, e), a, b in zip(procs, alive_before, alive_after) if p.poll() is None and b > a)
+        advancing = 0
         t.ev["sessions_opened"] = len(procs)
+        if thermal:
+            # Thermal abort: take the load off first, measure nothing at peak.
+            for p, pr, e in procs:
+                if p.poll() is None:
+                    p.kill()
+        else:
+            # all sessions that were opened must still be alive and advancing
+            alive_before = [last_frame(pr) for (p, pr, e) in procs]
+            time.sleep(2.5)
+            alive_after = [last_frame(pr) for (p, pr, e) in procs]
+            advancing = sum(1 for (p, pr, e), a, b in zip(procs, alive_before, alive_after) if p.poll() is None and b > a)
+            t.ev["nvidia_smi_at_peak(sessionCount, averageFps, utilization.encoder)"] = smi_sessions()
+            t.ev["gpu_temp_c_at_peak"] = gpu_temp()
         t.ev["sessions_alive_and_advancing_at_peak"] = advancing
-        t.ev["nvidia_smi_at_peak(sessionCount, averageFps, utilization.encoder)"] = smi_sessions()
-        t.ev["gpu_temp_c_at_peak"] = gpu_temp()
     finally:
         for p, pr, e in procs:
             if p.poll() is None:
