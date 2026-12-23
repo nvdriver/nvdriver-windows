@@ -1,5 +1,6 @@
 {
  "dir": "nvdriver-B",
+ "reps": 3,
  "cp": {
   "runs": [
    {

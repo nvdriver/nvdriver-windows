@@ -1,5 +1,6 @@
 {
  "dir": "stock-A",
+ "reps": 3,
  "cp": {
   "runs": [
    {

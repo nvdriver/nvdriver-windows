@@ -1,5 +1,6 @@
 {
  "dir": "stock-A-sbe",
+ "reps": 3,
  "cp": {
   "runs": [],
   "avg": null,

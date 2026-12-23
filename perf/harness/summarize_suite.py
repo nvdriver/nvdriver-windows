@@ -15,11 +15,11 @@ from statistics import median
 def p1_low(ms):
     s = sorted(ms); return 1000.0 / s[min(len(s) - 1, math.floor(0.99 * len(s)))]
 
-def cp(d):
+def cp(d, reps):
     runs = []
-    for i in (1, 2, 3):
+    for i in range(1, reps + 1):
         j = d / f"cp_r{i}.json"
-        if not j.exists(): continue
+        if not j.exists(): raise SystemExit(f"{d.name}: missing cp_r{i}.json ({reps} scored runs expected)")
         info = json.loads(j.read_bytes())["Data"]
         ms = []
         with open(d / f"cp_r{i}-frames.csv", newline="") as f:
@@ -32,11 +32,11 @@ def cp(d):
                          res=f'{info["renderWidth"]}x{info["renderHeight"]}', gpu=info["gpuName"], drv=info["gpuDriverVersion"], vram=info["gpuMemory"]))
     return runs
 
-def tdm(d, test):
+def tdm(d, test, reps):
     runs = []
-    for i in (1, 2, 3):
+    for i in range(1, reps + 1):
         z = d / f"{test}_r{i}.3dmark-result"
-        if not z.exists(): continue
+        if not z.exists(): raise SystemExit(f"{d.name}: missing {z.name} ({reps} scored runs expected)")
         with zipfile.ZipFile(z) as zf:
             xml = zf.read("Result.xml").decode()
             raw = json.loads(zf.read("RawMonitoringData.json"))
@@ -57,11 +57,25 @@ def stats(runs, key):
     m = median(v); return dict(values=v, median=m, spread_pct=(max(v) - min(v)) / m * 100.0)
 
 d = Path(sys.argv[1]); out = {"dir": d.name}
-for name, runs in (("cp", cp(d)), ("sn", tdm(d, "sn")), ("sbe", tdm(d, "sbe")), ("sbedx", tdm(d, "sbedx"))):
+meta = json.loads((d / "meta.json").read_text(encoding="utf-8-sig")) if (d / "meta.json").exists() else {}
+# Suites recorded before `reps` and `workloads` were written to meta.json ran three scored runs;
+# their workloads are inferred from the files present.
+reps = int(meta.get("reps", 3)); out["reps"] = reps
+present = lambda k, ext: any(d.glob(f"{k}_r*{ext}"))
+workloads = meta.get("workloads") or [k for k, ext in (("cp", ".json"), ("wk", "-result.png"), ("sn", ".3dmark-result"), ("sbe", ".3dmark-result"), ("sbedx", ".3dmark-result")) if present(k, ext)]
+if isinstance(workloads, str): workloads = [workloads]
+done = (d / "DONE").read_text(encoding="utf-8-sig").strip() if (d / "DONE").exists() else "missing"
+if not done.startswith("OK"): raise SystemExit(f"{d.name}: suite did not finish cleanly (DONE: {done})")
+for name in ("cp", "sn", "sbe", "sbedx"):
+    if name not in workloads: out[name] = dict(runs=[], avg=None, low1=None, score=None); continue
+    runs = cp(d, reps) if name == "cp" else tdm(d, name, reps)
     out[name] = dict(runs=runs, avg=stats(runs, "avg"), low1=stats(runs, "low1"), score=stats(runs, "score"))
-wk = d / "wk_manual.json"
-if wk.exists():
-    runs = json.loads(wk.read_text()); out["wk"] = dict(runs=runs, avg=stats(runs, "avg"), low5=stats(runs, "low5"))
+if "wk" in workloads:
+    wk = d / "wk_manual.json"
+    if not wk.exists(): raise SystemExit(f"{d.name}: wk_manual.json missing (read the {reps} Wukong result screens into it first)")
+    runs = json.loads(wk.read_text())
+    if len(runs) != reps: raise SystemExit(f"{d.name}: wk_manual.json has {len(runs)} runs, {reps} expected")
+    out["wk"] = dict(runs=runs, avg=stats(runs, "avg"), low5=stats(runs, "low5"))
 for f in ("meta.json", "events.json"):
     if (d / f).exists(): out[f[:-5]] = json.loads((d / f).read_text(encoding="utf-8-sig"))
 (d / "summary.json").write_text(json.dumps(out, indent=1))

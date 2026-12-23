@@ -6,11 +6,11 @@
 .DESCRIPTION
     Run it in the interactive desktop session (it clicks through the Wukong and 3DMark UIs at
     1920x1080 and takes screenshots), for example from a scheduled task with /IT, after a cold
-    boot. It reads C:\Temp\bench\next.json:
+    boot. It reads the -Config file (default C:\Temp\bench\next.json):
 
         {"label": "stock-B", "workloads": ["cp", "wk", "sn", "sbedx"], "reps": 3}
 
-    and writes C:\Temp\bench\<label>\: log.txt, meta.json (driver, hashes, display), the game
+    and writes <OutRoot>\<label>\ (default C:\Temp\bench): log.txt, meta.json (driver, hashes, display), the game
     reports, .3dmark-result files, events.json (display/driver/application errors during the
     suite) and DONE. Per workload: one warm-up run (discarded; the only run with screenshots),
     then <reps> scored runs, 20 s apart.
@@ -25,6 +25,14 @@
     launch without a launch-option prompt. UI coordinates assume 1920x1080 and 3DMark 2.32.
     Summarize a pulled result directory with summarize_suite.py.
 #>
+param(
+    # JSON with label, workloads and reps (see .DESCRIPTION).
+    [string]$Config = 'C:\Temp\bench\next.json',
+    # Result directories are created under this root, one per label.
+    [string]$OutRoot = 'C:\Temp\bench',
+    # Steam library "common" directory that holds the games.
+    [string]$SteamLibrary = 'C:\Program Files (x86)\Steam\steamapps\common'
+)
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
 Add-Type @"
@@ -74,12 +82,13 @@ public class DD {
 "@
 function Displays { [DD]::List() }
 # ---- paired benchmark suite (runs in the interactive session; lib.ps1 is prepended) ----
-$cfg = gc C:\Temp\bench\next.json -raw | ConvertFrom-Json
+$cfg = gc $Config -raw | ConvertFrom-Json
 $label = $cfg.label; $workloads = @($cfg.workloads); $reps = [int]$cfg.reps
-$out = "C:\Temp\bench\$label"; New-Item -ItemType Directory -Force $out | Out-Null
+if ($reps -lt 1) { throw 'reps must be at least 1' }
+$out = Join-Path $OutRoot $label; New-Item -ItemType Directory -Force $out | Out-Null
 function Log($m){ Add-Content "$out\log.txt" ("{0} {1}" -f (Get-Date -Format 'HH:mm:ss'), $m) }
 function Fail($m){ Log "FAIL $m"; Set-Content "$out\DONE" "FAIL $m"; exit 1 }
-$steam = 'C:\Program Files (x86)\Steam\steamapps\common'
+$steam = $SteamLibrary
 $cpSettings = "$env:LOCALAPPDATA\CD Projekt Red\Cyberpunk 2077\UserSettings.json"
 $wkSettings = "$steam\Black Myth Wukong Benchmark Tool\b1\Saved\Config\Windows\GameUserSettings.ini"
 
@@ -92,7 +101,7 @@ function Preflight {
   if (@($att).Count -ne 1 -or $att -notmatch 'MTT1337' -or $att -notmatch '1920x1080@60') { Fail "display: $att" }
   $gpu = Get-CimInstance Win32_VideoController | ? Name -match '5090'
   $meta = [ordered]@{
-    label = $label; started = (Get-Date -Format o); gpu = $gpu.Name; driver_version = $gpu.DriverVersion
+    label = $label; reps = $reps; workloads = $workloads; started = (Get-Date -Format o); gpu = $gpu.Name; driver_version = $gpu.DriverVersion
     boot = (Get-CimInstance Win32_OperatingSystem).LastBootUpTime.ToString('o'); os = (Get-CimInstance Win32_OperatingSystem).Version
     display = "$att".Trim()
     kmd = (Get-CimInstance Win32_SystemDriver | ? { $_.Name -match '^(nvlddmkm|nvdriver_wddm)$' -and $_.State -eq 'Running' } | % { $p = $_.PathName -replace '^\\\?\?\\',''; "$($_.Name) $p sha256=$((Get-FileHash $p).Hash)" })
@@ -181,16 +190,21 @@ function Run-3DM($test, $tag) {
 
 Preflight
 $evStart = Get-Date
+# A timeout, crash or missing result is a stop signal: nothing is retried, the remaining
+# workloads are not started, and the suite reports FAIL so the cause is inspected first.
+$failed = $null
 foreach ($w in $workloads) {
   $tags = @('warm') + (1..$reps | % { "r$_" })
   foreach ($tag in $tags) {
-    $ok = switch ($w) { 'cp' { Run-CP $tag } 'wk' { Run-WK $tag } 'sn' { Run-3DM 'sn' $tag } 'sbe' { Run-3DM 'sbe' $tag } 'sbedx' { Run-3DM 'sbedx' $tag } }
-    if (-not $ok) { Log "$w $tag FAILED - retry once"; Start-Sleep 20; $ok = switch ($w) { 'cp' { Run-CP $tag } 'wk' { Run-WK $tag } 'sn' { Run-3DM 'sn' $tag } 'sbe' { Run-3DM 'sbe' $tag } 'sbedx' { Run-3DM 'sbedx' $tag } }; if (-not $ok) { Log "$w ABANDONED at $tag"; break } }
+    $ok = switch ($w) { 'cp' { Run-CP $tag } 'wk' { Run-WK $tag } 'sn' { Run-3DM 'sn' $tag } 'sbe' { Run-3DM 'sbe' $tag } 'sbedx' { Run-3DM 'sbedx' $tag } default { Log "unknown workload $w"; $false } }
+    if (-not $ok) { $failed = "$w $tag"; break }
     Start-Sleep 20
   }
+  if ($failed) { break }
 }
-Get-Process 3DMark,javaw -ea 0 | Stop-Process -Force
+Get-Process 3DMark,javaw,Cyberpunk2077,b1-Win64-Shipping -ea 0 | Stop-Process -Force
 $ev = Get-WinEvent -FilterHashtable @{LogName='System'; StartTime=$evStart} -ea 0 | ? { $_.Id -in 4101,4116,4117 -or ($_.ProviderName -match 'nvlddmkm|nvdriver|Display' -and $_.Level -le 3) }
 $app = Get-WinEvent -FilterHashtable @{LogName='Application'; StartTime=$evStart; Level=2} -ea 0 | ? { $_.Message -match 'dwm\.exe|Cyberpunk|b1-Win64|3DMark(SteelNomad|SolarBay)' }
 @{ system_display_events = @($ev | % { "$($_.TimeCreated.ToString('o')) $($_.Id) $($_.ProviderName)" }); app_errors = @($app | % { "$($_.TimeCreated.ToString('o')) $($_.Id) " + $_.Message.Substring(0,[math]::Min(160,$_.Message.Length)) }); logonui = @(Get-Process LogonUI -ea 0).Count; finished = (Get-Date -Format o) } | ConvertTo-Json | Set-Content "$out\events.json"
+if ($failed) { Log "SUITE FAILED at $failed"; Set-Content "$out\DONE" "FAIL $failed"; exit 1 }
 Log "SUITE DONE"; Set-Content "$out\DONE" 'OK'
