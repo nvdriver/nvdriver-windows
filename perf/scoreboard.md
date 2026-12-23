@@ -27,10 +27,10 @@ Boot `2026-12-23T00:00:16`, power plan Balanced, hardware scheduling default. Me
 
 | Workload | Averages (FPS) | Median average | Low | Spread | 3DMark score | Settings (identical on both drivers) |
 |---|---|---:|---|---:|---|---|
-| Cyberpunk 2077 2.51 (D3D12) | 70.15, 71.93, 70.79 | **70.79** | 56.95, 58.14, 57.97 → **57.97** (1% low) | 2.52% | — | Settings (identical on both drivers) |
-| Black Myth: Wukong Benchmark Tool 1.0.3.14649 (UE5 D3D12) | 101, 101, 101 | **101** | 89, 89, 89 → **89** (5th pct) | 0.00% | — | 1920×1080 borderless, High preset, FSR 2 Quality (sharpness 0.5), ray tracing off, frame generation off, VSync off, uncapped |
-| 3DMark Steel Nomad 1.0 (D3D12) | 125.55, 126.40, 125.86 | **125.86** | 110.84, 111.36, 111.31 → **111.31** (1% low) | 0.68% | 12,555, 12,640, 12,585 → **12,585** | 1920×1080 borderless, Cinematic preset, FSR at 100% resolution, full ray tracing off, frame generation off, VSync off, uncapped |
-| 3DMark Solar Bay Extreme 1.0 (D3D12 + DXR) | 305.32, 306.67, 308.04 | **306.67** | 263.46, 264.26, 266.41 → **264.26** (1% low) | 0.89% | 43,660, 43,854, 44,049 → **43,854** | default run (3840×2160 render target), 3DMark 2.32.8919 |
+| Cyberpunk 2077 2.51 (D3D12) | 70.15, 71.93, 70.79 | **70.79** | 56.95, 58.14, 57.97 → **57.97** (1% low) | 2.52% | — | 1920×1080 borderless, High preset, FSR 2 Quality (sharpness 0.5), ray tracing off, frame generation off, VSync off, uncapped |
+| Black Myth: Wukong Benchmark Tool 1.0.3.14649 (UE5 D3D12) | 101, 101, 101 | **101** | 89, 89, 89 → **89** (5th pct) | 0.00% | — | 1920×1080 borderless, Cinematic preset, FSR at 100% resolution, full ray tracing off, frame generation off, VSync off, uncapped |
+| 3DMark Steel Nomad 1.0 (D3D12) | 125.55, 126.40, 125.86 | **125.86** | 110.84, 111.36, 111.31 → **111.31** (1% low) | 0.68% | 12,555, 12,640, 12,585 → **12,585** | default run (3840×2160 render target), 3DMark 2.32.8919 |
+| 3DMark Solar Bay Extreme 1.0 (D3D12 + DXR) | 305.32, 306.67, 308.04 | **306.67** | 263.46, 264.26, 266.41 → **264.26** (1% low) | 0.89% | 43,660, 43,854, 44,049 → **43,854** | default run (2560×1440 render target, ray-traced reflections), rendering API DX12, 3DMark 2.32.8919 |
 
 ### Stock NVIDIA `32.0.16.2147` (`nvlddmkm.sys` SHA-256 `65D6A3F5D8AF3955A3E7026FE650343C9C3101B94C14224164A9D27AF6E03774`)
 

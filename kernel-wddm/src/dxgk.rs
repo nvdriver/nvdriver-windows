@@ -4068,28 +4068,35 @@ unsafe fn layout_rm(
     match ctx.memsys_state.load(Ordering::Acquire) {
         1 => {}
         0 if !ctx.gsp_session.is_null() => {
-            let mut answer = [0u8; 0x28];
-            let status = {
-                let _gsp_guard = GspLockGuard::acquire(&ctx.gsp_lock);
+            // The lock is held from the state re-check to the state store, so
+            // two first allocations cannot both write `memsys`, and a reader
+            // that sees state 1 never observes a partial answer.
+            let _gsp_guard = GspLockGuard::acquire(&ctx.gsp_lock);
+            if ctx.memsys_state.load(Ordering::Acquire) == 0 {
+                let mut answer = [0u8; 0x28];
                 // SAFETY: the session outlives StartDevice..StopDevice and
                 // gsp_lock serialises every RPC on it.
                 let gsp = unsafe { &mut *ctx.gsp_session };
-                gsp.forward_rm_control_live(&mut ctx.bar0_map, 0x2080_0a1c, &mut answer)
-                    .unwrap_or_else(|status| status)
-            };
-            klog::record(
-                b"MemSys",
-                u64::from(status.0),
-                u64::from_le_bytes(answer[0..8].try_into().unwrap()),
-                u64::from_le_bytes(answer[0x10..0x18].try_into().unwrap()),
-                u64::from_le_bytes(answer[0x18..0x20].try_into().unwrap()),
-            );
-            if status != nv_win_abi::NvStatus::OK {
-                ctx.memsys_state.store(2, Ordering::Release);
+                let status = gsp
+                    .forward_rm_control_live(&mut ctx.bar0_map, 0x2080_0a1c, &mut answer)
+                    .unwrap_or_else(|status| status);
+                klog::record(
+                    b"MemSys",
+                    u64::from(status.0),
+                    u64::from_le_bytes(answer[0..8].try_into().unwrap()),
+                    u64::from_le_bytes(answer[0x10..0x18].try_into().unwrap()),
+                    u64::from_le_bytes(answer[0x18..0x20].try_into().unwrap()),
+                );
+                if status == nv_win_abi::NvStatus::OK {
+                    ctx.memsys = answer;
+                    ctx.memsys_state.store(1, Ordering::Release);
+                } else {
+                    ctx.memsys_state.store(2, Ordering::Release);
+                }
+            }
+            if ctx.memsys_state.load(Ordering::Acquire) != 1 {
                 return None;
             }
-            ctx.memsys = answer;
-            ctx.memsys_state.store(1, Ordering::Release);
         }
         _ => return None,
     }
