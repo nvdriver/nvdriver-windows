@@ -4,6 +4,14 @@ Running engineering log for `nvdriver-windows` (latest status at the top). Updat
 
 ---
 
+## 2026-12-23 06:00 UTC · Paired suite on `20.0.16.2520` published; `20.0.16.2521` bugchecks at boot
+
+- VM run, full paired suite on `20.0.16.2520` (`.sys` SHA-256 `4B1A21368CEC35E4798AD4924E92FB66B663B401ED69908652285F5CB7E3C709`), cold boot `2026-12-23T00:00:16` guest time, warm-up + 3 scored runs, no display/driver/application events, `LogonUI` 0. Medians vs. stock `32.0.16.2147` (pass of 2026-12-22): Cyberpunk 70.79 FPS (1.048×), Wukong 101 FPS (0.835×), Steel Nomad 12,585 (0.890×), Solar Bay Extreme DX12 43,854 (0.852×). `compare_cyberpunk.py`: 58 fields matched. Results in `perf/results/2026-12-23/nvdriver-E.json`; README, chart and `perf/scoreboard.md` updated.
+- VM run, `20.0.16.2521` (guest commit `781006b`, BAR1 bind + CPU host aperture, not merged): bugcheck `0x116` (`VIDEO_TDR_FAILURE`, parameter 3 `0xC0000001`, parameter 4 `3`) about one minute after every boot, five minidumps `C:\Windows\Minidump\122226-*.dmp`. Not analysed yet. Removed from the guest (`pnputil /delete-driver ... /uninstall` also removed the running `.sys`; the `2520` package had to be deleted and re-added from `C:\Temp\pkg_2520`).
+- Host: the Linux host panicked when libvirt unbound `nouveau` from the passed-through card at VM start (`nve0_bo_move_copy` during `nouveau_ttm_fini`). `nouveau` is now blocked on the host (`/etc/modprobe.d/blacklist-nouveau.conf`); the card has no host driver between VM runs.
+- State left: nvdriver `20.0.16.2520` installed and cold-booted, MTT-only display.
+- Not verified: the cause of the `2521` bugcheck; why the guest shut down at 21:40 host time on 2026-12-22 before the host panic.
+
 ## 2026-12-23 00:10 UTC · Paired benchmark suite published: `20.0.16.2519` vs. stock `32.0.16.2147`
 
 - VM runs on `win10` (RTX 5090 `GB202`), same 621.47 UMD, MTT 1920×1080 as the only display, warm-up + 3 scored runs, no display/driver/application error events on either driver. Medians, stock → nvdriver: Cyberpunk 2077 67.56 → 70.35 FPS (1.04×); Wukong 121 → 100 FPS (0.83×); Steel Nomad 14,147 → 11,914 (0.84×); Solar Bay Extreme DX12 51,483 → 39,408 (0.77×). Full tables, method and build history (`2516`/`2518`/`2519`) in `perf/scoreboard.md`; summaries in `perf/results/2026-12-22/`; scripts `perf/harness/paired_suite.ps1` and `summarize_suite.py`.
