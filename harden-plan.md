@@ -19,7 +19,12 @@ Goal: a user can boot Windows on bare metal and play on nvdriver without babysit
 
 ## Stage 2: soak (VM)
 - 12-hour loop of the four benchmarks; then 24 hours mixed (game + video playback + alt-tab script).
-- Track per hour: frame time, VRAM and kernel pool use, handle counts, temperature, event log. Any upward drift is a failure.
+- Track per hour: frame time, VRAM and kernel pool use, handle counts, temperature, event log.
+- How drift is judged, so two testers reach the same verdict:
+  - The first hour is settling time and is not scored. Hour 2 is the reference.
+  - Only matched windows are compared: the same workload at the same point of the loop, and idle points between loop iterations for memory and handles.
+  - Fail if, against the reference window: median frame time is more than 3% higher or the 1% low more than 5% lower in any two consecutive hours; VRAM in use at an idle point is more than 64 MiB higher; the driver's kernel pool use at an idle point is more than 1 MiB higher and still rising over the last three hours; process or system handle counts at an idle point are more than 100 higher and still rising; steady-state GPU temperature under the same workload is more than 3 °C higher.
+  - Any driver, display or application error in the event log is a failure regardless of the numbers.
 - Thermal guard stays on: back off at 83 °C, kill at 87 °C.
 
 ## Stage 3: game matrix (VM)
@@ -39,7 +44,7 @@ Goal: a user can boot Windows on bare metal and play on nvdriver without babysit
 
 ## Exit gate ("stable for real gaming")
 - Zero bugchecks and zero unrecovered hangs across stages 1–3, and two consecutive trial weeks.
-- Every injected fault recovered; no drift in the 24-hour soak.
+- Every injected fault recovered; the 24-hour soak passes the drift rules of stage 2.
 - At least 18 of 20 matrix titles pass, with issues filed for the rest.
 - Bare-metal checklist fully passed on a real monitor.
 - Known limits written in the README (DLSS, anti-cheat, anything still open).
