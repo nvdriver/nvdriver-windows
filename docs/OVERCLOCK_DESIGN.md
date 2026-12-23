@@ -72,11 +72,15 @@ Until then it is listed here and absent from the driver.
      reset uses to remove a hung channel. Bound: 1 s for all channels to report idle.
   3. If any channel has not stopped within that bound, perform the adapter-wide reset, which tears down all
      channels and leaves the GPU with default settings and no work. Bound: the reset's own timeout.
-  4. If the temperature is still at or above the threshold 5 s after the load is gone, or step 3 failed, log it
-     and leave the GPU idle with defaults; from here only the firmware's own slowdown and shutdown act. The
-     driver does not resume work on its own.
+  4. If the adapter-wide reset fails, the driver knows neither whether work has stopped nor which settings are
+     active. It keeps submissions blocked and requests a hardware reset of the device through the bus (the
+     secondary-bus reset the driver already uses for recovery), which stops the GPU regardless of its state.
+  5. If that also fails, the state of the GPU is **unknown**: submissions stay blocked, the event is logged and
+     shown, and only the firmware's own slowdown and shutdown remain as protection. The same holds when the
+     load is gone (steps 1 to 4 succeeded) but the temperature is still at or above the threshold 5 s later.
+     In neither case does the driver resume work on its own.
   Applications see a device-removed error. Work resumes only when the temperature is below the back-off
-  threshold and, after step 3 or 4, only for newly created devices.
+  threshold and, after step 3 or later, only for newly created devices; after step 5 only after a restart.
 - **Fault** (a timeout reset, a GPU exception reported by the firmware, a lost sensor reading for 500 ms): restore
   defaults. A raised setting never survives a driver reset.
 - A missing or implausible sensor reading counts as too hot. The watchdog cannot be switched off while a setting
