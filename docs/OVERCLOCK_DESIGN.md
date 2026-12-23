@@ -65,8 +65,18 @@ Until then it is listed here and absent from the driver.
 - **Back off** (default 83 °C, or power above the applied limit by more than 5% for one second, or a fan that
   reads 0 rpm while commanded above 0): restore every control to its default, log the reason, tell the user
   interface. The workload keeps running.
-- **Stop load** (default 87 °C, or temperature still rising 2 s after a back off): in addition, stop submitting
-  work to the GPU until the temperature is below the back-off threshold; applications see a device-removed error.
+- **Stop load** (default 87 °C, or temperature still rising 2 s after a back off): in addition, take the load off
+  the GPU, in this order, each step bounded:
+  1. Refuse new submissions and discard work that is queued in the driver but not yet given to the GPU.
+  2. Disable and preempt every channel that is running or has work pending, the same operation the timeout
+     reset uses to remove a hung channel. Bound: 1 s for all channels to report idle.
+  3. If any channel has not stopped within that bound, perform the adapter-wide reset, which tears down all
+     channels and leaves the GPU with default settings and no work. Bound: the reset's own timeout.
+  4. If the temperature is still at or above the threshold 5 s after the load is gone, or step 3 failed, log it
+     and leave the GPU idle with defaults; from here only the firmware's own slowdown and shutdown act. The
+     driver does not resume work on its own.
+  Applications see a device-removed error. Work resumes only when the temperature is below the back-off
+  threshold and, after step 3 or 4, only for newly created devices.
 - **Fault** (a timeout reset, a GPU exception reported by the firmware, a lost sensor reading for 500 ms): restore
   defaults. A raised setting never survives a driver reset.
 - A missing or implausible sensor reading counts as too hot. The watchdog cannot be switched off while a setting
@@ -99,9 +109,19 @@ overheating. The driver can state it; it cannot protect against it.
 
 ### 4.4 Stability run
 
-A built-in sequence the tool can start: a GPU load for a chosen time (default 10 min) with the watchdog active,
-recording peak temperatures, power, clock, fan speed, corrected and uncorrected error counts and any reset. The
-result is stored with the values tested. Only a passed run makes values eligible for "apply at start".
+A built-in sequence the tool can start: a GPU load for a chosen time (minimum and default 10 min) with the
+watchdog active, recording peak temperatures, power, clock, fan speed, corrected and uncorrected error counts and
+any reset. The result is stored with the values tested.
+
+The run **passes** only if all of these hold from its first to its last second:
+- the tested values were the active values throughout (no watchdog back off, no stop load, no trial rollback, no
+  restore to defaults for any reason);
+- no driver reset, no GPU exception reported by the firmware, no uncorrected memory error, no bugcheck;
+- no lost sensor reading, and the peak temperature stayed below the back-off threshold;
+- the load ran for the full time and its result check, where the load has one, matched.
+
+Anything else is a failed run, including a run that reaches its end at restored defaults. Only a passed run makes
+values eligible for "apply at start", and only that exact set of values.
 
 ## 5. Interface
 
@@ -114,9 +134,14 @@ result is stored with the values tested. Only a passed run makes values eligible
 
 ## 6. Work order
 
-1. Trace on stock, read-only: the SET layouts and range checks of the clock, voltage and fan controls; what the
-   firmware answers to an out-of-range power limit request **in the direction of safety only** (a value below the
-   minimum), which shows whether the firmware checks the range itself without raising anything.
+1. Trace on stock, read-only: the SET layouts and range checks of the clock, voltage and fan controls.
+   Whether the firmware checks the power-limit range itself cannot be learned from stock, because stock's kernel
+   handler rejects an out-of-range request before it reaches the firmware. It can be learned on nvdriver, where
+   the host-side handler is ours: send one request **below the minimum** (the direction that cannot raise
+   anything) straight to the firmware and record its answer. A refusal shows that the firmware checks the lower
+   bound; an acceptance shows that it does not (the default is then restored at once). Either result says
+   nothing certain about the upper bound: what the firmware does above 600 W stays **unknown** until an
+   above-maximum request is sent, and that is an owner approval point (step 4).
 2. Implement the watchdog and the restore-defaults path, and prove them in the VM with default-range values only:
    lower the watchdog thresholds below the idle temperature and check that each stage triggers and restores.
 3. Implement the power limit within the stock range (parity with `nvidia-smi -pl`), then trial and confirmation.
@@ -139,5 +164,5 @@ result is stored with the values tested. Only a passed run makes values eligible
    section 3.
 3. Trial time 30 s and the step bounds in 4.2.
 4. "Apply at start" only after a passed stability run.
-5. Approval to send, on stock, one power limit request below the minimum (step 1 of the work order). It cannot
-   raise anything; it is listed because it is a write outside the default range.
+5. Approval to send, on nvdriver, one power limit request below the minimum directly to the firmware (step 1 of
+   the work order). It cannot raise anything; it is listed because it is a write outside the default range.
