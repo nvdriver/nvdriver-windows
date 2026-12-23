@@ -25,9 +25,9 @@
 We are working toward two goals. **Neither is achieved yet.**
 
 1. **Parity.** Our goal is that everything the stock NVIDIA driver can do on your card, this driver does, at the same speed: every feature stock enables, and every benchmark, measured against stock on the same machine. Until then, each gap in capability or performance is a tracked defect.
-2. **Unlocks.** Our goal is to find where NVIDIA's driver holds your hardware back by policy rather than by physics (a feature switched off, a function restricted, performance capped), document exactly what is locked and how, and enable it. The card you bought should do everything its silicon can do.
+2. **Unlocks.** Our goal is to find where NVIDIA's driver holds your hardware back by policy rather than by physics (a feature switched off, a function restricted, performance capped), document exactly what is locked and how, and enable it. The card you bought should do everything its silicon can do. That includes overclocking: clock, power and voltage controls beyond the ranges stock allows are in scope, as an explicit opt-in with temperature monitoring and automatic back-off.
 
-Parity comes first: an unlock is only worth having on a driver that already matches stock. Hardware protection (thermal and electrical limits) is physics, not policy, and stays in place.
+Parity comes first: an unlock is only worth having on a driver that already matches stock.
 
 **Where we are today.** Not at parity: see the [paired benchmarks](#paired-benchmarks-nvdriver_wddmsys-vs-stock-nvidia-62147) for measured performance against stock and the [open issues](https://github.com/nvdriver/nvdriver-windows/issues) for missing capabilities. The restrictions targeted and lifted so far are listed in [docs/PARITY_AND_UNLOCKS.md](docs/PARITY_AND_UNLOCKS.md); that inventory is incomplete.
 
