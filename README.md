@@ -20,6 +20,17 @@
 
 **A 100% Rust (`#![no_std]`), clean-room, open-source NVIDIA WDDM 3.3 kernel-mode driver (`nvdriver_wddm.sys`) for Windows — built on the architecture and hardware research of [`nvdriver/nvdriver`](https://github.com/nvdriver/nvdriver).**
 
+## Mission
+
+We are working toward two goals. **Neither is achieved yet.**
+
+1. **Parity.** Our goal is that everything the stock NVIDIA driver can do on your card, this driver does, at the same speed: every feature stock enables, and every benchmark, measured against stock on the same machine. Until then, each gap in capability or performance is a tracked defect.
+2. **Unlocks.** Our goal is to find where NVIDIA's driver holds your hardware back by policy rather than by physics (a feature switched off, a function restricted, performance capped), document exactly what is locked and how, and enable it. The card you bought should do everything its silicon can do.
+
+Parity comes first: an unlock is only worth having on a driver that already matches stock. Hardware protection (thermal and electrical limits) is physics, not policy, and stays in place.
+
+**Where we are today.** Not at parity: see the [paired benchmarks](#paired-benchmarks-nvdriver_wddmsys-vs-stock-nvidia-62147) for measured performance against stock and the [open issues](https://github.com/nvdriver/nvdriver-windows/issues) for missing capabilities. The restrictions targeted and lifted so far are listed in [docs/PARITY_AND_UNLOCKS.md](docs/PARITY_AND_UNLOCKS.md); that inventory is incomplete.
+
 > **Project Status: Alpha Release ([`v0.3.0`](https://github.com/nvdriver/nvdriver-windows/releases/tag/v0.3.0) · WDDM 3.3 `20.0.16.2511`) — Installable (`.msi`) & Live-Verified on RTX 5090**
 > `nvdriver_wddm.sys` is **installable today** via our standard Windows Installer (**`.msi`**) or PowerShell installer ([`tools/install_driver.ps1`](tools/install_driver.ps1)) and is **live-verified on an NVIDIA GeForce RTX 5090 (`GB202`)** running **D3D12 & D3D11 3D games and benchmarks** (Cyberpunk 2077 2.51, Black Myth: Wukong, 3DMark Steel Nomad and Solar Bay Extreme incl. DXR ray tracing, Togges, Untitled Goose Game, Wobbly Life), CUDA 13.5 (`llama.cpp`), ONNX Runtime CUDA/cuDNN 9, DirectML/Windows ML (D3D12), OpenGL 4.6, Vulkan 1.4 device enumeration, hardware NVDEC (H.264/HEVC/AV1), **unlocked concurrent NVENC (10/10 sessions)**, and full `nvidia-smi` telemetry (`0 ERR!`).
 >

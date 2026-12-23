@@ -2,6 +2,18 @@
 
 These rules apply to every agent and subagent working in this directory. Put them in every subagent brief that could touch hardware, the original NVIDIA Windows driver, or driver logic. They mirror [`nvdriver/nvdriver`](https://github.com/nvdriver/nvdriver) so `nvdriver` contributors can move seamlessly between Linux and Windows driver development.
 
+## Mission (aspirational: neither goal is achieved yet)
+
+1. **Parity.** Everything the stock NVIDIA driver can do on the card, this driver does, at the same speed: every feature stock enables, every benchmark, measured against stock on the same machine.
+2. **Unlocks.** Find where the stock driver holds the hardware back by policy rather than by physics (a feature switched off, a function restricted, performance capped), document exactly what is locked and how, and enable it.
+
+How this orders the work:
+
+- Parity comes first. Rank work by parity gaps (capability and performance alike), then by unlocks.
+- Every observed disparity with stock gets a GitHub issue. Never describe a goal as achieved: state what was measured and what was not.
+- Every lock found gets an entry in [`docs/PARITY_AND_UNLOCKS.md`](docs/PARITY_AND_UNLOCKS.md) (what is locked, where stock enforces it, the evidence category) before it is enabled.
+- Hardware protection (thermal and electrical limits) is physics, not policy. Do not remove it. Raising a limit inside the firmware's own envelope is opt-in, non-persistent, and runs with temperature monitoring and automatic back-off.
+
 ## Repository Layout Map (Aligned 1:1 with `nvdriver`)
 
 - `src/common/abi/` (`nv-win-abi`) — `#![no_std]`, `#![forbid(unsafe_code)]` wire/WDDM/D3DKMTEscape ABI codecs and exact `size_of`/`offset_of` layout tests.
