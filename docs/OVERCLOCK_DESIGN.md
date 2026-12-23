@@ -73,8 +73,10 @@ Until then it is listed here and absent from the driver.
   3. If any channel has not stopped within that bound, perform the adapter-wide reset, which tears down all
      channels and leaves the GPU with default settings and no work. Bound: the reset's own timeout.
   4. If the adapter-wide reset fails, the driver knows neither whether work has stopped nor which settings are
-     active. It keeps submissions blocked and requests a hardware reset of the device through the bus (the
-     secondary-bus reset the driver already uses for recovery), which stops the GPU regardless of its state.
+     active. It keeps submissions blocked and requests a hardware reset of the device through the bus (a
+     function-level or secondary-bus reset), which stops the GPU regardless of its state. **The driver has no
+     such reset today**; it has to be traced on stock, implemented and verified by fault injection before any
+     raised setting is offered. Until it exists, a failed adapter-wide reset leads directly to step 5.
   5. If that also fails, the state of the GPU is **unknown**: submissions stay blocked, the event is logged and
      shown, and only the firmware's own slowdown and shutdown remain as protection. The same holds when the
      load is gone (steps 1 to 4 succeeded) but the temperature is still at or above the threshold 5 s later.
@@ -146,7 +148,9 @@ values eligible for "apply at start", and only that exact set of values.
    bound; an acceptance shows that it does not (the default is then restored at once). Either result says
    nothing certain about the upper bound: what the firmware does above 600 W stays **unknown** until an
    above-maximum request is sent, and that is an owner approval point (step 4).
-2. Implement the watchdog and the restore-defaults path, and prove them in the VM with default-range values only:
+2. Implement the watchdog, the restore-defaults path and the bus-level reset of 4.1 step 4, and prove them in the
+   VM with default-range values only (the reset by fault injection: a forced hang with the adapter-wide reset
+   made to fail):
    lower the watchdog thresholds below the idle temperature and check that each stage triggers and restores.
 3. Implement the power limit within the stock range (parity with `nvidia-smi -pl`), then trial and confirmation.
 4. **Owner approval point:** first request above a stock default. Each new control and each extended range starts
