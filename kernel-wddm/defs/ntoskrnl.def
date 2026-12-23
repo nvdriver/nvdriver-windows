@@ -19,6 +19,7 @@ EXPORTS
     IoGetDeviceProperty
     IoOpenDeviceRegistryKey
     IoOpenDriverRegistryKey
+    IoQueryFullDriverPath
     IofCallDriver
     IofCompleteRequest
     KeAcquireInStackQueuedSpinLock
@@ -60,12 +61,18 @@ EXPORTS
     PsGetCurrentThread
     PsSetCreateProcessNotifyRoutineEx
     PsTerminateSystemThread
+    RtlAnsiStringToUnicodeString
+    RtlAppendUnicodeStringToString
     RtlCmDecodeMemIoResource
+    RtlCopyUnicodeString
+    RtlFreeUnicodeString
     RtlGetVersion
+    RtlInitAnsiString
     RtlInitUnicodeString
     ZwClose
     ZwCreateFile
     ZwEnumerateValueKey
+    ZwFlushBuffersFile
     ZwOpenKey
     ZwQueryInformationFile
     ZwQueryKey
