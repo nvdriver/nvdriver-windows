@@ -4,6 +4,19 @@ Running engineering log for `nvdriver-windows` (latest status at the top). Updat
 
 ---
 
+## 2026-12-24 · 736 · Review fixes for PR #178: results on 20.0.16.2552 (now last good)
+
+Issue #153. PR #178, branch `perf/intr-completion`, code on `ed49d19` (2552, signed `.sys` SHA-256 `82898DEDCFC112AF0B3767112FB7B424A5AA6CCE042ADD725CEA7CCE0FE3694C`, `C:\Temp\pkg_2552`). All of it in the disposable VFIO Windows VM; nothing on bare metal. One hot install, two guarded restarts, minidump count 5 throughout (unchanged), boot guard 0 -> 1 on both boots.
+
+- [V] offline: validate_all 6/6 on a clean build, 322 miniport tests (319 on 2551 plus the three new ones). A first 6/6 was discarded: the VM clock had been about 3 h ahead during the earlier job, so cargo took the old test binary and `.sys` for fresh (319 tests); all three target directories were cleaned and the gate was run again before packaging.
+- MEASURED, trial request with a short reply buffer on the live driver (hot install and again after the first restart, `Trial` key present, reply 476 bytes): output buffers of 8, 64, 472 and 475 bytes each return `ERROR_INSUFFICIENT_BUFFER` (122) with 0 bytes, and the mask and the completion mode read back unchanged; 476 bytes succeeds.
+- MEASURED, concurrent `DxgkDdiQueryAdapterInfo` (three `nvidia-smi --query-gpu=...,clocks.gr,clocks.mem,... -lms 100` readers for 185 s beside one quick Steel Nomad run, D3D12): on the boot with the `Trial` key (mask 0, mode 0) 1,645 / 1,644 / 1,646 rows, on the boot without it 1,645 / 1,646 / 1,648 rows; on both, no malformed row, graphics clock 187 to 2,917 MHz, memory clock 405 to 14,001 MHz, utilisation up to 98 %, 68 C at most, no fault record in the kernel log, device OK. A first attempt with 75 s readers ended before the load began (utilisation 17 % at most) and counts only as an idle check. Three readers for 10 s on the hot install: 79 rows each, 195 / 405 MHz.
+- MEASURED, what the readers cost: Steel Nomad with the three readers (about 30 reads a second in total) 12,595 and 12,587; without them 12,813 on the same boot as the second figure, and 12,907 on the first boot in the run whose readers had ended before the load. That is 1.8 % for 30 live clock reads a second, each of which holds the device guard for one firmware control. Not measured on 2551, so whether 2552 changed it is not known; the path is the one 2549 added.
+- MEASURED, default mode, no `Trial` key, cold boot, about 4 minutes after boot, one quick run each: Cyberpunk 70.24 fps (2551: 70.22 to 71.72 over six scored runs on two boots), Steel Nomad 12,813 (2551: 12,832). Both inside the spread between boots.
+- MEASURED, interrupt mode 3, one quick Speed Way DX12 run: 43,800 at 526 W, 65 C at most, no fault (2551: 43,861; 2550: 44,394, another boot).
+- 2552 is last good (`C:\Temp\last_good.txt`), trial marker removed, `Trial` key deleted, installed and running after the second restart.
+- Not done: the older sites with the same reference pattern (#181) are unchanged; no Miri or other aliasing checker was run; two adapters were not tested (the VM has one).
+
 ## 2026-12-24 · 736 · Review fixes for PR #178: no exclusive reference in the live clock read; a trial request that cannot be answered stores nothing (trial build 20.0.16.2552, pre-flight)
 
 Issue #153. PR #178, branch `perf/intr-completion`, on `7ac00a6` (2551, signed `.sys` SHA-256 `ED6ABE33EE3EF2BD9FCC4D3F2D9E35ED04331A26051009C69D47406656112532`, last good). The two findings of the second review that 2551 left open.
