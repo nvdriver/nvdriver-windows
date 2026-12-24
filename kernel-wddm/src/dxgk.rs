@@ -3606,11 +3606,19 @@ unsafe fn query_segments(ctx: &WddmAdapterContext, q: &mut DxgkArgQueryAdapterIn
 /// `2080_1037h` (1788h bytes: input `+14h` = 1, output `+20h`, `+24h`, `+28h`).
 /// `None` when there is no firmware session, no memory, or the control fails.
 ///
+///
+/// `DxgkDdiQueryAdapterInfo` holds a shared reference to the context and may
+/// run on several threads at once, so no exclusive reference to the context
+/// or to one of its fields is formed here. The device guard is taken through
+/// the shared reference; under it this caller is the only user of the
+/// firmware session (a separate allocation, used nowhere without the
+/// guard), and the registers are reached through a handle that is read from
+/// the mapping by raw pointer. A second caller waits at the guard.
+///
 /// # Safety
 /// IRQL: `PASSIVE_LEVEL`. `ctx` is the started adapter's device context.
-unsafe fn live_clocks_khz(ctx: *mut WddmAdapterContext) -> Option<(u32, u32, u32)> {
+unsafe fn live_clocks_khz(ctx: &WddmAdapterContext) -> Option<(u32, u32, u32)> {
     const CLK_1037_SIZE: usize = 0x1788;
-    let ctx = unsafe { &mut *ctx };
     if ctx.gsp_session.is_null() || unsafe { crate::nt::KeGetCurrentIrql() } != 0 {
         return None;
     }
@@ -3623,9 +3631,17 @@ unsafe fn live_clocks_khz(ctx: *mut WddmAdapterContext) -> Option<(u32, u32, u32
     vslice[0x14..0x18].copy_from_slice(&1u32.to_le_bytes());
     let status = {
         let _gsp_guard = GspLockGuard::acquire(&ctx.gsp_lock);
-        let gsp = unsafe { &mut *ctx.gsp_session };
-        gsp.forward_rm_control_live(&mut ctx.bar0_map, 0x2080_1037, vslice)
-            .unwrap_or_else(|status| status)
+        // SAFETY: the mapping is written only by StartDevice and StopDevice,
+        // which Dxgkrnl does not run beside this DDI.
+        let mut bar0 = unsafe { MappedBar0::registers(&raw const ctx.bar0_map) };
+        // SAFETY: read under the guard; the session is a pool allocation
+        // of its own, and the guard makes this the only reference to it.
+        match unsafe { ctx.gsp_session.as_mut() } {
+            Some(gsp) => gsp
+                .forward_rm_control_live(&mut bar0, 0x2080_1037, vslice)
+                .unwrap_or_else(|status| status),
+            None => nv_win_abi::NvStatus::NOT_SUPPORTED,
+        }
     };
     let rd =
         |o: usize| u32::from_le_bytes([vslice[o], vslice[o + 1], vslice[o + 2], vslice[o + 3]]);
@@ -3694,9 +3710,7 @@ unsafe extern "system" fn dxgk_ddi_query_adapter_info(
                             // domain's factor, which is 100 for all three here. The rows behind
                             // them (`+B4h..+D7h`) are left as they are. A failed read keeps the
                             // per-family values.
-                            if let Some((gr, mem, video)) =
-                                unsafe { live_clocks_khz(miniport_device_context.cast()) }
-                            {
+                            if let Some((gr, mem, video)) = unsafe { live_clocks_khz(ctx) } {
                                 out[0x00a8..0x00ac].copy_from_slice(&gr.to_le_bytes());
                                 out[0x00ac..0x00b0].copy_from_slice(&mem.to_le_bytes());
                                 out[0x00b0..0x00b4].copy_from_slice(&video.to_le_bytes());

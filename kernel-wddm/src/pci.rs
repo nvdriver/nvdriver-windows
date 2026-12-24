@@ -30,6 +30,28 @@ impl MappedBar0 {
         }
     }
 
+    /// A second handle to the register mapping, for a firmware call made
+    /// by a path that holds only a shared reference to the adapter. Base and
+    /// length are read through a raw pointer, so no reference to the
+    /// adapter's `MappedBar0` is formed, shared or exclusive. The handle
+    /// does not own the mapping (it must not be unmapped) and carries no
+    /// second range.
+    ///
+    /// # Safety
+    /// `map` points to a live `MappedBar0` whose `base` and `size` are not
+    /// being written: they change only in StartDevice before the adapter
+    /// is published and in StopDevice after its users have drained. The
+    /// handle is not used after the mapping is released.
+    pub(crate) unsafe fn registers(map: *const MappedBar0) -> Self {
+        unsafe {
+            Self {
+                base: (&raw const (*map).base).read(),
+                size: (&raw const (*map).size).read(),
+                ..Self::unmapped()
+            }
+        }
+    }
+
     /// # Safety
     /// The caller owns this translated memory range at PASSIVE_LEVEL
     /// until unmap. 1419368B0 uses its entire length noncached.

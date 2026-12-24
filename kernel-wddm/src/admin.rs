@@ -85,17 +85,41 @@ const TRIAL_REPLY_BYTES: usize = 4
         + 1
         + crate::dxgk::intr::COUNTERS);
 
+/// The words a trial request may replace.
+struct TrialWords<'a> {
+    admitted: &'a AtomicU32,
+    mask: &'a AtomicU32,
+    mode: &'a AtomicU32,
+}
+
 fn handle_trial(buf: &mut [u8], in_len: usize) -> Result<usize, NtStatus> {
+    trial_exchange(
+        buf,
+        in_len,
+        &TrialWords {
+            admitted: &crate::hw_exec::EXP_ADMITTED,
+            mask: &crate::hw_exec::EXP,
+            mode: &crate::dxgk::intr::MODE,
+        },
+    )
+}
+
+fn trial_exchange(buf: &mut [u8], in_len: usize, live: &TrialWords) -> Result<usize, NtStatus> {
     use crate::hw_exec as hw;
+    // Before anything is stored: a request whose reply does not fit is
+    // refused with the mask and the completion mode as they were.
+    if buf.len() < TRIAL_REPLY_BYTES {
+        return Err(NtStatus::BUFFER_TOO_SMALL);
+    }
     if let Some(mask) = buf
         .get(..in_len)
         .and_then(|b| b.first_chunk::<4>())
         .map(|w| u32::from_le_bytes(*w))
     {
-        if hw::EXP_ADMITTED.load(Ordering::Relaxed) != 1 {
+        if live.admitted.load(Ordering::Relaxed) != 1 {
             return Err(NtStatus::INVALID_DEVICE_REQUEST);
         }
-        hw::EXP.store(mask, Ordering::Release);
+        live.mask.store(mask, Ordering::Release);
         klog::record(b"TrialExp", u64::from(mask), 1, 0, 0xa);
         // Optional second word: completion by interrupt on or off.
         if let Some(mode) = buf
@@ -103,27 +127,104 @@ fn handle_trial(buf: &mut [u8], in_len: usize) -> Result<usize, NtStatus> {
             .and_then(|b| b.first_chunk::<4>())
             .map(|w| u32::from_le_bytes(*w))
         {
-            crate::dxgk::intr::MODE.store(mode, Ordering::Release);
+            live.mode.store(mode, Ordering::Release);
             klog::record(b"TrialIntr", u64::from(mode), 1, 0, 0xa);
         }
-    }
-    if buf.len() < TRIAL_REPLY_BYTES {
-        return Err(NtStatus::BUFFER_TOO_SMALL);
     }
     let sites = hw::FLUSH_SITE_KEY
         .iter()
         .zip(hw::FLUSH_SITE_COUNT.iter())
         .flat_map(|(k, n)| [k, n]);
-    let words = [&hw::EXP, &hw::EXP_ADMITTED]
+    let words = [live.mask, live.admitted]
         .into_iter()
         .chain(hw::TRIAL_COUNT.iter())
         .chain(sites)
-        .chain([&crate::dxgk::intr::MODE])
+        .chain([live.mode])
         .chain(crate::dxgk::intr::COUNT.iter());
     for (dst, word) in buf.chunks_exact_mut(4).zip(words) {
         dst.copy_from_slice(&word.load(Ordering::Relaxed).to_le_bytes());
     }
     Ok(TRIAL_REPLY_BYTES)
+}
+
+#[cfg(test)]
+mod trial_tests {
+    use super::*;
+
+    const MODE_WORD: usize =
+        4 * (2 + crate::hw_exec::TRIAL_COUNTERS + 2 * crate::hw_exec::FLUSH_SITES);
+
+    fn word(buf: &[u8], at: usize) -> u32 {
+        u32::from_le_bytes(buf[at..at + 4].try_into().unwrap())
+    }
+
+    /// A request with a mask and a completion mode whose reply buffer is
+    /// one byte short, and every shorter length down to the request itself.
+    #[test]
+    fn a_reply_that_does_not_fit_leaves_the_mask_and_the_mode_as_they_were() {
+        let (admitted, mask, mode) = (AtomicU32::new(1), AtomicU32::new(0x21), AtomicU32::new(3));
+        let live = TrialWords {
+            admitted: &admitted,
+            mask: &mask,
+            mode: &mode,
+        };
+        for len in [4, 8, 9, TRIAL_REPLY_BYTES / 2, TRIAL_REPLY_BYTES - 1] {
+            let mut buf = std::vec![0u8; len];
+            buf[..4].copy_from_slice(&0x0cu32.to_le_bytes());
+            let in_len = if len >= 8 {
+                buf[4..8].copy_from_slice(&0x1409u32.to_le_bytes());
+                8
+            } else {
+                4
+            };
+            let request = buf.clone();
+            assert_eq!(
+                trial_exchange(&mut buf, in_len, &live),
+                Err(NtStatus::BUFFER_TOO_SMALL),
+                "length {len}"
+            );
+            assert_eq!(mask.load(Ordering::Relaxed), 0x21, "length {len}");
+            assert_eq!(mode.load(Ordering::Relaxed), 3, "length {len}");
+            assert_eq!(buf, request, "length {len}");
+        }
+    }
+
+    #[test]
+    fn a_reply_that_fits_stores_the_request_and_reports_it() {
+        let (admitted, mask, mode) = (AtomicU32::new(1), AtomicU32::new(0x21), AtomicU32::new(3));
+        let live = TrialWords {
+            admitted: &admitted,
+            mask: &mask,
+            mode: &mode,
+        };
+        // No request: a report only.
+        let mut buf = std::vec![0u8; TRIAL_REPLY_BYTES];
+        assert_eq!(trial_exchange(&mut buf, 0, &live), Ok(TRIAL_REPLY_BYTES));
+        assert_eq!(
+            (word(&buf, 0), word(&buf, 4), word(&buf, MODE_WORD)),
+            (0x21, 1, 3)
+        );
+        // The mask alone keeps the mode.
+        buf[..4].copy_from_slice(&0x0cu32.to_le_bytes());
+        assert_eq!(trial_exchange(&mut buf, 4, &live), Ok(TRIAL_REPLY_BYTES));
+        assert_eq!((word(&buf, 0), word(&buf, MODE_WORD)), (0x0c, 3));
+        // Mask and mode.
+        buf[..4].copy_from_slice(&4u32.to_le_bytes());
+        buf[4..8].copy_from_slice(&0x1409u32.to_le_bytes());
+        assert_eq!(trial_exchange(&mut buf, 8, &live), Ok(TRIAL_REPLY_BYTES));
+        assert_eq!((word(&buf, 0), word(&buf, MODE_WORD)), (4, 0x1409));
+        assert_eq!(mask.load(Ordering::Relaxed), 4);
+        assert_eq!(mode.load(Ordering::Relaxed), 0x1409);
+        // Not admitted at device start: refused, nothing stored.
+        admitted.store(0, Ordering::Relaxed);
+        buf[..4].copy_from_slice(&0xffu32.to_le_bytes());
+        assert_eq!(
+            trial_exchange(&mut buf, 8, &live),
+            Err(NtStatus::INVALID_DEVICE_REQUEST)
+        );
+        assert_eq!(mask.load(Ordering::Relaxed), 4);
+        assert_eq!(mode.load(Ordering::Relaxed), 0x1409);
+    }
 }
 
 /// # Safety
