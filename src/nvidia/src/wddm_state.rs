@@ -394,21 +394,21 @@ pub fn compute_preemption_params(client: u32, group: u32, b: bool) -> [u8; PREEM
     out
 }
 
-/// What the release of a channel issues before it frees the channel's
-/// objects, child first.
+/// Which refusals end the release of a channel before its objects are
+/// freed, child first. The stop and, on the graphics engine, the eviction
+/// are always asked for.
 ///
 /// A channel for which no enable was ever sent (its construction stopped at
-/// a refused allocation) has never been on a runlist: there is nothing to
-/// stop, and the firmware may have no context of it to evict. Such a channel
-/// is unwound by the frees alone, as a construction that fails before the
-/// channel exists is. Builds up to 20.0.16.2559 asked for the stop first and
-/// kept the channel when it was refused, which kept the device from
-/// stopping.
+/// a refused allocation) has never been on a runlist, and the firmware may
+/// hold no context of it. A refusal of its stop or eviction that comes with
+/// a status therefore does not keep it: its objects are freed as those of a
+/// construction that fails before the channel exists are. For a channel
+/// that was enabled, a refused stop still ends the release.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ReleasePlan {
-    /// Stop every channel of the context; a refusal ends the release.
-    pub stop: bool,
-    /// Evict the graphics context of the channel.
+    /// A refusal of the stop ends the release.
+    pub stop_required: bool,
+    /// The eviction of the graphics context is asked for.
     pub evict: bool,
     /// A refusal of the eviction ends the release.
     pub evict_required: bool,
@@ -418,7 +418,7 @@ pub struct ReleasePlan {
 /// `graphics`: the channel is on the graphics engine.
 pub const fn release_plan(enable_sent: bool, graphics: bool) -> ReleasePlan {
     ReleasePlan {
-        stop: enable_sent,
+        stop_required: enable_sent,
         evict: graphics,
         evict_required: enable_sent && graphics,
     }
@@ -3315,35 +3315,37 @@ mod tests {
     }
 
     #[test]
-    fn a_channel_that_was_never_enabled_is_released_by_frees_alone() {
-        // Enabled graphics channel: stop, then evict; either refusal ends it.
+    fn a_refusal_does_not_keep_a_channel_that_was_never_enabled() {
+        // Enabled graphics channel: a refused stop or eviction ends it.
         let live = release_plan(true, true);
         assert_eq!(
-            (live.stop, live.evict, live.evict_required),
+            (live.stop_required, live.evict, live.evict_required),
             (true, true, true)
         );
         // Enabled copy or paging channel: stop only.
         let copy = release_plan(true, false);
         assert_eq!(
-            (copy.stop, copy.evict, copy.evict_required),
+            (copy.stop_required, copy.evict, copy.evict_required),
             (true, false, false)
         );
         // Construction stopped before the enable (refused sibling channel,
-        // refused engine object): no stop, and a refused eviction does not
-        // keep the channel.
+        // refused engine object): both are asked, neither refusal keeps it.
         let half = release_plan(false, true);
         assert_eq!(
-            (half.stop, half.evict, half.evict_required),
+            (half.stop_required, half.evict, half.evict_required),
             (false, true, false)
         );
         let half_copy = release_plan(false, false);
-        assert_eq!((half_copy.stop, half_copy.evict), (false, false));
+        assert_eq!((half_copy.stop_required, half_copy.evict), (false, false));
 
         // Accepted: on. Refused with a status: on only where not required.
         assert!(release_continues(Ok(0), true));
+        assert!(!release_continues(Ok(0x31), live.stop_required));
         assert!(!release_continues(Ok(0x31), live.evict_required));
+        assert!(release_continues(Ok(0x31), half.stop_required));
         assert!(release_continues(Ok(0x31), half.evict_required));
         // No reply: what the firmware holds is unknown, the channel stays.
+        assert!(!release_continues(Err(0x65), half.stop_required));
         assert!(!release_continues(Err(0x65), half.evict_required));
         assert!(!release_continues(Err(0x65), live.evict_required));
     }

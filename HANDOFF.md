@@ -4,6 +4,19 @@ Running engineering log for `nvdriver-windows` (latest status at the top). Updat
 
 ---
 
+## 2026-12-24 · 736 · Release of a half-built channel: the refusal of an allocation is a reply, not an unknown outcome (2560 measured, trial build 20.0.16.2561, pre-flight)
+
+Issue #153. Branch `perf/hw-queues`. 2560 = `a79c3dc` (`C:\Temp\pkg_2560`, signed `.sys` SHA-256 `A47B8518...`), hot-installed in the boot of 13:08 (the install took: that boot had only accepted attempts). 2552 stays last good. Disposable VFIO Windows VM.
+
+- MEASURED on 2560 (`C:\Temp\agentwork\a5p2b\rel_a40000`, mask 40000h, no shared group): the first sibling channel is refused (`SibFail` stage 1, status 22h), the context gets no channel (`RootFail`), and at its destruction the release ends at its precheck: `RelFail` step 2, before any request. The channel table goes from 18 to 19 slots in use and stays there. So the inference of the entry below (a refused stop) was wrong: no stop was ever sent.
+- READ (`gsp_session.rs`, `alloc_reply`): a reply to an allocation whose RPC result word is not zero was returned as `Err`, which `forward_rm_alloc_live` reports as `AllocReceipt::Unresolved`, the receipt for a request without a known outcome. Every caller then marks the channel's owner unresolved, and `matches_session` refuses an unresolved owner for good. The control path and the FREE path return the same word as their status. MEASURED with it: the firmware reports the refusal of an allocation in that word (22h here; 1Fh and 31h on 2557 / 2558, where the contexts stayed in the table the same way).
+- 2561: `alloc_reply` returns such a reply as the status of the request, so the receipt is `Absent`: the object does not exist, its handle is not kept, and the owner stays resolved. INFERRED, not READ from 621.47: that the firmware has created nothing when it answers an allocation with a status; the release of the half-built channel on 2561 tests it (a FREE of a handle that does not exist would be refused and recorded).
+- 2561 also changes what 2560 did to the release: the stop and the eviction are asked for as before 2560 (the fixture of the miniport tests is back to its old sequence). For a channel that never had an enable sent, a refusal of either that comes with a status is recorded (`RelStop`, `RelEvict`) and does not keep the channel; a request without a reply still does (`wddm_state::release_plan`, host test `a_refusal_does_not_keep_a_channel_that_was_never_enabled`). Whether the firmware refuses the stop of a channel that was never enabled is not known yet; the records will say.
+- `RelFail` step 2 now carries which condition held (admitted, registered queue, owner kind).
+- Plan: validate_all, install (it will not take in this boot: one channel is held), guarded restart with `Trial\Exp` = 0 and `Trial\Hang` = 1, then masks 40000h, 80000h, 45400h, 85400h with the channel table before and after each; then the gate for 5400h in that boot, and at its end a hot install, which has to take.
+
+---
+
 ## 2026-12-24 · 736 · Release of a half-built channel: a channel that was never enabled is unwound by frees alone (trial build 20.0.16.2560, pre-flight)
 
 Issue #153. Branch `perf/hw-queues`, rebased onto `origin/main` `b74e5d2` (the squash of PR #178 holds everything up to `2ebacee`; the nine commits after it remain). 2552 stays last good. Disposable VFIO Windows VM.

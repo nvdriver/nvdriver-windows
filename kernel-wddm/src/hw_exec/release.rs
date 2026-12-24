@@ -244,18 +244,28 @@ impl HwChannel {
     ) -> bool {
         let context = self.context_handle;
         // Steps 1 and 2 of `RelFail`: no firmware session, and a channel
-        // that is still admitted or does not belong to this session.
-        let refused = |step: u64| {
-            crate::klog::record(b"RelFail", u64::from(context), step, 0, 0);
+        // that is still admitted or does not belong to this session (`c`:
+        // bit 0 admitted, bit 1 registered queue, bits 4.. the owner kind).
+        let refused = |step: u64, why: u64| {
+            crate::klog::record(b"RelFail", u64::from(context), step, why, 0);
             false
         };
         let Some(g) = gsp.filter(|s| s.ready) else {
-            return refused(1);
+            return refused(1, 0);
         };
         let client = self.rm_client;
         let device = g.static_info.internal_device;
         if self.ready || self.primary_bound() || !self.matches_session(va, g) {
-            return refused(2);
+            let owner = match self.owner {
+                Owner::Empty => 0,
+                Owner::Registered { .. } => 1,
+                Owner::Ordinary { .. } => 2,
+                Owner::Unresolved => 3,
+            };
+            return refused(
+                2,
+                u64::from(self.ready) | (u64::from(self.primary_bound()) << 1) | (owner << 4),
+            );
         }
         let Owner::Ordinary { subdevice, .. } = self.owner else {
             return self.release_service(va, Some(g), bar);
@@ -275,19 +285,29 @@ impl HwChannel {
         let group = self.tsg_handle;
         // Keep the established delegated commands separate from the
         // physical 1402BA310 -> A06F0301 and 141997F09 local paths.
-        // A rejected STOP must not progress to eviction or destruction.
-        // A channel that was never enabled has nothing to stop.
-        if plan.stop {
-            for sibling in &self.siblings {
-                if sibling.chan_handle != 0
-                    && !session.control(sibling.chan_handle, CTRL_CHAN_STOP_CHANNEL, &mut [0])
-                {
-                    return session.stopped(context, 3);
-                }
+        // A rejected STOP must not progress to eviction or destruction,
+        // unless the channel was never enabled (`release_plan`): `RelStop`
+        // then records the refusal and the release goes on.
+        let mut members = [0u32; super::GR0_SIBLING_COUNT + 1];
+        for (member, sibling) in members.iter_mut().zip(&self.siblings) {
+            *member = sibling.chan_handle;
+        }
+        members[super::GR0_SIBLING_COUNT] = parent;
+        for (i, &member) in members.iter().enumerate() {
+            if member == 0 || session.control(member, CTRL_CHAN_STOP_CHANNEL, &mut [0]) {
+                continue;
             }
-            if !session.control(parent, CTRL_CHAN_STOP_CHANNEL, &mut [0]) {
-                return session.stopped(context, 4);
+            let last = i == super::GR0_SIBLING_COUNT;
+            if !nv_win_core::wddm_state::release_continues(session.reply, plan.stop_required) {
+                return session.stopped(context, if last { 4 } else { 3 });
             }
+            crate::klog::record(
+                b"RelStop",
+                u64::from(context),
+                u64::from(member),
+                u64::from(session.reply.unwrap_or(0)),
+                0,
+            );
         }
         if self.zcull_bound {
             // 621.47 14198d890 -> 14198d0e0(context, 0): detach the image
@@ -381,7 +401,7 @@ impl HwChannel {
         if !self.leave_group() && !session.free(device, &mut self.tsg_handle) {
             return session.stopped(context, 11);
         }
-        if !plan.stop {
+        if !plan.stop_required {
             crate::klog::record(b"RelHalf", u64::from(context), u64::from(parent), 0, 0);
         }
         self.owner = Owner::Empty;

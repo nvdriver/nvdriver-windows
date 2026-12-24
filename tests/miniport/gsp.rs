@@ -1409,7 +1409,13 @@ enum Construction {
 }
 impl Construction {
     fn ambiguous(self) -> bool {
-        !matches!(self, Self::Refused | Self::Free(_))
+        !matches!(self, Self::Refused | Self::OuterError | Self::Free(_))
+    }
+    /// The firmware answered the request with a status, in the reply's
+    /// own header or in the result word of its RPC header. Build 2561: the
+    /// firmware of the RTX 5090 reports a refused allocation in the latter.
+    fn refused(self) -> bool {
+        matches!(self, Self::Refused | Self::OuterError)
     }
 }
 
@@ -1458,7 +1464,7 @@ fn fail_copy_channel(
     };
     let count = if engine.is_some() { 2 * failed + 1 } else { 0 };
     let issued = match fault {
-        Construction::Refused => count,
+        Construction::Refused | Construction::OuterError => count,
         Construction::Free(index) => {
             assert!(index < failed);
             failed + 2 + index
@@ -1590,7 +1596,7 @@ fn fail_copy_channel(
         assert_eq!(before, hw.next_rm_handle);
     }
     assert_eq!(result, None);
-    if fault == Construction::Refused {
+    if fault.refused() {
         assert!(hw.channels.iter().all(|ch| !ch.in_use));
     } else {
         let ch = &hw.channels[0];
@@ -1676,11 +1682,7 @@ fn ambiguous_allocations_preserve_every_pending_copy_owner() {
     let ids = [1, 9, 13, 14, 19, 22, 28, 29, 34, 38, 46, 51, 63];
     for (node, engine) in [(2, 14), (1, 13)] {
         for stage in 0..3 {
-            for fault in [
-                Construction::OuterError,
-                Construction::Invalid,
-                Construction::Lost,
-            ] {
+            for fault in [Construction::Invalid, Construction::Lost] {
                 fail_copy_channel(node, Some(engine), stage, &ids, fault);
             }
             for field in 0..4 {
@@ -1692,6 +1694,19 @@ fn ambiguous_allocations_preserve_every_pending_copy_owner() {
                     Construction::WrongOwner(field),
                 );
             }
+        }
+    }
+}
+
+// A reply whose RPC result word carries the status is the firmware's
+// answer to that allocation: nothing exists, and the construction is
+// unwound as after a status in the reply's own header.
+#[test]
+fn a_refusal_in_the_rpc_result_word_unwinds_like_any_refusal() {
+    let ids = [1, 9, 13, 14, 19, 22, 28, 29, 34, 38, 46, 51, 63];
+    for (node, engine) in [(2, 14), (1, 13)] {
+        for stage in 0..3 {
+            fail_copy_channel(node, Some(engine), stage, &ids, Construction::OuterError);
         }
     }
 }
@@ -2143,15 +2158,9 @@ fn retire_copy(
     let channel = owner.parent;
     let group = channel - 1;
     let mut expected = std::vec::Vec::new();
-    // A private channel for which no enable was sent is released by the
-    // frees alone (`wddm_state::release_plan`).
-    let stopped = service || hw.channels[0].enable_sent;
     for step in [Stop, Copy, Channel, Group] {
         if matches!(case, NoSession | WrongClient) {
             break;
-        }
-        if step == Stop && !stopped {
-            continue;
         }
         let slot = first + expected.len() as u32;
         let mut body = [0; 64];
@@ -2490,7 +2499,13 @@ fn gr_construction(stop: usize, release: Option<usize>, pending: Option<usize>, 
                 },
                 params_size: 0,
             };
-            (func::GSP_RM_ALLOC, h.encode(&[], &mut body).unwrap())
+            // An allocation without a known outcome: a reply one byte
+            // short of its header.
+            let short = usize::from(!refusal && pending == Some(i));
+            (
+                func::GSP_RM_ALLOC,
+                h.encode(&[], &mut body).unwrap() - short,
+            )
         } else {
             let t = (0x4000_0000 | (object - g)).to_le_bytes();
             let p = match op {
@@ -2506,7 +2521,7 @@ fn gr_construction(stop: usize, release: Option<usize>, pending: Option<usize>, 
             (func::GSP_RM_CONTROL, h.encode(p, &mut body).unwrap())
         };
         let mut rpc = RpcHeader::request(function, len as u32, i as u32, 0);
-        rpc.rpc_result = if !refusal && pending == Some(i) {
+        rpc.rpc_result = if !refusal && pending == Some(i) && parent == 0 {
             0x56
         } else {
             0
@@ -3226,7 +3241,6 @@ fn unresolved_directory_allocation_blocks_reuse_and_a_second_request() {
         mmu::Aperture,
     };
     for fault in [
-        Construction::OuterError,
         Construction::Invalid,
         Construction::WrongOwner(1),
         Construction::Lost,

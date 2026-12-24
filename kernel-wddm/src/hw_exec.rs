@@ -800,7 +800,7 @@ pub struct HwChannel {
     pub guest_of: u8,
     /// An enable was sent for this channel, whatever the reply. Until then
     /// the channel has never been on a runlist (`release_plan`).
-    pub(crate) enable_sent: bool,
+    enable_sent: bool,
     rm_client: u32,
     pub chan_handle: u32,
     pub compute_handle: u32,
