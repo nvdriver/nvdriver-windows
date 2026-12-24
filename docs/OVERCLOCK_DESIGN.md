@@ -120,8 +120,10 @@ confirmations, not one. After the acknowledgements in the table, the tool asks a
 - The second confirmation is required every time a value above 600 W is applied, including each step of a
   raise. It is never remembered.
 - **At start.** A power limit above 600 W is never applied at start, because nobody is there to confirm it.
-  "Apply at start" stores it, and at start the driver applies 600 W in its place (the other stored settings are
-  applied as stored). Going above 600 W in that session needs both confirmations again.
+  A stored set that contains one is not applied at all: the GPU starts on its defaults, and the tool offers the
+  stored set for applying with both confirmations. The driver does not substitute 600 W, because that would be
+  a combination no stability run has passed (section 4.4). A user who wants settings applied at start keeps the
+  power limit of that set at 600 W or below.
 - **What the driver enforces.** A request above 600 W must carry both acknowledgements as separate fields, and the
   driver refuses it otherwise, so a tool cannot reach that range by leaving one out. The driver cannot verify
   that a person was actually asked: an administrator's script that fills in both fields is taken as the
