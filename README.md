@@ -31,13 +31,14 @@ Parity comes first: an unlock is only worth having on a driver that already matc
 
 **Where we are today.** Not at parity: see the [paired benchmarks](#paired-benchmarks-nvdriver_wddmsys-vs-stock-nvidia-62147) for measured performance against stock and the [open issues](https://github.com/nvdriver/nvdriver-windows/issues) for missing capabilities. The restrictions targeted and lifted so far are listed in [docs/PARITY_AND_UNLOCKS.md](docs/PARITY_AND_UNLOCKS.md); that inventory is incomplete.
 
-> **Project Status: Alpha Release ([`v0.3.0`](https://github.com/nvdriver/nvdriver-windows/releases/tag/v0.3.0), `20.0.16.2511`; `main` is at `20.0.16.2534`), installable (`.msi`), measured on one RTX 5090**
+> **Project Status: Alpha Release ([`v0.3.0`](https://github.com/nvdriver/nvdriver-windows/releases/tag/v0.3.0), `20.0.16.2511`; `main` is at `20.0.16.2541`), installable (`.msi`), measured on one RTX 5090**
 > `nvdriver_wddm.sys` is **installable today** via our standard Windows Installer (**`.msi`**) or PowerShell installer ([`tools/install_driver.ps1`](tools/install_driver.ps1)). It is measured on an NVIDIA GeForce RTX 5090 (`GB202`) in a KVM/VFIO guest, where it runs **D3D12 and D3D11 games and benchmarks** (Cyberpunk 2077 2.51, Black Myth: Wukong, 3DMark Steel Nomad and Solar Bay Extreme with DXR ray tracing, Togges, Untitled Goose Game, Wobbly Life) and DirectML inference, with the same Direct3D 12 feature tiers as stock (feature level 12_2, shader model 6.8, DXR 1.2).
 >
-> **Honest alpha caveats.** A capability sweep run on both drivers on 2026-12-23 ([results](docs/capsweep/2026-12-23/DIFF.md)) passes 85 checks on `20.0.16.2534` against 135 on stock. Not working on this build:
-> - **NVENC and NVDEC through CUDA**: session creation fails with an error ([#164](https://github.com/nvdriver/nvdriver-windows/issues/164)). CUDA contexts and OpenCL kernels run on trial build `20.0.16.2537` ([sweep](docs/capsweep/2026-12-23/DIFF_2537.md)); on `20.0.16.2534` they hang the GPU and the failed recovery ends in a Windows bugcheck ([#150](https://github.com/nvdriver/nvdriver-windows/issues/150), [#151](https://github.com/nvdriver/nvdriver-windows/issues/151)).
+> **Honest alpha caveats.** A capability sweep run on both drivers ([results](docs/capsweep/2026-12-23/DIFF.md), 2026-12-23) passes 92 checks on `nvdriver_wddm.sys` against 135 on stock. Not working:
+> - **NVENC and NVDEC**: session creation fails with an error ([#164](https://github.com/nvdriver/nvdriver-windows/issues/164)).
 > - **Vulkan** device creation ([#130](https://github.com/nvdriver/nvdriver-windows/issues/130)), **OpenGL** framebuffer objects ([#159](https://github.com/nvdriver/nvdriver-windows/issues/159)), hardware **video decode** through Direct3D ([#160](https://github.com/nvdriver/nvdriver-windows/issues/160), [#161](https://github.com/nvdriver/nvdriver-windows/issues/161)), **NVAPI** ([#158](https://github.com/nvdriver/nvdriver-windows/issues/158)) and **DLSS** ([#129](https://github.com/nvdriver/nvdriver-windows/issues/129)).
 > - **Hardware-accelerated GPU scheduling** ([#153](https://github.com/nvdriver/nvdriver-windows/issues/153)) and **idle power management** ([#154](https://github.com/nvdriver/nvdriver-windows/issues/154)); several `nvidia-smi` / NVML fields ([#155](https://github.com/nvdriver/nvdriver-windows/issues/155), [#156](https://github.com/nvdriver/nvdriver-windows/issues/156), [#157](https://github.com/nvdriver/nvdriver-windows/issues/157)).
+> - **Long sessions are not proven.** A GPU hang now ends in a driver reset instead of a bugcheck, but one process can still run out of its 64 private channel slots over its lifetime ([#170](https://github.com/nvdriver/nvdriver-windows/issues/170)), and no soak test has run yet.
 > - GPU-bound workloads reach 86–89% of the stock driver's frame rate ([paired benchmarks](#paired-benchmarks-nvdriver_wddmsys-vs-stock-nvidia-62147)).
 > - Bare-metal HDMI/DP monitor output and GPUs other than `GB202` are not verified. See [Known Limitations](#known-limitations) and the [hardening plan](harden-plan.md).
 
@@ -48,25 +49,25 @@ Parity comes first: an unlock is only worth having on a driver that already matc
 Four built-in, deterministic benchmarks, each run on **both kernel drivers on the same machine**: a physical **NVIDIA GeForce RTX 5090 (`GB202`, 32 GiB)** passed through to a Windows 11 Pro x64 guest (KVM/VFIO, Ryzen 9 9950X, 16 vCPU, 16 GiB). Both drivers use the same NVIDIA user-mode driver (`621.47`), the same settings files and the same single 1920×1080 60 Hz display, so the kernel driver is the only variable. Every number is the median of three scored runs after one discarded warm-up. Neither driver produced a TDR, a display error or an application error during the runs.
 
 <p align="center">
-  <img src="assets/bench-paired-2534.svg" width="880" alt="Paired benchmark results: nvdriver_wddm.sys 20.0.16.2534 relative to stock NVIDIA 621.47 on an RTX 5090" />
+  <img src="assets/bench-paired-2540.svg" width="880" alt="Paired benchmark results: nvdriver_wddm.sys 20.0.16.2540 relative to stock NVIDIA 621.47 on an RTX 5090" />
 </p>
 
-| Benchmark | API · what limits it | Stock NVIDIA `32.0.16.2147` | `nvdriver_wddm.sys` `20.0.16.2534` | nvdriver / stock |
+| Benchmark | API · what limits it | Stock NVIDIA `32.0.16.2147` | `nvdriver_wddm.sys` `20.0.16.2540` | nvdriver / stock |
 |---|---|---:|---:|:---:|
-| **Cyberpunk 2077 2.51** | D3D12 · CPU-bound (~70 FPS) | 68.68 FPS (1% low 56.15) | **70.33 FPS** (1% low 57.70) | **1.02×** |
+| **Cyberpunk 2077 2.51** | D3D12 · CPU-bound (~70 FPS) | 68.68 FPS (1% low 56.15) | **70.98 FPS** (1% low 58.07) | **1.03×** |
 | **Black Myth: Wukong** | UE5 D3D12 · GPU-bound | 122 FPS (5th pct 109) | **109 FPS** (5th pct 97) | **0.89×** |
-| **3DMark Steel Nomad** | D3D12 · GPU-bound | 142.35 FPS (1% low 121.93) · score 14,235 | **126.92 FPS** (1% low 112.44) · score 12,692 | **0.89×** |
-| **3DMark Solar Bay Extreme** | D3D12 + DXR · GPU-bound, ray tracing | 360.97 FPS (1% low 252.30) · score 51,619 | **311.33 FPS** (1% low 267.09) · score 44,520 | **0.86×** |
+| **3DMark Steel Nomad** | D3D12 · GPU-bound | 142.35 FPS (1% low 121.93) · score 14,235 | **126.83 FPS** (1% low 112.32) · score 12,683 | **0.89×** |
+| **3DMark Solar Bay Extreme** | D3D12 + DXR · GPU-bound, ray tracing | 360.97 FPS (1% low 252.30) · score 51,619 | **309.05 FPS** (1% low 265.33) · score 44,193 | **0.86×** |
 
-**How to read this.** Where the CPU sets the frame rate (Cyberpunk 2077 at these settings), the pure-Rust driver is level with stock or slightly ahead (1.02×). Where the GPU sets it, nvdriver currently delivers 89% of stock in rasterization and 86% in the ray-traced test. Stock is measured as users run it, with hardware-accelerated GPU scheduling on (its default on this card); nvdriver does not offer that yet. Two differences from stock have been found and removed so far: compressible page kinds (`20.0.16.2520`: depth, MSAA and blending cost level with stock) and upload heaps placed in video memory through the BAR1 CPU host aperture instead of system memory (`20.0.16.2530`: Wukong 101 to 110 FPS). The causes still open (graphics preemption and per-role timeslices, a polled rather than interrupt-driven completion path, and an unexplained overlap of compute and graphics work on stock) are tracked in [#131](https://github.com/nvdriver/nvdriver-windows/issues/131). Settings, per-run values, spreads, driver hashes and the method are in [perf/scoreboard.md](perf/scoreboard.md).
+**How to read this.** Where the CPU sets the frame rate (Cyberpunk 2077 at these settings), the pure-Rust driver is level with stock or slightly ahead (1.03×). Where the GPU sets it, nvdriver currently delivers 89% of stock in rasterization and 86% in the ray-traced test. Stock is measured as users run it, with hardware-accelerated GPU scheduling on (its default on this card); nvdriver does not offer that yet. Two differences from stock have been found and removed so far: compressible page kinds (`20.0.16.2520`: depth, MSAA and blending cost level with stock) and upload heaps placed in video memory through the BAR1 CPU host aperture instead of system memory (`20.0.16.2530`: Wukong 101 to 110 FPS). The causes still open (graphics preemption and per-role timeslices, a polled rather than interrupt-driven completion path, and an unexplained overlap of compute and graphics work on stock) are tracked in [#131](https://github.com/nvdriver/nvdriver-windows/issues/131). Settings, per-run values, spreads, driver hashes and the method are in [perf/scoreboard.md](perf/scoreboard.md).
 
-Every screenshot below was captured during the warm-up run of that benchmark on `nvdriver_wddm.sys` `20.0.16.2534`.
+Every screenshot below was captured during the warm-up run of that benchmark on `nvdriver_wddm.sys` `20.0.16.2540`. The build on `main`, `20.0.16.2541`, differs from the measured one only in how a context without a channel fails; its quick runs (Cyberpunk 71.38 FPS, Steel Nomad 12,817) are within run-to-run spread.
 
 | **Cyberpunk 2077 2.51** · D3D12 · 1080p High | **Black Myth: Wukong** · UE5 D3D12 · 1080p Cinematic |
 |---|---|
-| [![Cyberpunk 2077 built-in benchmark running on nvdriver_wddm.sys 20.0.16.2534 (RTX 5090)](assets/bench-cyberpunk-2534.jpg)](assets/bench-cyberpunk-2534.jpg) | [![Black Myth: Wukong Benchmark Tool running on nvdriver_wddm.sys 20.0.16.2534 (RTX 5090)](assets/bench-wukong-2534.jpg)](assets/bench-wukong-2534.jpg) |
+| [![Cyberpunk 2077 built-in benchmark running on nvdriver_wddm.sys 20.0.16.2540 (RTX 5090)](assets/bench-cyberpunk-2540.jpg)](assets/bench-cyberpunk-2540.jpg) | [![Black Myth: Wukong Benchmark Tool running on nvdriver_wddm.sys 20.0.16.2540 (RTX 5090)](assets/bench-wukong-2540.jpg)](assets/bench-wukong-2540.jpg) |
 | **3DMark Steel Nomad** · D3D12 · 4K render | **3DMark Solar Bay Extreme** · D3D12 ray tracing |
-| [![3DMark Steel Nomad running on nvdriver_wddm.sys 20.0.16.2534 (RTX 5090)](assets/bench-steel-nomad-2534.jpg)](assets/bench-steel-nomad-2534.jpg) | [![3DMark Solar Bay Extreme (DX12 ray tracing) running on nvdriver_wddm.sys 20.0.16.2534 (RTX 5090)](assets/bench-solar-bay-extreme-2534.jpg)](assets/bench-solar-bay-extreme-2534.jpg) |
+| [![3DMark Steel Nomad running on nvdriver_wddm.sys 20.0.16.2540 (RTX 5090)](assets/bench-steel-nomad-2540.jpg)](assets/bench-steel-nomad-2540.jpg) | [![3DMark Solar Bay Extreme (DX12 ray tracing) running on nvdriver_wddm.sys 20.0.16.2540 (RTX 5090)](assets/bench-solar-bay-extreme-2540.jpg)](assets/bench-solar-bay-extreme-2540.jpg) |
 
 **Not yet at parity with stock** (each has an issue): DLSS is not offered to games, so Wukong runs FSR on both drivers ([#129](https://github.com/nvdriver/nvdriver-windows/issues/129)); the Vulkan ICD enumerates the GPU but device creation fails, so the Vulkan variant of Solar Bay Extreme (stock: 50,552) cannot run yet ([#130](https://github.com/nvdriver/nvdriver-windows/issues/130)); used-VRAM, clock and version reporting differ ([#132](https://github.com/nvdriver/nvdriver-windows/issues/132)).
 
@@ -110,21 +111,21 @@ After validating the SYS, run `tools/test_package_driver.ps1` to check staging a
 
 ---
 
-## Measured Capabilities: `nvdriver_wddm.sys` `20.0.16.2534` vs. Stock NVIDIA `621.47`
+## Measured Capabilities: `nvdriver_wddm.sys` vs. Stock NVIDIA `621.47`
 
-One capability sweep ([`tools/capsweep`](tools/capsweep/)), run unchanged on both drivers on the same RTX 5090 in the same VM on 2026-12-23. Each check records pass or fail with its evidence; full results and the per-capability diff are in [docs/capsweep/2026-12-23](docs/capsweep/2026-12-23/DIFF.md). Counts are checks passed out of checks defined for the group.
+One capability sweep ([`tools/capsweep`](tools/capsweep/)), run unchanged on both drivers on the same RTX 5090 in the same VM on 2026-12-23. Each check records pass or fail with its evidence; full results and the per-capability diffs are in [docs/capsweep/2026-12-23](docs/capsweep/2026-12-23/DIFF.md). Counts are checks passed out of checks defined for the group. The nvdriver column is the full sweep on `20.0.16.2537`, repeated unchanged on `20.0.16.2540`; on `20.0.16.2541` the CUDA, OpenCL, Direct3D 12 and Direct3D 11 groups were re-run with the same result.
 
-| Area | Stock `621.47` | `nvdriver_wddm.sys` `20.0.16.2534` |
+| Area | Stock `621.47` | `nvdriver_wddm.sys` `20.0.16.2537` to `2541` |
 |---|---|---|
 | **Direct3D 12** (feature level 12_2, shader model 6.8, DXR 1.2, mesh shaders, VRS, compute) | 16 / 16 | **16 / 16**, same evidence |
 | **Direct3D 11** (device, compute) | 3 / 3 | **3 / 3** |
 | **DirectML** (ONNX Runtime, GPU adapter, compared with CPU) | 3 / 3 | **3 / 3** |
 | **Vulkan 1.4** | 20 / 20 | 18 / 20: enumeration and extension sets equal; `vkCreateDevice` fails ([#130](https://github.com/nvdriver/nvdriver-windows/issues/130)) |
 | **OpenGL 4.6** | 4 / 4 | 3 / 4: context works; framebuffer object unsupported ([#159](https://github.com/nvdriver/nvdriver-windows/issues/159)) |
-| **CUDA 13.5** | 6 / 6 | 2 / 6: device query works; context creation hangs the GPU and bugchecks ([#150](https://github.com/nvdriver/nvdriver-windows/issues/150), [#151](https://github.com/nvdriver/nvdriver-windows/issues/151)). Trial build `20.0.16.2537`: **6 / 6** |
-| **OpenCL 3.0** | 4 / 4 | 3 / 4: kernel run fails ([#150](https://github.com/nvdriver/nvdriver-windows/issues/150)). Trial build `20.0.16.2537`: **4 / 4** |
-| **NVENC** (H.264 / HEVC / AV1, concurrent sessions) | 9 / 9, 12 of 12 sessions | 2 / 9: the first encode hangs the GPU and bugchecks ([#150](https://github.com/nvdriver/nvdriver-windows/issues/150)). Trial build `20.0.16.2537`: 3 / 9, no hang; the encoder session fails to open ([#164](https://github.com/nvdriver/nvdriver-windows/issues/164)) |
-| **Video decode** (NVDEC through CUDA, D3D11, D3D12) | 15 / 15 | 3 / 15: Direct3D decodes fail ([#160](https://github.com/nvdriver/nvdriver-windows/issues/160), [#161](https://github.com/nvdriver/nvdriver-windows/issues/161)); the CUDA path cannot run. Trial build `20.0.16.2537`: 4 / 15; the CUDA path queries capabilities, decoder creation fails ([#164](https://github.com/nvdriver/nvdriver-windows/issues/164)) |
+| **CUDA 13.5** | 6 / 6 | **6 / 6**: context, kernel launch and readback. Fixed in `2537`; earlier builds hung the GPU ([#150](https://github.com/nvdriver/nvdriver-windows/issues/150)) |
+| **OpenCL 3.0** | 4 / 4 | **4 / 4** |
+| **NVENC** (H.264 / HEVC / AV1, concurrent sessions) | 9 / 9, 12 of 12 sessions | 3 / 9: the encoder session fails to open with an error, no hang ([#164](https://github.com/nvdriver/nvdriver-windows/issues/164)) |
+| **Video decode** (NVDEC through CUDA, D3D11, D3D12) | 15 / 15 | 4 / 15: the CUDA path queries capabilities but decoder creation fails ([#164](https://github.com/nvdriver/nvdriver-windows/issues/164)); Direct3D decodes fail ([#160](https://github.com/nvdriver/nvdriver-windows/issues/160), [#161](https://github.com/nvdriver/nvdriver-windows/issues/161)) |
 | **NGX / DLSS** | 9 / 9 | 3 / 9: initialisation fails ([#129](https://github.com/nvdriver/nvdriver-windows/issues/129)) |
 | **NVML / `nvidia-smi`** | 22 / 23 | 20 / 23: returns 0 with no `ERR!`; maximum clocks, encoder sessions and process lists missing ([#155](https://github.com/nvdriver/nvdriver-windows/issues/155), [#156](https://github.com/nvdriver/nvdriver-windows/issues/156), [#157](https://github.com/nvdriver/nvdriver-windows/issues/157)) |
 | **NVAPI** | 17 / 18 | 3 / 4 reached: no GPU enumerated ([#158](https://github.com/nvdriver/nvdriver-windows/issues/158)) |
@@ -132,7 +133,7 @@ One capability sweep ([`tools/capsweep`](tools/capsweep/)), run unchanged on bot
 | **Display features** (HDR, VRR, multi-monitor and eight more) | not testable on a virtual display | not testable on a virtual display |
 | **Kernel hygiene gate** (`tools\validate_all.ps1`) | not applicable | **6 / 6**: `ntoskrnl.exe` + `HAL.dll` imports only, largest stack frame 984 B, no SIMD/FP instructions, `FORCE_INTEGRITY` |
 
-Earlier releases published CUDA (`llama.cpp`, ONNX Runtime), NVDEC and NVENC results. They are not reproduced on `20.0.16.2534` and are withdrawn until they are. Context creation fails the same way on `20.0.16.2520`, so it did not regress between those two builds ([#150](https://github.com/nvdriver/nvdriver-windows/issues/150)); trial build `20.0.16.2537` runs the sweep's CUDA and OpenCL kernels, and nothing larger has been measured on it.
+Earlier releases published CUDA application results (`llama.cpp`, ONNX Runtime), NVDEC and NVENC. Those are not reproduced and stay withdrawn: CUDA contexts work again from `20.0.16.2537` (they failed the same way on `20.0.16.2520`, so the loss is older than that build), but the largest CUDA workload measured so far is a 1,048,576-element kernel over four streams, and NVENC and NVDEC do not open a session ([#164](https://github.com/nvdriver/nvdriver-windows/issues/164)).
 
 > Historical benchmarks, early bring-up baselines, and the full behavioral parity audit live in [perf/scoreboard.md](perf/scoreboard.md), [perf/optimization_status.md](perf/optimization_status.md), and [parity.md](parity.md).
 
@@ -198,16 +199,16 @@ Every discrete NVIDIA GPU series this driver targets, ordered newest (Rubin) to 
 | **GeForce GTX 750 Ti / 750 / 745 & `800M`/`900M`** (`MX130`/`MX110`) | Maxwell 1 (`GM107`-`GM108`) | <img src="assets/dial-25.svg" width="16" height="16" alt="25%" /> | <img src="assets/dial-25.svg" width="16" height="16" alt="25%" /> | <img src="assets/dial-25.svg" width="16" height="16" alt="25%" /> | <img src="assets/dial-25.svg" width="16" height="16" alt="25%" /> | *awaiting HW* |
 
 Notes:
-- **Live Silicon Verification:** GeForce RTX 5090 (`GB202`, Blackwell 2) is the only die run on real hardware so far; what works on it is in [Measured Capabilities](#measured-capabilities-nvdriver_wddmsys-200162534-vs-stock-nvidia-62147). All other architectures (`GR100`, `GB100`–`GB207`, `GH100`, `AD102`–`AD107`, `GA100`–`GA107`, `TU102`–`TU117`, `GV100`, `GP100`–`GP108`, `GM107`–`GM206`) have offline HAL, Pre-GSP/GSP-RM firmware/wire-protocol support, and unit tests wired (`25%`) and are ready for community hardware testing.
+- **Live Silicon Verification:** GeForce RTX 5090 (`GB202`, Blackwell 2) is the only die run on real hardware so far; what works on it is in [Measured Capabilities](#measured-capabilities-nvdriver_wddmsys-vs-stock-nvidia-62147). All other architectures (`GR100`, `GB100`–`GB207`, `GH100`, `AD102`–`AD107`, `GA100`–`GA107`, `TU102`–`TU117`, `GV100`, `GP100`–`GP108`, `GM107`–`GM206`) have offline HAL, Pre-GSP/GSP-RM firmware/wire-protocol support, and unit tests wired (`25%`) and are ready for community hardware testing.
 - **Older GPUs:** Pre-Maxwell GPUs (Kepler, Fermi, Tesla) are outside the driver scope.
 
 ---
 
 ## Known Limitations
 
-- **Stability:** on `20.0.16.2534` a GPU hang is not recovered: the timeout reset fails and Windows bugchecks ([#151](https://github.com/nvdriver/nvdriver-windows/issues/151)), and CUDA, NVENC and OpenCL trigger exactly that ([#150](https://github.com/nvdriver/nvdriver-windows/issues/150)). On trial build `20.0.16.2537` eleven forced hangs and four compute hangs each ended in a driver reset without a bugcheck; that is the only fault-injection case so far. The [hardening plan](harden-plan.md) defines what has to pass before the driver is called stable.
+- **Stability:** a GPU hang ends in a driver reset, not a bugcheck (builds `20.0.16.2535` to `2541`: 20 forced hangs and 4 hangs from compute contexts, all recovered; [#151](https://github.com/nvdriver/nvdriver-windows/issues/151) closed), and an adapter out of channels refuses new contexts with an error instead of hanging them ([#170](https://github.com/nvdriver/nvdriver-windows/issues/170)). Still open: every hang resets the whole adapter where stock resets one channel ([#165](https://github.com/nvdriver/nvdriver-windows/issues/165)); a single process can use up its 64 private channel slots over its lifetime ([#170](https://github.com/nvdriver/nvdriver-windows/issues/170)); no soak test and no fault injection beyond the forced hang have run. The [hardening plan](harden-plan.md) defines what has to pass before the driver is called stable.
 - **GPU-bound performance:** D3D12 games and 3DMark render correctly, but GPU-limited workloads run at 86–89% of stock 621.47 ([#131](https://github.com/nvdriver/nvdriver-windows/issues/131)). Stock uses hardware-accelerated GPU scheduling with interrupt-driven completion; nvdriver polls and does not offer hardware scheduling ([#153](https://github.com/nvdriver/nvdriver-windows/issues/153)).
-- **Compute and video:** no CUDA contexts or OpenCL kernels on `20.0.16.2534` ([#150](https://github.com/nvdriver/nvdriver-windows/issues/150); they run on trial build `20.0.16.2537`); no NVENC or NVDEC through CUDA ([#164](https://github.com/nvdriver/nvdriver-windows/issues/164)) and no hardware video decode through Direct3D ([#160](https://github.com/nvdriver/nvdriver-windows/issues/160), [#161](https://github.com/nvdriver/nvdriver-windows/issues/161)) on either.
+- **Compute and video:** CUDA contexts and OpenCL kernels run; NVENC and NVDEC sessions do not open ([#164](https://github.com/nvdriver/nvdriver-windows/issues/164)), and hardware video decode through Direct3D fails ([#160](https://github.com/nvdriver/nvdriver-windows/issues/160), [#161](https://github.com/nvdriver/nvdriver-windows/issues/161)).
 - **Vulkan and OpenGL:** the 621.47 Vulkan ICD enumerates the GPU but device creation fails ([#130](https://github.com/nvdriver/nvdriver-windows/issues/130)); OpenGL creates a 4.6 context but framebuffer objects are unsupported ([#159](https://github.com/nvdriver/nvdriver-windows/issues/159)).
 - **DLSS and NVAPI:** NGX initialisation fails and NVAPI enumerates no GPU ([#129](https://github.com/nvdriver/nvdriver-windows/issues/129), [#158](https://github.com/nvdriver/nvdriver-windows/issues/158)).
 - **Power:** no idle down-clocking or link power management: about 12 W at idle against 3.7 W on stock ([#154](https://github.com/nvdriver/nvdriver-windows/issues/154)).
@@ -241,7 +242,8 @@ flowchart TD
   - Pure `#![no_std]` Rust WDDM miniport (`nvdriver_wddm.sys`), zero C/C++ code, 6/6 kernel hygiene gate (`validate_all.ps1`), test-signed packaging, and one-click PowerShell installer (`tools/install_driver.ps1`).
 - [ ] **Phase 2 — Live Device Bring-Up, Telemetry, CUDA & Media (RTX 5090)**
   - [x] Live GSP-RM boot, `nvidia-smi` / NVML (`0 ERR!`), DirectML (D3D12), Vulkan 1.4 & OpenGL 4.6 enumeration.
-  - [ ] Reopened by the 2026-12-23 capability sweep: CUDA contexts, NVENC and hardware video decode do not work on `20.0.16.2534` ([#150](https://github.com/nvdriver/nvdriver-windows/issues/150), [#160](https://github.com/nvdriver/nvdriver-windows/issues/160), [#161](https://github.com/nvdriver/nvdriver-windows/issues/161)).
+  - [x] CUDA contexts and OpenCL kernels (`20.0.16.2537`, [#150](https://github.com/nvdriver/nvdriver-windows/issues/150)).
+  - [ ] Reopened by the 2026-12-23 capability sweep: NVENC, NVDEC and hardware video decode do not work ([#164](https://github.com/nvdriver/nvdriver-windows/issues/164), [#160](https://github.com/nvdriver/nvdriver-windows/issues/160), [#161](https://github.com/nvdriver/nvdriver-windows/issues/161)).
 - [ ] **Phase 3 — Full 3D Gaming & Head-to-Head Benchmarks**
   - [x] Head-to-head, paired benchmarks vs. proprietary `nvlddmkm.sys` published ([perf/scoreboard.md](perf/scoreboard.md)).
   - [ ] Close the GPU-bound gap to stock (#131, #153), Vulkan device creation (#130), DLSS (#129), OpenGL framebuffer objects (#159), and the stability gate of the [hardening plan](harden-plan.md).
