@@ -4,6 +4,25 @@ Running engineering log for `nvdriver-windows` (latest status at the top). Updat
 
 ---
 
+## 2026-12-24 · 736 · Shared group trial: firmware replies on 2558; the joined channel gets channel flag 10h (trial build 20.0.16.2559, pre-flight)
+
+Issue #153. Branch `perf/hw-queues`. 2558 = `0c928ca` (`C:\Temp\pkg_2558`); 2552 stays last good. Disposable VFIO Windows VM, guarded restart 5 (boot guard 0 -> 1, minidump count 5, unchanged, driver status OK). The hot install of 2558 after the refused attempts on 2557 did not take (third time).
+
+- MEASURED on 2558 (`C:\Temp\agentwork\a5p2\par_s5400`, `par_s15400`, `par_s5c00`; every probe failed with a context that got no channel, no fault record):
+
+| mask | node-3 context channel (share flags 0) | its sibling channels | node-4 channel joining the group (own share, flags 1) |
+|---|---|---|---|
+| 5400h (siblings on one share of their own, flags 1) | accepted | accepted, objects and bind accepted | channel and copy object accepted, compute object (CEC0h) refused 31h |
+| 15400h (same, siblings with channel flags 0) | accepted | compute object (CEC0h) refused 31h | not reached |
+| 5C00h (as 5400h, joined channel with the full object set) | accepted | accepted | first graphics-engine object (CD40h) refused 31h |
+
+- So, MEASURED: the firmware accepts graphics-engine objects on a channel with flags `1000_0010h` on a flags-1 share and on a channel with flags 0 on the flags-0 share, and refuses them (31h) for flags `1000_0010h` on the flags-0 share (2557, masks 1400h / 3400h) and for flags 0 on a flags-1 share. Copy-engine objects are not affected. INFERRED: flag 10h selects the second runqueue and must agree with the kind of share; which of the two bits decides is not measured.
+- READ (`a5p2\rea_tsg_queue.md` 2.4, 621.47 `140e7051a..140e70821`): stock sets 10h in the channel flags of a compute-only queue channel on a flags-1 share.
+- 2559, no change without a `Trial` value: with 400h the joined node-4 channel is allocated with flags 10h; mask 20000h gives it `1000_0010h` instead.
+- Plan: validate_all, install, guarded restart, `par` / `par2` with masks 5400h, 25400h, then the accepted one with 180h; criterion `par` / `par2` at 0.9 of stock without starving the heavy packet.
+
+---
+
 ## 2026-12-24 · 736 · Shared group trial: firmware replies on 2557; three switches for the sibling channels behind `Trial\Exp` masks 4000h / 8000h / 10000h (trial build 20.0.16.2558, pre-flight)
 
 Issue #153. Branch `perf/hw-queues`. 2557 = `46baf1f` (`C:\Temp\pkg_2557`); 2552 stays last good. Disposable VFIO Windows VM, guarded restart 4 (boot guard 0 -> 1, minidump count 5, unchanged, driver status OK). The hot install of 2557 after the refused attempt on 2556 did not take either (device in the failed-start state until the restart): a refused shared-group attempt leaves the image unloadable. Cause not found.

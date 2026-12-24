@@ -355,6 +355,9 @@ pub const EXP_SIBLING_BIND_FIRST: u32 = 0x8000;
 /// With `EXP_SHARED_GROUP`: the sibling channels are allocated with the
 /// channel flags of the context channel (diagnostic: without 1000_0010h).
 pub const EXP_SIBLING_PLAIN_FLAGS: u32 = 0x1_0000;
+/// With `EXP_SHARED_GROUP`: the joined channel is allocated with the
+/// flags of an indexed sibling channel (1000_0010h) instead of 10h.
+pub const EXP_JOINED_SIBLING_FLAGS: u32 = 0x2_0000;
 
 #[inline]
 pub fn exp(bit: u32) -> bool {
@@ -3179,6 +3182,16 @@ impl HwExecManager {
         write_mem_desc(&mut self.rpc_buf, 0xe0, mthdbuf_dma.phys_addr(), 0x1_0000);
         let (flags, internal) = if node_ordinal == nv_win_core::wddm_state::PAGING_NODE {
             kernel_channel_flags(0)
+        } else if host.is_some() {
+            // A channel on a flags-1 share: 621.47 140e7051a..140e70821
+            // sets 10h for a compute-only queue channel. Build 2558: the
+            // firmware refuses the first graphics-engine object (31h) of
+            // a channel on such a share that has flags 0.
+            user_channel_flags(if exp(EXP_JOINED_SIBLING_FLAGS) {
+                0x1000_0010
+            } else {
+                0x10
+            })
         } else {
             user_channel_flags(0)
         };
