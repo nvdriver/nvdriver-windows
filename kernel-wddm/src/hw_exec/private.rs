@@ -1,7 +1,18 @@
 //! Private, contiguous mappings under the execution manager lock.
-//! The delegated transport does not provide the local extent retirement
-//! result (621.01 140664766, 140665230). Keep mapped DMA until its
-//! directory is released, even when channel rollback succeeds first.
+//!
+//! 621.47 releases the image of a context with the context, not with the
+//! address space: 1419252f0 (and 141993240 for the record at context
+//! `+338h`) detaches the image (14198d890) and calls 141924760, which
+//! gives the allocation back in three steps, `DxgkCbDestroyContextAllocation`
+//! (400a9710, interface `+0C0h`) for record `+18h`, the opened allocation
+//! (1418d9a70) for `+10h` and the allocation itself (1418d5a20) for `+8`.
+//! The address range is then free for the next context.
+//!
+//! Here the ranges are fixed per slot and the pages are our own. After a
+//! confirmed release of the channel the entries of its slot are written
+//! invalid, and the pages and the slot are given back once the translation
+//! invalidate has completed. Until then, and when the release itself is
+//! not confirmed, the slot and its pages stay with the old owner.
 use super::{
     encode_dual_pde0_v3, fence, gr_page_entry, gr_vram_page_entry, Aperture, DmaAllocation,
     ExAllocatePool2, ExFreePoolWithTag, HwChannel, HwVaSpace, Ordering, AUX_VA_COUNT,
@@ -17,6 +28,10 @@ struct Backing {
     queue: [Option<DmaAllocation>; 3],
     context: [Option<DmaAllocation>; 2],
     members: [[Option<DmaAllocation>; 3]; GR0_SIBLING_COUNT],
+    /// Auxiliary range of each member, plus one. Zero: none.
+    auxiliary: [u16; GR0_SIBLING_COUNT],
+    /// The entries of the slot are invalid, the invalidate is outstanding.
+    withdrawn: bool,
 }
 
 // HwExecManager is zero-initialized. Keep None as the null pointer.
@@ -39,8 +54,22 @@ impl Reservation {
             for i in 0..GR0_SIBLING_COUNT {
                 members.add(i).write([const { None }; 3]);
             }
+            ptr::addr_of_mut!((*p).auxiliary).write([0; GR0_SIBLING_COUNT]);
+            ptr::addr_of_mut!((*p).withdrawn).write(false);
         }
         Some(Self(ptr))
+    }
+
+    /// Member `member` of the group has its queue in auxiliary range `slot`.
+    pub(super) fn note_auxiliary(&mut self, member: usize, slot: usize) {
+        let b = unsafe { self.0.as_mut() };
+        if let (Some(entry), true) = (b.auxiliary.get_mut(member), slot < AUX_VA_COUNT) {
+            *entry = slot as u16 + 1;
+        }
+    }
+
+    pub(super) fn withdrawn(&self) -> bool {
+        unsafe { self.0.as_ref() }.withdrawn
     }
 
     #[inline(never)]
@@ -191,6 +220,101 @@ impl HwVaSpace {
             dst.add(1).write_volatile(hi);
         }
         Some(())
+    }
+
+    /// Write the entries of `[start, start + len)` invalid. A range
+    /// without a leaf table has none.
+    fn clear_range(&mut self, start: u64, len: u64) {
+        let Some(end) = start.checked_add(len) else {
+            return;
+        };
+        if start < KMD_GR_VA_BASE || end > KMD_WINDOW_END || (start | len) & (K4 - 1) != 0 {
+            return;
+        }
+        let mut va = start;
+        while va < end {
+            let slot = ((va - KMD_GR_VA_BASE) >> 21) as usize;
+            let stop = end.min((va | 0x1f_ffff) + 1);
+            if let Some(Some(table)) = self.kmd_gr_pts.get_mut(slot) {
+                while va < stop {
+                    let idx = ((va >> 12) & 511) as usize;
+                    unsafe { table.as_mut_ptr().cast::<u64>().add(idx).write_volatile(0) };
+                    va += K4;
+                }
+            }
+            va = stop;
+        }
+    }
+
+    /// Write every entry of private slot `slot` invalid: its queue, its
+    /// fence and semaphore pages, its context images (`zcull` is the
+    /// address and size of the third) and the queues of its members.
+    /// The pages stay owned until `free_withdrawn`. Caller: no channel
+    /// in use has this slot, and the release of the one that had it is
+    /// confirmed. Returns whether the slot had mappings of its own.
+    #[inline(never)]
+    pub(super) fn withdraw_private(&mut self, slot: usize, zcull: Option<(u64, u64)>) -> bool {
+        let auxiliary = match self.private.get_mut(slot) {
+            Some(Some(r)) if !r.withdrawn() => {
+                let b = unsafe { r.0.as_mut() };
+                b.withdrawn = true;
+                b.auxiliary
+            }
+            _ => return false,
+        };
+        self.clear_range(
+            super::primary_gp_base(slot),
+            super::GPFIFO_RING_BYTES as u64,
+        );
+        self.clear_range(super::private_pb_base(slot), 0x2_0000);
+        self.clear_range(
+            super::KMD_CH_GR_VA_BASE + slot as u64 * super::KMD_CH_GR_STRIDE,
+            super::KMD_CH_GR_STRIDE,
+        );
+        if let Some((start, len)) = zcull {
+            if start >= KMD_ZCULL_VA_BASE
+                && start
+                    .checked_add(len)
+                    .is_some_and(|e| e <= KMD_ZCULL_VA_END)
+            {
+                self.clear_range(start, len);
+            }
+        }
+        for aux in auxiliary {
+            if let Some(i) = usize::from(aux).checked_sub(1) {
+                self.clear_range(
+                    KMD_SIB_VA_BASE + i as u64 * KMD_SIB_SLOT_STRIDE,
+                    KMD_SIB_SLOT_STRIDE,
+                );
+            }
+        }
+        fence(Ordering::SeqCst);
+        true
+    }
+
+    pub(super) fn withdrawn_pending(&self) -> bool {
+        self.private.iter().flatten().any(Reservation::withdrawn)
+    }
+
+    /// The invalidate after `withdraw_private` has completed: free the
+    /// pages and give the slots and auxiliary ranges back.
+    #[inline(never)]
+    pub(super) fn free_withdrawn(&mut self) -> usize {
+        let mut freed = 0;
+        for i in 0..self.private.len() {
+            if !self.private[i].as_ref().is_some_and(Reservation::withdrawn) {
+                continue;
+            }
+            if let Some(r) = self.private[i].take() {
+                for aux in unsafe { r.0.as_ref() }.auxiliary {
+                    if let Some(a) = usize::from(aux).checked_sub(1) {
+                        self.auxiliary[a / 64] &= !(1u64 << (a % 64));
+                    }
+                }
+                freed += 1;
+            }
+        }
+        freed
     }
 
     /// Caller holds the execution lock and keeps all DMA owners alive

@@ -308,8 +308,26 @@ pub fn flush_tlb_gb202(bar0: &mut impl MmioAccess) {
     TLB_BUSY.store(false, Ordering::Release);
 }
 
+/// The invalidate that precedes the release of pages whose entries were
+/// just written invalid. `true` only when the hardware reported it done:
+/// the first pass lets the cache lines of the changed tables go, the
+/// second must end with the trigger clear, not skipped, and the cache
+/// invalidate complete. IRQL <= DISPATCH_LEVEL.
 #[inline(never)]
-fn flush_tlb_gb202_locked(bar0: &mut impl MmioAccess) {
+pub fn retire_translations_gb202(bar0: &mut impl MmioAccess) -> bool {
+    // SAFETY: a zeroed KSPIN_LOCK is an initialized one; IRQL <= DISPATCH_LEVEL.
+    let _serial = unsafe { TLB_LOCK.lock_raise_to_dpc() };
+    TLB_BUSY.store(true, Ordering::Release);
+    flush_tlb_gb202_locked(bar0);
+    let done = flush_tlb_gb202_locked(bar0);
+    TLB_BUSY.store(false, Ordering::Release);
+    done
+}
+
+/// Returns whether both the translation invalidate and the cache
+/// invalidate were seen complete within the local bounds.
+#[inline(never)]
+fn flush_tlb_gb202_locked(bar0: &mut impl MmioAccess) -> bool {
     PT_DIRTY.store(false, Ordering::Release);
     fence(Ordering::SeqCst);
     // Drain posted BAR1 PCIe writes into FB/L2 (NV_UFLUSH_FB_FLUSH = 0x0007_0000).
@@ -320,6 +338,7 @@ fn flush_tlb_gb202_locked(bar0: &mut impl MmioAccess) {
         fb_spins += 1;
     }
     let mut attempt = 0u32;
+    let mut translated = false;
     while attempt < 2 {
         let mut spins = 0u32;
         while (bar0.read32(BAR0_MMU_INVALIDATE) & 0x8000_0000) != 0 && spins < 100_000 {
@@ -337,6 +356,7 @@ fn flush_tlb_gb202_locked(bar0: &mut impl MmioAccess) {
         }
         // Retry once if HW reported SKIPPED (bit 30).
         if (status & 0x4000_0000) == 0 {
+            translated = (status & 0x8000_0000) == 0;
             break;
         }
         attempt += 1;
@@ -344,13 +364,16 @@ fn flush_tlb_gb202_locked(bar0: &mut impl MmioAccess) {
     // This path still has a local spin bound. It has no RM deadline
     // or device-state provider. Share only the verified read predicate.
     let wait = nv_win_core::mmu::progress::Progress::new(bar0.read32(BAR0_L2_SYSMEM_INVALIDATE));
+    let mut cached = false;
     for _ in 0..50_000 {
         if !wait.pending(bar0.read32(BAR0_L2_SYSMEM_INVALIDATE_COMPLETED)) {
+            cached = true;
             break;
         }
         core::hint::spin_loop();
     }
     fence(Ordering::SeqCst);
+    translated && cached
 }
 
 /// Engine types (`NV2080_ENGINE_TYPE_*`, `621.73.03`).
@@ -380,7 +403,8 @@ pub struct HwVaSpace {
     pub kmd_pt_dma: Option<DmaAllocation>,
     /// Dedicated 64 KiB UMD provider scratch backing mapped at `KMD_UMD_PROVIDER_VA_BASE`.
     pub umd_provider_dma: Option<DmaAllocation>,
-    // Fixed private aliases remain reserved for the directory lifetime.
+    // Fixed private aliases: reserved while a channel has the slot and
+    // until its mappings are withdrawn (`settle_private`).
     private: [Option<private::Reservation>; MAX_VA_CHANNELS],
     auxiliary: [u64; AUX_VA_COUNT / 64],
     /// Lazy 4 KiB leaf tables covering the private 512 MiB window.
@@ -1823,6 +1847,9 @@ impl HwExecManager {
                 break;
             }
             va.auxiliary[slot / 64] |= 1u64 << (slot % 64);
+            if let Some(Some(r)) = va.private.get_mut(self.channels[ch_idx].va_slot) {
+                r.note_auxiliary(s, slot);
+            }
             let chan_h = self.alloc_rm_handle();
             zero_slice(&mut self.rpc_buf[..0x178]);
             self.rpc_buf[0x08..0x10].copy_from_slice(&gp_va.to_le_bytes());
@@ -2215,6 +2242,56 @@ impl HwExecManager {
         )
     }
 
+    /// Give back the private slots of address space `va_idx` whose
+    /// channel is gone, as 621.47 gives the image of a context back with
+    /// the context (141924760, see `private`). A slot is reserved and no
+    /// channel in use has it only after `retire_storage`, which follows a
+    /// confirmed release or a creation the firmware never saw. Its
+    /// entries are written invalid; its pages and the slot are freed once
+    /// the invalidate is reported complete, otherwise at a later call.
+    #[inline(never)]
+    pub(crate) fn settle_private(&mut self, va_idx: usize, bar0: &mut impl MmioAccess) {
+        let zcull = self.gr_global.zcull;
+        let Some(va) = self.vaspaces.get_mut(va_idx) else {
+            return;
+        };
+        if !va.in_use {
+            return;
+        }
+        let mut withdrawn = 0u64;
+        for slot in 0..MAX_VA_CHANNELS {
+            if va.private[slot].is_none()
+                || self
+                    .channels
+                    .iter()
+                    .any(|c| c.in_use && c.vaspace_idx == va_idx && c.va_slot == slot)
+            {
+                continue;
+            }
+            let image = nv_win_core::wddm_state::zcull_slot(
+                KMD_ZCULL_VA_BASE,
+                KMD_ZCULL_VA_END,
+                zcull,
+                slot,
+            )
+            .map(|start| (start, zcull.size as u64));
+            withdrawn += u64::from(va.withdraw_private(slot, image));
+        }
+        if !va.withdrawn_pending() {
+            return;
+        }
+        mark_pt_dirty();
+        let done = retire_translations_gb202(bar0);
+        let freed = if done { va.free_withdrawn() } else { 0 };
+        klog::record(
+            if done { b"PrivFree" } else { b"PrivHeld" },
+            va_idx as u64,
+            withdrawn,
+            freed as u64,
+            va.private.iter().filter(|p| p.is_some()).count() as u64,
+        );
+    }
+
     /// Called under gsp_lock after withdrawing the channel from the
     /// producer. No new references can appear on a detached VA space.
     /// The next bind reaps slots that finish asynchronously.
@@ -2435,9 +2512,13 @@ impl HwExecManager {
             None
         };
         // Three slots: one in the adapter's table, one in the address
-        // space (it fixes the private addresses and stays reserved for the
-        // directory lifetime), and for a graphics channel one in video
-        // memory. Without the first two the context gets no channel.
+        // space (it fixes the private addresses and stays reserved until
+        // the channel is released and its mappings are withdrawn), and for
+        // a graphics channel one in video memory. Without the first two
+        // the context gets no channel.
+        // A slot whose channel is released comes back first (`settle_private`).
+        self.settle_private(va_idx, bar0);
+        let va = &self.vaspaces[va_idx];
         let ch_slot = (0..MAX_HW_CHANNELS).find(|&i| !self.channels[i].in_use);
         let va_slot = (0..MAX_VA_CHANNELS).find(|&i| {
             va.private[i].is_none()
@@ -3388,6 +3469,7 @@ impl HwExecManager {
                 }
                 let slot = self.channels[i].va_slot;
                 self.channels[i].retire_storage(va.private.get_mut(slot).and_then(Option::as_mut));
+                self.settle_private(vi, bar0);
                 self.reclaim_directory(vi, retained, gsp.as_deref_mut(), bar0);
                 break;
             }

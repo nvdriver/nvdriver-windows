@@ -481,6 +481,14 @@ impl Device for Io<'_> {
 
 #[cfg(test)]
 impl super::HwExecManager {
+    /// Reserved private slots and auxiliary ranges of an address space.
+    pub(crate) fn slot_reservations(&self, va_idx: usize) -> (usize, u32) {
+        let va = &self.vaspaces[va_idx];
+        (
+            va.private.iter().filter(|p| p.is_some()).count(),
+            va.auxiliary.iter().map(|w| w.count_ones()).sum(),
+        )
+    }
     pub(crate) fn test_ordinary(&mut self, index: usize, client: u32, device: u32) {
         let ch = &mut self.channels[index];
         self.vaspaces[ch.vaspace_idx].private[ch.va_slot] =

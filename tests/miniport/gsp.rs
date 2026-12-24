@@ -1338,6 +1338,16 @@ fn set_parent(hw: &mut crate::hw_exec::HwExecManager, slot: usize, words: [u64; 
     dst.copy_from_slice(words.map(u64::to_le_bytes).as_flattened());
 }
 
+/// Registers that report every invalidate complete at the first read.
+/// The fixture's own BAR never does: it has no such register.
+struct Settled;
+impl nv_win_core::gpu::MmioAccess for Settled {
+    fn read32(&self, _: u32) -> u32 {
+        0
+    }
+    fn write32(&mut self, _: u32, _: u32) {}
+}
+
 fn queue_pages(hw: &crate::hw_exec::HwExecManager) -> usize {
     hw.vaspaces[0]
         .kmd_gr_pts
@@ -3015,9 +3025,21 @@ fn gr_release(
         assert_eq!(crate::host::pool_balance(), before);
     } else {
         // Primary loses four unaliased allocations, each member
-        // loses three. Keep both sets of queue pages and MAIN/PATCH.
+        // loses three. The entries of the slot are invalid; both sets
+        // of queue pages and MAIN/PATCH stay until the invalidate is
+        // reported complete.
         assert_eq!(before - crate::host::pool_balance(), 4 + 2 * 3);
-        retire_private_directory(hw, f, 96 + 514 + 2 * 25);
+        assert_eq!(queue_pages(hw), 0);
+        let held = crate::host::pool_balance();
+        hw.settle_private(0, &mut f.bar);
+        assert_eq!(crate::host::pool_balance(), held);
+        assert_eq!(hw.slot_reservations(0), (1, 2));
+        // Complete: three queue allocations, MAIN, PATCH, three for each
+        // member and the reservation go, with the slot and both ranges.
+        hw.settle_private(0, &mut Settled);
+        assert_eq!(held - crate::host::pool_balance(), 3 + 2 + 2 * 3 + 1);
+        assert_eq!(hw.slot_reservations(0), (0, 0));
+        retire_private_directory(hw, f, 0);
     }
 }
 
@@ -3379,10 +3401,12 @@ fn shared_directory_keeps_private_queue_backing_through_release() {
     assert_eq!(crate::host::pool_balance(), before);
 }
 
-// A confirmed refusal can recycle the RM slot immediately. Its private
-// translations and backing still belong to the original directory.
+// A confirmed refusal can recycle the RM slot immediately. The entries
+// of its private slot are written invalid at the next creation in that
+// directory; the backing and the slot wait for a completed invalidate,
+// which this BAR never reports.
 #[test]
-fn private_aliases_follow_the_directory_across_channel_slot_reuse() {
+fn private_aliases_are_withdrawn_across_channel_slot_reuse() {
     use crate::hw_exec::HwExecManager;
 
     let mut f = Fixture::new();
@@ -3414,7 +3438,7 @@ fn private_aliases_follow_the_directory_across_channel_slot_reuse() {
             {
                 // Each mock DMA begins at 1000h. The final tracking
                 // page is a separate allocation after 31 PB pages.
-                let expected = if i >= (slot + 1) * width {
+                let expected = if i >= (slot + 1) * width || i < slot * width {
                     0
                 } else if width == 32 && i % width == 31 {
                     0x168d
@@ -3425,7 +3449,8 @@ fn private_aliases_follow_the_directory_across_channel_slot_reuse() {
             }
         }
         if slot == 2 {
-            retire_private_directory(hw, &mut f, 3 * 96);
+            assert_eq!(hw.slot_reservations(0), (3, 0));
+            retire_private_directory(hw, &mut f, 96);
             assert!(hw.vaspaces[1].in_use);
             assert!(hw.vaspaces[1].kmd_gr_pts[192].is_some());
             // The untouched second directory owns PD0, two tables,
@@ -3508,7 +3533,9 @@ fn adapter_slots_outnumber_and_do_not_select_the_slots_of_an_address_space() {
     hw.channels[own].va_slot = 1;
     hw.channels[own].context_handle = 12;
     refuse_private_group(hw, &mut f, 0);
-    assert_eq!(queue_pages(hw), 2 * 96);
+    // The entries of the first, released slot are invalid by now. Its
+    // pages and the slot wait for an invalidate this BAR never completes.
+    assert_eq!(queue_pages(hw), 96);
     // With every table slot taken nothing is sent, mapped or allocated.
     for i in MAX_VA_CHANNELS..own {
         hw.channels[i].in_use = true;
@@ -3521,7 +3548,7 @@ fn adapter_slots_outnumber_and_do_not_select_the_slots_of_an_address_space() {
     f.bar.write32(NV_PGSP_CMDQ_TAIL_0, head);
     let result = unsafe { hw.ensure_channel_live(&mut *f.session, &mut f.bar, 11, 0, 0, 0) };
     assert!(result.is_none());
-    assert_eq!(queue_pages(hw), 2 * 96);
+    assert_eq!(queue_pages(hw), 0);
     assert_eq!(crate::host::pool_balance(), held);
     assert_eq!(hw.next_rm_handle, handle);
     assert_eq!(f.bar.read32(NV_PGSP_QUEUE_HEAD_0), head);
@@ -3549,7 +3576,7 @@ fn adapter_slots_outnumber_and_do_not_select_the_slots_of_an_address_space() {
     // PD0, one GP leaf, one fence leaf, then three DMA allocations and a
     // reservation for each of the two published slots.
     assert_eq!(crate::host::pool_balance(), empty + 3 + 4 * 2);
-    retire_private_directory(hw, &mut f, 2 * 96);
+    retire_private_directory(hw, &mut f, 0);
     assert_eq!(crate::host::pool_balance(), empty);
     unsafe {
         core::ptr::drop_in_place(manager);
@@ -3558,7 +3585,8 @@ fn adapter_slots_outnumber_and_do_not_select_the_slots_of_an_address_space() {
     assert_eq!(crate::host::pool_balance(), before);
 }
 
-// A published mapping outlives even an explicitly rejected group.
+// The backing of a rejected group outlives it while the invalidate of its
+// withdrawn entries is not reported complete (this BAR never reports it).
 // Exercise the last slot of the last leaf, a wrapped command queue,
 // and the no-space path while another context still owns the directory.
 #[test]
@@ -3586,7 +3614,9 @@ fn private_directory_churn_with_a_peer_and_delayed_retirement() {
     hw.channels[peer].context_handle = 12;
     for count in 1..=last {
         refuse_private_group(hw, &mut f, 0);
-        assert_eq!(queue_pages(hw), count * 96);
+        // Only the newest slot still has entries.
+        assert_eq!(queue_pages(hw), 96);
+        assert_eq!(hw.slot_reservations(0), (count, 0));
         assert!(hw.channels[peer].in_use);
         assert!(hw.channels[..peer].iter().all(|c| !c.in_use));
     }
@@ -3601,13 +3631,15 @@ fn private_directory_churn_with_a_peer_and_delayed_retirement() {
             hw.reclaim_directory(0, 0, Some(unsafe { &mut *f.session }), &mut f.bar);
             assert!(hw.channels[peer].in_use);
         }
-        assert_eq!(queue_pages(hw), count * 96);
+        assert_eq!(queue_pages(hw), 0);
+        assert_eq!(hw.slot_reservations(0), (count, 0));
         assert_eq!(crate::host::pool_balance(), held);
         assert_eq!(hw.next_rm_handle, handle);
         assert_eq!(f.bar.read32(NV_PGSP_QUEUE_HEAD_0), head);
         if count == last {
             hw.channels[peer].in_use = false;
             refuse_private_group(hw, &mut f, 0);
+            assert_eq!(queue_pages(hw), 96);
         }
     }
     // PD0, eight GP leaves, four fence leaves, three DMA allocations
@@ -3616,8 +3648,71 @@ fn private_directory_churn_with_a_peer_and_delayed_retirement() {
         crate::host::pool_balance(),
         empty + 13 + 4 * MAX_VA_CHANNELS as isize
     );
-    retire_private_directory(hw, &mut f, MAX_VA_CHANNELS * 96);
+    retire_private_directory(hw, &mut f, 0);
     assert_eq!(crate::host::pool_balance(), empty);
+    unsafe {
+        core::ptr::drop_in_place(manager);
+        ExFreePoolWithTag(manager.cast(), NVWIN_POOL_TAG);
+    }
+    assert_eq!(crate::host::pool_balance(), before);
+}
+
+// Issue 170: one address space that creates and releases a channel 1,000
+// times. With the invalidate reported complete each release gives the
+// pages and the slot back, so every round takes the first slot again and
+// a peer keeps its own.
+#[test]
+fn private_slot_returns_after_a_completed_invalidate() {
+    use crate::hw_exec::{HwExecManager, MAX_HW_CHANNELS};
+    let before = crate::host::pool_balance();
+    let manager = unsafe { HwExecManager::alloc_uninit() };
+    assert!(!manager.is_null());
+    let hw = unsafe { &mut *manager };
+    let va = &mut hw.vaspaces[0];
+    bound_directory(va, 345);
+    va.kmd_pd0_dma = Some(private_pd0());
+    // A living peer has slot 1 and a reservation of its own.
+    let peer = MAX_HW_CHANNELS - 1;
+    hw.channels[peer].in_use = true;
+    hw.channels[peer].vaspace_idx = 0;
+    hw.channels[peer].va_slot = 1;
+    hw.channels[peer].context_handle = 12;
+    hw.test_ordinary(peer, 123, 234);
+    let mut idle = None;
+    // The mocked firmware queue does not wrap: a fresh one every 40 rounds.
+    for batch in 0..25 {
+        let outside = crate::host::pool_balance();
+        let mut f = Fixture::new();
+        let s = unsafe { &mut *f.session };
+        s.static_info.internal_client = 123;
+        s.static_info.internal_device = 234;
+        s.ready = true;
+        let fixture = crate::host::pool_balance() - outside;
+        for round in 0..40 {
+            refuse_private_group(hw, &mut f, 0);
+            assert_eq!(hw.slot_reservations(0), (2, 0), "round {batch}.{round}");
+            assert_eq!(queue_pages(hw), 96);
+            for (table, width) in [(192, 64), (252, 32)] {
+                let pt = hw.vaspaces[0].kmd_gr_pts[table].as_ref().unwrap();
+                let words = unsafe { pt.as_bytes() }.as_chunks::<8>().0;
+                assert!(words[..width].iter().all(|w| w[0] & 1 != 0));
+                assert!(words[width..].iter().all(|w| *w == [0; 8]));
+            }
+            hw.settle_private(0, &mut Settled);
+            assert_eq!(hw.slot_reservations(0), (1, 0));
+            assert_eq!(queue_pages(hw), 0);
+            // Nothing accumulates: the same balance after every round.
+            let now = crate::host::pool_balance() - fixture;
+            assert_eq!(*idle.get_or_insert(now), now, "round {batch}.{round}");
+        }
+        if batch == 24 {
+            assert!(hw.channels[peer].in_use);
+            hw.channels[peer].in_use = false;
+            hw.settle_private(0, &mut Settled);
+            assert_eq!(hw.slot_reservations(0), (0, 0));
+            retire_private_directory(hw, &mut f, 0);
+        }
+    }
     unsafe {
         core::ptr::drop_in_place(manager);
         ExFreePoolWithTag(manager.cast(), NVWIN_POOL_TAG);

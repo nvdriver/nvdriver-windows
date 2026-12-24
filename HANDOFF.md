@@ -4,6 +4,24 @@ Running engineering log for `nvdriver-windows` (latest status at the top). Updat
 
 ---
 
+## 2026-12-23 · 736 · A released channel gives its private slot back (trial build 20.0.16.2542, pre-flight)
+
+Issue #170, branch `fix/channel-slot-reuse` on `97772fc` (PR #166 merged, 2541).
+
+- Baseline before the change, MEASURED on 2541: full capability sweep 92 PASS, 29 FAIL, 11 not testable, each record as in `docs/capsweep/2026-12-23/nvdriver_2537.json` (`C:\Temp\agentwork\b0e\cmp_2537_2541.txt`).
+- The defect: a private slot of an address space (64) stayed reserved, with its pages mapped, until the address space went. A process that keeps one D3D12 device gets `DXGI_ERROR_DEVICE_HUNG` on its 64th command queue.
+- READ, 621.47 (disassembly, static): stock gives the image of a context back with the context, not with the address space.
+  - `1419252f0` (holder `+8` context, `+18h` kind, `+28h` record) and its twin for the record at context `+338h`, `141993240` / `141993460` (both called from `141992b50`): under the device mutex (`+1F0h`) detach the image (`14198d890`), release the record, free it (50h bytes) and clear the device's per-node entry (`+228h`).
+  - The record release `141924760` has three steps in this order: record `+18h` through `400a9710`, which calls the Dxgkrnl interface at `+0C0h` (`DxgkCbDestroyContextAllocation`) with the device handle; record `+10h` through `1418d9a70` (the opened allocation: `1418e2950`, per-user detach, `1418d76c0`, `1418d7aa0`); record `+8` through `1418d5a20` (the allocation, list of one).
+  - So in stock the image is a context allocation of the video memory manager, which owns its address range and takes it back at that call. NOT read: what the manager then asks of the driver (which paging operations, in which order), and the same path for stock's command queue, tracking and semaphore pages. Stock's limit on channels and its creation point are still not read.
+- Change: the ranges here are fixed per slot and the pages are the driver's. After a confirmed release of the channel (or a creation the firmware never saw) `settle_private` writes every entry of the slot invalid (queue, fence and semaphore pages, `MAIN` / `PATCH`, the ZCull image, the queues of the members), runs the translation invalidate twice and frees the pages, the slot and the members' ranges only when the second pass reports complete (trigger clear, not skipped, cache invalidate not pending; `retire_translations_gb202`). Otherwise the slot and the pages stay with the old owner and the next creation in that address space tries again (`PrivHeld`; `PrivFree` on success). A release that is not confirmed keeps the channel, as before.
+- Not as stock: the invalidate and its completion test are this driver's own (the stock equivalent sits behind the video memory manager and was not read). The order release, invalidate, free is the one a contributor's fork reports on #170; taken as a hint only, no code from it.
+- Explorer's channel count, MEASURED on 2541 with Dxgkrnl's own rundown (`b0e\rundown.ps1`, `b0e\rdparse.py`, events 29 and 32 of Microsoft-Windows-DxgKrnl): Dxgkrnl lists 28 devices and 64 contexts on this adapter; explorer holds 4 devices with 8 contexts (4 on node 0, 4 on node 2), and the driver has 7 channels for it, all ready and used. So explorer's channels belong to devices explorer itself keeps open; none is a context Dxgkrnl has destroyed. The 43 channels are a subset of the 64 living contexts (the others never bound a root).
+- [V] offline: 308 miniport tests. New `private_slot_returns_after_a_completed_invalidate` (1,000 create and release rounds in one address space beside a living peer: first slot every round, pool balance constant), `retirement_requires_a_completed_invalidate` (six register cases); the three retention tests now assert invalid entries with held pages while the invalidate is not reported, and `grouped_release_checks_every_member_control_and_free_reply` asserts the 12 allocations and both member ranges come back once it is.
+- Plan: `validate_all`, hot install 2542 under the boot guard (last good stays `C:\Temp\pkg_2541`), `d3dchurn.py 1000 1 keep`, 48-process exhaustion, sweep groups, forced hangs x5 with the slot count, guarded restart, Cyberpunk alt-tab and resolution loops, full sweep, quick suite.
+
+---
+
 ## 2026-12-23 · 736 · Accepted work that cannot be dispatched: results on 20.0.16.2541
 
 PR #166 review thread ("unexecuted work reports success"). Code at `901d1ec`, signed `.sys` SHA-256 `E2BD46BD4FF590BA6F247124CDBB8C47CDE9E86EDC067CE744272B929E41A6F0`, package `C:\Temp\pkg_2541`. Disposable VFIO Windows VM, RTX 5090. All lines MEASURED on this build unless marked.

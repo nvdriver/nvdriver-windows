@@ -48,6 +48,62 @@ fn check(request: u32, replies: &[u32]) {
     assert_eq!(pair.reads.get(), replies.len() + 1);
 }
 
+/// Registers for `retire_translations_gb202`: what the invalidate
+/// register reads after a trigger, and the cache completion sample.
+struct Invalidate {
+    status: u32,
+    request: u32,
+    completed: u32,
+    triggers: Cell<u32>,
+}
+
+impl MmioAccess for Invalidate {
+    fn read32(&self, offset: u32) -> u32 {
+        match offset {
+            0x0007_0000 => 0,
+            0x00b8_30b0 if self.triggers.get() == 0 => 0,
+            0x00b8_30b0 => self.status,
+            0x00b8_0f10 => self.request,
+            0x00b8_0f14 => self.completed,
+            _ => panic!("unexpected read {offset:#x}"),
+        }
+    }
+
+    fn write32(&mut self, offset: u32, value: u32) {
+        if offset == 0x00b8_30b0 {
+            assert_eq!(value, 0x8000_00c3);
+            self.triggers.set(self.triggers.get() + 1);
+        }
+    }
+}
+
+// Pages are released only after an invalidate the hardware reported
+// complete: trigger clear, not skipped, cache invalidate not pending.
+#[test]
+fn retirement_requires_a_completed_invalidate() {
+    for (status, request, completed, done) in [
+        (0, 5, 5, true),
+        (0, 5, 0x8000_0092, true),
+        (0x8000_0000, 5, 5, false),
+        (0x4000_0000, 5, 5, false),
+        (0, 5, 0x8000_0005, false),
+        (u32::MAX, u32::MAX, u32::MAX, false),
+    ] {
+        let mut bar = Invalidate {
+            status,
+            request,
+            completed,
+            triggers: Cell::new(0),
+        };
+        assert_eq!(
+            super::retire_translations_gb202(&mut bar),
+            done,
+            "{status:#x} {request:#x} {completed:#x}"
+        );
+        assert!(bar.triggers.get() >= 2);
+    }
+}
+
 // 621.01 1409F733E and 140A1EED5 both include zero and 8Ch.
 #[test]
 fn busy_equality_still_requires_another_sample() {
