@@ -17,14 +17,14 @@ class SoakTests(unittest.TestCase):
     def build(self, hours=5, per_hour=2, sn_ms=lambda h: 8.0, cp_ms=lambda h: 14.0, temp=lambda h: 65.0,
               vram=lambda h: 900, pool=lambda h: 300 << 20, handles=lambda h: 60000, events=None,
               done="COMPLETE", bad_iteration=None, minutes=None, no_temp=False, drop=None, idle_blank_hour=None,
-              suite_dir=None):
+              suite_dir=None, offset_min=0):
         import shutil
         shutil.rmtree(self.root, ignore_errors=True); self.d.mkdir(parents=True)     # each build starts clean
         runs = ["iteration,label,start,end,result"]; idle = ["time,iteration,vram_used_mib,pool_nonpaged_bytes,pool_paged_bytes,handles_total,handles_dwm,processes,temp_c"]
         temps = ["time,temp_c,power_w"]; n = 0; step = timedelta(minutes=60 // per_hour)
         for h in range(1, hours + 1):
             for k in range(per_hour):
-                n += 1; start = T0 + timedelta(hours=h - 1) + k * step; label = f"soak-{n:03d}"
+                n += 1; start = T0 + timedelta(hours=h - 1, minutes=offset_min) + k * step; label = f"soak-{n:03d}"
                 if minutes is not None and (start - T0).total_seconds() / 60 + 18 > minutes: continue
                 it = (suite_dir or self.root) / label; it.mkdir(parents=True)
                 a, b, c, e = start + timedelta(seconds=30), start + timedelta(minutes=6), start + timedelta(minutes=12), start + timedelta(minutes=18)
@@ -120,6 +120,12 @@ class SoakTests(unittest.TestCase):
         self.cannot(self.build(drop=no_sn_ref), "sn: no frame figures from hour 2")
         self.cannot(self.build(idle_blank_hour=2), "no readable idle point in hour 2")
         self.cannot(self.build(idle_blank_hour=4), "unreadable figure")
+
+    def test_final_iteration_may_run_past_the_hour(self):
+        # 3 iterations an hour, 18 minutes each: the last one of hour 5 starts at 4:40 and ends at 4:58;
+        # with a 50-minute offset its later workloads end in "hour 6" while sn ended in hour 5.
+        res = self.build(hours=5, per_hour=1, offset_min=50)
+        self.assertEqual((res["verdict"], res["missing"]), ("PASS", []), res)
 
     def test_wukong_is_noted_not_missing(self):
         res = self.build()

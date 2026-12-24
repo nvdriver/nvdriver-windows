@@ -129,12 +129,12 @@ def judge(d, suite_root=None):
     except OSError: pass
     if not temps: missing.append("soak_temp.csv missing or empty: the temperature rule cannot be applied")
     # per-workload figures by hour (an iteration belongs to the hour its workload window ends in)
-    frame, low, heat = {}, {}, {}
+    frame, low, heat, ran = {}, {}, {}, {}        # ran[w]: the hours in which a run of w ended
     for r in runs:
         if r["result"] != "OK": continue
         it_dir = root / r["label"]; start = ts(r["start"])
         for w, (b, e) in workload_windows(it_dir, start).items():
-            h = hour_of(e, t0)
+            h = hour_of(e, t0); ran.setdefault(w, set()).add(h)
             f = frame_figures(it_dir, w)
             if f:
                 frame.setdefault(w, {}).setdefault(h, []).append(f[0]); low.setdefault(w, {}).setdefault(h, []).append(f[1])
@@ -143,20 +143,23 @@ def judge(d, suite_root=None):
             if tt: heat.setdefault(w, {}).setdefault(h, []).append(median(tt))
     def hourly(m): return {w: {h: median(v) for h, v in hs.items()} for w, hs in m.items()}
     frame, low, heat = hourly(frame), hourly(low), hourly(heat)
-    later = range(3, last_hour + 1)
-    for w in (wanted if wanted is not None else sorted(set(frame) | set(heat))):
+    for w in (wanted if wanted is not None else sorted(ran)):
+        # Hours are judged per workload, on the hours in which that workload actually ran: the last iteration
+        # may run past the deadline, so the final partial hour need not contain every workload.
+        later = sorted(h for h in ran.get(w, ()) if h >= 3)
+        if w not in ran: missing.append(f"{w}: no run found in any iteration's log"); continue
         if w in NO_FRAME_FILE: notes.append(f"{w}: no result file, frame time not judged (temperature is)")
         elif 2 not in frame.get(w, {}): missing.append(f"{w}: no frame figures from hour 2, so there is no reference")
         elif not any(h in frame[w] for h in later): missing.append(f"{w}: no frame figures after hour 2")
         else:
             ref_f, ref_l = frame[w][2], low[w][2]; bad_prev = False
             for h in later:
-                if h not in frame[w]: missing.append(f"{w}: no frame figures in hour {h}"); bad_prev = False; continue
+                if h not in frame[w]: missing.append(f"{w}: ran in hour {h} but left no frame figures"); bad_prev = False; continue
                 df = (frame[w][h] / ref_f - 1) * 100; dl = (1 - low[w][h] / ref_l) * 100
                 bad = df > FRAME_PCT or dl > LOW_PCT
                 if bad and bad_prev:
-                    fails.append(f"{w}: hours {h - 1} and {h}: median frame time {df:+.1f}% and 1% low {-dl:+.1f}% against hour 2 (limits +{FRAME_PCT:.0f}% / -{LOW_PCT:.0f}%)")
-                bad_prev = bad
+                    fails.append(f"{w}: hours {prev_h} and {h}: median frame time {df:+.1f}% and 1% low {-dl:+.1f}% against hour 2 (limits +{FRAME_PCT:.0f}% / -{LOW_PCT:.0f}%)")
+                bad_prev = bad; prev_h = h
         if not temps: continue
         if 2 not in heat.get(w, {}): missing.append(f"{w}: no temperature samples from hour 2, so there is no reference")
         elif not any(h in heat[w] for h in later): missing.append(f"{w}: no temperature samples after hour 2")
