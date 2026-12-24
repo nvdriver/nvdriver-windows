@@ -4,6 +4,37 @@ Running engineering log for `nvdriver-windows` (latest status at the top). Updat
 
 ---
 
+## 2026-12-24 · 736 · Preemption bind: results on 20.0.16.2554; one channel group for the direct and the compute queue behind `Trial\Exp` mask 400h (trial build 20.0.16.2555, pre-flight)
+
+Issue #153. Branch `perf/hw-queues`. 2554 = `33bce6d` (signed `.sys` SHA-256 `02BF453C...`, `C:\Temp\pkg_2554`); 2552 stays last good. All in the disposable VFIO Windows VM: one guarded hot install and one guarded restart of 2554 (boot guard 0 -> 1, minidump count 5, unchanged).
+
+Preemption bind (control `2080_1211h`), 2554:
+
+- MEASURED, hot install, `par` / `par2` (`C:\Temp\agentwork\a5p2\par_m*`; a compute-queue packet beside a busy direct queue of the same device; stock 0.13 to 0.17 ms and 2.90 / 11.27 ms, heavy packet 5.5 / 6.2 ms):
+
+| mask | firmware reply | `par` compute packet | `par2` x8 / x32 | heavy packet during `par2` |
+|---|---|---|---|---|
+| 0 | | 2.16 ms | 9.18 / 30.26 ms | as before |
+| 100h (compute form) | accepted, 5 of 5 | no change | no change | |
+| 180h (graphics + compute form) | both accepted | 1.23 ms | 6.39 ms (x8) | |
+| 190h (+ compute timeslice 4000) | | 1.23 ms | 3.98 / 14.66 ms | 7.6 / 9.4 ms |
+| 1A0h (+ graphics timeslice 125) | | 0.31 ms | 3.63 / 14.2 ms | 18 / 19 ms |
+| 1B0h (both timeslices) | | 0.31 ms | 3.06 / 11.90 ms | 43.7 / 59.5 ms |
+
+  With the graphics form bound, the firmware does preempt the direct queue's group (the compute packet no longer waits for the end of the 2 ms graphics packet), and the timeslices of `140e33f20` bring `par2` to 0.95 of stock, but only by starving the direct queue (heavy packet 43.7 / 59.5 ms against 5.5 / 6.2 ms on stock). Stock's two queues overlap (the shares add up to 137 %), which two groups taking turns on one engine cannot give.
+- MEASURED, cold boot, one boot, two rounds, Steel Nomad (`a5p2\ab_g.txt`): mask 0: 12,890 and 12,777; 180h: 12,820 and 12,714; 190h: 12,805 and 12,797; 1B0h: 12,630 and 12,675. No fault record in the eight runs, 68 C at most. The bind does not raise the score; 1B0h lowers it by 1.4 %. Masks 80h to 200h stay trial values.
+- MEASURED (channel report at context destruction): Steel Nomad and Wukong both submit on a node-4 context (the compute queue) beside node 3: 7,814 and 31,098 submissions in one run.
+
+One channel group, 2555, pre-flight:
+
+- READ (`a5p2\rea_tsg_queue.md`): with hardware queues 621.47 builds one group (class A06Ch, `141915c90`) per context and every queue of the context is a channel under it, bound through the channel parameter `+18h` to a context share (class 9067h, `141916340`: parent the group, 10h bytes, flags 0 for index 0, 1 for a queue on a non-zero index, 3 with flag bit 12); a type-2 queue channel holds a copy object on the second engine instance and a compute object only (`14198e250`, `14198e4b0`). On the software-scheduled path each context has its own client and group (`gap\rea_tsg_share.md`), with one share of flags 0 (`140e724a0`).
+- NOT derived: what the stock user-mode driver passes at CreateHwQueue for a direct and a compute queue (index, type), and whether both are queues of one context. INFERRED from the measured overlap: they share a group, the compute queue on a share with flags 1.
+- 2555, no change without a `Trial` value: `Trial\Exp` mask 400h. A node-3 channel created while the bit is set gets a share with flags 0 (its sibling channels use the same one). A node-4 channel created while the bit is set, in an address space that has such a node-3 channel, is allocated under that channel's group on a share of its own with flags 1, with the type-2 object set (mask 800h: the full set), the group's `MAIN` and patch images, no bind of its own and no timeslice. This joins two software-scheduled contexts, which stock does not do; it is the experiment that shows what one group gives before hardware queues exist here.
+- Teardown: a joined channel frees its channel and share and leaves the group; destroying the owner's channel first releases the channels that joined (their contexts get a channel in a group of their own at their next root update). A hang on either queue resets what the firmware resets for the group.
+- Plan: validate_all, guarded hot install, `par` / `par2` with masks 400h, 580h; if the firmware accepts it, guarded restart and same-boot pairs of the four benchmarks.
+
+---
+
 ## 2026-12-24 · 736 · Doorbells: results on 20.0.16.2553; preemption bind `2080_1211h` behind `Trial\Exp` masks 80h / 100h (trial build 20.0.16.2554, pre-flight)
 
 Issue #153. Branch `perf/hw-queues`. 2553 = `10fa97e` (signed `.sys` SHA-256 `1019AB25...`, `C:\Temp\pkg_2553`); 2552 stays last good. All in the disposable VFIO Windows VM, one guarded hot install and one guarded restart of 2553 (boot guard 0 -> 1, minidump count 5, unchanged).

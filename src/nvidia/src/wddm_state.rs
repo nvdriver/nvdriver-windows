@@ -127,6 +127,10 @@ pub enum GrRole {
     Graphics,
     Producer,
     Child,
+    /// A compute-only channel on its own subcontext of a graphics group:
+    /// the objects 621.47 14198e250 / 14198e4b0 give a type-2 queue channel
+    /// (copy on the second engine instance, compute; no 3D, 2D, inline).
+    ComputeQueue,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -174,7 +178,7 @@ impl GrObjects {
         let engine = match role {
             GrRole::Graphics => partners.primary,
             GrRole::Producer => 0,
-            GrRole::Child => partners.secondary,
+            GrRole::Child | GrRole::ComputeQueue => partners.secondary,
         };
         if engine != 0 {
             required(0xcab5, engine, &mut self.copy)?;
@@ -3072,6 +3076,10 @@ mod tests {
         assert_eq!(check(GrRole::Graphics, 11, &graphics).1, None);
         assert_eq!(check(GrRole::Child, 11, &[(0xcab5, 11), compute]).1, None);
         assert_eq!(check(GrRole::Child, 0, &[compute]).1, None);
+        assert_eq!(
+            check(GrRole::ComputeQueue, 11, &[(0xcab5, 11), compute]).1,
+            None
+        );
         let only_compute = GrObjects {
             compute: 1,
             ..GrObjects::default()

@@ -135,10 +135,22 @@ impl HwChannel {
             client: self.rm_client,
         };
         if session.free(self.tsg_handle, &mut self.chan_handle)
-            && session.free(device, &mut self.tsg_handle)
+            && session.free(self.tsg_handle, &mut self.share_handle)
+            && (self.leave_group() || session.free(device, &mut self.tsg_handle))
         {
             self.retire_storage(storage);
         }
+    }
+
+    /// A channel that joined another context's group gives the handle up
+    /// without a FREE: the group is its owner's. False for an owner.
+    fn leave_group(&mut self) -> bool {
+        if self.guest_of == 0 {
+            return false;
+        }
+        self.tsg_handle = 0;
+        self.guest_of = 0;
+        true
     }
 
     #[inline(never)]
@@ -299,7 +311,10 @@ impl HwChannel {
                 return false;
             }
         }
-        if !session.free(device, &mut self.tsg_handle) {
+        if !session.free(group, &mut self.share_handle) {
+            return false;
+        }
+        if !self.leave_group() && !session.free(device, &mut self.tsg_handle) {
             return false;
         }
         self.owner = Owner::Empty;

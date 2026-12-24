@@ -197,6 +197,8 @@ const GPFIFO_MASK: u32 = GPFIFO_ENTRIES - 1;
 /// RM class IDs verified against `NVIDIA/open-gpu-kernel-modules` `621.73.03` for `GB202` (RTX 5090).
 const CLASS_FERMI_VASPACE_A: u32 = 0x90f1;
 const CLASS_KEPLER_CHANNEL_GROUP_A: u32 = 0xa06c;
+/// Context share (subcontext) of a channel group.
+const CLASS_CONTEXT_SHARE: u32 = 0x9067;
 
 /// `Trial\Timeslice` at device start; 0 when absent.
 pub static TIMESLICE_TRIAL: AtomicU32 = AtomicU32::new(0);
@@ -313,6 +315,20 @@ pub const EXP_GFXP_BIND: u32 = 0x80;
 pub const EXP_COMPUTE_PREEMPT: u32 = 0x100;
 /// With `EXP_COMPUTE_PREEMPT`: b = 1 of 140e74250 (`+5Ch` = 2).
 pub const EXP_COMPUTE_PREEMPT_B: u32 = 0x200;
+/// One channel group for the direct and the compute queue of a device.
+/// A node-3 channel created while the bit is set gets an explicit context
+/// share (class 9067h, flags 0, as 621.47 140e724a0 gives every graphics
+/// context channel). A node-4 channel created while the bit is set, in an
+/// address space that has such a node-3 channel, is allocated under that
+/// channel's group on a context share of its own with flags 1 (the flags
+/// 621.47 141916340 gives a queue with a non-zero index), instead of in a
+/// group of its own. Stock does this only with hardware queues, where the
+/// queues of one context are channels of one group; joining two software
+/// scheduled contexts is this tree's experiment, not stock's layout.
+pub const EXP_SHARED_GROUP: u32 = 0x400;
+/// With `EXP_SHARED_GROUP`: the joined channel gets the full object set
+/// of a graphics context channel, not the compute-only set.
+pub const EXP_SHARED_FULL_OBJECTS: u32 = 0x800;
 
 #[inline]
 pub fn exp(bit: u32) -> bool {
@@ -733,6 +749,12 @@ pub struct HwChannel {
     /// Submissions the channel has taken (same report).
     pub submissions: AtomicU32,
     pub tsg_handle: u32,
+    /// The channel's context share (class 9067h) under `tsg_handle`.
+    /// Zero: the channel was allocated without one.
+    pub share_handle: u32,
+    /// Slot, plus one, of the channel that owns `tsg_handle` when this
+    /// channel joined another context's group. Zero: the group is its own.
+    pub guest_of: u8,
     rm_client: u32,
     pub chan_handle: u32,
     pub compute_handle: u32,
@@ -2082,8 +2104,10 @@ impl HwExecManager {
         main_va: u64,
         patch_va: u64,
         mut members: u32,
+        compute_queue: bool,
     ) -> u8 {
         let client = gsp.static_info.internal_client;
+        let share = self.channels[ch_idx].share_handle;
         let mut created = 0u8;
         let indexed = members & 1 != 0;
         // 0x141983625 allocates the producer before attached child
@@ -2136,9 +2160,12 @@ impl HwExecManager {
                 GrRole::Producer
             } else if indexed {
                 GrRole::Child
+            } else if compute_queue {
+                GrRole::ComputeQueue
             } else {
                 GrRole::Graphics
             };
+            self.rpc_buf[0x18..0x1c].copy_from_slice(&share.to_le_bytes());
             self.rpc_buf[0x88..0x8c].copy_from_slice(&ENGINE_GR0.to_le_bytes());
             write_mem_desc(&mut self.rpc_buf, 0x98, inst.phys_addr(), 0x1000);
             write_mem_desc(&mut self.rpc_buf, 0xb0, userd.phys_addr(), 0x200);
@@ -2839,7 +2866,28 @@ impl HwExecManager {
             );
             return None;
         };
-        let fb_slot_tag = if route == nv_win_core::rmapi::ChannelEngine::Graphics {
+        // `EXP_SHARED_GROUP`: the group, `MAIN` and patch addresses of the
+        // node-3 channel this node-4 channel joins.
+        let shared = route == nv_win_core::rmapi::ChannelEngine::Graphics
+            && service.is_none()
+            && exp(EXP_SHARED_GROUP);
+        let host = if shared && node_ordinal == 4 {
+            self.channels.iter().enumerate().find_map(|(i, c)| {
+                (c.in_use
+                    && c.ready
+                    && c.node_ordinal == 3
+                    && c.vaspace_idx == va_idx
+                    && c.guest_of == 0
+                    && c.share_handle != 0
+                    && c.matches_session(va, gsp))
+                .then_some((i, c.tsg_handle, c.main_ctx_va, c.patch_ctx_va))
+            })
+        } else {
+            None
+        };
+        let fb_slot_tag = if host.is_some() {
+            0
+        } else if route == nv_win_core::rmapi::ChannelEngine::Graphics {
             (0..MAX_FB_SLOTS)
                 .find(|&i| {
                     !self
@@ -2909,6 +2957,8 @@ impl HwExecManager {
         ch.vaspace_idx = va_idx;
         ch.va_slot = va_slot;
         ch.fb_slot_tag = fb_slot_tag;
+        ch.share_handle = 0;
+        ch.guest_of = host.map_or(0, |(i, ..)| i as u8 + 1);
         ch.owner_pid = 0;
         ch.submissions.store(0, Ordering::Relaxed);
         ch.rm_client = client;
@@ -2929,19 +2979,25 @@ impl HwExecManager {
             unsafe { ptr::write_volatile(pb.as_mut_ptr().add(0x40).cast::<u32>(), u32::MAX) };
         }
 
-        // 1. Allocate TSG (KEPLER_CHANNEL_GROUP_A 0xa06c, 0x20 B).
-        let tsg_h = self.alloc_rm_handle();
-        zero_slice(&mut self.rpc_buf[..0x20]);
-        self.rpc_buf[0x08..0x0c].copy_from_slice(&va_h.to_le_bytes());
-        self.rpc_buf[0x0c..0x10].copy_from_slice(&engine_type.to_le_bytes());
-        let res_tsg = gsp.forward_rm_alloc_live(
-            bar0,
-            client,
-            device,
-            tsg_h,
-            CLASS_KEPLER_CHANNEL_GROUP_A,
-            &mut self.rpc_buf[..0x20],
-        );
+        // 1. Allocate TSG (KEPLER_CHANNEL_GROUP_A 0xa06c, 0x20 B), or
+        // join the host's.
+        let (tsg_h, res_tsg) = if let Some((_, group, ..)) = host {
+            (group, AllocReceipt::Accepted)
+        } else {
+            let tsg_h = self.alloc_rm_handle();
+            zero_slice(&mut self.rpc_buf[..0x20]);
+            self.rpc_buf[0x08..0x0c].copy_from_slice(&va_h.to_le_bytes());
+            self.rpc_buf[0x0c..0x10].copy_from_slice(&engine_type.to_le_bytes());
+            let res = gsp.forward_rm_alloc_live(
+                bar0,
+                client,
+                device,
+                tsg_h,
+                CLASS_KEPLER_CHANNEL_GROUP_A,
+                &mut self.rpc_buf[..0x20],
+            );
+            (tsg_h, res)
+        };
         let st_tsg = res_tsg.status().0;
         klog::record(
             b"HwTsg",
@@ -2960,11 +3016,55 @@ impl HwExecManager {
             return None;
         }
 
+        // 1b. `EXP_SHARED_GROUP`: the context share (class 9067h, 10h
+        // bytes: address space, flags, subcontext id 0) under the group.
+        // 621.47 140e724a0 (flags 0) and 141916340 (flags 1 for a queue on
+        // a non-zero index); RM chooses the subcontext from the flags.
+        let mut share_h = 0;
+        if shared && (node_ordinal == 3 || host.is_some()) {
+            share_h = self.alloc_rm_handle();
+            zero_slice(&mut self.rpc_buf[..0x10]);
+            self.rpc_buf[0x00..0x04].copy_from_slice(&va_h.to_le_bytes());
+            self.rpc_buf[0x04..0x08].copy_from_slice(&u32::from(host.is_some()).to_le_bytes());
+            let res = gsp.forward_rm_alloc_live(
+                bar0,
+                client,
+                tsg_h,
+                share_h,
+                CLASS_CONTEXT_SHARE,
+                &mut self.rpc_buf[..0x10],
+            );
+            klog::record(
+                b"HwShare",
+                u64::from(context_handle),
+                u64::from(share_h),
+                u64::from(host.is_some()),
+                u64::from(res.status().0),
+            );
+            let ch = &mut self.channels[ch_idx];
+            if matches!(res, AllocReceipt::Absent(_)) {
+                // Nothing of this channel exists in RM yet.
+                if host.is_some() {
+                    ch.tsg_handle = 0;
+                    ch.guest_of = 0;
+                    ch.retire_storage(self.vaspaces[va_idx].private[va_slot].as_mut());
+                } else {
+                    ch.rollback_start(gsp, bar0, self.vaspaces[va_idx].private[va_slot].as_mut());
+                }
+                return None;
+            }
+            ch.share_handle = share_h;
+            if res != AllocReceipt::Accepted {
+                return None;
+            }
+        }
+
         // 2. Allocate Channel (BLACKWELL_CHANNEL_GPFIFO_B 0xca6f, 0x178 B) under TSG.
         let chan_h = self.alloc_rm_handle();
         zero_slice(&mut self.rpc_buf[..0x178]);
         self.rpc_buf[0x08..0x10].copy_from_slice(&gpfifo_va.to_le_bytes());
         self.rpc_buf[0x10..0x14].copy_from_slice(&entries.to_le_bytes());
+        self.rpc_buf[0x18..0x1c].copy_from_slice(&share_h.to_le_bytes());
         self.rpc_buf[0x88..0x8c].copy_from_slice(&engine_type.to_le_bytes());
         let ch = &self.channels[ch_idx];
         let instance_dma = ch.instance_dma.as_ref()?;
@@ -3028,18 +3128,31 @@ impl HwExecManager {
         if route == nv_win_core::rmapi::ChannelEngine::Graphics {
             // The parent of each graphics object is the channel, one
             // level below its TSG (621.01 0x1405b3d26..0x1405b3d36).
-            let (main, patch, main_ctx_va, patch_ctx_va, promoted) =
-                unsafe { self.promote_gr_channel_ctx(gsp, bar0, va_idx, ch_idx, chan_h)? };
-            let ch = &mut self.channels[ch_idx];
-            ch.main_ctx_dma = main;
-            ch.patch_ctx_dma = patch;
-            ch.main_ctx_va = main_ctx_va;
-            ch.patch_ctx_va = patch_ctx_va;
-            if !promoted {
-                return None;
-            }
+            // A joined channel uses the images of its group, as the
+            // sibling channels of the group's owner do.
+            let (main_ctx_va, patch_ctx_va) = if let Some((_, _, main, patch)) = host {
+                (main, patch)
+            } else {
+                let (main, patch, main_ctx_va, patch_ctx_va, promoted) =
+                    unsafe { self.promote_gr_channel_ctx(gsp, bar0, va_idx, ch_idx, chan_h)? };
+                let ch = &mut self.channels[ch_idx];
+                ch.main_ctx_dma = main;
+                ch.patch_ctx_dma = patch;
+                ch.main_ctx_va = main_ctx_va;
+                ch.patch_ctx_va = patch_ctx_va;
+                if !promoted {
+                    return None;
+                }
+                (main_ctx_va, patch_ctx_va)
+            };
+            let compute_queue = host.is_some() && !exp(EXP_SHARED_FULL_OBJECTS);
+            let role = if compute_queue {
+                GrRole::ComputeQueue
+            } else {
+                GrRole::Graphics
+            };
             let mut gr = GrObjects::default();
-            let built = self.gr_objects(gsp, bar0, chan_h, GrRole::Graphics, ch_idx, &mut gr);
+            let built = self.gr_objects(gsp, bar0, chan_h, role, ch_idx, &mut gr);
             let ch = &mut self.channels[ch_idx];
             ch.compute_handle = gr.compute;
             ch.gr3d_handle = gr.threed;
@@ -3048,8 +3161,11 @@ impl HwExecManager {
             ch.copy_handle = gr.copy;
             built?;
             self.bind_gr_channel(gsp, bar0, va_idx, chan_h, main_ctx_va, patch_ctx_va)?;
-            unsafe { self.bind_gr_zcull(gsp, bar0, va_idx, ch_idx, chan_h) };
-            unsafe { self.bind_preemption(gsp, bar0, va_idx, ch_idx, tsg_h) };
+            if host.is_none() {
+                // Both are per group; the group's owner has issued them.
+                unsafe { self.bind_gr_zcull(gsp, bar0, va_idx, ch_idx, chan_h) };
+                unsafe { self.bind_preemption(gsp, bar0, va_idx, ch_idx, tsg_h) };
+            }
             // 140e0f091..af: complete primary setup before v168.
             primary_token = Self::submit_token(gsp, bar0, chan_h);
             if primary_token.is_some() && members != 0 {
@@ -3063,6 +3179,7 @@ impl HwExecManager {
                         main_ctx_va,
                         patch_ctx_va,
                         members,
+                        compute_queue,
                     )
                 };
             }
@@ -3136,7 +3253,7 @@ impl HwExecManager {
         }
         let enabled = provisioned && Self::enable_group(gsp, bar0, chan_h, tsg_h, node_ordinal);
         // Measurement switch of build 2531, see `rmapi::trial_timeslice`.
-        if enabled {
+        if enabled && host.is_none() {
             let switch = TIMESLICE_TRIAL.load(Ordering::Relaxed)
                 | u32::from(exp(EXP_TIMESLICE_COMPUTE))
                 | (u32::from(exp(EXP_TIMESLICE_GRAPHICS)) << 1);
@@ -3741,6 +3858,26 @@ impl HwExecManager {
         retained: u64,
         context_handle: u32,
     ) {
+        // A group goes with its owner, so the channels that joined it go
+        // first. Their contexts stay and get a channel in a group of their
+        // own on their next root update.
+        if let Some(i) = (0..MAX_HW_CHANNELS)
+            .find(|&i| self.channels[i].in_use && self.channels[i].context_handle == context_handle)
+        {
+            for j in 0..MAX_HW_CHANNELS {
+                if self.channels[j].in_use && usize::from(self.channels[j].guest_of) == i + 1 {
+                    let guest = self.channels[j].context_handle;
+                    klog::record(
+                        b"HwGuestOff",
+                        u64::from(context_handle),
+                        u64::from(guest),
+                        0,
+                        0,
+                    );
+                    unsafe { self.destroy_channel(gsp.as_deref_mut(), bar0, retained, guest) };
+                }
+            }
+        }
         for i in 0..MAX_HW_CHANNELS {
             if self.channels[i].in_use && self.channels[i].context_handle == context_handle {
                 // The caller has already withdrawn this context's outstanding
