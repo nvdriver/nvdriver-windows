@@ -9,7 +9,8 @@
     the trial. If you confirm (-Confirm), the guard stands down. If the machine is restarted
     without a confirmation, for whatever reason (black screen and a press on the reset button, a
     bugcheck, a hang), the guard removes every nvdriver package on the next boot, installs the
-    fallback named when it was armed, and restarts once more:
+    fallback named when it was armed, and restarts once more (if the trial package cannot be removed it
+    tries again on the next two boots, then stops restarting and records the failure):
 
         -Fallback Stock      remove nvdriver; Windows binds the stock NVIDIA package that is still
                              in the driver store (or the basic display driver if there is none)
@@ -58,26 +59,57 @@ function Assert-Admin {
     if (-not $p.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) { throw 'Run this from an elevated PowerShell.' }
 }
 function Get-NvdriverPackages {
-    $enum = pnputil /enum-drivers 2>&1 | Out-String
-    foreach ($blk in ($enum -split "(?m)^\s*\r?\n")) {
-        if ($blk -match 'Original Name\s*:\s*nvdriver_wddm\.inf' -and $blk -match 'Published Name\s*:\s*(oem\d+\.inf)') {
-            $oem = $Matches[1]   # taken before the next -match replaces $Matches
-            $v = ''; if ($blk -match 'Driver Version\s*:\s*(.+)') { $v = $Matches[1].Trim() }
-            [pscustomobject]@{ Oem = $oem; Version = $v }
-        }
+    # Language-independent: pnputil's labels are translated on a non-English Windows.
+    try {
+        Get-WindowsDriver -Online -ErrorAction Stop | Where-Object { (Split-Path $_.OriginalFileName -Leaf) -ieq 'nvdriver_wddm.inf' } |
+            ForEach-Object { [pscustomobject]@{ Oem = $_.Driver; Version = $_.Version } }
+    } catch {
+        Log "Get-WindowsDriver failed ($($_.Exception.Message)); reading the INF files directly"
+        Get-ChildItem "$env:SystemRoot\INF\oem*.inf" -ErrorAction SilentlyContinue |
+            Where-Object { Select-String -LiteralPath $_.FullName -Pattern 'nvdriver_wddm' -Quiet } |
+            ForEach-Object { [pscustomobject]@{ Oem = $_.Name; Version = '' } }
     }
+}
+function Remove-NvdriverPackages {
+    # True only when no nvdriver package is left in the store afterwards.
+    foreach ($p in @(Get-NvdriverPackages)) {
+        $r = pnputil /delete-driver $p.Oem /uninstall /force 2>&1 | Out-String
+        Log "delete $($p.Oem) ($($p.Version)) exit $LASTEXITCODE : $(($r -replace '\s+', ' ').Trim())"
+    }
+    $left = @(Get-NvdriverPackages)
+    foreach ($p in $left) { Log "STILL PRESENT after delete: $($p.Oem) ($($p.Version))" }
+    return ($left.Count -eq 0)
+}
+function Protect-StateDir {
+    # The startup task runs the copy in this directory as SYSTEM, so nobody but SYSTEM and Administrators may
+    # write to it or to its parent, and a directory somebody else prepared is not trusted.
+    $parent = Split-Path $Dir -Parent
+    foreach ($d in $parent, $Dir) {
+        if (Test-Path -LiteralPath $d) {
+            $owner = (Get-Acl -LiteralPath $d).GetOwner([Security.Principal.SecurityIdentifier]).Value
+            if ($owner -notin 'S-1-5-18', 'S-1-5-32-544', 'S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464') {
+                throw "$d exists and is owned by $owner, not by SYSTEM or Administrators. Remove it (after checking what is in it) and run -Register again."
+            }
+        } else { New-Item -ItemType Directory -Path $d | Out-Null }
+        icacls $d /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' '*S-1-5-32-545:(OI)(CI)RX' | Out-Null
+        if ($LASTEXITCODE -ne 0) { throw "Could not set the permissions of $d (icacls exit $LASTEXITCODE)." }
+        icacls $d /setowner '*S-1-5-32-544' | Out-Null
+    }
+    # Files left from before are replaced, not reused: they could carry their own permissions.
+    Get-ChildItem -LiteralPath $Dir -Filter '*.ps1' -ErrorAction SilentlyContinue | Remove-Item -Force
 }
 function Read-First([string]$path) { try { (Get-Content -LiteralPath $path -TotalCount 1 -ErrorAction Stop).Trim() } catch { '' } }
 
 switch ($PSCmdlet.ParameterSetName) {
     'Register' {
         Assert-Admin
-        New-Item -ItemType Directory -Force -Path $Dir | Out-Null
+        Protect-StateDir
         # The guard must not depend on a checkout that a rollback or a user may move: keep private copies.
         Copy-Item -LiteralPath $PSCommandPath -Destination $Self -Force
         Copy-Item -LiteralPath (Join-Path (Split-Path $PSScriptRoot -Parent) 'install_driver.ps1') -Destination $Installer -Force
         $umd = Join-Path (Split-Path $PSScriptRoot -Parent) 'umd_registry.ps1'
         if (Test-Path -LiteralPath $umd) { Copy-Item -LiteralPath $umd -Destination (Join-Path $Dir 'umd_registry.ps1') -Force }
+        icacls (Join-Path $Dir '*') /reset | Out-Null   # the copies inherit the directory's permissions
         schtasks /Create /TN $TaskName /SC ONSTART /RU SYSTEM /RL HIGHEST /F /TR "powershell.exe -NoProfile -ExecutionPolicy Bypass -File `"$Self`"" | Out-Null
         $t = Get-ScheduledTask -TaskName $TaskName
         $t.Settings.DisallowStartIfOnBatteries = $false; $t.Settings.StopIfGoingOnBatteries = $false
@@ -89,7 +121,7 @@ switch ($PSCmdlet.ParameterSetName) {
     'Unregister' {
         Assert-Admin
         schtasks /Delete /TN $TaskName /F | Out-Null
-        Remove-Item -LiteralPath $Marker -Force -ErrorAction SilentlyContinue
+        Remove-Item -LiteralPath $Marker, (Join-Path $Dir 'marker.failed') -Force -ErrorAction SilentlyContinue
         Log 'unregistered'; "Removed task $TaskName (log kept in $Dir)."
     }
     'Arm' {
@@ -100,6 +132,7 @@ switch ($PSCmdlet.ParameterSetName) {
             if (-not (Test-Path -LiteralPath (Join-Path $Fallback 'nvdriver_wddm.inf'))) { throw "No nvdriver_wddm.inf in $Fallback" }
         }
         [IO.File]::WriteAllText($FallbackFile, "$Fallback`r`n")
+        Remove-Item -LiteralPath (Join-Path $Dir 'marker.failed') -Force -ErrorAction SilentlyContinue
         [IO.File]::WriteAllText($Marker, "0`r`n")
         Flush; Log "armed, fallback '$Fallback'"
         "Armed. Fallback: $Fallback. Install the trial driver and restart; then run -Confirm when it works."
@@ -113,6 +146,7 @@ switch ($PSCmdlet.ParameterSetName) {
         $task = [bool](Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue)
         "task registered : $task"
         "armed           : $(Test-Path -LiteralPath $Marker)  (boot counter '$(Read-First $Marker)')"
+        if (Test-Path -LiteralPath (Join-Path $Dir 'marker.failed')) { 'A ROLLBACK FAILED three times; see the log below.' }
         "fallback        : $(Read-First $FallbackFile)"
         "nvdriver in store: $((Get-NvdriverPackages | ForEach-Object { $_.Oem + ' ' + $_.Version }) -join '; ')"
         if (Test-Path -LiteralPath $LogFile) { 'last log lines:'; Get-Content -LiteralPath $LogFile -Tail 6 }
@@ -139,28 +173,34 @@ switch ($PSCmdlet.ParameterSetName) {
             Log 'DRY: restart'; Remove-Item -LiteralPath $Marker -Force -ErrorAction SilentlyContinue; Log 'DRY: done, marker removed'
             exit 0
         }
-        foreach ($p in $pkgs) {
-            $r = pnputil /delete-driver $p.Oem /uninstall /force 2>&1 | Out-String
-            Log "delete $($p.Oem) exit $LASTEXITCODE : $(($r -replace '\s+', ' ').Trim())"
-        }
-        $ok = $true
-        if ($fb -and $fb -ne 'Stock') {
-            $out = & powershell -NoProfile -ExecutionPolicy Bypass -File $Installer -PackageDir $fb -SkipTestSigningCheck 2>&1 | Out-String
-            $code = $LASTEXITCODE
-            Log "install_driver exit $code : $(($out -replace '\s+', ' ').Trim())"
-            if ($code -ne 0) {
+        # Bounded: at most three rollback attempts (counter 1, 2, 3), then stop restarting and leave a record.
+        $removed = Remove-NvdriverPackages
+        $ok = $removed
+        if ($removed -and $fb -and $fb -ne 'Stock') {
+            & powershell -NoProfile -ExecutionPolicy Bypass -File $Installer -PackageDir $fb -SkipTestSigningCheck 2>&1 | Out-String | ForEach-Object { Log "install_driver: $(($_ -replace '\s+', ' ').Trim())" }
+            Log "install_driver exit $LASTEXITCODE"
+            # Judge by the outcome, not by an exit code: is an nvdriver package in the store again?
+            if (-not @(Get-NvdriverPackages).Count) {
                 $r = pnputil /add-driver (Join-Path $fb 'nvdriver_wddm.inf') /install 2>&1 | Out-String
                 Log "fallback add-driver exit $LASTEXITCODE : $(($r -replace '\s+', ' ').Trim())"
-                $ok = ($LASTEXITCODE -eq 0 -or $LASTEXITCODE -eq 3010)
             }
-        } else {
+            if (-not @(Get-NvdriverPackages).Count) { Log 'fallback package did not install; the device is on whatever driver Windows binds (stock if present)' }
+        } elseif ($removed) {
             $r = pnputil /scan-devices 2>&1 | Out-String
             Log "scan-devices exit $LASTEXITCODE : $(($r -replace '\s+', ' ').Trim())"
         }
-        # The trial package is gone either way; keeping the marker would only loop.
-        Remove-Item -LiteralPath $Marker -Force -ErrorAction SilentlyContinue
-        Log ("marker removed; fallback " + $(if ($ok) { 'installed' } else { 'FAILED, device is on whatever driver Windows binds' }))
-        Flush; Log 'restarting'
-        shutdown /r /t 0 /f
+        if ($ok) {
+            Remove-Item -LiteralPath $Marker -Force -ErrorAction SilentlyContinue
+            Log 'trial driver removed; marker removed'; Flush; Log 'restarting'
+            shutdown /r /t 0 /f
+        } elseif ($n -lt 3) {
+            [IO.File]::WriteAllText($Marker, "$($n + 1)`r`n"); Flush
+            Log "trial driver could NOT be removed (attempt $n of 3); marker kept, restarting to try again"
+            shutdown /r /t 0 /f
+        } else {
+            Move-Item -LiteralPath $Marker -Destination (Join-Path $Dir 'marker.failed') -Force -ErrorAction SilentlyContinue
+            Log 'trial driver could NOT be removed in three attempts; giving up without a restart. Remove it by hand: Safe Mode, then install_driver.ps1 -Uninstall'
+            Flush
+        }
     }
 }

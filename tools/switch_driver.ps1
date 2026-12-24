@@ -27,15 +27,10 @@ $ErrorActionPreference = 'Stop'
 $p = New-Object Security.Principal.WindowsPrincipal([Security.Principal.WindowsIdentity]::GetCurrent())
 if (-not $p.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) { throw 'Run this from an elevated PowerShell.' }
 
-function Get-Packages([string]$originalName) {
-    $enum = pnputil /enum-drivers 2>&1 | Out-String
-    foreach ($blk in ($enum -split "(?m)^\s*\r?\n")) {
-        if ($blk -match ('Original Name\s*:\s*' + [regex]::Escape($originalName)) -and $blk -match 'Published Name\s*:\s*(oem\d+\.inf)') {
-            $oem = $Matches[1]   # taken before the next -match replaces $Matches
-            $v = ''; if ($blk -match 'Driver Version\s*:\s*(.+)') { $v = $Matches[1].Trim() }
-            [pscustomobject]@{ Oem = $oem; Version = $v }
-        }
-    }
+function Get-Packages([string[]]$originalNames) {
+    # Language-independent (pnputil's labels are translated on a non-English Windows).
+    Get-WindowsDriver -Online | Where-Object { $originalNames -icontains (Split-Path $_.OriginalFileName -Leaf) } |
+        ForEach-Object { [pscustomobject]@{ Oem = $_.Driver; Version = $_.Version } }
 }
 function Show-Gpu {
     Get-CimInstance Win32_PnPSignedDriver | Where-Object { $_.DeviceID -like 'PCI\VEN_10DE*' -and $_.DeviceClass -eq 'DISPLAY' } |
@@ -43,7 +38,7 @@ function Show-Gpu {
 }
 
 if ($To -eq 'Stock') {
-    $stock = @(Get-Packages 'nv_dispi.inf') + @(Get-Packages 'nv_dispig.inf') + @(Get-Packages 'nv_disp.inf')
+    $stock = @(Get-Packages 'nv_dispi.inf', 'nv_dispig.inf', 'nv_disp.inf', 'nv_dispsi.inf', 'nv_dispwi.inf')
     if (-not $stock -and -not $Force) {
         throw 'No stock NVIDIA display package is in the driver store. Install the NVIDIA driver first, or pass -Force to fall back to the Microsoft basic display driver.'
     }
@@ -53,13 +48,23 @@ if ($To -eq 'Stock') {
     foreach ($m in $mine) {
         "removing $($m.Oem) ($($m.Version))"
         pnputil /delete-driver $m.Oem /uninstall /force | Out-Host
+        if ($LASTEXITCODE -notin 0, 3010) { Write-Warning "pnputil exit code $LASTEXITCODE for $($m.Oem)" }
     }
+    $left = @(Get-Packages 'nvdriver_wddm.inf')
+    if ($left) { throw "nvdriver is still in the driver store ($(($left | ForEach-Object Oem) -join ', ')). Nothing else was changed; restart and run this again, or remove it in Safe Mode with install_driver.ps1 -Uninstall." }
     pnputil /scan-devices | Out-Host
 } else {
     if (-not $PackageDir -or -not (Test-Path -LiteralPath (Join-Path $PackageDir 'nvdriver_wddm.inf'))) { throw '-PackageDir must name a directory that holds nvdriver_wddm.inf.' }
     if ($Guard) { & (Join-Path $PSScriptRoot 'bootguard\bootguard.ps1') -Arm -Fallback Stock | Out-Host }
-    & (Join-Path $PSScriptRoot 'install_driver.ps1') -PackageDir $PackageDir
-    if ($LASTEXITCODE -ne 0) { throw "install_driver.ps1 failed with exit code $LASTEXITCODE" }
+    $want = ''
+    $m = Select-String -LiteralPath (Join-Path $PackageDir 'nvdriver_wddm.inf') -Pattern '^\s*DriverVer\s*=\s*[^,]+,\s*([0-9.]+)' | Select-Object -First 1
+    if ($m) { $want = $m.Matches[0].Groups[1].Value }
+    # A separate process: the installer's own native commands must not decide this script's result.
+    & powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'install_driver.ps1') -PackageDir $PackageDir | Out-Host
+    $have = @(Get-Packages 'nvdriver_wddm.inf')
+    if (-not $have -or ($want -and -not ($have | Where-Object { $_.Version -eq $want }))) {
+        throw "The nvdriver package $want is not in the driver store after install_driver.ps1. The guard, if armed, stays armed; run bootguard.ps1 -Confirm only when a driver you want is installed."
+    }
 }
 try { Write-VolumeCache -DriveLetter $env:SystemDrive[0] -ErrorAction SilentlyContinue } catch {}
 Show-Gpu

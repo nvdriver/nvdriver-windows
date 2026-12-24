@@ -12,10 +12,12 @@
       - application crashes and hangs (Application log 1000 / 1002),
       - a change of the GPU's driver version (so a boot-guard rollback is visible in the record),
       - GPU temperature at or above -WarnCelsius.
-    Hitches are not measured by this script: they need frame times. If -PresentMon names a PresentMon
-    executable, the logger runs it for the foreground game and writes its CSV next to the telemetry;
-    perf/harness/presentmon.py summarises those files.
-    -Summary prints the counts per day. Nothing is sent anywhere.
+    Events that happened while the logger was not running (a bugcheck, a power loss, the restart after
+    them) are recorded at its next start: it keeps the time of its last check and the dumps it has seen.
+    Hitches need frame times. If -PresentMon names a PresentMon executable, the logger runs it for the
+    foreground program whenever the GPU is busy and writes frames-*.csv next to the telemetry.
+    -Summary prints the counts per day and, per frames file, average FPS, 1% low and the number of
+    hitches (a frame longer than 50 ms). Nothing is sent anywhere.
 
 .EXAMPLE
     .\trial_logger.ps1 -Register
@@ -55,6 +57,19 @@ if ($PSCmdlet.ParameterSetName -eq 'Summary') {
         Get-Content -LiteralPath $Events | ForEach-Object { $f = $_ -split $Tab; [pscustomobject]@{ Day = $f[0].Substring(0, 10); Kind = $f[1] } } |
             Group-Object Day, Kind | Sort-Object Name | ForEach-Object { '{0,-28} {1}' -f $_.Name, $_.Count }
     }
+    Get-ChildItem -LiteralPath $Dir -Filter 'frames-*.csv' | ForEach-Object {
+        # PresentMon 1.x names the column MsBetweenPresents, 2.x FrameTime. Read as a stream: files can be large.
+        $rd = [IO.File]::OpenText($_.FullName); $ms = New-Object 'System.Collections.Generic.List[double]'
+        try {
+            $hdr = $rd.ReadLine(); if ($null -eq $hdr) { return }
+            $cols = $hdr -split ','; $ix = [Array]::IndexOf($cols, 'MsBetweenPresents'); if ($ix -lt 0) { $ix = [Array]::IndexOf($cols, 'FrameTime') }
+            if ($ix -ge 0) { while ($null -ne ($line = $rd.ReadLine())) { $v = 0.0; $c = $line -split ','; if ($c.Length -gt $ix -and [double]::TryParse($c[$ix], [Globalization.NumberStyles]::Float, [Globalization.CultureInfo]::InvariantCulture, [ref]$v) -and $v -gt 0) { $ms.Add($v) } } }
+        } finally { $rd.Close() }
+        if ($ms.Count -lt 100) { '{0}: {1} frames, too few to summarise' -f $_.BaseName, $ms.Count; return }
+        $sum = 0.0; $hitch = 0; foreach ($v in $ms) { $sum += $v; if ($v -gt 50) { $hitch++ } }
+        $sorted = $ms.ToArray(); [Array]::Sort($sorted); $p99 = $sorted[[Math]::Min($sorted.Length - 1, [Math]::Floor(0.99 * $sorted.Length))]
+        '{0}: {1:N1} min, avg {2:N1} FPS, 1% low {3:N1} FPS, {4} hitches over 50 ms' -f $_.BaseName, ($sum / 60000), (1000 * $ms.Count / $sum), (1000 / $p99), $hitch
+    }
     Get-ChildItem -LiteralPath $Dir -Filter 'telemetry-*.csv' | ForEach-Object {
         $rows = Import-Csv -LiteralPath $_.FullName
         $t = $rows | ForEach-Object { [double]$_.temp_c } | Measure-Object -Maximum -Average
@@ -73,10 +88,37 @@ function Foreground { $procId = 0; [void][NvdFg]::GetWindowThreadProcessId([NvdF
 function DriverVersion { (Get-CimInstance Win32_PnPSignedDriver | Where-Object { $_.DeviceID -like 'PCI\VEN_10DE*' -and $_.DeviceClass -eq 'DISPLAY' } | Select-Object -First 1 | ForEach-Object { "$($_.DriverVersion) $($_.InfName)" }) }
 function Dumps { @(Get-ChildItem "$env:SystemRoot\Minidump\*.dmp", "$env:SystemRoot\LiveKernelReports\*\*.dmp", "$env:SystemRoot\MEMORY.DMP" -ErrorAction SilentlyContinue | ForEach-Object { $_.FullName + '|' + $_.LastWriteTimeUtc.Ticks }) }
 
-$seenDumps = New-Object 'System.Collections.Generic.HashSet[string]'; Dumps | ForEach-Object { [void]$seenDumps.Add($_) }
-$lastEventCheck = Get-Date
-$driver = DriverVersion
-Ev 'start' "logger started; driver $driver; boot $((Get-CimInstance Win32_OperatingSystem).LastBootUpTime.ToString('s'))"
+# State survives a restart, so a bugcheck that killed the logger is recorded when it next starts.
+$StateFile = Join-Path $Dir 'state.json'
+$seenDumps = New-Object 'System.Collections.Generic.HashSet[string]'
+$state = $null; try { $state = Get-Content -LiteralPath $StateFile -Raw -ErrorAction Stop | ConvertFrom-Json } catch {}
+if ($state) {
+    foreach ($d in @($state.dumps)) { [void]$seenDumps.Add([string]$d) }
+    $lastEventCheck = [datetime]::Parse($state.lastCheck, [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::RoundtripKind)
+    $driver = [string]$state.driver
+} else {
+    Dumps | ForEach-Object { [void]$seenDumps.Add($_) }     # first run: what is already there is not news
+    $lastEventCheck = Get-Date
+    $driver = DriverVersion
+}
+function Save-State { @{ lastCheck = $lastEventCheck.ToString('o'); dumps = @($seenDumps); driver = $driver } | ConvertTo-Json | Set-Content -LiteralPath $StateFile }
+function Check-Events([datetime]$since) {
+    Get-WinEvent -FilterHashtable @{ LogName = 'System'; Id = 4101, 4116, 4117; StartTime = $since } -ErrorAction SilentlyContinue |
+        ForEach-Object { Ev "display-$($_.Id)" "$($_.TimeCreated.ToString('s')) $($_.Message)" }
+    # 41: restart without a clean shutdown; 1001 (BugCheck): the stop code; 6008: unexpected shutdown.
+    Get-WinEvent -FilterHashtable @{ LogName = 'System'; Id = 41, 1001, 6008; StartTime = $since } -ErrorAction SilentlyContinue |
+        Where-Object { $_.Id -ne 1001 -or $_.ProviderName -match 'BugCheck|WER-SystemErrorReporting' } |
+        ForEach-Object { Ev $(if ($_.Id -eq 1001) { 'bugcheck' } else { 'unclean-shutdown' }) "$($_.TimeCreated.ToString('s')) $($_.Message)" }
+    # Other providers reuse the numbers 1000 and 1002, so name the two that mean a crash and a hang.
+    Get-WinEvent -FilterHashtable @{ LogName = 'Application'; ProviderName = 'Application Error', 'Application Hang'; Id = 1000, 1002; StartTime = $since } -ErrorAction SilentlyContinue |
+        ForEach-Object { Ev $(if ($_.Id -eq 1000) { 'app-crash' } else { 'app-hang' }) ("$($_.TimeCreated.ToString('s')) " + (($_.Properties | Select-Object -First 4 | ForEach-Object { $_.Value }) -join ' ')) }
+}
+Ev 'start' "logger started; driver $(DriverVersion); boot $((Get-CimInstance Win32_OperatingSystem).LastBootUpTime.ToString('s')); last check $($lastEventCheck.ToString('s'))"
+# Catch up on what happened while the logger was not running.
+foreach ($d in Dumps) { if ($seenDumps.Add($d)) { Ev 'dump' ($d -split '\|')[0] } }
+$startCheck = Get-Date; Check-Events $lastEventCheck; $lastEventCheck = $startCheck
+$dv = DriverVersion; if ($dv -ne $driver) { Ev 'driver-change' "$driver -> $dv"; $driver = $dv }
+Save-State
 $hot = $false; $pm = $null; $pmFor = ''
 while ($true) {
     $now = Get-Date
@@ -96,19 +138,17 @@ while ($true) {
 
     foreach ($d in Dumps) { if ($seenDumps.Add($d)) { Ev 'dump' ($d -split '\|')[0] } }
     if (($now - $lastEventCheck).TotalSeconds -ge 30) {
-        Get-WinEvent -FilterHashtable @{ LogName = 'System'; Id = 4101, 4116, 4117; StartTime = $lastEventCheck } -ErrorAction SilentlyContinue |
-            ForEach-Object { Ev "display-$($_.Id)" $_.Message }
-        Get-WinEvent -FilterHashtable @{ LogName = 'Application'; Id = 1000, 1002; StartTime = $lastEventCheck } -ErrorAction SilentlyContinue |
-            ForEach-Object { Ev $(if ($_.Id -eq 1000) { 'app-crash' } else { 'app-hang' }) (($_.Properties | Select-Object -First 4 | ForEach-Object { $_.Value }) -join ' ') }
+        Check-Events $lastEventCheck
         $dv = DriverVersion
         if ($dv -ne $driver) { Ev 'driver-change' "$driver -> $dv"; $driver = $dv }
         $lastEventCheck = $now
+        Save-State
     }
     if ($PresentMon -and (Test-Path -LiteralPath $PresentMon)) {
         $busy = $q -and ([int](($q -split ',')[2].Trim()) -ge 50)
         if ($busy -and $fg -and $fg -ne $pmFor -and -not ($pm -and -not $pm.HasExited)) {
             $out = Join-Path $Dir ('frames-{0:yyyyMMdd-HHmmss}-{1}.csv' -f $now, $fg)
-            $pm = Start-Process -FilePath $PresentMon -ArgumentList "--process_name $fg.exe --output_file `"$out`" --terminate_on_proc_exit --stop_existing_session --no_console_stats" -WindowStyle Hidden -PassThru
+            $pm = Start-Process -FilePath $PresentMon -ArgumentList "--process_name `"$fg.exe`" --output_file `"$out`" --terminate_on_proc_exit --stop_existing_session --no_console_stats" -WindowStyle Hidden -PassThru
             $pmFor = $fg
         }
         if ($pm -and $pm.HasExited) { $pm = $null; $pmFor = '' }

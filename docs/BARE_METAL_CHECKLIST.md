@@ -10,7 +10,7 @@ What is tested and what is not, as of 2026-12-23:
 | Boot guard logic (`tools/bootguard/bootguard.ps1`) | the same logic has rolled back or passed every trial build in the VM since build 2520; this repo version was dry-run in the VM (arm, trial boot, rollback plan with both fallbacks) |
 | Real rollback to stock with the repo version | **not yet run** (planned on a disposable VM snapshot) |
 | `tools/switch_driver.ps1` | parses; **not yet run** against a real driver switch |
-| `tools/trial_logger.ps1` | run in the VM: telemetry lines, start and temperature events, summary |
+| `tools/trial_logger.ps1` | run in the VM: telemetry lines, start and temperature events, bugchecks and unclean shutdowns picked up after a restart of the logger, frame-file summary on a synthetic file; PresentMon capture itself **not yet run** |
 | Monitor output through the GPU's own connectors | **never exercised** on nvdriver: this checklist is the first time |
 
 ## 0. Before you start
@@ -38,7 +38,8 @@ What is tested and what is not, as of 2026-12-23:
 
 - [ ] The machine restarts. **If the screen is black for more than three minutes: press reset once.** The second
       boot removes nvdriver and brings stock back by itself, then restarts a third time. Do not press reset again
-      during that; give it five minutes.
+      during that; give it five minutes. If the trial driver cannot be removed, the guard tries again on the next
+      two boots, then stops and writes the reason to `%ProgramData%\nvdriver\bootguard\bootguard.log`.
 - [ ] If Windows comes up: check Device Manager shows "NVIDIA GeForce RTX 5090 (nvdriver-windows)" without a
       warning sign, then confirm: `.\bootguard\bootguard.ps1 -Confirm`. Until you confirm, the next restart rolls back.
 - [ ] If Windows bugchecks during boot, twice: it shows the recovery menu. Troubleshoot, Advanced options,
