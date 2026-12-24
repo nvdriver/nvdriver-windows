@@ -251,6 +251,23 @@ impl Metadata {
         self.record_word(0x50)
     }
 
+    /// Attribute word 2 as the caller's private data carries it, before
+    /// 1418db5f0 rewrites its cache mode. That routine takes it from the
+    /// record (word 50h, which 1418d7298..72e4 copy from +FAh of the block
+    /// after the 16-byte header, +10Ah here) when the record is present
+    /// (word 34h not zero), and from the plain attribute word otherwise
+    /// (+112h of the block, +122h here).
+    pub fn cache_request(p: &Private) -> u32 {
+        if read(p, Self::RECORD + 0x34) != 0 {
+            read(p, Self::RECORD + 0x50)
+        } else {
+            read(p, 0x122)
+        }
+    }
+
+    /// The 54h-byte record in the private data, header included.
+    const RECORD: usize = 0xba;
+
     fn record_word(&self, off: usize) -> u32 {
         u32::from_le_bytes(self.record[off..off + 4].try_into().unwrap())
     }
@@ -279,7 +296,7 @@ impl Metadata {
             attributes2 |= 1 << 8;
         }
         let mut record = [0; 0x54];
-        record.copy_from_slice(&p[0xba..0x10e]);
+        record.copy_from_slice(&p[Self::RECORD..Self::RECORD + 0x54]);
         if record[0x3c..0x44] == [0; 8] {
             record[0x3c..0x44].fill(0xff);
         }

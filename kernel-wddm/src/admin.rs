@@ -76,7 +76,7 @@ pub const IOCTL_NV_ADMIN_CHANNELS: u32 = 0x08DE_00E8;
 /// experiment mask (and the completion mode), which is refused unless
 /// the experimenter created `Trial\Exp` before the device started. Reply:
 /// `{ u32 mask, u32 admitted, u32 counters[16], { u32 site, u32 count }[32],
-/// u32 interrupt_mode, u32 interrupt_counters[16] }`
+/// u32 interrupt_mode, u32 interrupt_counters[intr::COUNTERS] }`
 /// (`hw_exec::TRIAL_COUNT`, `hw_exec::FLUSH_SITE_*`, `dxgk::intr`).
 pub const IOCTL_NV_ADMIN_TRIAL: u32 = 0x08DE_00DC;
 const TRIAL_REPLY_BYTES: usize = 4

@@ -198,6 +198,73 @@ fn real_worker_entry_starts_stops_and_rearms_on_same_adapter() {
     });
 }
 
+/// `DxgkCbSynchronizeExecution` of the host: runs the routine and records
+/// whether the completion thread was still owned when it ran.
+unsafe extern "system" fn record_synchronized(
+    device: Handle,
+    routine: unsafe extern "system" fn(Pvoid) -> u8,
+    context: Pvoid,
+    message: u32,
+    returned: *mut u8,
+) -> NtStatusRaw {
+    let ctx = device.cast::<WddmAdapterContext>();
+    SYNCHRONIZED.with_borrow_mut(|v| v.push((unsafe { (*ctx).poller.owned() }, message)));
+    unsafe { *returned = routine(context) };
+    0
+}
+
+std::thread_local! {
+    static SYNCHRONIZED: core::cell::RefCell<std::vec::Vec<(bool, u32)>> =
+        const { core::cell::RefCell::new(std::vec::Vec::new()) };
+}
+
+#[test]
+fn stop_masks_the_interrupt_tree_after_the_join_under_the_interrupt_lock() {
+    use crate::host::worker::calls;
+    with_adapter(|ctx| {
+        let device: *mut WddmAdapterContext = from_mut(ctx);
+        // Polling (the default): the thread never asked for the enables,
+        // so the stop issues no synchronized call at all.
+        assert_eq!(begin(ctx), Ok(true));
+        ctx.dxgk_interface.device_handle = device.cast();
+        ctx.dxgk_interface.dxgk_cb_synchronize_execution = Some(record_synchronized);
+        assert_eq!(unsafe { start_hw_completion_poller(ctx) }, 0);
+        assert_eq!(unsafe { dxgk_ddi_stop_device(device.cast()) }, 0);
+        assert!(SYNCHRONIZED.with_borrow(|v| v.is_empty()));
+        let _ = calls();
+
+        // The thread enabled the tree after the adapter was withdrawn (it
+        // had passed the publication check): the state the old order left
+        // enabled through teardown.
+        assert_eq!(begin(ctx), Ok(true));
+        ctx.dxgk_interface.device_handle = device.cast();
+        ctx.dxgk_interface.dxgk_cb_synchronize_execution = Some(record_synchronized);
+        assert_eq!(unsafe { start_hw_completion_poller(ctx) }, 0);
+        let state = &ctx.gsp_lock.intr;
+        state.arm();
+        assert!(state.enable(&mut unsafe { crate::pci::RawBar0::of(&raw const ctx.bar0_map) }));
+        assert!(state.live());
+        assert_eq!(unsafe { dxgk_ddi_stop_device(device.cast()) }, 0);
+        // One synchronized mask on message 0, with the thread joined and
+        // its handle closed.
+        assert_eq!(SYNCHRONIZED.take(), [(false, 0)]);
+        assert_eq!(calls(), ["create", "wait", "ready", "join", "close"]);
+        let state = &ctx.gsp_lock.intr;
+        assert!(!state.live() && state.closed());
+        // Nothing enables it again before the next start.
+        assert!(!state.enable(&mut unsafe { crate::pci::RawBar0::of(&raw const ctx.bar0_map) }));
+        // RemoveDevice after StopDevice: the interrupt is disconnected and
+        // no further synchronized call is made.
+        assert_eq!(unsafe { stop_runtime(device) }, 0);
+        assert!(SYNCHRONIZED.with_borrow(|v| v.is_empty()));
+        // The next start opens the state again.
+        assert_eq!(begin(ctx), Ok(true));
+        assert!(!ctx.gsp_lock.intr.closed());
+        assert_eq!(unsafe { stop_runtime(device) }, 0);
+        unsafe { GspRuntimeSession::destroy(ctx.gsp_session) };
+    });
+}
+
 #[test]
 fn worker_initialization_failure_is_joined_before_cleanup() {
     use crate::host::worker::calls;

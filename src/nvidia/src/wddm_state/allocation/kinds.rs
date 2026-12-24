@@ -293,4 +293,37 @@ mod tests {
         assert_eq!(m.record, record);
         assert_eq!(m.providers.planes, [0, 0]);
     }
+    #[test]
+    fn the_cache_request_is_the_word_the_kept_mode_comes_from() {
+        // 1418db5f0: without a record (word 34h zero) the request is the
+        // plain attribute word at +122h; +FAh of the whole buffer is
+        // another field (record word 40h) and never the request.
+        for (request, preserve, kept) in [
+            (1, true, 1),  // an explicit YES is kept
+            (0, true, 2),  // DEFAULT becomes NO
+            (2, true, 2),  // NO stays
+            (1, false, 2), // without the capability every request is NO
+        ] {
+            let mut p = private(1 << 5, 0, 0);
+            p[0x122] = request << 2;
+            p[0xfa] = (request ^ 3) << 2;
+            p[0x10a] = (request ^ 3) << 2;
+            assert_eq!(Metadata::cache_request(&p) >> 2 & 3, u32::from(request));
+            let mut input = AllocationInput::decode(&mut p).unwrap();
+            let mut m = Metadata::capture(&p);
+            let options = Options {
+                preserve_cache: preserve,
+                ..options()
+            };
+            m.pte_kinds(&mut input, options, &rm()).unwrap();
+            assert_eq!(m.cache_attr() >> 2 & 3, kept, "{request} {preserve}");
+        }
+        // With a record, its word 50h at +10Ah (header included).
+        let mut p = private(1 << 5, 0, 0);
+        p[0xba + 0x34] = 1;
+        p[0x10a] = 1 << 2;
+        p[0x122] = 2 << 2;
+        p[0xfa] = 2 << 2;
+        assert_eq!(Metadata::cache_request(&p) >> 2 & 3, 1);
+    }
 }

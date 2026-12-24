@@ -217,7 +217,9 @@ pub(super) unsafe fn register(
         };
         addr_of_mut!((*a).kinds).write(kinds);
         if rm.is_some() {
-            let raw = u32::from(p[0xfa]) >> 2 & 3;
+            // The request as the caller wrote it, from the word 1418db5f0
+            // derives the kept mode from.
+            let raw = model::Metadata::cache_request(p) >> 2 & 3;
             crate::hw_exec::trial_count(crate::hw_exec::TC_ATTR + raw as usize);
             let kept = (*a).metadata.cache_attr() >> 2 & 3;
             crate::hw_exec::trial_count(crate::hw_exec::TC_KEPT + kept as usize);

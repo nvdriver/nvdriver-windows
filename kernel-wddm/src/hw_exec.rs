@@ -296,6 +296,10 @@ pub const TC_SUBMIT_SKIPPED: usize = 4;
 /// Allocations by requested cache mode (4 counters), then by kept mode.
 pub const TC_ATTR: usize = 5;
 pub const TC_KEPT: usize = 9;
+/// Submissions whose acquire entry on the main channel got a doorbell of
+/// its own, and those where `EXP_ONE_MAIN_KICK` left it to the main range.
+pub const TC_ACQUIRE_KICK: usize = 13;
+pub const TC_ACQUIRE_FOLDED: usize = 14;
 
 #[inline]
 pub fn trial_count(i: usize) {
@@ -4023,6 +4027,11 @@ impl HwExecManager {
             if has_main {
                 // The main range below writes GP_PUT and rings once more.
                 let own = !(gp_va != 0 && exp(EXP_ONE_MAIN_KICK));
+                trial_count(if own {
+                    TC_ACQUIRE_KICK
+                } else {
+                    TC_ACQUIRE_FOLDED
+                });
                 unsafe { self.publish_group_sync(bar0, ch_idx, gate, fence_id, true, own) };
             }
         }
