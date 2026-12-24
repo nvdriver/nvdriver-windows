@@ -230,3 +230,7 @@ if ($nvSmi) {
     & $nvSmi.Source
 }
 Write-Host "Installation complete. To roll back cleanly at any time, run: .\install_driver.ps1 -Uninstall" -ForegroundColor Green
+
+# An explicit result: without it a caller sees the exit code of whichever native command ran last
+# (the optional nvidia-smi check above, or pnputil's 3010), not whether the installation succeeded.
+exit 0

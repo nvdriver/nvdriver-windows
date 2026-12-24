@@ -38,7 +38,8 @@ $Dir = Join-Path $env:ProgramData 'nvdriver\trial'
 $Events = Join-Path $Dir 'events.log'
 New-Item -ItemType Directory -Force -Path $Dir | Out-Null
 $Tab = [char]9
-function Ev([string]$kind, [string]$text) { Add-Content -LiteralPath $Events -Value (('{0:yyyy-MM-ddTHH:mm:ss}' -f (Get-Date)), $kind, ($text -replace '\s+', ' ') -join $Tab) }
+# $when is the time the event happened, which for events found after a restart is not now.
+function Ev([string]$kind, [string]$text, [datetime]$when = (Get-Date)) { Add-Content -LiteralPath $Events -Value (('{0:yyyy-MM-ddTHH:mm:ss}' -f $when), $kind, ($text -replace '\s+', ' ') -join $Tab) }
 
 if ($PSCmdlet.ParameterSetName -eq 'Register') {
     $arg = "-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$PSCommandPath`" -IntervalSeconds $IntervalSeconds -WarnCelsius $WarnCelsius"
@@ -58,17 +59,31 @@ if ($PSCmdlet.ParameterSetName -eq 'Summary') {
             Group-Object Day, Kind | Sort-Object Name | ForEach-Object { '{0,-28} {1}' -f $_.Name, $_.Count }
     }
     Get-ChildItem -LiteralPath $Dir -Filter 'frames-*.csv' | ForEach-Object {
-        # PresentMon 1.x names the column MsBetweenPresents, 2.x FrameTime. Read as a stream: files can be large.
-        $rd = [IO.File]::OpenText($_.FullName); $ms = New-Object 'System.Collections.Generic.List[double]'
+        # One stream of frames per (process id, swap chain); a game can have several. The stream with the most
+        # frames is summarised and the others are counted. PresentMon 1.x names the interval MsBetweenPresents,
+        # 2.x FrameTime. Read as a stream: the files can be large.
+        $rd = [IO.File]::OpenText($_.FullName); $streams = @{}
         try {
             $hdr = $rd.ReadLine(); if ($null -eq $hdr) { return }
             $cols = $hdr -split ','; $ix = [Array]::IndexOf($cols, 'MsBetweenPresents'); if ($ix -lt 0) { $ix = [Array]::IndexOf($cols, 'FrameTime') }
-            if ($ix -ge 0) { while ($null -ne ($line = $rd.ReadLine())) { $v = 0.0; $c = $line -split ','; if ($c.Length -gt $ix -and [double]::TryParse($c[$ix], [Globalization.NumberStyles]::Float, [Globalization.CultureInfo]::InvariantCulture, [ref]$v) -and $v -gt 0) { $ms.Add($v) } } }
+            $ip = [Array]::IndexOf($cols, 'ProcessID'); $isw = [Array]::IndexOf($cols, 'SwapChainAddress')
+            if ($ix -ge 0) {
+                while ($null -ne ($line = $rd.ReadLine())) {
+                    $c = $line -split ','; if ($c.Length -le $ix) { continue }
+                    $v = 0.0
+                    if (-not [double]::TryParse($c[$ix], [Globalization.NumberStyles]::Float, [Globalization.CultureInfo]::InvariantCulture, [ref]$v) -or $v -le 0) { continue }
+                    $key = $(if ($ip -ge 0) { $c[$ip] } else { '' }) + '/' + $(if ($isw -ge 0) { $c[$isw] } else { '' })
+                    if (-not $streams.ContainsKey($key)) { $streams[$key] = New-Object 'System.Collections.Generic.List[double]' }
+                    $streams[$key].Add($v)
+                }
+            }
         } finally { $rd.Close() }
-        if ($ms.Count -lt 100) { '{0}: {1} frames, too few to summarise' -f $_.BaseName, $ms.Count; return }
+        $ms = $streams.Values | Sort-Object Count -Descending | Select-Object -First 1
+        if (-not $ms -or $ms.Count -lt 100) { '{0}: too few frames to summarise' -f $_.BaseName; return }
         $sum = 0.0; $hitch = 0; foreach ($v in $ms) { $sum += $v; if ($v -gt 50) { $hitch++ } }
         $sorted = $ms.ToArray(); [Array]::Sort($sorted); $p99 = $sorted[[Math]::Min($sorted.Length - 1, [Math]::Floor(0.99 * $sorted.Length))]
-        '{0}: {1:N1} min, avg {2:N1} FPS, 1% low {3:N1} FPS, {4} hitches over 50 ms' -f $_.BaseName, ($sum / 60000), (1000 * $ms.Count / $sum), (1000 / $p99), $hitch
+        '{0}: {1:N1} min, avg {2:N1} FPS, 1% low {3:N1} FPS, {4} hitches over 50 ms{5}' -f $_.BaseName, ($sum / 60000), (1000 * $ms.Count / $sum), (1000 / $p99), $hitch,
+            $(if ($streams.Count -gt 1) { " (largest of $($streams.Count) streams)" } else { '' })
     }
     Get-ChildItem -LiteralPath $Dir -Filter 'telemetry-*.csv' | ForEach-Object {
         $rows = Import-Csv -LiteralPath $_.FullName
@@ -91,31 +106,49 @@ function Dumps { @(Get-ChildItem "$env:SystemRoot\Minidump\*.dmp", "$env:SystemR
 # State survives a restart, so a bugcheck that killed the logger is recorded when it next starts.
 $StateFile = Join-Path $Dir 'state.json'
 $seenDumps = New-Object 'System.Collections.Generic.HashSet[string]'
-$state = $null; try { $state = Get-Content -LiteralPath $StateFile -Raw -ErrorAction Stop | ConvertFrom-Json } catch {}
+# Read the saved state, or the copy before it if a reset cut the last save short.
+$state = $null
+foreach ($cand in $StateFile, "$StateFile.bak") {
+    try { $s0 = Get-Content -LiteralPath $cand -Raw -ErrorAction Stop | ConvertFrom-Json; if ($s0.lastCheck) { $state = $s0; break } } catch {}
+}
+$hadState = (Test-Path -LiteralPath $StateFile) -or (Test-Path -LiteralPath "$StateFile.bak")
 if ($state) {
     foreach ($d in @($state.dumps)) { [void]$seenDumps.Add([string]$d) }
     $lastEventCheck = [datetime]::Parse($state.lastCheck, [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::RoundtripKind)
     $driver = [string]$state.driver
+} elseif ($hadState) {
+    # Both copies are unreadable. Do not pretend this is a first run: look back to the first telemetry file.
+    $first = Get-ChildItem -LiteralPath $Dir -Filter 'telemetry-*.csv' | Sort-Object Name | Select-Object -First 1
+    $lastEventCheck = if ($first) { $first.CreationTime } else { (Get-Date).AddDays(-30) }
+    $driver = DriverVersion
+    Ev 'state-lost' "saved state unreadable; events are re-read from $($lastEventCheck.ToString('s')) and may repeat earlier entries"
 } else {
     Dumps | ForEach-Object { [void]$seenDumps.Add($_) }     # first run: what is already there is not news
     $lastEventCheck = Get-Date
     $driver = DriverVersion
 }
-function Save-State { @{ lastCheck = $lastEventCheck.ToString('o'); dumps = @($seenDumps); driver = $driver } | ConvertTo-Json | Set-Content -LiteralPath $StateFile }
+function Save-State {
+    # Write beside the file, flush, then swap; the previous copy is kept as .bak.
+    $tmp = "$StateFile.tmp"
+    $json = @{ lastCheck = $lastEventCheck.ToString('o'); dumps = @($seenDumps); driver = $driver } | ConvertTo-Json
+    $fs = [IO.File]::Open($tmp, 'Create', 'Write', 'None')
+    try { $b = [Text.Encoding]::UTF8.GetBytes($json); $fs.Write($b, 0, $b.Length); $fs.Flush($true) } finally { $fs.Close() }
+    if (Test-Path -LiteralPath $StateFile) { [IO.File]::Replace($tmp, $StateFile, "$StateFile.bak") } else { [IO.File]::Move($tmp, $StateFile) }
+}
 function Check-Events([datetime]$since) {
     Get-WinEvent -FilterHashtable @{ LogName = 'System'; Id = 4101, 4116, 4117; StartTime = $since } -ErrorAction SilentlyContinue |
-        ForEach-Object { Ev "display-$($_.Id)" "$($_.TimeCreated.ToString('s')) $($_.Message)" }
+        ForEach-Object { Ev "display-$($_.Id)" $_.Message $_.TimeCreated }
     # 41: restart without a clean shutdown; 1001 (BugCheck): the stop code; 6008: unexpected shutdown.
     Get-WinEvent -FilterHashtable @{ LogName = 'System'; Id = 41, 1001, 6008; StartTime = $since } -ErrorAction SilentlyContinue |
         Where-Object { $_.Id -ne 1001 -or $_.ProviderName -match 'BugCheck|WER-SystemErrorReporting' } |
-        ForEach-Object { Ev $(if ($_.Id -eq 1001) { 'bugcheck' } else { 'unclean-shutdown' }) "$($_.TimeCreated.ToString('s')) $($_.Message)" }
+        ForEach-Object { Ev $(if ($_.Id -eq 1001) { 'bugcheck' } else { 'unclean-shutdown' }) $_.Message $_.TimeCreated }
     # Other providers reuse the numbers 1000 and 1002, so name the two that mean a crash and a hang.
     Get-WinEvent -FilterHashtable @{ LogName = 'Application'; ProviderName = 'Application Error', 'Application Hang'; Id = 1000, 1002; StartTime = $since } -ErrorAction SilentlyContinue |
-        ForEach-Object { Ev $(if ($_.Id -eq 1000) { 'app-crash' } else { 'app-hang' }) ("$($_.TimeCreated.ToString('s')) " + (($_.Properties | Select-Object -First 4 | ForEach-Object { $_.Value }) -join ' ')) }
+        ForEach-Object { Ev $(if ($_.Id -eq 1000) { 'app-crash' } else { 'app-hang' }) (($_.Properties | Select-Object -First 4 | ForEach-Object { $_.Value }) -join ' ') $_.TimeCreated }
 }
 Ev 'start' "logger started; driver $(DriverVersion); boot $((Get-CimInstance Win32_OperatingSystem).LastBootUpTime.ToString('s')); last check $($lastEventCheck.ToString('s'))"
 # Catch up on what happened while the logger was not running.
-foreach ($d in Dumps) { if ($seenDumps.Add($d)) { Ev 'dump' ($d -split '\|')[0] } }
+foreach ($d in Dumps) { if ($seenDumps.Add($d)) { $part = $d -split '\|'; Ev 'dump' $part[0] ([datetime]::new([long]$part[1], 'Utc').ToLocalTime()) } }
 $startCheck = Get-Date; Check-Events $lastEventCheck; $lastEventCheck = $startCheck
 $dv = DriverVersion; if ($dv -ne $driver) { Ev 'driver-change' "$driver -> $dv"; $driver = $dv }
 Save-State
@@ -136,7 +169,7 @@ while ($true) {
         }
     } else { Add-Content -LiteralPath $csv -Value ('{0:s},,,,,,,{1}' -f $now, $fg) }
 
-    foreach ($d in Dumps) { if ($seenDumps.Add($d)) { Ev 'dump' ($d -split '\|')[0] } }
+    foreach ($d in Dumps) { if ($seenDumps.Add($d)) { $part = $d -split '\|'; Ev 'dump' $part[0] ([datetime]::new([long]$part[1], 'Utc').ToLocalTime()) } }
     if (($now - $lastEventCheck).TotalSeconds -ge 30) {
         Check-Events $lastEventCheck
         $dv = DriverVersion

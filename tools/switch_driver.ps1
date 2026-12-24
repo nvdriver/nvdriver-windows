@@ -61,6 +61,8 @@ if ($To -eq 'Stock') {
     if ($m) { $want = $m.Matches[0].Groups[1].Value }
     # A separate process: the installer's own native commands must not decide this script's result.
     & powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'install_driver.ps1') -PackageDir $PackageDir | Out-Host
+    # install_driver.ps1 ends with "exit 0" and throws on failure, which a -File child turns into exit code 1.
+    if ($LASTEXITCODE -ne 0) { throw "install_driver.ps1 failed (exit code $LASTEXITCODE). Nothing is restarted. The guard, if armed, stays armed." }
     $have = @(Get-Packages 'nvdriver_wddm.inf')
     if (-not $have -or ($want -and -not ($have | Where-Object { $_.Version -eq $want }))) {
         throw "The nvdriver package $want is not in the driver store after install_driver.ps1. The guard, if armed, stays armed; run bootguard.ps1 -Confirm only when a driver you want is installed."
