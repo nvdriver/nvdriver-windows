@@ -245,6 +245,12 @@ pub struct Metadata {
 }
 
 impl Metadata {
+    /// Attribute word 2 after 1418db5f0: bits 3:2 hold the cache mode the
+    /// leaf writer tests (1419a8160: cached when they equal 1).
+    pub fn cache_attr(&self) -> u32 {
+        self.record_word(0x50)
+    }
+
     fn record_word(&self, off: usize) -> u32 {
         u32::from_le_bytes(self.record[off..off + 4].try_into().unwrap())
     }

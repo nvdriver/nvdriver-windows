@@ -212,17 +212,25 @@ pub(super) unsafe fn apply(
     let alloc_placement = if !u.h_allocation.is_null()
         && (level == Level::Middle || level == Level::Leaf)
     {
-        let (kinds, usage) =
+        let (kinds, usage, attr) =
             unsafe { allocation::pte_kinds(core::ptr::from_mut(ctx), u.h_allocation) }.unwrap_or((
                 nv_win_core::wddm_state::allocation::kinds::PteKinds::PLAIN,
                 0,
+                8,
             ));
+        // 1419a8160 tests the allocation's own attribute. Without the
+        // experiment every system-memory page of an allocation is cached.
+        let cache = if crate::hw_exec::exp(crate::hw_exec::EXP_STOCK_CACHE) {
+            attr
+        } else {
+            4
+        };
         Some(nv_win_core::mmu::update::Placement {
             kind: kinds.kinds[2],
             alternate_kind: kinds.kinds[1],
             alternate: kinds.compressed,
             special: usage & (1 << 25) != 0,
-            cache: 4,
+            cache,
             ..nv_win_core::mmu::update::Placement::default()
         })
     } else {

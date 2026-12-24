@@ -4,7 +4,7 @@ Running engineering log for `nvdriver-windows` (latest status at the top). Updat
 
 ---
 
-## 2026-12-24 · 736 · Steel Nomad gap: experiment switches and counters (trial build 20.0.16.2543, pre-flight)
+## 2026-12-24 · 736 · Steel Nomad gap: experiment switches and counters (trial builds 20.0.16.2543 and 2544, pre-flight)
 
 Issue #153 and the BAR0 trace comparison of 2026-12-24 (stock 621.47 against 2542 during one Steel Nomad run). Branch `perf/intr-completion` from `217175f`. Starting build: 20.0.16.2542, signed `.sys` SHA-256 `6354283EF4E8C58A90244CFD097C81D5A6E7FE6E73D7046F13A67CD4E4F9C07D`, last good `C:\Temp\pkg_2542`.
 
@@ -12,6 +12,7 @@ Issue #153 and the BAR0 trace comparison of 2026-12-24 (stock 621.47 against 254
 - 2543 changes no behaviour unless the experimenter creates `Trial\Exp`. It adds:
   - a count of full invalidates per call site and of the submission-path flushes and kicks, read with `IOCTL_NV_ADMIN_TRIAL` (`0x08DE00DC`);
   - an experiment mask, `Trial\Exp` at device start, replaceable through the same control only when that value existed at start: bit 0 submission without the cache-invalidate token wait, bit 1 submission without the translation invalidate after a table change, bit 2 one kick of the main channel per submission instead of two.
+- 20.0.16.2544 adds bit 3 of the mask. READ, 621.47 (disassembly, static): the leaf writer `1419a7df0` maps a system-memory page of an allocation as cached only when bits 3:2 of the allocation's attribute word (`+1ECh`, copied from the private data by `1418d7090`) equal 1 after `1418db5f0`, which keeps an explicit request and turns the default into "not cached" when the framebuffer capability byte 0 has bit 3. Without an allocation the page is not cached. Since milestone 732 this driver maps every system-memory page of an allocation as cached, which is what makes an invalidate on submission necessary. With bit 3 the attribute is taken from the allocation as stock does; it is read when an allocation is created and when its pages are mapped, so it has to be set before the device starts. Not read: the values user mode sets per allocation kind (counted by the build instead), and the two inputs of the aperture-target rule (`+75h`/`+76h`, `+0E0h`), still passed as zero.
 - Plan: guarded hot install, guarded restart with `Trial\Exp` = 0, Steel Nomad alternating mask off and on in one boot (three runs each way), counters and fault records per run. A run with a reset, a fault record or a timeout stops the series.
 - Not yet read in stock: why it needs neither invalidate on submission (page attribute of CPU-written system memory is the lead).
 

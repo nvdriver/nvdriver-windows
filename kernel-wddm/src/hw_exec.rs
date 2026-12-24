@@ -269,6 +269,11 @@ pub const EXP_NO_SUBMIT_TLB: u32 = 2;
 /// main range that follows it, not by one of its own.
 pub const EXP_ONE_MAIN_KICK: u32 = 4;
 
+/// The cache attribute of a system-memory page comes from its allocation
+/// as in 1418db5f0 and 1419a8160. Read when an allocation is created and
+/// when its pages are mapped: set it before the device starts.
+pub const EXP_STOCK_CACHE: u32 = 8;
+
 #[inline]
 pub fn exp(bit: u32) -> bool {
     EXP.load(Ordering::Relaxed) & bit != 0
@@ -282,6 +287,9 @@ pub const TC_SUBMIT_TLB: usize = 1;
 pub const TC_RETIRE: usize = 2;
 pub const TC_KICK: usize = 3;
 pub const TC_SUBMIT_SKIPPED: usize = 4;
+/// Allocations by requested cache mode (4 counters), then by kept mode.
+pub const TC_ATTR: usize = 5;
+pub const TC_KEPT: usize = 9;
 
 #[inline]
 pub fn trial_count(i: usize) {

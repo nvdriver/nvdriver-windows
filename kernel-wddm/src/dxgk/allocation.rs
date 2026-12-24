@@ -193,7 +193,9 @@ pub(super) unsafe fn register(
                     cap0: true,
                     cap88: false,
                     extended_mask: false,
-                    preserve_cache: false,
+                    // 1418db5f0 keeps an explicit request when the
+                    // framebuffer capability byte 0 has bit 3.
+                    preserve_cache: crate::hw_exec::exp(crate::hw_exec::EXP_STOCK_CACHE),
                     align_pitch: false,
                     granularity: 0,
                 };
@@ -214,6 +216,12 @@ pub(super) unsafe fn register(
             None => model::kinds::PteKinds::PLAIN,
         };
         addr_of_mut!((*a).kinds).write(kinds);
+        if rm.is_some() {
+            let raw = u32::from(p[0xfa]) >> 2 & 3;
+            crate::hw_exec::trial_count(crate::hw_exec::TC_ATTR + raw as usize);
+            let kept = (*a).metadata.cache_attr() >> 2 & 3;
+            crate::hw_exec::trial_count(crate::hw_exec::TC_KEPT + kept as usize);
+        }
         addr_of_mut!((*a).input).write(input);
         addr_of_mut!((*a).entry).write(entry);
         addr_of_mut!((*a).charge).write(accounting::Charge::default());
@@ -276,10 +284,14 @@ unsafe fn lookup(ctx: *mut WddmAdapterContext, value: Pvoid) -> Option<Pin> {
 pub(super) unsafe fn pte_kinds(
     ctx: *mut WddmAdapterContext,
     value: Pvoid,
-) -> Option<(model::kinds::PteKinds, u32)> {
+) -> Option<(model::kinds::PteKinds, u32, u32)> {
     unsafe {
         let pin = lookup(ctx, value)?;
-        Some(((*pin.0).kinds, (*pin.0).metadata.surface.usage()))
+        Some((
+            (*pin.0).kinds,
+            (*pin.0).metadata.surface.usage(),
+            (*pin.0).metadata.cache_attr(),
+        ))
     }
 }
 
