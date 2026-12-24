@@ -102,7 +102,9 @@ impl<'a> GspLockGuard<'a> {
 }
 impl Drop for GspLockGuard<'_> {
     fn drop(&mut self) {
-        self.lock.store(0, Ordering::Release);
+        self.lock.store(0, Ordering::SeqCst);
+        // The completion thread may wait for this release.
+        intr::guard_released();
     }
 }
 use crate::gsp_session::GspRuntimeSession;
@@ -4858,11 +4860,17 @@ unsafe extern "system" fn hw_completion_poller(start_ctx: Pvoid) {
             if queued {
                 intr::count(intr::C_WHY + intr::WHY_QUEUE);
             }
-            let blocked = intr::take_poll() || queued;
+            // A held device guard is waited for: its release sets the
+            // event. Any other reason keeps the poll.
+            let guard = intr::guard_wait(&ctx.gsp_lock);
+            let blocked = intr::take_poll() || (queued && !guard);
             if blocked {
                 intr::count(intr::C_POLLED);
                 core::hint::spin_loop();
                 continue;
+            }
+            if guard {
+                intr::count(intr::C_GUARD_WAIT);
             }
             // The timeout bounds a lost edge and runs the hang watch; the
             // system timer may round it up to a clock tick.
@@ -4903,7 +4911,7 @@ unsafe fn scan_channel_fences(ptr: *mut WddmAdapterContext) -> bool {
 #[inline(never)]
 unsafe fn scan_channel_fences_ex(ptr: *mut WddmAdapterContext) -> (bool, bool) {
     let Some(_owner) = GspLockGuard::try_acquire(unsafe { &(*ptr).gsp_lock }) else {
-        intr::need_poll(intr::WHY_SCAN_GUARD);
+        intr::guard_busy(intr::WHY_SCAN_GUARD);
         return (false, false);
     };
     let manager = unsafe { (*ptr).hw_exec };
@@ -7379,6 +7387,7 @@ unsafe fn service_deferred_submissions_ex(
                     // Teardown waits for the poller epoch. Never wait on its
                     // GSP guard here, and pin the channel through publication.
                     let Some(_owner) = GspLockGuard::try_acquire(&ctx.gsp_lock) else {
+                        intr::guard_busy(intr::WHY_QUEUE_GUARD);
                         break;
                     };
                     let hw = unsafe { &mut *ctx.hw_exec };
@@ -7696,13 +7705,13 @@ unsafe fn service_deferred_submissions_ex(
                         let live = records.outstanding() != 0;
                         lane_busy |= live;
                         any_pending |= live;
-                        if live && is_paging_primary {
+                        if live && is_paging_primary && !intr::paging_waits() {
                             // Its completion is read from the channel,
                             // not announced.
                             intr::need_poll(intr::WHY_PAGING);
                         }
                     } else {
-                        intr::need_poll(intr::WHY_RETIRE_GUARD);
+                        intr::guard_busy(intr::WHY_RETIRE_GUARD);
                         lane_busy = true;
                         any_pending = true;
                     }

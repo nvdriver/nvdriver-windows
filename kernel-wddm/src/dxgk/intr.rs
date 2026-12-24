@@ -42,7 +42,9 @@ const NONSTALL_VECTORS: u32 = 0x0000_ffff;
 const NONSTALL_SUBTREE: u32 = 1;
 
 /// `Trial\IntrCompletion` at device start. Bit 0: the completion thread
-/// waits for the interrupt instead of polling.
+/// waits for the interrupt instead of polling. Bit 1: it also waits while
+/// the paging channel has work outstanding (the copy engine's launch asks
+/// for a non-blocking interrupt, `LAUNCH_DMA` 4Ch).
 pub(crate) static MODE: AtomicU32 = AtomicU32::new(0);
 static LIVE: AtomicBool = AtomicBool::new(false);
 static FIRED: AtomicU32 = AtomicU32::new(0);
@@ -80,6 +82,12 @@ pub(crate) const WHY_PAGING: usize = 2;
 pub(crate) const WHY_RETIRE_GUARD: usize = 3;
 /// The submission queue was not empty after the pass.
 pub(crate) const WHY_QUEUE: usize = 4;
+/// Dispatch of a queued submission found the device guard held.
+pub(crate) const WHY_QUEUE_GUARD: usize = 7;
+/// Releases of the device guard that woke the thread.
+pub(crate) const C_GUARD_WAKE: usize = 13;
+/// Passes that waited for the guard instead of polling.
+pub(crate) const C_GUARD_WAIT: usize = 14;
 
 #[inline]
 pub(crate) fn count(i: usize) {
@@ -94,6 +102,49 @@ static WAKE_READY: AtomicBool = AtomicBool::new(false);
 
 pub(crate) fn on() -> bool {
     MODE.load(Ordering::Relaxed) & 1 != 0
+}
+
+pub(crate) fn paging_waits() -> bool {
+    MODE.load(Ordering::Relaxed) & 2 != 0
+}
+
+/// The completion thread found the device guard held and will wait for
+/// its release instead of spinning.
+static GUARD_WANTED: AtomicBool = AtomicBool::new(false);
+
+/// A pass could not take the device guard.
+pub(crate) fn guard_busy(why: usize) {
+    if on() {
+        count(C_WHY + why);
+        GUARD_WANTED.store(true, Ordering::SeqCst);
+    } else {
+        POLL.store(true, Ordering::Release);
+    }
+}
+
+/// Whether the thread may wait for the release of the guard whose word is
+/// `lock`. The request is published before the word is read and the owner
+/// clears the word before it reads the request, so one of the two sees
+/// the other.
+pub(crate) fn guard_wait(lock: &AtomicU32) -> bool {
+    if !GUARD_WANTED.load(Ordering::SeqCst) {
+        return false;
+    }
+    if lock.load(Ordering::SeqCst) != 0 {
+        return true;
+    }
+    GUARD_WANTED.store(false, Ordering::SeqCst);
+    false
+}
+
+/// The device guard was released. IRQL <= DISPATCH_LEVEL.
+#[inline]
+pub(crate) fn guard_released() {
+    if GUARD_WANTED.load(Ordering::SeqCst) {
+        GUARD_WANTED.store(false, Ordering::SeqCst);
+        count(C_GUARD_WAKE);
+        wake();
+    }
 }
 
 /// # Safety

@@ -4,6 +4,19 @@ Running engineering log for `nvdriver-windows` (latest status at the top). Updat
 
 ---
 
+## 2026-12-24 · 736 · Interrupt completion: wait for the device guard instead of spinning (trial build 20.0.16.2547, pre-flight)
+
+Issue #153. Branch `perf/intr-completion`, on `f71b8ae` (2546, signed `.sys` SHA-256 `566690226598271946B40577F9AE89614DAA345BA0287A822DBBDEF35730B712`). Last good: 20.0.16.2542.
+
+- MEASURED on 2546, hot install, interrupt mode on, D3D12 and D3D11 sweep groups (16 of 16 and 3 of 3 PASS): 3,032,165 polling passes; reasons counted: device guard held in the channel scan 2,925,315, device guard held in retirement 1,158,855, paging channel outstanding 106,835, submission queue not empty 77, dispatch mutex 0. At idle 510 of 518 polling passes were the paging channel. So the thread spins mostly because another thread owns the device guard (creation and control calls hold it across GSP calls). Not yet measured under Steel Nomad (needs a restart).
+- 2547, only with the interrupt mode on:
+  - a pass that cannot take the device guard publishes a request and waits on the event; the guard's release sets the event when a request is published (request published before the guard word is read, word cleared before the request is read, both sequentially consistent, so a release cannot be missed);
+  - mode bit 1 (experiment): the thread also waits while the paging channel has a record outstanding. READ in this driver's paging builder (derived from stock `140e548dd..54ac3`): the completion launch is `LAUNCH_DMA` = `4Ch`, whose interrupt field asks for a non-blocking interrupt, so that completion is announced like the others. The 2 ms timeout still bounds a missed one and `late` counts it.
+- [V] offline: validate_all 6/6.
+- Plan: guarded hot install, guarded restart, Steel Nomad rotating interrupt mode 0, 1 and 3, three runs each; counters per run. Then the quick suite and forced hangs on the better mode.
+
+---
+
 ## 2026-12-24 · 736 · Interrupt completion: first results on 2545; poll-reason counters (trial build 20.0.16.2546, pre-flight)
 
 Issue #153. Branch `perf/intr-completion`, on `e4ec270` (2545, signed `.sys` SHA-256 `EFB29EB962ECF518CF5A3FA7C3A3D500D5A5B7AFC36044B886956654CC2D0DD6`). Last good: 20.0.16.2542.
