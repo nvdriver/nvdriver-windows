@@ -16,7 +16,8 @@
 
     and writes <OutRoot>\<label>\ (default C:\Temp\bench): log.txt, meta.json (driver, hashes, display), the game
     reports, .3dmark-result files, events.json (display/driver/application errors during the
-    suite) and DONE. Per workload: one warm-up run (discarded; the only run with screenshots),
+    suite) and DONE. log.txt has the channel slot count before each run; a failed run also leaves
+    <workload>_<tag>-fail-{klog,slots,processes,3dmark-log}.txt. Per workload: one warm-up run (discarded; the only run with screenshots),
     then <reps> scored runs, 20 s apart.
 
     Workloads: cp   Cyberpunk 2077 built-in benchmark (report JSON + frames.csv)
@@ -85,6 +86,22 @@ public class DD {
 }
 "@
 function Displays { [DD]::List() }
+# nvdriver_wddm.sys admin device (absent under stock): kernel log and channel slot report.
+Add-Type @"
+using System; using System.Runtime.InteropServices; using Microsoft.Win32.SafeHandles;
+public static class NvAdm {
+  [DllImport("kernel32.dll", SetLastError=true, CharSet=CharSet.Unicode)] static extern SafeFileHandle CreateFileW(string n, uint a, uint s, IntPtr sa, uint c, uint f, IntPtr t);
+  [DllImport("kernel32.dll", SetLastError=true)] static extern bool DeviceIoControl(SafeFileHandle h, uint code, byte[] i, uint il, byte[] o, uint ol, out uint ret, IntPtr ov);
+  public static byte[] Run(uint code) { using (var h = CreateFileW(@"\\.\NvAdminDevice", 0xC0000000, 3, IntPtr.Zero, 3, 0, IntPtr.Zero)) { if (h.IsInvalid) return null; var o = new byte[32768]; uint r; if (!DeviceIoControl(h, code, o, (uint)o.Length, o, (uint)o.Length, out r, IntPtr.Zero)) return null; Array.Resize(ref o, (int)r); return o; } }
+}
+"@
+# Channel slots in use, as "used/size pid:count ..." (IOCTL_NV_ADMIN_CHANNELS); 'n/a' without the admin device.
+function Slots {
+  $b = [NvAdm]::Run(0x08DE00E8); if (-not $b -or $b.Length -lt 16) { return 'n/a' }
+  $n = [BitConverter]::ToUInt32($b, 8); $per = @{}
+  for ($i = 0; $i -lt $n -and 40 + 24 * $i -le $b.Length; $i++) { $per[[BitConverter]::ToUInt32($b, 24 + 24 * $i)]++ }
+  "$n/$([BitConverter]::ToUInt32($b, 4)) " + (($per.GetEnumerator() | sort Value -Descending | % { "$($_.Key):$($_.Value)" }) -join ' ')
+}
 # ---- paired benchmark suite (runs in the interactive session; lib.ps1 is prepended) ----
 $cfg = gc $Config -raw | ConvertFrom-Json
 $label = $cfg.label; $workloads = @($cfg.workloads); $reps = [int]$cfg.reps
@@ -94,6 +111,14 @@ $warmup = -not ($cfg.PSObject.Properties.Name -contains 'warmup' -and $cfg.warmu
 $out = Join-Path $OutRoot $label; New-Item -ItemType Directory -Force $out | Out-Null
 function Log($m){ Add-Content "$out\log.txt" ("{0} {1}" -f (Get-Date -Format 'HH:mm:ss'), $m) }
 function Fail($m){ Log "FAIL $m"; Set-Content "$out\DONE" "FAIL $m"; exit 1 }
+# What a failed workload leaves behind, saved before anything is cleaned up: kernel log, channel
+# slots, processes with their CPU times, the end of 3DMark's own log.
+function Diag($name) {
+  $k = [NvAdm]::Run(0x08DE00F0); if ($k) { [IO.File]::WriteAllBytes("$out\$name-klog.txt", $k) }
+  Set-Content "$out\$name-slots.txt" (Slots)
+  Get-Process | sort CPU -Descending | % { "{0,6} {1,-32} cpu={2,9:F2}s threads={3,3} start={4:HH:mm:ss}" -f $_.Id, $_.Name, $_.CPU, $_.Threads.Count, $_.StartTime } | Set-Content "$out\$name-processes.txt"
+  gc "$env:USERPROFILE\Documents\3DMark\3DMark.log" -Tail 40 -ea 0 | Set-Content "$out\$name-3dmark-log.txt"
+}
 $steam = $SteamLibrary
 $cpSettings = "$env:LOCALAPPDATA\CD Projekt Red\Cyberpunk 2077\UserSettings.json"
 $wkSettings = "$steam\Black Myth Wukong Benchmark Tool\b1\Saved\Config\Windows\GameUserSettings.ini"
@@ -115,6 +140,7 @@ function Preflight {
     cp_settings_sha256 = (Get-FileHash $cpSettings).Hash; wk_settings_sha256 = (Get-FileHash $wkSettings).Hash
     hags = (Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\GraphicsDrivers' -ea 0).HwSchMode
     power_plan = (powercfg /getactivescheme)
+    channel_slots = (Slots)
     nvidia_smi = (cmd /c 'nvidia-smi --query-gpu=driver_version,memory.total,temperature.gpu,power.draw,clocks.gr,pstate --format=csv,noheader 2>&1' | select -First 1)
   }
   $meta | ConvertTo-Json | Set-Content "$out\meta.json"
@@ -205,8 +231,9 @@ $failed = $null
 foreach ($w in $workloads) {
   $tags = @(if ($warmup) { 'warm' }) + (1..$reps | % { "r$_" })
   foreach ($tag in $tags) {
+    Log "$w $tag slots $(Slots)"
     $ok = switch ($w) { 'cp' { Run-CP $tag } 'wk' { Run-WK $tag } 'sn' { Run-3DM 'sn' $tag } 'sbe' { Run-3DM 'sbe' $tag } 'sbedx' { Run-3DM 'sbedx' $tag } default { Log "unknown workload $w"; $false } }
-    if (-not $ok) { $failed = "$w $tag"; break }
+    if (-not $ok) { Diag "${w}_$tag-fail"; $failed = "$w $tag"; break }
     Start-Sleep 20
   }
   if ($failed) { break }

@@ -4,6 +4,19 @@ Running engineering log for `nvdriver-windows` (latest status at the top). Updat
 
 ---
 
+## 2026-12-23 · 736 · Context and device tables behind the channel slots (trial build 20.0.16.2540, pre-flight)
+
+Issue #170, on top of `e5f2427`.
+
+- MEASURED on 20.0.16.2539 (hot install, signed `.sys` SHA-256 `1659E765...E6AAF4`): idle desktop 18 of 256 slots in 7 address spaces (explorer 4, dwm 4, WUDFHost 3, SearchHost 2, LogonUI 2, TextInputHost 2, System 1), every one has submitted work. `b0r\repro.sh` (five `cuda_big.py` + OpenCL) 20 of 20 rounds pass, slots back to 18 after each, no `HwChFull` / `RootFail` / `SubFail` / `D3dNoCh` / `RstEngine` in the kernel log.
+- MEASURED: with eight CUDA contexts held (66 of 256 slots) a ninth process fails `cuCtxCreate` with `CUDA_ERROR_OUT_OF_MEMORY` in 0.4 s. Its kernel log shows nine `CreateCtx` and no `SetRootPT`: the 128-entry context table is full (a CUDA process holds about thirteen contexts and two devices for its six channels). The refusal is prompt and is stock's `STATUS_NO_MEMORY`, but it arrives at a quarter of the channel table.
+- Change: `MAX_WDDM_CONTEXTS` 128 -> 1024, `MAX_WDDM_DEVICES` 64 -> 256; a refused `DxgkDdiCreateContext` is logged (`CtxRefused`, d = live contexts). Unit test `context_and_device_tables_outlast_the_channel_slots`.
+- Suite: `perf/harness/paired_suite.ps1` logs the slot count in `meta.json` and before each run, and on a failed run saves kernel log, slots, process list with CPU times and the last 40 lines of `3DMark.log`.
+- [V] `tools\validate_all.ps1` 6/6, largest stack 1016.
+- Plan: hot install 2540 under the boot guard (last good stays `C:\Temp\pkg_2538`), exhaustion test (48 CUDA processes), then guarded restart for the desktop tests.
+
+---
+
 ## 2026-12-23 · 736 · Channel slot exhaustion: stock's refusal, a larger table (trial build 20.0.16.2539, pre-flight)
 
 Issue #170. Branch `fix/reset-and-compute-channel`, on top of `096b186` (PR #166).

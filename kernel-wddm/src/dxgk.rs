@@ -5773,6 +5773,17 @@ unsafe extern "system" fn dxgk_ddi_create_context(
     arg.context_info.caps = caps;
     let Some((handle, limits)) = admission else {
         unsafe { ExFreePoolWithTag(raw, NVWIN_POOL_TAG) };
+        let live = {
+            let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
+            ctx.wddm_state.context_count()
+        };
+        klog::record(
+            b"CtxRefused",
+            u64::from(dev.handle),
+            u64::from(arg.node_ordinal),
+            u64::from(request.class),
+            u64::from(live),
+        );
         return rejected;
     };
     let sizes = Creation::Ordinary {

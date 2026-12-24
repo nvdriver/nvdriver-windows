@@ -19,8 +19,13 @@ use crate::mmu::{self, Aperture, Architecture, VaSpace, K4};
 use allocation::access::{State as Access, Versions};
 use nv_win_abi::NvStatus;
 
-pub const MAX_WDDM_DEVICES: usize = 64;
-pub const MAX_WDDM_CONTEXTS: usize = 128;
+// A context is not a channel: a compute process creates about thirteen
+// contexts and two devices for its six channels (MEASURED, CUDA 12 on
+// 20.0.16.2539), and 621.47 sizes its buffers by a context count that it
+// expects to pass 60 (140e3658c..140e365b2). These tables must not run out
+// before the 256 channel slots of the hardware manager do.
+pub const MAX_WDDM_DEVICES: usize = 256;
+pub const MAX_WDDM_CONTEXTS: usize = 1024;
 pub const MAX_WDDM_PROCESSES: usize = 64;
 pub const MAX_WDDM_HW_QUEUES: usize = 64;
 pub const MAX_PENDING_FENCES: usize = 32;
@@ -3369,6 +3374,39 @@ mod tests {
         assert_eq!(scheduler_node(0, 1), None);
         assert_eq!(scheduler_node(SCHEDULER_NODES, 0), None);
         assert_eq!(scheduler_node(u32::MAX, 0), None);
+    }
+
+    #[test]
+    fn context_and_device_tables_outlast_the_channel_slots() {
+        // 256 channel slots at six channels and about thirteen contexts per
+        // compute process: 43 processes, 559 contexts, 86 devices.
+        const { assert!(MAX_WDDM_CONTEXTS >= 256 * 13 / 6 + 64) };
+        const { assert!(MAX_WDDM_DEVICES >= 2 * 256 / 6 + 64) };
+        let mut st = WddmState::new();
+        let mut devices = [0u32; MAX_WDDM_DEVICES];
+        for d in devices.iter_mut() {
+            *d = st.create_device(0).unwrap();
+        }
+        assert_eq!(st.create_device(0), Err(NvStatus::INSUFFICIENT_RESOURCES));
+        let mut last = 0;
+        for i in 0..MAX_WDDM_CONTEXTS {
+            last = st.create_context(devices[i % devices.len()], 0, 1).unwrap();
+        }
+        assert_eq!(st.context_count() as usize, MAX_WDDM_CONTEXTS);
+        // The DDI turns this into STATUS_NO_MEMORY, as 14188a464 does.
+        assert_eq!(
+            st.create_context(devices[0], 0, 1),
+            Err(NvStatus::INSUFFICIENT_RESOURCES)
+        );
+        // A released entry is the next one handed out, and the last entry
+        // of the table is as usable as the first.
+        assert!(!st.context_failed(last));
+        st.fail_context(last);
+        assert!(st.context_failed(last));
+        assert_eq!(st.destroy_context(last), NvStatus::OK);
+        let again = st.create_context(devices[0], 0, 1).unwrap();
+        assert!(!st.context_failed(again));
+        assert_eq!(st.context_count() as usize, MAX_WDDM_CONTEXTS);
     }
 
     #[test]
