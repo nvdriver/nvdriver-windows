@@ -37,8 +37,8 @@ use nv_win_core::wddm_state::{
     descriptor_route, gp_completion_offset, gp_fits, gp_progress, gp_slot_retired, gp_sync_offset,
     gr_page_entry, gr_vram_page_entry, kernel_channel_flags, split_gp_prefix, user_channel_flags,
     GpRoute, GpSync, GrBacking, GrBufferSpec, GrObjects, GrPartners, GrPromotion, GrRole,
-    CTRL_INTERNAL_GR_CTXSW_ZCULL_BIND, GP_CHANNELS, GP_LANES, GP_PRODUCER, GR_GLOBAL_COUNT,
-    INLINE_ROUTES,
+    CTRL_INTERNAL_GR_CTXSW_PREEMPTION_BIND, CTRL_INTERNAL_GR_CTXSW_ZCULL_BIND, GFXP_BUFFERS,
+    GP_CHANNELS, GP_LANES, GP_PRODUCER, GR_GLOBAL_COUNT, INLINE_ROUTES,
 };
 use private::Span;
 
@@ -134,6 +134,31 @@ const _: () = assert!(
 /// above the `MAIN` window (`bar1::Bar1`): 4.4 MiB for a 32 GiB BAR1.
 pub const KMD_BAR1_FB_BASE: u64 = KMD_MAIN_FB_END;
 pub const KMD_BAR1_FB_END: u64 = KMD_BAR1_FB_BASE + 0x0080_0000;
+/// Second private window, `PD2[3] -> PD1[510]`: the five graphics
+/// preemption buffers of a graphics context (`EXP_GFXP_BIND`), one 64 MiB
+/// range per context that has them. 621.47 keeps them behind `MAIN` in the
+/// same allocation and mapping (1418df182, 141924d60); the bind takes
+/// absolute addresses (140e725c0), so here they have a range of their own.
+pub(crate) const KMD_GFXP_VA_BASE: u64 = 0x0000_00ff_c000_0000;
+const KMD_GFXP_PD1_INDEX: usize = 510;
+pub(crate) const GFXP_SLOT_STRIDE: u64 = 0x0400_0000;
+pub(crate) const GFXP_VA_SLOTS: usize = 8;
+/// Leaf tables of one range: 32 x 2 MiB.
+pub(crate) const GFXP_SLOT_TABLES: usize = (GFXP_SLOT_STRIDE >> 21) as usize;
+/// Local video memory behind those ranges, above the BAR1 tables and, like
+/// the windows before it, used only below the framebuffer length the
+/// firmware reports.
+const KMD_GFXP_FB_BASE: u64 = 0x0000_0007_a000_0000;
+const MAX_GFXP_FB_SLOTS: usize = 12;
+const KMD_GFXP_FB_END: u64 = KMD_GFXP_FB_BASE + MAX_GFXP_FB_SLOTS as u64 * GFXP_SLOT_STRIDE;
+const _: () = assert!(
+    KMD_GFXP_FB_BASE >= KMD_BAR1_FB_END
+        && KMD_GFXP_VA_BASE + GFXP_VA_SLOTS as u64 * GFXP_SLOT_STRIDE == KMD_GR_VA_BASE
+        && (KMD_GFXP_VA_BASE >> 29) & 0x1ff == KMD_GFXP_PD1_INDEX as u64
+        && KMD_GFXP_VA_BASE >> 38 == KMD_GR_VA_BASE >> 38
+        && GFXP_VA_SLOTS <= 8
+        && GFXP_VA_SLOTS * GFXP_SLOT_TABLES == 256
+);
 // These helpers take a checked channel index. Use the allocation
 // geometry again when publishing the channel's tracking address.
 fn primary_gp_base(slot: usize) -> u64 {
@@ -278,6 +303,16 @@ pub const EXP_TIMESLICE_GRAPHICS: u32 = 0x20;
 /// transition record is published by the doorbell of its list, which the
 /// same call writes after the main range, not by one of its own.
 pub const EXP_ONE_PRODUCER_KICK: u32 = 0x40;
+
+/// Graphics preemption bind of 621.47 14198fcb2 (`2080_1211h`, flags 2,
+/// mode 1 with the five per-context buffers) for graphics channels created
+/// while the bit is set and while a buffer range is free.
+pub const EXP_GFXP_BIND: u32 = 0x80;
+/// Compute preemption form of 621.47 140e74250 (`2080_1211h`, flags 1) for
+/// graphics channels created while the bit is set.
+pub const EXP_COMPUTE_PREEMPT: u32 = 0x100;
+/// With `EXP_COMPUTE_PREEMPT`: b = 1 of 140e74250 (`+5Ch` = 2).
+pub const EXP_COMPUTE_PREEMPT_B: u32 = 0x200;
 
 #[inline]
 pub fn exp(bit: u32) -> bool {
@@ -507,6 +542,11 @@ pub struct HwVaSpace {
     pub global_gr_vas: [u64; GR_GLOBAL_COUNT],
     /// Next free 64 KiB-aligned GPU VA inside `KMD_GR_VA_BASE..KMD_VA_BASE`.
     pub next_gr_va: u64,
+    /// Directory of the graphics preemption window (`KMD_GFXP_VA_BASE`),
+    /// the leaf tables of each of its ranges, and the ranges in use.
+    gfxp_pd0: Option<DmaAllocation>,
+    gfxp_pts: [Option<DmaAllocation>; GFXP_VA_SLOTS],
+    gfxp_used: u8,
 }
 
 impl HwVaSpace {
@@ -533,6 +573,8 @@ pub struct GrGlobalCtx {
     /// Per-context ZCull context-switch image. Size zero means the
     /// firmware reports none and no channel binds one.
     pub zcull: GrBufferSpec,
+    /// Raw size and alignment of the five graphics preemption buffers.
+    pub gfxp: [(u64, u64); GFXP_BUFFERS],
     pub specs: [GrBufferSpec; GR_GLOBAL_COUNT],
     pub bufs: [Option<DmaAllocation>; GR_GLOBAL_COUNT],
     pub vram_pa: [u64; GR_GLOBAL_COUNT],
@@ -712,6 +754,12 @@ pub struct HwChannel {
     pub zcull_ctx_va: u64,
     /// The firmware accepted the separate-buffer bind for `zcull_ctx_va`.
     pub zcull_bound: bool,
+    /// Range of the graphics preemption buffers in the address space and
+    /// in video memory, each plus one. Zero: none.
+    gfxp_va_tag: u8,
+    gfxp_fb_tag: u8,
+    /// The firmware accepted the graphics preemption bind.
+    pub gfxp_bound: bool,
     pub pb0_ring_base: u64,
     pub last_gp_count: AtomicU32,
     pub last_gp0: AtomicU64,
@@ -1294,7 +1342,9 @@ impl HwExecManager {
         // ZCull unbound and does not fail graphics bring-up.
         // Sizes of the five graphics preemption buffers, engine-context ids
         // 0Bh..0Fh of the same table (621.47 141976020 keeps them at
-        // adapter +39DCh..+3A00h). Logged only; nothing uses them yet.
+        // adapter +39DCh..+3A00h). Used by `bind_preemption`.
+        self.gr_global.gfxp = nv_win_core::wddm_state::gfxp_specs(&self.rpc_buf[..0xd0])
+            .unwrap_or([(0, 0); GFXP_BUFFERS]);
         for id in 0x0b..=0x0f_usize {
             let word = |o: usize| {
                 let at = id * 8 + o;
@@ -1761,6 +1811,137 @@ impl HwExecManager {
             pa,
             u64::from(result.unwrap_or_else(|e| e).0),
         );
+    }
+
+    /// Trial (`EXP_GFXP_BIND`, `EXP_COMPUTE_PREEMPT`): the two forms of
+    /// `2080_1211h` that 621.47 issues for every software-scheduled graphics
+    /// context (1419900c0 steps 3 and 4): the graphics form at 14198fcb2
+    /// (140e725c0, selector 1: five buffers) and the compute form at
+    /// 141990163 (140e74250). Both name the channel group and go to the
+    /// adapter's client and subdevice. A failure leaves the channel as it
+    /// is without the switch (stock fails the context, 14198fcb2 ->
+    /// C000000Dh).
+    #[inline(never)]
+    unsafe fn bind_preemption(
+        &mut self,
+        gsp: &mut GspRuntimeSession,
+        bar0: &mut MappedBar0,
+        va_idx: usize,
+        ch_idx: usize,
+        group: u32,
+    ) {
+        let mask = EXP.load(Ordering::Relaxed);
+        if mask & (EXP_GFXP_BIND | EXP_COMPUTE_PREEMPT) == 0 {
+            return;
+        }
+        let client = gsp.static_info.internal_client;
+        let subdevice = gsp.static_info.internal_subdevice;
+        if mask & EXP_GFXP_BIND != 0 {
+            let specs = self.gr_global.gfxp;
+            let fb = (0..MAX_GFXP_FB_SLOTS).find(|&i| {
+                !self
+                    .channels
+                    .iter()
+                    .any(|c| c.in_use && usize::from(c.gfxp_fb_tag) == i + 1)
+            });
+            let slot = self.vaspaces[va_idx].gfxp_free();
+            let placed = match (fb, slot) {
+                (Some(fb), Some(slot)) if specs.iter().any(|s| s.0 != 0) => {
+                    let base = KMD_GFXP_VA_BASE + slot as u64 * GFXP_SLOT_STRIDE;
+                    let pa = KMD_GFXP_FB_BASE + fb as u64 * GFXP_SLOT_STRIDE;
+                    nv_win_core::wddm_state::gfxp_layout(base, &specs)
+                        .map(|(addresses, end)| (addresses, (end - base + 0xfff) & !0xfff))
+                        .filter(|&(_, len)| {
+                            len <= GFXP_SLOT_STRIDE
+                                && pa + len <= KMD_GFXP_FB_END.min(gsp.static_info.fb_length)
+                        })
+                        .map(|(addresses, len)| (fb, slot, pa, addresses, len))
+                }
+                _ => None,
+            };
+            let mapped = placed.filter(|&(_, slot, pa, _, len)| {
+                unsafe { self.vaspaces[va_idx].map_gfxp(slot, pa, len) }.is_some()
+            });
+            if let Some((fb, slot, pa, addresses, len)) = mapped {
+                mark_pt_dirty();
+                flush_tlb_gb202(bar0);
+                let ch = &mut self.channels[ch_idx];
+                ch.gfxp_va_tag = slot as u8 + 1;
+                ch.gfxp_fb_tag = fb as u8 + 1;
+                let mut params =
+                    nv_win_core::wddm_state::gfxp_bind_params(client, group, Some(&addresses));
+                let result = gsp.forward_rm_control_obj_live(
+                    bar0,
+                    client,
+                    subdevice,
+                    CTRL_INTERNAL_GR_CTXSW_PREEMPTION_BIND,
+                    &mut params,
+                );
+                let ok = matches!(result, Ok(NvStatus::OK));
+                self.channels[ch_idx].gfxp_bound = ok;
+                klog::record(
+                    if ok { b"GfxpOk" } else { b"GfxpErr" },
+                    u64::from(group),
+                    addresses[0],
+                    pa | (len >> 12),
+                    u64::from(result.unwrap_or_else(|e| e).0),
+                );
+                if !ok {
+                    self.unmap_gfxp(ch_idx, bar0);
+                }
+            } else {
+                klog::record(
+                    b"GfxpSkip",
+                    u64::from(group),
+                    fb.map_or(u64::MAX, |v| v as u64),
+                    slot.map_or(u64::MAX, |v| v as u64),
+                    u64::from(placed.is_some()),
+                );
+            }
+        }
+        if mask & EXP_COMPUTE_PREEMPT != 0 {
+            let mut params = nv_win_core::wddm_state::compute_preemption_params(
+                client,
+                group,
+                mask & EXP_COMPUTE_PREEMPT_B != 0,
+            );
+            let result = gsp.forward_rm_control_obj_live(
+                bar0,
+                client,
+                subdevice,
+                CTRL_INTERNAL_GR_CTXSW_PREEMPTION_BIND,
+                &mut params,
+            );
+            klog::record(
+                if matches!(result, Ok(NvStatus::OK)) {
+                    b"CprOk"
+                } else {
+                    b"CprErr"
+                },
+                u64::from(group),
+                u64::from(mask & EXP_COMPUTE_PREEMPT_B != 0),
+                0,
+                u64::from(result.unwrap_or_else(|e| e).0),
+            );
+        }
+    }
+
+    /// Write the entries of the channel's graphics preemption range
+    /// invalid and give the range back. Caller: the bind was refused, or
+    /// the release of the channel is confirmed.
+    #[inline(never)]
+    fn unmap_gfxp(&mut self, ch_idx: usize, bar0: &mut impl MmioAccess) {
+        let ch = &mut self.channels[ch_idx];
+        let slot = usize::from(ch.gfxp_va_tag).checked_sub(1);
+        ch.gfxp_va_tag = 0;
+        ch.gfxp_fb_tag = 0;
+        ch.gfxp_bound = false;
+        let vi = ch.vaspace_idx;
+        if let (Some(slot), Some(va)) = (slot, self.vaspaces.get_mut(vi)) {
+            va.unmap_gfxp(slot);
+            mark_pt_dirty();
+            flush_tlb_gb202(bar0);
+        }
     }
 
     /// The KMD owns these mappings. Bind the channel after creating
@@ -2452,6 +2633,11 @@ impl HwExecManager {
         for pt in &mut va.kmd_gr_pts {
             pt.take();
         }
+        va.gfxp_pd0.take();
+        for pt in &mut va.gfxp_pts {
+            pt.take();
+        }
+        va.gfxp_used = 0;
         // The released directory no longer contains any private leaves.
         for slot in &mut va.private {
             slot.take();
@@ -2863,6 +3049,7 @@ impl HwExecManager {
             built?;
             self.bind_gr_channel(gsp, bar0, va_idx, chan_h, main_ctx_va, patch_ctx_va)?;
             unsafe { self.bind_gr_zcull(gsp, bar0, va_idx, ch_idx, chan_h) };
+            unsafe { self.bind_preemption(gsp, bar0, va_idx, ch_idx, tsg_h) };
             // 140e0f091..af: complete primary setup before v168.
             primary_token = Self::submit_token(gsp, bar0, chan_h);
             if primary_token.is_some() && members != 0 {
@@ -3586,6 +3773,7 @@ impl HwExecManager {
                 }
                 let slot = self.channels[i].va_slot;
                 self.channels[i].retire_storage(va.private.get_mut(slot).and_then(Option::as_mut));
+                self.unmap_gfxp(i, bar0);
                 self.settle_private(vi, bar0);
                 self.reclaim_directory(vi, retained, gsp.as_deref_mut(), bar0);
                 break;

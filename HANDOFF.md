@@ -4,6 +4,34 @@ Running engineering log for `nvdriver-windows` (latest status at the top). Updat
 
 ---
 
+## 2026-12-24 · 736 · Doorbells: results on 20.0.16.2553; preemption bind `2080_1211h` behind `Trial\Exp` masks 80h / 100h (trial build 20.0.16.2554, pre-flight)
+
+Issue #153. Branch `perf/hw-queues`. 2553 = `10fa97e` (signed `.sys` SHA-256 `1019AB25...`, `C:\Temp\pkg_2553`); 2552 stays last good. All in the disposable VFIO Windows VM, one guarded hot install and one guarded restart of 2553 (boot guard 0 -> 1, minidump count 5, unchanged).
+
+Doorbells (step 1 of the job), 2553:
+
+- READ, 621.47 `140e7edd0` (the indexed producer; `C:\Temp\agentwork\a5p2\rea_kick.md`): stock itself publishes the producer channel twice in one submission, the transition record alone at `140e7f323` and the list with the completion words at `140e7fe4a`, both with `140e561b0(pb, 1)` -> `140e55ee0`, which writes GPPut and the doorbell only when GPPut changed (`140e55f3a..f40`). Between them it publishes each used descriptor channel and the main channel. So the two producer doorbells of this tree are stock's behaviour and the fold of mask 40h departs from stock. The acquire of the record's sequence exists only on a lane transition (`140e7f5eb..f665`, `140e7fa02..fa5e`).
+- MEASURED, same boot, alternating, per run the counter deltas (`C:\Temp\agentwork\a5p2\ab_k*.txt`, `ab_kw*.txt`):
+
+| workload | mask | score | doorbells per indexed submission | by site (record / sibling / main / list) |
+|---|---|---|---|---|
+| Steel Nomad | 0 | 12,885 and 12,737 | 4.07 | 83,175 / 83,175 / 88,753 / 83,175 |
+| Steel Nomad | 40h | 12,821 and 12,829 | 3.06 | 0 / 82,731 / 87,787 / 82,731 |
+| Wukong (1080p, cinematic) | 0 | 109 and 109 fps | 4.14 | 992,289 / 992,289 / 1,024,343 / 992,289 |
+| Wukong | 40h | 109 and 109 fps | 3.14 | 0 / 1,015,899 / 1,048,093 / 1,015,899 |
+
+  The count falls by a quarter (one doorbell of four), not by a third: the other three are on three different channels. No score change outside the run-to-run spread (Steel Nomad means 12,811 and 12,825; the second run without the bit, 12,737, loaded while a `cargo check` ran on the VM and is the low one). No fault record in any of the eight runs. Mask 40h stays a trial value and is not proposed as a default.
+
+Preemption bind (control `2080_1211h`), 2554, pre-flight:
+
+- READ (`C:\Temp\agentwork\gap\rea_gfxp.md`, `a5p2\rea_tsg_queue.md` section 3): on the software-scheduled path 621.47 issues the control twice for every graphics context (roles 1, 16h, 17h, 18h, 24h), from the context setup `1419900c0`: the graphics form at `14198fcb2` (`140e725c0`: 70h block, `+0` = 2, `+4` the channel's client, `+8` the channel group, `+10h..+30h` five addresses, `+58h` = 1) and the compute form at `141990163` (`140e74250`: `+0` = 1, `+5Ch` = b + 1). Both go to the adapter's client and subdevice; host RM forwards them to the firmware as `2080_0A09h`. The hardware-queue path issues the same two once per context at the first queue (`1419168c3..fd` -> `1419238e0`). This tree never issued either.
+- MEASURED before (2548, `a5\probes2548`): a compute-queue packet beside a busy direct queue of the same device waits for the 2 ms graphics packet (`par` compute 2.16 ms against 0.13 to 0.17 ms on stock, `par2` 9.18 / 30.26 ms against 2.90 / 11.27 ms); a second direct queue waits on stock as well (2.12 ms against 2.24 ms). So the deficit is the compute queue only.
+- 2554, no change without a `Trial` value: `Trial\Exp` mask 80h issues the graphics form for graphics channels created while the bit is set, mask 100h the compute form (`+5Ch` = 1; with mask 200h, 2: what sets b, context `+234h` bits 5 and 6, is not derived). The five buffers (55.7 MiB with the sizes the firmware reports) are laid out as `140e725c0` does, in local video memory above the BAR1 tables (`7_A000_0000h`, 12 ranges of 64 MiB, used only below the framebuffer length the firmware reports) and mapped in a second private window of the address space (`PD1[510]`, `FF_C000_0000h`, 8 ranges). Stock keeps them behind `MAIN` in the same allocation; here they have their own range, INFERRED to be equivalent because the bind takes absolute addresses. A channel without a free range, or whose bind the firmware refuses, stays as before. At release the unbind of `140e743b0` is issued and the range is unmapped.
+- Not derived: whether the firmware needs the buffers zeroed (`141924d60` writes nothing to them; they are not zeroed here), and whether it accepts them beside a `MAIN` promoted as a physical range.
+- Plan: validate_all, guarded hot install, `par` / `par2` with masks 80h, 100h, 180h and the timeslice bits 10h / 20h, then a guarded restart and same-boot pairs of the four benchmarks.
+
+---
+
 ## 2026-12-24 · 736 · Doorbells per submission: counters by site and one doorbell for the producer channel behind `Trial\Exp` mask 40h (trial build 20.0.16.2553, pre-flight)
 
 Issue #153. Branch `perf/hw-queues`, started from `2ebacee` (head of `perf/intr-completion`, 2552, signed `.sys` SHA-256 `82898DEDCFC112AF0B3767112FB7B424A5AA6CCE042ADD725CEA7CCE0FE3694C`, last good). No change without a `Trial` value.

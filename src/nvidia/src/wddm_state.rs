@@ -304,6 +304,92 @@ pub fn zcull_slot(base: u64, end: u64, spec: GrBufferSpec, index: usize) -> Opti
     (start.checked_add(spec.size as u64)? <= end).then_some(start)
 }
 
+/// Firmware form of `2080_1211h` (`GR_CTXSW_PREEMPTION_BIND`): host RM of
+/// 621.47 forwards the same 70h bytes as this command (export record
+/// 140ee1bc0 -> 1403cfe80).
+pub const CTRL_INTERNAL_GR_CTXSW_PREEMPTION_BIND: u32 = 0x2080_0a09;
+pub const PREEMPTION_BIND_BYTES: usize = 0x70;
+/// Engine-context ids `0Bh..0Fh` of the static table: the five graphics
+/// preemption buffers of one context, in the order of the bind block.
+pub const GFXP_BUFFERS: usize = 5;
+const GR_ENGINE_ID_GFXP_FIRST: usize = 0x0b;
+
+/// Raw size and alignment of the five graphics preemption buffers.
+/// 621.47 141976020 keeps each pair as the firmware returns it (adapter
+/// `+39DCh..+3A00h`) and replaces an alignment of zero by 1000h
+/// (141979461..146f).
+pub fn gfxp_specs(properties: &[u8]) -> Option<[(u64, u64); GFXP_BUFFERS]> {
+    let mut out = [(0u64, 0u64); GFXP_BUFFERS];
+    for (i, slot) in out.iter_mut().enumerate() {
+        let offset = (GR_ENGINE_ID_GFXP_FIRST + i) * 8;
+        let pair = properties.get(offset..offset + 8)?;
+        let size = u64::from(u32::from_le_bytes(pair[..4].try_into().ok()?));
+        let alignment = u64::from(u32::from_le_bytes(pair[4..].try_into().ok()?));
+        let alignment = if alignment == 0 { 0x1000 } else { alignment };
+        if !alignment.is_power_of_two() {
+            return None;
+        }
+        *slot = (size, alignment);
+    }
+    Some(out)
+}
+
+/// 621.47 140e725c0, selector 1: the five addresses laid out from `base`
+/// (`cur = alignup(base, align0)`, then per buffer with a size
+/// `addr = alignup(cur, align)`, `cur = addr + size`; a buffer without a
+/// size has address zero), and the end of the last one.
+pub fn gfxp_layout(
+    base: u64,
+    specs: &[(u64, u64); GFXP_BUFFERS],
+) -> Option<([u64; GFXP_BUFFERS], u64)> {
+    let up = |v: u64, a: u64| -> Option<u64> {
+        let m = a.max(1).checked_sub(1)?;
+        Some(v.checked_add(m)? & !m)
+    };
+    let mut out = [0u64; GFXP_BUFFERS];
+    let mut cur = up(base, specs[0].1)?;
+    for (addr, &(size, alignment)) in out.iter_mut().zip(specs) {
+        if size != 0 {
+            *addr = up(cur, alignment)?;
+            cur = addr.checked_add(size)?;
+        }
+    }
+    Some((out, cur))
+}
+
+/// 621.47 140e725c0 (bind, selector 1) and 140e743b0 (unbind): `+0` = 2,
+/// `+4` the channel's client, `+8` the channel group, `+10h..+30h` the five
+/// addresses, `+58h` = 1. `None` is the unbind: every address zero and
+/// `+58h` = 0.
+pub fn gfxp_bind_params(
+    client: u32,
+    group: u32,
+    addresses: Option<&[u64; GFXP_BUFFERS]>,
+) -> [u8; PREEMPTION_BIND_BYTES] {
+    let mut out = [0u8; PREEMPTION_BIND_BYTES];
+    out[0x00..0x04].copy_from_slice(&2u32.to_le_bytes());
+    out[0x04..0x08].copy_from_slice(&client.to_le_bytes());
+    out[0x08..0x0c].copy_from_slice(&group.to_le_bytes());
+    if let Some(addresses) = addresses {
+        for (i, a) in addresses.iter().enumerate() {
+            out[0x10 + 8 * i..0x18 + 8 * i].copy_from_slice(&a.to_le_bytes());
+        }
+        out[0x58..0x5c].copy_from_slice(&1u32.to_le_bytes());
+    }
+    out
+}
+
+/// 621.47 140e74250(chan, b): the compute form, `+0` = 1, `+5Ch` = b + 1,
+/// everything else zero.
+pub fn compute_preemption_params(client: u32, group: u32, b: bool) -> [u8; PREEMPTION_BIND_BYTES] {
+    let mut out = [0u8; PREEMPTION_BIND_BYTES];
+    out[0x00..0x04].copy_from_slice(&1u32.to_le_bytes());
+    out[0x04..0x08].copy_from_slice(&client.to_le_bytes());
+    out[0x08..0x0c].copy_from_slice(&group.to_le_bytes());
+    out[0x5c..0x60].copy_from_slice(&(u32::from(b) + 1).to_le_bytes());
+    out
+}
+
 /// GB202 registered primary queue, fresh uncompressed class 3Eh allocation.
 /// This is a type-zero physical request, with the query override clear.
 /// 621.01 0x1405522c1 clears the kind before 0x1403d8d40 decides whether
@@ -3112,6 +3198,70 @@ mod tests {
         assert_eq!(unbound[0x08..0x10], [0; 8]);
         assert_eq!(unbound[0x10..0x14], 1u32.to_le_bytes());
         assert_eq!(CTRL_INTERNAL_GR_CTXSW_ZCULL_BIND, 0x2080_0a04);
+    }
+
+    #[test]
+    fn preemption_bind_blocks_follow_the_stock_layout() {
+        // The pairs the firmware reports on GB202 (build 2532 log).
+        let mut table = [0u8; 0xd0];
+        let pairs = [
+            (0x53_8000u32, 0x1000u32),
+            (0x4d_0000, 0x100),
+            (0x2_0000, 0x100),
+            (0x2d0_6080, 0x1000),
+            (0x8_2000, 0),
+        ];
+        for (i, (size, alignment)) in pairs.iter().enumerate() {
+            let at = (0x0b + i) * 8;
+            table[at..at + 4].copy_from_slice(&size.to_le_bytes());
+            table[at + 4..at + 8].copy_from_slice(&alignment.to_le_bytes());
+        }
+        let specs = gfxp_specs(&table).unwrap();
+        assert_eq!(specs[4], (0x8_2000, 0x1000));
+        let mut specs = specs;
+        specs[4].1 = 0x100;
+        let base = 0x00ff_c000_0000u64;
+        let (addresses, end) = gfxp_layout(base, &specs).unwrap();
+        assert_eq!(
+            addresses,
+            [
+                base,
+                base + 0x53_8000,
+                base + 0xa0_8000,
+                base + 0xa2_8000,
+                base + 0x372_e100
+            ]
+        );
+        assert_eq!(end, base + 0x37b_0100);
+        // A buffer without a size has no address and takes no room.
+        let mut sparse = specs;
+        sparse[1].0 = 0;
+        let (a, _) = gfxp_layout(base, &sparse).unwrap();
+        assert_eq!((a[1], a[2]), (0, base + 0x53_8000));
+        assert!(gfxp_layout(u64::MAX - 0x100, &specs).is_none());
+        assert!(gfxp_specs(&table[..0x7c]).is_none());
+
+        let bound = gfxp_bind_params(0xc1d0_0001, 0x7700_0002, Some(&addresses));
+        assert_eq!(bound[0x00..0x04], 2u32.to_le_bytes());
+        assert_eq!(bound[0x04..0x08], 0xc1d0_0001u32.to_le_bytes());
+        assert_eq!(bound[0x08..0x10], 0x7700_0002u64.to_le_bytes());
+        assert_eq!(bound[0x10..0x18], base.to_le_bytes());
+        assert_eq!(bound[0x30..0x38], (base + 0x372_e100).to_le_bytes());
+        assert_eq!(bound[0x38..0x58], [0; 0x20]);
+        assert_eq!(bound[0x58..0x5c], 1u32.to_le_bytes());
+        assert_eq!(bound[0x5c..0x70], [0; 0x14]);
+        let unbound = gfxp_bind_params(1, 2, None);
+        assert_eq!(unbound[0x00..0x04], 2u32.to_le_bytes());
+        assert_eq!(unbound[0x0c..0x70], [0; 0x64]);
+        for (b, mode) in [(false, 1u32), (true, 2)] {
+            let compute = compute_preemption_params(1, 2, b);
+            assert_eq!(compute[0x00..0x04], 1u32.to_le_bytes());
+            assert_eq!(compute[0x04..0x0c], [1, 0, 0, 0, 2, 0, 0, 0]);
+            assert_eq!(compute[0x0c..0x5c], [0; 0x50]);
+            assert_eq!(compute[0x5c..0x60], mode.to_le_bytes());
+            assert_eq!(compute[0x60..0x70], [0; 0x10]);
+        }
+        assert_eq!(CTRL_INTERNAL_GR_CTXSW_PREEMPTION_BIND, 0x2080_0a09);
     }
 
     #[test]

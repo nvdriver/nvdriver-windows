@@ -246,6 +246,18 @@ impl HwChannel {
             );
             self.zcull_bound = false;
         }
+        if self.gfxp_bound {
+            // 621.47 141992e84 -> 140e743b0: the unbind (every address
+            // zero, mode 0) before the buffers go away.
+            let mut unbind = nv_win_core::wddm_state::gfxp_bind_params(client, group, None);
+            let detached = session.control(
+                subdevice,
+                nv_win_core::wddm_state::CTRL_INTERNAL_GR_CTXSW_PREEMPTION_BIND,
+                &mut unbind,
+            );
+            crate::klog::record(b"GfxpOff", u64::from(group), u64::from(detached), 0, 0);
+            self.gfxp_bound = false;
+        }
         if graphics {
             let mut eviction = [0u8; 20];
             eviction[..4].copy_from_slice(&ENGINE_GR0.to_le_bytes());
