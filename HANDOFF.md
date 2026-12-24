@@ -4,6 +4,18 @@ Running engineering log for `nvdriver-windows` (latest status at the top). Updat
 
 ---
 
+## 2026-12-23 · 736 · Accepted work that cannot be dispatched: results on 20.0.16.2541
+
+PR #166 review thread ("unexecuted work reports success"). Code at `901d1ec`, signed `.sys` SHA-256 `E2BD46BD4FF590BA6F247124CDBB8C47CDE9E86EDC067CE744272B929E41A6F0`, package `C:\Temp\pkg_2541`. Disposable VFIO Windows VM, RTX 5090. All lines MEASURED on this build unless marked.
+
+- Correction to the pre-flight entry below: the first `validate_all` log (`b0d\validate_2541.log`) was a false pass. Build outputs carried time stamps from the earlier period when the guest clock was three hours ahead, so cargo recompiled nothing and the first `pkg_2541` held the 2540 binary (`87CD3C95...`). After `cargo clean` of the three target directories, `tools\validate_all.ps1` passes 6/6 with the new tests run (`b0d\validate_2541b.log`), and the package was rebuilt; the hash above is that build's. Any build made on this VM before the clock correction should be checked the same way (the hash must change when the source does).
+- Fault test (`b0d\noroot.sh`, hot install, `Trial\Hang` = 1, `IOCTL_NV_ADMIN_FORCE_NO_ROOT` on the test process): the kernel log shows `TrialRoot` twice and `D3dNoCh` once (node 2, fence 65h, status `C00000F4`); the process gets `DXGI_ERROR_DEVICE_REMOVED` (887A0005) from `CreateCommandQueue`, `GetDeviceRemovedReason` returns `DXGI_ERROR_DEVICE_HUNG` (887A0006), 253 to 261 ms after start (two runs). The work without a channel was the runtime's own at queue creation; the test's copy was never submitted, because the device was already removed. So the case "the application's last submission is the one that cannot run" is covered by the unit tests only, not by this run. A second process running the same copy in a loop passes 12 of 12 during the fault; the control passes afterwards; slots 18 before and after; no `SubFail`, no reset record, no dump.
+- Same hot session: sweep groups cuda 6/6, opencl 4/4, d3d12 16/16, d3d11 3/3. Forced hang node 3: the hung run fails one record, the next passes 16 of 16 (`HwHung`, `RstEngine`, `RstTimeout`, `RstTmoRet 0`). Forced hang node 0: the hung run ends after 53 s with one failed record (2540: 32 s; one run each, not investigated), then cuda 6/6 and d3d12 16/16. Exhaustion (48 CUDA processes): 39 run, 9 refused with CUresult 700 within 2.5 s, no `D3dNoCh`, slots back to 18.
+- `Trial` key deleted, guarded restart (boot 20:14, `trial first boot, counter 0 -> 1`, Status OK, desktop unlocked, minidumps unchanged at 5, no watchdog report). Idle 36 of 256 slots in 16 address spaces (`b0d\idle_cold.txt`). Quick suite, one run each: Cyberpunk 71.38 fps average (2540: 69.92; supervisor's 2540 suite 70.8 to 71.1), Steel Nomad 12,817 (2540: 12,858; suite 12,636 to 12,685). Sweep groups cold: cuda 6/6, opencl 4/4, d3d12 16/16, d3d11 3/3 (`work\b0d_2541_cold.json`). Without the `Trial` key the fault ioctl is refused. `2541` is now last good.
+- Not done: the full capability sweep was not run on this build (the brief asked for the four groups).
+
+---
+
 ## 2026-12-23 · 736 · Accepted work that cannot be dispatched is reported as faulted (trial build 20.0.16.2541, pre-flight)
 
 PR #166 review thread on `kernel-wddm/src/dxgk.rs` ("unexecuted work reports success"), on top of `aa72a5f`.
