@@ -329,6 +329,12 @@ pub const EXP_SHARED_GROUP: u32 = 0x400;
 /// With `EXP_SHARED_GROUP`: the joined channel gets the full object set
 /// of a graphics context channel, not the compute-only set.
 pub const EXP_SHARED_FULL_OBJECTS: u32 = 0x800;
+/// With `EXP_SHARED_GROUP`: the sibling channels name their context's
+/// share too. Without it they name none, as on stock's software path,
+/// where only the context channel passes one (621.47 140e70d00). On 2555
+/// the firmware refused the compute object of a sibling that named the
+/// share of its context channel (status 31h).
+pub const EXP_SHARED_SIBLINGS: u32 = 0x1000;
 
 #[inline]
 pub fn exp(bit: u32) -> bool {
@@ -2107,7 +2113,11 @@ impl HwExecManager {
         compute_queue: bool,
     ) -> u8 {
         let client = gsp.static_info.internal_client;
-        let share = self.channels[ch_idx].share_handle;
+        let share = if exp(EXP_SHARED_SIBLINGS) {
+            self.channels[ch_idx].share_handle
+        } else {
+            0
+        };
         let mut created = 0u8;
         let indexed = members & 1 != 0;
         // 0x141983625 allocates the producer before attached child
