@@ -1279,11 +1279,13 @@ fn production_paging_provider_acquires_maps_submits_and_tears_down() {
     push_create(&mut f, &mut msg_slot, group1, 0x56);
     f.bar.write32(BELL, 0);
     assert!(unsafe { hw.ensure_channel_live(s, &mut f.bar, 12, PAGING_NODE, 1, 0) }.is_none());
-    // VA 0 still holds slot 0 until reclaimed, so VA 1 allocates channel slot 1.
-    assert!(!hw.channels[0].in_use);
-    assert!(hw.channels[1].in_use);
-    assert!(!hw.channels[1].ready);
-    assert!(hw.channels[1].primary_bound());
+    // VA 0 still holds its own slot 0 until reclaimed. The slots of VA 1
+    // are its own, and the table slot of the released channel is free.
+    assert!(hw.channels[0].in_use);
+    assert_eq!((hw.channels[0].vaspace_idx, hw.channels[0].va_slot), (1, 0));
+    assert!(!hw.channels[1].in_use);
+    assert!(!hw.channels[0].ready);
+    assert!(hw.channels[0].primary_bound());
     assert_eq!(f.bar.read32(BELL), 0);
     let mapping1 = hw.queue_mapping(1).unwrap();
     assert_eq!(
@@ -3464,12 +3466,13 @@ fn refuse_private_group(hw: &mut crate::hw_exec::HwExecManager, f: &mut Fixture,
     assert_eq!(f.bar.read32(NV_PGSP_QUEUE_HEAD_0), seq + 1);
 }
 
-// A published mapping outlives even an explicitly rejected group.
-// Exercise the last slot of the last leaf, a wrapped command queue,
-// and the no-space path while another context still owns the directory.
+// The adapter's table has more slots than one address space has private
+// ranges. A channel takes the first free slot of each: its addresses
+// follow the slot in its own address space, whatever the table index.
 #[test]
-fn private_directory_churn_with_a_peer_and_delayed_retirement() {
-    use crate::hw_exec::{HwExecManager, MAX_HW_CHANNELS};
+fn adapter_slots_outnumber_and_do_not_select_the_slots_of_an_address_space() {
+    use crate::hw_exec::{HwExecManager, MAX_HW_CHANNELS, MAX_VA_CHANNELS};
+    const _: () = assert!(MAX_HW_CHANNELS >= 4 * MAX_VA_CHANNELS);
     let mut f = Fixture::new();
     let s = unsafe { &mut *f.session };
     s.static_info.internal_client = 123;
@@ -3483,24 +3486,118 @@ fn private_directory_churn_with_a_peer_and_delayed_retirement() {
     let va = &mut hw.vaspaces[0];
     bound_directory(va, 345);
     va.kmd_pd0_dma = Some(private_pd0());
+    // Another address space holds every table slot the old table had,
+    // and with them all of its own slots.
+    for i in 0..MAX_VA_CHANNELS {
+        let ch = &mut hw.channels[i];
+        ch.in_use = true;
+        ch.vaspace_idx = 1;
+        ch.va_slot = i;
+        ch.context_handle = 100 + i as u32;
+    }
+    // The group is attempted (the mocked firmware refuses it) and its
+    // queue is mapped at the first slot of address space 0.
+    refuse_private_group(hw, &mut f, 0);
+    assert_eq!(queue_pages(hw), 96);
+    assert!(hw.channels[MAX_VA_CHANNELS..].iter().all(|c| !c.in_use));
+    // A live channel of address space 0 keeps its slot there: the next
+    // group takes the one after the two used so far.
+    let own = MAX_HW_CHANNELS - 1;
+    hw.channels[own].in_use = true;
+    hw.channels[own].vaspace_idx = 0;
+    hw.channels[own].va_slot = 1;
+    hw.channels[own].context_handle = 12;
+    refuse_private_group(hw, &mut f, 0);
+    assert_eq!(queue_pages(hw), 2 * 96);
+    // With every table slot taken nothing is sent, mapped or allocated.
+    for i in MAX_VA_CHANNELS..own {
+        hw.channels[i].in_use = true;
+        hw.channels[i].vaspace_idx = 2;
+        hw.channels[i].va_slot = i % MAX_VA_CHANNELS;
+    }
+    let held = crate::host::pool_balance();
+    let handle = hw.next_rm_handle;
+    let head = f.bar.read32(NV_PGSP_QUEUE_HEAD_0);
+    f.bar.write32(NV_PGSP_CMDQ_TAIL_0, head);
+    let result = unsafe { hw.ensure_channel_live(&mut *f.session, &mut f.bar, 11, 0, 0, 0) };
+    assert!(result.is_none());
+    assert_eq!(queue_pages(hw), 2 * 96);
+    assert_eq!(crate::host::pool_balance(), held);
+    assert_eq!(hw.next_rm_handle, handle);
+    assert_eq!(f.bar.read32(NV_PGSP_QUEUE_HEAD_0), head);
+    // The report names every slot and both address-space views.
+    let mut report = [0u8; crate::hw_exec::SLOT_REPORT_MAX];
+    let n = hw.slot_report(&mut report).unwrap();
+    let word = |at: usize| u32::from_le_bytes(report[at..at + 4].try_into().unwrap());
+    assert_eq!(
+        [word(0), word(4), word(8), word(12)],
+        [1, MAX_HW_CHANNELS as u32, MAX_HW_CHANNELS as u32, 1]
+    );
+    let slots = 16 + MAX_HW_CHANNELS * crate::hw_exec::SLOT_RECORD_BYTES;
+    assert_eq!(n, slots + crate::hw_exec::VA_RECORD_BYTES);
+    let last = slots - crate::hw_exec::SLOT_RECORD_BYTES;
+    assert_eq!([word(last), word(last + 4)], [own as u32, 12]);
+    // Node 0, address space 0, slot 1 in it, no video-memory slot.
+    assert_eq!(report[last + 16..last + 20], [0, 0, 1, 0]);
+    // Address space 0: one live channel, two reserved private slots.
+    assert_eq!(report[slots..slots + 4], [0, 1, 2, 0]);
+    assert_eq!(word(slots + 4), 345);
+    assert!(hw.slot_report(&mut report[..n - 1]).is_none());
+    for ch in hw.channels.iter_mut() {
+        ch.in_use = false;
+    }
+    // PD0, one GP leaf, one fence leaf, then three DMA allocations and a
+    // reservation for each of the two published slots.
+    assert_eq!(crate::host::pool_balance(), empty + 3 + 4 * 2);
+    retire_private_directory(hw, &mut f, 2 * 96);
+    assert_eq!(crate::host::pool_balance(), empty);
+    unsafe {
+        core::ptr::drop_in_place(manager);
+        ExFreePoolWithTag(manager.cast(), NVWIN_POOL_TAG);
+    }
+    assert_eq!(crate::host::pool_balance(), before);
+}
+
+// A published mapping outlives even an explicitly rejected group.
+// Exercise the last slot of the last leaf, a wrapped command queue,
+// and the no-space path while another context still owns the directory.
+#[test]
+fn private_directory_churn_with_a_peer_and_delayed_retirement() {
+    use crate::hw_exec::{HwExecManager, MAX_HW_CHANNELS, MAX_VA_CHANNELS};
+    let mut f = Fixture::new();
+    let s = unsafe { &mut *f.session };
+    s.static_info.internal_client = 123;
+    s.static_info.internal_device = 234;
+    s.ready = true;
+    let before = crate::host::pool_balance();
+    let manager = unsafe { HwExecManager::alloc_uninit() };
+    assert!(!manager.is_null());
+    let hw = unsafe { &mut *manager };
+    let empty = crate::host::pool_balance();
+    let va = &mut hw.vaspaces[0];
+    bound_directory(va, 345);
+    va.kmd_pd0_dma = Some(private_pd0());
+    // The peer holds the last slot of the table and of the address space.
     let peer = MAX_HW_CHANNELS - 1;
+    let last = MAX_VA_CHANNELS - 1;
     hw.channels[peer].in_use = true;
     hw.channels[peer].vaspace_idx = 0;
+    hw.channels[peer].va_slot = last;
     hw.channels[peer].context_handle = 12;
-    for count in 1..=peer {
+    for count in 1..=last {
         refuse_private_group(hw, &mut f, 0);
         assert_eq!(queue_pages(hw), count * 96);
         assert!(hw.channels[peer].in_use);
         assert!(hw.channels[..peer].iter().all(|c| !c.in_use));
     }
-    for count in [peer, MAX_HW_CHANNELS] {
+    for count in [last, MAX_VA_CHANNELS] {
         let held = crate::host::pool_balance();
         let handle = hw.next_rm_handle;
         let head = f.bar.read32(NV_PGSP_QUEUE_HEAD_0);
         f.bar.write32(NV_PGSP_CMDQ_TAIL_0, head);
         let result = unsafe { hw.ensure_channel_live(&mut *f.session, &mut f.bar, 11, 0, 0, 0) };
         assert!(result.is_none());
-        if count == peer {
+        if count == last {
             hw.reclaim_directory(0, 0, Some(unsafe { &mut *f.session }), &mut f.bar);
             assert!(hw.channels[peer].in_use);
         }
@@ -3508,7 +3605,7 @@ fn private_directory_churn_with_a_peer_and_delayed_retirement() {
         assert_eq!(crate::host::pool_balance(), held);
         assert_eq!(hw.next_rm_handle, handle);
         assert_eq!(f.bar.read32(NV_PGSP_QUEUE_HEAD_0), head);
-        if count == peer {
+        if count == last {
             hw.channels[peer].in_use = false;
             refuse_private_group(hw, &mut f, 0);
         }
@@ -3517,9 +3614,9 @@ fn private_directory_churn_with_a_peer_and_delayed_retirement() {
     // plus a reservation for each published slot.
     assert_eq!(
         crate::host::pool_balance(),
-        empty + 13 + 4 * MAX_HW_CHANNELS as isize
+        empty + 13 + 4 * MAX_VA_CHANNELS as isize
     );
-    retire_private_directory(hw, &mut f, MAX_HW_CHANNELS * 96);
+    retire_private_directory(hw, &mut f, MAX_VA_CHANNELS * 96);
     assert_eq!(crate::host::pool_balance(), empty);
     unsafe {
         core::ptr::drop_in_place(manager);

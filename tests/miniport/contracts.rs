@@ -190,6 +190,7 @@ fn context(ctx: &mut WddmAdapterContext) -> WddmContextWrapper {
         handle: 0xc0000001,
         node_ordinal: 0,
         physical_adapter: 0,
+        owner_pid: 0,
     }
 }
 
@@ -1988,6 +1989,70 @@ fn rejected_channel_releases_head_without_advancing_reported_fences() {
             assert_eq!(ctx.lanes[i].completed.load(Ordering::Acquire), last);
         }
         assert!(trace.packets.is_empty());
+    });
+}
+
+// 621.47 141896065 marks a context whose root page table could not be
+// set, and the submit worker refuses it (140e6239a -> 140e6210a). Work
+// accepted before the mark has its fence reported in order.
+#[test]
+fn context_without_a_channel_completes_accepted_work_and_refuses_the_next() {
+    with_adapter(|ctx| {
+        let mut trace = InterruptTrace::default();
+        set_trace(ctx, &mut trace);
+        ctx.hw_exec = unsafe { HwExecManager::alloc_uninit() };
+        assert!(!ctx.hw_exec.is_null());
+        let device = ctx.wddm_state.create_device(0).unwrap();
+        let mut c = context(ctx);
+        c.handle = ctx.wddm_state.create_context(device, 0, 1).unwrap();
+        let mut other = context(ctx);
+        other.handle = ctx.wddm_state.create_context(device, 0, 1).unwrap();
+        let mut private = [0u8; 0x40];
+        let mut submit = |ctx: &mut WddmAdapterContext, c: &mut WddmContextWrapper, fence| {
+            let mut a: DxgkArgSubmitCommandVirtual = unsafe { core::mem::zeroed() };
+            a.h_context = from_mut(c).cast();
+            a.dma_buffer_virtual_address = 0x400000;
+            a.dma_buffer_size = 84;
+            a.dma_buffer_private_data = private.as_mut_ptr().cast();
+            a.dma_buffer_private_data_size = private.len() as u32;
+            a.submission_fence_id = fence;
+            unsafe { dxgk_ddi_submit_command_virtual(from_mut(ctx).cast(), &a) }
+        };
+        // Accepted while the context is not marked: there is no channel,
+        // so the dispatch cannot run it.
+        assert_eq!(submit(ctx, &mut c, 1), 0);
+        assert_eq!(submit(ctx, &mut c, 2), 0);
+        assert!(!ctx.wddm_state.context_failed(c.handle));
+        unsafe {
+            service_deferred_submissions(ctx);
+        }
+        assert_eq!(ctx.d3d_q_head.load(Ordering::Acquire), 2);
+        assert_eq!(ctx.lanes[0].queued.load(Ordering::Acquire), 0);
+        assert_eq!(ctx.lanes[0].completed.load(Ordering::Acquire), 2);
+        let fences: std::vec::Vec<u32> = trace
+            .packets
+            .iter()
+            .filter(|p| p[0] == 1)
+            .map(|p| p[1])
+            .collect();
+        assert_eq!(fences, [1, 2]);
+        assert_eq!(ctx.tracking[0].outstanding(), 0);
+        // The context is marked; nothing more is taken from it.
+        assert!(ctx.wddm_state.context_failed(c.handle));
+        let tail = ctx.d3d_q_tail.load(Ordering::Acquire);
+        let sequences = ctx.gp_sequences;
+        assert_eq!(submit(ctx, &mut c, 3), NtStatus::INVALID_PARAMETER.raw());
+        assert_eq!(ctx.d3d_q_tail.load(Ordering::Acquire), tail);
+        assert_eq!(ctx.gp_sequences, sequences);
+        assert_eq!(ctx.tracking[0].outstanding(), 0);
+        // Another context of the same device is not affected by the mark.
+        assert!(!ctx.wddm_state.context_failed(other.handle));
+        // The mark ends with the context.
+        let handle = c.handle;
+        let _ = ctx.wddm_state.destroy_context(handle);
+        assert!(!ctx.wddm_state.context_failed(handle));
+        unsafe { ExFreePoolWithTag(ctx.hw_exec.cast(), NVWIN_POOL_TAG) };
+        ctx.hw_exec = null_mut();
     });
 }
 
@@ -6514,7 +6579,7 @@ fn active_lanes_mask_tracks_and_clears_retired_lane() {
         ch.engine_ordinal.store(0, Ordering::Release);
         ch.sem_cpu_va
             .store(from_mut(&mut sem) as u64, Ordering::Release);
-        hw.active_channel_mask.store(1, Ordering::Release);
+        hw.active_channel_mask[0].store(1, Ordering::Release);
         ch.submitted_fence.store(1, Ordering::Release);
         ch.notified_fence.store(1, Ordering::Release);
         let ticket = accept_submission(&ctx.lanes[0], &mut ctx.tracking[0], 1, 1, 9, true);
@@ -6568,7 +6633,7 @@ fn poller_retire_gate_skips_non_paging_lanes_until_fence_advances() {
         ch.engine_ordinal.store(0, Ordering::Release);
         ch.sem_cpu_va
             .store(from_mut(&mut sem) as u64, Ordering::Release);
-        hw.active_channel_mask.store(1, Ordering::Release);
+        hw.active_channel_mask[0].store(1, Ordering::Release);
         ch.submitted_fence.store(1, Ordering::Release);
         let ticket = accept_submission(&ctx.lanes[0], &mut ctx.tracking[0], 1, 1, 7, true);
         assert!(ctx.tracking[0].begin_issue(ticket, 1, 10));

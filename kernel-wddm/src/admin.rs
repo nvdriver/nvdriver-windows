@@ -60,6 +60,28 @@ const PEEK_MAX_WORDS: usize = 1024;
 /// detection runs `DxgkDdiResetEngine` and `DxgkDdiResetFromTimeout`.
 pub const IOCTL_NV_ADMIN_FORCE_HANG: u32 = 0x08DE_00E4;
 
+/// Read-only report of the channel slots in use and of the address spaces
+/// that hold them (`HwExecManager::slot_report`): which process holds how
+/// many channels, and how many slots are left. No input.
+pub const IOCTL_NV_ADMIN_CHANNELS: u32 = 0x08DE_00E8;
+
+/// # Safety
+/// PASSIVE_LEVEL, with `out` the METHOD_BUFFERED system buffer.
+#[inline(never)]
+unsafe fn handle_channels(out: &mut [u8]) -> Result<usize, NtStatus> {
+    let Some(adapter) = AdapterUse::enter() else {
+        return Err(NtStatus::NO_SUCH_DEVICE);
+    };
+    // SAFETY: StopDevice waits for the counted use before it frees the
+    // context. The channel table changes only under the GSP owner guard.
+    let ctx = unsafe { &*adapter.0 };
+    let _owner = crate::dxgk::GspLockGuard::acquire(&ctx.gsp_lock);
+    let Some(hw) = (unsafe { ctx.hw_exec.as_ref() }) else {
+        return Err(NtStatus::NO_SUCH_DEVICE);
+    };
+    hw.slot_report(out).ok_or(NtStatus::BUFFER_TOO_SMALL)
+}
+
 fn handle_force_hang(buf: &[u8], in_len: usize) -> Result<usize, NtStatus> {
     if crate::hw_exec::HANG_TRIAL.load(Ordering::Relaxed) != 1 {
         return Err(NtStatus::INVALID_DEVICE_REQUEST);
@@ -698,6 +720,7 @@ unsafe fn handle_admin_device_control(irp: *mut Irp) -> NtStatusRaw {
         || ioctl == IOCTL_NV_ADMIN_READ_KLOG
         || ioctl == IOCTL_NV_ADMIN_CLEAR_KLOG
         || ioctl == IOCTL_NV_ADMIN_PEEK
+        || ioctl == IOCTL_NV_ADMIN_CHANNELS
         || ioctl == IOCTL_NV_ADMIN_FORCE_HANG;
     if (ioctl & 0x3) != 0 || !supported_ioctl {
         klog::record(b"AdmUn", u64::from(ioctl), in_len as u64, out_len as u64, 0);
@@ -716,6 +739,16 @@ unsafe fn handle_admin_device_control(irp: *mut Irp) -> NtStatusRaw {
         let out = unsafe { core::slice::from_raw_parts_mut(sys_buf.cast::<u8>(), out_len) };
         let written = klog::read_into(out);
         return unsafe { complete_irp(irp, NtStatus::SUCCESS, written) };
+    }
+    if ioctl == IOCTL_NV_ADMIN_CHANNELS {
+        if sys_buf.is_null() || out_len == 0 {
+            return unsafe { complete_irp(irp, NtStatus::INVALID_PARAMETER, 0) };
+        }
+        let out = unsafe { core::slice::from_raw_parts_mut(sys_buf.cast::<u8>(), out_len) };
+        return match unsafe { handle_channels(out) } {
+            Ok(written) => unsafe { complete_irp(irp, NtStatus::SUCCESS, written) },
+            Err(status) => unsafe { complete_irp(irp, status, 0) },
+        };
     }
     if ioctl == IOCTL_NV_ADMIN_FORCE_HANG {
         if sys_buf.is_null() || in_len == 0 {

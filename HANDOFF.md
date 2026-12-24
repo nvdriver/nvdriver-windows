@@ -4,6 +4,27 @@ Running engineering log for `nvdriver-windows` (latest status at the top). Updat
 
 ---
 
+## 2026-12-23 · 736 · Channel slot exhaustion: stock's refusal, a larger table (trial build 20.0.16.2539, pre-flight)
+
+Issue #170. Branch `fix/reset-and-compute-channel`, on top of `096b186` (PR #166).
+
+- [D] READ, 621.47 (`cdb` listings in `C:\Temp\agentwork\b0c\rea`):
+  - `DxgkDdiCreateContext` `14188a360` calls the device (vtable `+0x28`) and returns `STATUS_NO_MEMORY` for every failure of it except `STATUS_GRAPHICS_DRIVER_MISMATCH`, which it passes on (`14188a464..14188a4f5`).
+  - `DxgkDdiSetRootPageTable` `141895f10` (a void DDI): when the inner call (object of adapter vtable `+0x1F0`, its vtable `+0x28`) fails, it calls the context's vtable `+0x98` with 0 and sets bit 2 of context `+0x234` (`141896050..141896065`).
+  - The submit worker `140e61e30` (called by `DxgkDdiSubmitCommandVirtual` `140e087e0` through `1418b09b0`; the hardware-queue variant is `140e65580`) tests the context before it takes work: vtable `+0x80` true, or bit 2 of `+0x234` set, ends the call with a `0x2000020F` log record and `STATUS_INVALID_PARAMETER` (`140e6237f..140e623a1` -> `140e62679` -> `140e6210a`). Microsoft documents that status for this DDI: Windows puts the device in error and treats the fence as completed once the earlier ones are.
+  - The context-creation worker `140e35020` sizes its buffers by the number of contexts on the adapter (adapter `+0x67B0`, steps at 30 and 60: `140e3658c..140e365b2`) and keeps a per-adapter table of contexts at adapter `+0x6748`, indexed by context `+0x308`. So stock expects more than 60 contexts on an adapter.
+  - NOT read: at which DDI stock creates the channel of a context (at creation or later), and stock's limit on channels. Both need more of the context class (vtable `140ec58c0`) than was decompiled. What the firmware allows is measured below instead.
+- Change (ours, the three limits are implementation details):
+  - `MAX_HW_CHANNELS` 64 -> 256. A channel now has three slots: one in the adapter's table (256), one in its address space (`MAX_VA_CHANNELS` = 64; it fixes the private addresses, as before), and for a graphics channel one in video memory for `MAIN` and ZCull (`MAX_FB_SLOTS` = 64; a graphics channel beyond them keeps `MAIN` in system pages and ZCull unbound, the existing fallback). The address window and the video-memory carve-out are unchanged. Before, one index served all three, so 64 was the limit for the whole adapter.
+  - A context whose root or channel cannot be set is marked (`WddmState::fail_context`, the bit above) and `DxgkDdiSubmitCommandVirtual` returns `STATUS_INVALID_PARAMETER` for it (`SubFail` record), as stock does.
+  - Work already accepted for a context that has no channel at dispatch (`D3dNoCh`) has its fence reported in order and the context is marked. Stock refuses inside the DDI; our dispatch is deferred, so the DDI has returned by then. Paging work is never reported as done, and records of a destroyed context are rejected as before.
+  - `IOCTL_NV_ADMIN_CHANNELS` (`0x08DE00E8`): the channel slots in use with context, creating process, node, submissions taken, and per address space the live channels and reserved private slots.
+  - Known and unchanged: a private slot of an address space is used once per directory lifetime (`private::Reservation`), so one process can create 64 channels over its life, not 64 at a time. The report shows the count.
+- [V] `validate_all.ps1` 6/6, largest stack 1016 (`C:\Temp\agentwork\b0c\validate_2539.log`). New tests: `adapter_slots_outnumber_and_do_not_select_the_slots_of_an_address_space`, `context_without_a_channel_completes_accepted_work_and_refuses_the_next`; `private_directory_churn_with_a_peer_and_delayed_retirement` now exercises the per-address-space bound.
+- Plan: package to `C:\Temp\pkg_2539`, guarded hot install (marker 0, last good `C:\Temp\pkg_2538`), slot report at idle, `b0r\repro.sh` (five CUDA processes and the OpenCL helper), an exhaustion run, sweep groups, forced hangs, then the guarded cold boot.
+
+---
+
 ## 2026-12-23 · 736 · Review fixes for the inline subcontext route (trial build 20.0.16.2538, pre-flight)
 
 PR #166 review, two findings on `submit_async_ex`. Branch `fix/reset-and-compute-channel`, on top of `31a9c1c`.

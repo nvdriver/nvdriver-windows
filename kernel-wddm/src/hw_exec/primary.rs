@@ -483,7 +483,7 @@ impl Device for Io<'_> {
 impl super::HwExecManager {
     pub(crate) fn test_ordinary(&mut self, index: usize, client: u32, device: u32) {
         let ch = &mut self.channels[index];
-        self.vaspaces[ch.vaspace_idx].private[index] =
+        self.vaspaces[ch.vaspace_idx].private[ch.va_slot] =
             Some(super::private::Reservation::new().unwrap());
         ch.rm_client = client;
         ch.owner = super::release::Owner::Ordinary {

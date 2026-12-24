@@ -1483,6 +1483,9 @@ pub struct WddmContextEntry {
     gp_owner: u32,
     gp_valid: bool,
     standalone: u32,
+    /// Bit 2 of context `+234h` in 621.47: the context's root page table
+    /// could not be set. Never cleared while the context lives.
+    failed: bool,
     pub in_use: bool,
     pub handle: u32,
     pub device_handle: u32,
@@ -1514,6 +1517,7 @@ impl WddmContextEntry {
             gp_owner: 0,
             gp_valid: false,
             standalone: 0,
+            failed: false,
             in_use: false,
             handle: 0,
             device_handle: 0,
@@ -2074,6 +2078,7 @@ impl WddmState {
             gp_owner: 0,
             gp_valid: false,
             standalone: 0,
+            failed: false,
             in_use: true,
             handle,
             device_handle,
@@ -2351,6 +2356,31 @@ impl WddmState {
             c.directory = None;
             c.private_pde = 0;
         }
+    }
+
+    /// 621.47 `DxgkDdiSetRootPageTable` (141895f10): when the inner call
+    /// fails, the context is told (vtable `+98h`) and bit 2 of its `+234h`
+    /// is set (141896065). The context keeps no root and no channel.
+    pub fn fail_context(&mut self, context: u32) {
+        if let Some(c) = self
+            .contexts
+            .iter_mut()
+            .find(|c| c.in_use && c.handle == context)
+        {
+            c.root_pa = 0;
+            c.directory = None;
+            c.private_pde = 0;
+            c.failed = true;
+        }
+    }
+
+    /// The test the 621.47 submit worker makes before it takes any work
+    /// (140e6239a, and 140e656c3 for a hardware queue): a set bit ends the
+    /// call with `STATUS_INVALID_PARAMETER` (140e6210a).
+    pub fn context_failed(&self, context: u32) -> bool {
+        self.contexts
+            .iter()
+            .any(|c| c.in_use && c.handle == context && c.failed)
     }
 
     #[inline(never)]
