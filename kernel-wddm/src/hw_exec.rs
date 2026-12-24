@@ -286,8 +286,12 @@ pub fn mark_pt_dirty() {
 /// `Trial\Exp` at device start: the experiment mask, and whether
 /// `IOCTL_NV_ADMIN_TRIAL` may change it while the device runs (only when
 /// the experimenter created the value). Absent on an installed system.
+/// `EXP` holds the mask as given; the driver acts on `exp_mask()`, in
+/// which the layout bits of `EXP_DEFAULT_LAYOUT` are on unless the mask
+/// has `EXP_OLD_LAYOUT`.
 pub static EXP_ADMITTED: AtomicU32 = AtomicU32::new(0);
 pub static EXP: AtomicU32 = AtomicU32::new(0);
+pub use nv_win_core::wddm_state::{EXP_DEFAULT_LAYOUT, EXP_OLD_LAYOUT};
 /// Submission without the cache-invalidate token wait.
 pub const EXP_NO_SUBMIT_CACHE: u32 = 1;
 /// Submission without the translation invalidate after a table change.
@@ -324,22 +328,18 @@ pub const EXP_COMPUTE_PREEMPT_B: u32 = 0x200;
 /// 621.47 141916340 gives a queue with a non-zero index), instead of in a
 /// group of its own. Stock does this only with hardware queues, where the
 /// queues of one context are channels of one group; joining two software
-/// scheduled contexts is this tree's experiment, not stock's layout.
+/// scheduled contexts is this tree's layout, not stock's. The joined
+/// channel gets the compute-queue objects and channel flags 10h (build
+/// 2558: the firmware refuses the first graphics-engine object, 31h, of a
+/// channel on a flags-1 share that has flags 0). On by default since 2562
+/// (`EXP_DEFAULT_LAYOUT`).
 pub const EXP_SHARED_GROUP: u32 = 0x400;
-/// With `EXP_SHARED_GROUP`: the joined channel gets the full object set
-/// of a graphics context channel, not the compute-only set.
-pub const EXP_SHARED_FULL_OBJECTS: u32 = 0x800;
 /// With `EXP_SHARED_GROUP`: the sibling channels name their context's
 /// share too. Without it they name none, as on stock's software path,
 /// where only the context channel passes one (621.47 140e70d00). On 2555
 /// the firmware refused the compute object of a sibling that named the
 /// share of its context channel (status 31h).
 pub const EXP_SHARED_SIBLINGS: u32 = 0x1000;
-/// With `EXP_SHARED_GROUP`: the group names no address space, as the
-/// group of a hardware-scheduled context on stock (621.47 141915c90:
-/// block all zero but the engine type); each channel then takes its
-/// address space from its share.
-pub const EXP_SHARED_NO_GROUP_VA: u32 = 0x2000;
 /// With `EXP_SHARED_GROUP` and `EXP_SHARED_SIBLINGS`: the sibling channels
 /// of a context name one share of their own with flags 1 instead of their
 /// context channel's. On 2557 the firmware refused the compute object of a
@@ -348,16 +348,11 @@ pub const EXP_SHARED_NO_GROUP_VA: u32 = 0x2000;
 /// 140e7051a sets only for a type-2 queue with private flag bit 10, a
 /// queue that 14191a3b0 puts on a flags-1 share.
 pub const EXP_SIBLING_ASYNC_SHARE: u32 = 0x4000;
-/// With `EXP_SHARED_GROUP`: a sibling channel is bound to the group's
-/// context images before its engine objects are allocated (diagnostic
-/// order; the context channel is promoted before its objects too).
-pub const EXP_SIBLING_BIND_FIRST: u32 = 0x8000;
-/// With `EXP_SHARED_GROUP`: the sibling channels are allocated with the
-/// channel flags of the context channel (diagnostic: without 1000_0010h).
-pub const EXP_SIBLING_PLAIN_FLAGS: u32 = 0x1_0000;
-/// With `EXP_SHARED_GROUP`: the joined channel is allocated with the
-/// flags of an indexed sibling channel (1000_0010h) instead of 10h.
-pub const EXP_JOINED_SIBLING_FLAGS: u32 = 0x2_0000;
+// 800h, 2000h, 8000h, 1_0000h and 2_0000h were diagnostic variants of the
+// shared group in builds 2554 to 2561 (full object set on the joined
+// channel, group without an address space, sibling bound first, sibling
+// with plain flags, joined channel with sibling flags). They are removed:
+// the bits do nothing.
 /// Test of the release path: the first sibling channel of a context built
 /// while the bit is set is requested with a class the firmware does not
 /// have, so the context's channel stays half built (promoted, bound, never
@@ -370,9 +365,26 @@ pub const EXP_REFUSE_OBJECT: u32 = 0x8_0000;
 /// The class both tests ask for.
 const CLASS_REFUSED: u32 = 0xdead;
 
+#[cfg(test)]
+std::thread_local! {
+    /// The mask as given for the tests of one thread, instead of `EXP`.
+    pub(crate) static EXP_GIVEN: core::cell::Cell<Option<u32>> =
+        const { core::cell::Cell::new(None) };
+}
+
+/// The mask the driver acts on (`wddm_state::effective_exp`).
+#[inline]
+pub fn exp_mask() -> u32 {
+    #[cfg(test)]
+    if let Some(given) = EXP_GIVEN.get() {
+        return nv_win_core::wddm_state::effective_exp(given);
+    }
+    nv_win_core::wddm_state::effective_exp(EXP.load(Ordering::Relaxed))
+}
+
 #[inline]
 pub fn exp(bit: u32) -> bool {
-    EXP.load(Ordering::Relaxed) & bit != 0
+    exp_mask() & bit != 0
 }
 
 /// Diagnostic counters read by `IOCTL_NV_ADMIN_TRIAL`.
@@ -450,7 +462,7 @@ pub fn flush_l2_sysmem_gb202(bar0: &mut impl MmioAccess) {
 #[inline(never)]
 #[track_caller]
 pub fn flush_for_submit_gb202(bar0: &mut impl MmioAccess) {
-    let mask = EXP.load(Ordering::Relaxed);
+    let mask = exp_mask();
     if PT_DIRTY.load(Ordering::Acquire) && mask & EXP_NO_SUBMIT_TLB == 0 {
         PT_DIRTY.store(false, Ordering::Release);
         trial_count(TC_SUBMIT_TLB);
@@ -1898,7 +1910,7 @@ impl HwExecManager {
         ch_idx: usize,
         group: u32,
     ) {
-        let mask = EXP.load(Ordering::Relaxed);
+        let mask = exp_mask();
         if mask & (EXP_GFXP_BIND | EXP_COMPUTE_PREEMPT) == 0 {
             return;
         }
@@ -2163,7 +2175,6 @@ impl HwExecManager {
         compute_queue: bool,
     ) -> u8 {
         let client = gsp.static_info.internal_client;
-        let grouped = self.channels[ch_idx].share_handle != 0;
         let mut share = if exp(EXP_SHARED_SIBLINGS) {
             self.channels[ch_idx].share_handle
         } else {
@@ -2265,9 +2276,7 @@ impl HwExecManager {
             write_mem_desc(&mut self.rpc_buf, 0xb0, userd.phys_addr(), 0x200);
             write_mem_desc(&mut self.rpc_buf, 0xc8, inst.phys_addr(), 0x200);
             write_mem_desc(&mut self.rpc_buf, 0xe0, mthd.phys_addr(), 0x1_0000);
-            let plain = grouped && exp(EXP_SIBLING_PLAIN_FLAGS);
-            let (flags, internal) =
-                user_channel_flags(if indexed && !plain { 0x1000_0010 } else { 0 });
+            let (flags, internal) = user_channel_flags(if indexed { 0x1000_0010 } else { 0 });
             self.rpc_buf[0x14..0x18].copy_from_slice(&flags.to_le_bytes());
             self.rpc_buf[0xfc..0x100].copy_from_slice(&internal.to_le_bytes());
             let class = if created == 0 && exp(EXP_REFUSE_SIBLING) {
@@ -2324,15 +2333,6 @@ impl HwExecManager {
             }
             // Shared backing is already initialized by the TSG owner.
             flush_tlb_gb202(bar0);
-            let bind_first = grouped && exp(EXP_SIBLING_BIND_FIRST);
-            if bind_first
-                && self
-                    .bind_gr_channel(gsp, bar0, va_idx, chan_h, main_va, patch_va)
-                    .is_none()
-            {
-                klog::record(b"SibFail", u64::from(chan_h), s as u64, 5, 0);
-                break;
-            }
             let mut objects = GrObjects::default();
             let built = self.gr_objects(gsp, bar0, chan_h, role, ch_idx, &mut objects);
             let sib = &mut self.channels[ch_idx].siblings[s];
@@ -2347,10 +2347,9 @@ impl HwExecManager {
             };
             sib.grce_handle = objects.copy;
             let bound = built.is_some()
-                && (bind_first
-                    || self
-                        .bind_gr_channel(gsp, bar0, va_idx, chan_h, main_va, patch_va)
-                        .is_some());
+                && self
+                    .bind_gr_channel(gsp, bar0, va_idx, chan_h, main_va, patch_va)
+                    .is_some();
             if !bound {
                 klog::record(
                     b"SibFail",
@@ -3116,12 +3115,7 @@ impl HwExecManager {
         } else {
             let tsg_h = self.alloc_rm_handle();
             zero_slice(&mut self.rpc_buf[..0x20]);
-            let group_va = if shared && node_ordinal == 3 && exp(EXP_SHARED_NO_GROUP_VA) {
-                0
-            } else {
-                va_h
-            };
-            self.rpc_buf[0x08..0x0c].copy_from_slice(&group_va.to_le_bytes());
+            self.rpc_buf[0x08..0x0c].copy_from_slice(&va_h.to_le_bytes());
             self.rpc_buf[0x0c..0x10].copy_from_slice(&engine_type.to_le_bytes());
             let res = gsp.forward_rm_alloc_live(
                 bar0,
@@ -3217,11 +3211,7 @@ impl HwExecManager {
             // sets 10h for a compute-only queue channel. Build 2558: the
             // firmware refuses the first graphics-engine object (31h) of
             // a channel on such a share that has flags 0.
-            user_channel_flags(if exp(EXP_JOINED_SIBLING_FLAGS) {
-                0x1000_0010
-            } else {
-                0x10
-            })
+            user_channel_flags(0x10)
         } else {
             user_channel_flags(0)
         };
@@ -3290,7 +3280,7 @@ impl HwExecManager {
                 }
                 (main_ctx_va, patch_ctx_va)
             };
-            let compute_queue = host.is_some() && !exp(EXP_SHARED_FULL_OBJECTS);
+            let compute_queue = host.is_some();
             let role = if compute_queue {
                 GrRole::ComputeQueue
             } else {

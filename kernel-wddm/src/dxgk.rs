@@ -2535,7 +2535,8 @@ unsafe extern "system" fn dxgk_ddi_start_device(
     crate::hw_exec::HANG_ARMED.store(0, Ordering::Relaxed);
     crate::hw_exec::ROOT_DROP_ARMED.store(0, Ordering::Relaxed);
     klog::record(b"TrialHang", u64::from(hang), 0, 0, 0xffff);
-    // Experiment mask; absent on an installed system.
+    // Experiment mask; absent on an installed system, where the driver
+    // acts on the default layout (third word of the record).
     let exp = unsafe { driver_settings::trial_dword("Exp") };
     crate::hw_exec::EXP_ADMITTED.store(u32::from(exp.is_some()), Ordering::Relaxed);
     crate::hw_exec::EXP.store(exp.unwrap_or(0), Ordering::Relaxed);
@@ -2543,7 +2544,7 @@ unsafe extern "system" fn dxgk_ddi_start_device(
         b"TrialExp",
         u64::from(exp.unwrap_or(0)),
         u64::from(exp.is_some()),
-        0,
+        u64::from(crate::hw_exec::exp_mask()),
         0,
     );
     // Completion by interrupt (issue #153); absent on an installed system.

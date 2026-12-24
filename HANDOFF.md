@@ -4,6 +4,29 @@ Running engineering log for `nvdriver-windows` (latest status at the top). Updat
 
 ---
 
+## 2026-12-24 · 736 · Shared group: release path verified on 2561, three-arm benchmarks, the layout becomes the default (trial build 20.0.16.2562, pre-flight)
+
+Issue #153. Branch `perf/hw-queues`. 2561 = `fc6fed3` (`C:\Temp\pkg_2561`, signed `.sys` SHA-256 `E44A044B...`). 2552 stays last good. Disposable VFIO Windows VM. Clock note: after every boot this VM's clock runs 3 h ahead until a correction about 75 minutes later (System log, Kernel-General id 1); the step back stopped the power sampler of the benchmark script, so one run of the series hung in its wait. Stamps in `C:\Temp\agentwork\a5p2b` before 13:01 are 3 h ahead.
+
+- MEASURED on 2561 after a guarded restart (`a5p2b\rel_b40000`, `rel_b80000`, `rel_b45400`, `rel_b85400`): four deliberately refused attempts (masks 40000h, 80000h, each without and with 5400h). Each gives `RootFail` and `RelHalf`, no `RelFail`, `RelStop` or `RelEvict` record, and the channel table after the context is destroyed equals the one before. The hot reinstall of the same package after them took (status OK, counters reset, slots 39 -> 18, minidump count 5, unchanged). On 2560 one such attempt had pinned a slot and the reinstall ended in code 43. The firmware did not refuse the stop or the eviction of a channel that was never enabled (no `RelStop` / `RelEvict` record); the INFERRED refusal of 2560's pre-flight was wrong for these cases.
+- MEASURED, second boot of the same-boot comparison, arms rotated 0 / 5400h / 5580h (`a5p2b\ab_j-*.txt`; 5580h = 5400h plus the two preemption binds, `GfxpOk` and `CprOk` recorded); no fault record in any run, 67 C at most:
+
+| workload | mask 0 | mask 5400h | mask 5580h | 5400h against 0 |
+|---|---|---|---|---|
+| Steel Nomad | 12,780 and 12,841 | 13,340 and 13,355 | 13,273 and 13,328 | +4.2 % |
+| Speed Way DX12 (suite tag `sbedx`) | 44,855 and 44,723 | 49,687 and 49,736 | 49,648 and 49,935 | +11.0 % |
+| Cyberpunk, three rounds | 71.24, 69.67, 69.99 fps | 69.57, 69.74, 71.07 fps | 69.84, 70.48, 69.47 fps | -0.2 %, inside the spread |
+| Wukong (1080p, cinematic), average / minimum | 110 / 62 and 109 / 66 fps | 109 / 60 and 109 / 67 fps | 110 / 28 and 108 / 31 fps | none seen (whole fps) |
+
+  The third 5580h Cyberpunk run spans the clock correction (its frame count, 4,463 against 4,565 and 4,512 of its neighbours, agrees with its average). Wukong's minimum under 5580h is 28 and 31 fps in the two rounds against 60 to 67 in the other four runs: one deep dip per run, at the same place of the curve, not seen with 0 or 5400h. Board power under Speed Way: 532 / 534 W with mask 0, 575 W with either layout.
+
+  `par` / `par2` in the same boot (`a5p2b\par_u0`, `par_u5400`, `par_u5580`), stock time over ours: mask 0 0.06 to 0.37 on the compute lines; 5400h 0.94 to 1.96 on every line; 5580h 0.93 to 2.10. The heavy packet is not starved in either (0.98 to 1.01).
+- Choice: 5400h. 5580h is not faster anywhere (Steel Nomad 0.4 % lower in both rounds, the rest inside the spread) and Wukong's minimum drops under it, so the two binds stay trial bits (80h, 100h). Why the binds cost a frame in Wukong is not read.
+- 2562 (pre-flight): `wddm_state::effective_exp`: the layout bits 5400h are on without any `Trial` key. Trial bit 10_0000h (`EXP_OLD_LAYOUT`) takes the layout bits as the mask gives them: alone it is the layout of 2552, with layout bits it selects exactly those. The diagnostic masks 800h, 2000h, 8000h, 1_0000h and 2_0000h are removed (the bits do nothing). The refusal test bits 40000h / 80000h stay. `TrialExp` at device start records the effective mask in its third word. Host tests: `the_shared_group_is_on_without_a_mask_and_one_bit_turns_it_off`, `the_default_layout_asks_for_a_share_before_the_channels_that_name_it`; the older construction fixtures run under `EXP_OLD_LAYOUT`.
+- Plan: validate_all, install, cold boot, one run of each of the four workloads, one forced hang on node 0 and on node 3, both without a mask. Last good only if every workload is at least at 2552's level inside the boot-to-boot spread.
+
+---
+
 ## 2026-12-24 · 736 · Release of a half-built channel: the refusal of an allocation is a reply, not an unknown outcome (2560 measured, trial build 20.0.16.2561, pre-flight)
 
 Issue #153. Branch `perf/hw-queues`. 2560 = `a79c3dc` (`C:\Temp\pkg_2560`, signed `.sys` SHA-256 `A47B8518...`), hot-installed in the boot of 13:08 (the install took: that boot had only accepted attempts). 2552 stays last good. Disposable VFIO Windows VM.

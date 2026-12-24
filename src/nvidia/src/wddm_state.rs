@@ -436,6 +436,27 @@ pub const fn release_continues(reply: Result<u32, u32>, required: bool) -> bool 
     }
 }
 
+/// The channel layout bits of the experiment mask (`Trial\Exp`) that are on
+/// without any `Trial` key: 400h (the direct and the compute queue of an
+/// address space are channels of one group), 1000h (the sibling channels
+/// name a share) and 4000h (that share is one of their own with flags 1).
+/// Builds 2559 and 2561 measured this layout against the one before it.
+pub const EXP_DEFAULT_LAYOUT: u32 = 0x5400;
+/// Trial bit: the layout bits are taken as the mask gives them, so the bit
+/// alone turns the layout of 2552 back on (a group per channel) and the bit
+/// with layout bits selects exactly those.
+pub const EXP_OLD_LAYOUT: u32 = 0x10_0000;
+
+/// The experiment mask the driver acts on for the mask `raw` that was read
+/// from `Trial\Exp` or set by the trial request (zero when there is none).
+pub const fn effective_exp(raw: u32) -> u32 {
+    if raw & EXP_OLD_LAYOUT != 0 {
+        raw
+    } else {
+        raw | EXP_DEFAULT_LAYOUT
+    }
+}
+
 /// GB202 registered primary queue, fresh uncompressed class 3Eh allocation.
 /// This is a type-zero physical request, with the query override clear.
 /// 621.01 0x1405522c1 clears the kind before 0x1403d8d40 decides whether
@@ -3312,6 +3333,23 @@ mod tests {
             assert_eq!(compute[0x60..0x70], [0; 0x10]);
         }
         assert_eq!(CTRL_INTERNAL_GR_CTXSW_PREEMPTION_BIND, 0x2080_0a09);
+    }
+
+    #[test]
+    fn the_shared_group_is_on_without_a_mask_and_one_bit_turns_it_off() {
+        // No `Trial` key, or a mask of other bits: the layout is on.
+        assert_eq!(effective_exp(0), EXP_DEFAULT_LAYOUT);
+        assert_eq!(effective_exp(0x180), 0x180 | EXP_DEFAULT_LAYOUT);
+        assert_eq!(effective_exp(EXP_DEFAULT_LAYOUT), EXP_DEFAULT_LAYOUT);
+        // The trial bit alone: the layout of 2552, no layout bit set.
+        assert_eq!(effective_exp(EXP_OLD_LAYOUT) & EXP_DEFAULT_LAYOUT, 0);
+        // The trial bit with layout bits: exactly those.
+        assert_eq!(
+            effective_exp(EXP_OLD_LAYOUT | 0x400) & EXP_DEFAULT_LAYOUT,
+            0x400
+        );
+        // The bit is none of the layout bits and none of the bits in use.
+        assert_eq!(EXP_OLD_LAYOUT & (EXP_DEFAULT_LAYOUT | 0xf_ffff), 0);
     }
 
     #[test]
