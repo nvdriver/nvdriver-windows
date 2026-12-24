@@ -42,7 +42,10 @@ nvdriver at idle (15 s, same method): **0** accesses.
 3. **Doorbells.** Four doorbell writes per submission against none. How stock tells the GPU about new work is
    not visible in BAR0 and has to be read from the binary.
 4. **Idle power (#154).** nvdriver is silent at idle, so its 11 to 12 W against stock's 3 W is not caused by
-   register polling. Stock reports 195 MHz at idle where nvdriver reports 2,407 MHz: the clocks never drop.
+   register polling. Correction (2026-12-24): an earlier version of this file concluded from `nvidia-smi` that
+   nvdriver's clocks never drop (2,407 MHz against stock's 195 MHz at idle). That reading is a constant on
+   nvdriver, not a live value (under load the live graphics clock was measured at 2,722 to 2,782 MHz while
+   `nvidia-smi` still showed 2,407). The idle clock on nvdriver has not been measured.
 5. **Not answered by these traces:** the 545 to 560 W against 574 W draw under load, and what the unidentified
    stock blocks do.
 
