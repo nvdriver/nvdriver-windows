@@ -394,6 +394,48 @@ pub fn compute_preemption_params(client: u32, group: u32, b: bool) -> [u8; PREEM
     out
 }
 
+/// What the release of a channel issues before it frees the channel's
+/// objects, child first.
+///
+/// A channel for which no enable was ever sent (its construction stopped at
+/// a refused allocation) has never been on a runlist: there is nothing to
+/// stop, and the firmware may have no context of it to evict. Such a channel
+/// is unwound by the frees alone, as a construction that fails before the
+/// channel exists is. Builds up to 20.0.16.2559 asked for the stop first and
+/// kept the channel when it was refused, which kept the device from
+/// stopping.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ReleasePlan {
+    /// Stop every channel of the context; a refusal ends the release.
+    pub stop: bool,
+    /// Evict the graphics context of the channel.
+    pub evict: bool,
+    /// A refusal of the eviction ends the release.
+    pub evict_required: bool,
+}
+
+/// `enable_sent`: an enable was sent for the channel, whatever the reply.
+/// `graphics`: the channel is on the graphics engine.
+pub const fn release_plan(enable_sent: bool, graphics: bool) -> ReleasePlan {
+    ReleasePlan {
+        stop: enable_sent,
+        evict: graphics,
+        evict_required: enable_sent && graphics,
+    }
+}
+
+/// Whether the release goes on after a control whose reply is `reply`
+/// (`Ok` carries the status the firmware returned, `Err` a request without a
+/// reply). A request without a reply always ends it: what the firmware did
+/// is unknown. A returned refusal ends it only where `required`.
+pub const fn release_continues(reply: Result<u32, u32>, required: bool) -> bool {
+    match reply {
+        Ok(0) => true,
+        Ok(_) => !required,
+        Err(_) => false,
+    }
+}
+
 /// GB202 registered primary queue, fresh uncompressed class 3Eh allocation.
 /// This is a type-zero physical request, with the query override clear.
 /// 621.01 0x1405522c1 clears the kind before 0x1403d8d40 decides whether
@@ -3270,6 +3312,40 @@ mod tests {
             assert_eq!(compute[0x60..0x70], [0; 0x10]);
         }
         assert_eq!(CTRL_INTERNAL_GR_CTXSW_PREEMPTION_BIND, 0x2080_0a09);
+    }
+
+    #[test]
+    fn a_channel_that_was_never_enabled_is_released_by_frees_alone() {
+        // Enabled graphics channel: stop, then evict; either refusal ends it.
+        let live = release_plan(true, true);
+        assert_eq!(
+            (live.stop, live.evict, live.evict_required),
+            (true, true, true)
+        );
+        // Enabled copy or paging channel: stop only.
+        let copy = release_plan(true, false);
+        assert_eq!(
+            (copy.stop, copy.evict, copy.evict_required),
+            (true, false, false)
+        );
+        // Construction stopped before the enable (refused sibling channel,
+        // refused engine object): no stop, and a refused eviction does not
+        // keep the channel.
+        let half = release_plan(false, true);
+        assert_eq!(
+            (half.stop, half.evict, half.evict_required),
+            (false, true, false)
+        );
+        let half_copy = release_plan(false, false);
+        assert_eq!((half_copy.stop, half_copy.evict), (false, false));
+
+        // Accepted: on. Refused with a status: on only where not required.
+        assert!(release_continues(Ok(0), true));
+        assert!(!release_continues(Ok(0x31), live.evict_required));
+        assert!(release_continues(Ok(0x31), half.evict_required));
+        // No reply: what the firmware holds is unknown, the channel stays.
+        assert!(!release_continues(Err(0x65), half.evict_required));
+        assert!(!release_continues(Err(0x65), live.evict_required));
     }
 
     #[test]

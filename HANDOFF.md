@@ -4,6 +4,19 @@ Running engineering log for `nvdriver-windows` (latest status at the top). Updat
 
 ---
 
+## 2026-12-24 · 736 · Release of a half-built channel: a channel that was never enabled is unwound by frees alone (trial build 20.0.16.2560, pre-flight)
+
+Issue #153. Branch `perf/hw-queues`, rebased onto `origin/main` `b74e5d2` (the squash of PR #178 holds everything up to `2ebacee`; the nine commits after it remain). 2552 stays last good. Disposable VFIO Windows VM.
+
+- READ (this tree): `dxgk_ddi_stop_device` -> `stop_runtime` returns `STATUS_UNSUCCESSFUL` (`StopHeld`) when `HwExecManager::teardown_and_free` finds a channel slot still in use. A slot stays in use when `HwChannel::release_objects` returns false, and it set the owner to unresolved before its first request, so no later call could release it either. That is the device that would not stop and the image that would not unload after a refused shared-group attempt (four times on 2556 to 2559).
+- MEASURED earlier (`C:\Temp\agentwork\a5p2\par_s5400\klog.txt`, 2558): the context whose joined channel was refused (`c00000a2`) is still in the table at the next two releases of a group owner (`HwGuestOff` twice, the second time for a different owner in the reused slot); the half-built node-3 contexts of `par_q400` / `par_r400` are destroyed with no `GrZcOff` and no `PrivFree`, so their release ended before the ZCull unbind: at the stop request.
+- INFERRED, to be MEASURED on 2560: the firmware refuses `A06F_0112h` (stop) for a channel that was never enabled.
+- 2560: `wddm_state::release_plan` (host test `a_channel_that_was_never_enabled_is_released_by_frees_alone`). A channel for which no enable was sent is released without the stop; its eviction is still asked for, and a refusal with a status does not keep the channel (a request without a reply still does). An enabled channel is released as before. Every place the release can end now writes `RelFail` (context, step, object, reply). The owner of a group is not released while a channel that joined it could not be (`RelFail` step 12); before, the group was freed under it.
+- Two test bits in `Trial\Exp`: 40000h asks for the first sibling channel of a context with a class the firmware does not have (the context's channel stays promoted, bound and never enabled); 80000h does the same for the compute object of a node-4 channel (channel allocated, no objects). Both work with and without the shared-group mask.
+- Plan: validate_all, hot install (the current boot has only accepted attempts), then `par` with masks 40000h, 80000h, 45400h, 85400h, each followed by the channel table and `RelFail` / `RelHalf` records, then a second hot install, which has to take.
+
+---
+
 ## 2026-12-24 · 736 · Shared group trial: results on 20.0.16.2559; the firmware accepts mask 5400h, compute beside graphics is at stock's level, Steel Nomad and Speed Way rise
 
 Issue #153. Branch `perf/hw-queues`. 2559 = `a033a80` (signed `.sys` SHA-256 `BFC0BD0D...`, `C:\Temp\pkg_2559`); 2552 stays last good. Disposable VFIO Windows VM, guarded restart 6 (boot guard 0 -> 1, minidump count 5, unchanged, driver status OK). The hot install of 2559 after the refused attempts on 2558 did not take (fourth time). Everything below is one boot (13:08), no `Trial` value on disk, the mask set at run time.

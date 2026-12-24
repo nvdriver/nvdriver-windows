@@ -358,6 +358,17 @@ pub const EXP_SIBLING_PLAIN_FLAGS: u32 = 0x1_0000;
 /// With `EXP_SHARED_GROUP`: the joined channel is allocated with the
 /// flags of an indexed sibling channel (1000_0010h) instead of 10h.
 pub const EXP_JOINED_SIBLING_FLAGS: u32 = 0x2_0000;
+/// Test of the release path: the first sibling channel of a context built
+/// while the bit is set is requested with a class the firmware does not
+/// have, so the context's channel stays half built (promoted, bound, never
+/// enabled) until its context is destroyed.
+pub const EXP_REFUSE_SIBLING: u32 = 0x4_0000;
+/// Test of the release path: the compute object of a node-4 channel built
+/// while the bit is set is requested with a class the firmware does not
+/// have, so the channel stays allocated without its objects.
+pub const EXP_REFUSE_OBJECT: u32 = 0x8_0000;
+/// The class both tests ask for.
+const CLASS_REFUSED: u32 = 0xdead;
 
 #[inline]
 pub fn exp(bit: u32) -> bool {
@@ -787,6 +798,9 @@ pub struct HwChannel {
     /// Slot, plus one, of the channel that owns `tsg_handle` when this
     /// channel joined another context's group. Zero: the group is its own.
     pub guest_of: u8,
+    /// An enable was sent for this channel, whatever the reply. Until then
+    /// the channel has never been on a runlist (`release_plan`).
+    pub(crate) enable_sent: bool,
     rm_client: u32,
     pub chan_handle: u32,
     pub compute_handle: u32,
@@ -2101,8 +2115,18 @@ impl HwExecManager {
                 }
                 _ => return None,
             };
+            let ch = &self.channels[ch_idx];
+            let asked = if class == CLASS_BLACKWELL_COMPUTE_B
+                && ch.node_ordinal == 4
+                && ch.chan_handle == chan_h
+                && exp(EXP_REFUSE_OBJECT)
+            {
+                CLASS_REFUSED
+            } else {
+                class
+            };
             let result =
-                gsp.forward_rm_alloc_live(bar0, client, chan_h, h, class, &mut self.rpc_buf[..len]);
+                gsp.forward_rm_alloc_live(bar0, client, chan_h, h, asked, &mut self.rpc_buf[..len]);
             if !matches!(result, AllocReceipt::Absent(_)) {
                 *slot = h;
             }
@@ -2246,12 +2270,17 @@ impl HwExecManager {
                 user_channel_flags(if indexed && !plain { 0x1000_0010 } else { 0 });
             self.rpc_buf[0x14..0x18].copy_from_slice(&flags.to_le_bytes());
             self.rpc_buf[0xfc..0x100].copy_from_slice(&internal.to_le_bytes());
+            let class = if created == 0 && exp(EXP_REFUSE_SIBLING) {
+                CLASS_REFUSED
+            } else {
+                CLASS_BLACKWELL_CHANNEL_GPFIFO_B
+            };
             let r_ch = gsp.forward_rm_alloc_live(
                 bar0,
                 client,
                 tsg_h,
                 chan_h,
-                CLASS_BLACKWELL_CHANNEL_GPFIFO_B,
+                class,
                 &mut self.rpc_buf[..0x178],
             );
             // Rejection still leaves the private aliases published.
@@ -3059,6 +3088,7 @@ impl HwExecManager {
         ch.share_handle = 0;
         ch.sib_share_handle = 0;
         ch.guest_of = host.map_or(0, |(i, ..)| i as u8 + 1);
+        ch.enable_sent = false;
         ch.owner_pid = 0;
         ch.submissions.store(0, Ordering::Relaxed);
         ch.rm_client = client;
@@ -3366,6 +3396,8 @@ impl HwExecManager {
             let view = va.paging.get(client, va_h)?;
             unsafe { view.attach(ch, va.paging_backing.get()?).ok()? };
         }
+        // Set before the request: a lost reply may still have scheduled it.
+        ch.enable_sent = provisioned;
         let enabled = provisioned && Self::enable_group(gsp, bar0, chan_h, tsg_h, node_ordinal);
         // Measurement switch of build 2531, see `rmapi::trial_timeslice`.
         if enabled && host.is_none() {
@@ -4016,6 +4048,17 @@ impl HwExecManager {
                 // 140E007D5 withdraws the owner under synchronization.
                 // The poller cannot outlive the guard. A failed RM release
                 // retains all dependent DMA and the directory association.
+                // A guest that could not be released still has its channel
+                // under this group: the group stays until the guest is gone,
+                // as every parent stays until its child's FREE succeeded.
+                if self
+                    .channels
+                    .iter()
+                    .any(|c| c.in_use && usize::from(c.guest_of) == i + 1)
+                {
+                    klog::record(b"RelFail", u64::from(context_handle), 12, 0, 0);
+                    return;
+                }
                 let vi = self.channels[i].vaspace_idx;
                 let Some(va) = self.vaspaces.get_mut(vi) else {
                     return;

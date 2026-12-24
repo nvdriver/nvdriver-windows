@@ -2143,9 +2143,15 @@ fn retire_copy(
     let channel = owner.parent;
     let group = channel - 1;
     let mut expected = std::vec::Vec::new();
+    // A private channel for which no enable was sent is released by the
+    // frees alone (`wddm_state::release_plan`).
+    let stopped = service || hw.channels[0].enable_sent;
     for step in [Stop, Copy, Channel, Group] {
         if matches!(case, NoSession | WrongClient) {
             break;
+        }
+        if step == Stop && !stopped {
+            continue;
         }
         let slot = first + expected.len() as u32;
         let mut body = [0; 64];
