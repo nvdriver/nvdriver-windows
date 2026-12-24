@@ -4,6 +4,20 @@ Running engineering log for `nvdriver-windows` (latest status at the top). Updat
 
 ---
 
+## 2026-12-24 · 736 · Interrupt completion: first results on 2545; poll-reason counters (trial build 20.0.16.2546, pre-flight)
+
+Issue #153. Branch `perf/intr-completion`, on `e4ec270` (2545, signed `.sys` SHA-256 `EFB29EB962ECF518CF5A3FA7C3A3D500D5A5B7AFC36044B886956654CC2D0DD6`). Last good: 20.0.16.2542.
+
+- MEASURED on 2545, one boot, Steel Nomad rotating three sides, three runs each (`C:\Temp\agentwork\a5\ab_r3.txt`), no fault record and no reset on any run, board power median 574-575 W on all sides:
+  - base (mask 0, interrupt mode off): 12,908 / 12,812 / 12,792;
+  - mask 8, the cache attribute of system-memory pages as stock derives it, for allocations created after the mask is set (about 2,000 of the 3,900 allocations of a run were then mapped not cached): 12,819 / 12,801 / 12,833. Not the cause: the difference of the means (0.15 %) is inside the spread of the base;
+  - interrupt mode on: 12,710 / 12,664 / 12,705 (1.1 % below the base). Per run about 88,100 interrupts with a pending non-stall vector (stock, MEASURED by the host trace: 80,849 interrupt cycles; in the stock session: 88,929 notifications), about 87,500 deferred calls, 165,000 waits ended by the event, 6,700 by the timeout, about 100 completions found only after a timeout, no enable found cleared, and about 70 million passes that polled instead of waiting. So the interrupt arrives as on stock, but the thread still spins: one of the "keep polling" conditions holds almost all the time.
+- 2546 changes no behaviour. It counts, per reason, why a pass asked for another poll (device guard held in the scan, dispatch mutex held, paging channel outstanding, device guard held in retirement, submission queue not empty), read through `IOCTL_NV_ADMIN_TRIAL` (the interrupt counter block grows from 8 to 16 words).
+- [V] offline: validate_all 6/6.
+- Plan: guarded hot install, read the reasons under the D3D tests, fix the dominant one, then repeat the Steel Nomad rotation.
+
+---
+
 ## 2026-12-24 · 736 · Completion by interrupt behind `Trial\IntrCompletion` (trial build 20.0.16.2545, pre-flight)
 
 Issue #153. Branch `perf/intr-completion`, on `612babe` (2544). Starting build and last good: 20.0.16.2542.

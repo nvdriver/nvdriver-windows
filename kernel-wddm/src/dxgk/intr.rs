@@ -49,7 +49,7 @@ static FIRED: AtomicU32 = AtomicU32::new(0);
 static POLL: AtomicBool = AtomicBool::new(false);
 
 /// Diagnostic counters, read by `IOCTL_NV_ADMIN_TRIAL`.
-pub(crate) const COUNTERS: usize = 8;
+pub(crate) const COUNTERS: usize = 16;
 pub(crate) static COUNT: [AtomicU32; COUNTERS] = [const { AtomicU32::new(0) }; COUNTERS];
 /// Interrupts taken with a pending enabled non-stall vector.
 pub(crate) const C_ISR: usize = 0;
@@ -68,6 +68,18 @@ pub(crate) const C_REENABLE: usize = 5;
 pub(crate) const C_POLLED: usize = 6;
 /// Interrupts whose top bit was set with no enabled vector pending.
 pub(crate) const C_EMPTY: usize = 7;
+/// Why a pass asked for another poll (`need_poll`), one counter each.
+pub(crate) const C_WHY: usize = 8;
+/// The channel scan found the device guard held.
+pub(crate) const WHY_SCAN_GUARD: usize = 0;
+/// The dispatch mutex was held.
+pub(crate) const WHY_DISPATCH: usize = 1;
+/// The paging channel has a record outstanding.
+pub(crate) const WHY_PAGING: usize = 2;
+/// Retirement found the device guard held.
+pub(crate) const WHY_RETIRE_GUARD: usize = 3;
+/// The submission queue was not empty after the pass.
+pub(crate) const WHY_QUEUE: usize = 4;
 
 #[inline]
 pub(crate) fn count(i: usize) {
@@ -165,7 +177,10 @@ impl Drop for WakeAtExit {
 
 /// A pass could not look at everything it had to (a lock was held, or work
 /// that no interrupt announces is outstanding): poll once more.
-pub(crate) fn need_poll() {
+pub(crate) fn need_poll(why: usize) {
+    if on() {
+        count(C_WHY + why);
+    }
     POLL.store(true, Ordering::Release);
 }
 

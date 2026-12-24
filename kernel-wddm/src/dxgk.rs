@@ -4853,8 +4853,12 @@ unsafe extern "system" fn hw_completion_poller(start_ctx: Pvoid) {
             // Work that no interrupt announces keeps the poll: a queue
             // entry that could not be dispatched, a lock that was held,
             // the paging channel.
-            let blocked = intr::take_poll()
-                || ctx.d3d_q_head.load(Ordering::Acquire) != ctx.d3d_q_tail.load(Ordering::Acquire);
+            let queued =
+                ctx.d3d_q_head.load(Ordering::Acquire) != ctx.d3d_q_tail.load(Ordering::Acquire);
+            if queued {
+                intr::count(intr::C_WHY + intr::WHY_QUEUE);
+            }
+            let blocked = intr::take_poll() || queued;
             if blocked {
                 intr::count(intr::C_POLLED);
                 core::hint::spin_loop();
@@ -4899,7 +4903,7 @@ unsafe fn scan_channel_fences(ptr: *mut WddmAdapterContext) -> bool {
 #[inline(never)]
 unsafe fn scan_channel_fences_ex(ptr: *mut WddmAdapterContext) -> (bool, bool) {
     let Some(_owner) = GspLockGuard::try_acquire(unsafe { &(*ptr).gsp_lock }) else {
-        intr::need_poll();
+        intr::need_poll(intr::WHY_SCAN_GUARD);
         return (false, false);
     };
     let manager = unsafe { (*ptr).hw_exec };
@@ -7348,7 +7352,7 @@ unsafe fn service_deferred_submissions_ex(
         // 141932e63..e74 shares this guard with ResetEngine. Acquire
         // before reading the consumer, release before reporting DMA.
         let Some(_dispatch) = (unsafe { ctx.dispatch_mutex.acquire() }) else {
-            intr::need_poll();
+            intr::need_poll(intr::WHY_DISPATCH);
             return true;
         };
         loop {
@@ -7695,10 +7699,10 @@ unsafe fn service_deferred_submissions_ex(
                         if live && is_paging_primary {
                             // Its completion is read from the channel,
                             // not announced.
-                            intr::need_poll();
+                            intr::need_poll(intr::WHY_PAGING);
                         }
                     } else {
-                        intr::need_poll();
+                        intr::need_poll(intr::WHY_RETIRE_GUARD);
                         lane_busy = true;
                         any_pending = true;
                     }
