@@ -4,6 +4,40 @@ Running engineering log for `nvdriver-windows` (latest status at the top). Updat
 
 ---
 
+## 2026-12-24 · 736 · Shared group trial: results on 20.0.16.2559; the firmware accepts mask 5400h, compute beside graphics is at stock's level, Steel Nomad and Speed Way rise
+
+Issue #153. Branch `perf/hw-queues`. 2559 = `a033a80` (signed `.sys` SHA-256 `BFC0BD0D...`, `C:\Temp\pkg_2559`); 2552 stays last good. Disposable VFIO Windows VM, guarded restart 6 (boot guard 0 -> 1, minidump count 5, unchanged, driver status OK). The hot install of 2559 after the refused attempts on 2558 did not take (fourth time). Everything below is one boot (13:08), no `Trial` value on disk, the mask set at run time.
+
+Mask 5400h = 400h (the node-3 channel of an address space sits on a context share with flags 0; the node-4 channel of the same address space joins that group on a share of its own with flags 1, channel flags 10h, compute-queue objects) + 1000h (sibling channels name a share) + 4000h (the siblings of a context get one share of their own with flags 1).
+
+- MEASURED (`C:\Temp\agentwork\a5p2\par_t5400`, `par_t0`, `par_t5400b`): the firmware accepts every allocation (group, three kinds of share, joined channel, its objects and bind); no `SibFail`, `GrObjErr`, `RootFail` or fault record. A compute-queue packet beside a busy direct queue of the same device, median ms:
+
+| | stock 621.47 | mask 0 | mask 5400h, run 1 | mask 5400h, run 2 |
+|---|---|---|---|---|
+| `par` compute 64 KiB | 0.174 | 2.149 | 0.110 | 0.089 |
+| `par` compute 16 MiB | 0.135 | 2.154 | 0.106 | 0.112 |
+| `par2` x8 | 2.903 | 9.180 | 2.895 | 2.889 |
+| `par2` x32 | 11.271 | 30.264 | 11.225 | 11.227 |
+| heavy packet during `par2` x8 / x32 | 5.49 / 6.23 | 3.07 / 3.37 | 5.47 / 6.24 | 5.56 / 6.24 |
+| `par` second direct queue 64 KiB | 2.116 | 2.228 | 2.226 | 2.263 |
+
+  As a share of stock (stock time over ours): `par` 1.20 to 1.96, `par2` 1.00, the heavy packet 0.98 to 1.02 (not starved; with mask 0 it was faster than stock's because the compute queue waited). The step criterion (0.9 of stock) is met in both runs. The two queues now overlap as on stock.
+- MEASURED, same boot, alternating mask 0 / 5400h, two pairs each (`a5p2\ab_h-sn.txt`, `ab_h-wk.txt`, `ab_h-cp.txt`, `ab_h-sbedx.txt`; Wukong read from the result screens in `C:\Temp\bench\a5p2-h-wk-*`); no fault record in any of the 16 runs, 67 C at most:
+
+| workload | mask 0 | mask 5400h | change | stock (other boots) |
+|---|---|---|---|---|
+| Steel Nomad | 12,826 and 12,838 | 13,149 and 13,313 | +3.1 % | 14,235 |
+| Speed Way DX12 (suite tag `sbedx`) | 44,279 and 44,166 | 49,188 and 49,190 | +11.2 % | 51,619 |
+| Cyberpunk | 70.58 and 70.48 fps | 70.09 and 71.62 fps | +0.5 %, inside the spread | 68.68 |
+| Wukong (1080p, cinematic) | 110 and 110 fps | 110 and 109 fps | none seen (whole fps) | 122 |
+
+  Board power under Speed Way rises from 526 / 528 W to 571 / 572 W (Steel Nomad 575 W both ways): with mask 0 the card idled part of the time in Speed Way. Against the stock numbers of earlier boots Steel Nomad goes from 0.90 to 0.93 and Speed Way from 0.86 to 0.95; Wukong, which submits nothing on node 4, does not move. So the missing overlap of the compute queue was part of the Steel Nomad and Speed Way deficit and none of Wukong's.
+- Not done: forced hangs on node 0 and node 3 with the mask, a long loop, the full sweep. Mask 5400h therefore stays a trial value and is not proposed as a default.
+- Open: after a refused shared-group attempt the image does not unload (four hot installs failed with the device in the failed-start state until a restart). INFERRED from reading `destroy_channel` / `release_objects`, not shown: a context whose channel build failed half-way stays owned, and its release returns early when a stop or free is refused, which keeps its storage and the image. Whether a boot with only accepted attempts unloads is not tested.
+- Masks 2000h, 8000h, 10000h, 20000h, 800h were diagnostic and are not needed for the accepted layout.
+
+---
+
 ## 2026-12-24 · 736 · Shared group trial: firmware replies on 2558; the joined channel gets channel flag 10h (trial build 20.0.16.2559, pre-flight)
 
 Issue #153. Branch `perf/hw-queues`. 2558 = `0c928ca` (`C:\Temp\pkg_2558`); 2552 stays last good. Disposable VFIO Windows VM, guarded restart 5 (boot guard 0 -> 1, minidump count 5, unchanged, driver status OK). The hot install of 2558 after the refused attempts on 2557 did not take (third time).
