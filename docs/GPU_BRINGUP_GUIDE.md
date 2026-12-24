@@ -91,3 +91,23 @@ Before filing a [Real-Silicon GPU Bring-up Report](../.github/ISSUE_TEMPLATE/gpu
 4. **Stock driver comparison:** Confirm whether the same GPU works cleanly under stock `nvlddmkm.sys` inside the exact same VM configuration.
 
 Update [HANDOFF.md](../HANDOFF.md) before each hardware/VM run so commit SHAs and hardware state are logged on disk before loading experimental driver code.
+
+---
+
+## 4. Fault Injection: a Forced GPU Hang (`Trial\Hang`)
+
+The first fault-injection case of the [hardening plan](../harden-plan.md). It makes one channel hang on purpose so that the timeout path (`DxgkDdiResetEngine`, `DxgkDdiResetFromTimeout`, `DxgkDdiRestartFromTimeout`) can be exercised without a defect. Use it in a disposable VM only.
+
+1. Arm the switch (elevated). The key is read once, at device start; a volatile key disappears at the next boot:
+
+   ```powershell
+   $k = [Microsoft.Win32.Registry]::LocalMachine.CreateSubKey('SYSTEM\CurrentControlSet\Services\nvdriver_wddm\Trial', $true, [Microsoft.Win32.RegistryOptions]::Volatile)
+   $k.SetValue('Hang', 1, [Microsoft.Win32.RegistryValueKind]::DWord); $k.Close()
+   pnputil /restart-device "<instance id of the adapter>"
+   ```
+
+2. Request a hang on an engine node: `python tools\force_hang.py <node>` sends `IOCTL_NV_ADMIN_FORCE_HANG` (`0x08DE00E4`, input `{ u32 node }`) to `\\.\NvAdminDevice`. The request is refused when `Trial\Hang` was not 1 at device start, for the paging node and for a node out of range.
+3. Start a workload on that node. The next submission of a channel of that node is written to its GPFIFO and USERD, but the doorbell is withheld, for that channel until it is destroyed: GP_PUT stays ahead of GP_GET and the fence never completes. The kernel log records `TrialHang` (node, channel, GP_PUT).
+4. Expected: after the Dxgkrnl timeout (about 2 s) the kernel log shows `RstEngine`, `RstTimeout` and `RstTmoRet 0`, the application that owned the channel gets `DXGI_ERROR_DEVICE_HUNG` (`0x887A0006`), there is no bugcheck and no minidump, and a Direct3D 12 application started afterwards works. Windows files a `LiveKernelEvent 141` report for each reset.
+
+Measured on 2026-12-23 (RTX 5090, KVM/VFIO guest, builds `20.0.16.2535` to `20.0.16.2537`): eleven forced hangs (nine on node 3, which Direct3D 12 uses, two on node 0) and four hangs of a CUDA context creation (before its fix), each recovered. Not observed on that guest: event 4101 in the System log (it holds no `Display` provider events at all).
