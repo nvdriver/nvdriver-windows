@@ -117,13 +117,19 @@ overheating. The driver can state it; it cannot protect against it.
 confirmations, not one. After the acknowledgements in the table, the tool asks again, on its own prompt:
 "Are you sure? This may damage your hardware." Only an explicit yes to that second prompt sends the request.
 
-- The second confirmation is required every time a value above 600 W is applied, including each step of a raise
-  and the request to apply it at start. It is never remembered.
-- The driver enforces it, not only the tool: a request above 600 W must carry both acknowledgements, and the
-  driver refuses it otherwise. A script or another tool cannot skip the second one by not asking.
+- The second confirmation is required every time a value above 600 W is applied, including each step of a
+  raise. It is never remembered.
+- **At start.** A power limit above 600 W is never applied at start, because nobody is there to confirm it.
+  "Apply at start" stores it, and at start the driver applies 600 W in its place (the other stored settings are
+  applied as stored). Going above 600 W in that session needs both confirmations again.
+- **What the driver enforces.** A request above 600 W must carry both acknowledgements as separate fields, and the
+  driver refuses it otherwise, so a tool cannot reach that range by leaving one out. The driver cannot verify
+  that a person was actually asked: an administrator's script that fills in both fields is taken as the
+  administrator's own decision. Tools in this repository must ask the two questions separately and must offer no
+  option that answers the second one in advance.
 - There is no switch that turns the second confirmation off.
 
-### 4.4 Stability run
+## 4.4 Stability run
 
 A built-in sequence the tool can start: a GPU load for a chosen time (minimum and default 10 min) with the
 watchdog active, recording peak temperatures, power, clock, fan speed, corrected and uncorrected error counts and
