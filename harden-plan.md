@@ -35,8 +35,10 @@ Goal: a user can boot Windows on bare metal and play on nvdriver without babysit
 ### Proposed matrix (2026-12-23)
 
 Seventeen titles are installed in the test VM; three free titles are added because the installed set has almost no
-Vulkan or OpenGL coverage. The API column is what the title is expected to use; the run records what it actually
-loads (`d3d11.dll`, `d3d12.dll`, `vulkan-1.dll`, `opengl32.dll`) and that is what counts.
+Vulkan or OpenGL coverage. The API column is what the title is expected to use. What counts is the API that
+presents the game's frames during the run, taken from PresentMon's present-runtime field for the game's process
+(or the game's own renderer log where it writes one). The graphics DLLs a process has loaded are recorded as
+supporting evidence only: a game can load several backends and draw with one.
 
 | # | Title | Expected API | Notes |
 |---:|---|---|---|
@@ -62,8 +64,9 @@ loads (`d3d11.dll`, `d3d12.dll`, `vulkan-1.dll`, `opengl32.dll`) and that is wha
 | 20 | SuperTuxKart (free, open source) | OpenGL | to install; blocked today by OpenGL framebuffer objects ([#159](https://github.com/nvdriver/nvdriver-windows/issues/159)) |
 
 Japanese Ramen Simulator and Order of the Sinking Star are installed and serve as replacements if a title above
-cannot be automated. With #130 and #159 open, three titles (4, 18, 20) and half of 19 cannot pass, so the exit
-gate of 18 of 20 needs both issues fixed first.
+cannot be automated. With #130 and #159 open, titles 4, 18 and 20 and the Vulkan half of 19 cannot pass.
+The exit gate therefore also requires **at least one passing title on each of D3D11, D3D12, Vulkan and OpenGL**:
+18 of 20 alone could be reached with OpenGL still broken.
 
 ## Stage 4: bare metal (needs a person at the machine)
 - First boot with a recovery path ready: stock package staged, boot guard armed, safe-mode instructions written down.
@@ -78,7 +81,7 @@ gate of 18 of 20 needs both issues fixed first.
 ## Exit gate ("stable for real gaming")
 - Zero bugchecks and zero unrecovered hangs across stages 1–3, and two consecutive trial weeks.
 - Every injected fault recovered; the 24-hour soak passes the drift rules of stage 2.
-- At least 18 of 20 matrix titles pass, with issues filed for the rest.
+- At least 18 of 20 matrix titles pass, including at least one on each of D3D11, D3D12, Vulkan and OpenGL, with issues filed for the rest.
 - Bare-metal checklist fully passed on a real monitor.
 - Known limits written in the README (DLSS, anti-cheat, anything still open).
 
