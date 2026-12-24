@@ -1,0 +1,34 @@
+#!/usr/bin/env python3
+"""vmtrace: host-side trace of the guest's GPU register (BAR) accesses through QEMU.
+The libvirt domain is $VM (default win10); the GPU is its first hostdev (alias hostdev0).
+
+  vmtrace arm       VM must be off. Makes QEMU trap every BAR access of the GPU (x-no-mmap), which
+                    is required for tracing and makes the GPU much slower. Not for benchmarks.
+  vmtrace disarm    VM must be off. Back to direct-mapped BARs (normal operation).
+  vmtrace on FILE   VM running and armed: start logging vfio_region_read/write to FILE
+  vmtrace off       stop logging
+  vmtrace status
+Lines look like: vfio_region_write  (0000:01:00.0:region0+0x110040, 0x1, 4)
+"""
+import subprocess, sys, os, xml.etree.ElementTree as ET
+V = ["virsh", "-c", "qemu:///system"]; D = os.environ.get("VM", "win10"); NS = "http://libvirt.org/schemas/domain/qemu/1.0"
+ET.register_namespace("qemu", NS)
+def sh(*a): return subprocess.run(a, check=True, text=True, capture_output=True).stdout
+def hmp(c): return sh(*V, "qemu-monitor-command", D, "--hmp", c)
+def armed(root): return root.find(f"{{{NS}}}override") is not None
+c = sys.argv[1] if len(sys.argv) > 1 else "status"
+if c in ("arm", "disarm"):
+    if sh(*V, "domstate", D).strip() != "shut off": sys.exit("shut the VM down first")
+    root = ET.fromstring(sh(*V, "dumpxml", D, "--inactive"))
+    for o in root.findall(f"{{{NS}}}override"): root.remove(o)
+    if c == "arm":
+        o = ET.SubElement(root, f"{{{NS}}}override"); d = ET.SubElement(o, f"{{{NS}}}device", {"alias": "hostdev0"})
+        f = ET.SubElement(d, f"{{{NS}}}frontend"); ET.SubElement(f, f"{{{NS}}}property", {"name": "x-no-mmap", "type": "bool", "value": "true"})
+    p = f"/tmp/vmtrace-{os.getpid()}.xml"; open(p, "w").write(ET.tostring(root, encoding="unicode")); sh(*V, "define", p); os.unlink(p)
+    print(c + "ed")
+elif c == "on":
+    print(hmp("logfile " + sys.argv[2]), hmp("trace-event vfio_region_write on"), hmp("trace-event vfio_region_read on"))
+elif c == "off":
+    print(hmp("trace-event vfio_region_write off"), hmp("trace-event vfio_region_read off"))
+else:
+    print("armed in definition:", armed(ET.fromstring(sh(*V, "dumpxml", D, "--inactive"))), "| VM", sh(*V, "domstate", D).strip())

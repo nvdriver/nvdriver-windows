@@ -1,0 +1,48 @@
+#!/bin/bash
+# bar0trap on|off|status
+#   Runtime switch for trapping ONLY BAR0 (registers) of the passed-through GPU in the running VM
+#   (libvirt domain $VM, default win10; the GPU must be the domain's first hostdev, alias hostdev0),
+#   so QEMU's vfio_region_read/write trace events see every register access while BAR1/BAR3 stay direct-mapped.
+#   "vmtrace arm" traps all BARs and makes both drivers fail to bring up a display; this does not.
+#   Method: gdb attaches to QEMU for a moment and disables/enables the mmap sub-region of BAR0
+#   (memory_region_set_enabled on VFIOPCIDevice.bars[0].region.mmaps[i].mem) under the big QEMU lock.
+#   Needs sudo and QEMU debug symbols: the qemu-system-x86-dbgsym package matching the running build, unpacked
+#   with dpkg-deb -x into ~/qemu-dbgsym/x, or the directory named by QEMU_DBGSYM (a debuginfod server may not
+#   carry the distribution's build).
+#   Use with: vmtrace on FILE / vmtrace off  (the trace-event switches).   Never during a published benchmark.
+set -euo pipefail
+mode=${1:-status}
+pid=$(pgrep -f "qemu-system-x86_64.*guest=${VM:-win10}" | head -1) || { echo "VM ${VM:-win10} is not running"; exit 1; }
+en=1; [ "$mode" = on ] && en=0
+cmds=$(mktemp)
+cat > "$cmds" <<G
+set pagination off
+set confirm off
+set debuginfod enabled off
+thread 1
+python
+import gdb
+dev = gdb.parse_and_eval('(VFIOPCIDevice *) object_resolve_path("/machine/peripheral/hostdev0", 0)')
+reg = dev['bars'][0]['region']
+n = int(reg['nr_mmaps'])
+print("BAR0 size 0x%x, mmap sub-regions: %d" % (int(reg['size']), n))
+for i in range(n):
+    m = reg['mmaps'][i]
+    print("  mmap[%d] offset 0x%x size 0x%x enabled %d" % (i, int(m['offset']), int(m['size']), int(m['mem']['enabled'])))
+mode = "$mode"
+if mode in ("on", "off"):
+    held = int(gdb.parse_and_eval('(int) bql_locked()'))
+    if not held:
+        gdb.execute('call (void) bql_lock_impl("bar0trap", 0)')
+    for i in range(n):
+        gdb.execute('call (void) memory_region_set_enabled(&((VFIOPCIDevice *) object_resolve_path("/machine/peripheral/hostdev0", 0))->bars[0].region.mmaps[%d].mem, $en)' % i)
+    if not held:
+        gdb.execute('call (void) bql_unlock()')
+    for i in range(n):
+        print("  mmap[%d] enabled now %d" % (i, int(reg['mmaps'][i]['mem']['enabled'])))
+end
+detach
+quit
+G
+sudo gdb -q -batch -iex "set debug-file-directory ${QEMU_DBGSYM:-$HOME/qemu-dbgsym/x}/usr/lib/debug:/usr/lib/debug" -p "$pid" -x "$cmds" 2>&1 | grep -v -E "^\[New LWP|^\[Thread debugging|^Using host libthread|^warning: .*debuginfo|^Downloading|^$" | tail -20
+rm -f "$cmds"
