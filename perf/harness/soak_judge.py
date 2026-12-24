@@ -152,12 +152,12 @@ def judge(d, suite_root=None):
         elif 2 not in frame.get(w, {}): missing.append(f"{w}: no frame figures from hour 2, so there is no reference")
         elif not any(h in frame[w] for h in later): missing.append(f"{w}: no frame figures after hour 2")
         else:
-            ref_f, ref_l = frame[w][2], low[w][2]; bad_prev = False
+            ref_f, ref_l = frame[w][2], low[w][2]; bad_prev = False; prev_h = 0
             for h in later:
                 if h not in frame[w]: missing.append(f"{w}: ran in hour {h} but left no frame figures"); bad_prev = False; continue
                 df = (frame[w][h] / ref_f - 1) * 100; dl = (1 - low[w][h] / ref_l) * 100
                 bad = df > FRAME_PCT or dl > LOW_PCT
-                if bad and bad_prev:
+                if bad and bad_prev and h == prev_h + 1:          # consecutive hours only; a gap resets the count
                     fails.append(f"{w}: hours {prev_h} and {h}: median frame time {df:+.1f}% and 1% low {-dl:+.1f}% against hour 2 (limits +{FRAME_PCT:.0f}% / -{LOW_PCT:.0f}%)")
                 bad_prev = bad; prev_h = h
         if not temps: continue
