@@ -26,6 +26,7 @@ Goal: a user can boot Windows on bare metal and play on nvdriver without babysit
   - Fail if, against the reference window: median frame time is more than 3% higher or the 1% low more than 5% lower in any two consecutive hours; VRAM in use at an idle point is more than 64 MiB higher; the driver's kernel pool use at an idle point is more than 1 MiB higher and still rising over the last three hours; process or system handle counts at an idle point are more than 100 higher and still rising; steady-state GPU temperature under the same workload is more than 3 °C higher.
   - Any driver, display or application error in the event log is a failure regardless of the numbers.
 - Thermal guard stays on: back off at 83 °C, kill at 87 °C.
+- Tools: `perf/harness/soak.ps1` runs the loop and records the figures; `perf/harness/soak_judge.py` applies the rules above and prints PASS or FAIL with each reason. The judge's own limits are in its header: Wukong's frame time is not judged (the game writes no result file), and "kernel pool use" is the system's nonpaged pool, not a per-driver figure.
 
 ## Stage 3: game matrix (VM)
 - 20 titles across DX11, DX12, Vulkan and OpenGL, ray tracing on where offered.
