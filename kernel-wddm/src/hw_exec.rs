@@ -274,6 +274,12 @@ pub const EXP_ONE_MAIN_KICK: u32 = 4;
 /// when its pages are mapped: set it before the device starts.
 pub const EXP_STOCK_CACHE: u32 = 8;
 
+/// Group timeslices of 140e33f20 for channels created while the bit is set:
+/// 4000 on a compute group (this bit), 125 on a graphics group (the next).
+/// Same effect as `Trial\Timeslice` bits 0 and 1.
+pub const EXP_TIMESLICE_COMPUTE: u32 = 0x10;
+pub const EXP_TIMESLICE_GRAPHICS: u32 = 0x20;
+
 #[inline]
 pub fn exp(bit: u32) -> bool {
     EXP.load(Ordering::Relaxed) & bit != 0
@@ -2910,7 +2916,9 @@ impl HwExecManager {
         let enabled = provisioned && Self::enable_group(gsp, bar0, chan_h, tsg_h, node_ordinal);
         // Measurement switch of build 2531, see `rmapi::trial_timeslice`.
         if enabled {
-            let switch = TIMESLICE_TRIAL.load(Ordering::Relaxed);
+            let switch = TIMESLICE_TRIAL.load(Ordering::Relaxed)
+                | u32::from(exp(EXP_TIMESLICE_COMPUTE))
+                | (u32::from(exp(EXP_TIMESLICE_GRAPHICS)) << 1);
             if let Some(us) = nv_win_core::rmapi::trial_timeslice(node_ordinal, switch) {
                 let mut value = us.to_le_bytes();
                 let client = gsp.static_info.internal_client;

@@ -4,6 +4,32 @@ Running engineering log for `nvdriver-windows` (latest status at the top). Updat
 
 ---
 
+## 2026-12-24 · 736 · Interrupt completion fails on Speed Way and Cyberpunk; queue usage and probe ranking do not name the Steel Nomad cause; live clock for `nvidia-smi` (trial build 20.0.16.2549, pre-flight)
+
+Issue #153, #154. Branch `perf/intr-completion`, on `db525e2` (2548, signed `.sys` SHA-256 `73551E3F6C62FF60FCCC4FA41F692E5566900AF36B7C369B0167413B2BC1B4BF`). Last good: 20.0.16.2542.
+
+- MEASURED on 2548, one boot, Steel Nomad rotating four sides, two runs each (`C:\Temp\agentwork\a5\ab_r5.txt`), no fault record, 574-575 W on every side:
+  - polling (mode 0): 12,798 / 12,813; kernel time of the completion thread per run 113 to 115 s;
+  - interrupt, paging waits (mode 3): 12,633 / 12,674; thread 3.3 to 3.7 s; wake latency of the thread after the deferred call 15 us on average, after a submission 20 us;
+  - the same at thread priority 16 (mode 0Bh): 12,681 / 12,632;
+  - the same with a 200 us poll before each wait (mode 1403h): 12,702 / 12,735; thread 17.7 to 18.4 s.
+  No interrupt mode reaches polling on Steel Nomad (0.6 to 1.3 % below).
+- MEASURED on 2548, same boot, one quick run per title (`a5\qusage_m0.txt`, `a5\qusage_m1403.txt`, `a5\ab_r6.txt`): polling against interrupt mode 1403h: Cyberpunk 70.64 against 45.11 fps; Speed Way 44,034 against 14,347; Steel Nomad 12,551 in mode 1403h. Speed Way again per mode: 43,835 polling, 14,373 mode 3, 14,394 mode 1403h, 14,364 mode 1; under 90 % utilisation in every interrupt mode. No fault record, no reset. Completions found only after the 2 ms timeout: about 3,000 per Speed Way run against about 100 per Steel Nomad run. `par.py` in modes 0, 3 and 1403h: a small submission alone on the direct, compute and copy queue returns in 0.085 / 0.10 / 0.064 ms, 0.143 / 0.136 / 0.127 ms and 0.123 / 0.118 / 0.111 ms, so every node's completion is announced; what stalls in Speed Way is not found. The interrupt path stays behind `Trial\IntrCompletion`, off by default.
+- MEASURED, submissions per node during one run on 2548, polling (`b0c\chan.py -v` every 10 to 15 s, `a5\chanuse.py`):
+
+  | title | ratio to stock (published) | node 3 (direct) | node 4 (compute) | node 2 |
+  |---|---|---|---|---|
+  | Cyberpunk | 1.03 | 2 channels, 71,239 | 1 channel, 14,613 | 9,527 |
+  | Wukong | 0.89 | 4 channels, 1,007,226 | 2 channels, 0 | 705 |
+  | Steel Nomad | 0.89 | 2 channels, about 57,000 | 1 channel, about 6,000 | under 10 |
+  | Speed Way | 0.86 | 2 channels, 113,233 | 1 channel, 32,348 | 8 |
+
+  The title at parity submits on the compute node, and Wukong, 11 % behind, never does. A compute queue beside the direct queue does not separate the slow titles from the fast one.
+- MEASURED, the stock probe set replayed on 2548, polling (`a5\probes2548`, ranking `a5\probes2548_rank.txt`, 249 metrics against `stockwork\baselines`): every probe under sustained load is between 0.98 and 1.06 of stock (fill, blend, depth, MSAA, geometry, texture, memory, compute, copies, the 64 KiB tile walk, chains on one, two and three queues). Below 0.9: a compute packet beside graphics packets (`par` 0.06 to 0.08, `par2` 0.32 to 0.37: the known serialisation), and the probes that run at 0 to 2 % utilisation (`cbprobe`, `cbts`, `upgpu` reads, 0.07 to 0.7), which measure the performance state at low load, as the baseline manifest says. Reported utilisation under Steel Nomad: stock median 100 %, mean 99.2; 2548 97 to 98 %. Idle draw in P8: 11.5 to 13.5 W against 2.5 W on stock.
+- `[D]` 621.47 (`a5\rea_g2.md`): the compute node is on the same engine type as the direct node (type 1). With hardware scheduling on the 3D engine, stock's default, the node builder skips role 16h (`14194febd..fed7`), so roles 16h and 18h do not exist and every queue of the graphics engine is a hardware queue on node 0; the queues of one context take that context's client and channel group (`14198bee3..bf49`). INFERRED, not read: the overlap measured on stock is two channels of one group on different subcontexts. Needs a live stock boot: the create-context and create-queue arguments for the direct and the compute queue of one device.
+- Build `2549` on top of `2548`: (1) `nvidia-smi` clocks: `UMDRIVERPRIVATE` `+A8h/+ACh/+B0h` are read from `2080_1037h` when the record is built, as the serializer `14194e550` does for the current value (factor 100 for all three domains); the rows `+B4h..+D7h` are unchanged. (2) Experiment bits 10h and 20h of `Trial\Exp` issue the group timeslices of `140e33f20` (4000 compute, 125 graphics) for channels created while set. (3) Counters: late completions by node and the real length of the waits that ended late. No change without a `Trial` value except (1).
+- Next: guarded install and boot of `2549`; `nvidia-smi` clock under load; Steel Nomad with bits 10h and 30h; Speed Way in mode 3 for the late counters.
+
 ## 2026-12-24 · 736 · Interrupt completion measured on Steel Nomad: no spin, 1.8 % slower; live clock is above stock's; wake-latency probes (trial build 20.0.16.2548, pre-flight)
 
 Issue #153. Branch `perf/intr-completion`, on `14d7a5b` (2547, signed `.sys` SHA-256 `64983DE23C489D21D76FF3E6308A1FC923C5DD13C1D58FCF005D634D6B98EF01`). Last good: 20.0.16.2542.

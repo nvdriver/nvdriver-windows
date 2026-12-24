@@ -3577,6 +3577,39 @@ unsafe fn query_segments(ctx: &WddmAdapterContext, q: &mut DxgkArgQueryAdapterIn
     }
 }
 
+/// Live output frequencies in kHz (graphics, memory, video) from the firmware's
+/// `2080_1037h` (1788h bytes: input `+14h` = 1, output `+20h`, `+24h`, `+28h`).
+/// `None` when there is no firmware session, no memory, or the control fails.
+///
+/// # Safety
+/// IRQL: `PASSIVE_LEVEL`. `ctx` is the started adapter's device context.
+unsafe fn live_clocks_khz(ctx: *mut WddmAdapterContext) -> Option<(u32, u32, u32)> {
+    const CLK_1037_SIZE: usize = 0x1788;
+    let ctx = unsafe { &mut *ctx };
+    if ctx.gsp_session.is_null() || unsafe { crate::nt::KeGetCurrentIrql() } != 0 {
+        return None;
+    }
+    let vp = unsafe { ExAllocatePool2(POOL_FLAG_NON_PAGED, CLK_1037_SIZE, NVWIN_POOL_TAG) };
+    if vp.is_null() {
+        return None;
+    }
+    let vslice = unsafe { core::slice::from_raw_parts_mut(vp.cast::<u8>(), CLK_1037_SIZE) };
+    vslice.fill(0);
+    vslice[0x14..0x18].copy_from_slice(&1u32.to_le_bytes());
+    let status = {
+        let _gsp_guard = GspLockGuard::acquire(&ctx.gsp_lock);
+        let gsp = unsafe { &mut *ctx.gsp_session };
+        gsp.forward_rm_control_live(&mut ctx.bar0_map, 0x2080_1037, vslice)
+            .unwrap_or_else(|status| status)
+    };
+    let rd =
+        |o: usize| u32::from_le_bytes([vslice[o], vslice[o + 1], vslice[o + 2], vslice[o + 3]]);
+    let out = (status == nv_win_abi::NvStatus::OK && rd(0x20) != 0)
+        .then(|| (rd(0x20), rd(0x24), rd(0x28)));
+    unsafe { ExFreePoolWithTag(vp, NVWIN_POOL_TAG) };
+    out
+}
+
 unsafe extern "system" fn dxgk_ddi_query_adapter_info(
     miniport_device_context: Pvoid,
     query: *mut DxgkArgQueryAdapterInfo,
@@ -3626,6 +3659,23 @@ unsafe extern "system" fn dxgk_ddi_query_adapter_info(
                         }
                         if out.len() >= 0xccb4 && ctx.adapter_luid != 0 {
                             out[0xccac..0xccb4].copy_from_slice(&ctx.adapter_luid.to_le_bytes());
+                        }
+                        if out.len() == UMDRIVERPRIVATE_SIZE_621
+                            && ctx.adapter.lifecycle == nv_win_core::gpu::AdapterLifecycle::Started
+                        {
+                            // 621.47 serializer `14194e550`: the current clock of each public
+                            // domain (`+A8h` graphics, `+ACh` memory, `+B0h` video, kHz) is read
+                            // from RM (`2080_1037h`) when the record is built, and scaled by the
+                            // domain's factor, which is 100 for all three here. The rows behind
+                            // them (`+B4h..+D7h`) are left as they are. A failed read keeps the
+                            // per-family values.
+                            if let Some((gr, mem, video)) =
+                                unsafe { live_clocks_khz(miniport_device_context.cast()) }
+                            {
+                                out[0x00a8..0x00ac].copy_from_slice(&gr.to_le_bytes());
+                                out[0x00ac..0x00b0].copy_from_slice(&mem.to_le_bytes());
+                                out[0x00b0..0x00b4].copy_from_slice(&video.to_le_bytes());
+                            }
                         }
                         if out.len() == UMDRIVERPRIVATE_SIZE_621 {
                             let fields = {
@@ -4851,6 +4901,7 @@ unsafe extern "system" fn hw_completion_poller(start_ctx: Pvoid) {
         if timed_out && fences_advanced {
             intr::count(intr::C_LATE);
         }
+        intr::late_nodes(timed_out && fences_advanced);
         timed_out = false;
         let periodic_retire = cur_us.saturating_sub(last_retire_us) >= 1_000;
         let run_retire = fences_advanced || periodic_retire;
@@ -5000,6 +5051,7 @@ unsafe fn scan_channel_fences_ex(ptr: *mut WddmAdapterContext) -> (bool, bool) {
                         .is_ok()
                     {
                         any_advanced = true;
+                        intr::advanced_on(ch.node_ordinal);
                         ch.pending_since_us.store(now_us, Ordering::Release);
                         ch.hung_logged.store(0, Ordering::Release);
                         if done == sub {

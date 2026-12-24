@@ -56,7 +56,7 @@ static FIRED: AtomicU32 = AtomicU32::new(0);
 static POLL: AtomicBool = AtomicBool::new(false);
 
 /// Diagnostic counters, read by `IOCTL_NV_ADMIN_TRIAL`.
-pub(crate) const COUNTERS: usize = 24;
+pub(crate) const COUNTERS: usize = 34;
 pub(crate) static COUNT: [AtomicU32; COUNTERS] = [const { AtomicU32::new(0) }; COUNTERS];
 /// Interrupts taken with a pending enabled non-stall vector.
 pub(crate) const C_ISR: usize = 0;
@@ -102,6 +102,36 @@ pub(crate) const C_LAT_DPC: usize = 16;
 pub(crate) const C_LAT_SUBMIT: usize = 19;
 /// Waits that the poll window (mode bits 8..15) made unnecessary.
 pub(crate) const C_SPIN_HIT: usize = 22;
+/// Late completions (`C_LATE`) by the node of each channel whose fence the
+/// pass after the timeout found advanced: eight counters, nodes 0..7.
+pub(crate) const C_LATE_NODE: usize = 24;
+/// Time the waits that ended late really took, 100 ns units: sum, largest.
+pub(crate) const C_LATE_WAIT: usize = 32;
+static ADVANCED_NODES: AtomicU32 = AtomicU32::new(0);
+static WAIT_TICKS: AtomicU32 = AtomicU32::new(0);
+
+/// The fence scan saw a channel of `node` advance in this pass.
+pub(crate) fn advanced_on(node: u32) {
+    ADVANCED_NODES.fetch_or(1 << (node & 7), Ordering::Relaxed);
+}
+
+/// End of a fence scan: the nodes that advanced are charged as late when
+/// the pass followed a timeout.
+pub(crate) fn late_nodes(late: bool) {
+    let nodes = ADVANCED_NODES.swap(0, Ordering::Relaxed);
+    if !late {
+        return;
+    }
+    for node in 0..8 {
+        if nodes & (1 << node) != 0 {
+            count(C_LATE_NODE + node);
+        }
+    }
+    let waited = WAIT_TICKS.load(Ordering::Relaxed);
+    COUNT[C_LATE_WAIT].fetch_add(waited, Ordering::Relaxed);
+    COUNT[C_LATE_WAIT + 1].fetch_max(waited, Ordering::Relaxed);
+}
+
 static ASKED_DPC: AtomicU64 = AtomicU64::new(0);
 static ASKED_SUBMIT: AtomicU64 = AtomicU64::new(0);
 
@@ -321,9 +351,12 @@ pub(crate) fn take_poll() -> bool {
 /// PASSIVE_LEVEL, after `init_event`.
 pub(crate) unsafe fn wait(timeout_100ns: i64) -> bool {
     let timeout = -timeout_100ns;
+    let start = ticks();
     // Executive, KernelMode, not alertable.
     let status = unsafe { KeWaitForSingleObject(WAKE.0.get().cast(), 0, 0, 0, &timeout) };
     let woken = status == 0;
+    let waited = ticks().saturating_sub(start).min(u64::from(u32::MAX)) as u32;
+    WAIT_TICKS.store(waited, Ordering::Relaxed);
     count(if woken { C_WOKEN } else { C_TIMEOUT });
     woken
 }
