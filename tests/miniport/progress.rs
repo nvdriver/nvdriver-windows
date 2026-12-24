@@ -107,3 +107,103 @@ fn adapter_indices_use_one_queued_lock_and_restore_irql() {
         nt::ExFreePoolWithTag(m.cast(), nt::NVWIN_POOL_TAG);
     }
 }
+
+/// A routed inline list (621.47 140e5ea49..140e5ecd9) writes to the
+/// channel of every subcontext it names. Each of them must have ring space
+/// and a retired completion record before any entry is published.
+#[test]
+fn routed_inline_list_waits_for_a_busy_sibling() {
+    use super::{HwExecManager, Readiness};
+    use crate::dma::{DmaAllocation, DEFAULT_DMA_MAX_PHYS};
+    use crate::nt;
+    use core::sync::atomic::Ordering;
+    use nv_win_core::wddm_state::{gp_completion_offset, INLINE_ROUTES};
+
+    let m = unsafe { HwExecManager::alloc_uninit() };
+    assert!(!m.is_null());
+    let hw = unsafe { &mut *m };
+    let dma = |bytes| unsafe { DmaAllocation::alloc_coherent(bytes, DEFAULT_DMA_MAX_PHYS) };
+    let fence = 7u32;
+    {
+        let ch = &mut hw.channels[0];
+        ch.ready = true;
+        ch.rm_client = 1;
+        ch.chan_handle = 2;
+        ch.work_submit_token = 3;
+        ch.num_siblings = 2;
+        ch.fence_pb_va = 0x1_0000_0000;
+        ch.gpfifo_dma = dma(0x1000);
+        ch.userd_dma = dma(0x1000);
+        ch.fence_pb_dma = dma(0x10000);
+        ch.sem_dma = dma(0x1000);
+        let sem = ch.sem_dma.as_mut().unwrap().as_mut_ptr() as u64;
+        ch.sem_cpu_va.store(sem, Ordering::Release);
+        for (s, sib) in ch.siblings.iter_mut().take(2).enumerate() {
+            sib.ready = true;
+            sib.chan_handle = 0x10 + s as u32;
+            sib.work_submit_token = 0x20 + s as u32;
+            sib.fence_pb_va = 0x2_0000_0000 + ((s as u64) << 20);
+            sib.gpfifo_dma = dma(0x8000);
+            sib.userd_dma = dma(0x1000);
+            sib.fence_pb_dma = dma(0x10000);
+            sib.sem_dma = dma(0x1000);
+            let sem = sib.sem_dma.as_mut().unwrap().as_mut_ptr() as u64;
+            sib.sem_cpu_va.store(sem, Ordering::Release);
+        }
+    }
+    let check = |hw: &HwExecManager, routes: Option<&[u8; INLINE_ROUTES]>, entries: usize| unsafe {
+        hw.group_readiness(0, fence, 0, entries, false, &[], routes)
+    };
+    // One entry for the channel and nine for subcontext 0.
+    let mut long = [0u8; INLINE_ROUTES];
+    long[0] = 1;
+    long[1] = 9;
+    assert_eq!(check(hw, Some(&long), 10), Readiness::Ready);
+
+    // Subcontext 0 still owns the completion record this fence would
+    // reuse: fence 5 is assigned and its semaphore has only reached 3.
+    let slot = gp_completion_offset(fence) + 36;
+    {
+        let sib = &mut hw.channels[0].siblings[0];
+        let pb = sib.fence_pb_dma.as_mut().unwrap().as_mut_ptr();
+        unsafe { pb.add(slot).cast::<u32>().write_volatile(5) };
+        let sem = sib.sem_dma.as_mut().unwrap().as_mut_ptr();
+        unsafe { sem.cast::<u32>().write_volatile(3) };
+    }
+    assert_eq!(check(hw, Some(&long), 10), Readiness::Busy);
+    // Without the routes the same list is seen as the channel's alone.
+    assert_eq!(check(hw, None, 10), Readiness::Ready);
+    // A list that does not write to the busy subcontext is not held back.
+    let mut other = [0u8; INLINE_ROUTES];
+    other[0] = 1;
+    other[2] = 3;
+    assert_eq!(check(hw, Some(&other), 4), Readiness::Ready);
+    // The record retires when the semaphore reaches the assigned fence.
+    {
+        let sem = hw.channels[0].siblings[0].sem_dma.as_mut().unwrap();
+        unsafe { sem.as_mut_ptr().cast::<u32>().write_volatile(5) };
+    }
+    assert_eq!(check(hw, Some(&long), 10), Readiness::Ready);
+
+    // No ring space left on subcontext 1: PUT is one entry behind GET.
+    {
+        let sib = &mut hw.channels[0].siblings[1];
+        sib.gp_put = 0x7ff;
+        let pb = sib.fence_pb_dma.as_mut().unwrap().as_mut_ptr();
+        unsafe { pb.add(0x40).cast::<u32>().write_volatile(0x800) };
+    }
+    assert_eq!(check(hw, Some(&other), 4), Readiness::Busy);
+    assert_eq!(check(hw, Some(&long), 10), Readiness::Ready);
+
+    // A subcontext whose channel was never constructed cannot take work:
+    // the submission is refused whole, before any entry is published.
+    let mut absent = [0u8; INLINE_ROUTES];
+    absent[0] = 1;
+    absent[6] = 1;
+    assert_eq!(check(hw, Some(&absent), 2), Readiness::Rejected);
+
+    unsafe {
+        core::ptr::drop_in_place(m);
+        nt::ExFreePoolWithTag(m.cast(), nt::NVWIN_POOL_TAG);
+    }
+}

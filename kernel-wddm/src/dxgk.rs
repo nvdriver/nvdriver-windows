@@ -309,6 +309,71 @@ impl DxgkInterface {
     }
 }
 
+/// Decode the inline GPFIFO list of a submission without a resident
+/// array into `out`. A compute context's 0x354 list also holds the entries
+/// of its subcontext table at +0x178 (621.47 140e62a61..140e62b9b), and
+/// 140e5ea49..140e5ecd9 sends pair s to subcontext channel s: `groups` then
+/// describes the routes, and stays empty for every other list. `None`
+/// refuses the submission: a part of a list must never be published.
+#[inline(never)]
+fn decode_inline_list(
+    pdata: &[u8],
+    off: usize,
+    primary: u32,
+    out: &mut [u64; nv_win_core::wddm_state::INLINE_GP_CAPACITY],
+    groups: &mut nv_win_core::wddm_state::InlineGroups,
+    (ch, node_ord, fence_id): (u32, u32, u32),
+) -> Option<usize> {
+    use nv_win_core::wddm_state::{decode_inline_gp, decode_inline_routes, InlineList};
+    let list = if off == 0x354 {
+        nv_win_core::wddm_state::inline_gp_list(pdata)
+    } else {
+        InlineList::Plain(0)
+    };
+    match list {
+        InlineList::Routed(_) => {
+            *groups = decode_inline_routes(pdata, out)?;
+            trace_routed_peak(groups, ch, fence_id);
+            Some(groups.total())
+        }
+        InlineList::Oversize(total) => {
+            // Stock admits this list (8 * total below the private size
+            // less 0x590). We cannot stage it.
+            klog::record(
+                b"SubBig",
+                u64::from(ch),
+                (u64::from(node_ord) << 32) | u64::from(fence_id),
+                u64::from(total),
+                pdata.len() as u64,
+            );
+            None
+        }
+        InlineList::Plain(_) => Some(decode_inline_gp(
+            &pdata[off..],
+            (off == 0x354).then_some(primary),
+            out,
+        )),
+    }
+}
+
+/// Trace each new largest routed inline list: the most entries for one
+/// subcontext, then the most in total.
+#[inline(never)]
+fn trace_routed_peak(groups: &nv_win_core::wddm_state::InlineGroups, ch: u32, fence_id: u32) {
+    static PEAK: AtomicU32 = AtomicU32::new(0);
+    let (own, most) = groups.peaks();
+    let key = (u32::from(most) << 8) | groups.total() as u32;
+    if PEAK.fetch_max(key, Ordering::Relaxed) < key {
+        klog::record(
+            b"SubRoute",
+            u64::from(ch),
+            u64::from(fence_id),
+            u64::from(most),
+            (u64::from(own) << 32) | groups.total() as u64,
+        );
+    }
+}
+
 /// Adapter dispatch FIFO. A preemption uses only its tag, ticket and
 /// four argument words. Submissions own decoded spans until dispatch.
 #[repr(C)]
@@ -322,7 +387,8 @@ pub struct PendingD3dSub {
     pub sequence: u32,
     pub lane: u8,
     pub indexed: bool,
-    /// The inline list holds entries for the subcontext channels.
+    /// The inline list holds entries for the subcontext channels,
+    /// grouped by `routes`.
     pub subctx: bool,
     pub ch: u32,
     pub node_ord: u32,
@@ -337,6 +403,9 @@ pub struct PendingD3dSub {
     pub sub_counts: [u32; GP_CHANNELS],
     pub sub_offsets: [u32; GP_CHANNELS],
     pub pre_gp: [u64; paging::DESCRIPTORS],
+    /// Entries of `pre_gp` per destination when `subctx` is set: the
+    /// context's channel, then the channel of each subcontext table pair.
+    pub routes: [u8; nv_win_core::wddm_state::INLINE_ROUTES],
 }
 
 /// Per-adapter kernel context allocated in NonPagedPool during `DxgkDdiAddDevice`.
@@ -6305,8 +6374,10 @@ unsafe extern "system" fn dxgk_ddi_submit_command(
         && entry.is_some()
         && unsafe {
             let hw = &*hw;
-            hw.find_channel(ch)
-                .is_some_and(|id| !hw.group_ready(id, fence_id, 0, 1, false, &[]))
+            hw.find_channel(ch).is_some_and(|id| {
+                hw.legacy_readiness(id, fence_id, &[entry.unwrap_or(0)])
+                    != crate::hw_exec::Readiness::Ready
+            })
         };
     let ticket;
     {
@@ -6480,6 +6551,7 @@ unsafe extern "system" fn dxgk_ddi_submit_command_virtual(
     let mut d3d_sub_offsets = [0u32; GP_CHANNELS];
     let mut d3d_has_extra = false;
     let mut inline_subctx = false;
+    let mut inline_groups = nv_win_core::wddm_state::InlineGroups::default();
     let umd_priv_sz = if arg.dma_buffer_umd_private_data_size != 0 {
         arg.dma_buffer_umd_private_data_size
             .min(arg.dma_buffer_private_data_size)
@@ -6516,20 +6588,18 @@ unsafe extern "system" fn dxgk_ddi_submit_command_virtual(
             // inline GPFIFO entries at off == 0x354 are ONLY used when gp_va (pdata[0x20]) == 0,
             // and bounded by h18 (pdata[0x18]) so stale tail bytes are never read.
             if (off == 0x30 || (off == 0x354 && h20_hdr == 0)) && off + 8 <= pdata.len() {
-                // 621.47 140e62a61..140e62b9b: a compute context's list also
-                // holds the entries of its subcontext table at +0x178.
-                let count = if off == 0x354 {
-                    let total = nv_win_core::wddm_state::inline_gp_count(pdata);
-                    inline_subctx = total > h18_hdr;
-                    Some(total.max(h18_hdr))
-                } else {
-                    None
-                };
-                gp_count = nv_win_core::wddm_state::decode_inline_gp(
-                    &pdata[off..],
-                    count,
+                let Some(n) = decode_inline_list(
+                    pdata,
+                    off,
+                    h18_hdr,
                     &mut gp_entries,
-                );
+                    &mut inline_groups,
+                    (ch, node_ord, fence_id),
+                ) else {
+                    return NtStatus::INVALID_PARAMETER.raw();
+                };
+                gp_count = n;
+                inline_subctx = inline_groups.total() != 0;
             }
             if gp_count == 0 && off >= 0x28 {
                 // NVDA private data fields (nvlddmkm.sys 0x140e3c6a0 + 0x140e59173..0x140e595a0):
@@ -6771,6 +6841,9 @@ unsafe extern "system" fn dxgk_ddi_submit_command_virtual(
             slot.lane = lane as u8;
             slot.indexed = indexed;
             slot.subctx = inline_subctx;
+            if inline_subctx {
+                inline_groups.expand(&mut slot.routes);
+            }
             slot.original_device = original_device;
             slot.ch = ch;
             slot.node_ord = node_ord;
@@ -7243,18 +7316,51 @@ unsafe fn service_deferred_submissions_ex(
                             // group_readiness distinguishes transient ring/channel
                             // backpressure (Busy) from permanent per-submission
                             // defects (Rejected) before any PUT.
-                            match unsafe {
-                                hw.group_readiness(
-                                    ch_idx,
-                                    item.fence_id,
-                                    item.gp_count,
-                                    inline.len(),
-                                    item.indexed,
-                                    counts,
-                                )
-                            } {
+                            // An inline list for the subcontext channels is
+                            // checked per channel it will be written to.
+                            // Stock honours the table only for a context with
+                            // per-subcontext channels (621.47 140e62a64). A
+                            // channel without them keeps the whole list.
+                            let tabled = item.subctx && !item.indexed;
+                            let routes = (tabled && hw.channels[ch_idx].has_subcontexts())
+                                .then_some(&item.routes);
+                            if tabled && routes.is_none() {
+                                static SEEN: AtomicU32 = AtomicU32::new(0);
+                                if SEEN.fetch_add(1, Ordering::Relaxed) < 8 {
+                                    klog::record(
+                                        b"SubNoSib",
+                                        u64::from(item.ch),
+                                        (u64::from(item.node_ord) << 32) | u64::from(item.fence_id),
+                                        inline.len() as u64,
+                                        u64::from(item.routes[0]),
+                                    );
+                                }
+                            }
+                            let state = unsafe {
+                                if item.legacy {
+                                    hw.legacy_readiness(ch_idx, item.fence_id, inline)
+                                } else {
+                                    hw.group_readiness(
+                                        ch_idx,
+                                        item.fence_id,
+                                        item.gp_count,
+                                        inline.len(),
+                                        item.indexed,
+                                        counts,
+                                        routes,
+                                    )
+                                }
+                            };
+                            match state {
                                 crate::hw_exec::Readiness::Busy => break,
                                 crate::hw_exec::Readiness::Rejected => {
+                                    klog::record(
+                                        b"SubRej",
+                                        u64::from(item.ch),
+                                        (u64::from(item.node_ord) << 32) | u64::from(item.fence_id),
+                                        inline.len() as u64,
+                                        u64::from(routes.is_some()),
+                                    );
                                     let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
                                     if let Some(record) = ctx.tracking[i].record(item.ticket) {
                                         record.reject_builder();
@@ -7302,7 +7408,7 @@ unsafe fn service_deferred_submissions_ex(
                                         &item.sub_offsets,
                                         inline,
                                         item.indexed,
-                                        item.subctx,
+                                        routes,
                                         item.sequence,
                                         item.lane as usize,
                                         item.fence_id,

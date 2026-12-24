@@ -38,6 +38,7 @@ use nv_win_core::wddm_state::{
     gr_page_entry, gr_vram_page_entry, kernel_channel_flags, split_gp_prefix, user_channel_flags,
     GpRoute, GpSync, GrBacking, GrBufferSpec, GrObjects, GrPartners, GrPromotion, GrRole,
     CTRL_INTERNAL_GR_CTXSW_ZCULL_BIND, GP_CHANNELS, GP_LANES, GP_PRODUCER, GR_GLOBAL_COUNT,
+    INLINE_ROUTES,
 };
 use private::Span;
 
@@ -575,6 +576,14 @@ pub struct HwChannel {
     pub siblings: [SiblingChannel; GR0_SIBLING_COUNT],
 }
 
+impl HwChannel {
+    /// The channel has per-subcontext sibling channels, so the entries of
+    /// a subcontext table go to them.
+    pub fn has_subcontexts(&self) -> bool {
+        self.node_ordinal == 0 && self.num_siblings > 0
+    }
+}
+
 /// Adapter-wide NonPagedPool manager for live Blackwell VASpaces and hardware channels.
 pub struct HwExecManager {
     pub indices: indices::Indices,
@@ -613,6 +622,35 @@ fn fill_invalid_pdes_4k(dma: &mut DmaAllocation, dual: bool) {
         i += 1;
     }
     let _ = dual;
+}
+
+/// Entries a submission writes to sibling `index`, before its fence.
+/// A routed inline list names its own count per sibling; otherwise the
+/// indexed producer takes the prefix and the others their table count.
+fn sibling_work(
+    index: usize,
+    pre: usize,
+    indexed: bool,
+    counts: &[u32],
+    routes: Option<&[u8; INLINE_ROUTES]>,
+) -> u32 {
+    if let Some(routes) = routes {
+        routes.get(index + 1).copied().map_or(0, u32::from)
+    } else if indexed && index == GP_PRODUCER {
+        pre as u32
+    } else {
+        counts.get(index + 1).copied().unwrap_or_default()
+    }
+}
+
+/// Split a routed inline list into the channel's own entries and the
+/// siblings' entries. Without routes the whole list is the channel's.
+fn inline_split<'a>(
+    entries: &'a [u64],
+    routes: Option<&[u8; INLINE_ROUTES]>,
+) -> (&'a [u64], &'a [u64]) {
+    let own = routes.map_or(entries.len(), |r| usize::from(r[0]).min(entries.len()));
+    entries.split_at(own)
 }
 
 /// Outcome of checking an ordinary channel group before staging/issuing.
@@ -2333,14 +2371,24 @@ impl HwExecManager {
         } else {
             None
         };
-        let ch_idx = (0..MAX_HW_CHANNELS).find(|&i| {
+        let Some(ch_idx) = (0..MAX_HW_CHANNELS).find(|&i| {
             !self.channels[i].in_use
                 && va.private[i].is_none()
                 && !self
                     .vaspaces
                     .iter()
                     .any(|v| v.paging_backing.slot() == Some(i))
-        })?;
+        }) else {
+            // Every channel slot is taken: the context gets no channel.
+            klog::record(
+                b"HwChFull",
+                u64::from(context_handle),
+                u64::from(node_ordinal),
+                self.channels.iter().filter(|c| c.in_use).count() as u64,
+                va.private.iter().filter(|p| p.is_some()).count() as u64,
+            );
+            return None;
+        };
 
         let instance_dma = unsafe { DmaAllocation::alloc_coherent(0x1000, DEFAULT_DMA_MAX_PHYS)? };
         let userd_dma = unsafe { DmaAllocation::alloc_coherent(0x1000, DEFAULT_DMA_MAX_PHYS)? };
@@ -2479,11 +2527,13 @@ impl HwExecManager {
         );
         let st_ch = res_ch.status().0;
         let class_output = u32::from_le_bytes(self.rpc_buf[0x8c..0x90].try_into().unwrap());
+        // The top byte of `c` is the number of channel slots in use.
+        let in_use = self.channels.iter().filter(|c| c.in_use).count() as u64;
         klog::record(
             b"HwCh",
             u64::from(context_handle),
             u64::from(chan_h),
-            u64::from(class_output),
+            (in_use << 24) | u64::from(class_output & 0x00ff_ffff),
             u64::from(st_ch),
         );
         let ch = &mut self.channels[ch_idx];
@@ -2878,6 +2928,16 @@ impl HwExecManager {
         engine_ordinal: u32,
         fast_spin_us: u64,
     ) -> bool {
+        // The legacy path carries at most one entry and no subcontext
+        // table: its channel follows from the pushbuffer ring it lies in.
+        // The first entry of a channel fixes the ring of subcontext 0.
+        if let &[entry] = entries {
+            let ch = &mut self.channels[ch_idx];
+            if entry != 0 && ch.has_subcontexts() && ch.pb0_ring_base == 0 {
+                ch.pb0_ring_base = entry & 0x0000_00ff_ffe0_0000;
+            }
+        }
+        let routes = self.ring_routes(ch_idx, entries);
         unsafe {
             self.submit_async_ex(
                 bar0,
@@ -2886,11 +2946,41 @@ impl HwExecManager {
                 fence_id,
                 engine_ordinal,
                 fast_spin_us,
-                true,
+                routes.as_ref(),
             )
         }
     }
 
+    /// Route of a single GR0 entry by its 4 MiB subcontext pushbuffer ring
+    /// (subcontext 0 ring is 2 MiB-aligned, e.g. 0x2_0060_0000, followed by
+    /// 4 MiB-strided rings). `None` keeps the list on the channel itself:
+    /// more than one entry, no sibling channels, no ring base yet, the ring
+    /// of subcontext 0, or a sibling that was never constructed. Callers
+    /// pass the result to `group_readiness` before submitting.
+    pub fn ring_routes(&self, ch_idx: usize, entries: &[u64]) -> Option<[u8; INLINE_ROUTES]> {
+        let ch = &self.channels[ch_idx];
+        let &[entry] = entries else {
+            return None;
+        };
+        if entry == 0 || !ch.has_subcontexts() || ch.pb0_ring_base == 0 {
+            return None;
+        }
+        let va = entry & 0x0000_00ff_ffff_fffc;
+        let slot = (va.wrapping_sub(ch.pb0_ring_base) >> 22) as usize;
+        let num_sibs = (ch.num_siblings as usize).min(GP_PRODUCER);
+        if slot == 0 || slot > num_sibs || !ch.siblings[slot - 1].ready {
+            return None;
+        }
+        let mut routes = [0u8; INLINE_ROUTES];
+        routes[slot] = 1;
+        Some(routes)
+    }
+
+    /// Submits `entries` and the completion fence. With `routes`, the list
+    /// is grouped by destination (`wddm_state::decode_inline_routes`): the
+    /// first `routes[0]` entries go to the channel itself and the next
+    /// `routes[s + 1]` to sibling `s`, every one of them. The caller has
+    /// checked each written sibling with `group_readiness`.
     #[inline(never)]
     pub unsafe fn submit_async_ex(
         &mut self,
@@ -2900,36 +2990,12 @@ impl HwExecManager {
         fence_id: u32,
         engine_ordinal: u32,
         fast_spin_us: u64,
-        allow_subctx: bool,
+        routes: Option<&[u8; INLINE_ROUTES]>,
     ) -> bool {
         if self.channels[ch_idx].primary_bound() {
             return false;
         }
-        // Group GR0 entries by their 4 MiB subcontext pushbuffer ring (relative to subctx 0 ring base)
-        // so wrapped/split multi-segment entries stay ordered on their own subcontext channel while
-        // distinct subcontext rings (PB0..PB7) execute concurrently on sibling TSG channels.
-        let use_subctx = allow_subctx
-            && self.channels[ch_idx].node_ordinal == 0
-            && self.channels[ch_idx].num_siblings > 0
-            && !entries.is_empty();
-        if use_subctx && self.channels[ch_idx].pb0_ring_base == 0 {
-            // Subcontext 0 PB ring is 2 MiB-aligned (e.g. 0x2_0060_0000), followed by 4 MiB-strided
-            // subcontexts 0..7 (0x2_0060_0000, 0x2_00a0_0000, ..., 0x2_0220_0000).
-            let mut min_base = u64::MAX;
-            for &e in entries {
-                if e != 0 {
-                    let va = e & 0x0000_00ff_ffe0_0000;
-                    if va < min_base {
-                        min_base = va;
-                    }
-                }
-            }
-            if min_base != u64::MAX {
-                self.channels[ch_idx].pb0_ring_base = min_base;
-            }
-        }
-        let ring_base = self.channels[ch_idx].pb0_ring_base;
-        let num_sibs = (self.channels[ch_idx].num_siblings as usize).min(GP_PRODUCER);
+        let (own, routed) = inline_split(entries, routes);
         self.channels[ch_idx]
             .last_gp_count
             .store(entries.len() as u32, Ordering::Release);
@@ -2959,18 +3025,8 @@ impl HwExecManager {
             };
             let gp_ptr = gpfifo.as_mut_ptr().cast::<u64>();
             let mut put = ch.gp_put;
-            for &e in entries {
-                if e == 0 {
-                    continue;
-                }
-                let is_primary = if use_subctx && ring_base != 0 {
-                    let va = e & 0x0000_00ff_ffff_fffc;
-                    let slot = (va.wrapping_sub(ring_base) >> 22) as usize;
-                    slot == 0 || slot > num_sibs
-                } else {
-                    true
-                };
-                if is_primary {
+            for &e in own {
+                if e != 0 {
                     unsafe { ptr::write_volatile(gp_ptr.add((put & GPFIFO_MASK) as usize), e) };
                     put = (put + 1) & GPFIFO_MASK;
                 }
@@ -3011,40 +3067,29 @@ impl HwExecManager {
             }
         }
 
-        // 2. Enqueue sibling subcontext entries (slot 1..=num_sibs) onto their dedicated TSG sibling channels.
-        if use_subctx && ring_base != 0 {
-            let mut s = 0usize;
-            while s < num_sibs {
-                if self.channels[ch_idx].siblings[s].ready {
-                    let mut bucket = [0u64; 8];
-                    let mut bcnt = 0usize;
-                    for &e in entries {
-                        if e == 0 {
-                            continue;
-                        }
-                        let va = e & 0x0000_00ff_ffff_fffc;
-                        let slot = (va.wrapping_sub(ring_base) >> 22) as usize;
-                        if slot == s + 1 && bcnt < bucket.len() {
-                            bucket[bcnt] = e;
-                            bcnt += 1;
-                        }
-                    }
-                    if bcnt > 0 {
-                        self.channels[ch_idx].siblings[s].arm_fence(fence_id);
-                        unsafe {
-                            self.ring_sibling_slice(
-                                bar0,
-                                ch_idx,
-                                s,
-                                &bucket[..bcnt],
-                                fence_id,
-                                None,
-                                0,
-                            );
-                        }
-                    }
+        // 2. Enqueue every sibling's entries on its own TSG channel.
+        if let Some(routes) = routes {
+            let mut rest = routed;
+            for (s, &n) in routes[1..].iter().enumerate() {
+                let (part, tail) = rest.split_at(usize::from(n).min(rest.len()));
+                rest = tail;
+                if part.is_empty() {
+                    continue;
                 }
-                s += 1;
+                if !self.channels[ch_idx].siblings[s].ready {
+                    // group_readiness rejects this before any entry is
+                    // published; leave a trace if a caller skipped it.
+                    klog::record(
+                        b"SubLost",
+                        u64::from(self.channels[ch_idx].chan_handle),
+                        u64::from(fence_id),
+                        s as u64,
+                        part.len() as u64,
+                    );
+                    continue;
+                }
+                self.channels[ch_idx].siblings[s].arm_fence(fence_id);
+                unsafe { self.ring_sibling_slice(bar0, ch_idx, s, part, fence_id, None, 0) };
             }
         }
 
@@ -3374,6 +3419,7 @@ impl HwExecManager {
         pre: usize,
         indexed: bool,
         counts: &[u32],
+        routes: Option<&[u8; INLINE_ROUTES]>,
     ) -> Readiness {
         let ch = &self.channels[id];
         if ch.primary_bound() || counts.len() > GP_CHANNELS {
@@ -3411,11 +3457,7 @@ impl HwExecManager {
             return main_state;
         }
         for (i, sib) in ch.siblings.iter().enumerate() {
-            let n = if indexed && i == GP_PRODUCER {
-                pre as u32
-            } else {
-                counts.get(i + 1).copied().unwrap_or_default()
-            };
+            let n = sibling_work(i, pre, indexed, counts, routes);
             if n == 0 && !(indexed && i == GP_PRODUCER) {
                 continue;
             }
@@ -3446,6 +3488,14 @@ impl HwExecManager {
         Readiness::Ready
     }
 
+    /// Readiness of a legacy submission, including the sibling channel
+    /// that the pushbuffer ring of its entry selects.
+    #[inline(never)]
+    pub unsafe fn legacy_readiness(&self, id: usize, fence_id: u32, entries: &[u64]) -> Readiness {
+        let routes = self.ring_routes(id, entries);
+        unsafe { self.group_readiness(id, fence_id, 0, entries.len(), false, &[], routes.as_ref()) }
+    }
+
     pub unsafe fn group_ready(
         &self,
         id: usize,
@@ -3456,7 +3506,7 @@ impl HwExecManager {
         counts: &[u32],
     ) -> bool {
         matches!(
-            unsafe { self.group_readiness(id, fence_id, main, pre, indexed, counts) },
+            unsafe { self.group_readiness(id, fence_id, main, pre, indexed, counts, None) },
             Readiness::Ready
         )
     }
@@ -3543,7 +3593,7 @@ impl HwExecManager {
         sub_offsets: &[u32; GP_CHANNELS],
         pre_gp: &[u64],
         indexed: bool,
-        inline_subctx: bool,
+        routes: Option<&[u8; INLINE_ROUTES]>,
         sequence: u32,
         lane: usize,
         fence_id: u32,
@@ -3714,8 +3764,9 @@ impl HwExecManager {
             {
                 return Some(true);
             }
-            // A compute list with a subcontext table (621.47 140e62a61..140e62b9b)
-            // goes to the sibling channels; every other inline list stays whole.
+            // A compute list with a subcontext table goes to the sibling
+            // channels by table position (621.47 140e5ea49..140e5ecd9);
+            // every other inline list stays whole.
             unsafe {
                 self.submit_async_ex(
                     bar0,
@@ -3724,7 +3775,7 @@ impl HwExecManager {
                     fence_id,
                     engine_ordinal,
                     0,
-                    inline_subctx && !indexed,
+                    routes.filter(|_| !indexed),
                 )
             }
         };
