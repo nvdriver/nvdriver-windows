@@ -72,13 +72,18 @@ pub const IOCTL_NV_ADMIN_FORCE_NO_ROOT: u32 = 0x08DE_00EC;
 pub const IOCTL_NV_ADMIN_CHANNELS: u32 = 0x08DE_00E8;
 
 /// Experiment switch and diagnostic counters. Request: empty, or
-/// `{ u32 mask }` to replace the experiment mask, which is refused unless
+/// `{ u32 mask }` or `{ u32 mask, u32 interrupt_mode }` to replace the
+/// experiment mask (and the completion mode), which is refused unless
 /// the experimenter created `Trial\Exp` before the device started. Reply:
-/// `{ u32 mask, u32 admitted, u32 counters[16], { u32 site, u32 count }[32] }`
-/// (`hw_exec::TRIAL_COUNT`, `hw_exec::FLUSH_SITE_*`).
+/// `{ u32 mask, u32 admitted, u32 counters[16], { u32 site, u32 count }[32],
+/// u32 interrupt_mode, u32 interrupt_counters[8] }`
+/// (`hw_exec::TRIAL_COUNT`, `hw_exec::FLUSH_SITE_*`, `dxgk::intr`).
 pub const IOCTL_NV_ADMIN_TRIAL: u32 = 0x08DE_00DC;
-const TRIAL_REPLY_BYTES: usize =
-    4 * (2 + crate::hw_exec::TRIAL_COUNTERS + 2 * crate::hw_exec::FLUSH_SITES);
+const TRIAL_REPLY_BYTES: usize = 4
+    * (2 + crate::hw_exec::TRIAL_COUNTERS
+        + 2 * crate::hw_exec::FLUSH_SITES
+        + 1
+        + crate::dxgk::intr::COUNTERS);
 
 fn handle_trial(buf: &mut [u8], in_len: usize) -> Result<usize, NtStatus> {
     use crate::hw_exec as hw;
@@ -92,6 +97,15 @@ fn handle_trial(buf: &mut [u8], in_len: usize) -> Result<usize, NtStatus> {
         }
         hw::EXP.store(mask, Ordering::Release);
         klog::record(b"TrialExp", u64::from(mask), 1, 0, 0xa);
+        // Optional second word: completion by interrupt on or off.
+        if let Some(mode) = buf
+            .get(4..in_len)
+            .and_then(|b| b.first_chunk::<4>())
+            .map(|w| u32::from_le_bytes(*w))
+        {
+            crate::dxgk::intr::MODE.store(mode, Ordering::Release);
+            klog::record(b"TrialIntr", u64::from(mode), 1, 0, 0xa);
+        }
     }
     if buf.len() < TRIAL_REPLY_BYTES {
         return Err(NtStatus::BUFFER_TOO_SMALL);
@@ -103,7 +117,9 @@ fn handle_trial(buf: &mut [u8], in_len: usize) -> Result<usize, NtStatus> {
     let words = [&hw::EXP, &hw::EXP_ADMITTED]
         .into_iter()
         .chain(hw::TRIAL_COUNT.iter())
-        .chain(sites);
+        .chain(sites)
+        .chain([&crate::dxgk::intr::MODE])
+        .chain(crate::dxgk::intr::COUNT.iter());
     for (dst, word) in buf.chunks_exact_mut(4).zip(words) {
         dst.copy_from_slice(&word.load(Ordering::Relaxed).to_le_bytes());
     }

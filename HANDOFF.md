@@ -4,6 +4,20 @@ Running engineering log for `nvdriver-windows` (latest status at the top). Updat
 
 ---
 
+## 2026-12-24 · 736 · Completion by interrupt behind `Trial\IntrCompletion` (trial build 20.0.16.2545, pre-flight)
+
+Issue #153. Branch `perf/intr-completion`, on `612babe` (2544). Starting build and last good: 20.0.16.2542.
+
+- MEASURED on 2544, one boot, Steel Nomad alternating experiment mask 0 and 7 (submission without the cache-invalidate token wait, without the translation invalidate, one main kick), three runs each way (`C:\Temp\agentwork\a5\ab_all.txt`): mask 0 12,944 / 12,828 / 12,870, mask 7 12,849 / 12,863 / 12,800. No fault record, no reset. The difference of the means (0.3 %) is smaller than the spread of either side, so the submission flushes are not the cause of the gap. The submission flush is the source of the translation invalidates of the trace (call site `flush_for_submit_gb202` in `submit_d3d_async`, about 9,300 a run); the mask bit for the kick did not change the kick count.
+- 2545 changes no behaviour unless the experimenter creates `Trial\IntrCompletion` (bit 0) or sets the mode through `IOCTL_NV_ADMIN_TRIAL` (second request word, admitted only when `Trial\Exp` existed at start). New `kernel-wddm/src/dxgk/intr.rs`:
+  - READ, 621.47 (disassembly, static, with the BAR0 trace of 2026-12-24 for the values): the interrupt tree of the VF block at `B80000h` (`LEAF` `+1000h`, `LEAF_EN_SET` `+1200h`, `LEAF_EN_CLEAR` `+1400h`, `TOP` `+1600h`, `TOP_EN_SET` `+1608h`, `TOP_EN_CLEAR` `+1610h`); start `140137990` clears all leaf enables and sets one bit per vector; the non-stall service `140172480` / `140171e40` reads `TOP`, takes `LEAF(0) & LEAF_EN_SET(0)`, writes the pending bits back before notifying; the re-arm `140137870` writes `TOP_EN_CLEAR` then `TOP_EN_SET` with the subtree mask. Stock's `LEAF_EN_SET(0)` reads `0000FFFFh`. The `0x800000NN` start-up writes are stall vector routes (`1403381d0` -> `140580070`) and are not needed for non-stall vectors.
+  - With the switch on, the completion thread enables leaf 0 (`0000FFFFh`) and top bit 0 once the adapter is published; the interrupt routine acknowledges the pending vectors, re-arms and asks for the deferred call; the deferred call sets an event; the thread waits on that event instead of spinning. The submission and preemption routines set the same event when they return. The thread still polls while a queue entry could not be dispatched, a lock was held, or the paging channel has work (its completion is read from the channel, not announced). A wait ends after 2 ms with work outstanding (20 ms idle); a timeout re-writes the enables and counts a completion found afterwards (`late`).
+  - Not as stock: stock notifies Dxgkrnl from the interrupt routine with node and engine (hardware queues); here the thread still reads the semaphores and reports fences. Stall subtrees stay disabled.
+- [V] offline: validate_all 6/6, 309 miniport tests.
+- Plan: guarded hot install; restart with `Trial\Exp` = 8 (cache attribute as stock derives it) and Steel Nomad mask 8 against 15; restart with `Trial\Exp` = 0 and Steel Nomad with the interrupt mode off and on in turn, counters per run; then the quick suite, forced hangs, sweep. A reset, a fault record or a lost completion stops the series.
+
+---
+
 ## 2026-12-24 · 736 · Steel Nomad gap: experiment switches and counters (trial builds 20.0.16.2543 and 2544, pre-flight)
 
 Issue #153 and the BAR0 trace comparison of 2026-12-24 (stock 621.47 against 2542 during one Steel Nomad run). Branch `perf/intr-completion` from `217175f`. Starting build: 20.0.16.2542, signed `.sys` SHA-256 `6354283EF4E8C58A90244CFD097C81D5A6E7FE6E73D7046F13A67CD4E4F9C07D`, last good `C:\Temp\pkg_2542`.

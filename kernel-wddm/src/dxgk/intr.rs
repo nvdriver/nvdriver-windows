@@ -1,0 +1,204 @@
+//! Non-stall interrupt service for completion (issue #153), behind
+//! `Trial\IntrCompletion` until proven.
+//!
+//! Registers, 621.47 (read, static): the CPU interrupt tree of the VF block
+//! at `B80000h`. `LEAF(i)` `+1000h+4i` (write 1 to clear, 1403384d0 /
+//! 140338630), `LEAF_EN_SET(i)` `+1200h+4i` (1403385f0), `LEAF_EN_CLEAR(i)`
+//! `+1400h+4i` (1403385b0), `TOP` `+1600h` (140338560), `TOP_EN_SET`
+//! `+1608h` (1403386c0), `TOP_EN_CLEAR` `+1610h` (140338670). Subtree 0
+//! (top bit 0, leaves 0 and 1) carries the non-stall vectors.
+//!
+//! Stock's cycle for that subtree (1400f1280 -> 140172480 -> 140171e40, then
+//! 140138470 -> 140137870; measured in the BAR0 trace of 2026-12-24): read
+//! `TOP`; pending = `LEAF(0) & LEAF_EN_SET(0)`; write the pending bits back
+//! to `LEAF(0)` before any notification; notify; then `TOP_EN_CLEAR` and
+//! `TOP_EN_SET` with the subtree mask as the last writes of the routine.
+//! Stock's start (140137990) clears every leaf enable and sets one bit per
+//! vector of the table; its measured `LEAF_EN_SET(0)` is `0000FFFFh` and
+//! `LEAF_EN_SET(1)` is 0.
+//!
+//! Not as stock: stock clears one vector per write and calls the Dxgkrnl
+//! notification from the interrupt routine with a node and an engine (its
+//! hardware queues). This driver reports a fence per submission, so the
+//! interrupt wakes the completion thread, which reads the channel
+//! semaphores as before. Stall subtrees and leaves 2..15 stay disabled:
+//! nothing here services them.
+use crate::nt::{KEvent, KeInitializeEvent, KeSetEvent, KeWaitForSingleObject};
+use crate::pci::RawBar0;
+use core::cell::UnsafeCell;
+use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use nv_win_core::gpu::MmioAccess;
+
+const LEAF: u32 = 0x00b8_1000;
+const LEAF_EN_SET: u32 = 0x00b8_1200;
+const LEAF_EN_CLEAR: u32 = 0x00b8_1400;
+const TOP: u32 = 0x00b8_1600;
+const TOP_EN_SET: u32 = 0x00b8_1608;
+const TOP_EN_CLEAR: u32 = 0x00b8_1610;
+/// 14001bb20 (interrupt object slot +1F0h): the tree has 10h leaves on this chip.
+const LEAVES: u32 = 16;
+/// Stock's measured enable of leaf 0: non-stall vectors 0..15.
+const NONSTALL_VECTORS: u32 = 0x0000_ffff;
+const NONSTALL_SUBTREE: u32 = 1;
+
+/// `Trial\IntrCompletion` at device start. Bit 0: the completion thread
+/// waits for the interrupt instead of polling.
+pub(crate) static MODE: AtomicU32 = AtomicU32::new(0);
+static LIVE: AtomicBool = AtomicBool::new(false);
+static FIRED: AtomicU32 = AtomicU32::new(0);
+static POLL: AtomicBool = AtomicBool::new(false);
+
+/// Diagnostic counters, read by `IOCTL_NV_ADMIN_TRIAL`.
+pub(crate) const COUNTERS: usize = 8;
+pub(crate) static COUNT: [AtomicU32; COUNTERS] = [const { AtomicU32::new(0) }; COUNTERS];
+/// Interrupts taken with a pending enabled non-stall vector.
+pub(crate) const C_ISR: usize = 0;
+/// Deferred calls that woke the thread.
+pub(crate) const C_DPC: usize = 1;
+/// Waits of the thread that ended with the event.
+pub(crate) const C_WOKEN: usize = 2;
+/// Waits that ended with the timeout.
+pub(crate) const C_TIMEOUT: usize = 3;
+/// Timeouts after which a fence was found complete: a completion that no
+/// interrupt announced in time.
+pub(crate) const C_LATE: usize = 4;
+/// Enables found cleared and written again.
+pub(crate) const C_REENABLE: usize = 5;
+/// Passes that polled instead of waiting.
+pub(crate) const C_POLLED: usize = 6;
+/// Interrupts whose top bit was set with no enabled vector pending.
+pub(crate) const C_EMPTY: usize = 7;
+
+#[inline]
+pub(crate) fn count(i: usize) {
+    COUNT[i].fetch_add(1, Ordering::Relaxed);
+}
+
+struct Wake(UnsafeCell<KEvent>);
+// SAFETY: a dispatcher object; the kernel serializes its users.
+unsafe impl Sync for Wake {}
+static WAKE: Wake = Wake(UnsafeCell::new(KEvent::zeroed()));
+static WAKE_READY: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn on() -> bool {
+    MODE.load(Ordering::Relaxed) & 1 != 0
+}
+
+/// # Safety
+/// PASSIVE_LEVEL, once per start, before `enable`.
+pub(crate) unsafe fn init_event() {
+    if !WAKE_READY.load(Ordering::Acquire) {
+        // SynchronizationEvent, not signalled.
+        unsafe { KeInitializeEvent(WAKE.0.get(), 1, 0) };
+        WAKE_READY.store(true, Ordering::Release);
+    }
+}
+
+/// Start of the tree as 140137990 orders it, for the non-stall subtree
+/// only. IRQL <= DISPATCH_LEVEL.
+pub(crate) fn enable(mut bar: RawBar0) {
+    for i in 0..LEAVES {
+        bar.write32(LEAF_EN_CLEAR + 4 * i, u32::MAX);
+    }
+    bar.write32(LEAF_EN_SET, NONSTALL_VECTORS);
+    LIVE.store(true, Ordering::Release);
+    bar.write32(TOP_EN_SET, NONSTALL_SUBTREE);
+}
+
+/// Any IRQL. The interrupt routine may still run once after this.
+pub(crate) fn disable(mut bar: RawBar0) {
+    if LIVE.swap(false, Ordering::AcqRel) {
+        bar.write32(TOP_EN_CLEAR, NONSTALL_SUBTREE);
+        bar.write32(LEAF_EN_CLEAR, u32::MAX);
+    }
+}
+
+/// The interrupt routine's part. DIRQL: registers and atomics only.
+/// Returns whether a deferred call is wanted.
+pub(crate) fn service(mut bar: RawBar0) -> bool {
+    if !LIVE.load(Ordering::Acquire) {
+        return false;
+    }
+    let top = bar.read32(TOP);
+    if top == u32::MAX || top & NONSTALL_SUBTREE == 0 {
+        return false;
+    }
+    let pending = bar.read32(LEAF) & bar.read32(LEAF_EN_SET);
+    if pending != 0 {
+        bar.write32(LEAF, pending);
+        count(C_ISR);
+        FIRED.store(1, Ordering::Release);
+    } else {
+        count(C_EMPTY);
+    }
+    bar.write32(TOP_EN_CLEAR, NONSTALL_SUBTREE);
+    bar.write32(TOP_EN_SET, NONSTALL_SUBTREE);
+    pending != 0
+}
+
+/// The deferred call's part. DISPATCH_LEVEL.
+pub(crate) fn deferred() {
+    if FIRED.swap(0, Ordering::AcqRel) != 0 {
+        count(C_DPC);
+        wake();
+    }
+}
+
+/// IRQL <= DISPATCH_LEVEL.
+pub(crate) fn wake() {
+    if WAKE_READY.load(Ordering::Acquire) {
+        // SAFETY: initialized, resident, never freed.
+        unsafe { KeSetEvent(WAKE.0.get(), 0, 0) };
+    }
+}
+
+/// Wakes the completion thread when a submission routine returns, after
+/// its queue and fence updates are visible.
+pub(crate) struct WakeAtExit;
+impl Drop for WakeAtExit {
+    fn drop(&mut self) {
+        if on() {
+            wake();
+        }
+    }
+}
+
+/// A pass could not look at everything it had to (a lock was held, or work
+/// that no interrupt announces is outstanding): poll once more.
+pub(crate) fn need_poll() {
+    POLL.store(true, Ordering::Release);
+}
+
+pub(crate) fn take_poll() -> bool {
+    POLL.swap(false, Ordering::AcqRel)
+}
+
+/// Waits for the interrupt or a new submission. Returns whether the event
+/// ended the wait.
+///
+/// # Safety
+/// PASSIVE_LEVEL, after `init_event`.
+pub(crate) unsafe fn wait(timeout_100ns: i64) -> bool {
+    let timeout = -timeout_100ns;
+    // Executive, KernelMode, not alertable.
+    let status = unsafe { KeWaitForSingleObject(WAKE.0.get().cast(), 0, 0, 0, &timeout) };
+    let woken = status == 0;
+    count(if woken { C_WOKEN } else { C_TIMEOUT });
+    woken
+}
+
+/// After a timeout with work outstanding: the enables as `enable` left
+/// them, and one more edge if something is pending. PASSIVE_LEVEL.
+pub(crate) fn rearm(mut bar: RawBar0) {
+    if !LIVE.load(Ordering::Acquire) {
+        return;
+    }
+    if bar.read32(LEAF_EN_SET) & NONSTALL_VECTORS != NONSTALL_VECTORS
+        || bar.read32(TOP_EN_SET) & NONSTALL_SUBTREE == 0
+    {
+        count(C_REENABLE);
+        bar.write32(LEAF_EN_SET, NONSTALL_VECTORS);
+    }
+    bar.write32(TOP_EN_CLEAR, NONSTALL_SUBTREE);
+    bar.write32(TOP_EN_SET, NONSTALL_SUBTREE);
+}
