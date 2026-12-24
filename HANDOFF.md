@@ -4,6 +4,19 @@ Running engineering log for `nvdriver-windows` (latest status at the top). Updat
 
 ---
 
+## 2026-12-23 · 736 · Timeout reset waits for the GSP owner; forced-hang switch (trial build 20.0.16.2535, pre-flight)
+
+Issues #151 (reset refusal becomes bugcheck 0x116) and #150 (compute process's node 0 channel never runs). Branch `fix/reset-and-compute-channel` from `origin/perf/close-gap-2` `5c004e1`.
+
+- [D] READ, 621.47: `DxgkDdiResetFromTimeout` `1418948c0` -> `1418b0820` -> reset core `140e67b10`. The core takes the adapter `KMUTEX` at adapter+`0x122B8` through `140e5ed90`, which is `KeWaitForSingleObject(mutex, 0, 0, 0, NULL)`: no timeout, no try. It releases it with `KeReleaseMutex` in `140e5dd20` on the way out. The only failure status of the core is `C000000D` when no reset mode can be selected (`140e68386`). `DxgkDdiResetEngine` `1418945b0` -> `1418b0790` -> engine reset `140e7c0d0` takes the same mutex the same way (`140e7c23e`), runs the synchronized callback (`140e7c475`), and for a hung context calls `140e7b900`, which issues RM control `906F0102` (`NV906F_CTRL_CMD_RESET_CHANNEL`, 16 parameter bytes: engine id, subdevice instance) through `1418d2bc0` and retries it in 5 ms steps. A device already in reset mode 4 answers `C00002B6` (`140e7c17d`).
+- nvdriver until 2534: both DDIs took the GSP owner with a try-lock and returned `C0000001` when it was held (`RstTmoWhy 2`), which Dxgkrnl turns into bugcheck 0x116. Three of three compute hangs on 2026-12-23 ended that way.
+- Build `2535` (trial, diagnostic part marked): `GspLockGuard::acquire_passive` waits for the owner in 1 ms sleeps in `DxgkDdiResetEngine` and `DxgkDdiResetFromTimeout`. The lock word now holds the source line of the owner, and a wait of 100 ms or more is logged (`GspWait` owner line, ms; `GspWaitOk` ms), so the path that held the lock during the three bugchecks can be named. Not yet known: which path that is, and whether it ever releases.
+- Fault injection (hardening stage 1, first case): `Trial\Hang` = 1 at device start admits `IOCTL_NV_ADMIN_FORCE_HANG` `0x08DE00E4` on `\\.\NvAdminDevice` with `{ u32 node }`. The next submission of a channel of that node is written to its GPFIFO and USERD but the doorbell is withheld, for that channel until it is destroyed: GP_PUT ahead of GP_GET and a fence that never completes, the signature of #150. klog `TrialHang`. Refused without the key, for the paging node and for a node out of range.
+- [V] `validate_all` 6/6 on the tree before the commit (`C:\Temp\agentwork\b0j\validate_2535.log`).
+- Plan for the VM run: guarded hot install of 2535, `Trial\Hang` forced hang on node 0 at least 5 times (no bugcheck, event 4101, `d3d12_depth.py` afterwards 0x00ff00), then the CUDA reproducer (`capsweep.py --only cuda`).
+
+---
+
 ## 2026-12-23 · 736 · Review findings of PR #147 resolved (build 20.0.16.2534, pre-flight)
 
 - Lifetime of the control device's requests: every request that reads the published adapter context (`Trial\Peek` and the RM escape path) is counted before it reads the pointer; `stop_runtime` withdraws the pointer and waits for the count to reach zero before the channel manager, BAR1, the GSP session, the BAR0 mapping or the context are released. `PEEK_BUSY` is gone. The peek reads BAR0 through a by-value view of the mapping (`pci::RawBar0`), takes `bar1_mutex` for the window register and bounds register reads by the mapped BAR0 length.

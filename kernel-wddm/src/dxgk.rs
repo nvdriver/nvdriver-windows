@@ -36,22 +36,64 @@ pub(crate) struct GspLockGuard<'a> {
     lock: &'a AtomicU32,
 }
 impl<'a> GspLockGuard<'a> {
+    /// The lock word holds the source line of the owner's acquisition, so
+    /// that a waiter can name the path it waits for; 0 when free.
+    #[track_caller]
     fn try_acquire(lock: &'a AtomicU32) -> Option<Self> {
-        lock.compare_exchange(0, 1, Ordering::Acquire, Ordering::Relaxed)
+        let site = core::panic::Location::caller().line();
+        lock.compare_exchange(0, site, Ordering::Acquire, Ordering::Relaxed)
             .ok()
             .map(|_| Self { lock })
     }
 
     #[inline(never)]
+    #[track_caller]
     pub(crate) fn acquire(lock: &'a AtomicU32) -> Self {
+        let site = core::panic::Location::caller().line();
         while lock
-            .compare_exchange_weak(0, 1, Ordering::Acquire, Ordering::Relaxed)
+            .compare_exchange_weak(0, site, Ordering::Acquire, Ordering::Relaxed)
             .is_err()
         {
             // IRQL-safe spin (called at both PASSIVE_LEVEL and DISPATCH_LEVEL):
             // never call KeDelayExecutionThread while state_lock may be held at DISPATCH_LEVEL.
             unsafe { crate::nt::KeStallExecutionProcessor(5) };
             core::hint::spin_loop();
+        }
+        Self { lock }
+    }
+
+    /// The acquisition of the timeout reset paths. Stock takes its adapter
+    /// mutex with an unbounded `KeWaitForSingleObject` (140e5ed90, called
+    /// from the reset core 140e67b10 and the engine reset 140e7c0d0) and has no refusal: work in flight is
+    /// waited for, then reset. Waits in 1 ms sleeps and records the owner
+    /// (klog `GspWait`: owner line, ms waited) once the wait is long.
+    ///
+    /// # Safety
+    /// PASSIVE_LEVEL, holding no spinlock. No owner of this lock may wait
+    /// for a lock the caller holds.
+    #[inline(never)]
+    #[track_caller]
+    unsafe fn acquire_passive(lock: &'a AtomicU32) -> Self {
+        let site = core::panic::Location::caller().line();
+        let interval: i64 = -10_000;
+        let mut waited_ms = 0u32;
+        loop {
+            match lock.compare_exchange(0, site, Ordering::Acquire, Ordering::Relaxed) {
+                Ok(_) => break,
+                Err(owner) => {
+                    if waited_ms == 100 || (waited_ms != 0 && waited_ms % 1000 == 0) {
+                        klog::record(b"GspWait", u64::from(owner), u64::from(waited_ms), 0, 0);
+                        if waited_ms >= 1000 {
+                            unsafe { klog::flush_to_tdr_file() };
+                        }
+                    }
+                }
+            }
+            unsafe { KeDelayExecutionThread(0, 0, &interval) };
+            waited_ms = waited_ms.saturating_add(1);
+        }
+        if waited_ms >= 100 {
+            klog::record(b"GspWaitOk", u64::from(waited_ms), 0, 0, 0);
         }
         Self { lock }
     }
@@ -2339,6 +2381,11 @@ unsafe extern "system" fn dxgk_ddi_start_device(
     let timeslice = unsafe { driver_settings::trial_dword("Timeslice") }.unwrap_or(0);
     crate::hw_exec::TIMESLICE_TRIAL.store(timeslice, Ordering::Relaxed);
     klog::record(b"TrialTs", u64::from(timeslice), 0, 0, 0);
+    // Fault injection for the timeout reset; absent on an installed system.
+    let hang = unsafe { driver_settings::trial_dword("Hang") }.unwrap_or(0);
+    crate::hw_exec::HANG_TRIAL.store(hang, Ordering::Relaxed);
+    crate::hw_exec::HANG_ARMED.store(0, Ordering::Relaxed);
+    klog::record(b"TrialHang", u64::from(hang), 0, 0, 0xffff);
     let initialized = unsafe { start_runtime(&mut *ptr, dxgk_interface) };
     unsafe {
         finish_start(
@@ -3313,10 +3360,8 @@ unsafe extern "system" fn dxgk_ddi_reset_engine(
     let Some(_dispatch) = (unsafe { ctx.dispatch_mutex.acquire() }) else {
         return NtStatus::UNSUCCESSFUL.raw();
     };
-    // Never wait for a GSP owner while excluding the passive poller.
-    let Some(_owner) = GspLockGuard::try_acquire(&ctx.gsp_lock) else {
-        return NtStatus::UNSUCCESSFUL.raw();
-    };
+    // 140e7c23e waits for the adapter mutex; an owner is waited for.
+    let _owner = unsafe { GspLockGuard::acquire_passive(&ctx.gsp_lock) };
     let device_busy = pending_channel_dma(unsafe { ctx.hw_exec.as_ref() }, Some((node, engine)));
     let Some((_, descriptor_flags)) =
         nv_win_core::rmapi::context_descriptor(node, ctx.preemption_caps)
@@ -8049,15 +8094,14 @@ unsafe fn reset_from_timeout(miniport_device_context: Pvoid) -> NtStatusRaw {
         ctx.rm_server.recovery.begin_adapter_reset();
     }
     // klog `RstTmoWhy`: which refusal ended the reset (1 dispatch mutex,
-    // 2 GSP owner busy, 3 hung channels not recovered, 4 live records).
+    // 3 hung channels not recovered, 4 live records). A busy GSP owner is
+    // not a refusal: 140e67e7c waits for the adapter mutex without a
+    // timeout, so RM work in flight finishes first and the reset follows.
     let Some(_dispatch) = (unsafe { ctx.dispatch_mutex.acquire() }) else {
         klog::record(b"RstTmoWhy", 1, 0, 0, 0);
         return NtStatus::UNSUCCESSFUL.raw();
     };
-    let Some(_owner) = GspLockGuard::try_acquire(&ctx.gsp_lock) else {
-        klog::record(b"RstTmoWhy", 2, 0, 0, 0);
-        return NtStatus::UNSUCCESSFUL.raw();
-    };
+    let _owner = unsafe { GspLockGuard::acquire_passive(&ctx.gsp_lock) };
     // 140e41a30 intervenes before software retirement. A device that
     // still owns any work requires physical recovery. Without it every
     // hung client channel ends in bugcheck 0x116. Recover by tearing the

@@ -151,6 +151,38 @@ const CLASS_KEPLER_CHANNEL_GROUP_A: u32 = 0xa06c;
 
 /// `Trial\Timeslice` at device start; 0 when absent.
 pub static TIMESLICE_TRIAL: AtomicU32 = AtomicU32::new(0);
+/// `Trial\Hang` at device start; 1 admits `IOCTL_NV_ADMIN_FORCE_HANG`.
+pub static HANG_TRIAL: AtomicU32 = AtomicU32::new(0);
+/// Fault injection: scheduler node + 1 whose next submission is withheld
+/// from the GPU; 0 when not armed. Set by `IOCTL_NV_ADMIN_FORCE_HANG`.
+pub static HANG_ARMED: AtomicU32 = AtomicU32::new(0);
+
+/// Fault injection for the timeout reset. True when the doorbell of this
+/// channel must not be rung: the channel was muted before, or a forced
+/// hang is armed for its node and this submission consumes it. The work
+/// stays in the GPFIFO with GP_PUT ahead of GP_GET, as a channel that the
+/// GPU never fetches. klog `TrialHang` (node, channel, GP_PUT).
+#[inline(never)]
+fn trial_mute(muted: &AtomicU32, node: u32, channel: u32, put: u32) -> bool {
+    if muted.load(Ordering::Relaxed) != 0 {
+        return true;
+    }
+    if HANG_ARMED
+        .compare_exchange(node + 1, 0, Ordering::AcqRel, Ordering::Relaxed)
+        .is_err()
+    {
+        return false;
+    }
+    muted.store(1, Ordering::Relaxed);
+    klog::record(
+        b"TrialHang",
+        u64::from(node),
+        u64::from(channel),
+        u64::from(put),
+        0,
+    );
+    true
+}
 const CLASS_BLACKWELL_CHANNEL_GPFIFO_B: u32 = 0xca6f;
 const CLASS_BLACKWELL_COMPUTE_B: u32 = 0xcec0;
 const CLASS_BLACKWELL_B: u32 = 0xce97;
@@ -528,6 +560,8 @@ pub struct HwChannel {
     pub sem_cpu_va: AtomicU64,
     pub pending_since_us: AtomicU64,
     pub hung_logged: AtomicU32,
+    /// Forced hang (`Trial\Hang`): the doorbell of this channel is withheld.
+    pub trial_muted: AtomicU32,
     pub instance_dma: Option<DmaAllocation>,
     pub userd_dma: Option<DmaAllocation>,
     pub mthdbuf_dma: Option<DmaAllocation>,
@@ -2357,6 +2391,7 @@ impl HwExecManager {
         // confirmed reply, neither scheduling nor destruction is allowed.
         let ch = &mut self.channels[ch_idx];
         ch.in_use = true;
+        ch.trial_muted.store(0, Ordering::Relaxed);
         ch.owner = release::Owner::Unresolved;
         ch.ready = false;
         ch.context_handle = context_handle;
@@ -2971,7 +3006,9 @@ impl HwExecManager {
                 );
             }
             fence(Ordering::SeqCst);
-            bar0.write32(NV_VIRTUAL_FUNCTION_DOORBELL_BAR0, ch.work_submit_token);
+            if !trial_mute(&ch.trial_muted, ch.node_ordinal, ch.chan_handle, put) {
+                bar0.write32(NV_VIRTUAL_FUNCTION_DOORBELL_BAR0, ch.work_submit_token);
+            }
         }
 
         // 2. Enqueue sibling subcontext entries (slot 1..=num_sibs) onto their dedicated TSG sibling channels.
@@ -3650,7 +3687,9 @@ impl HwExecManager {
                     );
                 }
                 fence(Ordering::SeqCst);
-                bar0.write32(NV_VIRTUAL_FUNCTION_DOORBELL_BAR0, ch.work_submit_token);
+                if !trial_mute(&ch.trial_muted, ch.node_ordinal, ch.chan_handle, put) {
+                    bar0.write32(NV_VIRTUAL_FUNCTION_DOORBELL_BAR0, ch.work_submit_token);
+                }
                 if ch
                     .stall_fence
                     .compare_exchange(0, fence_id, Ordering::AcqRel, Ordering::Acquire)

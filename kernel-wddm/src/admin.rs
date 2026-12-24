@@ -51,6 +51,36 @@ pub static PEEK_TRIAL: AtomicU32 = AtomicU32::new(0);
 const PEEK_REQUEST_BYTES: usize = 16;
 const PEEK_MAX_WORDS: usize = 1024;
 
+/// Fault injection for the timeout reset (hardening stage 1). Refused
+/// unless the experimenter created `Trial\Hang` = 1 before the device
+/// started. Request: `{ u32 node }`, a scheduler node other than the
+/// paging node. The next submission of a channel of that node is written
+/// to its GPFIFO but its doorbell is withheld, and so is every later one
+/// of that channel: the fence never completes and Dxgkrnl's timeout
+/// detection runs `DxgkDdiResetEngine` and `DxgkDdiResetFromTimeout`.
+pub const IOCTL_NV_ADMIN_FORCE_HANG: u32 = 0x08DE_00E4;
+
+fn handle_force_hang(buf: &[u8], in_len: usize) -> Result<usize, NtStatus> {
+    if crate::hw_exec::HANG_TRIAL.load(Ordering::Relaxed) != 1 {
+        return Err(NtStatus::INVALID_DEVICE_REQUEST);
+    }
+    let Some(node) = buf
+        .get(..in_len)
+        .and_then(|b| b.first_chunk::<4>())
+        .map(|w| u32::from_le_bytes(*w))
+    else {
+        return Err(NtStatus::INVALID_PARAMETER);
+    };
+    if node >= nv_win_core::wddm_state::SCHEDULER_NODES
+        || node == nv_win_core::wddm_state::PAGING_NODE
+    {
+        return Err(NtStatus::INVALID_PARAMETER);
+    }
+    crate::hw_exec::HANG_ARMED.store(node + 1, Ordering::Release);
+    klog::record(b"TrialHang", u64::from(node), 0, 0, 0xa);
+    Ok(0)
+}
+
 /// A counted use of the published adapter context by this control device.
 /// The count is taken before the pointer is read and both sides use
 /// `SeqCst`, so either the user sees the pointer already withdrawn or
@@ -667,7 +697,8 @@ unsafe fn handle_admin_device_control(irp: *mut Irp) -> NtStatusRaw {
         || ioctl == IOCTL_NV_ADMIN_ENUM_ADAPTERS
         || ioctl == IOCTL_NV_ADMIN_READ_KLOG
         || ioctl == IOCTL_NV_ADMIN_CLEAR_KLOG
-        || ioctl == IOCTL_NV_ADMIN_PEEK;
+        || ioctl == IOCTL_NV_ADMIN_PEEK
+        || ioctl == IOCTL_NV_ADMIN_FORCE_HANG;
     if (ioctl & 0x3) != 0 || !supported_ioctl {
         klog::record(b"AdmUn", u64::from(ioctl), in_len as u64, out_len as u64, 0);
         return unsafe { complete_irp(irp, NtStatus::INVALID_DEVICE_REQUEST, 0) };
@@ -685,6 +716,16 @@ unsafe fn handle_admin_device_control(irp: *mut Irp) -> NtStatusRaw {
         let out = unsafe { core::slice::from_raw_parts_mut(sys_buf.cast::<u8>(), out_len) };
         let written = klog::read_into(out);
         return unsafe { complete_irp(irp, NtStatus::SUCCESS, written) };
+    }
+    if ioctl == IOCTL_NV_ADMIN_FORCE_HANG {
+        if sys_buf.is_null() || in_len == 0 {
+            return unsafe { complete_irp(irp, NtStatus::INVALID_PARAMETER, 0) };
+        }
+        let buf = unsafe { core::slice::from_raw_parts(sys_buf.cast::<u8>(), in_len) };
+        return match handle_force_hang(buf, in_len) {
+            Ok(written) => unsafe { complete_irp(irp, NtStatus::SUCCESS, written) },
+            Err(status) => unsafe { complete_irp(irp, status, 0) },
+        };
     }
     if ioctl == IOCTL_NV_ADMIN_PEEK {
         if sys_buf.is_null() || out_len == 0 || in_len == 0 {
