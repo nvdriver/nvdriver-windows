@@ -117,7 +117,7 @@ function Diag($name) {
   $k = [NvAdm]::Run(0x08DE00F0); if ($k) { [IO.File]::WriteAllBytes("$out\$name-klog.txt", $k) }
   Set-Content "$out\$name-slots.txt" (Slots)
   Get-Process | sort CPU -Descending | % { "{0,6} {1,-32} cpu={2,9:F2}s threads={3,3} start={4:HH:mm:ss}" -f $_.Id, $_.Name, $_.CPU, $_.Threads.Count, $_.StartTime } | Set-Content "$out\$name-processes.txt"
-  gc "$env:USERPROFILE\Documents\3DMark\3DMark.log" -Tail 40 -ea 0 | Set-Content "$out\$name-3dmark-log.txt"
+  gc "$env:USERPROFILE\Documents\3DMark\3DMark.log" -Tail 40 -ea 0 | % { $_ -replace '(authentication ticket )\S+', '$1<redacted>' } | Set-Content "$out\$name-3dmark-log.txt"
 }
 $steam = $SteamLibrary
 $cpSettings = "$env:LOCALAPPDATA\CD Projekt Red\Cyberpunk 2077\UserSettings.json"
