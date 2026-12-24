@@ -32,6 +32,39 @@ Goal: a user can boot Windows on bare metal and play on nvdriver without babysit
 - Per title: launch, 30 minutes of play or its benchmark, alt-tab, resolution change, quit; compare a screenshot against stock for rendering errors.
 - One issue per failure; a 1-hour fix is done on the spot, as agreed.
 
+### Proposed matrix (2026-12-23)
+
+Seventeen titles are installed in the test VM; three free titles are added because the installed set has almost no
+Vulkan or OpenGL coverage. The API column is what the title is expected to use; the run records what it actually
+loads (`d3d11.dll`, `d3d12.dll`, `vulkan-1.dll`, `opengl32.dll`) and that is what counts.
+
+| # | Title | Expected API | Notes |
+|---:|---|---|---|
+| 1 | Cyberpunk 2077 | D3D12, ray tracing | built-in benchmark; already in the paired suite |
+| 2 | Black Myth: Wukong Benchmark Tool | D3D12, ray tracing | built-in benchmark; already in the paired suite |
+| 3 | 3DMark (Steel Nomad, Solar Bay Extreme, Time Spy, Fire Strike) | D3D12, D3D11 | Fire Strike adds a D3D11 benchmark |
+| 4 | No Man's Sky | Vulkan | blocked today by Vulkan device creation ([#130](https://github.com/nvdriver/nvdriver-windows/issues/130)) |
+| 5 | Yakuza Kiwami | D3D11 | |
+| 6 | Crash Bandicoot N. Sane Trilogy | D3D11 | |
+| 7 | Spyro Reignited Trilogy | D3D11 | |
+| 8 | LEGO City Undercover | D3D11 | |
+| 9 | LEGO Party! | D3D12 or D3D11 | |
+| 10 | Togges | D3D11 | ran in earlier sessions |
+| 11 | Wobbly Life | D3D11 | ran in earlier sessions |
+| 12 | Untitled Goose Game | D3D11 | ran in earlier sessions |
+| 13 | Bluey: The Videogame | D3D11 | |
+| 14 | Spiritfarer: Farewell Edition | D3D11 | |
+| 15 | PHOGS! | D3D11 | |
+| 16 | Lovers in a Dangerous Spacetime | D3D11 or D3D9 | |
+| 17 | Heroes of Hammerwatch II | to be recorded | |
+| 18 | Quake II RTX (free) | Vulkan, ray tracing | to install; blocked today by #130 |
+| 19 | Dota 2 (free), run with `-vulkan` and again with `-dx11` | Vulkan, D3D11 | to install; offline demo or bot match only |
+| 20 | SuperTuxKart (free, open source) | OpenGL | to install; blocked today by OpenGL framebuffer objects ([#159](https://github.com/nvdriver/nvdriver-windows/issues/159)) |
+
+Japanese Ramen Simulator and Order of the Sinking Star are installed and serve as replacements if a title above
+cannot be automated. With #130 and #159 open, three titles (4, 18, 20) and half of 19 cannot pass, so the exit
+gate of 18 of 20 needs both issues fixed first.
+
 ## Stage 4: bare metal (needs a person at the machine)
 - First boot with a recovery path ready: stock package staged, boot guard armed, safe-mode instructions written down.
 - Real monitor at native resolution and refresh rate, HDR, VRR, multi-monitor, hot-plug, audio over HDMI/DP.
@@ -52,4 +85,4 @@ Goal: a user can boot Windows on bare metal and play on nvdriver without babysit
 ## Order and cost
 - Stages 0–3 run in the VM with the guest agent, in parallel with the parity work; rough size two to three weeks.
 - Stage 4 needs about two hours at the machine; stage 5 is calendar time.
-- Open: the list of 20 matrix titles.
+- The matrix titles are proposed in stage 3; the owner may swap any of them.
