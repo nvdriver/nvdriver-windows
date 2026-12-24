@@ -14,7 +14,8 @@ set -euo pipefail
 mode=${1:-status}
 vm=${VM:-win10}
 # The exact domain's QEMU process: libvirt's pid file, checked against the process's own guest name.
-sudo -v || { echo "sudo authentication failed"; exit 1; }   # prompts if needed, so a later failure is not about the password
+# Passwordless sudo is used as it is; otherwise ask once here, so a later failure is not about the password.
+sudo -n true 2>/dev/null || sudo -v || { echo "sudo authentication failed"; exit 1; }
 pidfile="/run/libvirt/qemu/$vm.pid"
 sudo test -e "$pidfile" || { echo "VM $vm is not running (no $pidfile)"; exit 1; }
 pid=$(sudo cat "$pidfile") || { echo "cannot read $pidfile"; exit 1; }
