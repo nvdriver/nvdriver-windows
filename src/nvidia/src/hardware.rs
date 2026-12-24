@@ -339,6 +339,12 @@ pub const PRODUCTS: &[Product] = &[
     p(0x2235, "NVIDIA A40", ArchFamily::Ampere, Route::BothGsp),
     p(0x2236, "NVIDIA A10", ArchFamily::Ampere, Route::BothGsp),
     p(
+        0x2482,
+        "NVIDIA GeForce RTX 3070 Ti",
+        ArchFamily::Ampere,
+        Route::BothGsp,
+    ),
+    p(
         0x2484,
         "NVIDIA GeForce RTX 3070",
         ArchFamily::Ampere,
@@ -662,6 +668,12 @@ mod tests {
         assert_eq!(rtx5090.name, "NVIDIA GeForce RTX 5090");
         assert_eq!(rtx5090.family, ArchFamily::Blackwell2);
         assert_eq!(rtx5090.route, Route::FirmwarePolicy);
+
+        // GA104, identity as read from a live card (reports/rtx3070ti-ga104-vfio-2026-12-22.md)
+        let rtx3070ti = admit_pci_device(0x10de, 0x2482).expect("RTX 3070 Ti must be admitted");
+        assert_eq!(rtx3070ti.name, "NVIDIA GeForce RTX 3070 Ti");
+        assert_eq!(rtx3070ti.family, ArchFamily::Ampere);
+        assert_eq!(rtx3070ti.route, Route::BothGsp);
 
         // Full generation sweep: Maxwell 1 -> Rubin + CMP unlock
         for (dev, expected_family, expected_route) in [
