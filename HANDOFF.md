@@ -4,6 +4,18 @@ Running engineering log for `nvdriver-windows` (latest status at the top). Updat
 
 ---
 
+## 2026-12-24 · 736 · Interrupt completion: the compute node's late completions come from sibling channels that announce nothing; timeslices do not move Steel Nomad (trial build 20.0.16.2550, pre-flight)
+
+Issue #153, #154. Branch `perf/intr-completion`, on `df4fc86` (2549, signed `.sys` SHA-256 `0FED0DF35AB64B782EA7E9680A20814BB00816BBDDDF6A1048165C4237AB3C3A`). Last good: 20.0.16.2542.
+
+- MEASURED on 2549, one boot, Steel Nomad rotating three sides, two runs each (`C:\Temp\agentwork\a5\ab_r7.txt`), no fault record, 575 W on every side: no experiment 12,850 / 12,810; group timeslice 4000 on compute groups (`Trial\Exp` bit 10h) 12,830 / 12,790; that and 125 on graphics groups (30h) 12,756 / 12,740. The control was issued (`TsSet` node 3, 125, status 0 on a fresh D3D12 device). The timeslices of `140e33f20` are not the cause of the Steel Nomad gap.
+- MEASURED on 2549, `nvidia-smi` during those runs (`a5\ab_r7_*.smi`): 2737 to 2760 MHz under load, 195 MHz idle; before 2549 it printed 2407 MHz always.
+- MEASURED on 2549, Speed Way in interrupt mode 3 (`a5\ab_r8.txt`): score 14,408 (polling: 43,835). 3,003 completions were found only after a wait timed out; 2,998 of them on node 4 (compute), 4 on node 0, 1 on node 3. Those waits took 21.8 s in total (7.3 ms on average, 15.8 ms the longest: the 2 ms timeout is rounded up to the clock tick).
+- READ in this tree: the fence record of a context's own channel ends with `NON_STALL_INTERRUPT` (`2001_0008h`, record of 56 bytes); the record `ring_sibling_slice` writes for a sibling channel ends at the release (48 bytes). The fence scan reports a fence only when every armed sibling has released. So when a sibling finishes after the context's channel, nothing announces it and the thread sees it at the timeout. Polling hid that.
+- 2550, only with the interrupt mode on: the sibling's record ends with `NON_STALL_INTERRUPT` too (words 6 and 7 of the 96-byte record, which the completion of the context's channel already uses; the sync method stays at +64). No change with the mode off.
+- [V] offline: validate_all 6/6.
+- Plan: guarded hot install, guarded restart, Speed Way and Cyberpunk polling against mode 3, late counters by node; if the late completions are gone, Steel Nomad and Wukong in both modes, then forced hangs.
+
 ## 2026-12-24 · 736 · Interrupt completion fails on Speed Way and Cyberpunk; queue usage and probe ranking do not name the Steel Nomad cause; live clock for `nvidia-smi` (trial build 20.0.16.2549, pre-flight)
 
 Issue #153, #154. Branch `perf/intr-completion`, on `db525e2` (2548, signed `.sys` SHA-256 `73551E3F6C62FF60FCCC4FA41F692E5566900AF36B7C369B0167413B2BC1B4BF`). Last good: 20.0.16.2542.

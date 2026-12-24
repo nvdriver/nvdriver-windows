@@ -2249,10 +2249,24 @@ impl HwExecManager {
             // 32-bit RELEASE | WFI so sibling work completes before fence signals
             ptr::write_volatile(pb_ptr.add(5), 0x0010_0001);
         }
+        // With completion by interrupt, this channel announces its own
+        // release as the context's channel does (`NON_STALL_INTERRUPT`):
+        // the fence waits for every armed sibling, and a sibling that
+        // finishes last would otherwise be seen only at the wait's timeout.
+        let announce = crate::dxgk::intr::on();
+        if announce {
+            unsafe {
+                ptr::write_volatile(pb_ptr.add(6), 0x2001_0008);
+                ptr::write_volatile(pb_ptr.add(7), 0);
+            }
+        }
         let pb_va = sib.fence_pb_va + (slot_off as u64);
-        if let Ok(gp_fence) =
-            GpEntry::encode(HostFormat::Hopper { segment_base: 0 }, pb_va, 48, false)
-        {
+        if let Ok(gp_fence) = GpEntry::encode(
+            HostFormat::Hopper { segment_base: 0 },
+            pb_va,
+            if announce { 56 } else { 48 },
+            false,
+        ) {
             unsafe {
                 ptr::write_volatile(
                     gp_ptr.add((put & (sibling_capacity(s) - 1)) as usize),
