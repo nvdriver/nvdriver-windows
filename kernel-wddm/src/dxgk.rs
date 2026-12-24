@@ -4811,6 +4811,8 @@ unsafe extern "system" fn hw_completion_poller(start_ctx: Pvoid) {
     // switch can change while the device runs (`IOCTL_NV_ADMIN_TRIAL`).
     let mut enabled = false;
     let mut timed_out = false;
+    #[cfg(not(test))]
+    let mut high_priority = false;
     while !unsafe { (*ptr).poller.stopping() } {
         // The creator finishes output initialization before publication.
         if !unsafe { (*ptr).access.bound() } {
@@ -4829,6 +4831,20 @@ unsafe extern "system" fn hw_completion_poller(start_ctx: Pvoid) {
                 intr::enable(bar);
             }
             enabled = !enabled;
+        }
+        #[cfg(not(test))]
+        if (enabled && intr::high_priority()) != high_priority {
+            // Experiment (mode bit 3): the wake preempts ordinary threads.
+            high_priority = !high_priority;
+            unsafe {
+                crate::nt::KeSetPriorityThread(
+                    crate::nt::PsGetCurrentThread(),
+                    if high_priority { 16 } else { 8 },
+                )
+            };
+        }
+        if enabled {
+            intr::settle();
         }
         let cur_us = unsafe { KeQueryUnbiasedInterruptTime() / 10 };
         let (fences_pending, fences_advanced) = unsafe { scan_channel_fences_ex(ptr) };
@@ -4875,6 +4891,10 @@ unsafe extern "system" fn hw_completion_poller(start_ctx: Pvoid) {
             // The timeout bounds a lost edge and runs the hang watch; the
             // system timer may round it up to a clock tick.
             let timeout = if recently_active { 20_000 } else { 200_000 };
+            if recently_active {
+                // Experiment: a set event makes the wait below return at once.
+                let _ = unsafe { intr::poll_window() };
+            }
             if !unsafe { intr::wait(timeout) } && any_pending {
                 timed_out = true;
                 intr::rearm(unsafe { crate::pci::RawBar0::of(&raw const (*ptr).bar0_map) });

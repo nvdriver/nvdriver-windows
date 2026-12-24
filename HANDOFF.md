@@ -4,6 +4,27 @@ Running engineering log for `nvdriver-windows` (latest status at the top). Updat
 
 ---
 
+## 2026-12-24 · 736 · Interrupt completion measured on Steel Nomad: no spin, 1.8 % slower; live clock is above stock's; wake-latency probes (trial build 20.0.16.2548, pre-flight)
+
+Issue #153. Branch `perf/intr-completion`, on `14d7a5b` (2547, signed `.sys` SHA-256 `64983DE23C489D21D76FF3E6308A1FC923C5DD13C1D58FCF005D634D6B98EF01`). Last good: 20.0.16.2542.
+
+- MEASURED on 2547, one boot, Steel Nomad rotating three sides, three runs each (`C:\Temp\agentwork\a5\ab_r4.txt`), no fault record and no reset on any run, board power median 572-575 W on all sides:
+  - completion thread polling (mode 0): 12,873 / 12,836 / 12,803;
+  - interrupt mode 1: 12,625 / 12,645 / 12,573 (1.7 % below);
+  - interrupt mode 3 (the paging channel waits too): 12,640 / 12,582 / 12,590 (1.8 % below).
+  - Polling passes per run: mode 1 about 2.1 million, all of them for the paging channel; mode 3 about 12,000 (2545 had 70 million). Waits for the device guard: about 800 a run. Per run about 88,400 interrupts, 6,900 waits ended by the 2 ms timeout, about 100 completions found only after a timeout, no enable found cleared.
+  - Kernel time of the completion thread per run of 202 s (`a5\thrdelta.py`, thread times from `NtQuerySystemInformation`): polling about 109 s, interrupt mode about 3.5 s.
+  - So the spin is gone and costs 1.8 % of the score here. INFERRED, not measured: in interrupt mode every submission and every completion waits for a wake of the thread (the thread dispatches the queue and reports the fences; about 165,000 wakes a run), where the polling thread reacted at once. Stock has neither wake: it writes the queue from the submission call and notifies from the interrupt routine.
+- MEASURED, clock (the question whether nvdriver runs a lower graphics clock): RM control `0x2080_1002` through the control device (answered from GSP-RM `0x2080_1037`, the source stock reports from) sampled every 3 s during run 1A: under load median 2760 MHz, range 2722 to 2782, 19 samples, at 574.9 W in P0, memory 14001 MHz; idle 195 to 457 MHz / 405 MHz in P8 (`a5\clk_r4_1A.txt`, `a5\nvclk.py`). Stock under the same load (`stockwork\baselines\power_thermal_sn.csv`, samples at 90 % utilisation or more): median 2662 MHz, range 2595 to 2707, 575.1 W. The 2407 MHz that `nvidia-smi` prints on nvdriver is the constant of the private adapter data (entry of 2026-12-22, build 2518). The clock is not lower than stock's: it is 3.7 % higher at the same power, with a score 10 % lower. Not derived: why the firmware's power controller settles higher (less switching per cycle is one reading; nothing here measures it).
+- 2548 changes no behaviour with the interrupt mode off. With it on:
+  - latency probes: time from the deferred call's wake request, and from the return of a submission routine, to the start of the thread's next pass (count, sum, maximum, 100 ns units), read through `IOCTL_NV_ADMIN_TRIAL` (the interrupt counter block grows from 16 to 24 words);
+  - mode bit 3 (experiment): the thread runs at priority 16 (`KeSetPriorityThread`) while the mode is on;
+  - mode bits 8..15 (experiment): before a wait, while work was recently outstanding, the thread polls the event for that many units of 10 us.
+- [V] offline: validate_all 6/6.
+- Plan: guarded hot install, guarded restart, Steel Nomad rotating mode 0, 3, 0Bh (priority) and 1403h (200 us window), latency counters per run.
+
+---
+
 ## 2026-12-24 · 736 · Interrupt completion: wait for the device guard instead of spinning (trial build 20.0.16.2547, pre-flight)
 
 Issue #153. Branch `perf/intr-completion`, on `f71b8ae` (2546, signed `.sys` SHA-256 `566690226598271946B40577F9AE89614DAA345BA0287A822DBBDEF35730B712`). Last good: 20.0.16.2542.

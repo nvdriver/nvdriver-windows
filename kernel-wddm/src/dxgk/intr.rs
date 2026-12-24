@@ -23,10 +23,13 @@
 //! interrupt wakes the completion thread, which reads the channel
 //! semaphores as before. Stall subtrees and leaves 2..15 stay disabled:
 //! nothing here services them.
-use crate::nt::{KEvent, KeInitializeEvent, KeSetEvent, KeWaitForSingleObject};
+use crate::nt::{
+    KEvent, KeInitializeEvent, KeQueryPerformanceCounter, KeReadStateEvent, KeSetEvent,
+    KeWaitForSingleObject,
+};
 use crate::pci::RawBar0;
 use core::cell::UnsafeCell;
-use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use nv_win_core::gpu::MmioAccess;
 
 const LEAF: u32 = 0x00b8_1000;
@@ -44,14 +47,16 @@ const NONSTALL_SUBTREE: u32 = 1;
 /// `Trial\IntrCompletion` at device start. Bit 0: the completion thread
 /// waits for the interrupt instead of polling. Bit 1: it also waits while
 /// the paging channel has work outstanding (the copy engine's launch asks
-/// for a non-blocking interrupt, `LAUNCH_DMA` 4Ch).
+/// for a non-blocking interrupt, `LAUNCH_DMA` 4Ch). Bit 3 (experiment): the
+/// thread runs at priority 16 while it waits. Bits 8..15 (experiment): the
+/// thread polls for that many units of 10 us before each wait.
 pub(crate) static MODE: AtomicU32 = AtomicU32::new(0);
 static LIVE: AtomicBool = AtomicBool::new(false);
 static FIRED: AtomicU32 = AtomicU32::new(0);
 static POLL: AtomicBool = AtomicBool::new(false);
 
 /// Diagnostic counters, read by `IOCTL_NV_ADMIN_TRIAL`.
-pub(crate) const COUNTERS: usize = 16;
+pub(crate) const COUNTERS: usize = 24;
 pub(crate) static COUNT: [AtomicU32; COUNTERS] = [const { AtomicU32::new(0) }; COUNTERS];
 /// Interrupts taken with a pending enabled non-stall vector.
 pub(crate) const C_ISR: usize = 0;
@@ -88,6 +93,74 @@ pub(crate) const WHY_QUEUE_GUARD: usize = 7;
 pub(crate) const C_GUARD_WAKE: usize = 13;
 /// Passes that waited for the guard instead of polling.
 pub(crate) const C_GUARD_WAIT: usize = 14;
+
+/// Wake latency probes, in 100 ns units of the performance counter: for
+/// the deferred call and for the return of a submission routine, the
+/// number of wakes, the sum and the largest time from the request to the
+/// start of the thread's next pass.
+pub(crate) const C_LAT_DPC: usize = 16;
+pub(crate) const C_LAT_SUBMIT: usize = 19;
+/// Waits that the poll window (mode bits 8..15) made unnecessary.
+pub(crate) const C_SPIN_HIT: usize = 22;
+static ASKED_DPC: AtomicU64 = AtomicU64::new(0);
+static ASKED_SUBMIT: AtomicU64 = AtomicU64::new(0);
+
+fn ticks() -> u64 {
+    // SAFETY: callable at any IRQL; no frequency requested.
+    unsafe { KeQueryPerformanceCounter(core::ptr::null_mut()) as u64 }
+}
+
+fn ask(slot: &AtomicU64) {
+    if slot.load(Ordering::Relaxed) == 0 {
+        let _ = slot.compare_exchange(0, ticks(), Ordering::AcqRel, Ordering::Relaxed);
+    }
+}
+
+fn settle_one(slot: &AtomicU64, base: usize, now: u64) {
+    let asked = slot.swap(0, Ordering::AcqRel);
+    if asked != 0 {
+        let d = now.saturating_sub(asked).min(u64::from(u32::MAX)) as u32;
+        count(base);
+        COUNT[base + 1].fetch_add(d, Ordering::Relaxed);
+        COUNT[base + 2].fetch_max(d, Ordering::Relaxed);
+    }
+}
+
+/// The thread starts a pass: close the open latency probes.
+pub(crate) fn settle() {
+    if ASKED_DPC.load(Ordering::Relaxed) | ASKED_SUBMIT.load(Ordering::Relaxed) != 0 {
+        let now = ticks();
+        settle_one(&ASKED_DPC, C_LAT_DPC, now);
+        settle_one(&ASKED_SUBMIT, C_LAT_SUBMIT, now);
+    }
+}
+
+pub(crate) fn high_priority() -> bool {
+    MODE.load(Ordering::Relaxed) & 9 == 9
+}
+
+/// Polls the event for the window of mode bits 8..15. Returns whether the
+/// event was found set (the wait that follows returns at once).
+///
+/// # Safety
+/// PASSIVE_LEVEL, after `init_event`.
+pub(crate) unsafe fn poll_window() -> bool {
+    let window = u64::from((MODE.load(Ordering::Relaxed) >> 8) & 0xff) * 100;
+    if window == 0 {
+        return false;
+    }
+    let end = ticks().saturating_add(window);
+    loop {
+        if unsafe { KeReadStateEvent(WAKE.0.get()) } != 0 {
+            count(C_SPIN_HIT);
+            return true;
+        }
+        if ticks() >= end {
+            return false;
+        }
+        core::hint::spin_loop();
+    }
+}
 
 #[inline]
 pub(crate) fn count(i: usize) {
@@ -203,6 +276,7 @@ pub(crate) fn service(mut bar: RawBar0) -> bool {
 pub(crate) fn deferred() {
     if FIRED.swap(0, Ordering::AcqRel) != 0 {
         count(C_DPC);
+        ask(&ASKED_DPC);
         wake();
     }
 }
@@ -221,6 +295,7 @@ pub(crate) struct WakeAtExit;
 impl Drop for WakeAtExit {
     fn drop(&mut self) {
         if on() {
+            ask(&ASKED_SUBMIT);
             wake();
         }
     }

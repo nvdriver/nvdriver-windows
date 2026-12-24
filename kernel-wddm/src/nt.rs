@@ -613,6 +613,9 @@ unsafe extern "system" {
     pub fn PsTerminateSystemThread(exit_status: NtStatusRaw) -> NtStatusRaw;
 
     pub fn PsGetCurrentThread() -> Pvoid;
+    /// IRQL <= DISPATCH_LEVEL. Returns the previous priority.
+    #[cfg(not(test))]
+    pub fn KeSetPriorityThread(thread: Pvoid, priority: i32) -> i32;
     pub fn KeReadStateEvent(event: *mut KEvent) -> i32;
     pub fn KeWaitForMultipleObjects(
         count: u32,

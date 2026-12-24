@@ -41,6 +41,7 @@ EXPORTS
     KeReleaseSpinLock
     KeReleaseSpinLockFromDpcLevel
     KeSetEvent
+    KeSetPriorityThread
     KeWaitForMultipleObjects
     KeWaitForSingleObject
     KfRaiseIrql
