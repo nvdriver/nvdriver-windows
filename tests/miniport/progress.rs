@@ -104,6 +104,41 @@ fn retirement_requires_a_completed_invalidate() {
     }
 }
 
+/// The first invalidate completes; every later one stays pending.
+struct SecondPassPending {
+    triggers: Cell<u32>,
+}
+
+impl MmioAccess for SecondPassPending {
+    fn read32(&self, offset: u32) -> u32 {
+        match offset {
+            0x0007_0000 => 0,
+            0x00b8_30b0 if self.triggers.get() <= 1 => 0,
+            0x00b8_30b0 => 0x8000_0000,
+            0x00b8_0f10 | 0x00b8_0f14 => 5,
+            _ => panic!("unexpected read {offset:#x}"),
+        }
+    }
+
+    fn write32(&mut self, offset: u32, value: u32) {
+        if offset == 0x00b8_30b0 {
+            assert_eq!(value, 0x8000_00c3);
+            self.triggers.set(self.triggers.get() + 1);
+        }
+    }
+}
+
+// The verdict is the second pass's own: a first pass that completed does
+// not allow the pages to be reused when the second one timed out.
+#[test]
+fn retirement_fails_when_only_the_first_pass_completes() {
+    let mut bar = SecondPassPending {
+        triggers: Cell::new(0),
+    };
+    assert!(!super::retire_translations_gb202(&mut bar));
+    assert_eq!(bar.triggers.get(), 2);
+}
+
 // 621.01 1409F733E and 140A1EED5 both include zero and 8Ch.
 #[test]
 fn busy_equality_still_requires_another_sample() {
