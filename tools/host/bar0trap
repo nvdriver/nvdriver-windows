@@ -14,9 +14,12 @@ set -euo pipefail
 mode=${1:-status}
 vm=${VM:-win10}
 # The exact domain's QEMU process: libvirt's pid file, checked against the process's own guest name.
-pid=$(sudo -n cat "/run/libvirt/qemu/$vm.pid" 2>/dev/null) || { echo "VM $vm is not running (no libvirt pid file)"; exit 1; }
-case "$pid" in ''|*[!0-9]*) echo "unexpected pid file content for $vm"; exit 1;; esac
-sudo -n cat "/proc/$pid/cmdline" 2>/dev/null | tr '\0' '\n' | awk -F, -v want="guest=$vm" '$1 == want { found = 1 } END { exit !found }' \
+sudo -v || { echo "sudo authentication failed"; exit 1; }   # prompts if needed, so a later failure is not about the password
+pidfile="/run/libvirt/qemu/$vm.pid"
+sudo test -e "$pidfile" || { echo "VM $vm is not running (no $pidfile)"; exit 1; }
+pid=$(sudo cat "$pidfile") || { echo "cannot read $pidfile"; exit 1; }
+case "$pid" in ''|*[!0-9]*) echo "unexpected content in $pidfile"; exit 1;; esac
+sudo cat "/proc/$pid/cmdline" 2>/dev/null | tr '\0' '\n' | awk -F, -v want="guest=$vm" '$1 == want { found = 1 } END { exit !found }' \
   || { echo "process $pid is not the QEMU of domain $vm"; exit 1; }
 en=1; [ "$mode" = on ] && en=0
 cmds=$(mktemp)
