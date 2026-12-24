@@ -22,6 +22,12 @@ PR #166 review, two findings on `submit_async_ex`. Branch `fix/reset-and-compute
   - The stall does not follow the build: a freshly installed `2537` passed the same repro 3 of 3, and `2538` passed the loops that preceded the stall on the long-running `2537` session (50 compute sweeps beside the d3d12, d3d11 and vulkan groups; slots 18 before and after). What the long-running session had accumulated is not identified; the slot exhaustion reading stays INFERRED.
   - Forced hang on node 3 (`d3d12` group) and on node 0 (`cuda` group, 31.6 s): both recovered (`RstEngine`, `RstTimeout`, `RstTmoRet 0`), d3d12 16/16 and cuda 6/6 afterwards, device OK, no new minidump.
   - The hot installs locked the desktop, so the benchmark task refused to run (`FAIL LogonUI running (locked)`). Next: guarded restart of the guest on `2538` (marker 0 -> 1), then Status, the sweep groups, slots in use before and after one Steel Nomad run, the Steel Nomad score.
+- Result, VM, `2538` after the guarded restart (boot 20:00 guest time, boot guard `trial first boot, counter 0 -> 1`, Status OK, desktop unlocked):
+  - Steel Nomad, one run each, no warm-up: 12,888 and 12,930 (`C:\Temp\bench\b0r-2538-sn2`, `b0r-2538-sn3`; `2537`: 12,878 and 12,758). No Display or application error event.
+  - `capsweep.py --only cuda,opencl,d3d12,d3d11`: cuda 6/6, opencl 4/4, d3d12 16/16, d3d11 3/3 (`work\b0r_2538_cold.json`).
+  - Steel Nomad does not leak channel slots: over one run 121 contexts were created and all were destroyed, 43 slots at the peak, 39 after (`b0r\snleak3\all.txt`). The idle count on this boot is 36 to 43 (18 on the earlier long-running session); which processes hold them was not identified.
+  - Slot exhaustion is now MEASURED on `2538`: five `cuda_big.py` processes and the OpenCL helper started together from 39 slots in use. Three passed; two CUDA processes and the OpenCL helper hung until their 150 s limit. `b0r\repro_c1_klog.txt`: 11 `HwChFull` (0x40 in use), 11 `RootFail`, `D3dNoCh`, and `RstEngine` on nodes 0, 1, 2 and 8 repeated (44 in 150 s) without releasing the parked work. No adapter reset, no LiveKernelEvent, Status OK, 39 slots afterwards. That this is what stalled 3DMark's system-info scan in the `2537` suite stays INFERRED (the suite stall has no kernel log). Not fixed here: issue #170. The 64-entry staging limit against stock's 383 is issue #171.
+  - `2538` is last good (`C:\Temp\last_good.txt` = `C:\Temp\pkg_2538`).
 
 ---
 
