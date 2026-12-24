@@ -4,6 +4,30 @@ Running engineering log for `nvdriver-windows` (latest status at the top). Updat
 
 ---
 
+## 2026-12-23 · 736 · A released channel gives its private slot back: results on 20.0.16.2542
+
+Issue #170. Code at `cfb1dcf`, signed `.sys` SHA-256 `6354283EF4E8C58A90244CFD097C81D5A6E7FE6E73D7046F13A67CD4E4F9C07D`, package `C:\Temp\pkg_2542`. Disposable VFIO Windows VM, RTX 5090. All lines MEASURED on this build unless marked. Logs in `C:\Temp\agentwork\b0e`.
+
+- Hot install (`Trial\Hang` = 1):
+  - `d3dchurn.py 1000 1 keep` (one D3D12 device, a command queue created and released per round): 1,000 of 1,000 rounds, worst round 102 ms, `PrivFree` records only, no `PrivHeld`, slots 18 before and after. On 2540 the same test failed on round 64.
+  - Exhaustion (48 CUDA processes): 39 run, 9 refused within 3.5 s, slots back to 18.
+  - Sweep groups: cuda 6/6, opencl 4/4, d3d12 16/16, d3d11 3/3.
+  - Forced hangs, node 3 three times and node 0 twice: each recovers (node 0 after 34 s and 44 s), slots 18 after each, minidumps unchanged at 5.
+- Guarded restart with the trial key armed (boot 20:54, `trial first boot, counter 0 -> 1`, Status OK). Idle 36 of 256 slots in 16 address spaces.
+  - Cyberpunk alt-tab loop (to Notepad and back, `cploop.ps1`): 20 of 20, game alive and responding. Slots 39 before, 50 with the game and Notepad running, 39 after the game exits.
+  - Cyberpunk resolution loop (desktop 2560x1440 and 1920x1080 in turn; the virtual display has no 1280x720 mode, so the first attempt with that mode is void): 20 of 20. Slots 39 before, 54 during, 43 after; the 4 more are SystemSettings and ApplicationFrameHost with 2 each, both still running.
+  - Forced hangs on the desktop: node 3 three times, node 0 twice (30 s and 44 s), all recover; minidumps 5. The slot count does not return to its value before the first hang: 43 before, 51 after the first, 51 after each of the four that follow. The 8 more are explorer (7 to 12), ApplicationFrameHost (2 to 4) and copilotapphost (3 to 4); see the next item.
+  - `d3dchurn.py 1000 1 keep`: 1,000 of 1,000, worst round 89 ms, slots 51 before and after.
+  - Full capability sweep: every record as in `docs/capsweep/2026-12-23/nvdriver_2537.json` (`cmp_2537_2542.txt`).
+- Explorer's channel count (same boot; driver channel list `b0c\chan.py` beside Dxgkrnl's rundown `rundown.ps1` + `rdparse.py`):
+  - 4 at boot (Dxgkrnl: 2 devices, 4 contexts). 7 after Notepad was started for the first time, before any game activity (Dxgkrnl: 4 devices, 8 contexts). 12 after the first forced hang (Dxgkrnl after the third: 7 devices, 14 contexts) and still 12 after all five, although dwm restarted at least twice more (its process id changed after the node 3 runs and again after the node 0 runs).
+  - In every sample Dxgkrnl lists at least as many living explorer contexts as the driver has explorer channels. So the growth is explorer opening more devices while Dxgkrnl keeps the earlier ones alive; no channel was found whose context Dxgkrnl had destroyed. Why the first hang after a boot adds devices and the later ones do not was not investigated.
+  - NOT established: whether explorer does the same on stock (see the stock measurement in `report_b0d2.md`), and whether a forced hang of one engine restarts dwm on stock. If it does not, the dwm restart, and with it explorer's growth across hangs, is a difference of this driver's reset path.
+- `Trial` key deleted, guarded restart (boot 21:14, `trial first boot, counter 0 -> 1`, Status OK, desktop unlocked, minidumps 5, no watchdog report). Idle 36 of 256 slots in 16 address spaces. Quick suite, one run each: Cyberpunk 70.87 fps average (2541: 71.38), Steel Nomad 12,840 (2541: 12,817). Sweep groups cold: cuda 6/6, opencl 4/4, d3d12 16/16, d3d11 3/3. Exhaustion from 43 slots: 35 run, 13 refused with CUresult 700 within 2.9 s, slots back to 43. Without the `Trial` key the fault ioctl is refused. `2542` is now last good.
+- Not done: stock's handling behind `DxgkCbDestroyContextAllocation` (what the video memory manager asks of the driver), stock's channel limit and creation point, stock's idle channel count. The invalidate-then-free order is this driver's own.
+
+---
+
 ## 2026-12-23 · 736 · A released channel gives its private slot back (trial build 20.0.16.2542, pre-flight)
 
 Issue #170, branch `fix/channel-slot-reuse` on `97772fc` (PR #166 merged, 2541).
