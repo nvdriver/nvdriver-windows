@@ -4,6 +4,18 @@ Running engineering log for `nvdriver-windows` (latest status at the top). Updat
 
 ---
 
+## 2026-12-24 · 736 · Doorbells per submission: counters by site and one doorbell for the producer channel behind `Trial\Exp` mask 40h (trial build 20.0.16.2553, pre-flight)
+
+Issue #153. Branch `perf/hw-queues`, started from `2ebacee` (head of `perf/intr-completion`, 2552, signed `.sys` SHA-256 `82898DEDCFC112AF0B3767112FB7B424A5AA6CCE042ADD725CEA7CCE0FE3694C`, last good). No change without a `Trial` value.
+
+- READ in this tree (`submit_d3d_async`): a submission with a resident list on a context that has a producer channel rings, in this order, (1) the producer channel for its 24-byte transition record (a semaphore release of the lane's sequence at the producer's base `+20h`), (2) each sibling that has a range, (3) the context's channel once, for the payload and the progress / fence record together, (4) the producer channel again for its list and completion record. The earlier statement "the main channel is rung twice (payload, then fence record)" was wrong: the second doorbell of the pair is on the producer channel, and both of that channel's doorbells are written by the same call. The acquire doorbell on the context's channel exists only when the producer on a lane changes (173 per Steel Nomad run, 2551).
+- READ: three doorbell sites were not counted by `kick` (channel start, sibling start, and the context's channel for a submission without a resident list); the last is now counted on its own.
+- 2553: counters by site (indexed submissions, producer record, sibling, main, producer list, inline main, records folded); `Trial\Exp` mask value 40h writes the producer's transition record without a doorbell, so the doorbell of the producer's list, at the end of the same call and on the same ring, publishes both. What waits on the record: the acquire on the context's channel and on the siblings when the producer changed; with the bit they wait until the end of the call instead of its start. What stock does at this point is being read (`C:\Temp\agentwork\a5p2\rea_kick.md`); not yet stated here.
+- [V] offline: validate_all, see the results entry.
+- Plan: guarded hot install, guarded restart; counters over one Steel Nomad run with and without the bit; two same-boot pairs each of Steel Nomad and Wukong.
+
+---
+
 ## 2026-12-24 · 736 · Review fixes for PR #178: results on 20.0.16.2552 (now last good)
 
 Issue #153. PR #178, branch `perf/intr-completion`, code on `ed49d19` (2552, signed `.sys` SHA-256 `82898DEDCFC112AF0B3767112FB7B424A5AA6CCE042ADD725CEA7CCE0FE3694C`, `C:\Temp\pkg_2552`). All of it in the disposable VFIO Windows VM; nothing on bare metal. One hot install, two guarded restarts, minidump count 5 throughout (unchanged), boot guard 0 -> 1 on both boots.

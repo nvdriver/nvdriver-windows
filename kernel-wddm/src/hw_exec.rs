@@ -274,6 +274,10 @@ pub const EXP_ONE_MAIN_KICK: u32 = 4;
 /// Same effect as `Trial\Timeslice` bits 0 and 1.
 pub const EXP_TIMESLICE_COMPUTE: u32 = 0x10;
 pub const EXP_TIMESLICE_GRAPHICS: u32 = 0x20;
+/// The producer channel of an indexed submission is rung once: its
+/// transition record is published by the doorbell of its list, which the
+/// same call writes after the main range, not by one of its own.
+pub const EXP_ONE_PRODUCER_KICK: u32 = 0x40;
 
 #[inline]
 pub fn exp(bit: u32) -> bool {
@@ -281,7 +285,7 @@ pub fn exp(bit: u32) -> bool {
 }
 
 /// Diagnostic counters read by `IOCTL_NV_ADMIN_TRIAL`.
-pub const TRIAL_COUNTERS: usize = 16;
+pub const TRIAL_COUNTERS: usize = 24;
 pub static TRIAL_COUNT: [AtomicU32; TRIAL_COUNTERS] = [const { AtomicU32::new(0) }; TRIAL_COUNTERS];
 pub const TC_SUBMIT_CACHE: usize = 0;
 pub const TC_SUBMIT_TLB: usize = 1;
@@ -295,6 +299,18 @@ pub const TC_KEPT: usize = 9;
 /// its own, and those where `EXP_ONE_MAIN_KICK` left it to the main range.
 pub const TC_ACQUIRE_KICK: usize = 13;
 pub const TC_ACQUIRE_FOLDED: usize = 14;
+/// Indexed submissions published, and doorbells by site: the producer's
+/// transition record, a sibling's range, the main range, the producer's
+/// list, the main range of a submission without a resident list; then the
+/// transition records `EXP_ONE_PRODUCER_KICK` left to the list's doorbell.
+/// `TC_KICK` stays the sum of the first four and the acquire doorbells.
+pub const TC_SUB_INDEXED: usize = 15;
+pub const TC_KICK_PRODUCER_SYNC: usize = 16;
+pub const TC_KICK_SIBLING: usize = 17;
+pub const TC_KICK_MAIN: usize = 18;
+pub const TC_KICK_PRODUCER_LIST: usize = 19;
+pub const TC_KICK_INLINE: usize = 20;
+pub const TC_SYNC_FOLDED: usize = 21;
 
 #[inline]
 pub fn trial_count(i: usize) {
@@ -2284,6 +2300,11 @@ impl HwExecManager {
         }
         fence(Ordering::SeqCst);
         trial_count(TC_KICK);
+        trial_count(if s == GP_PRODUCER {
+            TC_KICK_PRODUCER_LIST
+        } else {
+            TC_KICK_SIBLING
+        });
         bar0.write32(NV_VIRTUAL_FUNCTION_DOORBELL_BAR0, sib.work_submit_token);
     }
 
@@ -3413,6 +3434,7 @@ impl HwExecManager {
             }
             fence(Ordering::SeqCst);
             if !trial_mute(&ch.trial_muted, ch.node_ordinal, ch.chan_handle, put) {
+                trial_count(TC_KICK_INLINE);
                 bar0.write32(NV_VIRTUAL_FUNCTION_DOORBELL_BAR0, ch.work_submit_token);
             }
         }
@@ -3933,6 +3955,9 @@ impl HwExecManager {
         };
         fence(Ordering::SeqCst);
         trial_count(TC_KICK);
+        if !wait {
+            trial_count(TC_KICK_PRODUCER_SYNC);
+        }
         bar0.write32(NV_VIRTUAL_FUNCTION_DOORBELL_BAR0, token);
     }
 
@@ -4001,8 +4026,15 @@ impl HwExecManager {
             return None;
         }
         if let Some(gate) = sync {
+            trial_count(TC_SUB_INDEXED);
             self.channels[ch_idx].siblings[GP_PRODUCER].arm_fence(fence_id);
-            unsafe { self.publish_group_sync(bar0, ch_idx, gate, fence_id, false, true) };
+            // The producer's list is rung at the end of this call for every
+            // submission that has a transition record, on the same ring.
+            let own = !exp(EXP_ONE_PRODUCER_KICK);
+            if !own {
+                trial_count(TC_SYNC_FOLDED);
+            }
+            unsafe { self.publish_group_sync(bar0, ch_idx, gate, fence_id, false, own) };
         }
         let mut any_sib_rang = sync.is_some();
         for s in 1..lim {
@@ -4104,6 +4136,7 @@ impl HwExecManager {
                 fence(Ordering::SeqCst);
                 if !trial_mute(&ch.trial_muted, ch.node_ordinal, ch.chan_handle, put) {
                     trial_count(TC_KICK);
+                    trial_count(TC_KICK_MAIN);
                     bar0.write32(NV_VIRTUAL_FUNCTION_DOORBELL_BAR0, ch.work_submit_token);
                 }
                 if ch
