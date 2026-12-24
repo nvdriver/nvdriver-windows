@@ -45,7 +45,8 @@ class SoakTests(unittest.TestCase):
                 if drop and drop(h, n): it.joinpath(drop.__defaults__[0]).unlink()
                 tt = a
                 while tt <= e:
-                    temps.append(f"{tt:%Y-%m-%dT%H:%M:%S},{temp(h)},570"); tt += timedelta(seconds=30)
+                    if temp(h) is not None: temps.append(f"{tt:%Y-%m-%dT%H:%M:%S},{temp(h)},570")
+                    tt += timedelta(seconds=30)
                 res = "FAIL sn r1" if bad_iteration == n else "OK"
                 runs.append(f"{n},{label},{start:%Y-%m-%dT%H:%M:%S},{e:%Y-%m-%dT%H:%M:%S},{res}")
                 ip = e + timedelta(seconds=90)
@@ -121,6 +122,9 @@ class SoakTests(unittest.TestCase):
         self.cannot(self.build(drop=no_cp_late), "cp: no frame figures after hour 2")
         def no_sn_ref(h, n, name="sn_r1.3dmark-result"): return h == 2
         self.cannot(self.build(drop=no_sn_ref), "sn: no frame figures from hour 2")
+        self.cannot(self.build(temp=lambda h: None if h == 4 else 65), "sn: ran in hour 4 but there are no temperature samples")
+        self.cannot(self.build(temp=lambda h: None if h == 2 else 65), "no temperature samples from hour 2")
+        self.cannot(self.build(temp=lambda h: None if h >= 3 else 65), "no temperature samples after hour 2")
         self.cannot(self.build(idle_blank_hour=2), "no readable idle point in hour 2")
         self.cannot(self.build(idle_blank_hour=4), "unreadable figure")
 

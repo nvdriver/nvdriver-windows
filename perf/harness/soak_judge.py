@@ -165,7 +165,8 @@ def judge(d, suite_root=None):
         elif not any(h in heat[w] for h in later): missing.append(f"{w}: no temperature samples after hour 2")
         else:
             for h in later:
-                if h in heat[w] and heat[w][h] - heat[w][2] > TEMP_C:
+                if h not in heat[w]: missing.append(f"{w}: ran in hour {h} but there are no temperature samples for its steady state")
+                elif heat[w][h] - heat[w][2] > TEMP_C:
                     fails.append(f"{w}: hour {h}: steady-state temperature {heat[w][h]:.1f} C against {heat[w][2]:.1f} C in hour 2 (limit +{TEMP_C:.0f} C)")
     # idle points
     idle = []
