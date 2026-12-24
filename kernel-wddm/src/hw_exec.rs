@@ -256,6 +256,60 @@ pub fn mark_pt_dirty() {
     PT_DIRTY.store(true, Ordering::Release);
 }
 
+/// `Trial\Exp` at device start: the experiment mask, and whether
+/// `IOCTL_NV_ADMIN_TRIAL` may change it while the device runs (only when
+/// the experimenter created the value). Absent on an installed system.
+pub static EXP_ADMITTED: AtomicU32 = AtomicU32::new(0);
+pub static EXP: AtomicU32 = AtomicU32::new(0);
+/// Submission without the cache-invalidate token wait.
+pub const EXP_NO_SUBMIT_CACHE: u32 = 1;
+/// Submission without the translation invalidate after a table change.
+pub const EXP_NO_SUBMIT_TLB: u32 = 2;
+/// The acquire entry of the main channel is published by the kick of the
+/// main range that follows it, not by one of its own.
+pub const EXP_ONE_MAIN_KICK: u32 = 4;
+
+#[inline]
+pub fn exp(bit: u32) -> bool {
+    EXP.load(Ordering::Relaxed) & bit != 0
+}
+
+/// Diagnostic counters read by `IOCTL_NV_ADMIN_TRIAL`.
+pub const TRIAL_COUNTERS: usize = 16;
+pub static TRIAL_COUNT: [AtomicU32; TRIAL_COUNTERS] = [const { AtomicU32::new(0) }; TRIAL_COUNTERS];
+pub const TC_SUBMIT_CACHE: usize = 0;
+pub const TC_SUBMIT_TLB: usize = 1;
+pub const TC_RETIRE: usize = 2;
+pub const TC_KICK: usize = 3;
+pub const TC_SUBMIT_SKIPPED: usize = 4;
+
+#[inline]
+pub fn trial_count(i: usize) {
+    TRIAL_COUNT[i].fetch_add(1, Ordering::Relaxed);
+}
+
+/// Full invalidates by call site: key = source line | file tag << 16.
+pub const FLUSH_SITES: usize = 32;
+pub static FLUSH_SITE_KEY: [AtomicU32; FLUSH_SITES] = [const { AtomicU32::new(0) }; FLUSH_SITES];
+pub static FLUSH_SITE_COUNT: [AtomicU32; FLUSH_SITES] = [const { AtomicU32::new(0) }; FLUSH_SITES];
+
+fn count_flush_site(at: &core::panic::Location<'_>) {
+    let file = at.file().as_bytes();
+    let tag = file.len().checked_sub(7).map_or(0, |i| u32::from(file[i]));
+    let key = (tag << 16) | (at.line() & 0xffff);
+    for (k, n) in FLUSH_SITE_KEY.iter().zip(FLUSH_SITE_COUNT.iter()) {
+        let seen = k.load(Ordering::Relaxed);
+        if seen == key
+            || (seen == 0
+                && k.compare_exchange(0, key, Ordering::AcqRel, Ordering::Relaxed)
+                    .map_or_else(|other| other == key, |_| true))
+        {
+            n.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+    }
+}
+
 /// Invalidates SysMem lines in the GB202 L2 cache without nuking the MMU TLB
 /// when no page tables have changed since the last full `flush_tlb_gb202`.
 #[inline(never)]
@@ -274,11 +328,19 @@ pub fn flush_l2_sysmem_gb202(bar0: &mut impl MmioAccess) {
 /// Flushes full MMU TLB + L2 SysMem when page tables changed (`PT_DIRTY`),
 /// otherwise only invalidates L2 SysMem lines for CPU-written SysMem pushbuffers.
 #[inline(never)]
+#[track_caller]
 pub fn flush_for_submit_gb202(bar0: &mut impl MmioAccess) {
-    if PT_DIRTY.swap(false, Ordering::AcqRel) {
+    let mask = EXP.load(Ordering::Relaxed);
+    if PT_DIRTY.load(Ordering::Acquire) && mask & EXP_NO_SUBMIT_TLB == 0 {
+        PT_DIRTY.store(false, Ordering::Release);
+        trial_count(TC_SUBMIT_TLB);
         flush_tlb_gb202(bar0);
-    } else {
+    } else if mask & EXP_NO_SUBMIT_CACHE == 0 {
+        trial_count(TC_SUBMIT_CACHE);
         flush_l2_sysmem_gb202(bar0);
+    } else {
+        trial_count(TC_SUBMIT_SKIPPED);
+        fence(Ordering::SeqCst);
     }
 }
 
@@ -294,7 +356,9 @@ static TLB_OVERLAPS: AtomicU32 = AtomicU32::new(0);
 
 /// IRQL <= DISPATCH_LEVEL.
 #[inline(never)]
+#[track_caller]
 pub fn flush_tlb_gb202(bar0: &mut impl MmioAccess) {
+    count_flush_site(core::panic::Location::caller());
     if TLB_BUSY.load(Ordering::Acquire) {
         let n = TLB_OVERLAPS.fetch_add(1, Ordering::Relaxed);
         if n < 8 {
@@ -318,6 +382,7 @@ pub fn retire_translations_gb202(bar0: &mut impl MmioAccess) -> bool {
     // SAFETY: a zeroed KSPIN_LOCK is an initialized one; IRQL <= DISPATCH_LEVEL.
     let _serial = unsafe { TLB_LOCK.lock_raise_to_dpc() };
     TLB_BUSY.store(true, Ordering::Release);
+    trial_count(TC_RETIRE);
     flush_tlb_gb202_locked(bar0);
     let done = flush_tlb_gb202_locked(bar0);
     TLB_BUSY.store(false, Ordering::Release);
@@ -2191,6 +2256,7 @@ impl HwExecManager {
             );
         }
         fence(Ordering::SeqCst);
+        trial_count(TC_KICK);
         bar0.write32(NV_VIRTUAL_FUNCTION_DOORBELL_BAR0, sib.work_submit_token);
     }
 
@@ -3777,6 +3843,7 @@ impl HwExecManager {
         sync: GpSync,
         fence_id: u32,
         wait: bool,
+        kick: bool,
     ) {
         let ch = &mut self.channels[ch_idx];
         let (pb, va, gp, put, userd, token, mask) = if wait {
@@ -3824,6 +3891,10 @@ impl HwExecManager {
             )
         };
         *put = (*put + 1) & mask;
+        if !kick {
+            // The caller publishes this entry with the range that follows.
+            return;
+        }
         fence(Ordering::SeqCst);
         unsafe {
             ptr::write_volatile(
@@ -3832,6 +3903,7 @@ impl HwExecManager {
             )
         };
         fence(Ordering::SeqCst);
+        trial_count(TC_KICK);
         bar0.write32(NV_VIRTUAL_FUNCTION_DOORBELL_BAR0, token);
     }
 
@@ -3901,7 +3973,7 @@ impl HwExecManager {
         }
         if let Some(gate) = sync {
             self.channels[ch_idx].siblings[GP_PRODUCER].arm_fence(fence_id);
-            unsafe { self.publish_group_sync(bar0, ch_idx, gate, fence_id, false) };
+            unsafe { self.publish_group_sync(bar0, ch_idx, gate, fence_id, false, true) };
         }
         let mut any_sib_rang = sync.is_some();
         for s in 1..lim {
@@ -3919,7 +3991,9 @@ impl HwExecManager {
         }
         if let Some(gate) = acquire {
             if has_main {
-                unsafe { self.publish_group_sync(bar0, ch_idx, gate, fence_id, true) };
+                // The main range below writes GP_PUT and rings once more.
+                let own = !(gp_va != 0 && exp(EXP_ONE_MAIN_KICK));
+                unsafe { self.publish_group_sync(bar0, ch_idx, gate, fence_id, true, own) };
             }
         }
 
@@ -3995,6 +4069,7 @@ impl HwExecManager {
                 }
                 fence(Ordering::SeqCst);
                 if !trial_mute(&ch.trial_muted, ch.node_ordinal, ch.chan_handle, put) {
+                    trial_count(TC_KICK);
                     bar0.write32(NV_VIRTUAL_FUNCTION_DOORBELL_BAR0, ch.work_submit_token);
                 }
                 if ch

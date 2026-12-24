@@ -71,6 +71,45 @@ pub const IOCTL_NV_ADMIN_FORCE_NO_ROOT: u32 = 0x08DE_00EC;
 /// many channels, and how many slots are left. No input.
 pub const IOCTL_NV_ADMIN_CHANNELS: u32 = 0x08DE_00E8;
 
+/// Experiment switch and diagnostic counters. Request: empty, or
+/// `{ u32 mask }` to replace the experiment mask, which is refused unless
+/// the experimenter created `Trial\Exp` before the device started. Reply:
+/// `{ u32 mask, u32 admitted, u32 counters[16], { u32 site, u32 count }[32] }`
+/// (`hw_exec::TRIAL_COUNT`, `hw_exec::FLUSH_SITE_*`).
+pub const IOCTL_NV_ADMIN_TRIAL: u32 = 0x08DE_00DC;
+const TRIAL_REPLY_BYTES: usize =
+    4 * (2 + crate::hw_exec::TRIAL_COUNTERS + 2 * crate::hw_exec::FLUSH_SITES);
+
+fn handle_trial(buf: &mut [u8], in_len: usize) -> Result<usize, NtStatus> {
+    use crate::hw_exec as hw;
+    if let Some(mask) = buf
+        .get(..in_len)
+        .and_then(|b| b.first_chunk::<4>())
+        .map(|w| u32::from_le_bytes(*w))
+    {
+        if hw::EXP_ADMITTED.load(Ordering::Relaxed) != 1 {
+            return Err(NtStatus::INVALID_DEVICE_REQUEST);
+        }
+        hw::EXP.store(mask, Ordering::Release);
+        klog::record(b"TrialExp", u64::from(mask), 1, 0, 0xa);
+    }
+    if buf.len() < TRIAL_REPLY_BYTES {
+        return Err(NtStatus::BUFFER_TOO_SMALL);
+    }
+    let sites = hw::FLUSH_SITE_KEY
+        .iter()
+        .zip(hw::FLUSH_SITE_COUNT.iter())
+        .flat_map(|(k, n)| [k, n]);
+    let words = [&hw::EXP, &hw::EXP_ADMITTED]
+        .into_iter()
+        .chain(hw::TRIAL_COUNT.iter())
+        .chain(sites);
+    for (dst, word) in buf.chunks_exact_mut(4).zip(words) {
+        dst.copy_from_slice(&word.load(Ordering::Relaxed).to_le_bytes());
+    }
+    Ok(TRIAL_REPLY_BYTES)
+}
+
 /// # Safety
 /// PASSIVE_LEVEL, with `out` the METHOD_BUFFERED system buffer.
 #[inline(never)]
@@ -743,6 +782,7 @@ unsafe fn handle_admin_device_control(irp: *mut Irp) -> NtStatusRaw {
         || ioctl == IOCTL_NV_ADMIN_CLEAR_KLOG
         || ioctl == IOCTL_NV_ADMIN_PEEK
         || ioctl == IOCTL_NV_ADMIN_CHANNELS
+        || ioctl == IOCTL_NV_ADMIN_TRIAL
         || ioctl == IOCTL_NV_ADMIN_FORCE_HANG
         || ioctl == IOCTL_NV_ADMIN_FORCE_NO_ROOT;
     if (ioctl & 0x3) != 0 || !supported_ioctl {
@@ -769,6 +809,17 @@ unsafe fn handle_admin_device_control(irp: *mut Irp) -> NtStatusRaw {
         }
         let out = unsafe { core::slice::from_raw_parts_mut(sys_buf.cast::<u8>(), out_len) };
         return match unsafe { handle_channels(out) } {
+            Ok(written) => unsafe { complete_irp(irp, NtStatus::SUCCESS, written) },
+            Err(status) => unsafe { complete_irp(irp, status, 0) },
+        };
+    }
+    if ioctl == IOCTL_NV_ADMIN_TRIAL {
+        if sys_buf.is_null() || out_len == 0 {
+            return unsafe { complete_irp(irp, NtStatus::INVALID_PARAMETER, 0) };
+        }
+        // The system buffer holds max(in_len, out_len) bytes.
+        let buf = unsafe { core::slice::from_raw_parts_mut(sys_buf.cast::<u8>(), out_len) };
+        return match handle_trial(buf, in_len.min(out_len)) {
             Ok(written) => unsafe { complete_irp(irp, NtStatus::SUCCESS, written) },
             Err(status) => unsafe { complete_irp(irp, status, 0) },
         };
