@@ -340,6 +340,21 @@ pub const EXP_SHARED_SIBLINGS: u32 = 0x1000;
 /// block all zero but the engine type); each channel then takes its
 /// address space from its share.
 pub const EXP_SHARED_NO_GROUP_VA: u32 = 0x2000;
+/// With `EXP_SHARED_GROUP` and `EXP_SHARED_SIBLINGS`: the sibling channels
+/// of a context name one share of their own with flags 1 instead of their
+/// context channel's. On 2557 the firmware refused the compute object of a
+/// sibling on the flags-0 share (status 31h); the sibling channels of an
+/// indexed context are allocated with channel flag 10h, which 621.47
+/// 140e7051a sets only for a type-2 queue with private flag bit 10, a
+/// queue that 14191a3b0 puts on a flags-1 share.
+pub const EXP_SIBLING_ASYNC_SHARE: u32 = 0x4000;
+/// With `EXP_SHARED_GROUP`: a sibling channel is bound to the group's
+/// context images before its engine objects are allocated (diagnostic
+/// order; the context channel is promoted before its objects too).
+pub const EXP_SIBLING_BIND_FIRST: u32 = 0x8000;
+/// With `EXP_SHARED_GROUP`: the sibling channels are allocated with the
+/// channel flags of the context channel (diagnostic: without 1000_0010h).
+pub const EXP_SIBLING_PLAIN_FLAGS: u32 = 0x1_0000;
 
 #[inline]
 pub fn exp(bit: u32) -> bool {
@@ -763,6 +778,9 @@ pub struct HwChannel {
     /// The channel's context share (class 9067h) under `tsg_handle`.
     /// Zero: the channel was allocated without one.
     pub share_handle: u32,
+    /// The share of this channel's sibling channels under `tsg_handle`
+    /// (`EXP_SIBLING_ASYNC_SHARE`). Zero: none.
+    pub sib_share_handle: u32,
     /// Slot, plus one, of the channel that owns `tsg_handle` when this
     /// channel joined another context's group. Zero: the group is its own.
     pub guest_of: u8,
@@ -2118,11 +2136,45 @@ impl HwExecManager {
         compute_queue: bool,
     ) -> u8 {
         let client = gsp.static_info.internal_client;
-        let share = if exp(EXP_SHARED_SIBLINGS) {
+        let grouped = self.channels[ch_idx].share_handle != 0;
+        let mut share = if exp(EXP_SHARED_SIBLINGS) {
             self.channels[ch_idx].share_handle
         } else {
             0
         };
+        if share != 0 && exp(EXP_SIBLING_ASYNC_SHARE) {
+            // Class 9067h, 10h bytes: address space, flags 1, id 0.
+            let h = self.alloc_rm_handle();
+            let va_h = self.vaspaces[va_idx].gsp_vaspace_handle;
+            zero_slice(&mut self.rpc_buf[..0x10]);
+            self.rpc_buf[0x00..0x04].copy_from_slice(&va_h.to_le_bytes());
+            self.rpc_buf[0x04..0x08].copy_from_slice(&1u32.to_le_bytes());
+            let res = gsp.forward_rm_alloc_live(
+                bar0,
+                client,
+                tsg_h,
+                h,
+                CLASS_CONTEXT_SHARE,
+                &mut self.rpc_buf[..0x10],
+            );
+            klog::record(
+                b"HwShare",
+                u64::from(self.channels[ch_idx].context_handle),
+                u64::from(h),
+                2,
+                u64::from(res.status().0),
+            );
+            if !matches!(res, AllocReceipt::Absent(_)) {
+                self.channels[ch_idx].sib_share_handle = h;
+            }
+            if res != AllocReceipt::Accepted {
+                if matches!(res, AllocReceipt::Unresolved(_)) {
+                    self.channels[ch_idx].owner = release::Owner::Unresolved;
+                }
+                return 0;
+            }
+            share = h;
+        }
         let mut created = 0u8;
         let indexed = members & 1 != 0;
         // 0x141983625 allocates the producer before attached child
@@ -2186,7 +2238,9 @@ impl HwExecManager {
             write_mem_desc(&mut self.rpc_buf, 0xb0, userd.phys_addr(), 0x200);
             write_mem_desc(&mut self.rpc_buf, 0xc8, inst.phys_addr(), 0x200);
             write_mem_desc(&mut self.rpc_buf, 0xe0, mthd.phys_addr(), 0x1_0000);
-            let (flags, internal) = user_channel_flags(if indexed { 0x1000_0010 } else { 0 });
+            let plain = grouped && exp(EXP_SIBLING_PLAIN_FLAGS);
+            let (flags, internal) =
+                user_channel_flags(if indexed && !plain { 0x1000_0010 } else { 0 });
             self.rpc_buf[0x14..0x18].copy_from_slice(&flags.to_le_bytes());
             self.rpc_buf[0xfc..0x100].copy_from_slice(&internal.to_le_bytes());
             let r_ch = gsp.forward_rm_alloc_live(
@@ -2238,6 +2292,15 @@ impl HwExecManager {
             }
             // Shared backing is already initialized by the TSG owner.
             flush_tlb_gb202(bar0);
+            let bind_first = grouped && exp(EXP_SIBLING_BIND_FIRST);
+            if bind_first
+                && self
+                    .bind_gr_channel(gsp, bar0, va_idx, chan_h, main_va, patch_va)
+                    .is_none()
+            {
+                klog::record(b"SibFail", u64::from(chan_h), s as u64, 5, 0);
+                break;
+            }
             let mut objects = GrObjects::default();
             let built = self.gr_objects(gsp, bar0, chan_h, role, ch_idx, &mut objects);
             let sib = &mut self.channels[ch_idx].siblings[s];
@@ -2252,9 +2315,10 @@ impl HwExecManager {
             };
             sib.grce_handle = objects.copy;
             let bound = built.is_some()
-                && self
-                    .bind_gr_channel(gsp, bar0, va_idx, chan_h, main_va, patch_va)
-                    .is_some();
+                && (bind_first
+                    || self
+                        .bind_gr_channel(gsp, bar0, va_idx, chan_h, main_va, patch_va)
+                        .is_some());
             if !bound {
                 klog::record(
                     b"SibFail",
@@ -2990,6 +3054,7 @@ impl HwExecManager {
         ch.va_slot = va_slot;
         ch.fb_slot_tag = fb_slot_tag;
         ch.share_handle = 0;
+        ch.sib_share_handle = 0;
         ch.guest_of = host.map_or(0, |(i, ..)| i as u8 + 1);
         ch.owner_pid = 0;
         ch.submissions.store(0, Ordering::Relaxed);

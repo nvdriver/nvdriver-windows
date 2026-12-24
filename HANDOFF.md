@@ -4,6 +4,25 @@ Running engineering log for `nvdriver-windows` (latest status at the top). Updat
 
 ---
 
+## 2026-12-24 · 736 · Shared group trial: firmware replies on 2557; three switches for the sibling channels behind `Trial\Exp` masks 4000h / 8000h / 10000h (trial build 20.0.16.2558, pre-flight)
+
+Issue #153. Branch `perf/hw-queues`. 2557 = `46baf1f` (`C:\Temp\pkg_2557`); 2552 stays last good. Disposable VFIO Windows VM, guarded restart 4 (boot guard 0 -> 1, minidump count 5, unchanged, driver status OK). The hot install of 2557 after the refused attempt on 2556 did not take either (device in the failed-start state until the restart): a refused shared-group attempt leaves the image unloadable. Cause not found.
+
+- MEASURED on 2557 (`C:\Temp\agentwork\a5p2\par_r400`, `par_r1400`, `par_r3400`; in each the share with flags 0, the node-3 channel on it, its graphics context and its depth-cull bind were accepted, and the context then got no channel, so the probe failed with `887A0005h`):
+
+| mask | first sibling channel (the indexed producer) | status |
+|---|---|---|
+| 400h (sibling names no share) | channel allocation refused | 1Fh |
+| 1400h (sibling names its context channel's share) | channel accepted, compute object (CEC0h) refused | 31h |
+| 3400h (same, group without an address space) | channel accepted, compute object (CEC0h) refused | 31h |
+
+- So a channel of a group that has a share must name one, and the group's address space is not what the refusal depends on.
+- INFERRED, not shown: the sibling channels of an indexed context are allocated with channel flags `1000_0010h`. READ (`a5p2\rea_tsg_queue.md` 2.4): 621.47 `140e7051a` sets flag 10h only for a type-2 queue with private flag bit 10, and `14191a3b0` puts such a queue on a share with flags 1. A channel with flag 10h on a flags-0 share may be what the firmware refuses.
+- 2558, no change without a `Trial` value, each with 400h: mask 4000h (with 1000h) gives the sibling channels of a context one share of their own with flags 1 (freed after the sibling channels, before the context channel's share); mask 8000h binds a sibling to the context images before its objects are allocated (a new `SibFail` stage 5 when that bind fails); mask 10000h allocates the siblings with the context channel's flags. 8000h and 10000h are diagnostic.
+- Plan: validate_all, install, guarded restart, `par` / `par2` with masks 5400h, 9400h, 11400h, then the accepted one with 180h; criterion `par` / `par2` at 0.9 of stock without starving the heavy packet.
+
+---
+
 ## 2026-12-24 · 736 · Shared group trial: 2556 after a restart; failure records for sibling channels and a group without an address space behind `Trial\Exp` mask 2000h (trial build 20.0.16.2557, pre-flight)
 
 Issue #153. Branch `perf/hw-queues`. 2556 = `76e5fd0`; 2552 stays last good. Disposable VFIO Windows VM, guarded restart 3 (boot guard 0 -> 1, minidump count 5, unchanged, driver status OK).

@@ -135,6 +135,7 @@ impl HwChannel {
             client: self.rm_client,
         };
         if session.free(self.tsg_handle, &mut self.chan_handle)
+            && session.free(self.tsg_handle, &mut self.sib_share_handle)
             && session.free(self.tsg_handle, &mut self.share_handle)
             && (self.leave_group() || session.free(device, &mut self.tsg_handle))
         {
@@ -311,7 +312,9 @@ impl HwChannel {
                 return false;
             }
         }
-        if !session.free(group, &mut self.share_handle) {
+        if !session.free(group, &mut self.sib_share_handle)
+            || !session.free(group, &mut self.share_handle)
+        {
             return false;
         }
         if !self.leave_group() && !session.free(device, &mut self.tsg_handle) {
