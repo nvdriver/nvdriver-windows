@@ -4,6 +4,17 @@ Running engineering log for `nvdriver-windows` (latest status at the top). Updat
 
 ---
 
+## 2026-12-24 · 736 · Shared group trial: 2556 after a restart; failure records for sibling channels and a group without an address space behind `Trial\Exp` mask 2000h (trial build 20.0.16.2557, pre-flight)
+
+Issue #153. Branch `perf/hw-queues`. 2556 = `76e5fd0`; 2552 stays last good. Disposable VFIO Windows VM, guarded restart 3 (boot guard 0 -> 1, minidump count 5, unchanged, driver status OK).
+
+- MEASURED on 2556, mask 0 (`a5p2\par_q0`): the deficit is unchanged (`par` compute beside graphics 0.063 / 0.081 of stock, `par2` 0.317 / 0.373).
+- MEASURED on 2556, mask 400h (`a5p2\par_q400`): the firmware accepted the share with flags 0, the node-3 channel on it, its graphics context and its depth-cull bind; the context then got no channel (`RootFail`, three group members wanted) and both probes failed to create their queue (`887A0005h`). No object was refused (`GrObjErr` absent), so a sibling channel failed at its allocation, its context bind or its token; none of those three wrote a record. Which one is not known. Mask set back to 0; no fault record, no reset.
+- 2557, no change without a `Trial` value: a `SibFail` record at each of those three exits (channel handle, member, stage 1 allocation with the status / 2 objects / 3 bind / 4 token). `Trial\Exp` mask 2000h, with 400h: the group of the node-3 channel names no address space. READ: the group of a hardware-scheduled context on 621.47 is allocated with an all-zero block but the engine type (`141915c90`), and every queue channel names a share (`140e7051a`..`140e70821`, `+18h`). INFERRED: a group that names an address space and channels that name shares are two models the firmware does not mix; 3400h is the layout read from stock.
+- Plan: validate_all, install, guarded restart (a hot install after a refused attempt did not take on 2556), `par` / `par2` with masks 400h (reads the stage), 1400h, 3400h, then 3580h.
+
+---
+
 ## 2026-12-24 · 736 · Preemption bind: results on 20.0.16.2554; one channel group for the direct and the compute queue behind `Trial\Exp` mask 400h (trial build 20.0.16.2555, pre-flight)
 
 Issue #153. Branch `perf/hw-queues`. 2554 = `33bce6d` (signed `.sys` SHA-256 `02BF453C...`, `C:\Temp\pkg_2554`); 2552 stays last good. All in the disposable VFIO Windows VM: one guarded hot install and one guarded restart of 2554 (boot guard 0 -> 1, minidump count 5, unchanged).
