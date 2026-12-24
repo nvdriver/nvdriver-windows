@@ -3543,6 +3543,7 @@ impl HwExecManager {
         sub_offsets: &[u32; GP_CHANNELS],
         pre_gp: &[u64],
         indexed: bool,
+        inline_subctx: bool,
         sequence: u32,
         lane: usize,
         fence_id: u32,
@@ -3713,7 +3714,19 @@ impl HwExecManager {
             {
                 return Some(true);
             }
-            unsafe { self.submit_async_ex(bar0, ch_idx, setup, fence_id, engine_ordinal, 0, false) }
+            // A compute list with a subcontext table (621.47 140e62a61..140e62b9b)
+            // goes to the sibling channels; every other inline list stays whole.
+            unsafe {
+                self.submit_async_ex(
+                    bar0,
+                    ch_idx,
+                    setup,
+                    fence_id,
+                    engine_ordinal,
+                    0,
+                    inline_subctx && !indexed,
+                )
+            }
         };
         // The producer's waits depend on both preceding streams. Publish
         // its UMD list at final commit, then track its own WFI completion.

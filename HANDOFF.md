@@ -4,6 +4,19 @@ Running engineering log for `nvdriver-windows` (latest status at the top). Updat
 
 ---
 
+## 2026-12-23 · 736 · Compute submission keeps its subcontext entries (trial builds 20.0.16.2536 and 2537, pre-flight)
+
+Issue #150. Branch `fix/reset-and-compute-channel`, on top of `47fecc9`.
+
+- Result of the 2535 run (VM, `.sys` SHA-256 `E08F4594933F01347758777ACF8BA75F72CF01C20FA6C37B8BC06960B2821354`): six forced hangs on node 3 (`Trial\Hang`, `IOCTL_NV_ADMIN_FORCE_HANG`), six recoveries (`RstTmoRet 0`), no bugcheck, no minidump; the hung application got `0x887A0006`; `capsweep.py --only d3d12` 16/16 after each. Three compute hangs (`cuCtxCreate_v2`) ended the same way. No `GspWait` of 100 ms or more was logged, so the owner that the try-lock met on 2534 held the lock only briefly (owner not identified). Not observed: event 4101; this guest's System log holds no `Display` provider events at all. The evidence of the reset is WER `LiveKernelEvent 141` and the kernel log.
+- Regression check: `cuCtxCreate_v2` fails the same way on `C:\Temp\pkg_2520` (27.3 s, access violation, `LiveKernelEvent 141`). Not a regression inside 2520..2534.
+- Capture (Frida on the D3DKMT calls of the compute process, 2535): the first node 0 submission carries private data of 0x394 bytes: `+0x18` = 1, `+0x20` = 0, `+0x178` = 7, seven pairs (1, 8), (1, 0x10) ... (1, 0x38) from `+0x17c`, and eight GPFIFO entries at `+0x354`. The first entry's pushbuffer ends with seven host semaphore acquires; the other seven pushbuffers release those semaphores. We submitted only the entry counted at `+0x18`, so the primary channel waited for ever.
+- [D] READ, 621.47 `140e62a61..140e62b9b`: for a context whose method at vtable `+0xD0` returns true, stock checks `+0x178` <= 0x1f, copies the table (0x104 bytes from `+0x170`) into the record and adds every count from `+0x17c + 8 s` to the primary count. `140e6301b..140e630a1`: it then requires offset `+0x0c` == 0x354 and copies count * 8 bytes from `+0x354` into the record. (The branch for the indexed contexts, `140e62c57..140e62e46`, copies 0x18c bytes and uses the table at `+0x274`, the one we already handled.)
+- Change: `wddm_state::inline_gp_count` returns primary + table counts; the inline branch of `DxgkDdiSubmitCommandVirtual` uses it. The stock predicate (vtable `+0xD0`) is not mapped to our state; the table is honoured only when the list it describes ends exactly at the end of the private data. Routing to the sibling channels is the existing one in `submit_async_ex` (by the 4 MiB pushbuffer ring of each entry); that it equals stock's routing by table position is INFERRED from the one capture (pair s holds the entry of ring s + 1).
+- Plan for the VM run: `validate_all`, package to `C:\Temp\pkg_2536`, guarded hot install (marker 0, last good `C:\Temp\pkg_2534`), `capsweep.py --only cuda`, then opencl, nvenc, video_decode, forced hangs again, cold boot, full sweep, one quick Steel Nomad run.
+
+---
+
 ## 2026-12-23 · 736 · Timeout reset waits for the GSP owner; forced-hang switch (trial build 20.0.16.2535, pre-flight)
 
 Issues #151 (reset refusal becomes bugcheck 0x116) and #150 (compute process's node 0 channel never runs). Branch `fix/reset-and-compute-channel` from `origin/perf/close-gap-2` `5c004e1`.

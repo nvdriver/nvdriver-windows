@@ -322,6 +322,8 @@ pub struct PendingD3dSub {
     pub sequence: u32,
     pub lane: u8,
     pub indexed: bool,
+    /// The inline list holds entries for the subcontext channels.
+    pub subctx: bool,
     pub ch: u32,
     pub node_ord: u32,
     pub eng_ord: u32,
@@ -6333,6 +6335,7 @@ unsafe extern "system" fn dxgk_ddi_submit_command(
             slot.sequence = seq;
             slot.lane = lane as u8;
             slot.indexed = false;
+            slot.subctx = false;
             slot.original_device = original_device;
             slot.ch = ch;
             slot.node_ord = node_ord;
@@ -6476,6 +6479,7 @@ unsafe extern "system" fn dxgk_ddi_submit_command_virtual(
     let mut d3d_sub_counts = [0u32; GP_CHANNELS];
     let mut d3d_sub_offsets = [0u32; GP_CHANNELS];
     let mut d3d_has_extra = false;
+    let mut inline_subctx = false;
     let umd_priv_sz = if arg.dma_buffer_umd_private_data_size != 0 {
         arg.dma_buffer_umd_private_data_size
             .min(arg.dma_buffer_private_data_size)
@@ -6512,7 +6516,15 @@ unsafe extern "system" fn dxgk_ddi_submit_command_virtual(
             // inline GPFIFO entries at off == 0x354 are ONLY used when gp_va (pdata[0x20]) == 0,
             // and bounded by h18 (pdata[0x18]) so stale tail bytes are never read.
             if (off == 0x30 || (off == 0x354 && h20_hdr == 0)) && off + 8 <= pdata.len() {
-                let count = if off == 0x354 { Some(h18_hdr) } else { None };
+                // 621.47 140e62a61..140e62b9b: a compute context's list also
+                // holds the entries of its subcontext table at +0x178.
+                let count = if off == 0x354 {
+                    let total = nv_win_core::wddm_state::inline_gp_count(pdata);
+                    inline_subctx = total > h18_hdr;
+                    Some(total.max(h18_hdr))
+                } else {
+                    None
+                };
                 gp_count = nv_win_core::wddm_state::decode_inline_gp(
                     &pdata[off..],
                     count,
@@ -6758,6 +6770,7 @@ unsafe extern "system" fn dxgk_ddi_submit_command_virtual(
             slot.sequence = sequence;
             slot.lane = lane as u8;
             slot.indexed = indexed;
+            slot.subctx = inline_subctx;
             slot.original_device = original_device;
             slot.ch = ch;
             slot.node_ord = node_ord;
@@ -7289,6 +7302,7 @@ unsafe fn service_deferred_submissions_ex(
                                         &item.sub_offsets,
                                         inline,
                                         item.indexed,
+                                        item.subctx,
                                         item.sequence,
                                         item.lane as usize,
                                         item.fence_id,

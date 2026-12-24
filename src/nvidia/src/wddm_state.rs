@@ -1027,6 +1027,49 @@ pub fn decode_inline_gp(
     n
 }
 
+/// Element count of the 0x354 inline list for a submission without a
+/// resident GPFIFO array (621.47 140e62a61..140e62b9b, 140e6301b..140e630a1).
+///
+/// Stock starts from the primary count at `+0x18` and, for a context with
+/// per-subcontext channels, adds every count of the table at `+0x178`
+/// (at most 0x1f pairs of `u32 count, u32 byte offset` from `+0x17c`). It
+/// then copies that many 8-byte entries from `+0x354`.
+///
+/// The stock test for "has per-subcontext channels" is a context method we
+/// have not mapped to our state. The table is therefore honoured only when
+/// the list it describes ends exactly at the end of the private data and
+/// every pair points inside it; anything else keeps the primary count.
+pub fn inline_gp_count(wire: &[u8]) -> u32 {
+    let word = |at: usize| {
+        wire.get(at..at + 4)
+            .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+    };
+    let Some(primary) = word(0x18) else {
+        return 0;
+    };
+    let Some(pairs) = word(0x178) else {
+        return primary;
+    };
+    if pairs == 0 || pairs > 0x1f {
+        return primary;
+    }
+    let mut total = u64::from(primary);
+    for s in 0..pairs as usize {
+        let (Some(count), Some(offset)) = (word(0x17c + 8 * s), word(0x180 + 8 * s)) else {
+            return primary;
+        };
+        let end = u64::from(offset) + 8 * u64::from(count);
+        if offset & 7 != 0 || 0x354 + end > wire.len() as u64 {
+            return primary;
+        }
+        total += u64::from(count);
+    }
+    if total > INLINE_GP_CAPACITY as u64 || 0x354 + 8 * total != wire.len() as u64 {
+        return primary;
+    }
+    total as u32
+}
+
 /// GpuEngineTopology for the current single-adapter miniport.
 pub const SCHEDULER_NODES: u32 = crate::rmapi::NODE_COUNT as u32;
 
@@ -3518,6 +3561,40 @@ mod tests {
         p[0x28] = 2;
         assert_eq!(decode_gp_prefix(&p, false, &mut out), Some(1));
         assert_eq!(out[0], 9);
+    }
+
+    #[test]
+    fn inline_count_adds_the_subcontext_table() {
+        // Shape of the first compute submission on node 0: one primary
+        // entry and seven single-entry subcontext lists.
+        let mut wire = [0u8; 0x394];
+        wire[0x18..0x1c].copy_from_slice(&1u32.to_le_bytes());
+        wire[0x178..0x17c].copy_from_slice(&7u32.to_le_bytes());
+        for s in 0..7usize {
+            wire[0x17c + 8 * s..0x180 + 8 * s].copy_from_slice(&1u32.to_le_bytes());
+            wire[0x180 + 8 * s..0x184 + 8 * s].copy_from_slice(&(8 * (s as u32 + 1)).to_le_bytes());
+        }
+        assert_eq!(inline_gp_count(&wire), 8);
+        // A list that does not end with the private data keeps the primary count.
+        assert_eq!(inline_gp_count(&wire[..0x38c]), 1);
+        let mut long = [0u8; 0x39c];
+        long[..0x394].copy_from_slice(&wire);
+        assert_eq!(inline_gp_count(&long), 1);
+        // A pair outside the list, an unaligned offset, too many pairs.
+        let mut bad = wire;
+        bad[0x180 + 8 * 6..0x184 + 8 * 6].copy_from_slice(&0x40u32.to_le_bytes());
+        assert_eq!(inline_gp_count(&bad), 1);
+        let mut bad = wire;
+        bad[0x180..0x184].copy_from_slice(&9u32.to_le_bytes());
+        assert_eq!(inline_gp_count(&bad), 1);
+        let mut bad = wire;
+        bad[0x178..0x17c].copy_from_slice(&0x20u32.to_le_bytes());
+        assert_eq!(inline_gp_count(&bad), 1);
+        // No table: the single-entry submission of the other compute nodes.
+        let mut one = [0u8; 0x35c];
+        one[0x18..0x1c].copy_from_slice(&1u32.to_le_bytes());
+        assert_eq!(inline_gp_count(&one), 1);
+        assert_eq!(inline_gp_count(&one[..0x10]), 0);
     }
 
     #[test]
