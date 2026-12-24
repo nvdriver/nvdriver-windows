@@ -4,6 +4,21 @@ Running engineering log for `nvdriver-windows` (latest status at the top). Updat
 
 ---
 
+## 2026-12-24 · 736 · Interrupt completion behind `Trial\IntrCompletion`: results on 20.0.16.2550 (now last good)
+
+Issue #153, #154. Branch `perf/intr-completion`, code on `8c0bd9c` (2550, signed `.sys` SHA-256 `6B307615075F2D9EA4E1CC6210ABA6482EF9BB07A96C2E2D56DDDB7283F22A8A`, `C:\Temp\pkg_2550`). Starting build 20.0.16.2542 (`6354283E...`). All of it in the disposable VFIO Windows VM; nothing on bare metal.
+
+- MEASURED on 2550, one boot, polling against interrupt mode 3 (`C:\Temp\agentwork\a5\ab_r9.txt` .. `ab_r12.txt`), no fault record, no reset: Speed Way 45,027 against 44,394 (2549 in mode 3: 14,408; completions found only after a timeout 123, was 3,003); Cyberpunk 69.73 against 69.81 fps; Steel Nomad 12,811 / 12,806 against 12,573 / 12,681 (575 / 574 W); Wukong 110 against 105 fps. The sibling record's announcement removes the collapse; the interrupt mode is still 1.4 % (Steel Nomad) and 4.5 % (Wukong) below polling.
+- MEASURED, kernel time of the completion thread per run, polling against mode 3 (`a5\thr_r11.log`): Cyberpunk 84.9 against 4.8 s, Steel Nomad 113.4 to 113.9 against 3.5 to 3.6 s, Wukong 224.3 against 30.0 s. Idle desktop, 60 s: 0.5 to 0.75 s against 0 s; board 11.5 to 12.5 W in P8 either way.
+- Decision: completion by interrupt is correct (no lost completion over Cyberpunk, Wukong, Steel Nomad and Speed Way, no reset, no LiveKernelEvent) but slower than polling on two of four titles, so it stays behind `Trial\IntrCompletion` and polling stays the default. The cost is the thread wake per submission and per completion (15 to 20 us each); stock has neither wake (queue written in the submission call, Dxgkrnl notified from the interrupt routine), which is the hardware-queue work of #153.
+- MEASURED, forced hangs with `Trial\Hang` (`a5\hang_m3.log`, `a5\hang_m0.log`): mode 3, node 3 three times and node 0 three times (35 / 13 / 25 s); mode 0, node 3 once and node 0 once (36 s). Every one recovers through the timeout reset; D3D12 16 of 16 and CUDA 6 of 6 afterwards; minidumps unchanged at 5.
+- MEASURED, full capability sweep on 2550, polling (`stockwork\capsweep\work\a5_full_2550.json`): every record has the status it has in the sweep of 2542 (`b0e_full_2542.json`); no PASS became FAIL.
+- MEASURED without a `Trial` key, Steel Nomad three times per boot, same night: 2542 (boot 03:13) 12,887 / 12,843 / 12,825; 2550 (boot 03:30) 12,916 / 12,876 / 12,799; an earlier boot of 2550 (02:49) 12,737 / 12,704 / 12,671 at 574.8 W and 2715 to 2775 MHz. So boots of one build differ by about 1.3 %, more than the runs inside a boot (0.5 to 0.9 %). Quick suite on the 02:49 boot (`C:\Temp\bench\a5-final`): Cyberpunk 71.03 fps, Wukong 110 fps, Speed Way 44,111.
+- 2550 is last good (`C:\Temp\last_good.txt`), trial marker removed, `Trial` key deleted. Without the key the only change against 2542 is the live clock in the private adapter data (`nvidia-smi` prints 2715 to 2775 MHz under load and 195 MHz idle instead of a constant 2407 MHz).
+- Not found: the cause of the Steel Nomad gap. Measured as not the cause, each within the run-to-run spread: the submission flushes and kicks, the cache attribute of system-memory pages, the completion path, the graphics clock, the group timeslices; the sustained-load probes are at 0.98 to 1.06 of stock; a compute queue beside the direct queue does not separate the slow titles from Cyberpunk.
+
+---
+
 ## 2026-12-24 · 736 · Interrupt completion: the compute node's late completions come from sibling channels that announce nothing; timeslices do not move Steel Nomad (trial build 20.0.16.2550, pre-flight)
 
 Issue #153, #154. Branch `perf/intr-completion`, on `df4fc86` (2549, signed `.sys` SHA-256 `0FED0DF35AB64B782EA7E9680A20814BB00816BBDDDF6A1048165C4237AB3C3A`). Last good: 20.0.16.2542.
