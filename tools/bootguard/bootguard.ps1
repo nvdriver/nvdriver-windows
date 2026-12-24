@@ -91,10 +91,21 @@ function Protect-StateDir {
                 throw "$d exists and is owned by $owner, not by SYSTEM or Administrators. Remove it (after checking what is in it) and run -Register again."
             }
         } else { New-Item -ItemType Directory -Path $d | Out-Null }
-        icacls $d /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' '*S-1-5-32-545:(OI)(CI)RX' | Out-Null
-        if ($LASTEXITCODE -ne 0) { throw "Could not set the permissions of $d (icacls exit $LASTEXITCODE)." }
-        icacls $d /setowner '*S-1-5-32-544' | Out-Null
+        # Replace the whole access list (owner Administrators; SYSTEM and Administrators full; Users read and
+        # execute; protected from inheritance). Granting on top of what is there would keep any explicit write
+        # entry somebody added earlier.
+        $sd = New-Object Security.AccessControl.DirectorySecurity
+        $sd.SetSecurityDescriptorSddlForm('O:BAG:SYD:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;BU)')
+        [IO.Directory]::SetAccessControl($d, $sd)
+        $after = (Get-Acl -LiteralPath $d).Access | Where-Object {
+            $_.AccessControlType -eq 'Allow' -and
+            $_.IdentityReference.Translate([Security.Principal.SecurityIdentifier]).Value -notin 'S-1-5-18', 'S-1-5-32-544' -and
+            ($_.FileSystemRights -band [Security.AccessControl.FileSystemRights]'Write, Delete, DeleteSubdirectoriesAndFiles, ChangePermissions, TakeOwnership') }
+        if ($after) { throw "$d is still writable by $(($after | ForEach-Object IdentityReference) -join ', ') after its permissions were replaced." }
     }
+    # Everything already inside takes the directory's permissions and ownership; nothing keeps its own.
+    icacls (Join-Path $Dir '*') /setowner '*S-1-5-32-544' /T /C /Q | Out-Null
+    icacls (Join-Path $Dir '*') /reset /T /C /Q | Out-Null
     # Files left from before are replaced, not reused: they could carry their own permissions.
     Get-ChildItem -LiteralPath $Dir -Filter '*.ps1' -ErrorAction SilentlyContinue | Remove-Item -Force
 }
