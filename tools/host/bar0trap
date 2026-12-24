@@ -12,7 +12,12 @@
 #   Use with: vmtrace on FILE / vmtrace off  (the trace-event switches).   Never during a published benchmark.
 set -euo pipefail
 mode=${1:-status}
-pid=$(pgrep -f "qemu-system-x86_64.*guest=${VM:-win10}" | head -1) || { echo "VM ${VM:-win10} is not running"; exit 1; }
+vm=${VM:-win10}
+# The exact domain's QEMU process: libvirt's pid file, checked against the process's own guest name.
+pid=$(sudo -n cat "/run/libvirt/qemu/$vm.pid" 2>/dev/null) || { echo "VM $vm is not running (no libvirt pid file)"; exit 1; }
+case "$pid" in ''|*[!0-9]*) echo "unexpected pid file content for $vm"; exit 1;; esac
+sudo -n cat "/proc/$pid/cmdline" 2>/dev/null | tr '\0' '\n' | awk -F, -v want="guest=$vm" '$1 == want { found = 1 } END { exit !found }' \
+  || { echo "process $pid is not the QEMU of domain $vm"; exit 1; }
 en=1; [ "$mode" = on ] && en=0
 cmds=$(mktemp)
 cat > "$cmds" <<G
