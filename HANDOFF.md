@@ -4,6 +4,25 @@ Running engineering log for `nvdriver-windows` (latest status at the top). Updat
 
 ---
 
+## 2026-12-23 · 736 · Accepted work that cannot be dispatched is reported as faulted (trial build 20.0.16.2541, pre-flight)
+
+PR #166 review thread on `kernel-wddm/src/dxgk.rs` ("unexecuted work reports success"), on top of `aa72a5f`.
+
+- The defect: on 2540 non-empty work that was accepted and then found no channel at the deferred dispatch (`D3dNoCh`) had its fence reported with `DXGK_INTERRUPT_DMA_COMPLETED`. The application saw success with unchanged output; only its next submission was refused.
+- READ, 621.47 (disassembly, static):
+  - Submit path `140e5f860`: on this path the dispatch (`140e60d70`, vtable `+20h`) runs inside the DDI. A missing channel or a failed context check sets record flag 10h and returns `C00000E8` (`140e60e4b..140e60ef6`); the caller adds flags 18h, clears the private pointer and returns the status (`140e60cd1..140e60d04`), which the worker `140e61e30` returns from the DDI (`140e625cf`). So stock holds no accepted work for a context without a channel: the refusal is synchronous.
+  - Stock also has a deferred queue (`+12310h`, 496 entries of 70h, `140e60bac..140e60caf`), taken only when the object at `+0BA8h` asks for it. NOT read: when that is. There the record keeps flag 10h.
+  - Completion `140e666a0`: a record with flags 18h publishes no fence (`140e668ee`); only the other records reach the `DXGK_INTERRUPT_DMA_COMPLETED` packet (`140e669f2..140e66a18`).
+  - Faults are reported with `DXGK_INTERRUPT_DMA_PAGE_FAULTED` (type 9) by `140e28260`, entered through the synchronize wrapper `140e1b550` from the fault handler `140e26b40` and from `140e67580`. Fields: fence `+08h`, flags `+20h`, address `+28h`, node `+30h`, engine `+34h`, level `+38h`, error code `+3ch`, process `+40h`. With a valid fence it then stores the fence as the last completed one (`+26dch`, `140e2837a`). Flag 2 is set for an unknown fence, 4 for an adapter reset, 8 for an engine reset; the handler also always sets bit 0.
+  - No call of the notify wrapper `140e4c160` builds `DXGK_INTERRUPT_DMA_FAULTED` (type 4). Type 3 is `DXGK_INTERRUPT_CRTC_VSYNC`.
+- Change: `scheduler::Tracking::fault` marks such a record; the synchronized completion pass reports its fence at its place in the lane's order with type 9 (`faulted_packet`): valid fence, no flag, no address, node and engine, device-specific error code 21h (this driver's value, not a stock code), no process handle. The context is marked as before, so its next submission returns `STATUS_INVALID_PARAMETER`. The refusal before acceptance (a root bind that failed earlier) was already synchronous and is unchanged.
+- Not as stock: the dispatch is still deferred, so the DDI cannot return the failure for work accepted before the bind failed. Bit 0 of the flags, which stock's handler always sets, is not set. Records rejected for other reasons (`SubRej`, builder errors) still publish no fence, as stock's flags 18h.
+- Fault injection for the test: `IOCTL_NV_ADMIN_FORCE_NO_ROOT` (`0x08DE00EC`, request `{ u32 pid }`, admitted only with `Trial\Hang` = 1 at device start) drops the next `DxgkDdiSetRootPageTable` of that process once (`TrialRoot`), so the context has no channel and is not marked.
+- [V] `tools\validate_all.ps1` 6/6, largest stack 1016 (`C:\Temp\agentwork\b0d\validate_2541.log`). Unit tests `undispatchable_work_is_reported_faulted_in_fence_order` (order with older and newer work of the lane) and `context_without_a_channel_faults_accepted_work_and_refuses_the_next` (packet contents, no type 1 packet, next submission refused, other context unaffected).
+- Plan: hot install 2541 under the boot guard (last good stays `C:\Temp\pkg_2540`), guarded restart with `Trial\Hang` = 1, `b0d\noroot.py` (a D3D12 copy whose queue has no channel must end with a device-removed error while a second process keeps passing), sweep cuda, opencl, d3d12, d3d11, forced hang node 3 and node 0, then a clean restart and quick cp and sn.
+
+---
+
 ## 2026-12-23 · 736 · Channel slot exhaustion: results on 20.0.16.2540
 
 Issue #170. Code at `bba94c1`, signed `.sys` SHA-256 `87CD3C95E7381430C89EA2E2E45004366A16619FB8CAB908AA3C9685100A2736`, package `C:\Temp\pkg_2540`. Disposable VFIO Windows VM, RTX 5090. All lines MEASURED on this build unless marked. The guest clock was three hours ahead until the time service corrected it during the run; the logs in `C:\Temp\agentwork\b0c` carry both.

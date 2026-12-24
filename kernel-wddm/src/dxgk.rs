@@ -172,7 +172,8 @@ pub struct DxgkDeviceInfo {
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct DxgkArgCbNotifyInterruptData {
-    /// `DXGK_INTERRUPT_TYPE`: 1 = `DMA_COMPLETED`, 11 = `MONITORED_FENCE_SIGNALED`.
+    /// `DXGK_INTERRUPT_TYPE`: 1 = `DMA_COMPLETED`, 9 = `DMA_PAGE_FAULTED`
+    /// (see `faulted_packet` for that arm), 11 = `MONITORED_FENCE_SIGNALED`.
     pub interrupt_type: u32,
     pub _pad0: u32,
     pub submission_fence_id: u32,
@@ -2458,6 +2459,7 @@ unsafe extern "system" fn dxgk_ddi_start_device(
     let hang = unsafe { driver_settings::trial_dword("Hang") }.unwrap_or(0);
     crate::hw_exec::HANG_TRIAL.store(hang, Ordering::Relaxed);
     crate::hw_exec::HANG_ARMED.store(0, Ordering::Relaxed);
+    crate::hw_exec::ROOT_DROP_ARMED.store(0, Ordering::Relaxed);
     klog::record(b"TrialHang", u64::from(hang), 0, 0, 0xffff);
     let initialized = unsafe { start_runtime(&mut *ptr, dxgk_interface) };
     unsafe {
@@ -5102,6 +5104,18 @@ unsafe extern "system" fn dxgk_ddi_set_root_page_table(
     {
         return;
     }
+    // Fault injection (`IOCTL_NV_ADMIN_FORCE_NO_ROOT`); never armed on an
+    // installed system.
+    if crate::hw_exec::trial_drop_root(owner_pid) {
+        klog::record(
+            b"TrialRoot",
+            u64::from(owner_pid),
+            u64::from(ctx_h),
+            u64::from(node_ord),
+            0xd,
+        );
+        return;
+    }
     let _gsp_guard = GspLockGuard::acquire(&ctx.gsp_lock);
     let hw = unsafe { &mut *ctx.hw_exec };
     let gsp = unsafe { &mut *ctx.gsp_session };
@@ -7061,16 +7075,20 @@ unsafe extern "system" fn sync_completion_window(data: Pvoid) -> u8 {
             }
             window.progress.publish_ticket(engine, record);
             lane.completed.store(record.fence, Ordering::Release);
-            let mut packet = DxgkArgCbNotifyInterruptData {
-                interrupt_type: 1,
-                _pad0: 0,
-                submission_fence_id: record.fence,
-                node_ordinal: node,
-                engine_ordinal: engine,
-                _pad1: 0,
-                payload_tail: [0; 6],
-                flags: 0,
-                _pad2: 0,
+            let mut packet = if record.faulted {
+                faulted_packet(record.fence, node, engine)
+            } else {
+                DxgkArgCbNotifyInterruptData {
+                    interrupt_type: 1,
+                    _pad0: 0,
+                    submission_fence_id: record.fence,
+                    node_ordinal: node,
+                    engine_ordinal: engine,
+                    _pad1: 0,
+                    payload_tail: [0; 6],
+                    flags: 0,
+                    _pad2: 0,
+                }
             };
             unsafe { notify(iface.device_handle, &mut packet) };
             target.dpc.published();
@@ -7110,6 +7128,42 @@ unsafe extern "system" fn sync_completion_window(data: Pvoid) -> u8 {
         unsafe { queue(iface.device_handle) };
     }
     1
+}
+
+/// `DXGK_INTERRUPT_DMA_PAGE_FAULTED` (9) for accepted work that could not
+/// be dispatched. Stock reports a fault with this type from the same
+/// synchronized position (621.47 140e28260, entered through 140e1b550):
+/// `FaultedFenceId` at `+08h`, `PageFaultFlags` at `+20h`,
+/// `FaultedVirtualAddress` at `+28h`, `NodeOrdinal` at `+30h`,
+/// `EngineOrdinal` at `+34h`, `PageTableLevel` at `+38h`,
+/// `FaultErrorCode` at `+3ch`, `FaultedProcessHandle` at `+40h`, and it
+/// then counts the fence as done (`+26dch`, 140e2837a).
+///
+/// The fence is valid and nothing has to be reset, so no flag is set
+/// (stock sets 2 for an unknown fence, 4 and 8 for a reset). There is no
+/// faulting address: the address is zero and the error code is a
+/// device-specific one (bit 0), this driver's own value 10h for
+/// "no channel", which is not a stock code.
+fn faulted_packet(fence: u32, node: u32, engine: u32) -> DxgkArgCbNotifyInterruptData {
+    const NO_CHANNEL: u64 = (scheduler::REJECTED as u64) << 1 | 1;
+    DxgkArgCbNotifyInterruptData {
+        interrupt_type: 9,
+        _pad0: 0,
+        submission_fence_id: fence,
+        node_ordinal: 0,
+        engine_ordinal: 0,
+        _pad1: 0,
+        payload_tail: [
+            0,
+            0,
+            0,
+            u64::from(node) | u64::from(engine) << 32,
+            NO_CHANNEL << 32,
+            0,
+        ],
+        flags: 0,
+        _pad2: 0,
+    }
 }
 
 fn dec_queued(lane: &SchedulerLane) {
@@ -7481,23 +7535,24 @@ unsafe fn service_deferred_submissions_ex(
                             u64::from(item.sequence),
                         );
                         // Stock tests the context in the submit DDI and refuses
-                        // there (140e6239a). Here the dispatch is deferred, the
-                        // DDI has returned and the work can never run. Windows
-                        // treats a refused submission's fence as completed once
-                        // the earlier ones are: report the fence in order, so
-                        // that neither the lane nor the process waits for it,
-                        // and mark the context, so that its next submission is
-                        // refused (`context_failed`). Paging work is never
-                        // reported as done, and the record of a withdrawn
+                        // there (140e6239a), and its dispatch runs inside the
+                        // DDI, which returns the failure for a missing channel
+                        // (140e60e71 -> 140e60cd1). Here the dispatch is
+                        // deferred, the DDI has returned and the work can never
+                        // run. Its fence is reported in order as faulted
+                        // (`faulted_packet`), never as completed, so that the
+                        // process gets an error and neither it nor the lane
+                        // waits; the context is marked, so that its next
+                        // submission is refused (`context_failed`). Paging work
+                        // is never reported, and the record of a withdrawn
                         // context is rejected below, as before.
                         if withdrawn || paging_work {
                             None
                         } else {
-                            {
-                                let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
-                                ctx.wddm_state.fail_context(item.ch);
-                            }
-                            issue_record(&ctx.state_lock, &mut ctx.tracking[i], item.ticket, 0)
+                            let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
+                            ctx.wddm_state.fail_context(item.ch);
+                            ctx.tracking[i]
+                                .fault(item.ticket, scheduler_ticks())
                                 .then_some(true)
                         }
                     };

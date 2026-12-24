@@ -318,6 +318,9 @@ pub struct SubmissionRecord {
     pub issued: bool,
     pub finished: bool,
     pub withdrawn: bool,
+    /// Accepted work that could not be dispatched. It keeps its place in
+    /// the fence order and is reported as faulted, never as completed.
+    pub faulted: bool,
 }
 
 impl SubmissionRecord {
@@ -347,6 +350,7 @@ impl SubmissionRecord {
             issued: false,
             finished: false,
             withdrawn: false,
+            faulted: false,
         }
     }
 
@@ -548,6 +552,23 @@ impl Tracking {
             return false;
         }
         record.work.apply(write);
+        true
+    }
+
+    /// Accepted work whose context has no channel when the deferred
+    /// dispatch reaches it. Stock's submit path dispatches inside the DDI
+    /// and returns the failure (621.47 140e60cb1..140e60d04), so Windows
+    /// never holds a fence for such work. Here the DDI has returned: the
+    /// record is issued without a channel and marked, so that its fence is
+    /// reported in order as faulted (621.47 140e28260 is stock's faulted
+    /// report), not as completed.
+    pub fn fault(&mut self, ticket: u32, ticks: u64) -> bool {
+        if !self.begin_issue(ticket, 0, ticks) {
+            return false;
+        }
+        if let Some(record) = self.record(ticket) {
+            record.faulted = true;
+        }
         true
     }
 
@@ -1146,6 +1167,57 @@ mod tests {
         queue.record(2).unwrap().flags &= !HOLD;
         assert_eq!(queue.retire(|_| true), Some(59));
         assert_eq!(queue.outstanding(), 0);
+    }
+
+    #[test]
+    fn undispatchable_work_is_reported_faulted_in_fence_order() {
+        let mut queue = Tracking::new();
+        let mut tickets = [0; 4];
+        for (n, fence) in [48, 49, 50, 51].into_iter().enumerate() {
+            let context = if n == 1 || n == 2 { 2 } else { 1 };
+            tickets[n] = queue
+                .accept(SubmissionRecord::new(n as u32 + 1, fence, context, true))
+                .unwrap();
+        }
+        // Context 1 has a channel; context 2 lost its channel after its
+        // work was accepted.
+        for n in [0, 3] {
+            assert!(queue.begin_issue(tickets[n], 7, 1));
+            assert!(queue.end_issue(tickets[n], false));
+        }
+        for n in [1, 2] {
+            assert!(queue.fault(tickets[n], 1));
+            assert!(queue.end_issue(tickets[n], true));
+            // A second dispatch cannot claim the record again.
+            assert!(!queue.fault(tickets[n], 1));
+        }
+        let mut reports = [(0, false); 4];
+        let mut count = 0;
+        let mut drain = |queue: &mut Tracking, count: &mut usize| {
+            queue.process_ready(
+                DEFAULT_IN_FLIGHT,
+                || None,
+                |event, record, _| {
+                    if event == Retirement::Report {
+                        reports[*count] = (record.fence, record.faulted);
+                        *count += 1;
+                    }
+                },
+            )
+        };
+        // The faulted fences wait for the older work of the lane.
+        assert_eq!(drain(&mut queue, &mut count), None);
+        queue.observe(|r| r.fence == 48);
+        assert_eq!(drain(&mut queue, &mut count), Some(50));
+        assert_eq!(count, 3);
+        queue.observe(|r| r.fence == 51);
+        assert_eq!(drain(&mut queue, &mut count), Some(51));
+        assert_eq!(reports, [(48, false), (49, true), (50, true), (51, false)]);
+        // Withdrawn or already rejected work is not turned into a fault.
+        let withdrawn = queue.accept(SubmissionRecord::new(5, 52, 3, true)).unwrap();
+        queue.withdraw(3);
+        assert!(!queue.fault(withdrawn, 1));
+        assert!(!queue.record(withdrawn).unwrap().faulted);
     }
 
     #[test]

@@ -181,6 +181,22 @@ pub static HANG_TRIAL: AtomicU32 = AtomicU32::new(0);
 /// from the GPU; 0 when not armed. Set by `IOCTL_NV_ADMIN_FORCE_HANG`.
 pub static HANG_ARMED: AtomicU32 = AtomicU32::new(0);
 
+/// Fault injection: process id whose next `DxgkDdiSetRootPageTable` is
+/// dropped; 0 when not armed. Set by `IOCTL_NV_ADMIN_FORCE_NO_ROOT`.
+pub static ROOT_DROP_ARMED: AtomicU32 = AtomicU32::new(0);
+
+/// Fault injection for work that is accepted and cannot be dispatched.
+/// True when this root bind of process `pid` must be dropped: the context
+/// gets no channel and is not marked, so its first submission is accepted
+/// and the deferred dispatch finds no channel for it.
+#[inline(never)]
+pub fn trial_drop_root(pid: u32) -> bool {
+    pid != 0
+        && ROOT_DROP_ARMED
+            .compare_exchange(pid, 0, Ordering::AcqRel, Ordering::Relaxed)
+            .is_ok()
+}
+
 /// Fault injection for the timeout reset. True when the doorbell of this
 /// channel must not be rung: the channel was muted before, or a forced
 /// hang is armed for its node and this submission consumes it. The work

@@ -1745,6 +1745,7 @@ fn diagnostics_sample_before_buffer_checks_and_only_publish_complete_records() {
 struct InterruptTrace {
     delivered: usize,
     packets: std::vec::Vec<[u32; 6]>,
+    tails: std::vec::Vec<[u64; 6]>,
     dpcs: usize,
     fail_sync: bool,
 }
@@ -1765,16 +1766,16 @@ unsafe extern "system" fn run_at_interrupt(
 
 unsafe extern "system" fn capture_packet(handle: Handle, args: *mut DxgkArgCbNotifyInterruptData) {
     let p = unsafe { &*args };
-    unsafe { &mut *handle.cast::<InterruptTrace>() }
-        .packets
-        .push([
-            p.interrupt_type,
-            p.submission_fence_id,
-            p.node_ordinal,
-            p.engine_ordinal,
-            p._pad1,
-            p.flags,
-        ]);
+    let trace = unsafe { &mut *handle.cast::<InterruptTrace>() };
+    trace.tails.push(p.payload_tail);
+    trace.packets.push([
+        p.interrupt_type,
+        p.submission_fence_id,
+        p.node_ordinal,
+        p.engine_ordinal,
+        p._pad1,
+        p.flags,
+    ]);
 }
 
 unsafe extern "system" fn capture_dpc(handle: Handle) -> u8 {
@@ -1994,9 +1995,10 @@ fn rejected_channel_releases_head_without_advancing_reported_fences() {
 
 // 621.47 141896065 marks a context whose root page table could not be
 // set, and the submit worker refuses it (140e6239a -> 140e6210a). Work
-// accepted before the mark has its fence reported in order.
+// accepted before the mark cannot run: its fence is reported in order as
+// faulted (type 9, the form of stock's 140e28260), never as completed.
 #[test]
-fn context_without_a_channel_completes_accepted_work_and_refuses_the_next() {
+fn context_without_a_channel_faults_accepted_work_and_refuses_the_next() {
     with_adapter(|ctx| {
         let mut trace = InterruptTrace::default();
         set_trace(ctx, &mut trace);
@@ -2029,13 +2031,16 @@ fn context_without_a_channel_completes_accepted_work_and_refuses_the_next() {
         assert_eq!(ctx.d3d_q_head.load(Ordering::Acquire), 2);
         assert_eq!(ctx.lanes[0].queued.load(Ordering::Acquire), 0);
         assert_eq!(ctx.lanes[0].completed.load(Ordering::Acquire), 2);
-        let fences: std::vec::Vec<u32> = trace
-            .packets
-            .iter()
-            .filter(|p| p[0] == 1)
-            .map(|p| p[1])
-            .collect();
-        assert_eq!(fences, [1, 2]);
+        // No completion is reported for work that did not run.
+        assert!(trace.packets.iter().all(|p| p[0] != 1));
+        // DmaPageFaulted: the fence at +08h, no sequence number, no flag
+        // (the fence is valid, no reset), no address, node and engine at
+        // +30h/+34h, a device-specific error code at +3ch, no process.
+        assert_eq!(trace.packets, [[9, 1, 0, 0, 0, 0], [9, 2, 0, 0, 0, 0]]);
+        for tail in &trace.tails {
+            assert_eq!(*tail, [0, 0, 0, 0, 0x21 << 32, 0]);
+        }
+        assert!(trace.dpcs >= 1);
         assert_eq!(ctx.tracking[0].outstanding(), 0);
         // The context is marked; nothing more is taken from it.
         assert!(ctx.wddm_state.context_failed(c.handle));
