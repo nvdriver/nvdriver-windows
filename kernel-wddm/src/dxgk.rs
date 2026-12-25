@@ -3513,24 +3513,7 @@ fn pending_channel_dma(hw: Option<&HwExecManager>, pair: Option<(u32, u32)>) -> 
         {
             return false;
         }
-        if ch.primary_busy()
-            || ch.submitted_fence.load(Ordering::Acquire)
-                != ch.notified_fence.load(Ordering::Acquire)
-        {
-            return true;
-        }
-        ch.siblings.iter().any(|s| {
-            let Some(target) = s.submitted_fence.load(Ordering::Acquire) else {
-                return false;
-            };
-            let va = s.sem_cpu_va.load(Ordering::Acquire);
-            // SAFETY: hardware publishes the CPU mapping before
-            // submitted_fence. Teardown requires the same lifetime guard.
-            va == 0
-                || ((unsafe { core::ptr::read_volatile(va as *const u64) } as u32)
-                    .wrapping_sub(target) as i32)
-                    < 0
-        })
+        ch.unfinished()
     })
 }
 
@@ -8671,9 +8654,12 @@ unsafe fn recover_hung_channels(
     let mut paging_stuck = false;
     if let Some(hw) = unsafe { hw_exec.as_ref() } {
         for (i, ch) in hw.channels.iter().enumerate() {
+            // A holder that could not be stopped has no fences left; it is
+            // hung work all the same and its group is released with it.
             if !ch.in_use
-                || ch.submitted_fence.load(Ordering::Acquire)
-                    == ch.notified_fence.load(Ordering::Acquire)
+                || (!ch.holder_stuck
+                    && ch.submitted_fence.load(Ordering::Acquire)
+                        == ch.notified_fence.load(Ordering::Acquire))
             {
                 continue;
             }

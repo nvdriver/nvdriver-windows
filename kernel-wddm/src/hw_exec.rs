@@ -837,6 +837,14 @@ pub struct HwChannel {
     /// video-memory slot) until the last of them is released; nothing of
     /// it has been stopped or freed in RM. `context_handle` is zero.
     pub orphan: bool,
+    /// A holder (`orphan`) whose own work was unfinished when its context
+    /// was destroyed and whose STOP did not succeed. Its fences are
+    /// cleared, so this is what keeps it visible to the timeout path: the
+    /// adapter counts as busy and the reset releases the whole group.
+    pub holder_stuck: bool,
+    /// A holder whose channels were stopped when its context was destroyed
+    /// (`HwOrphStop`). The release does not stop them a second time.
+    holder_stopped: bool,
     /// An enable was sent for this channel, whatever the reply. Until then
     /// the channel has never been on a runlist (`release_plan`).
     enable_sent: bool,
@@ -899,6 +907,34 @@ pub struct HwChannel {
 }
 
 impl HwChannel {
+    /// Work of this channel or of a sibling that the GPU has not finished.
+    /// False for a slot not in use. A holder that could not be stopped
+    /// counts: its fences are gone, its work is not.
+    pub fn unfinished(&self) -> bool {
+        if !self.in_use {
+            return false;
+        }
+        if self.holder_stuck
+            || self.primary_busy()
+            || self.submitted_fence.load(Ordering::Acquire)
+                != self.notified_fence.load(Ordering::Acquire)
+        {
+            return true;
+        }
+        self.siblings.iter().any(|s| {
+            let Some(target) = s.submitted_fence.load(Ordering::Acquire) else {
+                return false;
+            };
+            let va = s.sem_cpu_va.load(Ordering::Acquire);
+            // SAFETY: hardware publishes the CPU mapping before
+            // submitted_fence. Teardown requires the same lifetime guard.
+            va == 0
+                || ((unsafe { core::ptr::read_volatile(va as *const u64) } as u32)
+                    .wrapping_sub(target) as i32)
+                    < 0
+        })
+    }
+
     /// A compute queue's channel in address space `va_idx` may join this
     /// channel's group: a ready direct-queue channel that owns its group
     /// and has a context share. A channel whose context is gone (`orphan`)
@@ -4102,6 +4138,8 @@ impl HwExecManager {
                 }
             }
         }
+        // Read before the fences are cleared below.
+        let unfinished = self.channels[i].unfinished();
         // The caller has already withdrawn this context's outstanding
         // records. Close lookup before any destructive operation.
         self.channels[i].ready = false;
@@ -4131,6 +4169,26 @@ impl HwExecManager {
                     u64::from(self.channels[i].tsg_handle),
                     u64::from(with_guests),
                 );
+                // A holder that was idle is left exactly as it was: nothing
+                // of it is stopped or freed. One with unfinished work would
+                // keep the engine while nothing tracks it (its records are
+                // withdrawn, its fences cleared). Stop its channels, the
+                // first step of every release, and free nothing: the group,
+                // its images and the other contexts' channels stay. If the
+                // stop does not succeed (a hung channel, no session) the
+                // holder stays counted as unfinished work, so the timeout
+                // path sees it and releases the group.
+                if unfinished {
+                    let stopped = self.channels[i].stop_members(gsp.as_deref_mut(), bar0);
+                    self.channels[i].holder_stuck = !stopped;
+                    klog::record(
+                        b"HwOrphStop",
+                        u64::from(context_handle),
+                        i as u64,
+                        u64::from(stopped),
+                        0,
+                    );
+                }
             }
             self.channels[i].orphan = true;
             self.channels[i].context_handle = 0;

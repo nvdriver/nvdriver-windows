@@ -229,7 +229,42 @@ impl HwChannel {
         self.in_use = false;
         self.ready = false;
         self.orphan = false;
+        self.holder_stuck = false;
+        self.holder_stopped = false;
         self.context_handle = 0;
+    }
+
+    /// Stop this channel and its siblings and free nothing: a group's
+    /// holder whose context was destroyed with work unfinished. True when
+    /// every STOP was accepted; the release then does not repeat them.
+    #[inline(never)]
+    pub(super) fn stop_members(
+        &mut self,
+        gsp: Option<&mut GspRuntimeSession>,
+        bar: &mut MappedBar0,
+    ) -> bool {
+        let Some(g) = gsp.filter(|s| s.ready) else {
+            return false;
+        };
+        let mut session = Session {
+            gsp: g,
+            bar,
+            client: self.rm_client,
+            object: 0,
+            reply: Ok(0),
+        };
+        let mut stopped = true;
+        for i in 0..=super::GR0_SIBLING_COUNT {
+            let member = match self.siblings.get(i) {
+                Some(sibling) => sibling.chan_handle,
+                None => self.chan_handle,
+            };
+            if member != 0 {
+                stopped &= session.control(member, CTRL_CHAN_STOP_CHANNEL, &mut [0]);
+            }
+        }
+        self.holder_stopped = stopped;
+        stopped
     }
 
     /// The caller has withdrawn admission under the manager guard or
@@ -295,7 +330,10 @@ impl HwChannel {
         }
         members[super::GR0_SIBLING_COUNT] = parent;
         for (i, &member) in members.iter().enumerate() {
-            if member == 0 || session.control(member, CTRL_CHAN_STOP_CHANNEL, &mut [0]) {
+            if member == 0
+                || self.holder_stopped
+                || session.control(member, CTRL_CHAN_STOP_CHANNEL, &mut [0])
+            {
                 continue;
             }
             let last = i == super::GR0_SIBLING_COUNT;

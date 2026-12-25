@@ -413,6 +413,79 @@ fn a_group_outlives_the_context_that_made_it() {
     unsafe { nt::ExFreePoolWithTag(m.cast(), nt::NVWIN_POOL_TAG) };
 }
 
+/// The direct context is destroyed while its own work is unfinished (a hung
+/// direct channel) and an idle compute context is still in its group. The
+/// holder's channels are stopped; when that does not succeed (here: no
+/// session) the holder stays counted as unfinished work although its
+/// fences are cleared, so the timeout path sees it. A holder that was idle
+/// is left alone and counts as nothing.
+#[test]
+fn a_hung_holder_stays_visible_to_the_timeout_path() {
+    use super::{HwExecManager, MAX_HW_CHANNELS};
+    use crate::{nt, pci::MappedBar0};
+    use core::sync::atomic::Ordering;
+
+    let m = unsafe { HwExecManager::alloc_uninit() };
+    assert!(!m.is_null());
+    let hw = unsafe { &mut *m };
+    let mut bar = MappedBar0::unmapped();
+    hw.vaspaces[0].in_use = true;
+    let pair = |hw: &mut HwExecManager, host: usize, guest: usize, context: u32, group: u32| {
+        let c = &mut hw.channels[host];
+        c.in_use = true;
+        c.ready = true;
+        c.context_handle = context;
+        c.node_ordinal = 3;
+        c.tsg_handle = group;
+        c.chan_handle = group + 1;
+        let g = &mut hw.channels[guest];
+        g.in_use = true;
+        g.ready = true;
+        g.context_handle = context + 1;
+        g.node_ordinal = 4;
+        g.tsg_handle = group;
+        g.chan_handle = group + 2;
+        g.guest_of = u16::try_from(host + 1).unwrap();
+    };
+    // Hung host, idle guest.
+    pair(hw, 2, 5, 0x10, 0x700);
+    hw.channels[2].submitted_fence.store(9, Ordering::Release);
+    hw.channels[2].notified_fence.store(4, Ordering::Release);
+    // Idle host, idle guest.
+    pair(hw, 8, 9, 0x20, 0x800);
+    assert!(hw.channels[2].unfinished() && !hw.channels[8].unfinished());
+
+    unsafe { hw.destroy_channel(None, &mut bar, 0, 0x10) };
+    unsafe { hw.destroy_channel(None, &mut bar, 0, 0x20) };
+
+    let hung = &hw.channels[2];
+    assert!(hung.in_use && hung.orphan && hung.holder_stuck && !hung.holder_stopped);
+    assert_eq!(hung.submitted_fence.load(Ordering::Acquire), None);
+    assert!(hung.unfinished(), "cleared fences must not hide the work");
+    let idle = &hw.channels[8];
+    assert!(idle.in_use && idle.orphan && !idle.holder_stuck && !idle.holder_stopped);
+    assert!(!idle.unfinished());
+    // The guests are untouched either way.
+    for guest in [5, 9] {
+        assert!(hw.channels[guest].ready && !hw.channels[guest].unfinished());
+    }
+    assert_eq!(
+        (0..MAX_HW_CHANNELS)
+            .filter(|&i| hw.channels[i].unfinished())
+            .collect::<std::vec::Vec<_>>(),
+        [2]
+    );
+    // A released slot forgets it.
+    hw.channels[2].retire_storage(None);
+    assert!(!hw.channels[2].holder_stuck && !hw.channels[2].unfinished());
+
+    for c in hw.channels.iter_mut() {
+        c.in_use = false;
+    }
+    hw.vaspaces[0].in_use = false;
+    unsafe { nt::ExFreePoolWithTag(m.cast(), nt::NVWIN_POOL_TAG) };
+}
+
 /// Timeout recovery and teardown drop every record first, so there the
 /// channels that joined a group are released before the group's owner and
 /// no slot is left holding a group. Without a session nothing can be
