@@ -54,6 +54,17 @@ impl Rtd3PmController {
         }
     }
 
+    /// Initializes a zero-filled `Rtd3PmController` in-place with zero stack allocation.
+    #[inline(never)]
+    pub fn init_zeroed(&mut self) {
+        self.state = GpuPowerState::D0Active;
+        self.force_d3hot = false;
+        self.vram_threshold_bytes = 200 * 1024 * 1024;
+        self.preservation_mode = VramPreservationMode::None;
+        self.saved_extents.fill(None);
+        self.suspend_count = 0;
+    }
+
     pub fn evaluate_rtd3_entry(
         &mut self,
         used_vram_bytes: u64,
@@ -120,5 +131,49 @@ impl Rtd3PmController {
             }
         }
         count
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rtd3_transitions_and_vram_preservation_follow_threshold() {
+        let mut pm = Rtd3PmController::new();
+        pm.init_zeroed();
+        assert_eq!(pm.state, GpuPowerState::D0Active);
+        assert_eq!(
+            pm.evaluate_rtd3_entry(64 << 20, 1),
+            Err(NvStatus::STATE_IN_USE)
+        );
+        // Below 200 MiB threshold -> D3Cold + EvacuateToSysmem.
+        assert_eq!(
+            pm.evaluate_rtd3_entry(64 << 20, 0),
+            Ok(GpuPowerState::D3Cold)
+        );
+        assert_eq!(pm.preservation_mode, VramPreservationMode::EvacuateToSysmem);
+        assert_eq!(
+            pm.record_saved_extent(0x1000, 0xdead, 0x10000),
+            NvStatus::OK
+        );
+        assert_eq!(pm.resume_to_d0(), 1);
+        assert_eq!(pm.state, GpuPowerState::D0Active);
+
+        // Above 200 MiB threshold -> D3Hot + SelfRefresh.
+        assert_eq!(
+            pm.evaluate_rtd3_entry(512 << 20, 0),
+            Ok(GpuPowerState::D3Hot)
+        );
+        assert_eq!(pm.preservation_mode, VramPreservationMode::SelfRefresh);
+        assert_eq!(pm.resume_to_d0(), 0);
+
+        // S3 suspend & resume.
+        assert_eq!(pm.enter_s3(), NvStatus::OK);
+        assert_eq!(pm.state, GpuPowerState::S3Suspended);
+        assert_eq!(pm.enter_s3(), NvStatus::STATE_IN_USE);
+        assert_eq!(pm.resume_to_d0(), 0);
+        assert_eq!(pm.state, GpuPowerState::D0Active);
+        assert_eq!(pm.suspend_count, 3);
     }
 }

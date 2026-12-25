@@ -528,6 +528,16 @@ pub struct WddmAdapterContext {
     /// Zeroed (`EMPTY`) until GSP-RM finishes startup; `local_segment_bytes`
     /// falls back to `segments::local_bytes(adapter.bar1.size)` when empty.
     pub fb_windows: nv_win_core::gpu::vram_layout::KmdFbWindows,
+    /// Adapter-owned runtime power-component configuration (P15/P16/P17, #154).
+    /// Zero-initialized (disabled) by default; read via raw pointer from
+    /// `<= DISPATCH_LEVEL` callbacks without forming `&mut WddmAdapterContext`.
+    pub power_runtime: nv_win_core::wddm_state::PowerComponentRuntime,
+    /// Lock-free per-component F-state table (`0` = F0 active, `1` = F1 idle).
+    pub power_f_states: [AtomicU32; 8],
+    /// Count of runtime power control requests accepted while enabled.
+    pub power_control_requests: AtomicU32,
+    /// Runtime D3 / S3 power-state tracker synchronized with `DxgkDdiSetPowerState`.
+    pub rtd3: nv_win_core::gpu::rtd3_pm::Rtd3PmController,
 }
 
 impl WddmAdapterContext {
@@ -2180,6 +2190,7 @@ unsafe extern "system" fn dxgk_ddi_add_device(
         rm_pool::initialize(&mut c.rm_server);
         c.wddm_state.init_zeroed();
         c.display.init_zeroed();
+        c.rtd3.init_zeroed();
         *miniport_device_context = raw;
     }
     LIVE_ADAPTER_COUNT.fetch_add(1, Ordering::AcqRel);
@@ -2544,6 +2555,21 @@ unsafe extern "system" fn dxgk_ddi_start_device(
     let intr_mode = unsafe { driver_settings::trial_dword("IntrCompletion") }.unwrap_or(0);
     intr::MODE.store(intr_mode, Ordering::Relaxed);
     klog::record(b"TrialIntr", u64::from(intr_mode), 0, 0, 0);
+    // Opt-in runtime power-component reporting (issue #154); absent/0 keeps
+    // runtime PM disabled by default until verified on live silicon.
+    let runtime_pm = unsafe { driver_settings::trial_dword("RuntimePm") }.unwrap_or(0);
+    unsafe {
+        (*ptr).power_runtime = if runtime_pm != 0 {
+            nv_win_core::wddm_state::PowerComponentRuntime {
+                capability_enabled: true,
+                manager_present: true,
+                component_count: runtime_pm.min(8),
+            }
+        } else {
+            nv_win_core::wddm_state::PowerComponentRuntime::default()
+        };
+    }
+    klog::record(b"TrialPwr", u64::from(runtime_pm), 0, 0, 0);
     let initialized = unsafe { start_runtime(&mut *ptr, dxgk_interface) };
     unsafe {
         finish_start(
@@ -3093,6 +3119,12 @@ unsafe fn stop_runtime(ctx_ptr: *mut WddmAdapterContext) -> NtStatusRaw {
     ctx.rm_server.recovery.clear();
     ctx.rm_server.engines = nv_win_core::rmapi::engines::EngineInventory::EMPTY;
     ctx.fb_windows = nv_win_core::gpu::vram_layout::KmdFbWindows::EMPTY;
+    ctx.power_runtime = nv_win_core::wddm_state::PowerComponentRuntime::default();
+    for slot in &ctx.power_f_states {
+        slot.store(0, Ordering::Release);
+    }
+    ctx.power_control_requests.store(0, Ordering::Release);
+    ctx.rtd3.init_zeroed();
     ctx.adapter.stop();
     unsafe { release_device_info(ctx) };
     ctx.rm_server.unregister_gpu();
@@ -3412,20 +3444,41 @@ unsafe extern "system" fn dxgk_ddi_set_power_state(
     miniport_device_context: Pvoid,
     _hardware_uid: u32,
     device_power_state: u32,
-    _action_type: u32,
+    action_type: u32,
 ) -> NtStatusRaw {
     klog::record(
         b"SetPwr",
         u64::from(_hardware_uid),
         u64::from(device_power_state),
-        u64::from(_action_type),
+        u64::from(action_type),
         0,
     );
     if miniport_device_context.is_null() {
         return NtStatus::INVALID_PARAMETER.raw();
     }
     let ctx = unsafe { &mut *miniport_device_context.cast::<WddmAdapterContext>() };
-    NtStatus::from_nv_status(ctx.wddm_state.set_power_state(device_power_state)).raw()
+    let status = ctx.wddm_state.set_power_state(device_power_state);
+    if status == nv_win_abi::NvStatus::OK {
+        match device_power_state {
+            // PowerDeviceD0: resume active power state and clear saved extents.
+            1 => {
+                let _ = ctx.rtd3.resume_to_d0();
+            }
+            // PowerDeviceD3: differentiate system sleep/hibernate (`PowerActionSleep=2`,
+            // `PowerActionHibernate=3`) from runtime idle D3 entry.
+            4 => {
+                if matches!(action_type, 2 | 3) {
+                    let _ = ctx.rtd3.enter_s3();
+                } else {
+                    let _ = ctx
+                        .rtd3
+                        .evaluate_rtd3_entry(ctx.allocations.bytes.current, 0);
+                }
+            }
+            _ => {}
+        }
+    }
+    NtStatus::from_nv_status(status).raw()
 }
 
 unsafe extern "system" fn dxgk_ddi_reset_device(_miniport_device_context: Pvoid) {}
@@ -3858,7 +3911,13 @@ unsafe extern "system" fn dxgk_ddi_query_adapter_info(
             if q.output_data.is_null() || q.output_data_size < 4 {
                 NtStatus::INVALID_PARAMETER.raw()
             } else {
-                unsafe { *q.output_data.cast::<u32>() = 0 };
+                let count =
+                    if ctx.power_runtime.capability_enabled && ctx.power_runtime.manager_present {
+                        ctx.power_runtime.component_count
+                    } else {
+                        0
+                    };
+                unsafe { *q.output_data.cast::<u32>() = count };
                 NtStatus::SUCCESS.raw()
             }
         }
@@ -8933,22 +8992,35 @@ unsafe extern "system" fn dxgk_ddi_query_vid_pn_hw_capability(
 }
 
 /// IRQL: <= DISPATCH_LEVEL (WDK `DxgkDdiSetPowerComponentFState`).
-/// 621.01 P16 (`140e49070 -> 140e2ea70`): power-component F-state transition.
+/// 621.01 P16 (`140e49070 -> 140e2ea70`): adapter-owned power-component F-state transition.
 unsafe extern "system" fn dxgk_ddi_set_power_component_f_state(
     adapter: Pvoid,
     component_index: u32,
     f_state: u32,
 ) -> NtStatusRaw {
-    nv_win_core::wddm_state::PowerComponentRuntime::default().set_f_state(
-        !adapter.is_null(),
-        component_index,
-        f_state,
-        |_, _| {},
-    ) as NtStatusRaw
+    if adapter.is_null() {
+        return nv_win_core::wddm_state::PowerComponentRuntime::default().set_f_state(
+            false,
+            component_index,
+            f_state,
+            |_, _| {},
+        ) as NtStatusRaw;
+    }
+    let ctx_ptr = adapter.cast::<WddmAdapterContext>();
+    let runtime = unsafe { (&raw const (*ctx_ptr).power_runtime).read() };
+    runtime.set_f_state(true, component_index, f_state, |idx, state| {
+        let slot = usize::from(idx);
+        if slot < 8 {
+            unsafe {
+                (&*(&raw const (*ctx_ptr).power_f_states[slot])).store(state, Ordering::Release);
+            }
+        }
+        klog::record(b"PwrFSt", u64::from(idx), u64::from(state), 0, 0);
+    }) as NtStatusRaw
 }
 
 /// IRQL: <= DISPATCH_LEVEL (WDK `DxgkDdiPowerRuntimeControlRequest`).
-/// 621.01 P17 (`14197b9c0 -> 1418afd00`): power-runtime GUID control request.
+/// 621.01 P17 (`14197b9c0 -> 1418afd00`): adapter-owned power-runtime GUID control request.
 unsafe extern "system" fn dxgk_ddi_power_runtime_control_request(
     adapter: Pvoid,
     power_control_code: *const [u8; 16],
@@ -8963,11 +9035,23 @@ unsafe extern "system" fn dxgk_ddi_power_runtime_control_request(
     } else {
         Some(unsafe { power_control_code.read_unaligned() })
     };
-    nv_win_core::wddm_state::PowerComponentRuntime::default().control_request(
-        !adapter.is_null(),
-        guid,
-        |_| {},
-    ) as NtStatusRaw
+    if adapter.is_null() {
+        return nv_win_core::wddm_state::PowerComponentRuntime::default().control_request(
+            false,
+            guid,
+            |_| {},
+        ) as NtStatusRaw;
+    }
+    let ctx_ptr = adapter.cast::<WddmAdapterContext>();
+    let runtime = unsafe { (&raw const (*ctx_ptr).power_runtime).read() };
+    runtime.control_request(true, guid, |g| {
+        unsafe {
+            (&*(&raw const (*ctx_ptr).power_control_requests)).fetch_add(1, Ordering::Relaxed);
+        }
+        let lo = u64::from_le_bytes(g[0..8].try_into().unwrap());
+        let hi = u64::from_le_bytes(g[8..16].try_into().unwrap());
+        klog::record(b"PwrCtl", lo, hi, 0, 0);
+    }) as NtStatusRaw
 }
 
 /// IRQL: <= DISPATCH_LEVEL (WDK `DxgkDdiSetPowerPState`).

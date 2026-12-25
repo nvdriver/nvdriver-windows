@@ -25,6 +25,7 @@ fn with_adapter(f: impl FnOnce(&mut WddmAdapterContext) + Send) {
                     (&raw mut (*p).device_group).write(rm_pool::DeviceGroup::default());
                     (&raw mut (*p).wddm_state).write(WddmState::new());
                     (&raw mut (*p).display).write(DisplayEngine::new());
+                    (&raw mut (*p).rtd3).write(nv_win_core::gpu::rtd3_pm::Rtd3PmController::new());
                     storage.assume_init()
                 };
                 unsafe {
@@ -6958,6 +6959,89 @@ fn power_component_callbacks_translate_disabled_status_and_preserve_bytes_return
         unsafe { dxgk_ddi_set_power_p_state(null_mut(), u32::MAX, u32::MAX) },
         0
     );
+}
+
+#[test]
+fn power_component_runtime_tracks_enabled_f_states_and_rtd3_transitions() {
+    use nv_win_core::gpu::rtd3_pm::GpuPowerState;
+    use nv_win_core::wddm_state::PowerComponentRuntime;
+
+    with_adapter(|ctx| {
+        ctx.power_runtime = PowerComponentRuntime {
+            capability_enabled: true,
+            manager_present: true,
+            component_count: 2,
+        };
+        let adapter = from_mut(ctx).cast();
+
+        // NumPowerComponents reports enabled component_count.
+        let mut count = 0u32;
+        let mut q = DxgkArgQueryAdapterInfo {
+            r#type: QueryAdapterInfoType::NumPowerComponents as u32,
+            _pad0: 0,
+            input_data: null_mut(),
+            input_data_size: 0,
+            _pad1: 0,
+            output_data: from_mut(&mut count).cast(),
+            output_data_size: 4,
+            flags: 0,
+            h_kmd_process_handle: null_mut(),
+        };
+        assert_eq!(
+            unsafe { dxgk_ddi_query_adapter_info(adapter, from_mut(&mut q).cast()) },
+            0
+        );
+        assert_eq!(count, 2);
+
+        // Valid F-state transitions update lock-free per-component state; out-of-range fails.
+        assert_eq!(
+            unsafe { dxgk_ddi_set_power_component_f_state(adapter, 1, 1) },
+            0
+        );
+        assert_eq!(ctx.power_f_states[1].load(Ordering::Acquire), 1);
+        assert_eq!(
+            unsafe { dxgk_ddi_set_power_component_f_state(adapter, 1, 0) },
+            0
+        );
+        assert_eq!(ctx.power_f_states[1].load(Ordering::Acquire), 0);
+        assert_eq!(
+            unsafe { dxgk_ddi_set_power_component_f_state(adapter, 2, 0) },
+            NtStatus::INVALID_PARAMETER.raw()
+        );
+        assert_eq!(
+            unsafe { dxgk_ddi_set_power_component_f_state(adapter, 0, 2) },
+            NtStatus::INVALID_PARAMETER.raw()
+        );
+
+        // Enabled power runtime control requests succeed and increment counter.
+        let guid = [0x42u8; 16];
+        let mut returned = 0usize;
+        assert_eq!(
+            unsafe {
+                dxgk_ddi_power_runtime_control_request(
+                    adapter,
+                    &guid,
+                    null_mut(),
+                    0,
+                    null_mut(),
+                    0,
+                    &mut returned,
+                )
+            },
+            0
+        );
+        assert_eq!(ctx.power_control_requests.load(Ordering::Acquire), 1);
+
+        // DxgkDdiSetPowerState synchronizes RTD3 D3Cold / S3 / D0 transitions.
+        assert_eq!(unsafe { dxgk_ddi_set_power_state(adapter, 0, 4, 0) }, 0);
+        assert_eq!(ctx.rtd3.state, GpuPowerState::D3Cold);
+        assert_eq!(unsafe { dxgk_ddi_set_power_state(adapter, 0, 1, 0) }, 0);
+        assert_eq!(ctx.rtd3.state, GpuPowerState::D0Active);
+        assert_eq!(unsafe { dxgk_ddi_set_power_state(adapter, 0, 4, 2) }, 0);
+        assert_eq!(ctx.rtd3.state, GpuPowerState::S3Suspended);
+        assert_eq!(unsafe { dxgk_ddi_set_power_state(adapter, 0, 1, 0) }, 0);
+        assert_eq!(ctx.rtd3.state, GpuPowerState::D0Active);
+    });
 }
 
 #[test]
