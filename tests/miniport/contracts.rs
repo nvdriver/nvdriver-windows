@@ -7128,3 +7128,15 @@ fn adapter_queries_reach_the_firmware_one_at_a_time() {
         assert_eq!(crate::host::pool_balance(), base);
     });
 }
+
+/// A stop must be able to finish when GSP-RM is fatal or the GPU is gone: no request can
+/// release the channels then, on this attempt or a later one. A working GSP-RM that
+/// refuses a release still fails the stop, as before.
+#[test]
+fn a_stop_finishes_when_the_firmware_can_no_longer_release_channels() {
+    use crate::dxgk::{stop_teardown, StopTeardown};
+    assert_eq!(stop_teardown(true, false), StopTeardown::Freed);
+    assert_eq!(stop_teardown(true, true), StopTeardown::Freed);
+    assert_eq!(stop_teardown(false, false), StopTeardown::Held);
+    assert_eq!(stop_teardown(false, true), StopTeardown::Abandoned);
+}

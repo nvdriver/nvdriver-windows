@@ -3852,6 +3852,90 @@ fn an_ecc_fast_path_event_is_acknowledged_once_without_a_wait() {
 }
 
 #[test]
+fn no_ecc_acknowledgement_goes_to_a_fatal_firmware_or_a_gone_gpu() {
+    // The ECC event is queued behind the event that makes GSP-RM fatal.
+    let mut f = Fixture::new();
+    f.inject_legacy_event(0, event::PMU_HALTED, 0);
+    f.inject_legacy_event(1, event::ECC_POSSIBLE_ERR_FAST_PATH, 0);
+    f.bar.write32(NV_PGSP_QUEUE_TAIL_0, 2);
+    assert!(matches!(f.receive(), Ok(Some(Msg620::Rpc(h, _))) if h.function == event::PMU_HALTED));
+    assert!(matches!(
+        f.receive(),
+        Ok(Some(Msg620::Rpc(h, 0))) if h.function == event::ECC_POSSIBLE_ERR_FAST_PATH
+    ));
+    let s = unsafe { &mut *f.session };
+    assert!(s.health.fatal());
+    assert_eq!((s.rpc_seq, f.bar.read32(NV_PGSP_QUEUE_HEAD_0)), (0, 0));
+    assert_eq!(s.ecc_acks_owed, 0, "dropped, not kept for later");
+
+    // The same for a GPU that is gone.
+    let mut f = Fixture::new();
+    f.inject_legacy_event(0, event::ECC_POSSIBLE_ERR_FAST_PATH, 0);
+    f.bar.write32(NV_PGSP_QUEUE_TAIL_0, 1);
+    unsafe { &*f.session }.mark_gone();
+    assert!(matches!(f.receive(), Ok(Some(Msg620::Rpc(..)))));
+    let s = unsafe { &mut *f.session };
+    assert_eq!((s.rpc_seq, f.bar.read32(NV_PGSP_QUEUE_HEAD_0)), (0, 0));
+    assert_eq!(s.ecc_acks_owed, 0);
+}
+
+#[test]
+fn an_ecc_acknowledgement_never_waits_for_a_ring_slot() {
+    let mut f = Fixture::new();
+    // Fill the command ring: the firmware in this fixture reads nothing.
+    // The acknowledgement path itself is the nonblocking sender.
+    let s = unsafe { &mut *f.session };
+    s.ecc_acks_owed = u8::MAX;
+    let start = fake_now();
+    s.flush_ecc_acks(&mut f.bar);
+    assert!(
+        fake_now() - start < 100_000,
+        "filling the ring must not wait"
+    );
+    let owed = s.ecc_acks_owed;
+    assert!(owed > 0 && owed < u8::MAX, "the ring did not fill: {owed}");
+    let sent = u32::from(u8::MAX - owed);
+    assert_eq!(
+        s.rpc_seq, sent,
+        "a sequence number only for what was published"
+    );
+    let head = f.bar.read32(NV_PGSP_QUEUE_HEAD_0);
+
+    // An ECC event with the ring full: the zero-time receive returns the
+    // event at once, the acknowledgement stays owed and nothing is spent.
+    s.ecc_acks_owed = 0;
+    f.inject_legacy_event(0, event::ECC_POSSIBLE_ERR_FAST_PATH, 0);
+    f.bar.write32(NV_PGSP_QUEUE_TAIL_0, 1);
+    let start = fake_now();
+    assert!(matches!(
+        f.receive(),
+        Ok(Some(Msg620::Rpc(h, 0))) if h.function == event::ECC_POSSIBLE_ERR_FAST_PATH
+    ));
+    assert!(
+        fake_now() - start < 10_000,
+        "a full ring must not stall the receive"
+    );
+    let s = unsafe { &mut *f.session };
+    assert_eq!(s.ecc_acks_owed, 1);
+    assert_eq!(
+        (s.rpc_seq, f.bar.read32(NV_PGSP_QUEUE_HEAD_0)),
+        (sent, head)
+    );
+    // The next receive tries again, still without waiting, and still owes
+    // exactly one.
+    let start = fake_now();
+    assert!(matches!(f.receive(), Ok(None)));
+    assert!(fake_now() - start < 10_000);
+    let s = unsafe { &mut *f.session };
+    assert_eq!((s.ecc_acks_owed, s.rpc_seq), (1, sent));
+    // Once GSP-RM is fatal the debt is dropped instead of sent.
+    s.health.set_fatal();
+    let _ = f.receive();
+    let s = unsafe { &mut *f.session };
+    assert_eq!((s.ecc_acks_owed, s.rpc_seq), (0, sent));
+}
+
+#[test]
 fn a_gpu_that_is_gone_gets_no_request() {
     let mut f = Fixture::new();
     let s = unsafe { &mut *f.session };

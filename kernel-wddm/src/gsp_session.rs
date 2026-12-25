@@ -251,6 +251,9 @@ pub struct GspRuntimeSession {
     pub health: nv_win_core::gpu::gsp_rpc::SessionHealth,
     /// Set by the surprise-removal notification, read by every wait.
     pub gone: core::sync::atomic::AtomicBool,
+    /// ECC acknowledgements not yet published: the command ring was full
+    /// when the event arrived. Sent, without a wait, from the next receive.
+    pub ecc_acks_owed: u8,
     pub log_cursor: LibosLogCursor,
     pub cc_state: ConfidentialComputeState,
     pub static_info: GspStaticConfigInfo,
@@ -406,6 +409,18 @@ impl GspRuntimeSession {
         total: usize,
         pages: u32,
     ) -> Result<(), NvStatus> {
+        self.enqueue_scratch_cmdq_timed(bar0, total, pages, true)
+    }
+
+    /// `wait` false: a full ring is reported at once instead of after the
+    /// one-second slot timer.
+    fn enqueue_scratch_cmdq_timed(
+        &mut self,
+        bar0: Option<&mut MappedBar0>,
+        total: usize,
+        pages: u32,
+        wait: bool,
+    ) -> Result<(), NvStatus> {
         if pages == 0 || total.div_ceil(MSG_PAGE_BYTES) != pages as usize {
             return Err(NvStatus::INVALID_ARGUMENT);
         }
@@ -421,9 +436,17 @@ impl GspRuntimeSession {
             layout: self.queues,
         };
         let mut port = Registers::commands(bar0, 0)?;
-        let result = self
-            .commands
-            .send(&mut port, &mut dma, frame, &mut SlotTimer::default());
+        let result = if wait {
+            self.commands
+                .send(&mut port, &mut dma, frame, &mut SlotTimer::default())
+        } else {
+            self.commands.send(
+                &mut port,
+                &mut dma,
+                frame,
+                &mut nv_win_core::gpu::gsp_queue::NoWait,
+            )
+        };
         if result == Err(NvStatus(3)) && self.commands.failures() == 1 {
             klog::record(
                 b"GspTxWait",
@@ -462,6 +485,39 @@ impl GspRuntimeSession {
         Ok(seq)
     }
 
+    /// Publish the ECC acknowledgements that are owed (621.47 1401b1f84 ->
+    /// 1402fe090: function 0xCA, empty, no reply wait), one per event.
+    /// Nothing is sent to a GSP-RM that is fatal or to a GPU that is gone:
+    /// what is owed is dropped. The send never waits for a slot, so a receive
+    /// with a zero or short timeout keeps its bound; with the ring full
+    /// the acknowledgement stays owed and the next receive tries again.
+    /// Uses the scratch page: call only when nothing in it is still read.
+    #[inline(never)]
+    fn flush_ecc_acks(&mut self, bar0: &mut MappedBar0) {
+        while self.ecc_acks_owed != 0 {
+            if self.refusal().is_some() {
+                klog::record(b"GspEccDrop", u64::from(self.ecc_acks_owed), 0, 0, 0);
+                self.ecc_acks_owed = 0;
+                return;
+            }
+            let seq = self.rpc_seq;
+            let rpc = RpcHeader::request(func::ECC_NOTIFIER_WRITE_ACK, 0, seq, 0);
+            let sent =
+                pack_message_620(&mut self.scratch, NVDM_TYPE_RM_RPC, &rpc, &[], false, None)
+                    .map_err(|_| NvStatus::INVALID_ARGUMENT)
+                    .and_then(|(total, pages)| {
+                        self.enqueue_scratch_cmdq_timed(Some(bar0), total, pages, false)
+                    });
+            if sent.is_err() {
+                // Not published: the sequence number is not spent.
+                return;
+            }
+            self.rpc_seq = seq.wrapping_add(1);
+            self.ecc_acks_owed -= 1;
+            klog::record(b"GspEccAck", u64::from(seq), 1, 0, 0);
+        }
+    }
+
     /// Receives one R620 MCTP+NVDM message (`NVDM_TYPE_RM_RPC` or `NVDM_TYPE_GMCAPI`) from `shm`
     /// `msgq` into `self.scratch`.
     #[inline(never)]
@@ -470,6 +526,10 @@ impl GspRuntimeSession {
         bar0: &mut MappedBar0,
         timeout_us: u64,
     ) -> Result<Option<Msg620>, NvStatus> {
+        // Before anything is received into the scratch page.
+        if self.ecc_acks_owed != 0 {
+            self.flush_ecc_acks(bar0);
+        }
         let deadline = now_us().saturating_add(timeout_us);
         let mut spun_us = 0u32;
         let mut dma = QueueDma {
@@ -580,18 +640,13 @@ impl GspRuntimeSession {
                             Msg620::Rpc(rpc, plen)
                         }
                         EventAction::AckEcc => {
-                            // 1401b1f84 -> 1402fe090: one send from within
-                            // the receive path, no reply wait. The send
+                            // One acknowledgement per event, published
+                            // from within the receive path with no reply
+                            // wait and no wait for a ring slot. The send
                             // reuses the scratch page, so the event is
                             // returned without its payload.
-                            let sent = self.push_rpc(Some(bar0), func::ECC_NOTIFIER_WRITE_ACK, &[]);
-                            klog::record(
-                                b"GspEccAck",
-                                u64::from(rpc.sequence),
-                                u64::from(sent.is_ok()),
-                                u64::from(sent.unwrap_or(0)),
-                                0,
-                            );
+                            self.ecc_acks_owed = self.ecc_acks_owed.saturating_add(1);
+                            self.flush_ecc_acks(bar0);
                             Msg620::Rpc(rpc, 0)
                         }
                     }
@@ -869,6 +924,7 @@ impl GspRuntimeSession {
         );
         // The next start boots GSP-RM again and begins a new count.
         self.health = nv_win_core::gpu::gsp_rpc::SessionHealth::new();
+        self.ecc_acks_owed = 0;
         if halted {
             fsp::program_sysmem_flush(bar0, 0);
             self.fsp_sent = false;
@@ -1090,6 +1146,7 @@ impl GspRuntimeSession {
         }
         self.release_dma();
         self.health = nv_win_core::gpu::gsp_rpc::SessionHealth::new();
+        self.ecc_acks_owed = 0;
         self.gone
             .store(false, core::sync::atomic::Ordering::Release);
 

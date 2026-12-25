@@ -3044,6 +3044,27 @@ enum StopKind {
     Shutdown,
 }
 
+/// What a stop does with the channel manager.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum StopTeardown {
+    /// Every channel and directory was released and the manager freed.
+    Freed,
+    /// A release was refused by a working GSP-RM: the stop fails and can
+    /// be tried again.
+    Held,
+    /// A release could not be asked for because GSP-RM is fatal or the GPU
+    /// is gone. The stop goes on; the manager stays allocated, unused.
+    Abandoned,
+}
+
+pub(crate) const fn stop_teardown(freed: bool, session_refuses: bool) -> StopTeardown {
+    match (freed, session_refuses) {
+        (true, _) => StopTeardown::Freed,
+        (false, true) => StopTeardown::Abandoned,
+        (false, false) => StopTeardown::Held,
+    }
+}
+
 #[inline(never)]
 unsafe fn stop_runtime_for(ctx_ptr: *mut WddmAdapterContext, kind: StopKind) -> NtStatusRaw {
     unsafe { (*ctx_ptr).access.unbind() };
@@ -3081,9 +3102,31 @@ unsafe fn stop_runtime_for(ctx_ptr: *mut WddmAdapterContext, kind: StopKind) -> 
         } else {
             Some(unsafe { &mut *ctx.gsp_session })
         };
-        if !unsafe { HwExecManager::teardown_and_free(ctx.hw_exec, gsp_opt, &mut ctx.bar0_map) } {
-            klog::record(b"StopHeld", 0, 0, 0, 0);
-            return NtStatus::UNSUCCESSFUL.raw();
+        let freed =
+            unsafe { HwExecManager::teardown_and_free(ctx.hw_exec, gsp_opt, &mut ctx.bar0_map) };
+        let refusal = unsafe { ctx.gsp_session.as_ref() }.and_then(GspRuntimeSession::refusal);
+        match stop_teardown(freed, refusal.is_some()) {
+            StopTeardown::Freed => {}
+            StopTeardown::Held => {
+                klog::record(b"StopHeld", 0, 0, 0, 0);
+                return NtStatus::UNSUCCESSFUL.raw();
+            }
+            StopTeardown::Abandoned => {
+                // GSP-RM is fatal or the GPU is gone: no request can
+                // release the channels, now or on a later attempt, and the
+                // stop must still finish (`stop_live` below sends nothing
+                // to such a firmware and clears the state for the next
+                // start). The manager is withdrawn and neither it nor the
+                // DMA of its channels is freed: nothing proves the GPU has
+                // stopped using that memory. Same rule as `GspLeakDm`.
+                klog::record(
+                    b"StopLeak",
+                    u64::from(refusal.map_or(0, |status| status.0)),
+                    0,
+                    0,
+                    0,
+                );
+            }
         }
         ctx.hw_exec = core::ptr::null_mut();
     }
