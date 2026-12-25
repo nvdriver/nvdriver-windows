@@ -4319,6 +4319,26 @@ impl HwExecManager {
         );
     }
 
+    /// Test fixture: slot `slot` is a channel of another context in the
+    /// group of slot `host`, quarantined after the firmware freed its
+    /// objects and before the host learned it (nothing is left to ask for).
+    #[cfg(test)]
+    pub(crate) fn quarantined_member_for_test(&mut self, slot: usize, host: usize) {
+        let (client, group, va) = {
+            let h = &self.channels[host];
+            (h.rm_client, h.tsg_handle, h.vaspace_idx)
+        };
+        let g = &mut self.channels[slot];
+        g.in_use = true;
+        g.stuck = true;
+        g.release_begun = true;
+        g.node_ordinal = 4;
+        g.rm_client = client;
+        g.vaspace_idx = va;
+        g.tsg_handle = group;
+        g.guest_of = (host + 1) as u16;
+    }
+
     /// Quarantined channels (diagnostic and tests).
     pub fn stuck_channels(&self) -> usize {
         self.channels.iter().filter(|c| c.in_use && c.stuck).count()
@@ -4341,6 +4361,7 @@ impl HwExecManager {
     ) -> (u32, u32) {
         let (mut found, mut released) = (0u32, 0u32);
         let mut silent = false;
+        let mut asked = [0u64; MAX_HW_CHANNELS / 64];
         // The channels that joined a group before the group's owner: a
         // group is freed after its last member.
         for (pass, i) in (0..2).flat_map(|pass| (0..MAX_HW_CHANNELS).map(move |i| (pass, i))) {
@@ -4348,6 +4369,11 @@ impl HwExecManager {
                 || !self.channels[i].stuck
                 || (self.channels[i].guest_of != 0) != (pass == 0)
             {
+                continue;
+            }
+            // A holder this call has just asked about and quarantined
+            // (below) is not asked a second time.
+            if asked[i / 64] >> (i % 64) & 1 != 0 {
                 continue;
             }
             found += 1;
@@ -4373,8 +4399,20 @@ impl HwExecManager {
                     self.reclaim_directory(vi, retained, gsp.as_deref_mut(), bar0);
                     released += 1;
                     // A holder that is not quarantined ends here; one that
-                    // is has its turn in the second pass.
+                    // is has its turn in the second pass. If its release
+                    // does not finish it is quarantined now: that was its
+                    // one request of this call, and a missing reply ends
+                    // the asking as any other does.
+                    let before = host.is_some_and(|h| self.channels[h].stuck);
                     unsafe { self.end_group(gsp.as_deref_mut(), bar0, retained, host, context) };
+                    if let Some(h) = host
+                        && !before
+                        && self.channels[h].in_use
+                        && self.channels[h].stuck
+                    {
+                        asked[h / 64] |= 1u64 << (h % 64);
+                        silent |= self.channels[h].release_silent;
+                    }
                 }
                 release::Retry::Kept => {}
                 release::Retry::Silent => silent = true,

@@ -343,6 +343,7 @@ impl HwChannel {
         mode: Release,
     ) -> bool {
         let context = self.context_handle;
+        self.release_silent = false;
         // Steps 1 and 2 of `RelFail`: no firmware session, and a channel
         // that is still admitted or does not belong to this session (`c`:
         // bit 0 admitted, bit 1 registered queue, bits 4.. the owner kind).

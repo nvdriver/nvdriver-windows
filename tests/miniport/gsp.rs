@@ -3127,6 +3127,9 @@ enum Hung {
     /// quarantined: the owner is its holder, quarantined with it by the
     /// timeout path, and asked about only after the member is gone.
     HeldGroup,
+    /// The last quarantined member is released and its holder, which was
+    /// not quarantined, gets no reply: one request in that call, no more.
+    SilentHolder,
 }
 
 /// The release script of the three-channel group: (function, payload).
@@ -3209,6 +3212,42 @@ fn hung_release(
         pack_message_620(f.page(seq), NVDM_TYPE_RM_RPC, &rpc, &entry.1, false, None).unwrap();
     };
     let forced = release_script(group, 1);
+    if case == Hung::SilentHolder {
+        hw.quarantined_member_for_test(9, 0);
+        unsafe { hw.destroy_channel(Some(s), &mut f.bar, u64::MAX, 11) };
+        assert!(hw.channels[0].orphan && !hw.channels[0].stuck);
+        // The member goes without a request (its objects are gone). The
+        // holder ends with it, and its first stop gets no reply: it is
+        // quarantined, and this call does not ask about it again.
+        let waiting = release_script(group, 0);
+        crate::host::script_reply_tail(Some(first));
+        assert_eq!(
+            unsafe { hw.recover_stuck(Some(s), &mut f.bar, u64::MAX) },
+            (1, 1)
+        );
+        sent_matches(f, first, &waiting[..1]);
+        assert_eq!(f.bar.read32(NV_PGSP_QUEUE_HEAD_0), first + 1);
+        assert!(!hw.channels[9].in_use);
+        assert!(hw.channels[0].in_use && hw.channels[0].stuck);
+        assert_eq!(hw.stuck_channels(), 1);
+        // The firmware comes back: the late reply is dropped by sequence
+        // and the next call releases the holder.
+        reply(f, first, &waiting[0], 0);
+        f.bar.write32(NV_PGSP_QUEUE_TAIL_0, first + 1);
+        let base = first + 1;
+        for (i, entry) in forced.iter().enumerate() {
+            reply(f, base + i as u32, entry, 0);
+        }
+        crate::host::script_reply_tail(Some(base + forced.len() as u32));
+        assert_eq!(
+            unsafe { hw.recover_stuck(Some(s), &mut f.bar, u64::MAX) },
+            (1, 1)
+        );
+        crate::host::script_reply_tail(None);
+        sent_matches(f, base, &forced);
+        assert!(!hw.channels[0].in_use && hw.stuck_channels() == 0);
+        return;
+    }
     if case == Hung::HeldGroup {
         // A channel of another context joined this group, and its release
         // did not finish: quarantined, still a member in RM.
@@ -3440,6 +3479,15 @@ fn a_free_answered_late_is_not_asked_for_forever() {
 fn a_quarantined_member_keeps_its_group_holder_until_it_is_released() {
     let before = crate::host::pool_balance();
     HUNG_RELEASE.set(Some(Hung::HeldGroup));
+    gr_token_failure(3, None);
+    HUNG_RELEASE.set(None);
+    assert_eq!(crate::host::pool_balance(), before);
+}
+
+#[test]
+fn a_holder_that_gets_no_reply_is_asked_once_in_a_recovery_call() {
+    let before = crate::host::pool_balance();
+    HUNG_RELEASE.set(Some(Hung::SilentHolder));
     gr_token_failure(3, None);
     HUNG_RELEASE.set(None);
     assert_eq!(crate::host::pool_balance(), before);
