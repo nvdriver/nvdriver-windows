@@ -7,7 +7,7 @@ Running engineering log for `nvdriver-windows` (latest status at the top). Updat
 
 ## 2026-12-25: the rest of stock's host-side conversion table is kept off the firmware (#205; build 20.0.16.2611, not yet run)
 
-- READ in 621.47 (`nvlddmkm.sys`, table bytes): 50 entries of `{u32 cmd, u32 0, u64 handler}` from `140ed5210`, each with a host handler that builds a different flat control from the caller's block. 8 were already in `POINTER_CONTROLS`; 3 P-state ones were added with #206's predecessor; this change adds the other 19 `0x2080` ones and the 20 class-0 ones (`WIN_HOST_CONVERTED_2080`, `WIN_HOST_CONVERTED_LEGACY`).
+- READ in 621.47 (`nvlddmkm.sys`, table bytes): 50 entries of `{u32 cmd, u32 0, u64 handler}` from `140ed5210`, each with a host handler that builds a different flat control from the caller's block. 8 were already in `POINTER_CONTROLS`; 3 P-state ones were added earlier; this change adds the other 19 `0x2080` ones and the 20 class-0 ones (`WIN_HOST_CONVERTED_2080`, `WIN_HOST_CONVERTED_LEGACY`).
 - MEASURED on stock (NVAPI capture): `0x2080900A`, `0x2080A016`, `0x2080A040`, `0x2080A067`, `0x2080A06A` carry user-mode addresses. INFERRED for the other entries from table membership.
 - No handler is added: the element layouts behind the pointers have not been read. These controls now end in the local dispatcher (`NOT_SUPPORTED`) where before they went to the firmware with the caller's pointers in the block. Stock answers them with data, so this stays a parity gap (#205 remains open for the handlers).
 - `[V]` only. To check on the card: the five captured controls return `0x56` and no RPC goes out; the flat neighbours (`0x20809001`, `0x2080A060`, `0x2080A06E`) answer as before; capability sweep and `nvidia-smi -q` unchanged.
