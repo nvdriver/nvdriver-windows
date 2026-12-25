@@ -20,6 +20,48 @@ pub const ACCT_GET_PROC_INFO: u32 = 0x0000_0b03;
 /// accounted: OK, parameters unchanged (count stays 0).
 pub const ACCT_GET_PIDS: u32 = 0x0000_0b04;
 
+/// `NV0000_CTRL_CMD_SYSTEM_GET_RM_INSTANCE_ID`, one `u64`: the system time at which RM was
+/// loaded, in microseconds since 1970 (`seconds * 1000000 + microseconds`). MEASURED on
+/// 621.47: `0x0006_6373_eb0e_934a` on 2026-12-25. Sent by NVAPI and NGX clients (#210).
+pub const RM_INSTANCE_ID: u32 = 0x0000_0139;
+/// `NV2080_CTRL_CMD_GPU_GET_RECOVERY_ACTION`, one `u32`. Host RM derives the action from
+/// the recovery events of the firmware (READ, 620 source); the firmware replies OK without
+/// writing. MEASURED on 621.47 with a healthy GPU: OK, action 0 (none) (#208).
+pub const GPU_RECOVERY_ACTION: u32 = 0x2080_01b2;
+/// `NV2080_CTRL_CMD_GPU_GET_NVENC_SW_SESSION_INFO`, 16 bytes: entry count, padding, user
+/// pointer. MEASURED on 621.47 with no software encoder session: OK, count 0 (#280).
+pub const NVENC_SW_SESSION_INFO: u32 = 0x2080_016e;
+/// `NV2080_CTRL_CMD_GPU_GET_GPU_FABRIC_PROBE_INFO`, 0x140 bytes on R620. A host control
+/// (READ, 620 source: no route to the firmware). MEASURED on 621.47: OK, all zero (probe
+/// state "unsupported") (#280). The firmware refuses it with `0x56`.
+pub const FABRIC_PROBE_INFO: u32 = 0x2080_01a3;
+pub const FABRIC_PROBE_INFO_SIZE: usize = 0x140;
+/// `NV2080_CTRL_CMD_NVLINK_GET_NVLINK_CAPS`, 0x40 bytes on R620. MEASURED on GB202 with
+/// 621.47 (`nvidia-smi nvlink -s` and `-c`): OK, all zero. The firmware refuses it with
+/// `0x56`. Answered here for GB202 only; other chips keep their path (#280, #233).
+pub const NVLINK_CAPS: u32 = 0x2080_3001;
+pub const NVLINK_CAPS_SIZE_620: usize = 0x40;
+/// Licence query of class `0x2081`, 0x560 bytes. MEASURED on 621.47 with an all-zero
+/// request: OK, all zero. Sent by NVML on every start (44 times in the capture) (#280).
+pub const LICENSE_QUERY: u32 = 0x2081_0108;
+pub const LICENSE_QUERY_SIZE: usize = 0x560;
+/// `NVA0BC_CTRL_CMD_NVENC_SW_SESSION_UPDATE_INFO_V2`, the inline form of `0xa0bc0101`.
+/// READ (620 source): both refuse a timestamp buffer size (`+0x10`) above 60 with an
+/// invalid-argument status and otherwise only update session statistics (#263).
+pub const NVENC_SW_SESSION_UPDATE_INFO: u32 = 0xa0bc_0101;
+pub const NVENC_SW_SESSION_UPDATE_INFO_V2: u32 = 0xa0bc_0102;
+pub const NVENC_MAX_BUFFER_ENTRIES: u32 = 60;
+/// `NV2080_CTRL_CMD_THERMAL_SYSTEM_EXECUTE_V2`, 1432 bytes: instruction count at `+20`,
+/// 32 instructions of 44 bytes from `+24`, each with its `executed` word at `+4`.
+/// READ (620 source): host RM clears every `executed` word before the request goes to
+/// the firmware, which skips an instruction that arrives marked. NVML reuses the buffer
+/// of its previous call (#244).
+pub const THERMAL_SYSTEM_EXECUTE_V2: u32 = 0x2080_0513;
+pub const THERMAL_SYSTEM_EXECUTE_V2_SIZE: usize = 1432;
+
+/// Status of a parameter block of the wrong size.
+const INVALID_PARAM_STRUCT: NvStatus = NvStatus(0x3a);
+
 /// Status of a control that is compiled for test builds only.
 pub const TEST_ONLY_STATUS: NvStatus = NvStatus(0x7e);
 
@@ -62,7 +104,43 @@ pub fn is_test_only(cmd: u32) -> bool {
 
 /// True for a control that host RM answers and that must not reach the firmware.
 pub fn keeps_local(cmd: u32) -> bool {
-    matches!(cmd, TIMER_SCHEDULE | TIMER_GET_TIME) || is_test_only(cmd)
+    matches!(
+        cmd,
+        TIMER_SCHEDULE | TIMER_GET_TIME | GPU_RECOVERY_ACTION | FABRIC_PROBE_INFO
+    ) || is_test_only(cmd)
+}
+
+/// True for a control that host RM answers on this chip only. `gb202` is the chip the
+/// reply was measured on; the forwarding rule of every other chip is unchanged.
+pub fn keeps_local_on(cmd: u32, gb202: bool) -> bool {
+    gb202 && cmd == NVLINK_CAPS
+}
+
+/// [`keeps_local_on`] for a probed adapter (`None` is the offline default, a GB202).
+pub fn keeps_local_for(identity: Option<crate::gpu::ProbedIdentity>, cmd: u32) -> bool {
+    keeps_local_on(cmd, super::capabilities::gb202(identity))
+}
+
+/// What host RM does to a request before it is sent to the firmware.
+pub fn prepare_forward(cmd: u32, params: &mut [u8]) {
+    if cmd == THERMAL_SYSTEM_EXECUTE_V2 && params.len() == THERMAL_SYSTEM_EXECUTE_V2_SIZE {
+        let count = u32::from_le_bytes(params[20..24].try_into().unwrap()).min(32) as usize;
+        for i in 0..count {
+            let executed = 24 + 44 * i + 4;
+            params[executed..executed + 4].fill(0);
+        }
+    }
+}
+
+/// What the host knows when it answers.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Host {
+    /// System time in nanoseconds since 1970.
+    pub now_unix_ns: Option<u64>,
+    /// System time at which the RM server was set up, in microseconds since 1970.
+    pub load_unix_us: Option<u64>,
+    /// The adapter is the chip the chip-specific replies were measured on.
+    pub gb202: bool,
 }
 
 /// 100 ns intervals between 1601-01-01 and 1970-01-01.
@@ -78,10 +156,64 @@ pub fn unix_ns_from_system_time(system_time_100ns: u64) -> u64 {
 /// The host answer, or `None` when `cmd` is not one of these controls.
 /// `now_unix_ns` is the owner's clock; without one the time query is refused.
 pub fn answer(cmd: u32, params: &mut [u8], now_unix_ns: Option<u64>) -> Option<NvStatus> {
+    answer_with(
+        cmd,
+        params,
+        Host {
+            now_unix_ns,
+            ..Host::default()
+        },
+    )
+}
+
+/// [`answer`] with everything the host knows.
+pub fn answer_with(cmd: u32, params: &mut [u8], host: Host) -> Option<NvStatus> {
     if is_test_only(cmd) {
         return Some(TEST_ONLY_STATUS);
     }
+    let now_unix_ns = host.now_unix_ns;
     Some(match (cmd, params.len()) {
+        (RM_INSTANCE_ID, 8) => match host.load_unix_us {
+            Some(loaded) => {
+                params.copy_from_slice(&loaded.to_le_bytes());
+                NvStatus::OK
+            }
+            None => NvStatus::NOT_SUPPORTED,
+        },
+        (RM_INSTANCE_ID, _) => INVALID_PARAM_STRUCT,
+        (GPU_RECOVERY_ACTION, 4) => {
+            params.fill(0);
+            NvStatus::OK
+        }
+        (GPU_RECOVERY_ACTION, _) => INVALID_PARAM_STRUCT,
+        (NVENC_SW_SESSION_INFO, 16) => {
+            // No software encoder session is tracked: the count is 0 and the caller's
+            // table is not written.
+            params[..4].fill(0);
+            NvStatus::OK
+        }
+        (FABRIC_PROBE_INFO, FABRIC_PROBE_INFO_SIZE) => {
+            params.fill(0);
+            NvStatus::OK
+        }
+        (FABRIC_PROBE_INFO, _) => INVALID_PARAM_STRUCT,
+        (NVLINK_CAPS, NVLINK_CAPS_SIZE_620) if host.gb202 => {
+            params.fill(0);
+            NvStatus::OK
+        }
+        // Only the measured request: all zero in, all zero out.
+        (LICENSE_QUERY, LICENSE_QUERY_SIZE) if params.iter().all(|&b| b == 0) => NvStatus::OK,
+        (NVENC_SW_SESSION_UPDATE_INFO | NVENC_SW_SESSION_UPDATE_INFO_V2, n) => {
+            if n < 32 {
+                INVALID_PARAM_STRUCT
+            } else if u32::from_le_bytes(params[16..20].try_into().unwrap())
+                > NVENC_MAX_BUFFER_ENTRIES
+            {
+                NvStatus::INVALID_ARGUMENT
+            } else {
+                NvStatus::OK
+            }
+        }
         (TIMER_GET_TIME, 8) => match now_unix_ns {
             Some(now) => {
                 params.copy_from_slice(&now.to_le_bytes());
@@ -214,6 +346,203 @@ mod tests {
         assert_eq!(
             server.dispatch_control_params(None, 0xdead, 0xdead, ACCT_GET_STATE, &mut state),
             NvStatus::INVALID_CLIENT
+        );
+    }
+
+    #[test]
+    fn rm_instance_id_is_the_load_time_in_microseconds() {
+        let host = Host {
+            load_unix_us: Some(0x0006_6373_eb0e_934a),
+            ..Host::default()
+        };
+        let mut p = [0u8; 8];
+        assert_eq!(
+            answer_with(RM_INSTANCE_ID, &mut p, host),
+            Some(NvStatus::OK)
+        );
+        // The bytes stock 621.47 returned on 2026-12-25.
+        assert_eq!(p, [0x4a, 0x93, 0x0e, 0xeb, 0x73, 0x63, 0x06, 0x00]);
+        assert_eq!(
+            answer_with(RM_INSTANCE_ID, &mut [0u8; 4], host),
+            Some(NvStatus(0x3a))
+        );
+        assert_eq!(
+            answer(RM_INSTANCE_ID, &mut p, None),
+            Some(NvStatus::NOT_SUPPORTED)
+        );
+
+        // The server reports the reading taken when its clock was set, not the current one.
+        let mut server = crate::rmapi::RmServer::new();
+        server.set_time_source(|| 1_798_156_800_000_000_700);
+        let mut id = [0xa5u8; 8];
+        assert_eq!(
+            server.dispatch_control_params(None, 0, 0, RM_INSTANCE_ID, &mut id),
+            NvStatus::OK
+        );
+        assert_eq!(u64::from_le_bytes(id), 1_798_156_800_000_000);
+        assert_eq!(server.uptime_seconds(), 0);
+    }
+
+    #[test]
+    fn zero_replies_measured_on_gb202() {
+        let gb202 = Host {
+            gb202: true,
+            ..Host::default()
+        };
+        let mut action = [0xa5u8; 4];
+        assert_eq!(
+            answer(GPU_RECOVERY_ACTION, &mut action, None),
+            Some(NvStatus::OK)
+        );
+        assert_eq!(action, [0; 4]);
+        assert!(!forwards_flat(GspAbiVersion::R620, GPU_RECOVERY_ACTION));
+        assert!(forwards_flat(GspAbiVersion::R580, GPU_RECOVERY_ACTION));
+
+        let mut probe = [0xa5u8; FABRIC_PROBE_INFO_SIZE];
+        assert_eq!(
+            answer(FABRIC_PROBE_INFO, &mut probe, None),
+            Some(NvStatus::OK)
+        );
+        assert!(probe.iter().all(|&b| b == 0));
+        assert!(!forwards_flat(GspAbiVersion::R620, FABRIC_PROBE_INFO));
+
+        // The link caps are answered here on GB202 only.
+        let mut caps = [0xa5u8; NVLINK_CAPS_SIZE_620];
+        assert_eq!(answer_with(NVLINK_CAPS, &mut caps, Host::default()), None);
+        assert_eq!(caps, [0xa5u8; NVLINK_CAPS_SIZE_620]);
+        assert_eq!(
+            answer_with(NVLINK_CAPS, &mut caps, gb202),
+            Some(NvStatus::OK)
+        );
+        assert!(caps.iter().all(|&b| b == 0));
+        assert!(keeps_local_on(NVLINK_CAPS, true));
+        assert!(!keeps_local_on(NVLINK_CAPS, false));
+        assert!(!keeps_local_on(FABRIC_PROBE_INFO, true));
+        assert!(forwards_flat(GspAbiVersion::R620, NVLINK_CAPS));
+
+        let mut sessions = [0xa5u8; 16];
+        assert_eq!(
+            answer(NVENC_SW_SESSION_INFO, &mut sessions, None),
+            Some(NvStatus::OK)
+        );
+        assert_eq!(&sessions[..4], &[0; 4]);
+        assert_eq!(&sessions[4..], &[0xa5u8; 12]);
+
+        let mut licence = [0u8; LICENSE_QUERY_SIZE];
+        assert_eq!(
+            answer(LICENSE_QUERY, &mut licence, None),
+            Some(NvStatus::OK)
+        );
+        // A request that was not measured keeps its old answer.
+        licence[0] = 1;
+        assert_eq!(answer(LICENSE_QUERY, &mut licence, None), None);
+    }
+
+    #[test]
+    fn nvenc_session_update_refuses_a_timestamp_buffer_above_60() {
+        for cmd in [
+            NVENC_SW_SESSION_UPDATE_INFO,
+            NVENC_SW_SESSION_UPDATE_INFO_V2,
+        ] {
+            let mut p = [0u8; 984];
+            p[16..20].copy_from_slice(&60u32.to_le_bytes());
+            assert_eq!(answer(cmd, &mut p, None), Some(NvStatus::OK));
+            p[16..20].copy_from_slice(&61u32.to_le_bytes());
+            assert_eq!(answer(cmd, &mut p, None), Some(NvStatus::INVALID_ARGUMENT));
+            assert_eq!(answer(cmd, &mut [0u8; 16], None), Some(NvStatus(0x3a)));
+        }
+    }
+
+    #[test]
+    fn thermal_execute_request_goes_out_with_no_executed_marks() {
+        let mut p = [0u8; THERMAL_SYSTEM_EXECUTE_V2_SIZE];
+        p[20..24].copy_from_slice(&2u32.to_le_bytes());
+        for i in 0..3 {
+            let at = 24 + 44 * i;
+            p[at..at + 4].copy_from_slice(&0x11u32.to_le_bytes());
+            p[at + 4..at + 8].copy_from_slice(&1u32.to_le_bytes());
+            p[at + 8..at + 12].copy_from_slice(&0x1500u32.to_le_bytes());
+        }
+        prepare_forward(THERMAL_SYSTEM_EXECUTE_V2, &mut p);
+        for i in 0..2 {
+            let at = 24 + 44 * i;
+            assert_eq!(&p[at..at + 4], &0x11u32.to_le_bytes());
+            assert_eq!(&p[at + 4..at + 8], &[0; 4]);
+            assert_eq!(&p[at + 8..at + 12], &0x1500u32.to_le_bytes());
+        }
+        // Beyond the count nothing is touched.
+        assert_eq!(&p[24 + 88 + 4..24 + 88 + 8], &1u32.to_le_bytes());
+        // Another size or another control is left alone.
+        let mut short = [1u8; 64];
+        prepare_forward(THERMAL_SYSTEM_EXECUTE_V2, &mut short);
+        assert_eq!(short, [1u8; 64]);
+        let mut other = [1u8; THERMAL_SYSTEM_EXECUTE_V2_SIZE];
+        prepare_forward(0x2080_0512, &mut other);
+        assert!(other.iter().all(|&b| b == 1));
+    }
+
+    #[test]
+    fn uuid_info_names_the_attached_gpu_in_both_formats() {
+        const UUID_INFO: u32 = 0x274;
+        let mut server = crate::rmapi::RmServer::new();
+        let uuid = [
+            0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef, 0x10, 0x32, 0x54, 0x76, 0x98, 0xba,
+            0xdc, 0xfe,
+        ];
+        let mut p = [0u8; 272];
+        p[..16].copy_from_slice(&uuid);
+        p[0x100] = 2;
+        // Nothing attached: not found, outputs untouched.
+        p[0x104..].fill(0xa5);
+        assert_eq!(
+            server.dispatch_control_params(None, 0, 0, UUID_INFO, &mut p),
+            NvStatus::OBJECT_NOT_FOUND
+        );
+        assert_eq!(&p[0x104..], &[0xa5u8; 12]);
+
+        server.register_gpu(0x600, 0x9000_0000).unwrap();
+        server.attach_gpu();
+        server.complete_gpu_init(NvStatus::OK, uuid);
+        // No device slot holds the GPU yet: there is no device instance to report.
+        assert_eq!(
+            server.dispatch_control_params(None, 0, 0, UUID_INFO, &mut p),
+            NvStatus::OBJECT_NOT_FOUND
+        );
+        assert_eq!(server.device_groups_mut().observe(0, 1), NvStatus::OK);
+        assert_eq!(
+            server.dispatch_control_params(None, 0, 0, UUID_INFO, &mut p),
+            NvStatus::OK
+        );
+        assert_eq!(&p[0x104..0x108], &0x600u32.to_le_bytes());
+        assert_eq!(&p[0x108..0x110], &[0; 8]);
+
+        // Text form, with its terminator.
+        let mut t = [0u8; 272];
+        t[..40].copy_from_slice(b"GPU-01234567-89ab-cdef-1032-547698badcfe");
+        t[0x104..].fill(0xa5);
+        assert_eq!(
+            server.dispatch_control_params(None, 0, 0, UUID_INFO, &mut t),
+            NvStatus::OK
+        );
+        assert_eq!(&t[0x104..0x108], &0x600u32.to_le_bytes());
+        t[40] = b'x';
+        assert_eq!(
+            server.dispatch_control_params(None, 0, 0, UUID_INFO, &mut t),
+            NvStatus::OBJECT_NOT_FOUND
+        );
+        // Another UUID, and the SHA-256 type, find nothing.
+        p[3] ^= 1;
+        p[0x104..].fill(0xa5);
+        assert_eq!(
+            server.dispatch_control_params(None, 0, 0, UUID_INFO, &mut p),
+            NvStatus::OBJECT_NOT_FOUND
+        );
+        assert_eq!(&p[0x104..], &[0xa5u8; 12]);
+        p[3] ^= 1;
+        p[0x100] = 2 | 4;
+        assert_eq!(
+            server.dispatch_control_params(None, 0, 0, UUID_INFO, &mut p),
+            NvStatus::OBJECT_NOT_FOUND
         );
     }
 

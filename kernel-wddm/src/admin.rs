@@ -760,10 +760,12 @@ unsafe fn handle_admin_rm_control_nvos54(
                 && nv_win_core::gpu::gsp_pointer_controls::forwards_flat(
                     nv_win_core::gpu::gsp_rpc::GspAbiVersion::R620,
                     req.cmd,
-                );
+                )
+                && !nv_win_core::rmapi::stock_local::keeps_local_for(identity, req.cmd);
             if can_gsp {
                 let gsp = unsafe { &mut *gsp_ptr };
                 if gsp.ready {
+                    nv_win_core::rmapi::stock_local::prepare_forward(req.cmd, params_slice);
                     // The host range check applies to administrators as well (#204).
                     let vetted = gsp.vet_set_control(&mut bar0, req.cmd, params_slice);
                     match vetted.and_then(|()| {

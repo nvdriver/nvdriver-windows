@@ -2418,7 +2418,8 @@ impl GspRuntimeSession {
                         if ch.cmd == nv_win_core::rmapi::gpu_info::CMD && need <= payload.len() {
                             use nv_win_core::rmapi::gpu_info::{host_pass, Outcome, Static};
                             let params = &mut payload[RmControlInlineHeader::SIZE..need];
-                            let config = Static::read(self.config.as_bytes());
+                            let mut config = Static::read(self.config.as_bytes());
+                            config.uptime_s = rm_server.uptime_seconds();
                             let outcome = host_pass(params, config, |cmd, word| {
                                 self.forward_rm_control_live(bar0, cmd, word)
                                     .unwrap_or_else(|e| e)
@@ -2434,8 +2435,10 @@ impl GspRuntimeSession {
                         if !is_cpu_local
                             && need <= payload.len()
                             && gsp_pointer_controls::forwards_flat(abi, ch.cmd)
+                            && !nv_win_core::rmapi::stock_local::keeps_local_for(identity, ch.cmd)
                         {
                             let params = &mut payload[RmControlInlineHeader::SIZE..need];
+                            nv_win_core::rmapi::stock_local::prepare_forward(ch.cmd, params);
                             let vetted = self.vet_set_control(bar0, ch.cmd, params);
                             match vetted
                                 .and_then(|()| self.forward_rm_control_live(bar0, ch.cmd, params))
