@@ -8499,7 +8499,11 @@ unsafe extern "system" fn dxgk_ddi_escape(
                             dispatch_escape(rm_server, identity, bslice)
                         }
                     };
-                    if psize > 0 {
+                    let rm_st = u32::from_le_bytes(bslice[0x40..0x44].try_into().unwrap());
+                    // Stock leaves the caller's parameters untouched when an out-of-line
+                    // control fails (#212, measured on 621.47).
+                    if psize > 0 && nv_win_core::rmapi::stock_local::pointer_form_copies_back(rm_st)
+                    {
                         unsafe {
                             core::ptr::copy_nonoverlapping(
                                 bslice[0x44..total].as_ptr(),
@@ -8508,7 +8512,6 @@ unsafe extern "system" fn dxgk_ddi_escape(
                             );
                         }
                     }
-                    let rm_st = u32::from_le_bytes(bslice[0x40..0x44].try_into().unwrap());
                     let esc_st = u32::from_le_bytes(bslice[0x2c..0x30].try_into().unwrap());
                     if rm_st != 0 {
                         klog::record(

@@ -36,6 +36,7 @@ pub mod engines;
 pub mod escape_table;
 pub mod gpu_info;
 pub mod set_gate;
+pub mod stock_local;
 pub use controls::fill_gr_info_entries;
 
 use crate::gpu::gsp_pointer_controls;
@@ -209,6 +210,8 @@ pub struct RmServer {
     resident_bytes: u64,
     registration: identity::Registration,
     control_storage: Option<ControlStorage>,
+    /// System time in nanoseconds since 1970, from the kernel owner.
+    time_source: Option<fn() -> u64>,
     clocks: Option<ClockTelemetry>,
     wide_memory: Option<WideMemoryFields>,
     base_private: Option<BasePrivateFields>,
@@ -247,6 +250,7 @@ impl RmServer {
             resident_bytes: 0,
             registration: identity::Registration::active(0x0100),
             control_storage: Some(Self::standalone_storage),
+            time_source: None,
             clocks: None,
             wide_memory: None,
             base_private: None,
@@ -282,6 +286,11 @@ impl RmServer {
     /// Set once for the lifetime of a kernel owner, outside control dispatch.
     pub fn set_control_storage(&mut self, storage: ControlStorage) {
         self.control_storage = Some(storage);
+    }
+
+    /// Set once for the lifetime of a kernel owner. Answers `TIMER_GET_TIME` on the host.
+    pub fn set_time_source(&mut self, now_unix_ns: fn() -> u64) {
+        self.time_source = Some(now_unix_ns);
     }
 
     /// Supply a standalone active identity for wire-only callers.
@@ -1064,6 +1073,18 @@ impl RmServer {
         }
         if h_client != 0 && !self.has_object(h_client, h_object) {
             return NvStatus::OBJECT_NOT_FOUND;
+        }
+        // Host answers measured on stock 621.47 (accounting, timer, test-only controls).
+        if identity.is_none_or(|id| id.gsp_abi == crate::gpu::gsp_rpc::GspAbiVersion::R620)
+            && (stock_local::keeps_local(cmd) || cmd >> 16 == 0)
+        {
+            let now = match cmd {
+                stock_local::TIMER_GET_TIME => self.time_source.map(|now| now()),
+                _ => None,
+            };
+            if let Some(status) = stock_local::answer(cmd, params, now) {
+                return status;
+            }
         }
         if cmd == controls::cmd::NV2080_CTRL_CMD_FB_GET_INFO_V2
             && capabilities::gb202(identity)
