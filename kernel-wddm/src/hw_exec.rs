@@ -269,11 +269,6 @@ pub const EXP_NO_SUBMIT_TLB: u32 = 2;
 /// main range that follows it, not by one of its own.
 pub const EXP_ONE_MAIN_KICK: u32 = 4;
 
-/// The cache attribute of a system-memory page comes from its allocation
-/// as in 1418db5f0 and 1419a8160. Read when an allocation is created and
-/// when its pages are mapped: set it before the device starts.
-pub const EXP_STOCK_CACHE: u32 = 8;
-
 /// Group timeslices of 140e33f20 for channels created while the bit is set:
 /// 4000 on a compute group (this bit), 125 on a graphics group (the next).
 /// Same effect as `Trial\Timeslice` bits 0 and 1.
