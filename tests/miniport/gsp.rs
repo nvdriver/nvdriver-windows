@@ -3828,8 +3828,15 @@ fn a_fatal_event_ends_the_wait_and_refuses_every_later_request() {
             AllocReceipt::Absent(NvStatus::RESET_REQUIRED)
         );
         assert_eq!((s.rpc_seq, f.bar.read32(NV_PGSP_QUEUE_HEAD_0)), (seq, head));
-        // A stop does not talk to it either, and ends the fatal state for
-        // the next start.
+        // A stop does not talk to it either. While the processor has not
+        // halted it is the same fatal firmware, and stays refused.
+        unsafe { s.stop_live(&mut f.bar) };
+        assert_eq!((s.rpc_seq, f.bar.read32(NV_PGSP_QUEUE_HEAD_0)), (seq, head));
+        assert!(!s.ready && s.health.fatal());
+        // Once it has halted, the stop ends the fatal state for the next
+        // start.
+        s.ready = true;
+        f.bar.write32(NV_PGSP_RISCV_CPUCTL, RISCV_CPUCTL_HALTED);
         unsafe { s.stop_live(&mut f.bar) };
         assert_eq!((s.rpc_seq, f.bar.read32(NV_PGSP_QUEUE_HEAD_0)), (seq, head));
         assert!(!s.ready && !s.health.fatal());
@@ -4100,6 +4107,7 @@ fn recovery_and_lockdown_events_are_kept_until_the_next_start() {
     // Neither is a fatal state: requests are still sent.
     assert!(!s.health.fatal());
     s.ready = true;
+    f.bar.write32(NV_PGSP_RISCV_CPUCTL, RISCV_CPUCTL_HALTED);
     unsafe { s.stop_live(&mut f.bar) };
     assert_eq!(s.recovery.action(), 0);
     assert!(!s.lockdown);
@@ -4126,7 +4134,10 @@ impl Fixture {
 fn klog_count(needle: &[u8]) -> usize {
     let mut out = std::vec![0u8; 1 << 20];
     let n = crate::klog::read_into(&mut out);
-    out[..n].windows(needle.len()).filter(|w| *w == needle).count()
+    out[..n]
+        .windows(needle.len())
+        .filter(|w| *w == needle)
+        .count()
 }
 
 // The Xid text of an OS_ERROR_LOG is recorded by the receive that

@@ -254,7 +254,13 @@ fn note_event(rpc: &RpcHeader, payload: &[u8]) -> Kept {
             Kept::Nothing
         }
         Event620::Lockdown { engaging } => {
-            klog::record(b"GspLock", u64::from(engaging), u64::from(rpc.sequence), 0, 0);
+            klog::record(
+                b"GspLock",
+                u64::from(engaging),
+                u64::from(rpc.sequence),
+                0,
+                0,
+            );
             Kept::Lockdown(engaging)
         }
         Event620::RecoveryAction { kind, value } => Kept::Recovery(kind, value),
@@ -1008,12 +1014,14 @@ impl GspRuntimeSession {
             u64::from(bar0.read32(NV_PFB_PRI_MMU_WPR2_ADDR_LO)),
             u64::from(bar0.read32(NV_PFB_PRI_MMU_WPR2_ADDR_HI)),
         );
-        // The next start boots GSP-RM again and begins a new count.
-        self.health = nv_win_core::gpu::gsp_rpc::SessionHealth::new();
         self.ecc_acks_owed = 0;
-        self.recovery = nv_win_core::gpu::gsp_event::RecoveryFlags::new();
-        self.lockdown = false;
         if halted {
+            // The next start boots GSP-RM again and begins a new count.
+            // A processor that did not stop is still the same firmware:
+            // its fatal state stays, so nothing more is sent to it.
+            self.health = nv_win_core::gpu::gsp_rpc::SessionHealth::new();
+            self.recovery = nv_win_core::gpu::gsp_event::RecoveryFlags::new();
+            self.lockdown = false;
             fsp::program_sysmem_flush(bar0, 0);
             self.fsp_sent = false;
             self.release_dma();
