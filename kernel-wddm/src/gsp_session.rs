@@ -324,6 +324,8 @@ pub struct GspRuntimeSession {
     /// Startup snapshot for GR discovery on this internal subdevice.
     pub r620_engines: Option<nv_win_core::rmapi::engines::EngineInventory>,
     pub internal_subdevice: u32,
+    /// Power limit range the firmware reported, once a query of the policy table succeeded.
+    power_range: Option<nv_win_core::rmapi::set_gate::PowerRange>,
     pub shm_dma: Option<DmaAllocation>,
     pub rmargs_dma: Option<DmaAllocation>,
     pub rmargs_shared_page_dma: Option<DmaAllocation>,
@@ -421,6 +423,7 @@ impl GspRuntimeSession {
             ptr::write_bytes(ptr, 0, 1);
             (*ptr).phase = BootPhase::Reset;
             (*ptr).r620_engines = None;
+            (*ptr).power_range = None;
             let queues = Queues::r620(R620QueueConfig::default());
             (*ptr).queues = queues;
             (*ptr).commands = CommandQueue::new(queues.command_count);
@@ -1115,6 +1118,7 @@ impl GspRuntimeSession {
     #[inline(never)]
     fn release_dma(&mut self) {
         self.ready = false;
+        self.power_range = None;
         self.fsp_sent = false;
         self.phase = BootPhase::Reset;
         self.static_info = GspStaticConfigInfo::default();
@@ -2035,6 +2039,7 @@ impl GspRuntimeSession {
         timeout_us: u64,
     ) -> Result<(), NvStatus> {
         self.ready = false;
+        self.power_range = None;
         let deadline = now_us().saturating_add(timeout_us);
         let mut nocat = 0u64;
         loop {
@@ -2104,6 +2109,8 @@ impl GspRuntimeSession {
         self.static_info = self.config.info();
         self.internal_subdevice = self.static_info.internal_subdevice;
         self.phase = BootPhase::Ready;
+        // Bounds of an earlier start are not trusted: read them from this firmware instance.
+        self.power_range = None;
         self.ready = true;
         self.release_ucodes_dma();
         klog::record(
@@ -2441,7 +2448,19 @@ impl GspRuntimeSession {
                     let pstart = MSG_ELEM_HDR_620_NO_ENC + RPC_HEADER_BYTES;
                     self.health.answered();
                     if rpc.rpc_result != 0 {
-                        return Err(rpc_status(rpc.rpc_result, false));
+                        // The reply to this request, carrying a refusal:
+                        // the object does not exist, as after a status in
+                        // the reply's own header. The control and FREE
+                        // paths return this word as their status too.
+                        // Build 2560 took it for a request without a known
+                        // outcome, which kept the channel of a refused
+                        // sibling or object from ever being released.
+                        let status = rpc_status(rpc.rpc_result, false);
+                        return if status == NvStatus::OK {
+                            Err(NvStatus::INVALID_DATA)
+                        } else {
+                            Ok(status)
+                        };
                     }
                     if plen < RM_ALLOC_HEADER_BYTES || pstart + plen > self.scratch.len() {
                         return Err(NvStatus::INVALID_DATA);
@@ -2626,6 +2645,55 @@ impl GspRuntimeSession {
         }
     }
 
+    /// Host check of a set control before it is forwarded (issue #204). Only the power limit
+    /// set has one: its value must lie inside the range the firmware reports in the power
+    /// policy table. The table is read once per start of the firmware. IRQL <= `DISPATCH_LEVEL`.
+    #[inline(never)]
+    pub fn vet_set_control(
+        &mut self,
+        bar0: &mut MappedBar0,
+        cmd: u32,
+        params: &[u8],
+    ) -> Result<(), NvStatus> {
+        use nv_win_core::rmapi::set_gate;
+        if cmd != set_gate::POWER_LIMIT_SET {
+            return Ok(());
+        }
+        if self.power_range.is_none() {
+            let size = set_gate::POWER_POLICY_TABLE_SIZE;
+            // SAFETY: plain non-paged allocation, freed below.
+            let raw = unsafe { ExAllocatePool2(POOL_FLAG_NON_PAGED, size, NVWIN_POOL_TAG) };
+            if !raw.is_null() {
+                // SAFETY: `raw` is `size` zeroed bytes owned by this function.
+                let table = unsafe { core::slice::from_raw_parts_mut(raw.cast::<u8>(), size) };
+                if self.forward_rm_control_live(bar0, set_gate::POWER_POLICY_TABLE, table)
+                    == Ok(NvStatus::OK)
+                {
+                    self.power_range = set_gate::PowerRange::from_table(table);
+                }
+                // SAFETY: allocated above with the same tag.
+                unsafe { ExFreePoolWithTag(raw, NVWIN_POOL_TAG) };
+            }
+        }
+        let vetted = set_gate::check_power_limit(params, self.power_range);
+        if let Err(st) = vetted {
+            let mw = params
+                .get(4..8)
+                .map_or(0, |b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]));
+            let (min_mw, max_mw) = self
+                .power_range
+                .map_or((0, 0), |range| (range.min_mw, range.max_mw));
+            klog::record(
+                b"SetRange",
+                u64::from(cmd),
+                u64::from(mw),
+                (u64::from(max_mw) << 32) | u64::from(min_mw),
+                u64::from(st.0),
+            );
+        }
+        vetted
+    }
+
     /// Dispatches a WDDM escape through `RmServer`, forwarding flat `NV0080`/`NV2080`
     /// `RM_CONTROL_INLINE` (`0x0500_002b`) controls directly over the live `GB202` GSP-RM ring
     /// using GSP's pre-allocated shadow handles and multi-record `CONTINUATION_RECORD` framing.
@@ -2690,7 +2758,10 @@ impl GspRuntimeSession {
                             && gsp_pointer_controls::forwards_flat(abi, ch.cmd)
                         {
                             let params = &mut payload[RmControlInlineHeader::SIZE..need];
-                            match self.forward_rm_control_live(bar0, ch.cmd, params) {
+                            let vetted = self.vet_set_control(bar0, ch.cmd, params);
+                            match vetted
+                                .and_then(|()| self.forward_rm_control_live(bar0, ch.cmd, params))
+                            {
                                 Ok(st) => {
                                     let st = if ch.cmd == 0x2080_1823 {
                                         nv_win_core::rmapi::controls::finish_bus_info(

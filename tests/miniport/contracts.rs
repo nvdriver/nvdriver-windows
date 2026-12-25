@@ -5528,6 +5528,157 @@ fn reported_vram_kb(ctx: &mut WddmAdapterContext) -> u32 {
     word(0x34) - word(0x38)
 }
 
+/// Sends an inline RM control through `DxgkDdiEscape` and returns (NTSTATUS, escape status,
+/// RM status).
+fn inline_control(ctx: &mut WddmAdapterContext, cmd: u32, params: &[u8]) -> (i32, u32, u32) {
+    let mut packet = [0u8; 0x60];
+    let total = 0x44 + params.len();
+    for (at, value) in [
+        (0, 0x4e56_4441u32),
+        (4, 0x0001_0002),
+        (8, total as u32),
+        (0xc, 0x4e56_2a2a),
+        (0x10, 0x0500_002b),
+        (0x14, 1),
+        (0x38, cmd),
+        (0x3c, params.len() as u32),
+        (0x40, 0xdead_beef),
+    ] {
+        packet[at..at + 4].copy_from_slice(&value.to_le_bytes());
+    }
+    packet[0x44..total].copy_from_slice(params);
+    let mut escape: DxgkArgEscape = unsafe { core::mem::zeroed() };
+    escape.private_driver_data = packet.as_mut_ptr().cast();
+    escape.private_driver_data_size = total as u32;
+    let nt = unsafe { dxgk_ddi_escape(from_mut(ctx).cast(), &escape) };
+    let word = |at: usize| u32::from_le_bytes(packet[at..at + 4].try_into().unwrap());
+    (nt, word(0x2c), word(0x40))
+}
+
+/// Issue #204: stock answers 0x1B to an unelevated power limit set (MEASURED).
+#[test]
+fn set_controls_are_refused_for_a_caller_without_administrator_rights() {
+    use crate::host::{CALLER_IS_ADMIN, SUBJECT_CAPTURES};
+    use core::sync::atomic::Ordering;
+    residency_case(|ctx, _| {
+        let mut limit = [0u8; 12];
+        limit[0] = 1;
+        limit[1] = 0xfe;
+        limit[4..8].copy_from_slice(&575_000u32.to_le_bytes());
+
+        CALLER_IS_ADMIN.store(false, Ordering::SeqCst);
+        let refused = inline_control(ctx, 0x2080_e61e, &limit);
+        let fan = inline_control(ctx, 0x2080_c531, &limit);
+        // A query of the same family group stays open to everyone.
+        let query = inline_control(ctx, 0x2080_a61d, &limit);
+        CALLER_IS_ADMIN.store(true, Ordering::SeqCst);
+        let admin = inline_control(ctx, 0x2080_e61e, &limit);
+
+        assert_eq!(refused, (0, 1, 0x1b));
+        assert_eq!(fan, (0, 1, 0x1b));
+        assert_ne!(query.2, 0x1b);
+        assert_ne!(admin.2, 0x1b);
+        assert_eq!(SUBJECT_CAPTURES.load(Ordering::SeqCst), 0);
+    });
+}
+
+/// An impersonating thread is judged by its client token, and only from the impersonation
+/// level up: an identification-level token of an administrator must not count.
+#[test]
+fn an_impersonating_caller_is_judged_by_its_client_token() {
+    use crate::host::{CALLER_IS_ADMIN, CLIENT_IS_ADMIN, CLIENT_LEVEL_PLUS_ONE, SUBJECT_CAPTURES};
+    use core::sync::atomic::Ordering;
+    residency_case(|_, _| {
+        let mut ask = |primary: bool, client: bool, level_plus_one: u32| {
+            CALLER_IS_ADMIN.store(primary, Ordering::SeqCst);
+            CLIENT_IS_ADMIN.store(client, Ordering::SeqCst);
+            CLIENT_LEVEL_PLUS_ONE.store(level_plus_one, Ordering::SeqCst);
+            let answer = crate::nt::caller_is_administrator();
+            CALLER_IS_ADMIN.store(true, Ordering::SeqCst);
+            CLIENT_IS_ADMIN.store(false, Ordering::SeqCst);
+            CLIENT_LEVEL_PLUS_ONE.store(0u32, Ordering::SeqCst);
+            answer
+        };
+        // No impersonation: the process token decides.
+        assert!(ask(true, false, 0));
+        assert!(!ask(false, true, 0));
+        // Impersonating an unelevated client from an elevated process: refused.
+        assert!(!ask(true, false, 3));
+        assert!(!ask(true, false, 4));
+        // Impersonating an administrator at impersonation or delegation level: allowed,
+        // whatever the process token is.
+        assert!(ask(false, true, 3));
+        assert!(ask(false, true, 4));
+        // An anonymous or identification-level administrator token does not count, and the
+        // process token is not used in its place.
+        assert!(!ask(true, true, 1));
+        assert!(!ask(true, true, 2));
+        assert!(!ask(false, true, 2));
+        assert_eq!(SUBJECT_CAPTURES.load(Ordering::SeqCst), 0);
+    });
+}
+
+/// A whole `IOCTL_NV_ADMIN_ESCAPE` buffer holding an RM control (`0x0500_0024`) or an inline
+/// RM control (`0x0500_002b`) for `cmd`.
+fn admin_control_buffer(eid: u32, cmd: u32) -> [u8; 0x70] {
+    let mut buf = [0u8; 0x70];
+    for (at, value) in [
+        (8, 0x64u32),
+        (0xc, 0x4e56_4441),
+        (0x10, 0x0001_0002),
+        (0x14, 0x64),
+        (0x18, 0x4e56_2a2a),
+        (0x1c, eid),
+        (0x38, 0xdead_beef),
+        (0x44, cmd),
+        (0x4c, 0xdead_beef),
+        (0x58, 0xdead_beef),
+    ] {
+        buf[at..at + 4].copy_from_slice(&value.to_le_bytes());
+    }
+    buf
+}
+
+/// Issue #204, MEASURED on the RTX 5090 with build 2598: an unelevated process could still
+/// send a set control through the admin device. The gate now covers that path.
+#[test]
+fn the_admin_device_refuses_set_controls_of_an_unelevated_caller() {
+    use crate::admin::refuse_unelevated_set;
+    use crate::host::{CALLER_IS_ADMIN, SUBJECT_CAPTURES};
+    use core::sync::atomic::Ordering;
+    residency_case(|_, _| {
+        let word = |buf: &[u8], at: usize| u32::from_le_bytes(buf[at..at + 4].try_into().unwrap());
+        CALLER_IS_ADMIN.store(false, Ordering::SeqCst);
+        // RM control: status word of the request at escape +0x4c.
+        let mut set = admin_control_buffer(0x0500_0024, 0x2080_e61e);
+        assert!(refuse_unelevated_set(&mut set));
+        assert_eq!((word(&set, 0x58), word(&set, 0x38)), (0x1b, 1));
+        // Inline RM control: status at escape +0x40.
+        let mut inline = admin_control_buffer(0x0500_002b, 0x2080_c531);
+        assert!(refuse_unelevated_set(&mut inline));
+        assert_eq!((word(&inline, 0x4c), word(&inline, 0x38)), (0x1b, 1));
+        // Queries stay open to everyone and the buffer is left alone.
+        for cmd in [0x2080_a61d, 0x2080_a618, 0x2080_852b, 0x0000_0101] {
+            let mut query = admin_control_buffer(0x0500_0024, cmd);
+            let before = query;
+            assert!(!refuse_unelevated_set(&mut query));
+            assert_eq!(query, before);
+        }
+        // Another escape whose bytes happen to name a set control is not a control.
+        let mut other = admin_control_buffer(0x0500_0003, 0x2080_e61e);
+        assert!(!refuse_unelevated_set(&mut other));
+        // A short buffer is left to the handlers.
+        assert!(!refuse_unelevated_set(&mut [0u8; 0x40]));
+        CALLER_IS_ADMIN.store(true, Ordering::SeqCst);
+        // An administrator's set goes on to the dispatch and its range check.
+        let mut admin = admin_control_buffer(0x0500_0024, 0x2080_e61e);
+        let before = admin;
+        assert!(!refuse_unelevated_set(&mut admin));
+        assert_eq!(admin, before);
+        assert_eq!(SUBJECT_CAPTURES.load(Ordering::SeqCst), 0);
+    });
+}
+
 #[test]
 fn virtual_transfer_moves_the_charge_and_the_reported_memory() {
     residency_case(|ctx, q| {

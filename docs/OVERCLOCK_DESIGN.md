@@ -1,8 +1,9 @@
 # User control of power, clocks and voltage: design
 
-Status: **approved by the owner on 2026-12-24 (section 8), nothing implemented.** No value above the stock defaults
-has been written to the GPU yet. The firmware's own thermal shutdown is never disabled by anything
-described here.
+Status: **approved by the owner on 2026-12-24 (section 8). Implemented so far: step 1 of the work order (trace and
+the below-minimum request) and the host-side gate of issue #204. No watchdog, no trial, no raised setting.**
+No value above the stock defaults has been written to the GPU yet. The firmware's own thermal shutdown is never
+disabled by anything described here.
 
 The goal comes from the [mission](../README.md#mission): where NVIDIA restricts what the hardware can do, document
 it and hand control to the user, with a safety shutdown that prevents hardware damage.
@@ -15,11 +16,26 @@ Grounding tags: **MEASURED** (observed on the RTX 5090 with stock 621.47), **REA
 | Control | Stock range on the RTX 5090 | Where the limit is enforced | Grounding |
 |---|---|---|---|
 | Board power limit | 400 W to 600 W, default 575 W | privilege check and range check in the kernel driver's handler of RM control `0x2080E61E`; `nvidia-smi` repeats the range check in user mode | MEASURED range and privilege refusal; READ range check |
-| | | whether the GSP firmware enforces its own ceiling above 600 W | **not known** |
-| Core and memory clock offsets | set through NVAPI by tuning tools | RM control family `0x2080_20xx`; parameter layout and range checks | **not traced** |
-| Core voltage offset | set through NVAPI by tuning tools | not identified | **not traced** |
-| Fan speed | automatic curve; manual through NVAPI | not identified | **not traced** |
-| Temperature target | fixed by the vendor | not identified | **not traced** |
+| | | the GSP firmware refuses a value below the minimum itself (350 W: status `0x1F`, limit unchanged) | MEASURED on nvdriver, 2026-12-25 |
+| | | whether the GSP firmware enforces its own ceiling above 600 W | **not known** (INFERRED: same kind of check) |
+| Core and memory clock offsets, per-P-state voltage | set through NVAPI `SetPstates20` | RM control `0x2080E06B` (holds user-mode pointers), rebuilt by the kernel into flat `0x2080E06C`. Kernel checks entry counts and the P-state selector (READ); where the values are range-checked below that | READ; value checks **not known** |
+| Frequency-voltage curve points | set through NVAPI | RM control `0x2080D02D`; no value limit in user mode | READ (from notes); kernel and firmware **not known** |
+| Core voltage | set through NVAPI | RM control `0x2080F208`; user mode checks the control type only | READ; kernel and firmware **not known** |
+| Fan speed | automatic curve; manual through NVAPI | RM control `0x2080C531`; no 0 to 100 limit in user mode | READ (from notes); kernel and firmware **not known** |
+| Temperature target | set through NVAPI | RM control `0x2080C52D`; no value limit in user mode | READ (from notes); kernel and firmware **not known** |
+| Power target of the tuning tools | set through NVAPI | RM control `0x2080E61B`; user mode clamps to the reported range | READ (from notes); kernel and firmware **not known** |
+
+How the tuning requests travel (READ): the NVAPI ids `0x0700_00xx` / `0x0700_01xx` are not kernel escapes. NVAPI resolves
+them in user mode into the RM controls above, which reach the kernel on the same RM-control escape path as
+`nvidia-smi`. The set controls are in the families `0x2080_D0xx` (clock), `E0xx` (perf), `C5xx` (thermal and fan),
+`F2xx` (voltage) and `E6xx` (power), not in `0x2080_20xx` as an earlier version of this table said.
+
+State of nvdriver (2026-12-25): set controls of those five families that arrive through `D3DKMTEscape` are refused
+with `0x1B` unless the caller has administrator rights, and a power limit outside the range the firmware reports is
+refused with `0x1F` on the host, for administrators too
+([#204](https://github.com/nvdriver/nvdriver-windows/issues/204)). A value above the reported maximum therefore
+cannot be sent at all until the acknowledgements of section 4.3 are implemented. The pointer form `0x2080E06B` is
+not forwarded to the firmware ([#205](https://github.com/nvdriver/nvdriver-windows/issues/205)).
 
 The full trace of the power limit is in [PARITY_AND_UNLOCKS.md](PARITY_AND_UNLOCKS.md#where-stock-enforces-its-limits).
 

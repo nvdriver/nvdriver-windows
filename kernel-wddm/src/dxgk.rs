@@ -2535,7 +2535,8 @@ unsafe extern "system" fn dxgk_ddi_start_device(
     crate::hw_exec::HANG_ARMED.store(0, Ordering::Relaxed);
     crate::hw_exec::ROOT_DROP_ARMED.store(0, Ordering::Relaxed);
     klog::record(b"TrialHang", u64::from(hang), 0, 0, 0xffff);
-    // Experiment mask; absent on an installed system.
+    // Experiment mask; absent on an installed system, where the driver
+    // acts on the default layout (third word of the record).
     let exp = unsafe { driver_settings::trial_dword("Exp") };
     crate::hw_exec::EXP_ADMITTED.store(u32::from(exp.is_some()), Ordering::Relaxed);
     crate::hw_exec::EXP.store(exp.unwrap_or(0), Ordering::Relaxed);
@@ -2543,7 +2544,7 @@ unsafe extern "system" fn dxgk_ddi_start_device(
         b"TrialExp",
         u64::from(exp.unwrap_or(0)),
         u64::from(exp.is_some()),
-        0,
+        u64::from(crate::hw_exec::exp_mask()),
         0,
     );
     // Completion by interrupt (issue #153); absent on an installed system.
@@ -3601,24 +3602,7 @@ fn pending_channel_dma(hw: Option<&HwExecManager>, pair: Option<(u32, u32)>) -> 
         {
             return false;
         }
-        if ch.primary_busy()
-            || ch.submitted_fence.load(Ordering::Acquire)
-                != ch.notified_fence.load(Ordering::Acquire)
-        {
-            return true;
-        }
-        ch.siblings.iter().any(|s| {
-            let Some(target) = s.submitted_fence.load(Ordering::Acquire) else {
-                return false;
-            };
-            let va = s.sem_cpu_va.load(Ordering::Acquire);
-            // SAFETY: hardware publishes the CPU mapping before
-            // submitted_fence. Teardown requires the same lifetime guard.
-            va == 0
-                || ((unsafe { core::ptr::read_volatile(va as *const u64) } as u32)
-                    .wrapping_sub(target) as i32)
-                    < 0
-        })
+        ch.unfinished()
     })
 }
 
@@ -6374,6 +6358,9 @@ unsafe extern "system" fn dxgk_ddi_destroy_context(h_context: Pvoid) -> NtStatus
                             &mut ctx.paging_batches.progress,
                             &ctx.paging_events,
                         );
+                        // Only this context's: the contexts whose channel
+                        // joined its group keep their channel and complete
+                        // (`destroy_slot`).
                         records.withdraw(w.handle);
                     }
                 }
@@ -8297,6 +8284,33 @@ unsafe extern "system" fn dxgk_ddi_escape(
         Ok(false) => return NtStatus::SUCCESS.raw(),
         Ok(true) => {}
     }
+    // Set controls of the tuning families are for administrators only (issue #204). Stock
+    // answers 0x1B to an unelevated power limit set (MEASURED); the request never reaches the
+    // firmware. Checked here, at PASSIVE_LEVEL in the caller's thread, before any pointer
+    // parameter is touched.
+    if buf.len() >= 0x3c {
+        let eid = u32::from_le_bytes(buf[0x10..0x14].try_into().unwrap());
+        let status_off = match eid {
+            0x0500_002b => 0x40usize,
+            0x0500_0024 => 0x4c,
+            _ => 0,
+        };
+        if status_off != 0 {
+            let cmd = u32::from_le_bytes(buf[0x38..0x3c].try_into().unwrap());
+            if nv_win_core::rmapi::set_gate::is_set_control(cmd) {
+                let admin = crate::nt::caller_is_administrator();
+                if let Err(st) = nv_win_core::rmapi::set_gate::caller_may_send(cmd, admin) {
+                    klog::record(b"SetDeny", u64::from(cmd), u64::from(eid), 0, 0);
+                    if buf.len() >= status_off + 4 {
+                        buf[status_off..status_off + 4].copy_from_slice(&st.0.to_le_bytes());
+                    }
+                    buf[0x2c..0x30]
+                        .copy_from_slice(&nv_win_abi::wddm::NVL_ESC_STATUS_SUCCESS.to_le_bytes());
+                    return NtStatus::SUCCESS.raw();
+                }
+            }
+        }
+    }
     // Handle pointer-bearing `NV2080_CTRL_CMD_GR_GET_INFO` (`0x2080_1201`) at PASSIVE_LEVEL
     // before raising to DISPATCH_LEVEL (for both RM_CONTROL 0x0500_0024 and RM_CONTROL_INLINE 0x0500_002b).
     if buf.len() >= 0x50 {
@@ -8756,9 +8770,12 @@ unsafe fn recover_hung_channels(
     let mut paging_stuck = false;
     if let Some(hw) = unsafe { hw_exec.as_ref() } {
         for (i, ch) in hw.channels.iter().enumerate() {
+            // A holder that could not be stopped has no fences left; it is
+            // hung work all the same and its group is released with it.
             if !ch.in_use
-                || ch.submitted_fence.load(Ordering::Acquire)
-                    == ch.notified_fence.load(Ordering::Acquire)
+                || (!ch.holder_stuck
+                    && ch.submitted_fence.load(Ordering::Acquire)
+                        == ch.notified_fence.load(Ordering::Acquire))
             {
                 continue;
             }
@@ -8785,13 +8802,16 @@ unsafe fn recover_hung_channels(
     };
     let mut all_released = true;
     for i in (0..crate::hw_exec::MAX_HW_CHANNELS).filter(|i| hung[i / 64] >> (i % 64) & 1 != 0) {
-        // The slot keeps its context until the release below succeeds.
+        // Every record is dropped above, so the channels that joined this
+        // channel's group go with it and no slot is left holding a group
+        // unless a release fails. A slot released as such a channel by an
+        // earlier pass is no longer in use.
         let h = unsafe { (*hw_exec).channels[i].context_handle };
         let gsp = unsafe { &mut *gsp_session };
-        unsafe { (*hw_exec).destroy_channel(Some(gsp), bar0_map, retained, h) };
-        // destroy_channel clears the channel's fences before it asks GSP-RM
-        // to free it, so only a released channel proves the work stopped.
-        let released = !context_channel_allocated(unsafe { hw_exec.as_ref() }, h);
+        unsafe { (*hw_exec).destroy_slot(Some(gsp), bar0_map, retained, i, true) };
+        // The release clears the channel's fences before it asks GSP-RM
+        // to free it, so only a released slot proves the work stopped.
+        let released = !unsafe { (*hw_exec).channels[i].in_use };
         all_released &= released;
         klog::record(b"TdrRebld", u64::from(h), u64::from(released), 0, 0);
     }

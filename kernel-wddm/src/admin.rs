@@ -764,7 +764,12 @@ unsafe fn handle_admin_rm_control_nvos54(
             if can_gsp {
                 let gsp = unsafe { &mut *gsp_ptr };
                 if gsp.ready {
-                    match gsp.forward_rm_control_live(&mut bar0, req.cmd, params_slice) {
+                    // The host range check applies to administrators as well (#204).
+                    let vetted = gsp.vet_set_control(&mut bar0, req.cmd, params_slice);
+                    match vetted.and_then(|()| {
+                        gsp.forward_rm_control_live(&mut bar0, req.cmd, params_slice)
+                    }) {
+                        Err(st) if vetted.is_err() => st,
                         Ok(st) if req.cmd == 0x2080_1823 => {
                             nv_win_core::rmapi::controls::finish_bus_info(
                                 st,
@@ -897,6 +902,46 @@ unsafe fn handle_admin_rm_control_nvos54(
     buf[NvAdminIoctlHeader::SIZE + 0x2c..NvAdminIoctlHeader::SIZE + 0x30]
         .copy_from_slice(&NVL_ESC_STATUS_SUCCESS.to_le_bytes());
     Ok(total)
+}
+
+/// Set controls of the tuning families are for administrators only on this device too
+/// (issue #204): the device has no security descriptor of its own, and `nvidia-smi` and NVML
+/// send their queries through it without elevation, so the decision is made per request.
+///
+/// `buf` is the whole `IOCTL_NV_ADMIN_ESCAPE` buffer (12-byte prefix, then the escape packet).
+/// For an RM control (`0x0500_0024`) or inline RM control (`0x0500_002b`) that names a set
+/// control and comes from a caller without administrator rights, writes RM status `0x1B`
+/// into the packet and returns `true`; the request must then not be dispatched.
+///
+/// Runs at `PASSIVE_LEVEL` in the requesting thread: this is the top-level dispatch routine of
+/// a control device with no filter above it, the IOCTLs are `METHOD_BUFFERED`, and no lock is
+/// held yet, so the subject context captured here is the caller's.
+#[inline(never)]
+pub(crate) fn refuse_unelevated_set(buf: &mut [u8]) -> bool {
+    const ESC: usize = NvAdminIoctlHeader::SIZE;
+    if buf.len() < ESC + 0x3c {
+        return false;
+    }
+    let eid = u32::from_le_bytes(buf[ESC + 0x10..ESC + 0x14].try_into().unwrap());
+    let status_off = match eid {
+        0x0500_002b => ESC + 0x40,
+        0x0500_0024 => ESC + 0x4c,
+        _ => return false,
+    };
+    let cmd = u32::from_le_bytes(buf[ESC + 0x38..ESC + 0x3c].try_into().unwrap());
+    if !nv_win_core::rmapi::set_gate::is_set_control(cmd) {
+        return false;
+    }
+    let admin = crate::nt::caller_is_administrator();
+    let Err(st) = nv_win_core::rmapi::set_gate::caller_may_send(cmd, admin) else {
+        return false;
+    };
+    klog::record(b"SetDeny", u64::from(cmd), u64::from(eid), 1, 0);
+    if buf.len() >= status_off + 4 {
+        buf[status_off..status_off + 4].copy_from_slice(&st.0.to_le_bytes());
+    }
+    buf[ESC + 0x2c..ESC + 0x30].copy_from_slice(&NVL_ESC_STATUS_SUCCESS.to_le_bytes());
+    true
 }
 
 unsafe fn handle_admin_device_control(irp: *mut Irp) -> NtStatusRaw {
@@ -1045,7 +1090,11 @@ unsafe fn handle_admin_device_control(irp: *mut Irp) -> NtStatusRaw {
     } else {
         (0, 0)
     };
-    let res = if ioctl == IOCTL_NV_ADMIN_ESCAPE && esc_id == esc_id::RM_CONTROL {
+    let res = if ioctl == IOCTL_NV_ADMIN_ESCAPE && refuse_unelevated_set(buf) {
+        let total =
+            NvAdminIoctlHeader::SIZE + u32::from_le_bytes(buf[8..12].try_into().unwrap()) as usize;
+        Ok(total.min(buf.len()))
+    } else if ioctl == IOCTL_NV_ADMIN_ESCAPE && esc_id == esc_id::RM_CONTROL {
         unsafe { handle_admin_rm_control_nvos54(ctx_ptr, buf) }
     } else if !ctx_ptr.is_null() {
         // Field-scoped raw-pointer access avoids aliasing UB with concurrent

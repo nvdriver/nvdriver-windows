@@ -613,6 +613,12 @@ unsafe extern "system" {
     pub fn PsTerminateSystemThread(exit_status: NtStatusRaw) -> NtStatusRaw;
 
     pub fn PsGetCurrentThread() -> Pvoid;
+    /// IRQL `PASSIVE_LEVEL`. Takes references that `SeReleaseSubjectContext` drops.
+    pub fn SeCaptureSubjectContext(subject: *mut SecuritySubjectContext);
+    pub fn SeReleaseSubjectContext(subject: *mut SecuritySubjectContext);
+    /// IRQL `PASSIVE_LEVEL`. True when the Administrators group is present and enabled in
+    /// `token`; false for the filtered token of an unelevated administrator.
+    pub fn SeTokenIsAdmin(token: Pvoid) -> u8;
     /// IRQL <= DISPATCH_LEVEL. Returns the previous priority.
     #[cfg(not(test))]
     pub fn KeSetPriorityThread(thread: Pvoid, priority: i32) -> i32;
@@ -632,6 +638,51 @@ unsafe extern "system" {
 #[cfg_attr(not(test), link(name = "ntoskrnl"))]
 unsafe extern "C" {
     pub fn DbgPrintEx(component_id: u32, level: u32, format: *const u8, ...) -> NtStatusRaw;
+}
+
+/// `SECURITY_SUBJECT_CONTEXT` (wdm.h), 32 bytes on x64.
+#[repr(C)]
+pub struct SecuritySubjectContext {
+    pub client_token: Pvoid,
+    pub impersonation_level: u32,
+    pub primary_token: Pvoid,
+    pub process_audit_id: Pvoid,
+}
+
+const _: () = assert!(core::mem::size_of::<SecuritySubjectContext>() == 32);
+
+/// `SecurityImpersonation`: the lowest level at which a thread's client token may be used for
+/// an access decision on the local system.
+const SECURITY_IMPERSONATION: u32 = 2;
+
+/// Whether the calling thread acts with administrator rights. `PASSIVE_LEVEL`, in the
+/// caller's thread.
+///
+/// A thread that impersonates is judged by its client token, and only when the impersonation
+/// level allows access decisions: an identification-level token (which an unelevated
+/// administrator can obtain for their elevated twin) never counts.
+pub fn caller_is_administrator() -> bool {
+    let mut subject = SecuritySubjectContext {
+        client_token: core::ptr::null_mut(),
+        impersonation_level: 0,
+        primary_token: core::ptr::null_mut(),
+        process_audit_id: core::ptr::null_mut(),
+    };
+    // SAFETY: `subject` is a valid, writable context; released below on every path.
+    unsafe { SeCaptureSubjectContext(&mut subject) };
+    let administrator = if !subject.client_token.is_null() {
+        subject.impersonation_level >= SECURITY_IMPERSONATION
+            // SAFETY: the captured context holds a reference on the token.
+            && unsafe { SeTokenIsAdmin(subject.client_token) } != 0
+    } else if !subject.primary_token.is_null() {
+        // SAFETY: as above.
+        unsafe { SeTokenIsAdmin(subject.primary_token) != 0 }
+    } else {
+        false
+    };
+    // SAFETY: pairs with the capture above.
+    unsafe { SeReleaseSubjectContext(&mut subject) };
+    administrator
 }
 
 const USER_VA_MIN: u64 = 0x0000_0000_0001_0000;
