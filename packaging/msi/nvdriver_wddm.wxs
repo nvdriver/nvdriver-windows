@@ -69,6 +69,9 @@
       <Component Id="CmpReadme" Guid="A3C1E8B0-11F4-4A22-8E91-2D6C5B4A1006" Win64="yes">
         <File Id="FileReadme" Source="$(var.PkgDir)\README.md" KeyPath="yes" />
       </Component>
+      <Component Id="CmpThirdPartyNotices" Guid="A3C1E8B0-11F4-4A22-8E91-2D6C5B4A1008" Win64="yes">
+        <File Id="FileThirdPartyNotices" Source="$(var.PkgDir)\THIRD_PARTY_NOTICES.md" KeyPath="yes" />
+      </Component>
     </ComponentGroup>
 
     <Feature Id="ProductFeature" Title="nvdriver-windows WDDM 3.3 Driver" Level="1">

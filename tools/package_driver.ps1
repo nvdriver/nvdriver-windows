@@ -121,6 +121,8 @@ foreach ($name in $companions) {
     }
 }
 Copy-Item -Force $SysPath (Join-Path $OutDir 'nvdriver_wddm.sys')
+# The notices of third-party sources travel with every package (MIT asks for it).
+Copy-Item -Force (Join-Path $RepoRoot 'THIRD_PARTY_NOTICES.md') (Join-Path $OutDir 'THIRD_PARTY_NOTICES.md')
 Copy-Item -Force $InfPath $stagedInf
 if ($localUmd) {
     $hostUmdDir = $localUmd.Directory
