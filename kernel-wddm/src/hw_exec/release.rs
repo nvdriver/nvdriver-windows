@@ -65,15 +65,18 @@ struct Session<'a> {
     gsp: &'a mut GspRuntimeSession,
     bar: &'a mut MappedBar0,
     client: u32,
+    /// A request got no reply. The firmware may still be working on it, so
+    /// nothing more is asked in this pass.
+    silent: bool,
 }
 
 impl Session<'_> {
     fn control(&mut self, target: u32, cmd: u32, data: &mut [u8]) -> bool {
-        matches!(
-            self.gsp
-                .forward_rm_control_obj_live(self.bar, self.client, target, cmd, data),
-            Ok(NvStatus::OK)
-        )
+        let reply = self
+            .gsp
+            .forward_rm_control_obj_live(self.bar, self.client, target, cmd, data);
+        self.silent |= reply.is_err();
+        matches!(reply, Ok(NvStatus::OK))
     }
 
     fn free(&mut self, parent: u32, object: &mut u32) -> bool {
@@ -81,18 +84,42 @@ impl Session<'_> {
             return true;
         }
         // 1402FA1C2, 1402FE2B4. The synchronous status is authoritative.
-        if parent == 0
-            || !matches!(
-                self.gsp
-                    .forward_rm_free_live(self.bar, self.client, parent, *object),
-                Ok(NvStatus::OK)
-            )
-        {
+        if parent == 0 {
+            return false;
+        }
+        let reply = self
+            .gsp
+            .forward_rm_free_live(self.bar, self.client, parent, *object);
+        self.silent |= reply.is_err();
+        if !matches!(reply, Ok(NvStatus::OK)) {
             return false;
         }
         *object = 0;
         true
     }
+}
+
+/// How a release talks to the firmware.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Release {
+    /// The channel made progress until it was withdrawn. `STOP_CHANNEL`
+    /// waits for it to go idle, and a refused step ends the release.
+    Orderly,
+    /// The channel is known hung (`HwHung`, timeout recovery, or a release
+    /// that already failed). `STOP_CHANNEL` is immediate, and a refused stop
+    /// or eviction does not keep the objects from being freed. Only a
+    /// request without a reply ends the pass.
+    Forced,
+}
+
+/// Result of another pass over a channel whose release did not finish.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Retry {
+    Released,
+    /// The firmware answered and refused: the slot stays quarantined.
+    Kept,
+    /// No reply: the firmware is busy, do not ask about other channels.
+    Silent,
 }
 
 impl HwChannel {
@@ -133,6 +160,7 @@ impl HwChannel {
             gsp,
             bar,
             client: self.rm_client,
+            silent: false,
         };
         if session.free(self.tsg_handle, &mut self.chan_handle)
             && session.free(device, &mut self.tsg_handle)
@@ -180,6 +208,11 @@ impl HwChannel {
         self.in_use = false;
         self.ready = false;
         self.context_handle = 0;
+        self.stuck = false;
+        self.release_begun = false;
+        self.release_silent = false;
+        self.stuck_subdevice = 0;
+        self.stuck_context = 0;
     }
 
     /// The caller has withdrawn admission under the manager guard or
@@ -192,6 +225,7 @@ impl HwChannel {
         va: &mut HwVaSpace,
         gsp: Option<&mut GspRuntimeSession>,
         bar: &mut MappedBar0,
+        mode: Release,
     ) -> bool {
         let Some(g) = gsp.filter(|s| s.ready) else {
             return false;
@@ -204,30 +238,128 @@ impl HwChannel {
         let Owner::Ordinary { subdevice, .. } = self.owner else {
             return self.release_service(va, Some(g), bar);
         };
-        let graphics = matches!(self.node_ordinal, 0 | 3 | 4);
+        // From here on the firmware has been asked. A pass that does not
+        // finish leaves a slot `quarantine` can keep and `release_stuck`
+        // can resume: the handles still set are the objects still owned.
         self.owner = Owner::Unresolved;
+        if self.chan_handle == 0 {
+            // Construction stopped before the channel existed: there is
+            // nothing to stop, and the partial tree is kept as it is.
+            return false;
+        }
+        self.stuck_subdevice = subdevice;
+        self.release_begun = true;
         g.drain_events_to_klog(bar);
         let mut session = Session {
             gsp: g,
             bar,
             client,
+            silent: false,
         };
+        let done = self.release_ordinary(&mut session, device, subdevice, mode);
+        self.release_silent = session.silent;
+        if !done {
+            return false;
+        }
+        self.owner = Owner::Empty;
+        self.release_begun = false;
+        true
+    }
+
+    /// Another pass over a quarantined channel, always `Release::Forced`.
+    #[inline(never)]
+    pub(super) fn release_stuck(
+        &mut self,
+        va: &mut HwVaSpace,
+        gsp: Option<&mut GspRuntimeSession>,
+        bar: &mut MappedBar0,
+    ) -> Retry {
+        let Some(g) = gsp.filter(|s| s.ready) else {
+            return Retry::Kept;
+        };
+        let client = self.rm_client;
+        let device = g.static_info.internal_device;
+        if !self.stuck {
+            return Retry::Kept;
+        }
+        if !self.release_begun {
+            // The first pass never reached the firmware (no session then).
+            self.release_silent = false;
+            return if self.release_objects(va, Some(g), bar, Release::Forced) {
+                self.stuck = false;
+                Retry::Released
+            } else if self.release_silent {
+                Retry::Silent
+            } else {
+                Retry::Kept
+            };
+        }
+        if self.ready
+            || client == 0
+            || client != g.static_info.internal_client
+            || !va.owned_by(client, device)
+            || self.tsg_handle == 0
+        {
+            return Retry::Kept;
+        }
+        let subdevice = self.stuck_subdevice;
+        g.drain_events_to_klog(bar);
+        let mut session = Session {
+            gsp: g,
+            bar,
+            client,
+            silent: false,
+        };
+        if !self.release_ordinary(&mut session, device, subdevice, Release::Forced) {
+            return if session.silent {
+                Retry::Silent
+            } else {
+                Retry::Kept
+            };
+        }
+        self.owner = Owner::Empty;
+        self.release_begun = false;
+        self.stuck = false;
+        Retry::Released
+    }
+
+    /// The firmware half of an ordinary channel's release. Resumable: a
+    /// handle already freed is zero and is skipped.
+    #[inline(never)]
+    fn release_ordinary(
+        &mut self,
+        session: &mut Session<'_>,
+        device: u32,
+        subdevice: u32,
+        mode: Release,
+    ) -> bool {
+        let client = session.client;
+        let forced = mode == Release::Forced;
+        let graphics = matches!(self.node_ordinal, 0 | 3 | 4);
         let parent = self.chan_handle;
         let group = self.tsg_handle;
         // Keep the established delegated commands separate from the
         // physical 1402BA310 -> A06F0301 and 141997F09 local paths.
-        // A rejected STOP must not progress to eviction or destruction.
+        // Orderly: a rejected STOP must not progress to eviction or
+        // destruction. Forced: bImmediate = 1, so the firmware does not wait
+        // for a channel that cannot go idle, and its status is not a gate
+        // (the stock callers only assert on it); a missing reply still is.
+        let mut stop = [u8::from(forced)];
         for sibling in &self.siblings {
             if sibling.chan_handle != 0
-                && !session.control(sibling.chan_handle, CTRL_CHAN_STOP_CHANNEL, &mut [0])
+                && !session.control(sibling.chan_handle, CTRL_CHAN_STOP_CHANNEL, &mut stop)
+                && (!forced || session.silent)
             {
                 return false;
             }
         }
-        if !session.control(parent, CTRL_CHAN_STOP_CHANNEL, &mut [0]) {
+        if parent != 0
+            && !session.control(parent, CTRL_CHAN_STOP_CHANNEL, &mut stop)
+            && (!forced || session.silent)
+        {
             return false;
         }
-        if self.zcull_bound {
+        if self.zcull_bound && parent != 0 {
             // 621.47 14198d890 -> 14198d0e0(context, 0): detach the image
             // before its owner goes away. The stock caller ignores the
             // result, and the channel is destroyed below either way.
@@ -244,15 +376,20 @@ impl HwChannel {
                 u64::from(detached),
                 0,
             );
+            if session.silent {
+                return false;
+            }
             self.zcull_bound = false;
         }
-        if graphics {
+        if graphics && parent != 0 {
             let mut eviction = [0u8; 20];
             eviction[..4].copy_from_slice(&ENGINE_GR0.to_le_bytes());
             eviction[4..8].copy_from_slice(&client.to_le_bytes());
             eviction[12..16].copy_from_slice(&client.to_le_bytes());
             eviction[16..].copy_from_slice(&parent.to_le_bytes());
-            if !session.control(subdevice, CTRL_GPU_EVICT_CTX, &mut eviction) {
+            if !session.control(subdevice, CTRL_GPU_EVICT_CTX, &mut eviction)
+                && (!forced || session.silent)
+            {
                 return false;
             }
         }
@@ -287,10 +424,6 @@ impl HwChannel {
                 return false;
             }
         }
-        if !session.free(device, &mut self.tsg_handle) {
-            return false;
-        }
-        self.owner = Owner::Empty;
-        true
+        session.free(device, &mut self.tsg_handle)
     }
 }

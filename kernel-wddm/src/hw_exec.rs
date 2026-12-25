@@ -712,6 +712,18 @@ pub struct HwChannel {
     pub sem_cpu_va: AtomicU64,
     pub pending_since_us: AtomicU64,
     pub hung_logged: AtomicU32,
+    /// The firmware was asked to release this channel and the release did
+    /// not finish (no reply, or a refused free). The slot is quarantined:
+    /// never reused, its memory kept, no context attached. Timeout recovery
+    /// and teardown try the release again (`recover_stuck`).
+    pub stuck: bool,
+    /// A release reached the firmware; the handles still set are owned.
+    release_begun: bool,
+    /// The last release pass ended on a request without a reply.
+    release_silent: bool,
+    stuck_subdevice: u32,
+    /// The context the quarantined channel belonged to (diagnostic).
+    pub stuck_context: u32,
     /// Forced hang (`Trial\Hang`): the doorbell of this channel is withheld.
     pub trial_muted: AtomicU32,
     pub instance_dma: Option<DmaAllocation>,
@@ -3533,11 +3545,17 @@ impl HwExecManager {
         context_handle: u32,
     ) {
         for i in 0..MAX_HW_CHANNELS {
-            if self.channels[i].in_use && self.channels[i].context_handle == context_handle {
+            if self.channels[i].in_use
+                && !self.channels[i].stuck
+                && self.channels[i].context_handle == context_handle
+            {
                 // The caller has already withdrawn this context's outstanding
                 // records. Close lookup before any destructive operation.
                 self.channels[i].ready = false;
                 self.channels[i].primary = primary::Queue::Empty;
+                // `HwHung` was logged, or timeout recovery chose this
+                // channel: it cannot go idle, so the stop must not wait.
+                let hung = self.channels[i].hung_logged.load(Ordering::Acquire) != 0;
                 // Disarm poller thread cleanly before freeing sem_dma / GSP channel state.
                 self.active_channel_mask[i / 64].fetch_and(!(1u64 << (i % 64)), Ordering::Release);
                 self.channels[i].sem_cpu_va.store(0, Ordering::Release);
@@ -3559,7 +3577,13 @@ impl HwExecManager {
                 let Some(va) = self.vaspaces.get_mut(vi) else {
                     return;
                 };
-                if !self.channels[i].release_objects(va, gsp.as_deref_mut(), bar0) {
+                let mode = if hung {
+                    release::Release::Forced
+                } else {
+                    release::Release::Orderly
+                };
+                if !self.channels[i].release_objects(va, gsp.as_deref_mut(), bar0, mode) {
+                    self.quarantine(i);
                     return;
                 }
                 let slot = self.channels[i].va_slot;
@@ -3569,6 +3593,83 @@ impl HwExecManager {
                 break;
             }
         }
+    }
+
+    /// A release that did not finish (no reply, a refused free, or no
+    /// firmware session to ask). The engine
+    /// may still be running the channel, so nothing it can reach is freed
+    /// and the slot is never handed out again; but the context is gone as
+    /// far as Windows is concerned, and its withdrawn records must not keep
+    /// `DxgkDdiResetFromTimeout` from succeeding (a refusal there is
+    /// bugcheck 0x116). klog `HwStuck` (slot, context, channel, node).
+    fn quarantine(&mut self, i: usize) {
+        let ch = &mut self.channels[i];
+        // The paging channel belongs to the adapter, not to a context.
+        if !ch.in_use || ch.stuck || ch.node_ordinal == nv_win_core::wddm_state::PAGING_NODE {
+            return;
+        }
+        ch.stuck = true;
+        ch.stuck_context = ch.context_handle;
+        ch.context_handle = 0;
+        klog::record(
+            b"HwStuck",
+            i as u64,
+            u64::from(ch.stuck_context),
+            u64::from(ch.chan_handle),
+            u64::from(ch.node_ordinal),
+        );
+    }
+
+    /// Quarantined channels (diagnostic and tests).
+    pub fn stuck_channels(&self) -> usize {
+        self.channels.iter().filter(|c| c.in_use && c.stuck).count()
+    }
+
+    /// Tries again to release every quarantined channel, with an immediate
+    /// stop. Stops at the first request without a reply, so a firmware that
+    /// is still busy costs one timeout, not one per channel. Returns
+    /// (quarantined before, released now). klog `HwUnstuck` (slot, result:
+    /// 0 released, 1 kept, 2 no reply).
+    ///
+    /// # Safety
+    /// As `destroy_channel`.
+    #[inline(never)]
+    pub unsafe fn recover_stuck(
+        &mut self,
+        mut gsp: Option<&mut GspRuntimeSession>,
+        bar0: &mut MappedBar0,
+        retained: u64,
+    ) -> (u32, u32) {
+        let (mut found, mut released) = (0u32, 0u32);
+        let mut silent = false;
+        for i in 0..MAX_HW_CHANNELS {
+            if !self.channels[i].in_use || !self.channels[i].stuck {
+                continue;
+            }
+            found += 1;
+            if silent {
+                continue;
+            }
+            let vi = self.channels[i].vaspace_idx;
+            let Some(va) = self.vaspaces.get_mut(vi) else {
+                continue;
+            };
+            let result = self.channels[i].release_stuck(va, gsp.as_deref_mut(), bar0);
+            klog::record(b"HwUnstuck", i as u64, result as u64, 0, 0);
+            match result {
+                release::Retry::Released => {
+                    let slot = self.channels[i].va_slot;
+                    self.channels[i]
+                        .retire_storage(va.private.get_mut(slot).and_then(Option::as_mut));
+                    self.settle_private(vi, bar0);
+                    self.reclaim_directory(vi, retained, gsp.as_deref_mut(), bar0);
+                    released += 1;
+                }
+                release::Retry::Kept => {}
+                release::Retry::Silent => silent = true,
+            }
+        }
+        (found, released)
     }
 
     #[inline(never)]
@@ -4175,8 +4276,10 @@ impl HwExecManager {
             return true;
         }
         let mgr = unsafe { &mut *ptr };
+        // Quarantined channels first: they have no context to find them by.
+        unsafe { mgr.recover_stuck(gsp.as_deref_mut(), bar0, u64::MAX) };
         for i in 0..MAX_HW_CHANNELS {
-            if mgr.channels[i].in_use {
+            if mgr.channels[i].in_use && !mgr.channels[i].stuck {
                 let h = mgr.channels[i].context_handle;
                 unsafe { mgr.destroy_channel(gsp.as_deref_mut(), bar0, u64::MAX, h) };
             }

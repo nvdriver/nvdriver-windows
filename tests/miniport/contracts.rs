@@ -3180,7 +3180,7 @@ fn adapter_reset_never_releases_a_stuck_paging_channel_or_works_without_gsp() {
 }
 
 #[test]
-fn adapter_reset_refuses_when_a_hung_channel_is_not_released() {
+fn adapter_reset_quarantines_a_hung_channel_that_is_not_released() {
     with_adapter(|ctx| {
         ctx.adapter.lifecycle = nv_win_core::gpu::AdapterLifecycle::Started;
         ctx.access.bind();
@@ -3188,29 +3188,40 @@ fn adapter_reset_refuses_when_a_hung_channel_is_not_released() {
         assert!(!ctx.hw_exec.is_null());
         ctx.gsp_session = unsafe { GspRuntimeSession::alloc_uninit() };
         assert!(!ctx.gsp_session.is_null());
-        // A hung client channel whose GSP-RM release cannot succeed here:
-        // destroy_channel clears its fences but leaves it allocated.
+        // A hung client channel whose GSP-RM release cannot succeed here.
+        // The reset detaches its context and quarantines the slot instead
+        // of refusing: a refusal is bugcheck 0x116 (issue 277).
         let ch = unsafe { &mut (*ctx.hw_exec).channels[0] };
         ch.in_use = true;
         ch.context_handle = 0xc000_0002;
         ch.node_ordinal = 0;
         ch.submitted_fence.store(7, Ordering::Release);
         ch.notified_fence.store(6, Ordering::Release);
-        let result = unsafe { dxgk_ddi_reset_from_timeout(from_mut(ctx).cast()) };
-        let (allocated, pending) = {
-            let hw = unsafe { &*ctx.hw_exec };
+        let arg = from_mut(ctx).cast();
+        let result = unsafe { dxgk_ddi_reset_from_timeout(arg) };
+        let state = |hw: &HwExecManager| {
             (
                 hw.channels[0].in_use,
+                hw.channels[0].stuck,
+                hw.channels[0].context_handle,
+                hw.channels[0].stuck_context,
                 hw.channels[0].submitted_fence.load(Ordering::Acquire)
                     != hw.channels[0].notified_fence.load(Ordering::Acquire),
             )
         };
+        let first = state(unsafe { &*ctx.hw_exec });
+        // The measured order: DestroyContext already quarantined the
+        // channel, so the reset sees no pending work. It tries the release
+        // again, still cannot finish it, and succeeds all the same.
+        let again = unsafe { dxgk_ddi_reset_from_timeout(arg) };
+        let second = state(unsafe { &*ctx.hw_exec });
         unsafe { GspRuntimeSession::destroy(ctx.gsp_session) };
         ctx.gsp_session = null_mut();
         unsafe { ExFreePoolWithTag(ctx.hw_exec.cast(), NVWIN_POOL_TAG) };
         ctx.hw_exec = null_mut();
-        assert!(allocated && !pending);
-        assert_eq!(result, NtStatus::UNSUCCESSFUL.raw());
+        assert_eq!(first, (true, true, 0, 0xc000_0002, false));
+        assert_eq!(second, first);
+        assert_eq!((result, again), (0, 0));
     })
 }
 
@@ -3236,14 +3247,20 @@ fn adapter_reset_releases_records_of_destroyed_contexts() {
         ch.in_use = true;
         ch.context_handle = 0x11;
         let kept = unsafe { dxgk_ddi_reset_from_timeout(arg) };
+        // DestroyContext could not release the channel and quarantined it
+        // (issue 277): the slot stays, but it has no context, so the
+        // withdrawn record is stale and the reset succeeds.
+        let ch = unsafe { &mut (*ctx.hw_exec).channels[0] };
+        ch.stuck = true;
+        ch.stuck_context = 0x11;
+        ch.context_handle = 0;
+        let quarantined = unsafe { dxgk_ddi_reset_from_timeout(arg) };
+        let slot = unsafe { (*ctx.hw_exec).channels[0].in_use };
         unsafe { ExFreePoolWithTag(ctx.hw_exec.cast(), NVWIN_POOL_TAG) };
         ctx.hw_exec = null_mut();
         assert_eq!(kept, NtStatus::UNSUCCESSFUL.raw());
-        // After DestroyContext released its channel, the record is stale.
-        assert_eq!(
-            unsafe { dxgk_ddi_reset_from_timeout(arg) },
-            NtStatus::SUCCESS.raw()
-        );
+        assert_eq!((quarantined, slot), (NtStatus::SUCCESS.raw(), true));
+        assert_eq!(ctx.tracking[0].outstanding(), 0);
     })
 }
 

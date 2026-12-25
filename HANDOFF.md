@@ -4,6 +4,18 @@ Running engineering log for `nvdriver-windows` (latest status at the top). Updat
 
 ---
 
+## 2026-12-25 · 277 · A hung engine must not make the timeout reset refuse (trial build 20.0.16.2607, pre-flight)
+
+Issue #277 (the escalation half; why node 4 hangs is not addressed here). Branch `fix/reset-with-hung-engine` from `main` `cfd856a`. Offline only so far; nothing in this entry was run in the VM or on the card.
+
+- MEASURED before (plain `main`, 2601 and 2603, RTX 5090 in the VFIO VM, 2 of 2 first rounds of `ctxorder.py nowait`): the compute node hangs for real, `HwHung`, Dxgkrnl resets the engine and destroys the context; in `DxgkDdiDestroyContext` the first `0xa06f0112` gets no reply for 506 ms; the release stops there and the slot stays allocated with its fences cleared; `DxgkDdiResetFromTimeout` sees no pending work, skips recovery (no `TdrHung`), finds the withdrawn records of a still allocated channel, logs `RstTmoWhy 4`, returns `0xc0000001`: bugcheck 0x116.
+- Change: a release that does not finish quarantines the slot (`HwStuck` slot, context, channel, node): never reused, memory and firmware handles kept, context detached, so its withdrawn records are stale. `DxgkDdiResetFromTimeout` first runs another release pass over quarantined slots (`TdrStuck` found, released; `HwUnstuck` slot, 0 released / 1 kept / 2 no reply) and then succeeds whether or not the firmware released them. A channel known hung (`HwHung` logged, or chosen by timeout recovery) gets `bImmediate = 1` on its stops, and a refused stop or eviction no longer keeps its objects from being freed; a request without a reply ends the pass, in every mode, so a destroy or a retry on a silent firmware costs one 500 ms wait, not one per channel. `TdrRebld` has a third field (slot quarantined).
+- READ (Linux driver, `ga10x_objects.rs` `stop_channel`, citing nv_gpu_ops.c:10960-10988): the stock UVM path sends the stop with the caller's `bImmediate` and only asserts on its status; the eviction goes out whatever the stop returned. READ (stock 621.47 miniport, report_lxf): queue destroy issues no stop and no eviction, only frees. INFERRED: that an immediate stop is answered while the engine is hung, and that a free of a channel on a hung engine is answered; neither was measured. If neither is, the slot stays quarantined and the reset still succeeds.
+- [V] offline: fmt, clippy `-D warnings`, workspace tests, 328 miniport tests (325 plus three: stop without a reply quarantines and a later pass releases, with and without `HwHung`; refused stops on a known hung channel still free it; a refused free keeps the quarantine and the next pass resumes without freeing twice). The reset contract test that expected a refusal for an unreleasable hung channel now expects success with the slot quarantined. `tools/build_sys.ps1` and the PE gate (stack frames) were not run: Linux host.
+- Plan for the 5090 run: guarded hot install, `ctxorder.py nowait` rounds until node 4 hangs; expect `HwStuck` or a clean release in DestroyContext, `TdrStuck` in the reset, `RstTmoRet 0`, no bugcheck, minidump count unchanged; then D3D12/D3D11/CUDA smoke on the same boot to see whether the device is usable or degraded, and a forced hang on nodes 0 and 3 (`TdrHung 1`, `TdrRebld released=1`) to show that path unchanged.
+
+---
+
 ## 2026-12-24 · 736 · Review fixes for PR #178: results on 20.0.16.2552 (now last good)
 
 Issue #153. PR #178, branch `perf/intr-completion`, code on `ed49d19` (2552, signed `.sys` SHA-256 `82898DEDCFC112AF0B3767112FB7B424A5AA6CCE042ADD725CEA7CCE0FE3694C`, `C:\Temp\pkg_2552`). All of it in the disposable VFIO Windows VM; nothing on bare metal. One hot install, two guarded restarts, minidump count 5 throughout (unchanged), boot guard 0 -> 1 on both boots.

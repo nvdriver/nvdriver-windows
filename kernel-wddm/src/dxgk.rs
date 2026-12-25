@@ -8726,12 +8726,28 @@ unsafe fn recover_hung_channels(
         // The slot keeps its context until the release below succeeds.
         let h = unsafe { (*hw_exec).channels[i].context_handle };
         let gsp = unsafe { &mut *gsp_session };
+        // Windows has declared the timeout: this channel cannot go idle, so
+        // its stop is immediate whether or not the poller logged `HwHung`.
+        unsafe {
+            (*hw_exec).channels[i]
+                .hung_logged
+                .store(1, Ordering::Release)
+        };
         unsafe { (*hw_exec).destroy_channel(Some(gsp), bar0_map, retained, h) };
         // destroy_channel clears the channel's fences before it asks GSP-RM
-        // to free it, so only a released channel proves the work stopped.
+        // to free it. A channel the firmware did not release is quarantined
+        // (`HwStuck`): its context is detached either way, so the reset does
+        // not refuse over it. Third field: the slot is still quarantined.
         let released = !context_channel_allocated(unsafe { hw_exec.as_ref() }, h);
+        let stuck = unsafe { (*hw_exec).channels[i].in_use && (*hw_exec).channels[i].stuck };
         all_released &= released;
-        klog::record(b"TdrRebld", u64::from(h), u64::from(released), 0, 0);
+        klog::record(
+            b"TdrRebld",
+            u64::from(h),
+            u64::from(released),
+            u64::from(stuck),
+            0,
+        );
     }
     drop(unsafe { (*hw_exec).take_retired_queue() });
     let still = pending_channel_dma(unsafe { hw_exec.as_ref() }, None);
@@ -8739,8 +8755,38 @@ unsafe fn recover_hung_channels(
     all_released && !still
 }
 
-/// True while a channel of `context` is still allocated. A failed GSP-RM
-/// release leaves it allocated with its fences already cleared.
+/// Another release pass over quarantined channels, for
+/// `DxgkDdiResetFromTimeout`.
+///
+/// # Safety
+/// PASSIVE_LEVEL, with the dispatch mutex and the GSP owner held.
+#[inline(never)]
+unsafe fn retry_stuck_channels(
+    hw_exec: *mut HwExecManager,
+    gsp_session: *mut GspRuntimeSession,
+    bar0_map: &mut MappedBar0,
+    state_lock: &SpinLock,
+    tracking: &[scheduler::Tracking; GP_LANES],
+    paging_batches: &paging::Batches<256>,
+) {
+    let (Some(hw), Some(gsp)) = (unsafe { hw_exec.as_mut() }, unsafe { gsp_session.as_mut() })
+    else {
+        return;
+    };
+    if hw.stuck_channels() == 0 {
+        return;
+    }
+    let retained = {
+        let _guard = unsafe { state_lock.lock_raise_to_dpc() };
+        retained_directories(paging_batches, &tracking[..])
+    };
+    let (found, released) = unsafe { hw.recover_stuck(Some(gsp), bar0_map, retained) };
+    drop(hw.take_retired_queue());
+    klog::record(b"TdrStuck", u64::from(found), u64::from(released), 0, 0);
+}
+
+/// True while a channel of `context` is still allocated. A quarantined
+/// channel has no context: its withdrawn records are not live work.
 fn context_channel_allocated(hw: Option<&HwExecManager>, context: u32) -> bool {
     hw.is_some_and(|hw| {
         hw.channels
@@ -8802,6 +8848,21 @@ unsafe fn reset_from_timeout(miniport_device_context: Pvoid) -> NtStatusRaw {
         return NtStatus::UNSUCCESSFUL.raw();
     };
     let _owner = unsafe { GspLockGuard::acquire_passive(&ctx.gsp_lock) };
+    // A channel whose release did not finish (the stop of a really hung
+    // engine gets no reply) is quarantined with its fences cleared, so the
+    // pending test below cannot see it. Try its release again first; if the
+    // firmware still does not answer it stays quarantined and the reset goes
+    // on. klog `TdrStuck` (quarantined before, released now).
+    unsafe {
+        retry_stuck_channels(
+            ctx.hw_exec,
+            ctx.gsp_session,
+            &mut ctx.bar0_map,
+            &ctx.state_lock,
+            &ctx.tracking,
+            &ctx.paging_batches,
+        )
+    };
     // 140e41a30 intervenes before software retirement. A device that
     // still owns any work requires physical recovery. Without it every
     // hung client channel ends in bugcheck 0x116. Recover by tearing the
