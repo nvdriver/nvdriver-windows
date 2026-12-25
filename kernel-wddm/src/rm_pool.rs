@@ -70,6 +70,40 @@ pub(crate) fn initialize(server: &mut RmServer) {
     server.host_bridge = crate::pci::bus::inventory::bridge();
     server.set_control_storage(control_storage);
     server.set_time_source(system_time_unix_ns);
+    server.set_elapsed_source(interrupt_time_ns);
+}
+
+/// Time since boot in nanoseconds, for `GPU_UPTIME`. It does not move when the system
+/// clock is set. Any IRQL.
+fn interrupt_time_ns() -> u64 {
+    shared_interrupt_time().saturating_mul(100)
+}
+
+/// `KUSER_SHARED_DATA.InterruptTime` (`KSYSTEM_TIME` at +0x08), read as
+/// `KeQueryInterruptTime` does.
+#[cfg(not(test))]
+fn shared_interrupt_time() -> u64 {
+    const INTERRUPT_TIME: *const u32 = 0xFFFF_F780_0000_0008usize as *const u32;
+    loop {
+        // SAFETY: the page is always mapped and readable in kernel mode.
+        let (high1, low, high2) = unsafe {
+            (
+                core::ptr::read_volatile(INTERRUPT_TIME.add(1)),
+                core::ptr::read_volatile(INTERRUPT_TIME),
+                core::ptr::read_volatile(INTERRUPT_TIME.add(2)),
+            )
+        };
+        if high1 == high2 {
+            return (u64::from(high1) << 32) | u64::from(low);
+        }
+        core::hint::spin_loop();
+    }
+}
+
+/// Host tests have no shared system page.
+#[cfg(test)]
+fn shared_interrupt_time() -> u64 {
+    0
 }
 
 /// System time as nanoseconds since 1970, for `TIMER_GET_TIME` (stock answers it in host

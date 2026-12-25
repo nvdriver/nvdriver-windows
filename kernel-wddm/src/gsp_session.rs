@@ -2323,6 +2323,30 @@ impl GspRuntimeSession {
         }
     }
 
+    /// Host half of `GPU_GET_INFO_V2` (`1404ad0d0`): the final status when host RM answers
+    /// the whole list, `None` when the list has to go to the firmware (its entries are then
+    /// marked) or names a case that is not derived. Shared by the KMT escape and the
+    /// `NvAdminDevice` path. IRQL <= `DISPATCH_LEVEL`.
+    #[inline(never)]
+    pub fn gpu_info_host_pass(
+        &mut self,
+        bar0: &mut MappedBar0,
+        params: &mut [u8],
+        uptime_s: u32,
+    ) -> Option<NvStatus> {
+        use nv_win_core::rmapi::gpu_info::{host_pass, Outcome, Static};
+        let mut config = Static::read(self.config.as_bytes());
+        config.uptime_s = uptime_s;
+        let outcome = host_pass(params, config, |cmd, word| {
+            self.forward_rm_control_live(bar0, cmd, word)
+                .unwrap_or_else(|e| e)
+        });
+        match outcome {
+            Outcome::Done(st) => Some(st),
+            Outcome::Physical | Outcome::Undecoded => None,
+        }
+    }
+
     /// Host check of a set control before it is forwarded (issue #204). Only the power limit
     /// set has one: its value must lie inside the range the firmware reports in the power
     /// policy table. The table is read once per start of the firmware. IRQL <= `DISPATCH_LEVEL`.
@@ -2416,15 +2440,9 @@ impl GspRuntimeSession {
                         // 1404ad0d0 walks the list in host RM. Only a list holding
                         // firmware-owned entries reaches GSP, with those marked.
                         if ch.cmd == nv_win_core::rmapi::gpu_info::CMD && need <= payload.len() {
-                            use nv_win_core::rmapi::gpu_info::{host_pass, Outcome, Static};
                             let params = &mut payload[RmControlInlineHeader::SIZE..need];
-                            let mut config = Static::read(self.config.as_bytes());
-                            config.uptime_s = rm_server.uptime_seconds();
-                            let outcome = host_pass(params, config, |cmd, word| {
-                                self.forward_rm_control_live(bar0, cmd, word)
-                                    .unwrap_or_else(|e| e)
-                            });
-                            if let Outcome::Done(st) = outcome {
+                            let uptime_s = rm_server.uptime_seconds();
+                            if let Some(st) = self.gpu_info_host_pass(bar0, params, uptime_s) {
                                 ch.status = st.0;
                                 let _ = ch.encode(&mut payload[..RmControlInlineHeader::SIZE]);
                                 buf[0x2c..0x30]

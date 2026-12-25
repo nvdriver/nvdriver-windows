@@ -384,6 +384,23 @@ mod tests {
     }
 
     #[test]
+    fn uptime_follows_the_elapsed_clock_not_the_system_time() {
+        use core::sync::atomic::{AtomicU64, Ordering};
+        static ELAPSED: AtomicU64 = AtomicU64::new(5_000_000_000);
+        static WALL: AtomicU64 = AtomicU64::new(1_798_156_800_000_000_000);
+        let mut server = crate::rmapi::RmServer::new();
+        server.set_time_source(|| WALL.load(Ordering::Relaxed));
+        // No elapsed clock: 0, whatever the system time does.
+        WALL.fetch_add(3_600_000_000_000, Ordering::Relaxed);
+        assert_eq!(server.uptime_seconds(), 0);
+        server.set_elapsed_source(|| ELAPSED.load(Ordering::Relaxed));
+        ELAPSED.store(12_999_999_999, Ordering::Relaxed);
+        // The system clock is set back a day: the uptime does not move with it.
+        WALL.fetch_sub(86_400_000_000_000, Ordering::Relaxed);
+        assert_eq!(server.uptime_seconds(), 7);
+    }
+
+    #[test]
     fn zero_replies_measured_on_gb202() {
         let gb202 = Host {
             gb202: true,
