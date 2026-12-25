@@ -48,6 +48,8 @@ try {
             python (Join-Path $RepoRoot "tools\test_compare_gpu_messages.py")
             if ($LASTEXITCODE -ne 0) { return }
             python (Join-Path $RepoRoot "tools\test_stage_gsp_firmware.py")
+            if ($LASTEXITCODE -ne 0) { return }
+            powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $RepoRoot "tools\test_install_driver.ps1")
         }
     } else {
         Write-Output "=== [GATE] 1/6 .. 4/6 skipped (-SkipChecks) ==="

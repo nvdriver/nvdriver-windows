@@ -147,3 +147,77 @@ function Set-NvUmdRegistryValues {
     }
     return $values
 }
+
+# Pure decision helper for install_driver.ps1: classifies present display adapters bound to
+# service 'nvdriver_wddm' into Started, RebootRequired, NoBoundDevice, or Failed.
+# Code 14 (CM_PROB_NEED_RESTART) is treated as RebootRequired regardless of whether pnputil
+# returned 0 or 3010 so hot-switches and bootguard rollbacks do not false-fail.
+function Test-NvDriverInstallState {
+    [CmdletBinding()]
+    param(
+        [AllowEmptyCollection()][AllowNull()][object[]]$BoundDevices = @(),
+        [int]$PnpExit = 0
+    )
+
+    $bound = @($BoundDevices | Where-Object { $null -ne $_ })
+    if ($bound.Count -eq 0) {
+        return [pscustomobject]@{
+            Outcome        = 'NoBoundDevice'
+            BoundDevices   = @()
+            StartedDevices = @()
+            RebootDevices  = @()
+            FailedDevices  = @()
+        }
+    }
+
+    $started = @($bound | Where-Object { $_.Status -ieq 'OK' -and [int]$_.ProblemCode -eq 0 })
+    $reboot = @($bound | Where-Object { [int]$_.ProblemCode -eq 14 }) # CM_PROB_NEED_RESTART
+    $failed = @($bound | Where-Object {
+        -not ($_.Status -ieq 'OK' -and [int]$_.ProblemCode -eq 0) -and
+        ([int]$_.ProblemCode -ne 14)
+    })
+
+    $outcome = if ($failed.Count -gt 0) {
+        'Failed'
+    } elseif ($reboot.Count -gt 0 -or $PnpExit -eq 3010) {
+        'RebootRequired'
+    } else {
+        'Started'
+    }
+
+    return [pscustomobject]@{
+        Outcome        = $outcome
+        BoundDevices   = $bound
+        StartedDevices = $started
+        RebootDevices  = $reboot
+        FailedDevices  = $failed
+    }
+}
+
+# Polls $Probe up to $MaxAttempts times when pnputil has just returned so transient PnP start
+# states settle before failing install_driver.ps1 / switch_driver.ps1 / bootguard.ps1.
+# Returns immediately on the first attempt when Outcome is Started or RebootRequired.
+function Wait-NvDriverBindState {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)][scriptblock]$Probe,
+        [int]$PnpExit = 0,
+        [int]$MaxAttempts = 5,
+        [int]$DelaySeconds = 1,
+        [scriptblock]$SleepAction = { param([int]$s) Start-Sleep -Seconds $s }
+    )
+
+    if ($MaxAttempts -lt 1) { $MaxAttempts = 1 }
+    $last = $null
+    for ($attempt = 1; $attempt -le $MaxAttempts; $attempt++) {
+        $devices = @(& $Probe)
+        $last = Test-NvDriverInstallState -BoundDevices $devices -PnpExit $PnpExit
+        if ($last.Outcome -eq 'Started' -or $last.Outcome -eq 'RebootRequired') {
+            return $last
+        }
+        if ($attempt -lt $MaxAttempts -and $DelaySeconds -gt 0) {
+            & $SleepAction $DelaySeconds
+        }
+    }
+    return $last
+}

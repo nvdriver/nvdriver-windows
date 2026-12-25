@@ -190,50 +190,61 @@ if ($pnpExit -ne 0 -and $pnpExit -ne 3010) {
 }
 
 # Verify that at least one physically present display adapter actually bound to
-# nvdriver_wddm and started cleanly (not a stale disconnected class registry key
-# and not a failed-start Code 43 / Code 52 device).
-$boundDevices = @()
-if (Get-Command Get-PnpDevice -ErrorAction SilentlyContinue) {
-    $presentDisplay = @(Get-PnpDevice -Class Display -PresentOnly -ErrorAction SilentlyContinue)
-    foreach ($dev in $presentDisplay) {
-        $svc = (Get-PnpDeviceProperty -InstanceId $dev.InstanceId -KeyName 'DEVPKEY_Device_Service' -ErrorAction SilentlyContinue).Data
-        if ($svc -ieq 'nvdriver_wddm') {
-            $problem = (Get-PnpDeviceProperty -InstanceId $dev.InstanceId -KeyName 'DEVPKEY_Device_ProblemCode' -ErrorAction SilentlyContinue).Data
-            if ($null -eq $problem) { $problem = 0 }
-            $boundDevices += [pscustomobject]@{
-                Name        = $dev.FriendlyName
-                InstanceId  = $dev.InstanceId
-                Status      = $dev.Status
-                ProblemCode = [int]$problem
+# nvdriver_wddm and started cleanly (or is pending reboot) BEFORE wiring UMD
+# registry values. Brief bounded retries absorb transient post-pnputil PnP
+# start states so bootguard rollbacks and hot-switches do not false-fail.
+$probeBoundDevices = {
+    $found = @()
+    if (Get-Command Get-PnpDevice -ErrorAction SilentlyContinue) {
+        $presentDisplay = @(Get-PnpDevice -Class Display -PresentOnly -ErrorAction SilentlyContinue)
+        foreach ($dev in $presentDisplay) {
+            $svc = (Get-PnpDeviceProperty -InstanceId $dev.InstanceId -KeyName 'DEVPKEY_Device_Service' -ErrorAction SilentlyContinue).Data
+            if ($svc -ieq 'nvdriver_wddm') {
+                $problem = (Get-PnpDeviceProperty -InstanceId $dev.InstanceId -KeyName 'DEVPKEY_Device_ProblemCode' -ErrorAction SilentlyContinue).Data
+                if ($null -eq $problem) { $problem = 0 }
+                $found += [pscustomobject]@{
+                    Name        = $dev.FriendlyName
+                    InstanceId  = $dev.InstanceId
+                    Status      = $dev.Status
+                    ProblemCode = [int]$problem
+                }
+            }
+        }
+    } else {
+        $presentDisplay = @(Get-CimInstance -ClassName Win32_PnPEntity -Filter "PNPClass='Display' AND Present=TRUE" -ErrorAction SilentlyContinue)
+        foreach ($dev in $presentDisplay) {
+            if ($dev.Service -ieq 'nvdriver_wddm') {
+                $found += [pscustomobject]@{
+                    Name        = $dev.Name
+                    InstanceId  = $dev.PNPDeviceID
+                    Status      = $dev.Status
+                    ProblemCode = [int]$dev.ConfigManagerErrorCode
+                }
             }
         }
     }
-} else {
-    $presentDisplay = @(Get-CimInstance -ClassName Win32_PnPEntity -Filter "PNPClass='Display' AND Present=TRUE" -ErrorAction SilentlyContinue)
-    foreach ($dev in $presentDisplay) {
-        if ($dev.Service -ieq 'nvdriver_wddm') {
-            $boundDevices += [pscustomobject]@{
-                Name        = $dev.Name
-                InstanceId  = $dev.PNPDeviceID
-                Status      = $dev.Status
-                ProblemCode = [int]$dev.ConfigManagerErrorCode
-            }
-        }
-    }
+    return $found
 }
 
-$startedDevices = @($boundDevices | Where-Object { $_.Status -ieq 'OK' -and $_.ProblemCode -eq 0 })
-$rebootDevices = @($boundDevices | Where-Object { $pnpExit -eq 3010 -and $_.ProblemCode -eq 14 }) # CM_PROB_NEED_RESTART
-$failedDevices = @($boundDevices | Where-Object {
-    -not ($_.Status -ieq 'OK' -and $_.ProblemCode -eq 0) -and
-    -not ($pnpExit -eq 3010 -and $_.ProblemCode -eq 14)
-})
+$installState = Wait-NvDriverBindState -Probe $probeBoundDevices -PnpExit $pnpExit -MaxAttempts 5 -DelaySeconds 1
+if ($installState.Outcome -eq 'NoBoundDevice' -or $installState.Outcome -eq 'Failed') {
+    Write-Host ""
+    Write-Host "==> Diagnostics: Win32_VideoController" -ForegroundColor Yellow
+    Get-CimInstance Win32_VideoController | Select-Object Name, DriverVersion, Status, PNPDeviceID | Format-Table -AutoSize
+    if ($installState.Outcome -eq 'NoBoundDevice') {
+        throw "Driver package was staged in the DriverStore, but no present GPU bound to service 'nvdriver_wddm'. Check that your GPU PCI ID is listed in nvdriver_wddm.inf and supported by this build."
+    }
+    $detail = ($installState.FailedDevices | ForEach-Object { "$($_.Name) [$($_.InstanceId)] Status=$($_.Status) ProblemCode=$($_.ProblemCode)" }) -join "; "
+    throw "nvdriver_wddm bound to present GPU(s) but did not start cleanly: $detail"
+}
 
 # Wire the local DriverStore UMD paths (Direct3D / Vulkan / OpenGL / OpenCL, 64- and 32-bit)
-# when stock NVIDIA user-mode libraries exist. A machine-local package already names its
-# matching UMD branch in the INF: reuse that directory rather than another version from the
-# DriverStore, so every path comes from one package and stale paths left on the reused class
-# key by an earlier package are cleared.
+# when stock NVIDIA user-mode libraries exist. Runs only after a present GPU bound and
+# either started cleanly or is pending reboot, so a failed install leaves class-key UMD
+# registry values untouched. A machine-local package already names its matching UMD branch
+# in the INF: reuse that directory rather than another version from the DriverStore, so
+# every path comes from one package and stale paths left on the reused class key by an
+# earlier package are cleared.
 $hostUmdDir = $null
 if (Test-Path (Join-Path $PackageDir 'nvcubins.bin')) {
     $staged = [regex]::Match((Get-Content -Raw -LiteralPath $InfPath),
@@ -265,23 +276,15 @@ Write-Host ""
 Write-Host "==> Verification: Win32_VideoController" -ForegroundColor Green
 Get-CimInstance Win32_VideoController | Select-Object Name, DriverVersion, Status, PNPDeviceID | Format-Table -AutoSize
 
-if ($boundDevices.Count -eq 0) {
-    throw "Driver package was staged in the DriverStore, but no present GPU bound to service 'nvdriver_wddm'. Check that your GPU PCI ID is listed in nvdriver_wddm.inf and supported by this build."
-}
-if ($failedDevices.Count -gt 0) {
-    $detail = ($failedDevices | ForEach-Object { "$($_.Name) [$($_.InstanceId)] Status=$($_.Status) ProblemCode=$($_.ProblemCode)" }) -join "; "
-    throw "nvdriver_wddm bound to present GPU(s) but did not start cleanly: $detail"
-}
-
 $nvSmi = Get-Command nvidia-smi -ErrorAction SilentlyContinue
-if ($nvSmi -and $startedDevices.Count -gt 0) {
+if ($nvSmi -and $installState.Outcome -eq 'Started') {
     Write-Host "==> Verification: nvidia-smi" -ForegroundColor Green
     & $nvSmi.Source
 }
-if ($startedDevices.Count -gt 0) {
-    Write-Host "Installation complete ($($startedDevices.Count) GPU(s) started). To roll back cleanly at any time, run: .\install_driver.ps1 -Uninstall" -ForegroundColor Green
+if ($installState.Outcome -eq 'Started') {
+    Write-Host "Installation complete ($($installState.StartedDevices.Count) GPU(s) started). To roll back cleanly at any time, run: .\install_driver.ps1 -Uninstall" -ForegroundColor Green
 } else {
-    Write-Host "Installation staged and bound ($($rebootDevices.Count) GPU(s) pending reboot; pnputil exit $pnpExit). Reboot Windows to start nvdriver_wddm. To roll back cleanly at any time, run: .\install_driver.ps1 -Uninstall" -ForegroundColor Yellow
+    Write-Host "Installation staged and bound ($($installState.BoundDevices.Count) GPU(s) pending reboot; pnputil exit $pnpExit). Reboot Windows to start nvdriver_wddm. To roll back cleanly at any time, run: .\install_driver.ps1 -Uninstall" -ForegroundColor Yellow
 }
 
 # An explicit result: without it a caller sees the exit code of whichever native command ran last
