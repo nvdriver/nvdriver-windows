@@ -410,6 +410,10 @@ pub fn gb202() -> ProbedIdentity {
         arch_family: ArchFamily::Blackwell2,
         gsp_abi: GspAbiVersion::R620,
         gsp_firmware: Some("gsp_ga10x.bin"),
+        // RTX 5090 (`10de:2b85`) and the subsystem ID the private serializer
+        // uses when none was probed.
+        pci_device_id: 0x2b85,
+        pci_subsys_id: 0x1761_19da,
     }
 }
 
