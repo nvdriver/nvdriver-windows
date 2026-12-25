@@ -207,6 +207,9 @@ pub struct RmServer {
     /// The firmware reported `vram_total` (`set_vram_total`); until then it is
     /// the GB202 default.
     vram_reported: bool,
+    /// `NV2080_CTRL_CMD_GR_GET_ZCULL_INFO` as this adapter's firmware answered
+    /// it at start. Not queried on GB202, whose slot is the stock capture.
+    zcull_info: Option<[u32; 10]>,
     vram_used: u64,
     /// Bytes of WDDM allocations now in video memory, `+0x4928` in 621.47.
     resident_bytes: u64,
@@ -247,6 +250,7 @@ impl RmServer {
             next_gpu_va: GPU_VA_BASE,
             vram_total: DEFAULT_VRAM_BYTES,
             vram_reported: false,
+            zcull_info: None,
             vram_used: 0,
             resident_bytes: 0,
             registration: identity::Registration::active(0x0100),
@@ -275,6 +279,7 @@ impl RmServer {
         self.next_gpu_va = GPU_VA_BASE;
         self.vram_total = DEFAULT_VRAM_BYTES;
         self.vram_reported = false;
+        self.zcull_info = None;
         self.vram_used = 0;
         self.resident_bytes = 0;
         self.registration = identity::Registration::EMPTY;
@@ -397,8 +402,13 @@ impl RmServer {
         )?;
         // GB202 keeps its captured sizes. Any other chip has no capture: once
         // its firmware has reported the framebuffer length, that is the size.
-        if self.vram_reported && !controls::specs_are_gb202(identity) {
-            write_reported_vram(identity, self.vram_total, out);
+        if !controls::specs_are_gb202(identity) {
+            if self.vram_reported {
+                write_reported_vram(identity, self.vram_total, out);
+            }
+            if let Some(words) = self.zcull_info {
+                write_reported_zcull(words, out);
+            }
         }
         self.host_bridge.write_private(out);
         policy.publish(out);
@@ -483,6 +493,12 @@ impl RmServer {
             self.vram_total = bytes;
             self.vram_reported = true;
         }
+    }
+
+    /// Records the firmware's `NV2080_CTRL_CMD_GR_GET_ZCULL_INFO` reply (ten
+    /// little-endian dwords) for the private reply of a chip that is not GB202.
+    pub fn set_zcull_info(&mut self, reply: Option<[u32; 10]>) {
+        self.zcull_info = reply;
     }
 
     pub const fn vram_total(&self) -> u64 {
@@ -1972,6 +1988,17 @@ fn write_reported_vram(identity: Option<ProbedIdentity>, bytes: u64, out: &mut [
     }
 }
 
+/// Slot 0 of the cached ZCULL table, from the chip's own firmware reply.
+fn write_reported_zcull(words: [u32; 10], out: &mut [u8]) {
+    if out.len() < GrZcullSection::END {
+        return;
+    }
+    for (w, val) in words.iter().enumerate() {
+        let off = GrZcullSection::SLOTS_START + w * 4;
+        out[off..off + 4].copy_from_slice(&val.to_le_bytes());
+    }
+}
+
 pub fn fill_umdriver_private_with_inventory(
     identity: Option<ProbedIdentity>,
     adapter_id: u32,
@@ -2245,10 +2272,15 @@ pub fn fill_umdriver_private_with_inventory(
             // 10880, aliquotTotal 5120, zcullRegionByteMultiplier 352,
             // zcullRegionHeaderSize 384, zcullSubregionHeaderSize 2304,
             // subregionCount 16, subregionWidthAlignPixels 1360,
-            // subregionHeightAlignPixels 64. Captured on GB202 only: another
-            // chip gets the section header with an empty slot.
-            let zcull_slot0 =
-                controls::specs_are_gb202(identity).then_some(controls::GB202_ZCULL_INFO);
+            // subregionHeightAlignPixels 64: the GB202 capture.
+            //
+            // Stock fills this slot from the chip's own 0x2080_1206 reply. For a
+            // chip that is not GB202, `RmServer::write_private` replaces the slot
+            // with the reply its firmware gave at start (`set_zcull_info`). Until
+            // then the capture stays as a placeholder for every chip, as it was:
+            // an empty slot leaves the alignment words at zero, and the user-mode
+            // driver divides by them.
+            let zcull_slot0 = Some(controls::GB202_ZCULL_INFO);
             let _ = GrZcullSection {
                 header_3b40: 0,
                 header_3b44: 0,

@@ -240,7 +240,6 @@ fn unmeasured_blackwell2_dies_get_no_gb202_value() {
         ] {
             assert_eq!(cached(&blob, GR_CACHE, idx), 0, "{what}: GR {idx:#x}");
         }
-        assert_eq!(&blob[0x6fcb..0x6ff3], &[0u8; 40], "{what}: ZCULL slot 0");
         assert!(
             !blob[0xccf8..0xcd78]
                 .windows(8)
@@ -372,4 +371,37 @@ fn firmware_framebuffer_length_replaces_the_row_on_other_chips_only() {
     let mut reported = vec![0u8; UMDRIVERPRIVATE_SIZE_621];
     server.write_private(rtx5090, 1, &mut reported).unwrap();
     assert_eq!(fresh, reported, "GB202 bytes do not follow set_vram_total");
+}
+
+/// Stock fills the ZCULL slot from the chip's own `0x2080_1206` reply. A chip
+/// that is not GB202 gets the reply its firmware gave at start. Before that
+/// reply exists the slot holds the GB202 capture as a placeholder, because
+/// zero alignment words make the user-mode driver divide by zero.
+#[test]
+fn zcull_slot_is_the_firmware_reply_on_other_chips_only() {
+    use nv_win_core::rmapi::RmServer;
+    const LIVE: [u32; 10] = [
+        0x2a0, 0x20, 0x1500, 0xa00, 0xb0, 0xc0, 0x480, 0x10, 0x2a0, 0x40,
+    ];
+    let slot = |blob: &[u8]| -> [u32; 10] { core::array::from_fn(|i| rd32(blob, 0x6fcb + i * 4)) };
+
+    let mut server = RmServer::new();
+    let gb203 = Some(identity(0x1b3, 0x2c02, 0));
+    let rtx5090 = Some(identity(0x1b2, 0x2b85, 0x1761_19da));
+    let mut captured = vec![0u8; UMDRIVERPRIVATE_SIZE_621];
+    server.write_private(rtx5090, 1, &mut captured).unwrap();
+
+    let mut placeholder = vec![0u8; UMDRIVERPRIVATE_SIZE_621];
+    server.write_private(gb203, 1, &mut placeholder).unwrap();
+    assert_eq!(slot(&placeholder), slot(&captured));
+    assert!(slot(&placeholder).iter().all(|&w| w != 0));
+
+    server.set_zcull_info(Some(LIVE));
+    let mut live = vec![0u8; UMDRIVERPRIVATE_SIZE_621];
+    server.write_private(gb203, 1, &mut live).unwrap();
+    assert_eq!(slot(&live), LIVE);
+
+    let mut still = vec![0u8; UMDRIVERPRIVATE_SIZE_621];
+    server.write_private(rtx5090, 1, &mut still).unwrap();
+    assert_eq!(still, captured, "GB202 bytes do not follow set_zcull_info");
 }
