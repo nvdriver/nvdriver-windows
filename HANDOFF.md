@@ -4,6 +4,36 @@ Running engineering log for `nvdriver-windows` (latest status at the top). Updat
 
 ---
 
+## 2026-12-24 · Video evaluation, GA10x parity foundations, and `nvdriver/nvdriver` core sync (offline pre-flight)
+
+Branch `feat/video-issues-and-ga10x-parity` based on `origin/main` (`b74e5d2`, 20.0.16.2552), 12 code commits (`5eb4d85`..`be6f4cd`). All verification below is `[V]` offline only (Linux cross-compile + unit/miniport/Python test suites + PE32+ kernel hygiene gate); **nothing on this branch has been executed in a live VFIO Windows VM or on physical `[H]` silicon yet**.
+
+### Commits on `feat/video-issues-and-ga10x-parity`
+
+1. `5eb4d85` — `fix(installer,wddm): fail install when no GPU binds and clear kernel-wddm warnings` (fixes silent green installer success when PCI ID missing or device refused; clears `kernel-wddm` warnings).
+2. `d678835` — `feat(hardware,rmapi): sync PCI product table and report probed GPU identity` (syncs Maxwell–Blackwell PCI product database from `nvdriver/nvdriver` and propagates real probed GPU name/UUID/BAR/FB specs).
+3. `9189334` — `fix(wddm): raise completion poller priority and lift inline subcontext bound to 383` (elevates `hw_completion_poller` to `LOW_REALTIME_PRIORITY (16)` to prevent false TDR during shader compile; lifts `INLINE_GP_CAPACITY` 64 -> 383 `#171`; moves inline staging off stack into NonPagedPool, reducing `nvdriver_wddm.sys` `largest_stack` from `1016` B to `888` B).
+4. `bd94afd` — `fix(rmapi,wddm): populate UMDRIVERPRIVATE OS version, CPU block, and GA10x GSP-RM caps` (captures `RTL_OSVERSIONINFOEXW` via `RtlGetVersion` into `+0x1767..+0x1883` `#149`; writes CPU block `+0x1573..+0x15cb`; sets GSP-RM active cap bit `+0x128` for non-GB202 GSP-RM chips while preserving GB202 `621.01` oracle).
+5. `c45c203` — `feat(rmapi,tools): implement NVAPI GPU enumeration escapes and NGX/OptiX local staging` (implements NVAPI enum escapes `0x0700_0002..0x0700_0006`, `0x0700_0012`, `0x0700_0016`, `0x0700_00ad`, `0x0100_002d`, `0x0100_0145` `#129`/`#158`; fixes `0x0100_010e`, `0x0100_0144`, `0x0100_0113`; adds local Authenticode-verified NGX/OptiX staging to `tools/package_driver.ps1`).
+6. `127ee56` — `fix(mmu,paging,wddm): keep sysmem PTEs coherent, widen >=4 GiB allocs, track 32 MiB pool kinds` (PR `#184` coherent `CacheCoherent` sysmem PTEs; PR `#185` `u64` allocation/accounting sizes; PR `#186` 32 MiB Vulkan/OpenGL `PoolPages` kind tracking).
+7. `e459cc4` — `feat(present,wddm): implement DxgkDdiPresent 2D-engine copy path for OpenGL and blt windows` (PR `#187` `FERMI_TWOD_A` `0x902D` blit path + 40-bit `InternalGpuVirtualAddressRangeEnd`).
+8. `d4ad687` — `feat(core): port dynamic FB heap/layout, GA10x HS Falcon/FWSEC parser, and Ver2 MMU/SKED kinds` (projects `FbRegion` from `R620StaticConfig`, ports `fb_heap_gmc`, adds `vram_layout::KmdFbWindows`, clean-room `gsp_hs_falcon` Booter/FWSEC parser, and Ver2 MMU/SKED/depth kind encodings).
+9. `486ed30` — `feat(wddm): wire dynamic GSP FB windows and local VRAM segment ceiling` (wires `GspRuntimeSession::fb_windows` into `WddmAdapterContext`, `HwExecManager`, `query_segments`, `create_allocation`, `map_cpu_host_aperture`, and `page_table` to eliminate hardcoded 30 GiB offsets and ReBAR WPR2 overruns `#132`).
+10. `124526d` — `fix(wddm,admin): eliminate aliasing UB and fix lock order in escape and telemetry paths` (fixes `#181` concurrent `&mut WddmAdapterContext` aliasing UB in `AdapterPerfData`, `dxgk_ddi_escape`, `admin.rs`, and fixes inverted `state_lock -> gsp_lock` order + unlocked `gpu_id()` read in `0x2080_1802`).
+11. `02d5017` — `feat(video,rmapi): sync video Falcon/OFA/NVJPG classes and wire unrestricted NVENC sessions` (syncs Maxwell–Blackwell `video_falcon`/`ofa_nvjpg`, R620 `EngineInventory::video_engines()`, arch-accurate `GET_CLASSLIST_V2` & compact `0x040d` `UMDRIVERPRIVATE`, and live unrestricted `NvencSessionTracker` on `0x0100_0119`/`0x0100_013f` `#164`/`#175`).
+12. `be6f4cd` — `feat(power,wddm): wire adapter-owned runtime power management and RTD3 state tracking` (wires adapter-owned `PowerComponentRuntime`, lock-free `power_f_states[8]`, opt-in `Trial\RuntimePm`, and `Rtd3PmController` synchronization in `DxgkDdiSetPowerState` `#154`).
+
+### Verification & Open Live-Testing Items
+
+- `[V]` offline (all 6/6 Linux gates on `be6f4cd`): `cargo fmt --check` (workspace + `kernel-wddm`), `cargo clippy --workspace --all-targets -- -D warnings`, `11` `nv-win-abi` tests, `561` `nv-win-core` tests, `323` `nv-miniport-tests`, `38` Python suite tests, `104` WDDM callback offset/signature checks, cross-compiled `target/wddm/nvdriver_wddm.sys` (`470,528` B, `largest_stack = 888` B <= `1,024` B, `simd_instructions = 0`, `ntoskrnl.exe` + `HAL.dll` only, `FORCE_INTEGRITY`), and 7 PE gate self-tests.
+- Not yet tested / still open before merging or claiming live parity:
+  - Live VFIO Windows 11 VM execution (GB202 regression sweep + D3D12/Vulkan/OpenGL present + `Trial\RuntimePm` idle power measurement + `nvidia-smi` concurrent polling).
+  - Live GA10x (`start_gate.rs` remains intentionally fail-closed for `ArchFamily::Ampere` until the live `kernel-wddm` FWSEC + Booter + `gsp_ga10x.bin` boot path is wired and validated in a disposable VFIO VM with KDNET WinDbg).
+  - Kernel anti-cheat compatibility requires WHQL/EV kernel signing (policy requirement; never bypassed in code).
+  - Automated PR review (`CodeRabbit` / `Greptile` per `AGENTS.md` §3) required before any merge to `main`.
+
+---
+
 ## 2026-12-24 · 736 · Review fixes for PR #178: results on 20.0.16.2552 (now last good)
 
 Issue #153. PR #178, branch `perf/intr-completion`, code on `ed49d19` (2552, signed `.sys` SHA-256 `82898DEDCFC112AF0B3767112FB7B424A5AA6CCE042ADD725CEA7CCE0FE3694C`, `C:\Temp\pkg_2552`). All of it in the disposable VFIO Windows VM; nothing on bare metal. One hot install, two guarded restarts, minidump count 5 throughout (unchanged), boot guard 0 -> 1 on both boots.
