@@ -374,13 +374,68 @@ fn decode_inline_list(
     }
 }
 
+/// NonPagedPool staging buffer for decoded inline GPFIFO lists (`383 * 8` B),
+/// keeping `DxgkDdiSubmitCommandVirtual` well below the 1 KiB kernel stack
+/// limit while still decoding `dma_buffer_private_data` before `state_lock`.
+struct InlineStaging {
+    ptr: *mut [u64; nv_win_core::wddm_state::INLINE_GP_CAPACITY],
+}
+
+impl InlineStaging {
+    const fn empty() -> Self {
+        Self {
+            ptr: core::ptr::null_mut(),
+        }
+    }
+
+    #[inline(never)]
+    fn alloc() -> Option<Self> {
+        let raw = unsafe {
+            ExAllocatePool2(
+                POOL_FLAG_NON_PAGED,
+                size_of::<[u64; nv_win_core::wddm_state::INLINE_GP_CAPACITY]>(),
+                NVWIN_POOL_TAG,
+            )
+        };
+        if raw.is_null() {
+            return None;
+        }
+        Some(Self { ptr: raw.cast() })
+    }
+
+    fn as_mut(&mut self) -> Option<&mut [u64; nv_win_core::wddm_state::INLINE_GP_CAPACITY]> {
+        if self.ptr.is_null() {
+            None
+        } else {
+            Some(unsafe { &mut *self.ptr })
+        }
+    }
+
+    fn as_slice(&self) -> Option<&[u64; nv_win_core::wddm_state::INLINE_GP_CAPACITY]> {
+        if self.ptr.is_null() {
+            None
+        } else {
+            Some(unsafe { &*self.ptr })
+        }
+    }
+}
+
+impl Drop for InlineStaging {
+    fn drop(&mut self) {
+        if !self.ptr.is_null() {
+            unsafe { ExFreePoolWithTag(self.ptr.cast(), NVWIN_POOL_TAG) };
+            self.ptr = core::ptr::null_mut();
+        }
+    }
+}
+
 /// Trace each new largest routed inline list: the most entries for one
 /// subcontext, then the most in total.
 #[inline(never)]
 fn trace_routed_peak(groups: &nv_win_core::wddm_state::InlineGroups, ch: u32, fence_id: u32) {
     static PEAK: AtomicU32 = AtomicU32::new(0);
     let (own, most) = groups.peaks();
-    let key = (u32::from(most) << 8) | groups.total() as u32;
+    let key = (u32::from(most) << 16) | groups.total() as u32;
     if PEAK.fetch_max(key, Ordering::Relaxed) < key {
         klog::record(
             b"SubRoute",
@@ -423,7 +478,7 @@ pub struct PendingD3dSub {
     pub pre_gp: [u64; paging::DESCRIPTORS],
     /// Entries of `pre_gp` per destination when `subctx` is set: the
     /// context's channel, then the channel of each subcontext table pair.
-    pub routes: [u8; nv_win_core::wddm_state::INLINE_ROUTES],
+    pub routes: [u16; nv_win_core::wddm_state::INLINE_ROUTES],
 }
 
 /// Per-adapter kernel context allocated in NonPagedPool during `DxgkDdiAddDevice`.
@@ -6838,7 +6893,10 @@ unsafe extern "system" fn dxgk_ddi_submit_command_virtual(
     // Decode pre-encoded 64-bit Blackwell GPFIFO entries from nvcuda64.dll's NVDA private data.
     // CRITICAL: use `dma_buffer_umd_private_data_size` (actual UMD payload copied by dxgkrnl),
     // NOT `dma_buffer_private_data_size` (full reusable 0x400 kernel buffer with stale tail bytes!).
-    let mut gp_entries = [0u64; nv_win_core::wddm_state::INLINE_GP_CAPACITY];
+    // Keep only the 32-entry GPU-resident prefix on the stack; inline lists up to
+    // INLINE_GP_CAPACITY (383) stage into NonPagedPool before acquiring state_lock.
+    let mut prefix = [0u64; nv_win_core::wddm_state::GP_PREFIX_CAPACITY];
+    let mut inline_staging = InlineStaging::empty();
     let mut gp_count = 0usize;
     let mut d3d_gp_va = 0u64;
     let mut d3d_gp_count = 0u32;
@@ -6885,11 +6943,17 @@ unsafe extern "system" fn dxgk_ddi_submit_command_virtual(
             // inline GPFIFO entries at off == 0x354 are ONLY used when gp_va (pdata[0x20]) == 0,
             // and bounded by h18 (pdata[0x18]) so stale tail bytes are never read.
             if (off == 0x30 || (off == 0x354 && h20_hdr == 0)) && off + 8 <= pdata.len() {
+                let Some(mut staging) = InlineStaging::alloc() else {
+                    return NtStatus::NO_MEMORY.raw();
+                };
+                let Some(out) = staging.as_mut() else {
+                    return NtStatus::NO_MEMORY.raw();
+                };
                 let Some(n) = decode_inline_list(
                     pdata,
                     off,
                     h18_hdr,
-                    &mut gp_entries,
+                    out,
                     &mut inline_groups,
                     (ch, node_ord, fence_id),
                 ) else {
@@ -6897,6 +6961,9 @@ unsafe extern "system" fn dxgk_ddi_submit_command_virtual(
                 };
                 gp_count = n;
                 inline_subctx = inline_groups.total() != 0;
+                if gp_count != 0 {
+                    inline_staging = staging;
+                }
             }
             if gp_count == 0 && off >= 0x28 {
                 // NVDA private data fields (nvlddmkm.sys 0x140e3c6a0 + 0x140e59173..0x140e595a0):
@@ -6965,11 +7032,8 @@ unsafe extern "system" fn dxgk_ddi_submit_command_virtual(
                         && pdata.len() >= 0x2a
                         && (pdata[0x29] & 0x20) == 0;
                     // The resident path is entered only with gp_count == 0
-                    // (0x140e3c72a..731). Reuse the inline staging space.
-                    let prefix = gp_entries
-                        .first_chunk_mut::<{ nv_win_core::wddm_state::GP_PREFIX_CAPACITY }>()
-                        .unwrap();
-                    match nv_win_core::wddm_state::decode_gp_prefix(pdata, group, prefix) {
+                    // (0x140e3c72a..731).
+                    match nv_win_core::wddm_state::decode_gp_prefix(pdata, group, &mut prefix) {
                         Some(n) => {
                             indexed = group && n != 0;
                             d3d_pre_n = n as u8;
@@ -7045,7 +7109,7 @@ unsafe extern "system" fn dxgk_ddi_submit_command_virtual(
             arg.dma_buffer_size,
             false,
         ) {
-            gp_entries[0] = gp.0;
+            prefix[0] = gp.0;
             gp_count = 1;
         }
     }
@@ -7132,14 +7196,17 @@ unsafe extern "system" fn dxgk_ddi_submit_command_virtual(
                         return NtStatus::INVALID_PARAMETER.raw();
                     }
                 }
-            } else {
-                let n = if d3d_gp_count == 0 && !d3d_has_extra {
-                    gp_count
+            } else if d3d_gp_count == 0 && !d3d_has_extra {
+                slot.pre_n = gp_count as u16;
+                if let Some(entries) = inline_staging.as_slice() {
+                    slot.pre_gp[..gp_count].copy_from_slice(&entries[..gp_count]);
                 } else {
-                    d3d_pre_n as usize
-                };
+                    slot.pre_gp[..gp_count].copy_from_slice(&prefix[..gp_count]);
+                }
+            } else {
+                let n = d3d_pre_n as usize;
                 slot.pre_n = n as u16;
-                slot.pre_gp[..n].copy_from_slice(&gp_entries[..n]);
+                slot.pre_gp[..n].copy_from_slice(&prefix[..n]);
             }
             let sequence = reserve_gp_sequence(&mut ctx.gp_sequences, lane).unwrap();
             slot.kind = scheduler::SUBMIT;

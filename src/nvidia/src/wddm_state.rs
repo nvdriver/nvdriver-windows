@@ -1006,7 +1006,10 @@ impl GpSync {
 }
 
 /// Maximum number of decoded inline entries retained by the current frontend.
-pub const INLINE_GP_CAPACITY: usize = 64;
+/// Matches the Win10/11 private-data bound (`0x354 + 8 * 383 < 0x1000`, stock
+/// admits `8 * total < private_size - 0x590`) and fits `PendingD3dSub.pre_gp`
+/// (`paging::DESCRIPTORS = 384`, issue #171).
+pub const INLINE_GP_CAPACITY: usize = 383;
 
 /// The 0x354 inline list has a declared element count (621.01
 /// 0x140e3cf3b..0x140e3cfc1). Consume that many source positions even
@@ -1102,11 +1105,9 @@ pub fn inline_gp_list(wire: &[u8]) -> InlineList {
 /// stack: which routes have entries, and where each group starts.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct InlineGroups {
-    /// Bit `i`: entry `i` of the decoded list is the first of its route.
-    starts: u64,
-    /// Bit `r`: route `r` has at least one entry.
-    used: u32,
-    total: u8,
+    /// Per-route entry count (`0` = primary channel, `1..32` = subcontext pairs).
+    counts: [u16; INLINE_ROUTES],
+    total: u16,
 }
 
 impl InlineGroups {
@@ -1118,28 +1119,16 @@ impl InlineGroups {
     /// Entries per route, in the order the decoded list holds them.
     /// Not inlined: the submit DDI has no stack to spare for a copy.
     #[inline(never)]
-    pub fn expand(&self, counts: &mut [u8; INLINE_ROUTES]) {
-        counts.fill(0);
-        let (mut used, mut starts) = (self.used, self.starts);
-        while used != 0 {
-            let route = used.trailing_zeros() as usize;
-            used &= used - 1;
-            let begin = starts.trailing_zeros();
-            starts &= starts.wrapping_sub(1);
-            let end = if starts == 0 {
-                u32::from(self.total)
-            } else {
-                starts.trailing_zeros()
-            };
-            counts[route] = end.saturating_sub(begin) as u8;
-        }
+    pub fn expand(&self, counts: &mut [u16; INLINE_ROUTES]) {
+        *counts = self.counts;
     }
 
     /// Entries for the context's own channel, and the most for one pair.
-    pub fn peaks(&self) -> (u8, u8) {
-        let mut counts = [0; INLINE_ROUTES];
-        self.expand(&mut counts);
-        (counts[0], counts[1..].iter().copied().max().unwrap_or(0))
+    pub fn peaks(&self) -> (u16, u16) {
+        (
+            self.counts[0],
+            self.counts[1..].iter().copied().max().unwrap_or(0),
+        )
     }
 }
 
@@ -1164,7 +1153,7 @@ pub fn decode_inline_routes(
     let pairs = word(0x178)? as usize;
     let mut groups = InlineGroups::default();
     let mut n = 0usize;
-    for route in 0..=pairs {
+    for (route, slot) in groups.counts[..=pairs].iter_mut().enumerate() {
         let (count, offset) = if route == 0 {
             (word(0x18)?, 0)
         } else {
@@ -1172,19 +1161,18 @@ pub fn decode_inline_routes(
         };
         let from = 0x354 + offset as usize;
         let bytes = wire.get(from..from + 8 * count as usize)?;
+        let mut route_n = 0u16;
         for entry in bytes.as_chunks::<8>().0 {
             let value = u64::from_le_bytes(*entry);
             if value != 0 {
                 *out.get_mut(n)? = value;
-                if groups.used & (1 << route) == 0 {
-                    groups.used |= 1 << route;
-                    groups.starts |= 1 << n;
-                }
+                route_n += 1;
                 n += 1;
             }
         }
+        *slot = route_n;
     }
-    groups.total = n as u8;
+    groups.total = n as u16;
     Some(groups)
 }
 
@@ -3746,12 +3734,12 @@ mod tests {
 
     /// Private data with `primary` entries and one pair per element of
     /// `subs`; entry values are `0x100 * (route + 1) + index`.
-    fn routed_wire(primary: u32, subs: &[u32]) -> ([u8; 0x800], usize) {
-        let mut wire = [0u8; 0x800];
+    fn routed_wire(primary: u32, subs: &[u32]) -> ([u8; 0x1000], usize) {
+        let mut wire = [0u8; 0x1000];
         wire[0x18..0x1c].copy_from_slice(&primary.to_le_bytes());
         wire[0x178..0x17c].copy_from_slice(&(subs.len() as u32).to_le_bytes());
         let mut at = 0u32;
-        let put = |wire: &mut [u8; 0x800], route: u64, count: u32, at: &mut u32| {
+        let put = |wire: &mut [u8; 0x1000], route: u64, count: u32, at: &mut u32| {
             for i in 0..count {
                 let o = 0x354 + (*at + 8 * i) as usize;
                 wire[o..o + 8].copy_from_slice(&(0x100 * (route + 1) + u64::from(i)).to_le_bytes());
@@ -3841,16 +3829,27 @@ mod tests {
 
     #[test]
     fn inline_list_beyond_the_staging_space_is_not_truncated() {
-        // 31 pairs fill every route; the largest list this frontend stages.
-        let (wire, len) = routed_wire(2, &[2; 31]);
+        // 31 pairs fill every route: 11 + 31 * 12 = 383 hits INLINE_GP_CAPACITY.
+        let (wire, len) = routed_wire(11, &[12; 31]);
         let mut out = [0; INLINE_GP_CAPACITY];
-        let mut counts = [0; INLINE_ROUTES];
-        assert_eq!(inline_gp_list(&wire[..len]), InlineList::Routed(64));
+        let mut counts = [0u16; INLINE_ROUTES];
+        assert_eq!(inline_gp_list(&wire[..len]), InlineList::Routed(383));
         let groups = decode_inline_routes(&wire[..len], &mut out).unwrap();
-        assert_eq!(groups.total(), 64);
+        assert_eq!(groups.total(), 383);
         groups.expand(&mut counts);
-        assert_eq!(counts, [2; INLINE_ROUTES]);
-        assert_eq!(out[62..], [0x2000, 0x2001]);
+        assert_eq!(counts[0], 11);
+        assert_eq!(counts[1..], [12; 31]);
+        assert_eq!(out[381..], [0x200a, 0x200b]);
+        // Single subcontext exceeding u8::MAX (300 > 255) preserves exact u16 count.
+        let (wire, len) = routed_wire(1, &[300]);
+        assert_eq!(inline_gp_list(&wire[..len]), InlineList::Routed(301));
+        let groups = decode_inline_routes(&wire[..len], &mut out).unwrap();
+        groups.expand(&mut counts);
+        assert_eq!((groups.total(), groups.peaks()), (301, (1, 300)));
+        assert_eq!((counts[0], counts[1]), (1, 300));
+        // Previously rejected 65-entry list is now admitted.
+        let (wire, len) = routed_wire(3, &[2; 31]);
+        assert_eq!(inline_gp_list(&wire[..len]), InlineList::Routed(65));
         // Only subcontexts 4 and 30 have entries; the channel has none.
         let mut sparse = [0u32; 31];
         sparse[4] = 3;
@@ -3861,9 +3860,9 @@ mod tests {
         assert_eq!((groups.total(), groups.peaks()), (4, (0, 3)));
         assert_eq!((counts[5], counts[31]), (3, 1));
         assert_eq!(counts.iter().map(|&n| u32::from(n)).sum::<u32>(), 4);
-        // One entry more is reported, never cut down to the primary count.
-        let (wire, len) = routed_wire(3, &[2; 31]);
-        assert_eq!(inline_gp_list(&wire[..len]), InlineList::Oversize(65));
+        // One entry more than INLINE_GP_CAPACITY is reported, never cut down to primary.
+        let (wire, len) = routed_wire(12, &[12; 31]);
+        assert_eq!(inline_gp_list(&wire[..len]), InlineList::Oversize(384));
         assert_eq!(decode_inline_routes(&wire[..len], &mut out), None);
         // A plain list has no routes.
         let mut one = [0u8; 0x35c];
@@ -3892,7 +3891,7 @@ mod tests {
             entry.copy_from_slice(&(i as u64 + 1).to_le_bytes());
         }
         let mut out = [0; INLINE_GP_CAPACITY];
-        for count in [32, 33, 64] {
+        for count in [32, 33, 64, 65, 383] {
             assert_eq!(
                 decode_inline_gp(&src, Some(count), &mut out),
                 count as usize

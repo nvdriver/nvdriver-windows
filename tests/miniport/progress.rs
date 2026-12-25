@@ -242,11 +242,11 @@ fn routed_inline_list_waits_for_a_busy_sibling() {
             sib.sem_cpu_va.store(sem, Ordering::Release);
         }
     }
-    let check = |hw: &HwExecManager, routes: Option<&[u8; INLINE_ROUTES]>, entries: usize| unsafe {
+    let check = |hw: &HwExecManager, routes: Option<&[u16; INLINE_ROUTES]>, entries: usize| unsafe {
         hw.group_readiness(0, fence, 0, entries, false, &[], routes)
     };
     // One entry for the channel and nine for subcontext 0.
-    let mut long = [0u8; INLINE_ROUTES];
+    let mut long = [0u16; INLINE_ROUTES];
     long[0] = 1;
     long[1] = 9;
     assert_eq!(check(hw, Some(&long), 10), Readiness::Ready);
@@ -265,7 +265,7 @@ fn routed_inline_list_waits_for_a_busy_sibling() {
     // Without the routes the same list is seen as the channel's alone.
     assert_eq!(check(hw, None, 10), Readiness::Ready);
     // A list that does not write to the busy subcontext is not held back.
-    let mut other = [0u8; INLINE_ROUTES];
+    let mut other = [0u16; INLINE_ROUTES];
     other[0] = 1;
     other[2] = 3;
     assert_eq!(check(hw, Some(&other), 4), Readiness::Ready);
@@ -288,7 +288,7 @@ fn routed_inline_list_waits_for_a_busy_sibling() {
 
     // A subcontext whose channel was never constructed cannot take work:
     // the submission is refused whole, before any entry is published.
-    let mut absent = [0u8; INLINE_ROUTES];
+    let mut absent = [0u16; INLINE_ROUTES];
     absent[0] = 1;
     absent[6] = 1;
     assert_eq!(check(hw, Some(&absent), 2), Readiness::Rejected);
