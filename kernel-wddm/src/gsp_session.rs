@@ -218,6 +218,62 @@ enum Msg620 {
     GmcApi(GmcApiHeader, usize),
 }
 
+/// What the session keeps from an event.
+enum Kept {
+    Nothing,
+    Lockdown(bool),
+    Recovery(u32, bool),
+}
+
+/// Records an event the way the 621.47 dispatcher (1401b1e70) treats it,
+/// in whatever receive consumed it: a reply wait or the drain. Stock
+/// dispatches from both; the Xid text of OS_ERROR_LOG used to be recorded
+/// by the drain only, so one that arrived during a reply wait was lost.
+///
+/// TRIGGER_BUGCHECK and FECS_ERROR are recorded and not acted on: what
+/// stock's handlers (1400e84e0, work item 1401b3660) do was not read.
+#[inline(never)]
+fn note_event(rpc: &RpcHeader, payload: &[u8]) -> Kept {
+    use nv_win_core::gpu::gsp_event::{decode_620, Event620};
+    let function = u64::from(rpc.function);
+    match decode_620(rpc.function, payload) {
+        Event620::OsErrorLog {
+            exception,
+            previous,
+            words,
+            text,
+        } => {
+            klog::record(
+                b"GspXid",
+                u64::from(exception),
+                u64::from(words[0]),
+                u64::from(words[1]),
+                u64::from(previous),
+            );
+            klog::record_str(b"GspErr", text);
+            Kept::Nothing
+        }
+        Event620::Lockdown { engaging } => {
+            klog::record(b"GspLock", u64::from(engaging), u64::from(rpc.sequence), 0, 0);
+            Kept::Lockdown(engaging)
+        }
+        Event620::RecoveryAction { kind, value } => Kept::Recovery(kind, value),
+        Event620::TriggerBugcheck { code } => {
+            klog::record(b"GspBugCk", u64::from(code), u64::from(rpc.sequence), 0, 0);
+            Kept::Nothing
+        }
+        Event620::FecsError { gr, kind } => {
+            klog::record(b"GspFecs", u64::from(gr), u64::from(kind), 0, 0);
+            Kept::Nothing
+        }
+        Event620::Truncated => {
+            klog::record(b"GspEvShort", function, payload.len() as u64, 0, 0);
+            Kept::Nothing
+        }
+        Event620::Other => Kept::Nothing,
+    }
+}
+
 /// Evidence about the candidate handle on our delegated transport.
 /// 621.01 0x1402fd728 and 0x1402fd7be can report a payload field even
 /// after a transport failure. Only a correlated reply proves refusal.
@@ -254,6 +310,10 @@ pub struct GspRuntimeSession {
     /// ECC acknowledgements not yet published: the command ring was full
     /// when the event arrived. Sent, without a wait, from the next receive.
     pub ecc_acks_owed: u8,
+    /// What RECOVERY_ACTION events have asked for since GSP-RM started.
+    pub recovery: nv_win_core::gpu::gsp_event::RecoveryFlags,
+    /// The last GSP_LOCKDOWN_NOTICE (621.47 keeps the same byte).
+    pub lockdown: bool,
     pub log_cursor: LibosLogCursor,
     pub cc_state: ConfidentialComputeState,
     pub static_info: GspStaticConfigInfo,
@@ -624,6 +684,21 @@ impl GspRuntimeSession {
                         }
                         Ok(None) => {}
                     }
+                    let kept = note_event(&rpc, &body[RPC_HEADER_BYTES..RPC_HEADER_BYTES + plen]);
+                    match kept {
+                        Kept::Lockdown(on) => self.lockdown = on,
+                        Kept::Recovery(kind, value) => {
+                            let known = self.recovery.apply(kind, value);
+                            klog::record(
+                                b"GspRecov",
+                                u64::from(kind),
+                                u64::from(value),
+                                u64::from(self.recovery.action()),
+                                u64::from(known),
+                            );
+                        }
+                        Kept::Nothing => {}
+                    }
                     match nv_win_core::gpu::gsp_rpc::event_action(rpc.function) {
                         EventAction::None => Msg620::Rpc(rpc, plen),
                         EventAction::Fatal => {
@@ -925,6 +1000,8 @@ impl GspRuntimeSession {
         // The next start boots GSP-RM again and begins a new count.
         self.health = nv_win_core::gpu::gsp_rpc::SessionHealth::new();
         self.ecc_acks_owed = 0;
+        self.recovery = nv_win_core::gpu::gsp_event::RecoveryFlags::new();
+        self.lockdown = false;
         if halted {
             fsp::program_sysmem_flush(bar0, 0);
             self.fsp_sent = false;
@@ -1147,6 +1224,8 @@ impl GspRuntimeSession {
         self.release_dma();
         self.health = nv_win_core::gpu::gsp_rpc::SessionHealth::new();
         self.ecc_acks_owed = 0;
+        self.recovery = nv_win_core::gpu::gsp_event::RecoveryFlags::new();
+        self.lockdown = false;
         self.gone
             .store(false, core::sync::atomic::Ordering::Release);
 
@@ -2522,12 +2601,6 @@ impl GspRuntimeSession {
                                 off += 16;
                             }
                         }
-                    }
-                    if rpc.function == event::OS_ERROR_LOG
-                        && plen > 0x10
-                        && pstart + plen <= self.scratch.len()
-                    {
-                        klog::record_str(b"GspErr", &self.scratch[pstart + 0x10..pstart + plen]);
                     }
                 }
                 Ok(Some(Msg620::GmcApi(hdr, plen))) => {

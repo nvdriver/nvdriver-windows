@@ -4019,3 +4019,32 @@ fn shutdown_unload_gives_up_after_its_bound_and_keeps_the_dma() {
     assert!(!s.ready && s.shm_dma.is_some());
     assert_eq!(sent_unload(&mut f, 0).1, 8);
 }
+
+// RECOVERY_ACTION and GSP_LOCKDOWN_NOTICE are kept by whichever receive
+// consumed them, and a restart of GSP-RM begins with none.
+#[test]
+fn recovery_and_lockdown_events_are_kept_until_the_next_start() {
+    let mut f = Fixture::new();
+    // The payload starts with the dwords 4 and 3: type 4 (bus reset)
+    // with a true flag, and a non-zero lockdown byte.
+    f.inject_legacy_event(0, event::RECOVERY_ACTION, 0);
+    f.inject_legacy_event(1, event::GSP_LOCKDOWN_NOTICE, 0);
+    f.inject_legacy_event(2, event::TRIGGER_BUGCHECK, 0);
+    f.bar.write32(NV_PGSP_QUEUE_TAIL_0, 3);
+    for id in [
+        event::RECOVERY_ACTION,
+        event::GSP_LOCKDOWN_NOTICE,
+        event::TRIGGER_BUGCHECK,
+    ] {
+        assert!(matches!(f.receive(), Ok(Some(Msg620::Rpc(h, _))) if h.function == id));
+    }
+    let s = unsafe { &mut *f.session };
+    assert!(s.recovery.bus_reset && s.lockdown);
+    assert_eq!(s.recovery.action(), 6);
+    // Neither is a fatal state: requests are still sent.
+    assert!(!s.health.fatal());
+    s.ready = true;
+    unsafe { s.stop_live(&mut f.bar) };
+    assert_eq!(s.recovery.action(), 0);
+    assert!(!s.lockdown);
+}

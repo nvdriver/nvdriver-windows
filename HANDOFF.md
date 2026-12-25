@@ -4,6 +4,19 @@ Running engineering log for `nvdriver-windows` (latest status at the top). Updat
 
 ---
 
+## 2026-12-25 · GSP-RM events are handled in the receive that consumed them (20.0.16.2615, offline only)
+
+Issues #261, #259. Branch `fix/gsp-events-and-rc-notifier`, stacked on `fix/shutdown-unload-and-fatal-wait` (PR #281). Nothing here has run on Windows or on a card.
+
+- READ (stock 621.47, static, dispatcher 1401b1e70): every event is dispatched from whatever drained the queue, a reply wait or the interrupt-side drain. OS_ERROR_LOG (1006h) goes to the Xid logger with the text at payload +10h; GSP_LOCKDOWN_NOTICE (101Ch) stores payload byte 0; RECOVERY_ACTION (1022h) switches on a type 0 to 4; TRIGGER_BUGCHECK (1023h) and FECS_ERROR (1021h) call handlers that were not read.
+- READ in this tree: only the event drain recorded the OS_ERROR_LOG text, so an Xid line that arrived while a request waited for its reply was consumed and lost; lockdown, recovery, bugcheck and FECS events were recorded only as a generic `GspEvt` and only from the drain.
+- New: `recv_msg_620` records these events itself, so the reply waits and the drain behave the same. The session keeps the lockdown byte and the recovery flags until GSP-RM is stopped or started again. TRIGGER_BUGCHECK and FECS_ERROR are recorded and not acted on.
+- INFERRED: the meaning of the five RECOVERY_ACTION types (refresh, drain P2P, OS reboot, system reboot, bus reset) is taken from the Linux driver's R620-line layout; stock 621.47 was read only as far as "type 0 to 4, five handlers". Nothing consumes the flags yet (#208 would).
+- #259, no change: every channel this driver creates carries the "no error notifier" internal flag (as stock's own channel creation does, 1402b63cd), no notifier memory is described to GSP-RM, and the stock capture shows no user-mode client allocating a channel or an event object through the RM escape. There is no notifier a client could read, so none is written.
+- klog kinds: `GspXid` (exception, two words, previous), `GspErr` (text, now from every receive), `GspLock`, `GspRecov` (type, value, resulting action, known), `GspBugCk`, `GspFecs`, `GspEvShort`.
+- [V] offline on Linux: fmt, clippy `-D warnings`, workspace tests, miniport tests (counts in the PR).
+- The hardware run must show: a forced hang still recovers and its Xid text appears as `GspErr` once (not twice, not zero); no `GspEvShort`; `GspLock` / `GspRecov` / `GspBugCk` counts in normal operation and across a forced hang (expected 0, not known).
+
 ## 2026-12-25 · GSP-RM unload at shutdown; a fatal firmware state ends waits (20.0.16.2601, offline only)
 
 Issues #196, #217, #220, #239, #242, #249. Branch `fix/shutdown-unload-and-fatal-wait`. Nothing here has run on Windows or on a card: the Windows build, the stack and PE gates, the restart series and the forced-hang gate are still to do.
