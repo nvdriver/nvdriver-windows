@@ -4,6 +4,15 @@ Running engineering log for `nvdriver-windows` (latest status at the top). Updat
 
 ---
 
+## 2026-12-24 · 736 · 2562 measured, restart trials, rebase onto #184 (trial build 20.0.16.2563, pre-flight)
+
+Issues #153, #196. Branch `perf/hw-queues`, rebased onto `origin/main` `eab3c93` (#184; no conflicts). 2562 = `a15c839` before the rebase (`C:\Temp\pkg_2562`, signed `.sys` SHA-256 `37C1BFDE...`). Disposable VFIO Windows VM.
+
+- 2563 (pre-flight) is 2562 plus #184 and #188 from main, nothing else: the GPU cache attribute of a system-memory page comes from its allocation (2562: every such page cached unless `Trial\Exp` mask 8), and `Placement::of` sets masks 40h. `validate_all` 6/6 (`C:\Temp\agentwork\a5p2c\validate_2563.log`).
+- Plan: 2562 against 2563 in alternating boots (A1 2562, B1 2563, A2 2562, B2 2563), since a hot install locks the desktop and the attribute is fixed when an allocation is created. Each boot: Cyberpunk, Steel Nomad, Speed Way DX12, Wukong once, then `cbprobe`, `cbts`, `tlbprobe`, `upprobe` twice; request / kept counters and fault records per arm. Every install is a guarded trial; last good is 2562 (set after the restart trials below).
+
+---
+
 ## 2026-12-24 · 736 · Shared group: release path verified on 2561, three-arm benchmarks, the layout becomes the default (trial build 20.0.16.2562, pre-flight)
 
 Issue #153. Branch `perf/hw-queues`. 2561 = `fc6fed3` (`C:\Temp\pkg_2561`, signed `.sys` SHA-256 `E44A044B...`). 2552 stays last good. Disposable VFIO Windows VM. Clock note: after every boot this VM's clock runs 3 h ahead until a correction about 75 minutes later (System log, Kernel-General id 1); the step back stopped the power sampler of the benchmark script, so one run of the series hung in its wait. Stamps in `C:\Temp\agentwork\a5p2b` before 13:01 are 3 h ahead.
