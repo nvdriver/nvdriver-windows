@@ -2985,21 +2985,20 @@ unsafe fn map_intr_vectors(gsp: &mut GspRuntimeSession, bar: &mut MappedBar0, st
         None
     };
     unsafe { ExFreePoolWithTag(raw, NVWIN_POOL_TAG) };
-    // `IntrTable`: status, whether the table was usable, then the node masks
-    // of vectors 0..7 and 8..15, one byte each.
+    // klog prints 32 bits per field. Keep the whole mask, including node 8.
+    // Always report vector zero so a failed read also leaves a record.
     let masks = nodes.unwrap_or_default();
-    let pack = |half: &[u32]| {
-        half.iter()
-            .rev()
-            .fold(0u64, |word, &mask| word << 8 | u64::from(mask as u8))
-    };
-    klog::record(
-        b"IntrTable",
-        u64::from(status.0),
-        u64::from(nodes.is_some()),
-        pack(&masks[..8]),
-        pack(&masks[8..]),
-    );
+    for (vector, &mask) in masks.iter().enumerate() {
+        if vector == 0 || mask != 0 {
+            klog::record(
+                b"IntrTable",
+                u64::from(status.0),
+                u64::from(nodes.is_some()),
+                vector as u64,
+                u64::from(mask),
+            );
+        }
+    }
     state.map_vectors(&masks);
 }
 

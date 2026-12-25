@@ -282,6 +282,8 @@ impl State {
     /// The nodes in `nodes` have hardware queues from here on, the others
     /// have none. Refused as a whole when one of them has no enabled vector:
     /// Dxgkrnl would wait for a notification that cannot come.
+    /// Before opting in, verify job completion actually raises the vector on
+    /// this GPU. The table alone cannot rule out a silent engine.
     #[cfg_attr(
         not(test),
         expect(dead_code, reason = "no node has hardware queues yet (issue #153)")

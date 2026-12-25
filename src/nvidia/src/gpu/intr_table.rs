@@ -147,4 +147,16 @@ mod tests {
         let full = reply(&[(84, 0); ENTRIES]);
         assert_eq!(decode(&full, engine_of).unwrap()[0], 1 << 0 | 1 << 3);
     }
+
+    #[test]
+    fn vectors_skip_graphics_partners_and_include_copy_aliases() {
+        // GR0 reserves CE0 and CE1. The ordinary copy nodes use CE2 and CE3.
+        let inventory = crate::rmapi::tests::copy_inventory(&[1, 9, 10, 11, 12], [9, 10]);
+        let table = reply(&[(84, 0), (15, 1), (16, 2), (17, 3), (18, 15)]);
+        let mut want = [0; VECTORS];
+        want[0] = 1 << 0 | 1 << 3 | 1 << 4;
+        want[3] = 1 << 1 | 1 << 5;
+        want[15] = 1 << 2 | 1 << 6 | 1 << 7 | 1 << 8;
+        assert_eq!(vector_nodes(&table, &inventory), Some(want));
+    }
 }
