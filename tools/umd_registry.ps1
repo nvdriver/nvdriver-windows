@@ -250,8 +250,9 @@ function Get-NvInfDriverVersion {
 # A device is compared by published INF name when both sides are known, else by driver
 # version, else it is Unknown. Devices carry InfName and DriverVersion (either may be empty).
 #   Matched     every bound device is on the new package
-#   Partial     some are, some are on another package
-#   Mismatched  none is on the new package (at least one is known to be on another)
+#   Partial     some are and some are not, or one is on another package while another
+#               could not be compared (it may be on the new one)
+#   Mismatched  every bound device is known to be on another package
 #   Unknown     nothing could be compared
 function Test-NvDriverPackageBinding {
     [CmdletBinding()]
@@ -274,7 +275,8 @@ function Test-NvDriverPackageBinding {
         }
     }
     $outcome = if ($other.Count -gt 0 -and $matched.Count -gt 0) { 'Partial' }
-        elseif ($other.Count -gt 0) { 'Mismatched' }
+        elseif ($other.Count -gt 0 -and $unknown.Count -eq 0) { 'Mismatched' }
+        elseif ($other.Count -gt 0) { 'Partial' }
         elseif ($matched.Count -gt 0 -and $unknown.Count -eq 0) { 'Matched' }
         elseif ($matched.Count -gt 0) { 'Partial' }
         else { 'Unknown' }

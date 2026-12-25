@@ -186,15 +186,19 @@ if (-not (Test-Path -LiteralPath $UmdRegistry)) {
 # and that then binds nothing can be told apart from one that was there before.
 function Get-NvStagedPackages {
     $out = pnputil /enum-drivers | Out-String
+    if ($LASTEXITCODE -ne 0) { return $null }
     $names = @()
     foreach ($blk in ($out -split "(?m)^\s*\r?\n")) {
         if ($blk -match "nvdriver_wddm\.inf" -and $blk -match "(?i)\b(oem\d+\.inf)\b") {
             $names += $Matches[1].ToLowerInvariant()
         }
     }
-    return $names
+    return ,$names
 }
-$stagedBefore = @(Get-NvStagedPackages)
+# $null when the listing failed: what was staged before is then unknown and nothing is removed.
+$stagedBefore = Get-NvStagedPackages
+$stagedBeforeKnown = ($null -ne $stagedBefore)
+$stagedBefore = @($stagedBefore | Where-Object { $_ })
 $packageVersion = Get-NvInfDriverVersion -InfText (Get-Content -Raw -LiteralPath $InfPath)
 
 Write-Host "==> Installing $InfPath via pnputil..." -ForegroundColor Cyan
@@ -211,6 +215,7 @@ $publishedInf = Get-NvPublishedInfName -PnpUtilOutput $pnpOut
 # /force here) when a device is bound to the package, so a bound package is never removed.
 function Remove-NvUnboundPackage {
     if (-not $publishedInf) { return "The package was left staged in the DriverStore (its published name is not known)." }
+    if (-not $stagedBeforeKnown) { return "Package $publishedInf was left staged in the DriverStore (the packages present before this run could not be listed, so it is not known whether this run added it)." }
     if ($stagedBefore -contains $publishedInf) { return "Package $publishedInf was in the DriverStore before this run and was left there." }
     pnputil /delete-driver $publishedInf | Out-Null
     if ($LASTEXITCODE -eq 0) { return "Package $publishedInf, which this run staged, was removed from the DriverStore." }

@@ -163,4 +163,11 @@ $r = Test-NvDriverPackageBinding -BoundDevices @($new, $blank) -PublishedInf 'oe
 Assert-Eq $r.Outcome 'Partial' 'binding-partial-unknown'
 Assert-Eq $r.OtherDevices.Count 0 'binding-partial-unknown-other'
 
-Write-Host 'PASS install_driver bind/start decision, retry and package-binding tests (17 cases)'
+# 18. One GPU on another package and one unreadable: the unreadable one may be on the new
+# package, so this is Partial (a warning), not Mismatched (a failure).
+$r = Test-NvDriverPackageBinding -BoundDevices @($old, $blank) -PublishedInf 'oem12.inf' -PackageVersion '20.0.16.2595'
+Assert-Eq $r.Outcome 'Partial' 'binding-other-plus-unknown'
+Assert-Eq $r.OtherDevices.Count 1 'binding-other-plus-unknown-other'
+Assert-Eq $r.UnknownDevices.Count 1 'binding-other-plus-unknown-unknown'
+
+Write-Host 'PASS install_driver bind/start decision, retry and package-binding tests (18 cases)'
