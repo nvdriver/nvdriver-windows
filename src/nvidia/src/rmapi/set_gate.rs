@@ -69,6 +69,23 @@ impl PowerRange {
     }
 }
 
+/// The limit in force that a reply of [`POWER_POLICY_TABLE`] reports, when the reply holds a
+/// plausible range. Read before any set of a firmware session it is the default.
+pub fn power_limit_in_table(reply: &[u8]) -> Option<u32> {
+    PowerRange::from_table(reply)?;
+    let bytes = reply.get(TABLE_CURRENT..TABLE_CURRENT + 4)?;
+    Some(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
+}
+
+/// The request `nvidia-smi -pl` sends for `mw` milliwatts.
+pub fn power_limit_request(mw: u32) -> [u8; POWER_LIMIT_SET_SIZE] {
+    let mut out = [0u8; POWER_LIMIT_SET_SIZE];
+    out[0] = POLICY_INDEX;
+    out[1] = POLICY_INPUT;
+    out[4..8].copy_from_slice(&mw.to_le_bytes());
+    out
+}
+
 /// Host check of a power limit set, before it is forwarded to the firmware.
 ///
 /// - `0x1F` for a value outside `range`, as stock's handler answers. A value above the maximum
@@ -106,6 +123,24 @@ mod tests {
         min_mw: 400_000,
         max_mw: 600_000,
     });
+
+    #[test]
+    fn table_reports_the_limit_in_force_and_the_request_carries_it() {
+        let mut table = [0u8; POWER_POLICY_TABLE_SIZE];
+        assert_eq!(power_limit_in_table(&table), None);
+        table[TABLE_MIN..TABLE_MIN + 4].copy_from_slice(&400_000u32.to_le_bytes());
+        table[TABLE_CURRENT..TABLE_CURRENT + 4].copy_from_slice(&575_000u32.to_le_bytes());
+        table[TABLE_MAX..TABLE_MAX + 4].copy_from_slice(&600_000u32.to_le_bytes());
+        assert_eq!(power_limit_in_table(&table), Some(575_000));
+        assert_eq!(power_limit_in_table(&table[..TABLE_MAX + 3]), None);
+        // The request for it is the one stock's tool sends, and it passes the range check.
+        let request = power_limit_request(575_000);
+        assert_eq!(request, [1, 0xfe, 0, 0, 0x18, 0xc6, 0x08, 0, 0, 0, 0, 0]);
+        assert_eq!(check_power_limit(&request, RANGE), Ok(()));
+        // A table whose current value is outside its own range reports nothing.
+        table[TABLE_CURRENT..TABLE_CURRENT + 4].copy_from_slice(&700_000u32.to_le_bytes());
+        assert_eq!(power_limit_in_table(&table), None);
+    }
 
     #[test]
     fn set_families_are_gated_and_queries_are_not() {

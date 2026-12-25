@@ -9,6 +9,8 @@ mod allocation;
 mod clock;
 #[path = "dxgk/intr.rs"]
 pub(crate) mod intr;
+#[path = "dxgk/oc.rs"]
+pub(crate) mod oc;
 #[path = "dxgk/page_table.rs"]
 mod page_table;
 #[path = "dxgk/paging_sync.rs"]
@@ -527,6 +529,8 @@ pub struct WddmAdapterContext {
     pub d3d_q: [PendingD3dSub; scheduler::DISPATCH_SLOTS],
     pub d3d_q_head: AtomicU32,
     pub d3d_q_tail: AtomicU32,
+    /// Safety watchdog: what other threads read of it. Zero-valid.
+    pub(crate) oc: oc::Shared,
     pub gsp_session: *mut GspRuntimeSession,
     pub hw_exec: *mut HwExecManager,
     poller: poller::Worker,
@@ -2546,6 +2550,13 @@ unsafe extern "system" fn dxgk_ddi_start_device(
         0,
         0,
     );
+    // Test of the safety watchdog; absent on an installed system.
+    oc::configure(
+        unsafe { driver_settings::trial_dword("OcBackOffC") },
+        unsafe { driver_settings::trial_dword("OcStopC") },
+        unsafe { driver_settings::trial_dword("OcForce") },
+    );
+    unsafe { (*ptr).oc.reset() };
     // Completion by interrupt (issue #153); absent on an installed system.
     let intr_mode = unsafe { driver_settings::trial_dword("IntrCompletion") }.unwrap_or(0);
     intr::MODE.store(intr_mode, Ordering::Relaxed);
@@ -5074,6 +5085,8 @@ unsafe extern "system" fn hw_completion_poller(start_ctx: Pvoid) {
     let mut timed_out = false;
     #[cfg(not(test))]
     let mut high_priority = false;
+    // Safety watchdog of settings away from their default; idle otherwise.
+    let mut watchdog = oc::Runtime::new();
     while !unsafe { (*ptr).poller.stopping() } {
         // The creator finishes output initialization before publication.
         if !unsafe { (*ptr).access.bound() } {
@@ -5123,6 +5136,7 @@ unsafe extern "system" fn hw_completion_poller(start_ctx: Pvoid) {
         let ctx = unsafe { &mut *ptr };
         let mut any_pending = fences_pending;
         any_pending |= unsafe { service_deferred_submissions_ex(ctx, run_retire) };
+        unsafe { watchdog.poll(ctx, cur_us) };
         // Low-latency bounded spin (up to 50 us) when work is in flight or recently active
         // (20 ms burst window) so D3D12 multi-pass frames never hit 15.6 ms timer-tick stalls;
         // yield cleanly via KeDelayExecutionThread when genuinely idle.
@@ -5153,7 +5167,14 @@ unsafe extern "system" fn hw_completion_poller(start_ctx: Pvoid) {
             }
             // The timeout bounds a lost edge and runs the hang watch; the
             // system timer may round it up to a clock tick.
-            let timeout = if recently_active { 20_000 } else { 200_000 };
+            // A running watchdog samples every 100 ms.
+            let timeout = if recently_active {
+                20_000
+            } else if watchdog.active() {
+                100_000
+            } else {
+                200_000
+            };
             if recently_active {
                 // Experiment: a set event makes the wait below return at once.
                 let _ = unsafe { state.poll_window() };
@@ -5179,6 +5200,7 @@ unsafe extern "system" fn hw_completion_poller(start_ctx: Pvoid) {
             unsafe { KeDelayExecutionThread(0, 0, &interval) };
         }
     }
+    unsafe { watchdog.release() };
     unsafe { PsTerminateSystemThread(0) };
 }
 
@@ -7721,7 +7743,12 @@ unsafe fn service_deferred_submissions_ex(
                     let inline = &item.pre_gp[..item.pre_n as usize];
                     let need_channel =
                         nv_win_core::wddm_state::needs_channel(item.gp_count, inline.len(), counts);
-                    let selected = if need_channel && !withdrawn {
+                    // Safety watchdog, stop load step 1: client work is refused. It takes
+                    // the path of work whose channel is gone below: reported as faulted, in
+                    // order, and its context takes no more. Paging work is never refused.
+                    let refused = need_channel && !withdrawn && !paging_work && ctx.oc.blocked();
+                    let quiet = refused && ctx.oc.count_refused() > 16;
+                    let selected = if need_channel && !withdrawn && !refused {
                         hw.find_channel(item.ch)
                     } else {
                         None
@@ -7911,13 +7938,19 @@ unsafe fn service_deferred_submissions_ex(
                             }
                         }
                     } else {
-                        klog::record(
-                            b"D3dNoCh",
-                            u64::from(item.node_ord),
-                            u64::from(item.fence_id),
-                            u64::from(item.ch),
-                            u64::from(item.sequence),
-                        );
+                        if !quiet {
+                            klog::record(
+                                if refused {
+                                    &b"OcRefuse"[..]
+                                } else {
+                                    &b"D3dNoCh"[..]
+                                },
+                                u64::from(item.node_ord),
+                                u64::from(item.fence_id),
+                                u64::from(item.ch),
+                                u64::from(item.sequence),
+                            );
+                        }
                         // Stock tests the context in the submit DDI and refuses
                         // there (140e6239a), and its dispatch runs inside the
                         // DDI, which returns the failure for a missing channel

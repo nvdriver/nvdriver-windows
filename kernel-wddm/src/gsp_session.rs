@@ -199,6 +199,37 @@ impl PageWait for SlotTimer {
     }
 }
 
+/// Where the temperatures of a firmware session come from.
+#[derive(Clone, Copy)]
+pub enum ThermalSource {
+    /// Not decided yet.
+    Unprobed,
+    Channels(nv_win_core::gpu::thermal_channels::ThermalChannelMap),
+    /// The single read only.
+    Single,
+}
+
+impl ThermalSource {
+    /// The firmware this driver starts on the supported cards is the 620 one.
+    const LAYOUT: nv_win_core::gpu::thermal_channels::ChannelLayout =
+        nv_win_core::gpu::thermal_channels::ChannelLayout::R620;
+    /// Size of the buffer [`GspRuntimeSession::poll_thermal`] needs.
+    pub const BUFFER: usize = Self::LAYOUT.buffer_size();
+}
+
+/// One poll of the temperatures.
+#[derive(Clone, Copy, Default)]
+pub struct ThermalSample {
+    pub reading: nv_win_core::gpu::thermal_channels::ThermalReading,
+    /// [`Self::CHANNELS`], [`Self::SINGLE`] or 0 when nothing could be read.
+    pub source: u8,
+}
+
+impl ThermalSample {
+    pub const CHANNELS: u8 = 1;
+    pub const SINGLE: u8 = 2;
+}
+
 /// Volatile zero-fill (avoids SIMD/CRT memset).
 #[inline(never)]
 fn zero_bytes(buf: &mut [u8]) {
@@ -259,6 +290,14 @@ pub struct GspRuntimeSession {
     pub internal_subdevice: u32,
     /// Power limit range the firmware reported, once a query of the policy table succeeded.
     power_range: Option<nv_win_core::rmapi::set_gate::PowerRange>,
+    /// The power limit in force at the first read of the policy table of this firmware
+    /// session. That read precedes every set this driver forwards, so it is the default.
+    power_default_mw: Option<u32>,
+    /// A power limit set passed the range check since the last restore.
+    power_set_seen: bool,
+    /// Where the temperatures of this firmware session come from.
+    thermal: ThermalSource,
+    thermal_misses: u8,
     pub shm_dma: Option<DmaAllocation>,
     pub rmargs_dma: Option<DmaAllocation>,
     pub rmargs_shared_page_dma: Option<DmaAllocation>,
@@ -317,6 +356,10 @@ impl GspRuntimeSession {
             (*ptr).phase = BootPhase::Reset;
             (*ptr).r620_engines = None;
             (*ptr).power_range = None;
+            (*ptr).power_default_mw = None;
+            (*ptr).power_set_seen = false;
+            (*ptr).thermal = ThermalSource::Unprobed;
+            (*ptr).thermal_misses = 0;
             let queues = Queues::r620(R620QueueConfig::default());
             (*ptr).queues = queues;
             (*ptr).commands = CommandQueue::new(queues.command_count);
@@ -836,7 +879,7 @@ impl GspRuntimeSession {
     #[inline(never)]
     fn release_dma(&mut self) {
         self.ready = false;
-        self.power_range = None;
+        self.forget_session_facts();
         self.fsp_sent = false;
         self.phase = BootPhase::Reset;
         self.static_info = GspStaticConfigInfo::default();
@@ -1751,7 +1794,7 @@ impl GspRuntimeSession {
         timeout_us: u64,
     ) -> Result<(), NvStatus> {
         self.ready = false;
-        self.power_range = None;
+        self.forget_session_facts();
         let deadline = now_us().saturating_add(timeout_us);
         let mut nocat = 0u64;
         loop {
@@ -1822,7 +1865,7 @@ impl GspRuntimeSession {
         self.internal_subdevice = self.static_info.internal_subdevice;
         self.phase = BootPhase::Ready;
         // Bounds of an earlier start are not trusted: read them from this firmware instance.
-        self.power_range = None;
+        self.forget_session_facts();
         self.ready = true;
         self.release_ucodes_dma();
         klog::record(
@@ -2242,6 +2285,177 @@ impl GspRuntimeSession {
         }
     }
 
+    /// What is known only for one start of the firmware: the power limit range and default,
+    /// and the thermal channel map.
+    fn forget_session_facts(&mut self) {
+        self.power_range = None;
+        self.power_default_mw = None;
+        self.power_set_seen = false;
+        self.thermal = ThermalSource::Unprobed;
+        self.thermal_misses = 0;
+    }
+
+    /// The default power limit and whether a set was forwarded since the last restore.
+    pub fn power_default(&self) -> (Option<u32>, bool) {
+        (self.power_default_mw, self.power_set_seen)
+    }
+
+    /// GPU, hotspot and memory junction temperature in one request (`0x2080_853b`), or the
+    /// single read (`0x2080_852b`) when the firmware refuses the channels, their list does not
+    /// have the known layout, or the GPU channel disagrees with the single read.
+    ///
+    /// The record layout of `0x2080_853b` on this firmware is INFERRED (see
+    /// `nv_win_core::gpu::thermal_channels`). The channels are therefore used only after their
+    /// GPU temperature agreed with the single read once (klog `ThermMap`, `ThermRaw`), and are
+    /// given up after three replies in a row without a plausible GPU temperature (`ThermSrc`).
+    ///
+    /// `buf` is non-paged and at least `ThermalSource::BUFFER` bytes. PASSIVE_LEVEL, GSP owner held.
+    #[inline(never)]
+    pub unsafe fn poll_thermal(&mut self, bar0: &mut MappedBar0, buf: &mut [u8]) -> ThermalSample {
+        let mut sample = ThermalSample::default();
+        if !self.ready || buf.len() < ThermalSource::BUFFER {
+            return sample;
+        }
+        if matches!(self.thermal, ThermalSource::Unprobed) {
+            self.thermal = unsafe { self.probe_thermal_channels(bar0, buf) };
+            self.thermal_misses = 0;
+        }
+        if let ThermalSource::Channels(map) = self.thermal {
+            let reading = self.read_thermal_channels(bar0, &map, buf);
+            if reading.gpu_mc.is_some() {
+                self.thermal_misses = 0;
+                sample.reading = reading;
+                sample.source = ThermalSample::CHANNELS;
+                return sample;
+            }
+            self.thermal_misses = self.thermal_misses.saturating_add(1);
+            if self.thermal_misses >= 3 {
+                self.thermal = ThermalSource::Single;
+                klog::record(b"ThermSrc", 2, u64::from(self.thermal_misses), 0, 0);
+            }
+        }
+        if let Some(deci_c) = unsafe { self.query_live_temp_deci_c(bar0, buf) } {
+            sample.reading.gpu_mc = Some(deci_c as i32 * 100);
+            sample.source = ThermalSample::SINGLE;
+        }
+        sample
+    }
+
+    #[inline(never)]
+    fn read_thermal_channels(
+        &mut self,
+        bar0: &mut MappedBar0,
+        map: &nv_win_core::gpu::thermal_channels::ThermalChannelMap,
+        buf: &mut [u8],
+    ) -> nv_win_core::gpu::thermal_channels::ThermalReading {
+        use nv_win_core::gpu::thermal_channels as tc;
+        if !map.encode_status_request(&ThermalSource::LAYOUT, buf) {
+            return tc::ThermalReading::default();
+        }
+        let request = &mut buf[..ThermalSource::LAYOUT.status_size];
+        match self.forward_rm_control_live(bar0, tc::CMD_THERMAL_CHANNEL_GET_STATUS, request) {
+            Ok(NvStatus::OK) => map.decode_status(&ThermalSource::LAYOUT, request),
+            _ => tc::ThermalReading::default(),
+        }
+    }
+
+    /// Decides once per firmware session whether the channels can be trusted.
+    /// klog `ThermMap`: verdict (1 channels, 2 single read) and the step that decided
+    /// (1 list refused, 2 list not understood, 3 no GPU temperature, 4 no single read,
+    /// 5 disagreement, 0 agreed); channel indices (`0xff` absent); GPU temperature of the
+    /// channel and of the single read in millidegrees. `ThermRaw`: the GPU status record.
+    #[inline(never)]
+    unsafe fn probe_thermal_channels(
+        &mut self,
+        bar0: &mut MappedBar0,
+        buf: &mut [u8],
+    ) -> ThermalSource {
+        use nv_win_core::gpu::thermal_channels as tc;
+        let layout = &ThermalSource::LAYOUT;
+        let single = |why: u64, indices: u64, gpu: Option<i32>, other: Option<i32>| {
+            klog::record(
+                b"ThermMap",
+                2 | why << 8,
+                indices,
+                gpu.map_or(u64::MAX, |mc| mc as u32 as u64),
+                other.map_or(u64::MAX, |mc| mc as u32 as u64),
+            );
+            ThermalSource::Single
+        };
+        let list = &mut buf[..layout.info_size];
+        zero_bytes(list);
+        if self.forward_rm_control_live(bar0, tc::CMD_THERMAL_CHANNEL_GET_INFO, list)
+            != Ok(NvStatus::OK)
+        {
+            return single(1, 0, None, None);
+        }
+        let Some(map) = tc::ThermalChannelMap::from_info(layout, list) else {
+            return single(2, 0, None, None);
+        };
+        let index = |ch: Option<tc::Channel>| ch.map_or(0xff, |ch| u64::from(ch.index));
+        let indices = index(Some(map.gpu)) | index(map.hotspot) << 8 | index(map.memory) << 16;
+        let reading = self.read_thermal_channels(bar0, &map, buf);
+        if let Some(raw) = map.gpu_record(layout, buf) {
+            klog::record(
+                b"ThermRaw",
+                u64::from(raw[0]),
+                u64::from(raw[1]),
+                u64::from(raw[2]),
+                u64::from(raw[3]),
+            );
+        }
+        let Some(gpu_mc) = reading.gpu_mc else {
+            return single(3, indices, None, None);
+        };
+        let Some(deci_c) = (unsafe { self.query_live_temp_deci_c(bar0, buf) }) else {
+            return single(4, indices, Some(gpu_mc), None);
+        };
+        let other_mc = deci_c as i32 * 100;
+        if !tc::agrees(gpu_mc, other_mc) {
+            return single(5, indices, Some(gpu_mc), Some(other_mc));
+        }
+        klog::record(
+            b"ThermMap",
+            1,
+            indices,
+            u64::from(gpu_mc as u32),
+            u64::from(other_mc as u32),
+        );
+        ThermalSource::Channels(map)
+    }
+
+    /// Restores the power limit to the default of this firmware session through the same
+    /// range check as any other set. Nothing is sent when no set was forwarded since the
+    /// start of the firmware or the last restore. klog `OcPwrDef`: milliwatts, status.
+    /// PASSIVE_LEVEL, GSP owner held.
+    #[inline(never)]
+    pub fn restore_power_default(
+        &mut self,
+        bar0: &mut MappedBar0,
+    ) -> nv_win_core::gpu::oc_watchdog::Restored {
+        use nv_win_core::gpu::oc_watchdog::Restored;
+        use nv_win_core::rmapi::set_gate;
+        let (Some(mw), true) = (self.power_default_mw, self.power_set_seen) else {
+            return Restored::NothingToRestore;
+        };
+        let mut request = set_gate::power_limit_request(mw);
+        let sent = self
+            .vet_set_control(bar0, set_gate::POWER_LIMIT_SET, &request)
+            .and_then(|()| {
+                self.forward_rm_control_live(bar0, set_gate::POWER_LIMIT_SET, &mut request)
+            });
+        let status = match sent {
+            Ok(st) | Err(st) => st,
+        };
+        klog::record(b"OcPwrDef", u64::from(mw), u64::from(status.0), 0, 0);
+        if sent == Ok(NvStatus::OK) {
+            self.power_set_seen = false;
+            Restored::Done
+        } else {
+            Restored::Failed
+        }
+    }
+
     /// Drains any pending asynchronous GSP-RM events from `msgq` and logs them to `klog`
     /// (exposes `MMU_FAULT_QUEUED 0x1005`, `RC_TRIGGERED 0x1004`, `OS_ERROR_LOG 0x1006`).
     #[inline(never)]
@@ -2348,12 +2562,14 @@ impl GspRuntimeSession {
                     == Ok(NvStatus::OK)
                 {
                     self.power_range = set_gate::PowerRange::from_table(table);
+                    self.power_default_mw = set_gate::power_limit_in_table(table);
                 }
                 // SAFETY: allocated above with the same tag.
                 unsafe { ExFreePoolWithTag(raw, NVWIN_POOL_TAG) };
             }
         }
         let vetted = set_gate::check_power_limit(params, self.power_range);
+        self.power_set_seen |= vetted.is_ok();
         if let Err(st) = vetted {
             let mw = params
                 .get(4..8)

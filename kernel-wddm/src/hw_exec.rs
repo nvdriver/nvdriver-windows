@@ -274,6 +274,9 @@ pub const EXP_ONE_MAIN_KICK: u32 = 4;
 /// Same effect as `Trial\Timeslice` bits 0 and 1.
 pub const EXP_TIMESLICE_COMPUTE: u32 = 0x10;
 pub const EXP_TIMESLICE_GRAPHICS: u32 = 0x20;
+/// Test of the safety watchdog (`dxgk::oc`): the watchdog runs as if a setting were away
+/// from its default, with the thresholds of `Trial\OcBackOffC` and `Trial\OcStopC`.
+pub const EXP_OC_WATCHDOG_TEST: u32 = 0x400_0000;
 
 #[inline]
 pub fn exp(bit: u32) -> bool {

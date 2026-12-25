@@ -1,7 +1,10 @@
 # User control of power, clocks and voltage: design
 
 Status: **approved by the owner on 2026-12-24 (section 8). Implemented so far: step 1 of the work order (trace and
-the below-minimum request) and the host-side gate of issue #204. No watchdog, no trial, no raised setting.**
+the below-minimum request), the host-side gate of issue #204, and the code of step 2 (watchdog, thermal channels,
+restore-defaults path; section 4.1.1), which runs only behind a test switch and has not run on hardware yet.
+Not implemented: the adapter-wide reset and the bus-level reset of 4.1 steps 3 and 4 (a stop that needs them
+goes to step 5), the power and fan inputs of the watchdog, the trial, and any interface that raises a setting.**
 No value above the stock defaults has been written to the GPU yet. The firmware's own thermal shutdown is never
 disabled by anything described here.
 
@@ -103,6 +106,57 @@ Until then it is listed here and absent from the driver.
   defaults. A raised setting never survives a driver reset.
 - A missing or implausible sensor reading counts as too hot. The watchdog cannot be switched off while a setting
   is away from its default; it can only be made stricter.
+
+#### 4.1.1 What is implemented (work order step 2, build 20.0.16.2605)
+
+State of the code, not of the proof: none of this has run on a GPU yet. Everything below is covered by host
+tests only, and the watchdog runs only with the test switch described at the end.
+
+- **Decisions** (`src/nvidia/src/gpu/oc_watchdog.rs`, a state machine without hardware access): the thresholds
+  and bounds of 4.1 as written. Choices the text above leaves open, made here: the thresholds apply to the GPU
+  temperature (the channel `nvidia-smi` shows), while hot-spot and memory temperature are read and reported
+  but have no threshold yet; a sensor is "lost" after 500 ms without a reading, and until then the last reading
+  is used; "still rising" means at least 1 °C above the temperature at the back off, compared once, 2 s later;
+  after a back off the watchdog stays backed off for those 2 s even if the temperature falls at once; a restore
+  that fails or cannot be done within 1 s stops the load, and submissions then stay refused until a restart.
+- **Temperatures** (`src/nvidia/src/gpu/thermal_channels.rs`, `GspRuntimeSession::poll_thermal`): GPU, hot-spot
+  and memory junction in one request (`0x2080853B`), after the channel list (`0x2080853A`). The list layout on
+  the 620 firmware is MEASURED on one RTX 5090. The layout of the temperature reply on that firmware is
+  INFERRED from its size alone. The channels are therefore used only after their GPU temperature agreed with
+  the single read (`0x2080852B`) within 20 °C once per firmware start; otherwise, and after three replies
+  without a plausible value, the single read is used. A value outside the channel's own range or outside
+  -40..150 °C is treated as missing.
+- **Restore defaults**: the power limit is set back to the value the firmware reported at the first read of the
+  policy table after its start (INFERRED to be the default: that read precedes every set this driver forwards),
+  through the same range check as any other set, and only if a set was forwarded since. Clock, voltage and fan
+  restores are stubs that report "nothing to restore", because the driver cannot move those controls; they are
+  called in the order clocks, voltage, power limit, fan.
+- **Stop load, as implemented on the completion thread** (`kernel-wddm/src/dxgk/oc.rs`):
+  1. Queued work of client contexts is reported to Windows as faulted, in order, and its context takes no more
+     work (the existing path of work whose channel is gone). Paging work is not refused.
+  2. Every client channel that owns work is torn down in GSP-RM with the routine of the timeout reset. For work
+     that was in flight Windows is expected to follow with its own timeout reset. Not measured.
+  3. **Not available.** The only adapter-wide reset in the driver is the one Windows starts
+     (`DxgkDdiResetFromTimeout`); it discards scheduler state in step with Dxgkrnl and cannot be started by
+     the driver. The step reports "not available" and the watchdog goes on.
+  4. **Not available.** There is no bus-level reset. It still has to be traced on stock, implemented and
+     verified by fault injection **before any raised setting is offered**.
+  5. As designed: submissions stay refused until the device restarts.
+  So today a stop either ends at step 2 or at step 5.
+- **Not sampled yet**: board power, fan tachometer and the firmware's exception reports. The state machine has
+  these inputs and tests for them; the driver does not feed them.
+- **Reading the state**: `IOCTL_NV_ADMIN_OC_STATE` on the control device, read-only, no elevation needed. Every
+  transition is in the kernel log (`OcWd`, `OcRestore`, `OcPwrDef`, `OcStopCh`, `OcRefuse`, `OcUnknown`,
+  `ThermMap`, `ThermRaw`, `ThermSrc`).
+- **Test switch**: bit `0x4000000` of `Trial\Exp` makes the watchdog run as if a setting were away from its
+  default. `Trial\OcBackOffC` and `Trial\OcStopC` lower the thresholds (whole degrees; a value above the
+  default is ignored). `Trial\OcForce` injects faults: 1 drops the sensor reading, 2 reports a fault, 4 reports
+  step 2 as failed after carrying it out. Without the test bit the watchdog does not run, because no interface
+  of this build moves a setting above its default.
+- **Open, found while implementing**: the range check of issue #204 accepts a power limit up to the firmware's
+  maximum (600 W on the measured card), which is above its default (575 W), from an administrator. The watchdog
+  does not arm on that today. Work order step 3 has to arm it on any limit above the default, or refuse such a
+  limit until then.
 
 ### 4.2 Trial and confirmation
 

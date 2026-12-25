@@ -4,6 +4,24 @@ Running engineering log for `nvdriver-windows` (latest status at the top). Updat
 
 ---
 
+## 2026-12-25 · Overclock design step 2: thermal channels, safety watchdog, restore-defaults path (trial build 20.0.16.2605, pre-flight, nothing run on hardware)
+
+Branch `feat/oc-watchdog` on `cfd856a`. `docs/OVERCLOCK_DESIGN.md` 4.1 and 4.1.1; Linux issues #269, #270. Host work only: no build of the `.sys`, no VM, no GPU.
+
+- What it adds: the 4.1 state machine (`src/nvidia/src/gpu/oc_watchdog.rs`), the thermal channel codec (`src/nvidia/src/gpu/thermal_channels.rs`), `GspRuntimeSession::poll_thermal` and `restore_power_default`, the glue on the completion thread (`kernel-wddm/src/dxgk/oc.rs`), the read-only `IOCTL_NV_ADMIN_OC_STATE` (`0x08DE00F0`), and the refusal of client work at dispatch while a stop is in force.
+- What it cannot do: no interface raises a setting; the watchdog runs only with `Trial\Exp` bit `0x4000000`. Stop load steps 3 (adapter-wide reset) and 4 (bus-level reset) report "not available", so a stop ends at step 2 or at step 5. Clock, voltage and fan restores are stubs. Power draw, fan tachometer and firmware exception reports are not fed to the watchdog.
+- MEASURED (existing capture `lxm/nv_detail.txt`, this driver and stock on the one RTX 5090): `0x2080853A` is `0x43f0` bytes, header `0x34`, records of `0x44` bytes; 24 channels; primary indices GPU average 1, GPU maximum 0, memory 2; each record's range -40..150 C.
+- READ (stock 621.47 control table): `0x2080853B` is `0x12afc` bytes. INFERRED: header `0x28`, 255 records of `0x12c` bytes, temperature at record `+4` as on 580. No reply of it has been captured. The driver uses the channels only after their GPU temperature agreed with the single read within 20 C.
+- INFERRED: the middle value of the power policy table (`+0x8F8`) at the first read after a firmware start is the default. Whether that value follows a set is not known; the hardware job has to read it after a set.
+- [V] offline: `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`, miniport tests; counts in the PR. The kernel crate type-checks for `x86_64-pc-windows-msvc` in a scratch copy. Not run: `tools/build_sys.ps1` and the PE gate, so the 1,024-byte stack limit is not checked for the new functions.
+- Plan for the VM job (default-range values only; firmware thermal protection untouched), each stage read through `IOCTL_NV_ADMIN_OC_STATE` and the kernel log:
+  1. No `Trial` key: the report stays in state 0 with 0 ticks under a benchmark; scores inside the usual spread.
+  2. `Trial\Exp` = `0x4000000`, no thresholds: state 1, `ThermMap` verdict and `ThermRaw` recorded, the three temperatures compared with `nvidia-smi` at idle and under load; no back off under a benchmark below 83 C.
+  3. `OcBackOffC` below the load temperature, `OcStopC` far above: one back off (`OcWd`, `OcRestore`), the workload keeps running, return to state 1 after cooling. With a power limit set to 500 W before: `OcPwrDef` restores 575 W, and the table's middle value before and after the set is recorded.
+  4. `OcBackOffC`/`OcStopC` both below the load temperature but above idle: steps 1 and 2 (`OcRefuse`, `OcStopCh`, `TdrHung`/`TdrRebld`), whether Windows runs a timeout reset, what the application sees, resume below the back off threshold, a new process renders again.
+  5. Both thresholds below the idle temperature: state 8 after 5 s (`OcUnknown`), submissions refused until the device restarts, clean after a restart.
+  6. `OcForce` = 4 with the thresholds of stage 4: actions 3, 4, 5, 6 in order, ending in state 8. `OcForce` = 1: back off after 500 ms, stop after 2 s more. `OcForce` = 2: a back off every excursion, no stop.
+
 ## 2026-12-24 · 736 · Review fixes for PR #178: results on 20.0.16.2552 (now last good)
 
 Issue #153. PR #178, branch `perf/intr-completion`, code on `ed49d19` (2552, signed `.sys` SHA-256 `82898DEDCFC112AF0B3767112FB7B424A5AA6CCE042ADD725CEA7CCE0FE3694C`, `C:\Temp\pkg_2552`). All of it in the disposable VFIO Windows VM; nothing on bare metal. One hot install, two guarded restarts, minidump count 5 throughout (unchanged), boot guard 0 -> 1 on both boots.
