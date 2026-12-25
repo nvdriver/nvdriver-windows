@@ -769,13 +769,10 @@ impl RmServer {
         payload[0x00..0x04].copy_from_slice(&62147u32.to_le_bytes());
         const BRANCH: &[u8] = b"r620_97-3\0";
         payload[0x10..0x10 + BRANCH.len()].copy_from_slice(BRANCH);
-        let name: &[u8] = match identity.map(|id| id.arch_family) {
-            Some(crate::gpu::chip_arch::ArchFamily::Volta) => b"NVIDIA Tesla V100-SXM2-32GB\0",
-            Some(crate::gpu::chip_arch::ArchFamily::Hopper) => b"NVIDIA H100\0",
-            Some(crate::gpu::chip_arch::ArchFamily::Ada) => b"NVIDIA GeForce RTX 4090\0",
-            _ => b"NVIDIA GeForce RTX 5090\0",
-        };
-        let n = name.len().min(64);
+        let name = identity
+            .map_or("NVIDIA GeForce RTX 5090", |id| id.display_name())
+            .as_bytes();
+        let n = name.len().min(63);
         payload[0x50..0x50 + n].copy_from_slice(&name[..n]);
         Ok(())
     }
@@ -1765,22 +1762,34 @@ pub fn fill_umdriver_private_with_inventory(
         return Err(NvStatus::INVALID_ARGUMENT);
     }
 
-    let (arch_id, impl_id, rev_id, pci_dev_id) = match identity {
+    let (arch_id, impl_id, rev_id, pci_dev_id, pci_subsys_id) = match identity {
         Some(id) => {
-            let dev = match id.arch_family {
-                crate::gpu::chip_arch::ArchFamily::Volta => 0x1db5u32,
-                crate::gpu::chip_arch::ArchFamily::Hopper => 0x2330u32,
-                crate::gpu::chip_arch::ArchFamily::Ada => 0x2684u32,
-                _ => 0x2b85u32,
+            let dev = if id.pci_device_id != 0 {
+                u32::from(id.pci_device_id)
+            } else {
+                match id.arch_family {
+                    crate::gpu::chip_arch::ArchFamily::Volta => 0x1db5u32,
+                    crate::gpu::chip_arch::ArchFamily::Hopper => 0x2330u32,
+                    crate::gpu::chip_arch::ArchFamily::Ada => 0x2684u32,
+                    crate::gpu::chip_arch::ArchFamily::Ampere => 0x2204u32,
+                    crate::gpu::chip_arch::ArchFamily::Turing => 0x1e04u32,
+                    _ => 0x2b85u32,
+                }
+            };
+            let subsys = if id.pci_subsys_id != 0 {
+                id.pci_subsys_id
+            } else {
+                0x1761_19dau32
             };
             (
                 id.boot_id.architecture,
                 id.boot_id.implementation,
                 (id.boot_id.major_rev << 4) | (id.boot_id.minor_rev & 0xf),
                 dev,
+                subsys,
             )
         }
-        None => (0x1b0, 0x2, 0xa1, 0x2b85),
+        None => (0x1b0, 0x2, 0xa1, 0x2b85, 0x1761_19dau32),
     };
 
     // Live-verified [O] compact 0x040D format does not require an NVDA/NV** input header.
@@ -1881,7 +1890,7 @@ pub fn fill_umdriver_private_with_inventory(
     out[UMDRIVERPRIVATE_OFF_PCI_DEV_ID..UMDRIVERPRIVATE_OFF_PCI_DEV_ID + 4]
         .copy_from_slice(&pci_dev_id.to_le_bytes());
     out[UMDRIVERPRIVATE_OFF_PCI_SUBSYS_ID..UMDRIVERPRIVATE_OFF_PCI_SUBSYS_ID + 4]
-        .copy_from_slice(&0x1761_19dau32.to_le_bytes());
+        .copy_from_slice(&pci_subsys_id.to_le_bytes());
     out[UMDRIVERPRIVATE_OFF_PCI_REV_ID..UMDRIVERPRIVATE_OFF_PCI_REV_ID + 4]
         .copy_from_slice(&rev_id.to_le_bytes());
     let ven_dev = (pci_dev_id << 16) | 0x10de;
@@ -2114,20 +2123,21 @@ pub fn fill_umdriver_private_with_inventory(
         out[0xccec..0xccf0].copy_from_slice(&1u32.to_le_bytes());
         out[0xccf4..0xccf8].copy_from_slice(&1u32.to_le_bytes());
         // UTF-16LE adapter name at `+0xccf8` (`nvdxgdmal64.dll` `0x180003b5a`, max 63 chars).
-        let name: &[u8] = match identity.map(|id| id.arch_family) {
-            Some(crate::gpu::chip_arch::ArchFamily::Volta) => b"NVIDIA Tesla V100-SXM2-32GB",
-            Some(crate::gpu::chip_arch::ArchFamily::Hopper) => b"NVIDIA H100",
-            Some(crate::gpu::chip_arch::ArchFamily::Ada) => b"NVIDIA GeForce RTX 4090",
-            _ => b"NVIDIA GeForce RTX 5090",
-        };
+        let name = identity
+            .map_or("NVIDIA GeForce RTX 5090", |id| id.display_name())
+            .as_bytes();
         for (i, &b) in name.iter().take(63).enumerate() {
             let off = 0xccf8 + i * 2;
             out[off] = b;
             out[off + 1] = 0;
         }
         // ASCII chip name at `+0xcd78` (verified against stock 621.01 qai_ump_stock.bin).
-        const CHIP_STR: &[u8] = b"GB202-A\0";
-        out[0xcd78..0xcd78 + CHIP_STR.len()].copy_from_slice(CHIP_STR);
+        let chip_str = identity
+            .map_or("GB202-A", |id| id.chip_short_name())
+            .as_bytes();
+        let chip_n = chip_str.len().min(31);
+        out[0xcd78..0xcd78 + chip_n].copy_from_slice(&chip_str[..chip_n]);
+        out[0xcd78 + chip_n] = 0;
     }
     if out.len() >= UMDRIVERPRIVATE_OFF_DRV_VER_621 + 4 {
         out[UMDRIVERPRIVATE_OFF_DRV_VER_621..UMDRIVERPRIVATE_OFF_DRV_VER_621 + 4]
@@ -3842,6 +3852,8 @@ mod tests {
             arch_family: ArchFamily::Blackwell2,
             gsp_abi: GspAbiVersion::R620,
             gsp_firmware: Some("gsp_ga10x.bin"),
+            pci_device_id: 0,
+            pci_subsys_id: 0,
         };
         let mut out = vec![0x5a; UMDRIVERPRIVATE_SIZE_621];
         for pid in [0xfedc_0014, 0x1234_0014, 4] {
@@ -3878,6 +3890,8 @@ mod tests {
             arch_family: ArchFamily::Blackwell2,
             gsp_abi: GspAbiVersion::R620,
             gsp_firmware: Some("gsp_ga10x.bin"),
+            pci_device_id: 0,
+            pci_subsys_id: 0,
         };
         let mut out = vec![0u8; UMDRIVERPRIVATE_SIZE_621];
         out[0..4].copy_from_slice(&NVL_ESC_SIGNATURE.to_le_bytes());
@@ -4022,6 +4036,8 @@ mod tests {
             arch_family: ArchFamily::Blackwell2,
             gsp_abi: GspAbiVersion::R620,
             gsp_firmware: Some("gsp_ga10x.bin"),
+            pci_device_id: 0,
+            pci_subsys_id: 0,
         };
 
         // 1. 0x01000001 KMD_ADAPTER_INFO (0xc0 B over D3DKMTEscape)
@@ -4206,6 +4222,8 @@ mod tests {
             arch_family: ArchFamily::Blackwell2,
             gsp_abi: GspAbiVersion::R620,
             gsp_firmware: Some("gsp_ga10x.bin"),
+            pci_device_id: 0,
+            pci_subsys_id: 0,
         };
         let gv100_boot0 = (0x140 << 20) | (0xa << 4) | 0x1;
         let gv100_boot42 = (0x140 << 20) | (0xa << 16) | (0x1 << 12);
@@ -4216,6 +4234,8 @@ mod tests {
             arch_family: ArchFamily::Volta,
             gsp_abi: GspAbiVersion::R580,
             gsp_firmware: None,
+            pci_device_id: 0,
+            pci_subsys_id: 0,
         };
 
         // Allocate client via 0x0500002a RM_ALLOC_INLINE
@@ -4585,6 +4605,8 @@ mod tests {
             arch_family: ArchFamily::Blackwell2,
             gsp_abi: GspAbiVersion::R620,
             gsp_firmware: Some("gsp_ga10x.bin"),
+            pci_device_id: 0,
+            pci_subsys_id: 0,
         };
 
         let mut host = MockGspRpcHost {
@@ -4714,6 +4736,8 @@ mod tests {
             arch_family: ArchFamily::Blackwell2,
             gsp_abi: GspAbiVersion::R620,
             gsp_firmware: Some("gsp_ga10x.bin"),
+            pci_device_id: 0,
+            pci_subsys_id: 0,
         };
 
         // --- Part 1: nvidia-smi -q / nvmlInit_v2 replay ---
@@ -4843,6 +4867,8 @@ mod tests {
             arch_family: ArchFamily::Blackwell2,
             gsp_abi: GspAbiVersion::R620,
             gsp_firmware: Some("gsp_ga10x.bin"),
+            pci_device_id: 0,
+            pci_subsys_id: 0,
         };
         let gv100_boot0 = (0x140 << 20) | (0xa << 4) | 0x1;
         let gv100_boot42 = (0x140 << 20) | (0xa << 16) | (0x1 << 12);
@@ -4853,6 +4879,8 @@ mod tests {
             arch_family: ArchFamily::Volta,
             gsp_abi: GspAbiVersion::R580,
             gsp_firmware: None,
+            pci_device_id: 0,
+            pci_subsys_id: 0,
         };
 
         // 1. D3D12 (nvwgf2umx.dll) / Vulkan (nvoglv64.dll) R620 0xCDF8 handshake
@@ -4998,6 +5026,8 @@ mod tests {
             arch_family: ArchFamily::Blackwell2,
             gsp_abi: GspAbiVersion::R620,
             gsp_firmware: Some("gsp_ga10x.bin"),
+            pci_device_id: 0,
+            pci_subsys_id: 0,
         });
         assert_eq!(coherent_aperture_bytes(None, 1 << 30), None);
         assert_eq!(coherent_aperture_bytes(identity, 0), None);
@@ -5345,6 +5375,8 @@ mod tests {
             arch_family: ArchFamily::Blackwell2,
             gsp_abi: GspAbiVersion::R620,
             gsp_firmware: Some("gsp_ga10x.bin"),
+            pci_device_id: 0,
+            pci_subsys_id: 0,
         };
 
         // 1. \\.\NvAdminDevice IOCTL 0x08DE0004 (WDDM mode=1 -> 1 adapter; TCC mode=2 -> 0)
@@ -5535,6 +5567,8 @@ mod tests {
             arch_family: ArchFamily::Blackwell2,
             gsp_abi: GspAbiVersion::R620,
             gsp_firmware: Some("gsp_ga10x.bin"),
+            pci_device_id: 0,
+            pci_subsys_id: 0,
         };
 
         // 1. UMDRIVERPRIVATE (0xCDF8) Wave 16 CUDA/NVML fields
@@ -5751,6 +5785,8 @@ mod tests {
             arch_family: family,
             gsp_abi: GspAbiVersion::R620,
             gsp_firmware: None,
+            pci_device_id: 0,
+            pci_subsys_id: 0,
         };
         let clocks = |id: Option<ProbedIdentity>| {
             let mut out = vec![0u8; UMDRIVERPRIVATE_SIZE_621];
@@ -6470,6 +6506,112 @@ mod tests {
             ..CachedPrivateBlob::DATA_OFFSET + CachedPrivateBlob::MAX_LEN]
             .iter()
             .all(|&b| b == 0));
+    }
+
+    #[test]
+    fn dynamic_identity_reports_probed_pci_name_and_chip_codename() {
+        use crate::gpu::chip_arch::{ArchFamily, BootId};
+        for (chip_id, family, pci_dev, subsys, want_name, want_short) in [
+            (
+                0x174u32,
+                ArchFamily::Ampere,
+                0x2482u16,
+                0x1653_19dau32,
+                "NVIDIA GeForce RTX 3070 Ti",
+                "GA104",
+            ),
+            (
+                0x172u32,
+                ArchFamily::Ampere,
+                0x2208u16,
+                0x389b_1462u32,
+                "NVIDIA GeForce RTX 3080 Ti",
+                "GA102",
+            ),
+            (
+                0x176u32,
+                ArchFamily::Ampere,
+                0x2504u16,
+                0x0000_0000u32,
+                "NVIDIA GeForce RTX 3060",
+                "GA106",
+            ),
+            (
+                0x1b6u32,
+                ArchFamily::Blackwell2,
+                0x2d05u16,
+                0x0000_0000u32,
+                "NVIDIA GeForce RTX 5060",
+                "GB206",
+            ),
+        ] {
+            let boot42 = (chip_id << 20) | (0xa << 16) | (0x1 << 12);
+            let id = ProbedIdentity {
+                boot0: 0,
+                boot42,
+                boot_id: BootId::decode(0, boot42),
+                arch_family: family,
+                gsp_abi: GspAbiVersion::R620,
+                gsp_firmware: Some("gsp_ga10x.bin"),
+                pci_device_id: pci_dev,
+                pci_subsys_id: subsys,
+            };
+            let mut srv = RmServer::new();
+            let mut name_params = [0u8; 68];
+            assert_eq!(
+                srv.dispatch_control_params(
+                    Some(id),
+                    0,
+                    0,
+                    controls::cmd::NV2080_CTRL_CMD_GPU_GET_NAME_STRING,
+                    &mut name_params
+                ),
+                NvStatus::OK
+            );
+            assert!(name_params[4..].starts_with(want_name.as_bytes()));
+            assert_eq!(name_params[4 + want_name.len()], 0);
+
+            let mut short_params = [0u8; 64];
+            assert_eq!(
+                srv.dispatch_control_params(
+                    Some(id),
+                    0,
+                    0,
+                    controls::cmd::NV2080_CTRL_CMD_GPU_GET_SHORT_NAME_STRING,
+                    &mut short_params
+                ),
+                NvStatus::OK
+            );
+            assert!(short_params.starts_with(want_short.as_bytes()));
+            assert_eq!(short_params[want_short.len()], 0);
+
+            let mut umd = vec![0u8; UMDRIVERPRIVATE_SIZE_621];
+            fill_umdriver_private(Some(id), 1, 0x0100, &mut umd).unwrap();
+            assert_eq!(
+                u32::from_le_bytes(
+                    umd[UMDRIVERPRIVATE_OFF_PCI_DEV_ID..UMDRIVERPRIVATE_OFF_PCI_DEV_ID + 4]
+                        .try_into()
+                        .unwrap()
+                ),
+                u32::from(pci_dev)
+            );
+            if subsys != 0 {
+                assert_eq!(
+                    u32::from_le_bytes(
+                        umd[UMDRIVERPRIVATE_OFF_PCI_SUBSYS_ID
+                            ..UMDRIVERPRIVATE_OFF_PCI_SUBSYS_ID + 4]
+                            .try_into()
+                            .unwrap()
+                    ),
+                    subsys
+                );
+            }
+            for (i, &b) in want_name.as_bytes().iter().enumerate() {
+                assert_eq!(umd[0xccf8 + i * 2], b);
+                assert_eq!(umd[0xccf8 + i * 2 + 1], 0);
+            }
+            assert!(umd[0xcd78..].starts_with(want_short.as_bytes()));
+        }
     }
 }
 

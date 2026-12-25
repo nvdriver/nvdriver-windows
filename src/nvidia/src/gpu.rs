@@ -63,6 +63,51 @@ pub struct ProbedIdentity {
     pub arch_family: ArchFamily,
     pub gsp_abi: GspAbiVersion,
     pub gsp_firmware: Option<&'static str>,
+    /// Probed PCI device ID (`0` when probed without a PCI configuration header).
+    pub pci_device_id: u16,
+    /// Probed PCI subsystem ID (`(subsys_device << 16) | subsys_vendor`, `0` when unknown).
+    pub pci_subsys_id: u32,
+}
+
+impl ProbedIdentity {
+    /// Looks up the exact NVIDIA marketing name from the probed PCI device ID.
+    pub fn product_name(&self) -> Option<&'static str> {
+        if self.pci_device_id == 0 {
+            return None;
+        }
+        hardware::admit_pci_device(hardware::NVIDIA_PCI_VENDOR_ID, self.pci_device_id)
+            .map(|p| p.name)
+    }
+
+    /// Marketing product name derived from PCI device ID, falling back to the family representative.
+    pub fn display_name(&self) -> &'static str {
+        if let Some(name) = self.product_name() {
+            return name;
+        }
+        match self.arch_family {
+            ArchFamily::Blackwell2 => "NVIDIA GeForce RTX 5090",
+            ArchFamily::Blackwell1 => "NVIDIA B200",
+            ArchFamily::Hopper => "NVIDIA H100",
+            ArchFamily::Ada => "NVIDIA GeForce RTX 4090",
+            ArchFamily::Ampere if self.boot_id.implementation == 0 => "NVIDIA A100-PCIE-40GB",
+            ArchFamily::Ampere => "NVIDIA GeForce RTX 3090",
+            ArchFamily::Turing => "NVIDIA GeForce RTX 2080 Ti",
+            ArchFamily::Volta => "NVIDIA Tesla V100-SXM2-32GB",
+            ArchFamily::Pascal if self.boot_id.implementation == 4 => "NVIDIA Tesla P4",
+            ArchFamily::Pascal => "NVIDIA GeForce GTX 1080 Ti",
+            ArchFamily::Maxwell1 | ArchFamily::Maxwell2 => "NVIDIA GeForce GTX 980 Ti",
+            ArchFamily::Rubin => "NVIDIA Rubin GR100",
+        }
+    }
+
+    /// Short silicon codename matching stock RM `GET_SHORT_NAME_STRING` (preserves `"GB202-A"`).
+    pub fn chip_short_name(&self) -> &'static str {
+        if self.boot_id.chip_id == 0x1b2 {
+            "GB202-A"
+        } else {
+            start_gate::chip_codename(self.boot_id.chip_id).unwrap_or("NVIDIA")
+        }
+    }
 }
 
 /// Core per-GPU adapter state owned by `kernel-wddm`'s WDDM miniport context.
@@ -142,13 +187,17 @@ impl GpuAdapter {
             return Err(NvStatus::INSUFFICIENT_RESOURCES);
         }
 
-        let mut pci_dev_id = 0;
+        let mut pci_dev_id = 0u16;
+        let mut pci_subsys_id = 0u32;
         if let Some(header) = header {
-            let vendor = u16::from_le_bytes([header[0], header[1]]);
+            let (vendor, _dev, sub_vendor, sub_device) = hardware::pci_config_header_ids(header);
             let device = PciIdentity::from_header(header).device;
             if vendor == hardware::NVIDIA_PCI_VENDOR_ID && device != 0 {
                 hardware::admit_pci_device(vendor, device).ok_or(NvStatus::NOT_SUPPORTED)?;
                 pci_dev_id = device;
+                if sub_vendor != 0 || sub_device != 0 {
+                    pci_subsys_id = (u32::from(sub_device) << 16) | u32::from(sub_vendor);
+                }
             }
         }
 
@@ -161,6 +210,8 @@ impl GpuAdapter {
             arch_family,
             gsp_abi: DEFAULT_GSP_ABI,
             gsp_firmware: driver_store_gsp_filename(arch_family),
+            pci_device_id: pci_dev_id,
+            pci_subsys_id,
         };
 
         self.bar0 = bar0;

@@ -868,7 +868,17 @@ unsafe fn handle_admin_rm_control_nvos54(
             } else if req.cmd == 0x0000_0202 && psize >= 0x28 {
                 let p_name = u64::from_le_bytes(slice[0x10..0x18].try_into().unwrap());
                 if p_name != 0 {
-                    let _ = unsafe { copy_to_user(p_name, b"NVIDIA GeForce RTX 5090\0") };
+                    let name = if !ctx_ptr.is_null() {
+                        unsafe { (*ctx_ptr).adapter.identity }
+                            .map_or("NVIDIA GeForce RTX 5090", |id| id.display_name())
+                    } else {
+                        "NVIDIA GeForce RTX 5090"
+                    };
+                    let mut name_buf = [0u8; 64];
+                    let bytes = name.as_bytes();
+                    let n = bytes.len().min(name_buf.len() - 1);
+                    name_buf[..n].copy_from_slice(&bytes[..n]);
+                    let _ = unsafe { copy_to_user(p_name, &name_buf[..n + 1]) };
                 }
             }
             let _ = unsafe { copy_to_user(req.params, slice) };

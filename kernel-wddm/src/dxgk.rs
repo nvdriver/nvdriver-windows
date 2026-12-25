@@ -3964,11 +3964,31 @@ unsafe extern "system" fn dxgk_ddi_query_adapter_info(
                 };
                 out.fill(0);
                 // DXGK_GPUVERSION: BiosVersion[32] (UTF-16LE @ +0x00), GpuArchitecture[32] (@ +0x40)
-                for (i, &b) in b"98.02.2E.00.01".iter().enumerate() {
+                let bios: &[u8] = match ctx.adapter.identity.map(|id| id.boot_id.chip_id) {
+                    Some(0x1b2) | None => b"98.02.2E.00.01",
+                    _ => b"00.00.00.00.00",
+                };
+                for (i, &b) in bios.iter().take(31).enumerate() {
                     out[i * 2] = b;
                 }
-                for (i, &b) in b"Blackwell (GB202)".iter().enumerate() {
-                    out[0x40 + i * 2] = b;
+                let (fam, chip) = match ctx.adapter.identity {
+                    Some(id) => (
+                        nv_win_core::gpu::start_gate::family_name(id.arch_family).as_bytes(),
+                        nv_win_core::gpu::start_gate::chip_codename(id.boot_id.chip_id)
+                            .unwrap_or("GPU")
+                            .as_bytes(),
+                    ),
+                    None => (b"Blackwell".as_slice(), b"GB202".as_slice()),
+                };
+                let mut pos = 0usize;
+                for chunk in [fam, b" (".as_slice(), chip, b")".as_slice()] {
+                    for &b in chunk {
+                        if pos >= 31 {
+                            break;
+                        }
+                        out[0x40 + pos * 2] = b;
+                        pos += 1;
+                    }
                 }
                 NtStatus::SUCCESS.raw()
             }
