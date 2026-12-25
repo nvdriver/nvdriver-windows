@@ -14,6 +14,7 @@ use crate::nt::{
 use crate::pci::MappedBar0;
 use core::mem::size_of;
 use core::ptr;
+use core::sync::atomic::{AtomicU32, Ordering};
 use nv_win_abi::wddm::PciResourceBar;
 use nv_win_abi::NvStatus;
 use nv_win_core::gpu::chip_arch::ArchFamily;
@@ -43,6 +44,7 @@ use nv_win_core::gpu::gsp_rpc::{
     NV_PGSP_CMDQ_TAIL_0, NV_PGSP_MSGQ_TAIL_0, NV_PGSP_QUEUE_HEAD_0, NV_PGSP_QUEUE_TAIL_0,
     RPC_HEADER_BYTES,
 };
+use nv_win_core::gpu::reply_wait::{ReplyWait, Step as ReplyStep, REPLY_PAUSES};
 use nv_win_core::gpu::{MmioAccess, ProbedIdentity};
 use nv_win_core::rmapi::{dispatch_escape_with_gsp, RmServer};
 
@@ -61,6 +63,10 @@ const MAX_UCODES_RUNS: usize = 64;
 const IMAGE_RUN_BYTES: usize = 0x10_0000;
 /// Maximum single R620 RPC element size staged in NonPagedPool scratch (64 KiB = 16 pages).
 const SCRATCH_BYTES: usize = 16 * MSG_PAGE_BYTES;
+/// Polling time of a reply wait before its first sleep, in microseconds.
+/// `Trial\ReplySpinUs` at device start replaces the default.
+pub static REPLY_SPIN_US: AtomicU32 = AtomicU32::new(nv_win_core::gpu::reply_wait::REPLY_SPIN_US);
+
 /// IRQL-safe microsecond delay: uses `ntoskrnl.exe!KeDelayExecutionThread` at `PASSIVE_LEVEL`
 /// and a bounded timestamp spin-wait at `>= DISPATCH_LEVEL`.
 #[inline(never)]
@@ -437,8 +443,11 @@ impl GspRuntimeSession {
         bar0: &mut MappedBar0,
         timeout_us: u64,
     ) -> Result<Option<Msg620>, NvStatus> {
-        let deadline = now_us().saturating_add(timeout_us);
+        let start = now_us();
+        let deadline = start.saturating_add(timeout_us);
         let mut spun_us = 0u32;
+        let legacy = crate::hw_exec::exp(crate::hw_exec::EXP_NO_REPLY_SPIN);
+        let wait = ReplyWait::new(start, timeout_us, REPLY_SPIN_US.load(Ordering::Relaxed));
         let mut dma = QueueDma {
             shm: self
                 .shm_dma
@@ -468,14 +477,29 @@ impl GspRuntimeSession {
                 Err(NO_MESSAGE) => {}
                 Err(status) => return Err(status),
             }
-            if now_us() >= deadline {
-                return Ok(None);
+            if legacy {
+                // `EXP_NO_REPLY_SPIN`: the wait as it was, for a paired
+                // measurement (2 ms of 5 us stalls, then 1 ms sleeps).
+                if now_us() >= deadline {
+                    return Ok(None);
+                }
+                if spun_us < 2000 {
+                    unsafe { crate::nt::KeStallExecutionProcessor(5) };
+                    spun_us += 5;
+                } else {
+                    sleep_us(1000);
+                }
+                continue;
             }
-            if spun_us < 2000 {
-                unsafe { crate::nt::KeStallExecutionProcessor(5) };
-                spun_us += 5;
-            } else {
-                sleep_us(1000);
+            match wait.step(now_us()) {
+                ReplyStep::Expired => return Ok(None),
+                ReplyStep::Spin => {
+                    // 1401b9f40: poll, the pause thunk, timeout check.
+                    for _ in 0..REPLY_PAUSES {
+                        core::hint::spin_loop();
+                    }
+                }
+                ReplyStep::Sleep => sleep_us(1000),
             }
         };
         let msg = match unpack_raw_620(&self.scratch[..length], false) {

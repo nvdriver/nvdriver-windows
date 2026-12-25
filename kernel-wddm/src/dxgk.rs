@@ -2536,6 +2536,12 @@ unsafe extern "system" fn dxgk_ddi_start_device(
     crate::hw_exec::ROOT_DROP_ARMED.store(0, Ordering::Relaxed);
     klog::record(b"TrialHang", u64::from(hang), 0, 0, 0xffff);
     // Experiment mask; absent on an installed system.
+    crate::gsp_session::REPLY_SPIN_US.store(
+        nv_win_core::gpu::reply_wait::spin_bound(unsafe {
+            driver_settings::trial_dword("ReplySpinUs")
+        }),
+        Ordering::Relaxed,
+    );
     let exp = unsafe { driver_settings::trial_dword("Exp") };
     crate::hw_exec::EXP_ADMITTED.store(u32::from(exp.is_some()), Ordering::Relaxed);
     crate::hw_exec::EXP.store(exp.unwrap_or(0), Ordering::Relaxed);
@@ -5174,9 +5180,21 @@ unsafe extern "system" fn hw_completion_poller(start_ctx: Pvoid) {
             {
                 core::hint::spin_loop();
             }
-        } else {
+        } else if crate::hw_exec::exp(crate::hw_exec::EXP_NO_REPLY_SPIN) {
             let interval: i64 = -10_000;
             unsafe { KeDelayExecutionThread(0, 0, &interval) };
+        } else {
+            // Idle: the same 1 ms bound as the sleep it replaces, but a
+            // submission routine that returns ends it (`WakeAtExit`), so
+            // the first work after an idle spell does not wait for a
+            // timer tick. A queue entry published before the flag was
+            // raised is seen by the check; one published after it sets
+            // the event.
+            state.idle_enter();
+            if ctx.d3d_q_head.load(Ordering::Acquire) == ctx.d3d_q_tail.load(Ordering::Acquire) {
+                unsafe { state.idle_wait(10_000) };
+            }
+            state.idle_leave();
         }
     }
     unsafe { PsTerminateSystemThread(0) };

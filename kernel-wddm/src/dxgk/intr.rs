@@ -216,6 +216,9 @@ pub(crate) struct State {
     waited: AtomicU32,
     asked_dpc: AtomicU64,
     asked_submit: AtomicU64,
+    /// The completion thread is in, or about to enter, its idle wait
+    /// while completion is by polling.
+    idle: AtomicBool,
 }
 
 // SAFETY: atomics, and a dispatcher object whose users the kernel
@@ -237,6 +240,7 @@ impl State {
             waited: AtomicU32::new(0),
             asked_dpc: AtomicU64::new(0),
             asked_submit: AtomicU64::new(0),
+            idle: AtomicBool::new(false),
         }
     }
 
@@ -474,6 +478,39 @@ impl State {
         self.poll.swap(false, Ordering::AcqRel)
     }
 
+    /// The polling thread found nothing to do and is about to wait.
+    /// Published before it reads the queue once more, as a submission
+    /// publishes its queue entry before it reads this: one of the two
+    /// sees the other.
+    pub(crate) fn idle_enter(&self) {
+        self.idle.store(true, Ordering::SeqCst);
+    }
+
+    pub(crate) fn idle_leave(&self) {
+        self.idle.store(false, Ordering::SeqCst);
+    }
+
+    /// Whether a returning submission routine has to end an idle wait.
+    pub(crate) fn idle_waiting(&self) -> bool {
+        self.idle.load(Ordering::SeqCst)
+    }
+
+    /// The idle wait of the polling thread: ends on a submission or after
+    /// `timeout_100ns`. Not counted with the interrupt mode's waits.
+    ///
+    /// # Safety
+    /// PASSIVE_LEVEL, after `open`.
+    pub(crate) unsafe fn idle_wait(&self, timeout_100ns: i64) -> bool {
+        let timeout = -timeout_100ns;
+        // The host fixture's wait models a mutex and takes no timeout.
+        if cfg!(test) || !self.wake_ready.load(Ordering::Acquire) {
+            unsafe { crate::nt::KeDelayExecutionThread(0, 0, &timeout) };
+            return false;
+        }
+        // Executive, KernelMode, not alertable.
+        unsafe { KeWaitForSingleObject(self.wake.get().cast(), 0, 0, 0, &timeout) == 0 }
+    }
+
     /// Waits for the interrupt or a new submission. Returns whether the
     /// event ended the wait.
     ///
@@ -513,11 +550,18 @@ fn settle_one(slot: &AtomicU64, base: usize, now: u64, hz: u64) {
 pub(crate) struct WakeAtExit(pub(crate) *const State);
 impl Drop for WakeAtExit {
     fn drop(&mut self) {
-        if on() && !self.0.is_null() {
-            // SAFETY: the state of the adapter whose DDI call is returning;
-            // Dxgkrnl keeps the adapter for the duration of the call.
-            let state = unsafe { &*self.0 };
+        if self.0.is_null() {
+            return;
+        }
+        // SAFETY: the state of the adapter whose DDI call is returning;
+        // Dxgkrnl keeps the adapter for the duration of the call.
+        let state = unsafe { &*self.0 };
+        if on() {
             ask(&state.asked_submit);
+            state.wake();
+        } else if state.idle_waiting() {
+            // Completion by polling: only an idle thread is woken, so a
+            // busy one costs a submission one load.
             state.wake();
         }
     }

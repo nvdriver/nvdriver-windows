@@ -275,6 +275,11 @@ pub const EXP_ONE_MAIN_KICK: u32 = 4;
 pub const EXP_TIMESLICE_COMPUTE: u32 = 0x10;
 pub const EXP_TIMESLICE_GRAPHICS: u32 = 0x20;
 
+/// The firmware reply wait and the idle wait of the completion thread as
+/// they were before issue #279 (2 ms of stalls then 1 ms sleeps; a 1 ms
+/// sleep when idle, not ended by a submission). For paired measurement.
+pub const EXP_NO_REPLY_SPIN: u32 = 0x800_0000;
+
 #[inline]
 pub fn exp(bit: u32) -> bool {
     EXP.load(Ordering::Relaxed) & bit != 0

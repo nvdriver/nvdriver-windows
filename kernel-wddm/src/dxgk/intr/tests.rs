@@ -242,3 +242,33 @@ fn a_guard_release_is_asked_for_by_the_adapter_that_waits() {
     a.guard_released();
     assert!(!a.guard_wanted.load(Ordering::Relaxed));
 }
+
+#[test]
+fn a_returning_submission_wakes_only_an_idle_polling_thread() {
+    // Completion by polling (the switch is off in the host tests).
+    assert!(!on());
+    let state = State::new();
+    unsafe { state.open() };
+    let set = |s: &State| unsafe { KeReadStateEvent(s.wake.get()) } != 0;
+    // A busy thread: the submission costs one load and sets nothing.
+    drop(WakeAtExit(&raw const state));
+    assert!(!set(&state));
+    // The thread raised the flag before its last look at the queue.
+    state.idle_enter();
+    assert!(state.idle_waiting());
+    drop(WakeAtExit(&raw const state));
+    assert!(set(&state));
+    state.idle_leave();
+    assert!(!state.idle_waiting());
+    // A null adapter context: nothing.
+    drop(WakeAtExit(core::ptr::null()));
+}
+
+#[test]
+fn an_idle_flag_before_open_wakes_nothing() {
+    let state = State::new();
+    state.idle_enter();
+    // No event exists yet; the wake must not touch the storage.
+    drop(WakeAtExit(&raw const state));
+    assert!(!state.wake_ready.load(Ordering::Relaxed));
+}
