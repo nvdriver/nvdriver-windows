@@ -1409,7 +1409,13 @@ enum Construction {
 }
 impl Construction {
     fn ambiguous(self) -> bool {
-        !matches!(self, Self::Refused | Self::Free(_))
+        !matches!(self, Self::Refused | Self::OuterError | Self::Free(_))
+    }
+    /// The firmware answered the request with a status, in the reply's
+    /// own header or in the result word of its RPC header. Build 2561: the
+    /// firmware of the RTX 5090 reports a refused allocation in the latter.
+    fn refused(self) -> bool {
+        matches!(self, Self::Refused | Self::OuterError)
     }
 }
 
@@ -1458,7 +1464,7 @@ fn fail_copy_channel(
     };
     let count = if engine.is_some() { 2 * failed + 1 } else { 0 };
     let issued = match fault {
-        Construction::Refused => count,
+        Construction::Refused | Construction::OuterError => count,
         Construction::Free(index) => {
             assert!(index < failed);
             failed + 2 + index
@@ -1590,7 +1596,7 @@ fn fail_copy_channel(
         assert_eq!(before, hw.next_rm_handle);
     }
     assert_eq!(result, None);
-    if fault == Construction::Refused {
+    if fault.refused() {
         assert!(hw.channels.iter().all(|ch| !ch.in_use));
     } else {
         let ch = &hw.channels[0];
@@ -1676,11 +1682,7 @@ fn ambiguous_allocations_preserve_every_pending_copy_owner() {
     let ids = [1, 9, 13, 14, 19, 22, 28, 29, 34, 38, 46, 51, 63];
     for (node, engine) in [(2, 14), (1, 13)] {
         for stage in 0..3 {
-            for fault in [
-                Construction::OuterError,
-                Construction::Invalid,
-                Construction::Lost,
-            ] {
+            for fault in [Construction::Invalid, Construction::Lost] {
                 fail_copy_channel(node, Some(engine), stage, &ids, fault);
             }
             for field in 0..4 {
@@ -1692,6 +1694,19 @@ fn ambiguous_allocations_preserve_every_pending_copy_owner() {
                     Construction::WrongOwner(field),
                 );
             }
+        }
+    }
+}
+
+// A reply whose RPC result word carries the status is the firmware's
+// answer to that allocation: nothing exists, and the construction is
+// unwound as after a status in the reply's own header.
+#[test]
+fn a_refusal_in_the_rpc_result_word_unwinds_like_any_refusal() {
+    let ids = [1, 9, 13, 14, 19, 22, 28, 29, 34, 38, 46, 51, 63];
+    for (node, engine) in [(2, 14), (1, 13)] {
+        for stage in 0..3 {
+            fail_copy_channel(node, Some(engine), stage, &ids, Construction::OuterError);
         }
     }
 }
@@ -2420,6 +2435,10 @@ std::thread_local! {
     // Give the manager a BAR1 and a framebuffer length, so `MAIN` takes
     // its video-memory slot instead of system pages.
     static MAIN_IN_VIDEO: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
+    // Build with the default layout (the context channel and its sibling
+    // channels on context shares) instead of the layout of 2552, which the
+    // fixtures below were written for and `EXP_OLD_LAYOUT` keeps.
+    static DEFAULT_LAYOUT: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
 }
 
 fn gr_construction(stop: usize, release: Option<usize>, pending: Option<usize>, refusal: bool) {
@@ -2431,14 +2450,28 @@ fn gr_construction(stop: usize, release: Option<usize>, pending: Option<usize>, 
     assert!(!manager.is_null());
     let hw = unsafe { &mut *manager };
     let g = hw.next_rm_handle;
-    let a = g + 1;
-    let b = g + 7;
-    let c = g + 9;
+    let default_layout = DEFAULT_LAYOUT.get();
+    crate::hw_exec::EXP_GIVEN.set(Some(if default_layout {
+        0
+    } else {
+        crate::hw_exec::EXP_OLD_LAYOUT
+    }));
+    // Handles are given in the order of the requests; the default layout
+    // asks for a share (class 9067h) under the group before the context
+    // channel and for another before the first sibling channel.
+    // The layout applies to the direct queue of an address space (node 3).
+    let node = if default_layout { 3 } else { 0 };
+    let shares = u32::from(default_layout);
+    let a = g + 1 + shares;
+    let b = g + 7 + 2 * shares;
+    let c = g + 9 + 2 * shares;
     const PROMOTE: u32 = 0x2080_012b;
     const TOKEN: u32 = 0xc36f_0108;
     const ENABLE: u32 = 0xa06c_0101;
-    let packets = [
+    const SHARE: u32 = 0x9067;
+    let mut packets = std::vec![
         (0xa06c, g, 234),
+        (SHARE, g + 1, g),
         (0xca6f, a, g),
         (PROMOTE, 999, 0),
         (0xcab5, a + 1, a),
@@ -2448,6 +2481,7 @@ fn gr_construction(stop: usize, release: Option<usize>, pending: Option<usize>, 
         (0xcec0, a + 5, a),
         (PROMOTE, 999, 0),
         (TOKEN, a, 0),
+        (SHARE, a + 6, g),
         (0xca6f, b, g),
         (0xcec0, b + 1, b),
         (PROMOTE, 999, 0),
@@ -2458,6 +2492,10 @@ fn gr_construction(stop: usize, release: Option<usize>, pending: Option<usize>, 
         (TOKEN, c, 0),
         (ENABLE, g, 0),
     ];
+    if !default_layout {
+        packets.retain(|p| p.0 != SHARE);
+    }
+    let first_promotion = packets.iter().position(|p| p.0 == PROMOTE).unwrap() as u32;
     let cutoff = pending.unwrap_or_else(|| {
         packets
             .iter()
@@ -2484,7 +2522,13 @@ fn gr_construction(stop: usize, release: Option<usize>, pending: Option<usize>, 
                 },
                 params_size: 0,
             };
-            (func::GSP_RM_ALLOC, h.encode(&[], &mut body).unwrap())
+            // An allocation without a known outcome: a reply one byte
+            // short of its header.
+            let short = usize::from(!refusal && pending == Some(i));
+            (
+                func::GSP_RM_ALLOC,
+                h.encode(&[], &mut body).unwrap() - short,
+            )
         } else {
             let t = (0x4000_0000 | (object - g)).to_le_bytes();
             let p = match op {
@@ -2500,7 +2544,7 @@ fn gr_construction(stop: usize, release: Option<usize>, pending: Option<usize>, 
             (func::GSP_RM_CONTROL, h.encode(p, &mut body).unwrap())
         };
         let mut rpc = RpcHeader::request(function, len as u32, i as u32, 0);
-        rpc.rpc_result = if !refusal && pending == Some(i) {
+        rpc.rpc_result = if !refusal && pending == Some(i) && parent == 0 {
             0x56
         } else {
             0
@@ -2660,7 +2704,7 @@ fn gr_construction(stop: usize, release: Option<usize>, pending: Option<usize>, 
         hw.bar1_mutex = mutex;
         s.static_info.fb_length = 0x7_f000_0000;
     }
-    let result = unsafe { hw.ensure_channel_live(s, &mut f.bar, 11, 0, 0, 9) };
+    let result = unsafe { hw.ensure_channel_live(s, &mut f.bar, 11, node, 0, 9) };
     for (table, index) in [(32, 0), (33, 512)] {
         let pt = hw.vaspaces[0].kmd_gr_pts[table].as_ref().unwrap();
         for (i, bytes) in unsafe { pt.as_bytes() }
@@ -2692,7 +2736,7 @@ fn gr_construction(stop: usize, release: Option<usize>, pending: Option<usize>, 
             }
             func::GSP_RM_CONTROL => {
                 let (h, params) = RmControlHeader::decode(p).unwrap();
-                if i == 2 {
+                if i == first_promotion {
                     // First entry of the initializing promotion: MAIN,
                     // not mapped, with its memory type.
                     let (pa, attr) = if video {
@@ -2749,7 +2793,7 @@ fn gr_construction(stop: usize, release: Option<usize>, pending: Option<usize>, 
             assert_eq!(sib.gpfifo_dma.is_some(), at >= index);
             assert!(!sib.ready);
         }
-        assert!(unsafe { hw.ensure_channel_live(s, &mut f.bar, 11, 0, 0, 9) }.is_none());
+        assert!(unsafe { hw.ensure_channel_live(s, &mut f.bar, 11, node, 0, 9) }.is_none());
         if refusal {
             let members = if at == 10 { 1 } else { 2 };
             assert_eq!(queue_pages(hw), 96 + 514 + 25 * members);
@@ -2786,7 +2830,7 @@ fn gr_construction(stop: usize, release: Option<usize>, pending: Option<usize>, 
         assert_eq!(sib.gp_put, 0);
     }
     assert_eq!(
-        unsafe { hw.ensure_channel_live(s, &mut f.bar, 11, 0, 0, 9) },
+        unsafe { hw.ensure_channel_live(s, &mut f.bar, 11, node, 0, 9) },
         None
     );
     assert_eq!(f.bar.read32(NV_PGSP_QUEUE_HEAD_0), sent);
@@ -2832,6 +2876,19 @@ fn gr_construction_orders_member_tokens() {
     for stop in 0..4 {
         gr_token_failure(stop, None);
     }
+}
+
+// The layout that is on without a `Trial` key (2562): the context channel
+// is on a share of its group, its sibling channels on a second one. The
+// requests are those of the old layout with the two shares added, each
+// before the first channel that names it.
+#[test]
+fn the_default_layout_asks_for_a_share_before_the_channels_that_name_it() {
+    DEFAULT_LAYOUT.set(true);
+    for stop in 0..4 {
+        gr_token_failure(stop, None);
+    }
+    DEFAULT_LAYOUT.set(false);
 }
 
 #[test]
@@ -3066,6 +3123,10 @@ enum Hung {
     /// The retry's channel free gets no reply, the firmware frees the
     /// channel afterwards, and the repeated free finds no object.
     DelayedFree,
+    /// The channel owns a group in which a channel of another context is
+    /// quarantined: the owner is its holder, quarantined with it by the
+    /// timeout path, and asked about only after the member is gone.
+    HeldGroup,
 }
 
 /// The release script of the three-channel group: (function, payload).
@@ -3148,6 +3209,59 @@ fn hung_release(
         pack_message_620(f.page(seq), NVDM_TYPE_RM_RPC, &rpc, &entry.1, false, None).unwrap();
     };
     let forced = release_script(group, 1);
+    if case == Hung::HeldGroup {
+        // A channel of another context joined this group, and its release
+        // did not finish: quarantined, still a member in RM.
+        let guest = 9;
+        let g = &mut hw.channels[guest];
+        g.in_use = true;
+        g.stuck = true;
+        g.node_ordinal = 4;
+        g.tsg_handle = group;
+        g.guest_of = 1;
+        // DestroyContext of the owner: the holder of the group, nothing of
+        // it is stopped or freed (it was idle).
+        unsafe { hw.destroy_channel(Some(s), &mut f.bar, u64::MAX, 11) };
+        let ch = &hw.channels[0];
+        assert!(ch.in_use && ch.orphan && !ch.stuck && !ch.unfinished());
+        assert_eq!((hw.stuck_channels(), hw.has_guests(0)), (1, true));
+        // Timeout recovery comes for the group: the holder is quarantined
+        // with its member, and neither is live work.
+        unsafe { hw.destroy_slot(Some(s), &mut f.bar, u64::MAX, 0, true) };
+        let ch = &hw.channels[0];
+        assert!(ch.in_use && ch.orphan && ch.stuck && !ch.unfinished());
+        assert!(ch.userd_dma.is_some() && ch.tsg_handle == group);
+        assert_eq!(hw.stuck_channels(), 2);
+        // While the member is there the holder is not asked about: the
+        // group cannot be freed under it. The member's own retry is
+        // refused on the host here (it has no session identity).
+        assert_eq!(
+            unsafe { hw.recover_stuck(Some(s), &mut f.bar, u64::MAX) },
+            (2, 0)
+        );
+        assert!(!unsafe { HwExecManager::teardown_and_free(manager, Some(s), &mut f.bar) });
+        assert_eq!(f.bar.read32(NV_PGSP_QUEUE_HEAD_0), first);
+        assert_eq!(crate::host::pool_balance(), before);
+        // The member is released: the next pass releases the holder, with
+        // immediate stops, and the group with it.
+        hw.channels[guest].in_use = false;
+        hw.channels[guest].stuck = false;
+        hw.channels[guest].guest_of = 0;
+        for (i, entry) in forced.iter().enumerate() {
+            reply(f, first + i as u32, entry, 0);
+        }
+        crate::host::script_reply_tail(Some(first + forced.len() as u32));
+        assert_eq!(
+            unsafe { hw.recover_stuck(Some(s), &mut f.bar, u64::MAX) },
+            (1, 1)
+        );
+        crate::host::script_reply_tail(None);
+        sent_matches(f, first, &forced);
+        let ch = &hw.channels[0];
+        assert!(!ch.in_use && !ch.stuck && !ch.orphan && ch.userd_dma.is_none());
+        assert_eq!(hw.stuck_channels(), 0);
+        return;
+    }
     if case == Hung::RefusedStops {
         // Known hung: the stops are immediate, and their status and the
         // eviction's are not a gate (stock frees without any stop).
@@ -3317,6 +3431,15 @@ fn a_refused_free_keeps_the_quarantine_and_the_next_pass_resumes() {
 fn a_free_answered_late_is_not_asked_for_forever() {
     let before = crate::host::pool_balance();
     HUNG_RELEASE.set(Some(Hung::DelayedFree));
+    gr_token_failure(3, None);
+    HUNG_RELEASE.set(None);
+    assert_eq!(crate::host::pool_balance(), before);
+}
+
+#[test]
+fn a_quarantined_member_keeps_its_group_holder_until_it_is_released() {
+    let before = crate::host::pool_balance();
+    HUNG_RELEASE.set(Some(Hung::HeldGroup));
     gr_token_failure(3, None);
     HUNG_RELEASE.set(None);
     assert_eq!(crate::host::pool_balance(), before);
@@ -3499,7 +3622,6 @@ fn unresolved_directory_allocation_blocks_reuse_and_a_second_request() {
         mmu::Aperture,
     };
     for fault in [
-        Construction::OuterError,
         Construction::Invalid,
         Construction::WrongOwner(1),
         Construction::Lost,

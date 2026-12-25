@@ -4,6 +4,17 @@ Running engineering log for `nvdriver-windows` (latest status at the top). Updat
 
 ---
 
+## 2026-12-25 · 277 · Quarantine re-ported onto the shared-group release (trial build 20.0.16.2607, pre-flight)
+
+Issue #277, PR #286. `main` `abe030c` (#198) merged into `fix/reset-with-hung-engine`; the release path was re-ported, not merged by hand line for line. Offline only; nothing here ran in the VM or on the card.
+
+- MEASURED on 2602 (the #198 head, job sd): `ctxorder.py nowait` round 1 bugchecked 0x116: DestrCtx direct, `HwOrphan` (holder kept), 600 ms later `HwHung` node 4, Preempt, `RstEngine 4`, DestrCtx compute, `RelFail` with status 0x65 (stop timed out), `RstTimeout`, `RstTmoWhy 4`, `RstTmoRet c0000001`. The shared group does not remove the trigger.
+- Change `[V]`: `destroy_slot` quarantines a slot whose release does not finish (`HwStuck`), with the forced mode (immediate stop, refused stop or eviction not a gate) when the channel is known hung (`HwHung`, chosen by timeout recovery, or a holder whose stop failed). `Session` keeps main's `RelFail` step and reply and adds the no-reply flag and the unanswered free; steps 12 and 13 are the ZCull and the preemption unbind without a reply.
+- The group when a member is quarantined: the member keeps `guest_of`, because it is still a channel of the group in RM. So the owner cannot be released: it stays in use as the holder and takes no new member (`may_host` false). In DestroyContext it is an ordinary holder (`HwOrphan`). In timeout recovery and teardown (`with_guests`), where every member that can go has gone, the holder is quarantined with the member, after an immediate stop if it had work of its own, so neither counts as live work and the reset succeeds. `recover_stuck` asks about members first and about a holder only when it has no member left; a holder that was not quarantined ends through `end_group` (`HwOrphanEnd`) when its last member is released.
+- INFERRED: that the firmware frees a channel out of a group whose other channels are still allocated when the stop was immediate (the orderly case is measured by #198: 20 of 20 order rounds); that the group and its holder are usable or releasable after a member was quarantined.
+- [V] offline: fmt, clippy `-D warnings`, 841 workspace tests, 337 release miniport tests (335 after the merge plus two: the measured sequence through `DxgkDdiResetFromTimeout` with an idle and with a busy holder; a quarantined member keeps its holder until it is released, then the holder goes with immediate stops).
+- Plan for the 5090 run (job hx): as below, now on the shared-group layout: expect `HwOrphan`, `HwHung` node 4, `HwStuck` for the compute slot in DestroyContext, `TdrStuck`, `RstTmoRet 0`, no bugcheck; then whether `HwUnstuck 0` and `HwOrphanEnd` follow once the firmware answers.
+
 ## 2026-12-25 · 277 · A hung engine must not make the timeout reset refuse (trial build 20.0.16.2607, pre-flight)
 
 Issue #277 (the escalation half; why node 4 hangs is not addressed here). Branch `fix/reset-with-hung-engine` from `main` `cfd856a`. Offline only so far; nothing in this entry was run in the VM or on the card.
@@ -13,6 +24,286 @@ Issue #277 (the escalation half; why node 4 hangs is not addressed here). Branch
 - READ (Linux driver, `ga10x_objects.rs` `stop_channel`, citing nv_gpu_ops.c:10960-10988): the stock UVM path sends the stop with the caller's `bImmediate` and only asserts on its status; the eviction goes out whatever the stop returned. READ (stock 621.47 miniport, report_lxf): queue destroy issues no stop and no eviction, only frees. INFERRED: that an immediate stop is answered while the engine is hung, and that a free of a channel on a hung engine is answered; neither was measured. If neither is, the slot stays quarantined and the reset still succeeds.
 - [V] offline: fmt, clippy `-D warnings`, workspace tests, 328 miniport tests (325 plus three: stop without a reply quarantines and a later pass releases, with and without `HwHung`; refused stops on a known hung channel still free it; a refused free keeps the quarantine and the next pass resumes without freeing twice). The reset contract test that expected a refusal for an unreleasable hung channel now expects success with the slot quarantined. `tools/build_sys.ps1` and the PE gate (stack frames) were not run: Linux host.
 - Plan for the 5090 run: guarded hot install, `ctxorder.py nowait` rounds until node 4 hangs; expect `HwStuck` or a clean release in DestroyContext, `TdrStuck` in the reset, `RstTmoRet 0`, no bugcheck, minidump count unchanged; then D3D12/D3D11/CUDA smoke on the same boot to see whether the device is usable or degraded, and a forced hang on nodes 0 and 3 (`TdrHung 1`, `TdrRebld released=1`) to show that path unchanged.
+
+## 2026-12-25: shared group lifetime reworked after the 5090 gate (trial build 20.0.16.2599, not yet run)
+
+- MEASURED on 2595 (VFIO guest, RTX 5090): direct context destroyed while the compute queue of the same device had work pending: 20 of 20 rounds failed (compute fence never completes, node 4 hung, reset timeout, device removed; two bugchecks 0x116). Main's layout: 20 of 20 pass. Cause READ: the host's destruction took the joined compute channel down and withdrew its records.
+- Change `[V]`: a group lives as long as any channel in it. `HwExecManager::destroy_slot`: while channels of other contexts are in a channel's group, its slot stays as the group's holder (`orphan`, no context, klog `HwOrphan`) and nothing of it is stopped or freed in RM; it is released by the ordinary sequence when the last member is (`HwOrphanEnd`). DestroyContext withdraws only its own context's records. Timeout recovery and teardown release members first (`with_guests`). A holder takes no new member (`may_host`): a new direct context gets a group of its own.
+- Not verified until the hardware run: the firmware side of an idle direct channel staying in the group (expected harmless: nothing changes in RM at that moment); the release sequence of the holder after its last member; direct work still queued at DestroyContext is no longer stopped at once when a compute context survives.
+- Gate to repeat on 2599: `pr198/ctxorder.py` order mode 20 rounds (must be 20 of 20), kill mode, 1,000 queue rounds, forced hangs on nodes 3 and 0, the paired benchmark. The nowait mode bugchecks main's layout too (#277) and is not a criterion for this change.
+
+## 2026-12-24 · 736 · 2562 measured, restart trials, rebase onto #184 (trial build 20.0.16.2563 measured against 2562)
+
+Issues #153, #196. Branch `perf/hw-queues`, rebased onto `origin/main` `eab3c93` (#184; no conflicts). 2562 = `a15c839` before the rebase (`C:\Temp\pkg_2562`, signed `.sys` SHA-256 `37C1BFDE...`). Disposable VFIO Windows VM.
+
+- 2563 (pre-flight) is 2562 plus #184 and #188 from main, nothing else: the GPU cache attribute of a system-memory page comes from its allocation (2562: every such page cached unless `Trial\Exp` mask 8), and `Placement::of` sets masks 40h. `validate_all` 6/6 (`C:\Temp\agentwork\a5p2c\validate_2563.log`).
+- Plan: 2562 against 2563 in alternating boots (A1 2562, B1 2563, A2 2562, B2 2563), since a hot install locks the desktop and the attribute is fixed when an allocation is created. Each boot: Cyberpunk, Steel Nomad, Speed Way DX12, Wukong once, then `cbprobe`, `cbts`, `tlbprobe`, `upprobe` twice; request / kept counters and fault records per arm. Every install is a guarded trial; last good is 2562 (set after the restart trials below).
+
+Results:
+
+- MEASURED, 2562 default layout, no `Trial\Exp`, boot of 18:00 (`C:\Temp\agentwork\a5p2b\quick.log`), one run each, no fault record:
+
+| workload | 2562 | 2552 / mask-0 reference |
+|---|---|---|
+| Steel Nomad | 13,405 (575 W, 64 C) | 12,780 to 12,841 |
+| Speed Way DX12 (suite tag `sbedx`) | 49,678 | 44,166 to 44,855 |
+| Cyberpunk | 71.13 fps | 69.67 to 71.24 fps |
+| Wukong (1080p, cinematic), average / minimum | 110 / 64 fps | 109 to 110 fps average |
+
+  Forced hang on node 3 and on node 0 in the same boot: both recovered, d3d12 16/16 and cuda 6/6 after each, 44 slots in use before and after, minidump count 5.
+- MEASURED, gate on 2562 default layout in the boot of 18:54 (`a5p2b\gate_g2.log`), run again because the default changed:
+
+| step | result |
+|---|---|
+| forced hang node 3, twice | recovered; d3d12 16/16, cuda 6/6 after each |
+| forced hang node 0, twice | recovered (24 s and 14 s); d3d12 16/16, cuda 6/6 after each; device OK |
+| Steel Nomad loop, 20 minutes | 7 runs, 13,296 to 13,381, no fault record |
+| capability groups | d3d12 16/16, d3d11 3/3, opencl 4/4, cuda 6/6, directml 3/3 |
+| 1,000 queue create / release rounds | PASS, worst round 90 ms, slots 45 -> 45 |
+| probe sweep, 249 metrics against stock, twice | below 0.90: 44 and 47; 0.90 to 1.10: 163 and 159; above 1.10: 42 and 43 (2561 mask 0: 53 / 160 / 36) |
+| minidumps | 5, unchanged |
+
+  Probe metrics where mask 5400h was below 0.95 of mask 0 on 2561 (12 of 249, `a5p2b\probes_m.txt`, `probes_0.txt`): `par2` heavy_ms_per_packet x32 0.529 and x8 0.556 (stock's level, 0.99 / 1.00 of stock: compute no longer waits behind it); `cbts_a` cb_300k.exec_ms 0.652; `cbts_solo` cb_300k.exec_ms 0.868; `gpubench_a` tex_rand.med_ms 0.883; `cbprobe_solo` cbonly_100k 0.923; `upprobe` 256M cpu_read_MBps 0.927; `par` compute_64k.alone 0.928; `gpubench3` rt_tiny+big churn 0.938; `tlbprobe` upload_1x16MiB 0.949; `cbts_a` cb_30k.exec_ms 0.950. 35 metrics above 1.05. The two sweeps of 2562 with the same mask differ by up to 1.49 on single `cb_300k` lines, so single lines of that list are inside the run-to-run spread.
+- MEASURED, the warm restart of 15:06 (guest clock) on 2562, hot-installed over 2561 after the gate: the VM never reached Windows (host: two hours in firmware, "Display output is not active", one vCPU at 100 %, no disk write; a warm VM reset did not help; a cold start booted in 20 s). The guest's System log shows the normal end of shutdown (1074, 6006, Kernel-Power 109 / 577, Kernel-General 13) and then the cold boot. Issue #196.
+- MEASURED, restart trials (gap = System log 1074 to the next Kernel-General 12; the host watchdog would show as more than 300 s):
+
+| trial | build / layout | what ran in the boot before the restart | gap | result |
+|---|---|---|---|---|
+| 0 | 2562 default, hot over 2561 | 4 h on 2561: three-arm benchmarks, gate under 5400h, hot install, `par` x3 | 7,448 s | hung in firmware |
+| h1 (host) | 2562 default, cold boot | `par.py` | 16 s | clean, then rolled back by the boot guard |
+| h2 (host) | 2552 | `par.py` | 16 s | clean |
+| d1 | 2562 default, hot over 2552 | hot install, `par` + `par2` | 18 s | clean |
+| a1 | 2562 default | the four workloads, forced hang node 3 and node 0 | 20 s | clean |
+| a2 | 2562 default | `par` + `par2` | 14 s | clean |
+| c1 | 2562 default | nothing (desktop only) | 14 s | clean |
+| b1 | 2562, mask 10_0000h admitted (old layout) | `par` + `par2` | 14 s | clean |
+| b2 | 2562, mask 10_0000h admitted (old layout) | `par` + `par2` | 14 s | clean |
+| a3 | 2562 default | `par` + `par2` | 15 s | clean |
+| d2 | 2562 default, `Trial\Exp` 0 admitted | `par` x3, the whole gate above, hot reinstall of 2562 over itself, `par` x3 | 20 s | clean |
+
+  Not reproduced: 9 clean warm restarts of 2562 (7 with the shared group, 2 with the old layout). The hang does not follow the layout in these trials, so nothing in the release path was changed. Open item, issue #196: stock's `DxgkDdiSetPowerState` on the shutdown transition is not read; ours touches no hardware there (READ: `wddm_state::set_power_state`), and `dxgk_ddi_reset_device` is empty as stock's is [A].
+- The rollback of 2562 to 2552 after the host's first trial was the boot guard (MEASURED, `C:\Temp\bootguard.log`): a trial build survives one boot unless `C:\Temp\trial_pending.txt` is reset or removed; the host's restart was the second boot.
+- Last good: 2562 (`C:\Temp\last_good.txt`), set after trial d2: restarts clean, every workload at or above 2552's range.
+- MEASURED, #184 on GB202: 2562 (A, before #184) against 2563 (B, `ded956b`, signed `.sys` SHA-256 `A15B69A6...`) in four alternating boots, one run of each workload per boot, then the four probe families twice (`C:\Temp\agentwork\a5p2c\arm_A1.log`, `arm_B1.log`, `arm_A2.log`, `arm_B2.log`, `ab_probes.txt`). Not same-boot: a hot install locks the desktop, and the attribute is fixed when an allocation is created.
+
+| workload | A1 2562 | B1 2563 | A2 2562 | B2 2563 | 2552 / mask-0 reference |
+|---|---|---|---|---|---|
+| Cyberpunk, fps | 70.77 | 70.53 | 70.49 | 71.20 | 69.67 to 71.24 |
+| Steel Nomad | 13,398 | 13,382 | 13,395 | 13,322 | 12,780 to 12,841 |
+| Speed Way DX12 (suite tag `sbedx`) | 49,416 | 49,534 | 49,512 | 49,600 | 44,166 to 44,855 |
+| Wukong, average / minimum fps | 109 / 58 | 110 / 63 | 110 / 58 | 110 / 64 | 109 to 110 average |
+| fault records | none | none | none | none | |
+| allocations by requested cache mode 0 / 1 / 2 at the end of the arm | 7 / 23,768 / 8,994 | 7 / 23,762 / 9,076 | 7 / 23,567 / 9,067 | 7 / 23,456 / 9,046 | |
+| kept mode 1 / 2 | 0 / 32,769 | 23,762 / 9,083 | 0 / 32,641 | 23,456 / 9,053 | |
+
+  Every workload of 2563 is inside the range of 2562 (Steel Nomad on 2562 in this entry: 13,296 to 13,405; B2's 13,322 is inside it) and above 2552. Probes (`cbprobe`, `cbts`, `tlbprobe`, `upprobe`; 118 time and rate metrics, 4 values per arm): one metric is slower on 2563 outside both arms' ranges, `cbts_a` cb_10k.wall_ms, 0.353 ms (0.268 to 0.383) against 0.398 ms (0.388 to 0.407), ratio 0.89; none is faster outside the ranges. `cbts` cb_300k.gpu_ms was 2.76 and 2.87 ms in boot B1 against 2.30 to 2.44 on 2562, and 2.32 and 2.33 in boot B2, so it does not follow the build. `upprobe` copy and CPU read rates are within 1 % at every size from 1 MiB up. Single outliers of 12 to 33 ms in `tlbprobe` default_64x16MiB occur in both arms (A2, B1, B2). Minidump count 5 throughout.
+- READ: the kept mode is bits 3:2 of attribute word 2, and the leaf writer maps a page GPU-cached when they equal 1 (`Metadata::cache_attr`). 2562 kept mode 2 for every allocation and mapped all of them cached without looking at it; 2563 keeps the request, so about 9,000 of 32,500 allocations (those that ask for mode 2) are no longer GPU-cached. INFERRED from the table: on this card in this VM those allocations do not carry the cost that milestone 732 measured (Cyberpunk 21.78 -> 72.16 fps); the allocations that matter there ask for mode 1 and stay cached. Not measured: bare metal, and a CPU where the coherent mapping changes behaviour (#184's reason).
+- 2563 has had two warm restarts (16 s and 20 s) and no gate run (forced hangs, queue rounds) of its own. Last good stays 2562; the guest was put back on 2562 (hot install, then restart).
+
+---
+
+## 2026-12-24 · 736 · Shared group: release path verified on 2561, three-arm benchmarks, the layout becomes the default (trial build 20.0.16.2562, pre-flight)
+
+Issue #153. Branch `perf/hw-queues`. 2561 = `fc6fed3` (`C:\Temp\pkg_2561`, signed `.sys` SHA-256 `E44A044B...`). 2552 stays last good. Disposable VFIO Windows VM. Clock note: after every boot this VM's clock runs 3 h ahead until a correction about 75 minutes later (System log, Kernel-General id 1); the step back stopped the power sampler of the benchmark script, so one run of the series hung in its wait. Stamps in `C:\Temp\agentwork\a5p2b` before 13:01 are 3 h ahead.
+
+- MEASURED on 2561 after a guarded restart (`a5p2b\rel_b40000`, `rel_b80000`, `rel_b45400`, `rel_b85400`): four deliberately refused attempts (masks 40000h, 80000h, each without and with 5400h). Each gives `RootFail` and `RelHalf`, no `RelFail`, `RelStop` or `RelEvict` record, and the channel table after the context is destroyed equals the one before. The hot reinstall of the same package after them took (status OK, counters reset, slots 39 -> 18, minidump count 5, unchanged). On 2560 one such attempt had pinned a slot and the reinstall ended in code 43. The firmware did not refuse the stop or the eviction of a channel that was never enabled (no `RelStop` / `RelEvict` record); the INFERRED refusal of 2560's pre-flight was wrong for these cases.
+- MEASURED, second boot of the same-boot comparison, arms rotated 0 / 5400h / 5580h (`a5p2b\ab_j-*.txt`; 5580h = 5400h plus the two preemption binds, `GfxpOk` and `CprOk` recorded); no fault record in any run, 67 C at most:
+
+| workload | mask 0 | mask 5400h | mask 5580h | 5400h against 0 |
+|---|---|---|---|---|
+| Steel Nomad | 12,780 and 12,841 | 13,340 and 13,355 | 13,273 and 13,328 | +4.2 % |
+| Speed Way DX12 (suite tag `sbedx`) | 44,855 and 44,723 | 49,687 and 49,736 | 49,648 and 49,935 | +11.0 % |
+| Cyberpunk, three rounds | 71.24, 69.67, 69.99 fps | 69.57, 69.74, 71.07 fps | 69.84, 70.48, 69.47 fps | -0.2 %, inside the spread |
+| Wukong (1080p, cinematic), average / minimum | 110 / 62 and 109 / 66 fps | 109 / 60 and 109 / 67 fps | 110 / 28 and 108 / 31 fps | none seen (whole fps) |
+
+  The third 5580h Cyberpunk run spans the clock correction (its frame count, 4,463 against 4,565 and 4,512 of its neighbours, agrees with its average). Wukong's minimum under 5580h is 28 and 31 fps in the two rounds against 60 to 67 in the other four runs: one deep dip per run, at the same place of the curve, not seen with 0 or 5400h. Board power under Speed Way: 532 / 534 W with mask 0, 575 W with either layout.
+
+  `par` / `par2` in the same boot (`a5p2b\par_u0`, `par_u5400`, `par_u5580`), stock time over ours: mask 0 0.06 to 0.37 on the compute lines; 5400h 0.94 to 1.96 on every line; 5580h 0.93 to 2.10. The heavy packet is not starved in either (0.98 to 1.01).
+- Choice: 5400h. 5580h is not faster anywhere (Steel Nomad 0.4 % lower in both rounds, the rest inside the spread) and Wukong's minimum drops under it, so the two binds stay trial bits (80h, 100h). Why the binds cost a frame in Wukong is not read.
+- 2562 (pre-flight): `wddm_state::effective_exp`: the layout bits 5400h are on without any `Trial` key. Trial bit 10_0000h (`EXP_OLD_LAYOUT`) takes the layout bits as the mask gives them: alone it is the layout of 2552, with layout bits it selects exactly those. The diagnostic masks 800h, 2000h, 8000h, 1_0000h and 2_0000h are removed (the bits do nothing). The refusal test bits 40000h / 80000h stay. `TrialExp` at device start records the effective mask in its third word. Host tests: `the_shared_group_is_on_without_a_mask_and_one_bit_turns_it_off`, `the_default_layout_asks_for_a_share_before_the_channels_that_name_it`; the older construction fixtures run under `EXP_OLD_LAYOUT`.
+- Plan: validate_all, install, cold boot, one run of each of the four workloads, one forced hang on node 0 and on node 3, both without a mask. Last good only if every workload is at least at 2552's level inside the boot-to-boot spread.
+
+---
+
+## 2026-12-24 · 736 · Release of a half-built channel: the refusal of an allocation is a reply, not an unknown outcome (2560 measured, trial build 20.0.16.2561, pre-flight)
+
+Issue #153. Branch `perf/hw-queues`. 2560 = `a79c3dc` (`C:\Temp\pkg_2560`, signed `.sys` SHA-256 `A47B8518...`), hot-installed in the boot of 13:08 (the install took: that boot had only accepted attempts). 2552 stays last good. Disposable VFIO Windows VM.
+
+- MEASURED on 2560 (`C:\Temp\agentwork\a5p2b\rel_a40000`, mask 40000h, no shared group): the first sibling channel is refused (`SibFail` stage 1, status 22h), the context gets no channel (`RootFail`), and at its destruction the release ends at its precheck: `RelFail` step 2, before any request. The channel table goes from 18 to 19 slots in use and stays there. So the inference of the entry below (a refused stop) was wrong: no stop was ever sent.
+- READ (`gsp_session.rs`, `alloc_reply`): a reply to an allocation whose RPC result word is not zero was returned as `Err`, which `forward_rm_alloc_live` reports as `AllocReceipt::Unresolved`, the receipt for a request without a known outcome. Every caller then marks the channel's owner unresolved, and `matches_session` refuses an unresolved owner for good. The control path and the FREE path return the same word as their status. MEASURED with it: the firmware reports the refusal of an allocation in that word (22h here; 1Fh and 31h on 2557 / 2558, where the contexts stayed in the table the same way).
+- 2561: `alloc_reply` returns such a reply as the status of the request, so the receipt is `Absent`: the object does not exist, its handle is not kept, and the owner stays resolved. INFERRED, not READ from 621.47: that the firmware has created nothing when it answers an allocation with a status; the release of the half-built channel on 2561 tests it (a FREE of a handle that does not exist would be refused and recorded).
+- 2561 also changes what 2560 did to the release: the stop and the eviction are asked for as before 2560 (the fixture of the miniport tests is back to its old sequence). For a channel that never had an enable sent, a refusal of either that comes with a status is recorded (`RelStop`, `RelEvict`) and does not keep the channel; a request without a reply still does (`wddm_state::release_plan`, host test `a_refusal_does_not_keep_a_channel_that_was_never_enabled`). Whether the firmware refuses the stop of a channel that was never enabled is not known yet; the records will say.
+- `RelFail` step 2 now carries which condition held (admitted, registered queue, owner kind).
+- Plan: validate_all, install (it will not take in this boot: one channel is held), guarded restart with `Trial\Exp` = 0 and `Trial\Hang` = 1, then masks 40000h, 80000h, 45400h, 85400h with the channel table before and after each; then the gate for 5400h in that boot, and at its end a hot install, which has to take.
+
+---
+
+## 2026-12-24 · 736 · Release of a half-built channel: a channel that was never enabled is unwound by frees alone (trial build 20.0.16.2560, pre-flight)
+
+Issue #153. Branch `perf/hw-queues`, rebased onto `origin/main` `b74e5d2` (the squash of PR #178 holds everything up to `2ebacee`; the nine commits after it remain). 2552 stays last good. Disposable VFIO Windows VM.
+
+- READ (this tree): `dxgk_ddi_stop_device` -> `stop_runtime` returns `STATUS_UNSUCCESSFUL` (`StopHeld`) when `HwExecManager::teardown_and_free` finds a channel slot still in use. A slot stays in use when `HwChannel::release_objects` returns false, and it set the owner to unresolved before its first request, so no later call could release it either. That is the device that would not stop and the image that would not unload after a refused shared-group attempt (four times on 2556 to 2559).
+- MEASURED earlier (`C:\Temp\agentwork\a5p2\par_s5400\klog.txt`, 2558): the context whose joined channel was refused (`c00000a2`) is still in the table at the next two releases of a group owner (`HwGuestOff` twice, the second time for a different owner in the reused slot); the half-built node-3 contexts of `par_q400` / `par_r400` are destroyed with no `GrZcOff` and no `PrivFree`, so their release ended before the ZCull unbind: at the stop request.
+- INFERRED, to be MEASURED on 2560: the firmware refuses `A06F_0112h` (stop) for a channel that was never enabled.
+- 2560: `wddm_state::release_plan` (host test `a_channel_that_was_never_enabled_is_released_by_frees_alone`). A channel for which no enable was sent is released without the stop; its eviction is still asked for, and a refusal with a status does not keep the channel (a request without a reply still does). An enabled channel is released as before. Every place the release can end now writes `RelFail` (context, step, object, reply). The owner of a group is not released while a channel that joined it could not be (`RelFail` step 12); before, the group was freed under it.
+- Two test bits in `Trial\Exp`: 40000h asks for the first sibling channel of a context with a class the firmware does not have (the context's channel stays promoted, bound and never enabled); 80000h does the same for the compute object of a node-4 channel (channel allocated, no objects). Both work with and without the shared-group mask.
+- Plan: validate_all, hot install (the current boot has only accepted attempts), then `par` with masks 40000h, 80000h, 45400h, 85400h, each followed by the channel table and `RelFail` / `RelHalf` records, then a second hot install, which has to take.
+
+---
+
+## 2026-12-24 · 736 · Shared group trial: results on 20.0.16.2559; the firmware accepts mask 5400h, compute beside graphics is at stock's level, Steel Nomad and Speed Way rise
+
+Issue #153. Branch `perf/hw-queues`. 2559 = `a033a80` (signed `.sys` SHA-256 `BFC0BD0D...`, `C:\Temp\pkg_2559`); 2552 stays last good. Disposable VFIO Windows VM, guarded restart 6 (boot guard 0 -> 1, minidump count 5, unchanged, driver status OK). The hot install of 2559 after the refused attempts on 2558 did not take (fourth time). Everything below is one boot (13:08), no `Trial` value on disk, the mask set at run time.
+
+Mask 5400h = 400h (the node-3 channel of an address space sits on a context share with flags 0; the node-4 channel of the same address space joins that group on a share of its own with flags 1, channel flags 10h, compute-queue objects) + 1000h (sibling channels name a share) + 4000h (the siblings of a context get one share of their own with flags 1).
+
+- MEASURED (`C:\Temp\agentwork\a5p2\par_t5400`, `par_t0`, `par_t5400b`): the firmware accepts every allocation (group, three kinds of share, joined channel, its objects and bind); no `SibFail`, `GrObjErr`, `RootFail` or fault record. A compute-queue packet beside a busy direct queue of the same device, median ms:
+
+| | stock 621.47 | mask 0 | mask 5400h, run 1 | mask 5400h, run 2 |
+|---|---|---|---|---|
+| `par` compute 64 KiB | 0.174 | 2.149 | 0.110 | 0.089 |
+| `par` compute 16 MiB | 0.135 | 2.154 | 0.106 | 0.112 |
+| `par2` x8 | 2.903 | 9.180 | 2.895 | 2.889 |
+| `par2` x32 | 11.271 | 30.264 | 11.225 | 11.227 |
+| heavy packet during `par2` x8 / x32 | 5.49 / 6.23 | 3.07 / 3.37 | 5.47 / 6.24 | 5.56 / 6.24 |
+| `par` second direct queue 64 KiB | 2.116 | 2.228 | 2.226 | 2.263 |
+
+  As a share of stock (stock time over ours): `par` 1.20 to 1.96, `par2` 1.00, the heavy packet 0.98 to 1.02 (not starved; with mask 0 it was faster than stock's because the compute queue waited). The step criterion (0.9 of stock) is met in both runs. The two queues now overlap as on stock.
+- MEASURED, same boot, alternating mask 0 / 5400h, two pairs each (`a5p2\ab_h-sn.txt`, `ab_h-wk.txt`, `ab_h-cp.txt`, `ab_h-sbedx.txt`; Wukong read from the result screens in `C:\Temp\bench\a5p2-h-wk-*`); no fault record in any of the 16 runs, 67 C at most:
+
+| workload | mask 0 | mask 5400h | change | stock (other boots) |
+|---|---|---|---|---|
+| Steel Nomad | 12,826 and 12,838 | 13,149 and 13,313 | +3.1 % | 14,235 |
+| Speed Way DX12 (suite tag `sbedx`) | 44,279 and 44,166 | 49,188 and 49,190 | +11.2 % | 51,619 |
+| Cyberpunk | 70.58 and 70.48 fps | 70.09 and 71.62 fps | +0.5 %, inside the spread | 68.68 |
+| Wukong (1080p, cinematic) | 110 and 110 fps | 110 and 109 fps | none seen (whole fps) | 122 |
+
+  Board power under Speed Way rises from 526 / 528 W to 571 / 572 W (Steel Nomad 575 W both ways): with mask 0 the card idled part of the time in Speed Way. Against the stock numbers of earlier boots Steel Nomad goes from 0.90 to 0.93 and Speed Way from 0.86 to 0.95; Wukong, which submits nothing on node 4, does not move. So the missing overlap of the compute queue was part of the Steel Nomad and Speed Way deficit and none of Wukong's.
+- Not done: forced hangs on node 0 and node 3 with the mask, a long loop, the full sweep. Mask 5400h therefore stays a trial value and is not proposed as a default.
+- Open: after a refused shared-group attempt the image does not unload (four hot installs failed with the device in the failed-start state until a restart). INFERRED from reading `destroy_channel` / `release_objects`, not shown: a context whose channel build failed half-way stays owned, and its release returns early when a stop or free is refused, which keeps its storage and the image. Whether a boot with only accepted attempts unloads is not tested.
+- Masks 2000h, 8000h, 10000h, 20000h, 800h were diagnostic and are not needed for the accepted layout.
+
+---
+
+## 2026-12-24 · 736 · Shared group trial: firmware replies on 2558; the joined channel gets channel flag 10h (trial build 20.0.16.2559, pre-flight)
+
+Issue #153. Branch `perf/hw-queues`. 2558 = `0c928ca` (`C:\Temp\pkg_2558`); 2552 stays last good. Disposable VFIO Windows VM, guarded restart 5 (boot guard 0 -> 1, minidump count 5, unchanged, driver status OK). The hot install of 2558 after the refused attempts on 2557 did not take (third time).
+
+- MEASURED on 2558 (`C:\Temp\agentwork\a5p2\par_s5400`, `par_s15400`, `par_s5c00`; every probe failed with a context that got no channel, no fault record):
+
+| mask | node-3 context channel (share flags 0) | its sibling channels | node-4 channel joining the group (own share, flags 1) |
+|---|---|---|---|
+| 5400h (siblings on one share of their own, flags 1) | accepted | accepted, objects and bind accepted | channel and copy object accepted, compute object (CEC0h) refused 31h |
+| 15400h (same, siblings with channel flags 0) | accepted | compute object (CEC0h) refused 31h | not reached |
+| 5C00h (as 5400h, joined channel with the full object set) | accepted | accepted | first graphics-engine object (CD40h) refused 31h |
+
+- So, MEASURED: the firmware accepts graphics-engine objects on a channel with flags `1000_0010h` on a flags-1 share and on a channel with flags 0 on the flags-0 share, and refuses them (31h) for flags `1000_0010h` on the flags-0 share (2557, masks 1400h / 3400h) and for flags 0 on a flags-1 share. Copy-engine objects are not affected. INFERRED: flag 10h selects the second runqueue and must agree with the kind of share; which of the two bits decides is not measured.
+- READ (`a5p2\rea_tsg_queue.md` 2.4, 621.47 `140e7051a..140e70821`): stock sets 10h in the channel flags of a compute-only queue channel on a flags-1 share.
+- 2559, no change without a `Trial` value: with 400h the joined node-4 channel is allocated with flags 10h; mask 20000h gives it `1000_0010h` instead.
+- Plan: validate_all, install, guarded restart, `par` / `par2` with masks 5400h, 25400h, then the accepted one with 180h; criterion `par` / `par2` at 0.9 of stock without starving the heavy packet.
+
+---
+
+## 2026-12-24 · 736 · Shared group trial: firmware replies on 2557; three switches for the sibling channels behind `Trial\Exp` masks 4000h / 8000h / 10000h (trial build 20.0.16.2558, pre-flight)
+
+Issue #153. Branch `perf/hw-queues`. 2557 = `46baf1f` (`C:\Temp\pkg_2557`); 2552 stays last good. Disposable VFIO Windows VM, guarded restart 4 (boot guard 0 -> 1, minidump count 5, unchanged, driver status OK). The hot install of 2557 after the refused attempt on 2556 did not take either (device in the failed-start state until the restart): a refused shared-group attempt leaves the image unloadable. Cause not found.
+
+- MEASURED on 2557 (`C:\Temp\agentwork\a5p2\par_r400`, `par_r1400`, `par_r3400`; in each the share with flags 0, the node-3 channel on it, its graphics context and its depth-cull bind were accepted, and the context then got no channel, so the probe failed with `887A0005h`):
+
+| mask | first sibling channel (the indexed producer) | status |
+|---|---|---|
+| 400h (sibling names no share) | channel allocation refused | 1Fh |
+| 1400h (sibling names its context channel's share) | channel accepted, compute object (CEC0h) refused | 31h |
+| 3400h (same, group without an address space) | channel accepted, compute object (CEC0h) refused | 31h |
+
+- So a channel of a group that has a share must name one, and the group's address space is not what the refusal depends on.
+- INFERRED, not shown: the sibling channels of an indexed context are allocated with channel flags `1000_0010h`. READ (`a5p2\rea_tsg_queue.md` 2.4): 621.47 `140e7051a` sets flag 10h only for a type-2 queue with private flag bit 10, and `14191a3b0` puts such a queue on a share with flags 1. A channel with flag 10h on a flags-0 share may be what the firmware refuses.
+- 2558, no change without a `Trial` value, each with 400h: mask 4000h (with 1000h) gives the sibling channels of a context one share of their own with flags 1 (freed after the sibling channels, before the context channel's share); mask 8000h binds a sibling to the context images before its objects are allocated (a new `SibFail` stage 5 when that bind fails); mask 10000h allocates the siblings with the context channel's flags. 8000h and 10000h are diagnostic.
+- Plan: validate_all, install, guarded restart, `par` / `par2` with masks 5400h, 9400h, 11400h, then the accepted one with 180h; criterion `par` / `par2` at 0.9 of stock without starving the heavy packet.
+
+---
+
+## 2026-12-24 · 736 · Shared group trial: 2556 after a restart; failure records for sibling channels and a group without an address space behind `Trial\Exp` mask 2000h (trial build 20.0.16.2557, pre-flight)
+
+Issue #153. Branch `perf/hw-queues`. 2556 = `76e5fd0`; 2552 stays last good. Disposable VFIO Windows VM, guarded restart 3 (boot guard 0 -> 1, minidump count 5, unchanged, driver status OK).
+
+- MEASURED on 2556, mask 0 (`a5p2\par_q0`): the deficit is unchanged (`par` compute beside graphics 0.063 / 0.081 of stock, `par2` 0.317 / 0.373).
+- MEASURED on 2556, mask 400h (`a5p2\par_q400`): the firmware accepted the share with flags 0, the node-3 channel on it, its graphics context and its depth-cull bind; the context then got no channel (`RootFail`, three group members wanted) and both probes failed to create their queue (`887A0005h`). No object was refused (`GrObjErr` absent), so a sibling channel failed at its allocation, its context bind or its token; none of those three wrote a record. Which one is not known. Mask set back to 0; no fault record, no reset.
+- 2557, no change without a `Trial` value: a `SibFail` record at each of those three exits (channel handle, member, stage 1 allocation with the status / 2 objects / 3 bind / 4 token). `Trial\Exp` mask 2000h, with 400h: the group of the node-3 channel names no address space. READ: the group of a hardware-scheduled context on 621.47 is allocated with an all-zero block but the engine type (`141915c90`), and every queue channel names a share (`140e7051a`..`140e70821`, `+18h`). INFERRED: a group that names an address space and channels that name shares are two models the firmware does not mix; 3400h is the layout read from stock.
+- Plan: validate_all, install, guarded restart (a hot install after a refused attempt did not take on 2556), `par` / `par2` with masks 400h (reads the stage), 1400h, 3400h, then 3580h.
+
+---
+
+## 2026-12-24 · 736 · Preemption bind: results on 20.0.16.2554; one channel group for the direct and the compute queue behind `Trial\Exp` mask 400h (trial build 20.0.16.2555, pre-flight)
+
+Issue #153. Branch `perf/hw-queues`. 2554 = `33bce6d` (signed `.sys` SHA-256 `02BF453C...`, `C:\Temp\pkg_2554`); 2552 stays last good. All in the disposable VFIO Windows VM: one guarded hot install and one guarded restart of 2554 (boot guard 0 -> 1, minidump count 5, unchanged).
+
+Preemption bind (control `2080_1211h`), 2554:
+
+- MEASURED, hot install, `par` / `par2` (`C:\Temp\agentwork\a5p2\par_m*`; a compute-queue packet beside a busy direct queue of the same device; stock 0.13 to 0.17 ms and 2.90 / 11.27 ms, heavy packet 5.5 / 6.2 ms):
+
+| mask | firmware reply | `par` compute packet | `par2` x8 / x32 | heavy packet during `par2` |
+|---|---|---|---|---|
+| 0 | | 2.16 ms | 9.18 / 30.26 ms | as before |
+| 100h (compute form) | accepted, 5 of 5 | no change | no change | |
+| 180h (graphics + compute form) | both accepted | 1.23 ms | 6.39 ms (x8) | |
+| 190h (+ compute timeslice 4000) | | 1.23 ms | 3.98 / 14.66 ms | 7.6 / 9.4 ms |
+| 1A0h (+ graphics timeslice 125) | | 0.31 ms | 3.63 / 14.2 ms | 18 / 19 ms |
+| 1B0h (both timeslices) | | 0.31 ms | 3.06 / 11.90 ms | 43.7 / 59.5 ms |
+
+  With the graphics form bound, the firmware does preempt the direct queue's group (the compute packet no longer waits for the end of the 2 ms graphics packet), and the timeslices of `140e33f20` bring `par2` to 0.95 of stock, but only by starving the direct queue (heavy packet 43.7 / 59.5 ms against 5.5 / 6.2 ms on stock). Stock's two queues overlap (the shares add up to 137 %), which two groups taking turns on one engine cannot give.
+- MEASURED, cold boot, one boot, two rounds, Steel Nomad (`a5p2\ab_g.txt`): mask 0: 12,890 and 12,777; 180h: 12,820 and 12,714; 190h: 12,805 and 12,797; 1B0h: 12,630 and 12,675. No fault record in the eight runs, 68 C at most. The bind does not raise the score; 1B0h lowers it by 1.4 %. Masks 80h to 200h stay trial values.
+- MEASURED (channel report at context destruction): Steel Nomad and Wukong both submit on a node-4 context (the compute queue) beside node 3: 7,814 and 31,098 submissions in one run.
+
+One channel group, 2555, pre-flight:
+
+- READ (`a5p2\rea_tsg_queue.md`): with hardware queues 621.47 builds one group (class A06Ch, `141915c90`) per context and every queue of the context is a channel under it, bound through the channel parameter `+18h` to a context share (class 9067h, `141916340`: parent the group, 10h bytes, flags 0 for index 0, 1 for a queue on a non-zero index, 3 with flag bit 12); a type-2 queue channel holds a copy object on the second engine instance and a compute object only (`14198e250`, `14198e4b0`). On the software-scheduled path each context has its own client and group (`gap\rea_tsg_share.md`), with one share of flags 0 (`140e724a0`).
+- NOT derived: what the stock user-mode driver passes at CreateHwQueue for a direct and a compute queue (index, type), and whether both are queues of one context. INFERRED from the measured overlap: they share a group, the compute queue on a share with flags 1.
+- 2555, no change without a `Trial` value: `Trial\Exp` mask 400h. A node-3 channel created while the bit is set gets a share with flags 0 (its sibling channels use the same one). A node-4 channel created while the bit is set, in an address space that has such a node-3 channel, is allocated under that channel's group on a share of its own with flags 1, with the type-2 object set (mask 800h: the full set), the group's `MAIN` and patch images, no bind of its own and no timeslice. This joins two software-scheduled contexts, which stock does not do; it is the experiment that shows what one group gives before hardware queues exist here.
+- Teardown: a joined channel frees its channel and share and leaves the group; destroying the owner's channel first releases the channels that joined (their contexts get a channel in a group of their own at their next root update). A hang on either queue resets what the firmware resets for the group.
+- Plan: validate_all, guarded hot install, `par` / `par2` with masks 400h, 580h; if the firmware accepts it, guarded restart and same-boot pairs of the four benchmarks.
+- MEASURED on 2555 (`9783ff1`, hot install, mask 400h): the firmware accepted the share with flags 0 and the node-3 channel on it, then refused the compute object of that context's first sibling channel, which named the same share (status 31h); the context got no channel and both probes failed to start. Why the firmware refuses it is not derived. READ: on stock's software path only the context channel passes a share (`140e70d00`), so 2556 (`76e5fd0`; signed `.sys` SHA-256 `192AA31E...`, `C:\Temp\pkg_2556`) passes none for sibling channels unless mask 1000h is set; validate_all 6/6.
+- MEASURED: the hot install of 2556 after that failed attempt did not take (`setupapi.dev.log`: the old driver did not unload, the new `DriverEntry` returned `C0000035h`, device in the failed-start state, restart required). The kernel log had been cleared by the probe script, so which object kept the 2555 image loaded is not known; the suspect is the channel left half built by the refused attempt. A guarded restart follows; 2556 runs its default path until a mask is set.
+
+---
+
+## 2026-12-24 · 736 · Doorbells: results on 20.0.16.2553; preemption bind `2080_1211h` behind `Trial\Exp` masks 80h / 100h (trial build 20.0.16.2554, pre-flight)
+
+Issue #153. Branch `perf/hw-queues`. 2553 = `10fa97e` (signed `.sys` SHA-256 `1019AB25...`, `C:\Temp\pkg_2553`); 2552 stays last good. All in the disposable VFIO Windows VM, one guarded hot install and one guarded restart of 2553 (boot guard 0 -> 1, minidump count 5, unchanged).
+
+Doorbells (step 1 of the job), 2553:
+
+- READ, 621.47 `140e7edd0` (the indexed producer; `C:\Temp\agentwork\a5p2\rea_kick.md`): stock itself publishes the producer channel twice in one submission, the transition record alone at `140e7f323` and the list with the completion words at `140e7fe4a`, both with `140e561b0(pb, 1)` -> `140e55ee0`, which writes GPPut and the doorbell only when GPPut changed (`140e55f3a..f40`). Between them it publishes each used descriptor channel and the main channel. So the two producer doorbells of this tree are stock's behaviour and the fold of mask 40h departs from stock. The acquire of the record's sequence exists only on a lane transition (`140e7f5eb..f665`, `140e7fa02..fa5e`).
+- MEASURED, same boot, alternating, per run the counter deltas (`C:\Temp\agentwork\a5p2\ab_k*.txt`, `ab_kw*.txt`):
+
+| workload | mask | score | doorbells per indexed submission | by site (record / sibling / main / list) |
+|---|---|---|---|---|
+| Steel Nomad | 0 | 12,885 and 12,737 | 4.07 | 83,175 / 83,175 / 88,753 / 83,175 |
+| Steel Nomad | 40h | 12,821 and 12,829 | 3.06 | 0 / 82,731 / 87,787 / 82,731 |
+| Wukong (1080p, cinematic) | 0 | 109 and 109 fps | 4.14 | 992,289 / 992,289 / 1,024,343 / 992,289 |
+| Wukong | 40h | 109 and 109 fps | 3.14 | 0 / 1,015,899 / 1,048,093 / 1,015,899 |
+
+  The count falls by a quarter (one doorbell of four), not by a third: the other three are on three different channels. No score change outside the run-to-run spread (Steel Nomad means 12,811 and 12,825; the second run without the bit, 12,737, loaded while a `cargo check` ran on the VM and is the low one). No fault record in any of the eight runs. Mask 40h stays a trial value and is not proposed as a default.
+
+Preemption bind (control `2080_1211h`), 2554, pre-flight:
+
+- READ (`C:\Temp\agentwork\gap\rea_gfxp.md`, `a5p2\rea_tsg_queue.md` section 3): on the software-scheduled path 621.47 issues the control twice for every graphics context (roles 1, 16h, 17h, 18h, 24h), from the context setup `1419900c0`: the graphics form at `14198fcb2` (`140e725c0`: 70h block, `+0` = 2, `+4` the channel's client, `+8` the channel group, `+10h..+30h` five addresses, `+58h` = 1) and the compute form at `141990163` (`140e74250`: `+0` = 1, `+5Ch` = b + 1). Both go to the adapter's client and subdevice; host RM forwards them to the firmware as `2080_0A09h`. The hardware-queue path issues the same two once per context at the first queue (`1419168c3..fd` -> `1419238e0`). This tree never issued either.
+- MEASURED before (2548, `a5\probes2548`): a compute-queue packet beside a busy direct queue of the same device waits for the 2 ms graphics packet (`par` compute 2.16 ms against 0.13 to 0.17 ms on stock, `par2` 9.18 / 30.26 ms against 2.90 / 11.27 ms); a second direct queue waits on stock as well (2.12 ms against 2.24 ms). So the deficit is the compute queue only.
+- 2554, no change without a `Trial` value: `Trial\Exp` mask 80h issues the graphics form for graphics channels created while the bit is set, mask 100h the compute form (`+5Ch` = 1; with mask 200h, 2: what sets b, context `+234h` bits 5 and 6, is not derived). The five buffers (55.7 MiB with the sizes the firmware reports) are laid out as `140e725c0` does, in local video memory above the BAR1 tables (`7_A000_0000h`, 12 ranges of 64 MiB, used only below the framebuffer length the firmware reports) and mapped in a second private window of the address space (`PD1[510]`, `FF_C000_0000h`, 8 ranges). Stock keeps them behind `MAIN` in the same allocation; here they have their own range, INFERRED to be equivalent because the bind takes absolute addresses. A channel without a free range, or whose bind the firmware refuses, stays as before. At release the unbind of `140e743b0` is issued and the range is unmapped.
+- Not derived: whether the firmware needs the buffers zeroed (`141924d60` writes nothing to them; they are not zeroed here), and whether it accepts them beside a `MAIN` promoted as a physical range.
+- Plan: validate_all, guarded hot install, `par` / `par2` with masks 80h, 100h, 180h and the timeslice bits 10h / 20h, then a guarded restart and same-boot pairs of the four benchmarks.
+
+---
+
+## 2026-12-24 · 736 · Doorbells per submission: counters by site and one doorbell for the producer channel behind `Trial\Exp` mask 40h (trial build 20.0.16.2553, pre-flight)
+
+Issue #153. Branch `perf/hw-queues`, started from `2ebacee` (head of `perf/intr-completion`, 2552, signed `.sys` SHA-256 `82898DEDCFC112AF0B3767112FB7B424A5AA6CCE042ADD725CEA7CCE0FE3694C`, last good). No change without a `Trial` value.
+
+- READ in this tree (`submit_d3d_async`): a submission with a resident list on a context that has a producer channel rings, in this order, (1) the producer channel for its 24-byte transition record (a semaphore release of the lane's sequence at the producer's base `+20h`), (2) each sibling that has a range, (3) the context's channel once, for the payload and the progress / fence record together, (4) the producer channel again for its list and completion record. The earlier statement "the main channel is rung twice (payload, then fence record)" was wrong: the second doorbell of the pair is on the producer channel, and both of that channel's doorbells are written by the same call. The acquire doorbell on the context's channel exists only when the producer on a lane changes (173 per Steel Nomad run, 2551).
+- READ: three doorbell sites were not counted by `kick` (channel start, sibling start, and the context's channel for a submission without a resident list); the last is now counted on its own.
+- 2553: counters by site (indexed submissions, producer record, sibling, main, producer list, inline main, records folded); `Trial\Exp` mask value 40h writes the producer's transition record without a doorbell, so the doorbell of the producer's list, at the end of the same call and on the same ring, publishes both. What waits on the record: the acquire on the context's channel and on the siblings when the producer changed; with the bit they wait until the end of the call instead of its start. What stock does at this point is being read (`C:\Temp\agentwork\a5p2\rea_kick.md`); not yet stated here.
+- [V] offline: validate_all, see the results entry.
+- Plan: guarded hot install, guarded restart; counters over one Steel Nomad run with and without the bit; two same-boot pairs each of Steel Nomad and Wukong.
 
 ---
 

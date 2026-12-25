@@ -37,8 +37,8 @@ use nv_win_core::wddm_state::{
     descriptor_route, gp_completion_offset, gp_fits, gp_progress, gp_slot_retired, gp_sync_offset,
     gr_page_entry, gr_vram_page_entry, kernel_channel_flags, split_gp_prefix, user_channel_flags,
     GpRoute, GpSync, GrBacking, GrBufferSpec, GrObjects, GrPartners, GrPromotion, GrRole,
-    CTRL_INTERNAL_GR_CTXSW_ZCULL_BIND, GP_CHANNELS, GP_LANES, GP_PRODUCER, GR_GLOBAL_COUNT,
-    INLINE_ROUTES,
+    CTRL_INTERNAL_GR_CTXSW_PREEMPTION_BIND, CTRL_INTERNAL_GR_CTXSW_ZCULL_BIND, GFXP_BUFFERS,
+    GP_CHANNELS, GP_LANES, GP_PRODUCER, GR_GLOBAL_COUNT, INLINE_ROUTES,
 };
 use private::Span;
 
@@ -134,6 +134,31 @@ const _: () = assert!(
 /// above the `MAIN` window (`bar1::Bar1`): 4.4 MiB for a 32 GiB BAR1.
 pub const KMD_BAR1_FB_BASE: u64 = KMD_MAIN_FB_END;
 pub const KMD_BAR1_FB_END: u64 = KMD_BAR1_FB_BASE + 0x0080_0000;
+/// Second private window, `PD2[3] -> PD1[510]`: the five graphics
+/// preemption buffers of a graphics context (`EXP_GFXP_BIND`), one 64 MiB
+/// range per context that has them. 621.47 keeps them behind `MAIN` in the
+/// same allocation and mapping (1418df182, 141924d60); the bind takes
+/// absolute addresses (140e725c0), so here they have a range of their own.
+pub(crate) const KMD_GFXP_VA_BASE: u64 = 0x0000_00ff_c000_0000;
+const KMD_GFXP_PD1_INDEX: usize = 510;
+pub(crate) const GFXP_SLOT_STRIDE: u64 = 0x0400_0000;
+pub(crate) const GFXP_VA_SLOTS: usize = 8;
+/// Leaf tables of one range: 32 x 2 MiB.
+pub(crate) const GFXP_SLOT_TABLES: usize = (GFXP_SLOT_STRIDE >> 21) as usize;
+/// Local video memory behind those ranges, above the BAR1 tables and, like
+/// the windows before it, used only below the framebuffer length the
+/// firmware reports.
+const KMD_GFXP_FB_BASE: u64 = 0x0000_0007_a000_0000;
+const MAX_GFXP_FB_SLOTS: usize = 12;
+const KMD_GFXP_FB_END: u64 = KMD_GFXP_FB_BASE + MAX_GFXP_FB_SLOTS as u64 * GFXP_SLOT_STRIDE;
+const _: () = assert!(
+    KMD_GFXP_FB_BASE >= KMD_BAR1_FB_END
+        && KMD_GFXP_VA_BASE + GFXP_VA_SLOTS as u64 * GFXP_SLOT_STRIDE == KMD_GR_VA_BASE
+        && (KMD_GFXP_VA_BASE >> 29) & 0x1ff == KMD_GFXP_PD1_INDEX as u64
+        && KMD_GFXP_VA_BASE >> 38 == KMD_GR_VA_BASE >> 38
+        && GFXP_VA_SLOTS <= 8
+        && GFXP_VA_SLOTS * GFXP_SLOT_TABLES == 256
+);
 // These helpers take a checked channel index. Use the allocation
 // geometry again when publishing the channel's tracking address.
 fn primary_gp_base(slot: usize) -> u64 {
@@ -172,6 +197,8 @@ const GPFIFO_MASK: u32 = GPFIFO_ENTRIES - 1;
 /// RM class IDs verified against `NVIDIA/open-gpu-kernel-modules` `621.73.03` for `GB202` (RTX 5090).
 const CLASS_FERMI_VASPACE_A: u32 = 0x90f1;
 const CLASS_KEPLER_CHANNEL_GROUP_A: u32 = 0xa06c;
+/// Context share (subcontext) of a channel group.
+const CLASS_CONTEXT_SHARE: u32 = 0x9067;
 
 /// `Trial\Timeslice` at device start; 0 when absent.
 pub static TIMESLICE_TRIAL: AtomicU32 = AtomicU32::new(0);
@@ -259,8 +286,12 @@ pub fn mark_pt_dirty() {
 /// `Trial\Exp` at device start: the experiment mask, and whether
 /// `IOCTL_NV_ADMIN_TRIAL` may change it while the device runs (only when
 /// the experimenter created the value). Absent on an installed system.
+/// `EXP` holds the mask as given; the driver acts on `exp_mask()`, in
+/// which the layout bits of `EXP_DEFAULT_LAYOUT` are on unless the mask
+/// has `EXP_OLD_LAYOUT`.
 pub static EXP_ADMITTED: AtomicU32 = AtomicU32::new(0);
 pub static EXP: AtomicU32 = AtomicU32::new(0);
+pub use nv_win_core::wddm_state::{EXP_DEFAULT_LAYOUT, EXP_OLD_LAYOUT};
 /// Submission without the cache-invalidate token wait.
 pub const EXP_NO_SUBMIT_CACHE: u32 = 1;
 /// Submission without the translation invalidate after a table change.
@@ -274,14 +305,111 @@ pub const EXP_ONE_MAIN_KICK: u32 = 4;
 /// Same effect as `Trial\Timeslice` bits 0 and 1.
 pub const EXP_TIMESLICE_COMPUTE: u32 = 0x10;
 pub const EXP_TIMESLICE_GRAPHICS: u32 = 0x20;
+/// The producer channel of an indexed submission is rung once: its
+/// transition record is published by the doorbell of its list, which the
+/// same call writes after the main range, not by one of its own.
+pub const EXP_ONE_PRODUCER_KICK: u32 = 0x40;
+
+/// Graphics preemption bind of 621.47 14198fcb2 (`2080_1211h`, flags 2,
+/// mode 1 with the five per-context buffers) for graphics channels created
+/// while the bit is set and while a buffer range is free.
+pub const EXP_GFXP_BIND: u32 = 0x80;
+/// Compute preemption form of 621.47 140e74250 (`2080_1211h`, flags 1) for
+/// graphics channels created while the bit is set.
+pub const EXP_COMPUTE_PREEMPT: u32 = 0x100;
+/// With `EXP_COMPUTE_PREEMPT`: b = 1 of 140e74250 (`+5Ch` = 2).
+pub const EXP_COMPUTE_PREEMPT_B: u32 = 0x200;
+/// One channel group for the direct and the compute queue of a device.
+/// A node-3 channel created while the bit is set gets an explicit context
+/// share (class 9067h, flags 0, as 621.47 140e724a0 gives every graphics
+/// context channel). A node-4 channel created while the bit is set, in an
+/// address space that has such a node-3 channel, is allocated under that
+/// channel's group on a context share of its own with flags 1 (the flags
+/// 621.47 141916340 gives a queue with a non-zero index), instead of in a
+/// group of its own. Stock does this only with hardware queues, where the
+/// queues of one context are channels of one group; joining two software
+/// scheduled contexts is this tree's layout, not stock's. The joined
+/// channel gets the compute-queue objects and channel flags 10h (build
+/// 2558: the firmware refuses the first graphics-engine object, 31h, of a
+/// channel on a flags-1 share that has flags 0). On by default since 2562
+/// (`EXP_DEFAULT_LAYOUT`).
+pub const EXP_SHARED_GROUP: u32 = 0x400;
+/// With `EXP_SHARED_GROUP`: the sibling channels name their context's
+/// share too. Without it they name none, as on stock's software path,
+/// where only the context channel passes one (621.47 140e70d00). On 2555
+/// the firmware refused the compute object of a sibling that named the
+/// share of its context channel (status 31h).
+pub const EXP_SHARED_SIBLINGS: u32 = 0x1000;
+/// With `EXP_SHARED_GROUP` and `EXP_SHARED_SIBLINGS`: the sibling channels
+/// of a context name one share of their own with flags 1 instead of their
+/// context channel's. On 2557 the firmware refused the compute object of a
+/// sibling on the flags-0 share (status 31h); the sibling channels of an
+/// indexed context are allocated with channel flag 10h, which 621.47
+/// 140e7051a sets only for a type-2 queue with private flag bit 10, a
+/// queue that 14191a3b0 puts on a flags-1 share.
+pub const EXP_SIBLING_ASYNC_SHARE: u32 = 0x4000;
+// 800h, 2000h, 8000h, 1_0000h and 2_0000h were diagnostic variants of the
+// shared group in builds 2554 to 2561 (full object set on the joined
+// channel, group without an address space, sibling bound first, sibling
+// with plain flags, joined channel with sibling flags). They are removed:
+// the bits do nothing.
+/// Test of the release path: the first sibling channel of a context built
+/// while the bit is set is requested with a class the firmware does not
+/// have, so the context's channel stays half built (promoted, bound, never
+/// enabled) until its context is destroyed.
+pub const EXP_REFUSE_SIBLING: u32 = 0x4_0000;
+/// Test of the release path: the compute object of a node-4 channel built
+/// while the bit is set is requested with a class the firmware does not
+/// have, so the channel stays allocated without its objects.
+pub const EXP_REFUSE_OBJECT: u32 = 0x8_0000;
+/// The class both tests ask for.
+const CLASS_REFUSED: u32 = 0xdead;
+
+#[cfg(test)]
+std::thread_local! {
+    /// The mask as given for the tests of one thread, instead of `EXP`.
+    pub(crate) static EXP_GIVEN: core::cell::Cell<Option<u32>> =
+        const { core::cell::Cell::new(None) };
+}
+
+/// The mask the driver acts on (`wddm_state::effective_exp`).
+#[inline]
+pub fn exp_mask() -> u32 {
+    #[cfg(test)]
+    if let Some(given) = EXP_GIVEN.get() {
+        return nv_win_core::wddm_state::effective_exp(given);
+    }
+    nv_win_core::wddm_state::effective_exp(EXP.load(Ordering::Relaxed))
+}
 
 #[inline]
 pub fn exp(bit: u32) -> bool {
-    EXP.load(Ordering::Relaxed) & bit != 0
+    exp_mask() & bit != 0
+}
+
+/// What is known of a graphics preemption bind after its control call.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum GfxpBind {
+    /// The firmware confirmed it: the group names the buffers.
+    Bound,
+    /// The firmware answered with a refusal: the group does not name them.
+    Refused,
+    /// No confirmed reply. The firmware may have taken the request, so the buffers
+    /// are treated as named until the channel's release is confirmed.
+    Unknown,
+}
+
+#[inline]
+pub(crate) fn gfxp_bind_outcome(reply: Result<NvStatus, NvStatus>) -> GfxpBind {
+    match reply {
+        Ok(NvStatus::OK) => GfxpBind::Bound,
+        Ok(_) => GfxpBind::Refused,
+        Err(_) => GfxpBind::Unknown,
+    }
 }
 
 /// Diagnostic counters read by `IOCTL_NV_ADMIN_TRIAL`.
-pub const TRIAL_COUNTERS: usize = 16;
+pub const TRIAL_COUNTERS: usize = 24;
 pub static TRIAL_COUNT: [AtomicU32; TRIAL_COUNTERS] = [const { AtomicU32::new(0) }; TRIAL_COUNTERS];
 pub const TC_SUBMIT_CACHE: usize = 0;
 pub const TC_SUBMIT_TLB: usize = 1;
@@ -295,6 +423,18 @@ pub const TC_KEPT: usize = 9;
 /// its own, and those where `EXP_ONE_MAIN_KICK` left it to the main range.
 pub const TC_ACQUIRE_KICK: usize = 13;
 pub const TC_ACQUIRE_FOLDED: usize = 14;
+/// Indexed submissions published, and doorbells by site: the producer's
+/// transition record, a sibling's range, the main range, the producer's
+/// list, the main range of a submission without a resident list; then the
+/// transition records `EXP_ONE_PRODUCER_KICK` left to the list's doorbell.
+/// `TC_KICK` stays the sum of the first four and the acquire doorbells.
+pub const TC_SUB_INDEXED: usize = 15;
+pub const TC_KICK_PRODUCER_SYNC: usize = 16;
+pub const TC_KICK_SIBLING: usize = 17;
+pub const TC_KICK_MAIN: usize = 18;
+pub const TC_KICK_PRODUCER_LIST: usize = 19;
+pub const TC_KICK_INLINE: usize = 20;
+pub const TC_SYNC_FOLDED: usize = 21;
 
 #[inline]
 pub fn trial_count(i: usize) {
@@ -343,7 +483,7 @@ pub fn flush_l2_sysmem_gb202(bar0: &mut impl MmioAccess) {
 #[inline(never)]
 #[track_caller]
 pub fn flush_for_submit_gb202(bar0: &mut impl MmioAccess) {
-    let mask = EXP.load(Ordering::Relaxed);
+    let mask = exp_mask();
     if PT_DIRTY.load(Ordering::Acquire) && mask & EXP_NO_SUBMIT_TLB == 0 {
         PT_DIRTY.store(false, Ordering::Release);
         trial_count(TC_SUBMIT_TLB);
@@ -491,6 +631,11 @@ pub struct HwVaSpace {
     pub global_gr_vas: [u64; GR_GLOBAL_COUNT],
     /// Next free 64 KiB-aligned GPU VA inside `KMD_GR_VA_BASE..KMD_VA_BASE`.
     pub next_gr_va: u64,
+    /// Directory of the graphics preemption window (`KMD_GFXP_VA_BASE`),
+    /// the leaf tables of each of its ranges, and the ranges in use.
+    gfxp_pd0: Option<DmaAllocation>,
+    gfxp_pts: [Option<DmaAllocation>; GFXP_VA_SLOTS],
+    gfxp_used: u8,
 }
 
 impl HwVaSpace {
@@ -517,6 +662,8 @@ pub struct GrGlobalCtx {
     /// Per-context ZCull context-switch image. Size zero means the
     /// firmware reports none and no channel binds one.
     pub zcull: GrBufferSpec,
+    /// Raw size and alignment of the five graphics preemption buffers.
+    pub gfxp: [(u64, u64); GFXP_BUFFERS],
     pub specs: [GrBufferSpec; GR_GLOBAL_COUNT],
     pub bufs: [Option<DmaAllocation>; GR_GLOBAL_COUNT],
     pub vram_pa: [u64; GR_GLOBAL_COUNT],
@@ -675,6 +822,32 @@ pub struct HwChannel {
     /// Submissions the channel has taken (same report).
     pub submissions: AtomicU32,
     pub tsg_handle: u32,
+    /// The channel's context share (class 9067h) under `tsg_handle`.
+    /// Zero: the channel was allocated without one.
+    pub share_handle: u32,
+    /// The share of this channel's sibling channels under `tsg_handle`
+    /// (`EXP_SIBLING_ASYNC_SHARE`). Zero: none.
+    pub sib_share_handle: u32,
+    /// Slot, plus one, of the channel that owns `tsg_handle` when this
+    /// channel joined another context's group. Zero: the group is its own.
+    pub guest_of: u16,
+    /// The context of this channel is destroyed, but channels of other
+    /// contexts are still in its group. The slot holds the group and what
+    /// belongs to it (the context images, the preemption buffers, the
+    /// video-memory slot) until the last of them is released; nothing of
+    /// it has been stopped or freed in RM. `context_handle` is zero.
+    pub orphan: bool,
+    /// A holder (`orphan`) whose own work was unfinished when its context
+    /// was destroyed and whose STOP did not succeed. Its fences are
+    /// cleared, so this is what keeps it visible to the timeout path: the
+    /// adapter counts as busy and the reset releases the whole group.
+    pub holder_stuck: bool,
+    /// A holder whose channels were stopped when its context was destroyed
+    /// (`HwOrphStop`). The release does not stop them a second time.
+    holder_stopped: bool,
+    /// An enable was sent for this channel, whatever the reply. Until then
+    /// the channel has never been on a runlist (`release_plan`).
+    enable_sent: bool,
     rm_client: u32,
     pub chan_handle: u32,
     pub compute_handle: u32,
@@ -696,6 +869,12 @@ pub struct HwChannel {
     pub zcull_ctx_va: u64,
     /// The firmware accepted the separate-buffer bind for `zcull_ctx_va`.
     pub zcull_bound: bool,
+    /// Range of the graphics preemption buffers in the address space and
+    /// in video memory, each plus one. Zero: none.
+    gfxp_va_tag: u8,
+    gfxp_fb_tag: u8,
+    /// The firmware accepted the graphics preemption bind.
+    pub gfxp_bound: bool,
     pub pb0_ring_base: u64,
     pub last_gp_count: AtomicU32,
     pub last_gp0: AtomicU64,
@@ -744,6 +923,52 @@ pub struct HwChannel {
 }
 
 impl HwChannel {
+    /// Work of this channel or of a sibling that the GPU has not finished.
+    /// False for a slot not in use. A holder that could not be stopped
+    /// counts: its fences are gone, its work is not.
+    pub fn unfinished(&self) -> bool {
+        if !self.in_use {
+            return false;
+        }
+        // A quarantined channel is not live work: see `quarantine`.
+        if self.stuck {
+            return false;
+        }
+        if self.holder_stuck
+            || self.primary_busy()
+            || self.submitted_fence.load(Ordering::Acquire)
+                != self.notified_fence.load(Ordering::Acquire)
+        {
+            return true;
+        }
+        self.siblings.iter().any(|s| {
+            let Some(target) = s.submitted_fence.load(Ordering::Acquire) else {
+                return false;
+            };
+            let va = s.sem_cpu_va.load(Ordering::Acquire);
+            // SAFETY: hardware publishes the CPU mapping before
+            // submitted_fence. Teardown requires the same lifetime guard.
+            va == 0
+                || ((unsafe { core::ptr::read_volatile(va as *const u64) } as u32)
+                    .wrapping_sub(target) as i32)
+                    < 0
+        })
+    }
+
+    /// A compute queue's channel in address space `va_idx` may join this
+    /// channel's group: a ready direct-queue channel that owns its group
+    /// and has a context share. A channel whose context is gone (`orphan`)
+    /// takes no new member: its group ends with the members it has.
+    pub fn may_host(&self, va_idx: usize) -> bool {
+        self.in_use
+            && self.ready
+            && !self.orphan
+            && self.node_ordinal == 3
+            && self.vaspace_idx == va_idx
+            && self.guest_of == 0
+            && self.share_handle != 0
+    }
+
     /// Video-memory slot of the channel's `MAIN` and ZCull images.
     pub fn fb_slot(&self) -> Option<usize> {
         usize::from(self.fb_slot_tag).checked_sub(1)
@@ -1294,7 +1519,9 @@ impl HwExecManager {
         // ZCull unbound and does not fail graphics bring-up.
         // Sizes of the five graphics preemption buffers, engine-context ids
         // 0Bh..0Fh of the same table (621.47 141976020 keeps them at
-        // adapter +39DCh..+3A00h). Logged only; nothing uses them yet.
+        // adapter +39DCh..+3A00h). Used by `bind_preemption`.
+        self.gr_global.gfxp = nv_win_core::wddm_state::gfxp_specs(&self.rpc_buf[..0xd0])
+            .unwrap_or([(0, 0); GFXP_BUFFERS]);
         for id in 0x0b..=0x0f_usize {
             let word = |o: usize| {
                 let at = id * 8 + o;
@@ -1763,6 +1990,145 @@ impl HwExecManager {
         );
     }
 
+    /// Trial (`EXP_GFXP_BIND`, `EXP_COMPUTE_PREEMPT`): the two forms of
+    /// `2080_1211h` that 621.47 issues for every software-scheduled graphics
+    /// context (1419900c0 steps 3 and 4): the graphics form at 14198fcb2
+    /// (140e725c0, selector 1: five buffers) and the compute form at
+    /// 141990163 (140e74250). Both name the channel group and go to the
+    /// adapter's client and subdevice. A refusal leaves the channel as it
+    /// is without the switch (stock fails the context, 14198fcb2 ->
+    /// C000000Dh).
+    ///
+    /// `None`: the graphics bind was sent and no reply came. Firmware may
+    /// have taken it, so the buffers stay mapped and reserved until the
+    /// channel's release is confirmed, and the caller must not go on to
+    /// schedule the channel.
+    #[inline(never)]
+    unsafe fn bind_preemption(
+        &mut self,
+        gsp: &mut GspRuntimeSession,
+        bar0: &mut MappedBar0,
+        va_idx: usize,
+        ch_idx: usize,
+        group: u32,
+    ) -> Option<()> {
+        let mask = exp_mask();
+        if mask & (EXP_GFXP_BIND | EXP_COMPUTE_PREEMPT) == 0 {
+            return Some(());
+        }
+        let client = gsp.static_info.internal_client;
+        let subdevice = gsp.static_info.internal_subdevice;
+        if mask & EXP_GFXP_BIND != 0 {
+            let specs = self.gr_global.gfxp;
+            let fb = (0..MAX_GFXP_FB_SLOTS).find(|&i| {
+                !self
+                    .channels
+                    .iter()
+                    .any(|c| c.in_use && usize::from(c.gfxp_fb_tag) == i + 1)
+            });
+            let slot = self.vaspaces[va_idx].gfxp_free();
+            let placed = match (fb, slot) {
+                (Some(fb), Some(slot)) if specs.iter().any(|s| s.0 != 0) => {
+                    let base = KMD_GFXP_VA_BASE + slot as u64 * GFXP_SLOT_STRIDE;
+                    let pa = KMD_GFXP_FB_BASE + fb as u64 * GFXP_SLOT_STRIDE;
+                    nv_win_core::wddm_state::gfxp_layout(base, &specs)
+                        .map(|(addresses, end)| (addresses, (end - base + 0xfff) & !0xfff))
+                        .filter(|&(_, len)| {
+                            len <= GFXP_SLOT_STRIDE
+                                && pa + len <= KMD_GFXP_FB_END.min(gsp.static_info.fb_length)
+                        })
+                        .map(|(addresses, len)| (fb, slot, pa, addresses, len))
+                }
+                _ => None,
+            };
+            let mapped = placed.filter(|&(_, slot, pa, _, len)| {
+                unsafe { self.vaspaces[va_idx].map_gfxp(slot, pa, len) }.is_some()
+            });
+            if let Some((fb, slot, pa, addresses, len)) = mapped {
+                mark_pt_dirty();
+                flush_tlb_gb202(bar0);
+                let ch = &mut self.channels[ch_idx];
+                ch.gfxp_va_tag = slot as u8 + 1;
+                ch.gfxp_fb_tag = fb as u8 + 1;
+                let mut params =
+                    nv_win_core::wddm_state::gfxp_bind_params(client, group, Some(&addresses));
+                let result = gsp.forward_rm_control_obj_live(
+                    bar0,
+                    client,
+                    subdevice,
+                    CTRL_INTERNAL_GR_CTXSW_PREEMPTION_BIND,
+                    &mut params,
+                );
+                let ok = matches!(result, Ok(NvStatus::OK));
+                self.channels[ch_idx].gfxp_bound = ok;
+                klog::record(
+                    if ok { b"GfxpOk" } else { b"GfxpErr" },
+                    u64::from(group),
+                    addresses[0],
+                    pa | (len >> 12),
+                    u64::from(result.unwrap_or_else(|e| e).0),
+                );
+                match gfxp_bind_outcome(result) {
+                    GfxpBind::Bound => {}
+                    GfxpBind::Refused => self.unmap_gfxp(ch_idx, bar0),
+                    GfxpBind::Unknown => return None,
+                }
+            } else {
+                klog::record(
+                    b"GfxpSkip",
+                    u64::from(group),
+                    fb.map_or(u64::MAX, |v| v as u64),
+                    slot.map_or(u64::MAX, |v| v as u64),
+                    u64::from(placed.is_some()),
+                );
+            }
+        }
+        if mask & EXP_COMPUTE_PREEMPT != 0 {
+            let mut params = nv_win_core::wddm_state::compute_preemption_params(
+                client,
+                group,
+                mask & EXP_COMPUTE_PREEMPT_B != 0,
+            );
+            let result = gsp.forward_rm_control_obj_live(
+                bar0,
+                client,
+                subdevice,
+                CTRL_INTERNAL_GR_CTXSW_PREEMPTION_BIND,
+                &mut params,
+            );
+            klog::record(
+                if matches!(result, Ok(NvStatus::OK)) {
+                    b"CprOk"
+                } else {
+                    b"CprErr"
+                },
+                u64::from(group),
+                u64::from(mask & EXP_COMPUTE_PREEMPT_B != 0),
+                0,
+                u64::from(result.unwrap_or_else(|e| e).0),
+            );
+        }
+        Some(())
+    }
+
+    /// Write the entries of the channel's graphics preemption range
+    /// invalid and give the range back. Caller: the bind was refused, or
+    /// the release of the channel is confirmed.
+    #[inline(never)]
+    fn unmap_gfxp(&mut self, ch_idx: usize, bar0: &mut impl MmioAccess) {
+        let ch = &mut self.channels[ch_idx];
+        let slot = usize::from(ch.gfxp_va_tag).checked_sub(1);
+        ch.gfxp_va_tag = 0;
+        ch.gfxp_fb_tag = 0;
+        ch.gfxp_bound = false;
+        let vi = ch.vaspace_idx;
+        if let (Some(slot), Some(va)) = (slot, self.vaspaces.get_mut(vi)) {
+            va.unmap_gfxp(slot);
+            mark_pt_dirty();
+            flush_tlb_gb202(bar0);
+        }
+    }
+
     /// The KMD owns these mappings. Bind the channel after creating
     /// its objects, before scheduling. No physical page is reinitialized.
     #[inline(never)]
@@ -1866,8 +2232,18 @@ impl HwExecManager {
                 }
                 _ => return None,
             };
+            let ch = &self.channels[ch_idx];
+            let asked = if class == CLASS_BLACKWELL_COMPUTE_B
+                && ch.node_ordinal == 4
+                && ch.chan_handle == chan_h
+                && exp(EXP_REFUSE_OBJECT)
+            {
+                CLASS_REFUSED
+            } else {
+                class
+            };
             let result =
-                gsp.forward_rm_alloc_live(bar0, client, chan_h, h, class, &mut self.rpc_buf[..len]);
+                gsp.forward_rm_alloc_live(bar0, client, chan_h, h, asked, &mut self.rpc_buf[..len]);
             if !matches!(result, AllocReceipt::Absent(_)) {
                 *slot = h;
             }
@@ -1901,8 +2277,47 @@ impl HwExecManager {
         main_va: u64,
         patch_va: u64,
         mut members: u32,
+        compute_queue: bool,
     ) -> u8 {
         let client = gsp.static_info.internal_client;
+        let mut share = if exp(EXP_SHARED_SIBLINGS) {
+            self.channels[ch_idx].share_handle
+        } else {
+            0
+        };
+        if share != 0 && exp(EXP_SIBLING_ASYNC_SHARE) {
+            // Class 9067h, 10h bytes: address space, flags 1, id 0.
+            let h = self.alloc_rm_handle();
+            let va_h = self.vaspaces[va_idx].gsp_vaspace_handle;
+            zero_slice(&mut self.rpc_buf[..0x10]);
+            self.rpc_buf[0x00..0x04].copy_from_slice(&va_h.to_le_bytes());
+            self.rpc_buf[0x04..0x08].copy_from_slice(&1u32.to_le_bytes());
+            let res = gsp.forward_rm_alloc_live(
+                bar0,
+                client,
+                tsg_h,
+                h,
+                CLASS_CONTEXT_SHARE,
+                &mut self.rpc_buf[..0x10],
+            );
+            klog::record(
+                b"HwShare",
+                u64::from(self.channels[ch_idx].context_handle),
+                u64::from(h),
+                2,
+                u64::from(res.status().0),
+            );
+            if !matches!(res, AllocReceipt::Absent(_)) {
+                self.channels[ch_idx].sib_share_handle = h;
+            }
+            if res != AllocReceipt::Accepted {
+                if matches!(res, AllocReceipt::Unresolved(_)) {
+                    self.channels[ch_idx].owner = release::Owner::Unresolved;
+                }
+                return 0;
+            }
+            share = h;
+        }
         let mut created = 0u8;
         let indexed = members & 1 != 0;
         // 0x141983625 allocates the producer before attached child
@@ -1955,9 +2370,12 @@ impl HwExecManager {
                 GrRole::Producer
             } else if indexed {
                 GrRole::Child
+            } else if compute_queue {
+                GrRole::ComputeQueue
             } else {
                 GrRole::Graphics
             };
+            self.rpc_buf[0x18..0x1c].copy_from_slice(&share.to_le_bytes());
             self.rpc_buf[0x88..0x8c].copy_from_slice(&ENGINE_GR0.to_le_bytes());
             write_mem_desc(&mut self.rpc_buf, 0x98, inst.phys_addr(), 0x1000);
             write_mem_desc(&mut self.rpc_buf, 0xb0, userd.phys_addr(), 0x200);
@@ -1966,12 +2384,17 @@ impl HwExecManager {
             let (flags, internal) = user_channel_flags(if indexed { 0x1000_0010 } else { 0 });
             self.rpc_buf[0x14..0x18].copy_from_slice(&flags.to_le_bytes());
             self.rpc_buf[0xfc..0x100].copy_from_slice(&internal.to_le_bytes());
+            let class = if created == 0 && exp(EXP_REFUSE_SIBLING) {
+                CLASS_REFUSED
+            } else {
+                CLASS_BLACKWELL_CHANNEL_GPFIFO_B
+            };
             let r_ch = gsp.forward_rm_alloc_live(
                 bar0,
                 client,
                 tsg_h,
                 chan_h,
-                CLASS_BLACKWELL_CHANNEL_GPFIFO_B,
+                class,
                 &mut self.rpc_buf[..0x178],
             );
             // Rejection still leaves the private aliases published.
@@ -1979,6 +2402,15 @@ impl HwExecManager {
             sib.gpfifo_dma = Some(gp);
             sib.fence_pb_dma = Some(fpb);
             sib.sem_dma = Some(sem);
+            if r_ch != AllocReceipt::Accepted {
+                klog::record(
+                    b"SibFail",
+                    u64::from(chan_h),
+                    s as u64,
+                    1,
+                    u64::from(r_ch.status().0),
+                );
+            }
             if matches!(r_ch, AllocReceipt::Absent(_)) {
                 break;
             }
@@ -2019,17 +2451,25 @@ impl HwExecManager {
                 0
             };
             sib.grce_handle = objects.copy;
-            if built.is_none()
-                || self
+            let bound = built.is_some()
+                && self
                     .bind_gr_channel(gsp, bar0, va_idx, chan_h, main_va, patch_va)
-                    .is_none()
-            {
+                    .is_some();
+            if !bound {
+                klog::record(
+                    b"SibFail",
+                    u64::from(chan_h),
+                    s as u64,
+                    2 + u64::from(built.is_some()),
+                    0,
+                );
                 break;
             }
             // 14198220a invokes 14197fa50 inside the constructor. Do
             // not visit the next member on failure. Storage order is
             // independent of construction order (producer lives last).
             let Some(token) = Self::submit_token(gsp, bar0, chan_h) else {
+                klog::record(b"SibFail", u64::from(chan_h), s as u64, 4, 0);
                 break;
             };
             self.channels[ch_idx].siblings[s].work_submit_token = token;
@@ -2300,6 +2740,11 @@ impl HwExecManager {
         }
         fence(Ordering::SeqCst);
         trial_count(TC_KICK);
+        trial_count(if s == GP_PRODUCER {
+            TC_KICK_PRODUCER_LIST
+        } else {
+            TC_KICK_SIBLING
+        });
         bar0.write32(NV_VIRTUAL_FUNCTION_DOORBELL_BAR0, sib.work_submit_token);
     }
 
@@ -2447,6 +2892,11 @@ impl HwExecManager {
         for pt in &mut va.kmd_gr_pts {
             pt.take();
         }
+        va.gfxp_pd0.take();
+        for pt in &mut va.gfxp_pts {
+            pt.take();
+        }
+        va.gfxp_used = 0;
         // The released directory no longer contains any private leaves.
         for slot in &mut va.private {
             slot.take();
@@ -2648,7 +3098,26 @@ impl HwExecManager {
             );
             return None;
         };
-        let fb_slot_tag = if route == nv_win_core::rmapi::ChannelEngine::Graphics {
+        // `EXP_SHARED_GROUP`: the group, `MAIN` and patch addresses of the
+        // node-3 channel this node-4 channel joins.
+        let shared = route == nv_win_core::rmapi::ChannelEngine::Graphics
+            && service.is_none()
+            && exp(EXP_SHARED_GROUP);
+        let host = if shared && node_ordinal == 4 {
+            self.channels.iter().enumerate().find_map(|(i, c)| {
+                (c.may_host(va_idx) && c.matches_session(va, gsp)).then_some((
+                    i,
+                    c.tsg_handle,
+                    c.main_ctx_va,
+                    c.patch_ctx_va,
+                ))
+            })
+        } else {
+            None
+        };
+        let fb_slot_tag = if host.is_some() {
+            0
+        } else if route == nv_win_core::rmapi::ChannelEngine::Graphics {
             (0..MAX_FB_SLOTS)
                 .find(|&i| {
                     !self
@@ -2718,6 +3187,10 @@ impl HwExecManager {
         ch.vaspace_idx = va_idx;
         ch.va_slot = va_slot;
         ch.fb_slot_tag = fb_slot_tag;
+        ch.share_handle = 0;
+        ch.sib_share_handle = 0;
+        ch.guest_of = host.map_or(0, |(i, ..)| i as u16 + 1);
+        ch.enable_sent = false;
         ch.owner_pid = 0;
         ch.submissions.store(0, Ordering::Relaxed);
         ch.rm_client = client;
@@ -2738,19 +3211,25 @@ impl HwExecManager {
             unsafe { ptr::write_volatile(pb.as_mut_ptr().add(0x40).cast::<u32>(), u32::MAX) };
         }
 
-        // 1. Allocate TSG (KEPLER_CHANNEL_GROUP_A 0xa06c, 0x20 B).
-        let tsg_h = self.alloc_rm_handle();
-        zero_slice(&mut self.rpc_buf[..0x20]);
-        self.rpc_buf[0x08..0x0c].copy_from_slice(&va_h.to_le_bytes());
-        self.rpc_buf[0x0c..0x10].copy_from_slice(&engine_type.to_le_bytes());
-        let res_tsg = gsp.forward_rm_alloc_live(
-            bar0,
-            client,
-            device,
-            tsg_h,
-            CLASS_KEPLER_CHANNEL_GROUP_A,
-            &mut self.rpc_buf[..0x20],
-        );
+        // 1. Allocate TSG (KEPLER_CHANNEL_GROUP_A 0xa06c, 0x20 B), or
+        // join the host's.
+        let (tsg_h, res_tsg) = if let Some((_, group, ..)) = host {
+            (group, AllocReceipt::Accepted)
+        } else {
+            let tsg_h = self.alloc_rm_handle();
+            zero_slice(&mut self.rpc_buf[..0x20]);
+            self.rpc_buf[0x08..0x0c].copy_from_slice(&va_h.to_le_bytes());
+            self.rpc_buf[0x0c..0x10].copy_from_slice(&engine_type.to_le_bytes());
+            let res = gsp.forward_rm_alloc_live(
+                bar0,
+                client,
+                device,
+                tsg_h,
+                CLASS_KEPLER_CHANNEL_GROUP_A,
+                &mut self.rpc_buf[..0x20],
+            );
+            (tsg_h, res)
+        };
         let st_tsg = res_tsg.status().0;
         klog::record(
             b"HwTsg",
@@ -2769,11 +3248,55 @@ impl HwExecManager {
             return None;
         }
 
+        // 1b. `EXP_SHARED_GROUP`: the context share (class 9067h, 10h
+        // bytes: address space, flags, subcontext id 0) under the group.
+        // 621.47 140e724a0 (flags 0) and 141916340 (flags 1 for a queue on
+        // a non-zero index); RM chooses the subcontext from the flags.
+        let mut share_h = 0;
+        if shared && (node_ordinal == 3 || host.is_some()) {
+            share_h = self.alloc_rm_handle();
+            zero_slice(&mut self.rpc_buf[..0x10]);
+            self.rpc_buf[0x00..0x04].copy_from_slice(&va_h.to_le_bytes());
+            self.rpc_buf[0x04..0x08].copy_from_slice(&u32::from(host.is_some()).to_le_bytes());
+            let res = gsp.forward_rm_alloc_live(
+                bar0,
+                client,
+                tsg_h,
+                share_h,
+                CLASS_CONTEXT_SHARE,
+                &mut self.rpc_buf[..0x10],
+            );
+            klog::record(
+                b"HwShare",
+                u64::from(context_handle),
+                u64::from(share_h),
+                u64::from(host.is_some()),
+                u64::from(res.status().0),
+            );
+            let ch = &mut self.channels[ch_idx];
+            if matches!(res, AllocReceipt::Absent(_)) {
+                // Nothing of this channel exists in RM yet.
+                if host.is_some() {
+                    ch.tsg_handle = 0;
+                    ch.guest_of = 0;
+                    ch.retire_storage(self.vaspaces[va_idx].private[va_slot].as_mut());
+                } else {
+                    ch.rollback_start(gsp, bar0, self.vaspaces[va_idx].private[va_slot].as_mut());
+                }
+                return None;
+            }
+            ch.share_handle = share_h;
+            if res != AllocReceipt::Accepted {
+                return None;
+            }
+        }
+
         // 2. Allocate Channel (BLACKWELL_CHANNEL_GPFIFO_B 0xca6f, 0x178 B) under TSG.
         let chan_h = self.alloc_rm_handle();
         zero_slice(&mut self.rpc_buf[..0x178]);
         self.rpc_buf[0x08..0x10].copy_from_slice(&gpfifo_va.to_le_bytes());
         self.rpc_buf[0x10..0x14].copy_from_slice(&entries.to_le_bytes());
+        self.rpc_buf[0x18..0x1c].copy_from_slice(&share_h.to_le_bytes());
         self.rpc_buf[0x88..0x8c].copy_from_slice(&engine_type.to_le_bytes());
         let ch = &self.channels[ch_idx];
         let instance_dma = ch.instance_dma.as_ref()?;
@@ -2786,6 +3309,12 @@ impl HwExecManager {
         write_mem_desc(&mut self.rpc_buf, 0xe0, mthdbuf_dma.phys_addr(), 0x1_0000);
         let (flags, internal) = if node_ordinal == nv_win_core::wddm_state::PAGING_NODE {
             kernel_channel_flags(0)
+        } else if host.is_some() {
+            // A channel on a flags-1 share: 621.47 140e7051a..140e70821
+            // sets 10h for a compute-only queue channel. Build 2558: the
+            // firmware refuses the first graphics-engine object (31h) of
+            // a channel on such a share that has flags 0.
+            user_channel_flags(0x10)
         } else {
             user_channel_flags(0)
         };
@@ -2837,18 +3366,31 @@ impl HwExecManager {
         if route == nv_win_core::rmapi::ChannelEngine::Graphics {
             // The parent of each graphics object is the channel, one
             // level below its TSG (621.01 0x1405b3d26..0x1405b3d36).
-            let (main, patch, main_ctx_va, patch_ctx_va, promoted) =
-                unsafe { self.promote_gr_channel_ctx(gsp, bar0, va_idx, ch_idx, chan_h)? };
-            let ch = &mut self.channels[ch_idx];
-            ch.main_ctx_dma = main;
-            ch.patch_ctx_dma = patch;
-            ch.main_ctx_va = main_ctx_va;
-            ch.patch_ctx_va = patch_ctx_va;
-            if !promoted {
-                return None;
-            }
+            // A joined channel uses the images of its group, as the
+            // sibling channels of the group's owner do.
+            let (main_ctx_va, patch_ctx_va) = if let Some((_, _, main, patch)) = host {
+                (main, patch)
+            } else {
+                let (main, patch, main_ctx_va, patch_ctx_va, promoted) =
+                    unsafe { self.promote_gr_channel_ctx(gsp, bar0, va_idx, ch_idx, chan_h)? };
+                let ch = &mut self.channels[ch_idx];
+                ch.main_ctx_dma = main;
+                ch.patch_ctx_dma = patch;
+                ch.main_ctx_va = main_ctx_va;
+                ch.patch_ctx_va = patch_ctx_va;
+                if !promoted {
+                    return None;
+                }
+                (main_ctx_va, patch_ctx_va)
+            };
+            let compute_queue = host.is_some();
+            let role = if compute_queue {
+                GrRole::ComputeQueue
+            } else {
+                GrRole::Graphics
+            };
             let mut gr = GrObjects::default();
-            let built = self.gr_objects(gsp, bar0, chan_h, GrRole::Graphics, ch_idx, &mut gr);
+            let built = self.gr_objects(gsp, bar0, chan_h, role, ch_idx, &mut gr);
             let ch = &mut self.channels[ch_idx];
             ch.compute_handle = gr.compute;
             ch.gr3d_handle = gr.threed;
@@ -2857,7 +3399,11 @@ impl HwExecManager {
             ch.copy_handle = gr.copy;
             built?;
             self.bind_gr_channel(gsp, bar0, va_idx, chan_h, main_ctx_va, patch_ctx_va)?;
-            unsafe { self.bind_gr_zcull(gsp, bar0, va_idx, ch_idx, chan_h) };
+            if host.is_none() {
+                // Both are per group; the group's owner has issued them.
+                unsafe { self.bind_gr_zcull(gsp, bar0, va_idx, ch_idx, chan_h) };
+                unsafe { self.bind_preemption(gsp, bar0, va_idx, ch_idx, tsg_h) }?;
+            }
             // 140e0f091..af: complete primary setup before v168.
             primary_token = Self::submit_token(gsp, bar0, chan_h);
             if primary_token.is_some() && members != 0 {
@@ -2871,6 +3417,7 @@ impl HwExecManager {
                         main_ctx_va,
                         patch_ctx_va,
                         members,
+                        compute_queue,
                     )
                 };
             }
@@ -2942,9 +3489,11 @@ impl HwExecManager {
             let view = va.paging.get(client, va_h)?;
             unsafe { view.attach(ch, va.paging_backing.get()?).ok()? };
         }
+        // Set before the request: a lost reply may still have scheduled it.
+        ch.enable_sent = provisioned;
         let enabled = provisioned && Self::enable_group(gsp, bar0, chan_h, tsg_h, node_ordinal);
         // Measurement switch of build 2531, see `rmapi::trial_timeslice`.
-        if enabled {
+        if enabled && host.is_none() {
             let switch = TIMESLICE_TRIAL.load(Ordering::Relaxed)
                 | u32::from(exp(EXP_TIMESLICE_COMPUTE))
                 | (u32::from(exp(EXP_TIMESLICE_GRAPHICS)) << 1);
@@ -3164,6 +3713,13 @@ impl HwExecManager {
                     Some(word * 64 + bit)
                 })
             })
+    }
+
+    /// A channel of another context is still in the group of slot `i`.
+    pub fn has_guests(&self, i: usize) -> bool {
+        self.channels
+            .iter()
+            .any(|c| c.in_use && usize::from(c.guest_of) == i + 1)
     }
 
     /// Finds the active `HwChannel` index for `context_handle`.
@@ -3429,6 +3985,7 @@ impl HwExecManager {
             }
             fence(Ordering::SeqCst);
             if !trial_mute(&ch.trial_muted, ch.node_ordinal, ch.chan_handle, put) {
+                trial_count(TC_KICK_INLINE);
                 bar0.write32(NV_VIRTUAL_FUNCTION_DOORBELL_BAR0, ch.work_submit_token);
             }
         }
@@ -3535,7 +4092,8 @@ impl HwExecManager {
         }
     }
 
-    /// Withdraw a channel, then release children before their dependent DMA.
+    /// Withdraw the channel of `context_handle`, then release children
+    /// before their dependent DMA (`destroy_slot`, guests left alone).
     ///
     /// # Safety
     /// Hold the same owner guard as the completion scan, or have exclusive
@@ -3543,59 +4101,194 @@ impl HwExecManager {
     #[inline(never)]
     pub unsafe fn destroy_channel(
         &mut self,
-        mut gsp: Option<&mut GspRuntimeSession>,
+        gsp: Option<&mut GspRuntimeSession>,
         bar0: &mut MappedBar0,
         retained: u64,
         context_handle: u32,
     ) {
-        for i in 0..MAX_HW_CHANNELS {
-            if self.channels[i].in_use
-                && !self.channels[i].stuck
-                && self.channels[i].context_handle == context_handle
-            {
-                // The caller has already withdrawn this context's outstanding
-                // records. Close lookup before any destructive operation.
-                self.channels[i].ready = false;
-                self.channels[i].primary = primary::Queue::Empty;
-                // `HwHung` was logged, or timeout recovery chose this
-                // channel: it cannot go idle, so the stop must not wait.
-                let hung = self.channels[i].hung_logged.load(Ordering::Acquire) != 0;
-                // Disarm poller thread cleanly before freeing sem_dma / GSP channel state.
-                self.active_channel_mask[i / 64].fetch_and(!(1u64 << (i % 64)), Ordering::Release);
-                self.channels[i].sem_cpu_va.store(0, Ordering::Release);
-                self.channels[i].submitted_fence.clear();
-                self.channels[i].notified_fence.clear();
-                self.channels[i].stall_fence.store(0, Ordering::Release);
-                self.channels[i].hung_logged.store(0, Ordering::Release);
-                self.channels[i]
-                    .pending_sib_mask
-                    .store(0, Ordering::Release);
-                for sib in &mut self.channels[i].siblings {
-                    sib.sem_cpu_va.store(0, Ordering::Release);
-                    sib.submitted_fence.clear();
+        if let Some(i) = (0..MAX_HW_CHANNELS).find(|&i| {
+            let c = &self.channels[i];
+            c.in_use && !c.orphan && !c.stuck && c.context_handle == context_handle
+        }) {
+            unsafe { self.destroy_slot(gsp, bar0, retained, i, false) };
+        }
+    }
+
+    /// Withdraw the channel in slot `i` and release it.
+    ///
+    /// A group lives as long as any channel in it. While channels of other
+    /// contexts are in the group of this channel, nothing of it is stopped
+    /// or freed: the slot stays as the group's holder (`orphan`,
+    /// `HwOrphan`) with no context, and the other contexts keep running
+    /// and completing. The holder is released, by the ordinary sequence,
+    /// when the last of them is (`HwOrphanEnd`). 621.47 destroys the
+    /// contexts of a device in any order.
+    ///
+    /// `with_guests`: the channels in this channel's group are released
+    /// first (timeout recovery and teardown, where the caller has dropped
+    /// every outstanding record).
+    ///
+    /// A release the firmware does not finish quarantines the slot
+    /// (`quarantine`, `HwStuck`). A quarantined channel is still a member
+    /// of its group in RM, so the group's owner stays as its holder and is
+    /// never reused while the member is there; with `with_guests` such a
+    /// holder is quarantined with it. `recover_stuck` releases the member
+    /// first and the holder after it.
+    ///
+    /// # Safety
+    /// As `destroy_channel`.
+    #[inline(never)]
+    pub unsafe fn destroy_slot(
+        &mut self,
+        mut gsp: Option<&mut GspRuntimeSession>,
+        bar0: &mut MappedBar0,
+        retained: u64,
+        i: usize,
+        with_guests: bool,
+    ) {
+        if i >= MAX_HW_CHANNELS || !self.channels[i].in_use || self.channels[i].stuck {
+            return;
+        }
+        let context_handle = self.channels[i].context_handle;
+        let host = usize::from(self.channels[i].guest_of).checked_sub(1);
+        // `HwHung` was logged, timeout recovery chose this channel, or it
+        // is a holder whose stop already failed: it cannot go idle, so the
+        // stop must not wait for it. Read before the flags are cleared.
+        let hung = self.channels[i].hung_logged.load(Ordering::Acquire) != 0
+            || self.channels[i].holder_stuck;
+        if with_guests {
+            for j in 0..MAX_HW_CHANNELS {
+                if self.channels[j].in_use
+                    && !self.channels[j].stuck
+                    && usize::from(self.channels[j].guest_of) == i + 1
+                {
+                    if hung {
+                        // The group is being torn down over a hung member:
+                        // none of its channels is waited for.
+                        self.channels[j].hung_logged.store(1, Ordering::Release);
+                    }
+                    klog::record(
+                        b"HwGuestOff",
+                        u64::from(context_handle),
+                        u64::from(self.channels[j].context_handle),
+                        0,
+                        0,
+                    );
+                    unsafe { self.destroy_slot(gsp.as_deref_mut(), bar0, retained, j, false) };
                 }
-                // 140E007D5 withdraws the owner under synchronization.
-                // The poller cannot outlive the guard. A failed RM release
-                // retains all dependent DMA and the directory association.
-                let vi = self.channels[i].vaspace_idx;
-                let Some(va) = self.vaspaces.get_mut(vi) else {
-                    return;
-                };
-                let mode = if hung {
-                    release::Release::Forced
-                } else {
-                    release::Release::Orderly
-                };
-                if !self.channels[i].release_objects(va, gsp.as_deref_mut(), bar0, mode) {
-                    self.quarantine(i);
-                    return;
-                }
-                let slot = self.channels[i].va_slot;
-                self.channels[i].retire_storage(va.private.get_mut(slot).and_then(Option::as_mut));
-                self.settle_private(vi, bar0);
-                self.reclaim_directory(vi, retained, gsp.as_deref_mut(), bar0);
-                break;
             }
+        }
+        // Read before the fences are cleared below.
+        let unfinished = self.channels[i].unfinished();
+        // The caller has already withdrawn this context's outstanding
+        // records. Close lookup before any destructive operation.
+        self.channels[i].ready = false;
+        self.channels[i].primary = primary::Queue::Empty;
+        // Disarm poller thread cleanly before freeing sem_dma / GSP channel state.
+        self.active_channel_mask[i / 64].fetch_and(!(1u64 << (i % 64)), Ordering::Release);
+        self.channels[i].sem_cpu_va.store(0, Ordering::Release);
+        self.channels[i].submitted_fence.clear();
+        self.channels[i].notified_fence.clear();
+        self.channels[i].stall_fence.store(0, Ordering::Release);
+        self.channels[i].hung_logged.store(0, Ordering::Release);
+        self.channels[i]
+            .pending_sib_mask
+            .store(0, Ordering::Release);
+        for sib in &mut self.channels[i].siblings {
+            sib.sem_cpu_va.store(0, Ordering::Release);
+            sib.submitted_fence.clear();
+        }
+        if self.has_guests(i) {
+            // Also a guest whose release failed: every parent stays until
+            // its child's FREE succeeded.
+            let first = !self.channels[i].orphan;
+            if first {
+                klog::record(
+                    b"HwOrphan",
+                    u64::from(context_handle),
+                    i as u64,
+                    u64::from(self.channels[i].tsg_handle),
+                    u64::from(with_guests),
+                );
+            }
+            // A holder that was idle is left exactly as it was: nothing
+            // of it is stopped or freed. One with unfinished work would
+            // keep the engine while nothing tracks it (its records are
+            // withdrawn, its fences cleared). Stop its channels, the
+            // first step of every release, and free nothing: the group,
+            // its images and the other contexts' channels stay. If the
+            // stop does not succeed (a hung channel, no session) the
+            // holder stays counted as unfinished work, so the timeout
+            // path sees it and releases the group. That path comes here
+            // again with `with_guests` and asks for an immediate stop.
+            if unfinished && (first || with_guests) {
+                let stopped = self.channels[i].stop_members(gsp.as_deref_mut(), bar0, hung);
+                self.channels[i].holder_stuck = !stopped;
+                klog::record(
+                    b"HwOrphStop",
+                    u64::from(context_handle),
+                    i as u64,
+                    u64::from(stopped),
+                    u64::from(hung),
+                );
+            }
+            self.channels[i].orphan = true;
+            if with_guests {
+                // Every channel of the group that could be released was,
+                // above: what keeps the group is quarantined. The holder
+                // goes with it, so neither is live work for the timeout
+                // path and neither slot is handed out again.
+                self.quarantine(i);
+            }
+            self.channels[i].context_handle = 0;
+            return;
+        }
+        // 140E007D5 withdraws the owner under synchronization.
+        // The poller cannot outlive the guard. A failed RM release
+        // retains all dependent DMA and the directory association.
+        let vi = self.channels[i].vaspace_idx;
+        let Some(va) = self.vaspaces.get_mut(vi) else {
+            return;
+        };
+        let mode = if hung {
+            release::Release::Forced
+        } else {
+            release::Release::Orderly
+        };
+        if !self.channels[i].release_objects(va, gsp.as_deref_mut(), bar0, mode) {
+            self.quarantine(i);
+            return;
+        }
+        let slot = self.channels[i].va_slot;
+        self.channels[i].retire_storage(va.private.get_mut(slot).and_then(Option::as_mut));
+        self.unmap_gfxp(i, bar0);
+        self.settle_private(vi, bar0);
+        self.reclaim_directory(vi, retained, gsp.as_deref_mut(), bar0);
+        unsafe { self.end_group(gsp, bar0, retained, host, context_handle) };
+    }
+
+    /// The last channel of a group whose owner's context is gone has been
+    /// released: the holder `host` goes now (`HwOrphanEnd`). A quarantined
+    /// holder is left to `recover_stuck`.
+    ///
+    /// # Safety
+    /// As `destroy_channel`.
+    unsafe fn end_group(
+        &mut self,
+        gsp: Option<&mut GspRuntimeSession>,
+        bar0: &mut MappedBar0,
+        retained: u64,
+        host: Option<usize>,
+        context_handle: u32,
+    ) {
+        if let Some(h) = host
+            && self.channels[h].in_use
+            && self.channels[h].orphan
+            && !self.channels[h].stuck
+            && !self.has_guests(h)
+        {
+            klog::record(b"HwOrphanEnd", h as u64, u64::from(context_handle), 0, 0);
+            unsafe { self.destroy_slot(gsp, bar0, retained, h, false) };
         }
     }
 
@@ -3613,6 +4306,8 @@ impl HwExecManager {
             return;
         }
         ch.stuck = true;
+        // A quarantined holder is not hung work the reset must release.
+        ch.holder_stuck = false;
         ch.stuck_context = ch.context_handle;
         ch.context_handle = 0;
         klog::record(
@@ -3646,18 +4341,26 @@ impl HwExecManager {
     ) -> (u32, u32) {
         let (mut found, mut released) = (0u32, 0u32);
         let mut silent = false;
-        for i in 0..MAX_HW_CHANNELS {
-            if !self.channels[i].in_use || !self.channels[i].stuck {
+        // The channels that joined a group before the group's owner: a
+        // group is freed after its last member.
+        for (pass, i) in (0..2).flat_map(|pass| (0..MAX_HW_CHANNELS).map(move |i| (pass, i))) {
+            if !self.channels[i].in_use
+                || !self.channels[i].stuck
+                || (self.channels[i].guest_of != 0) != (pass == 0)
+            {
                 continue;
             }
             found += 1;
-            if silent {
+            // A holder whose group still has a member is not asked about.
+            if silent || self.has_guests(i) {
                 continue;
             }
             let vi = self.channels[i].vaspace_idx;
             let Some(va) = self.vaspaces.get_mut(vi) else {
                 continue;
             };
+            let host = usize::from(self.channels[i].guest_of).checked_sub(1);
+            let context = self.channels[i].stuck_context;
             let result = self.channels[i].release_stuck(va, gsp.as_deref_mut(), bar0);
             klog::record(b"HwUnstuck", i as u64, result as u64, 0, 0);
             match result {
@@ -3665,9 +4368,13 @@ impl HwExecManager {
                     let slot = self.channels[i].va_slot;
                     self.channels[i]
                         .retire_storage(va.private.get_mut(slot).and_then(Option::as_mut));
+                    self.unmap_gfxp(i, bar0);
                     self.settle_private(vi, bar0);
                     self.reclaim_directory(vi, retained, gsp.as_deref_mut(), bar0);
                     released += 1;
+                    // A holder that is not quarantined ends here; one that
+                    // is has its turn in the second pass.
+                    unsafe { self.end_group(gsp.as_deref_mut(), bar0, retained, host, context) };
                 }
                 release::Retry::Kept => {}
                 release::Retry::Silent => silent = true,
@@ -4038,6 +4745,9 @@ impl HwExecManager {
         };
         fence(Ordering::SeqCst);
         trial_count(TC_KICK);
+        if !wait {
+            trial_count(TC_KICK_PRODUCER_SYNC);
+        }
         bar0.write32(NV_VIRTUAL_FUNCTION_DOORBELL_BAR0, token);
     }
 
@@ -4106,8 +4816,15 @@ impl HwExecManager {
             return None;
         }
         if let Some(gate) = sync {
+            trial_count(TC_SUB_INDEXED);
             self.channels[ch_idx].siblings[GP_PRODUCER].arm_fence(fence_id);
-            unsafe { self.publish_group_sync(bar0, ch_idx, gate, fence_id, false, true) };
+            // The producer's list is rung at the end of this call for every
+            // submission that has a transition record, on the same ring.
+            let own = !exp(EXP_ONE_PRODUCER_KICK);
+            if !own {
+                trial_count(TC_SYNC_FOLDED);
+            }
+            unsafe { self.publish_group_sync(bar0, ch_idx, gate, fence_id, false, own) };
         }
         let mut any_sib_rang = sync.is_some();
         for s in 1..lim {
@@ -4209,6 +4926,7 @@ impl HwExecManager {
                 fence(Ordering::SeqCst);
                 if !trial_mute(&ch.trial_muted, ch.node_ordinal, ch.chan_handle, put) {
                     trial_count(TC_KICK);
+                    trial_count(TC_KICK_MAIN);
                     bar0.write32(NV_VIRTUAL_FUNCTION_DOORBELL_BAR0, ch.work_submit_token);
                 }
                 if ch
@@ -4283,10 +5001,8 @@ impl HwExecManager {
         // Quarantined channels first: they have no context to find them by.
         unsafe { mgr.recover_stuck(gsp.as_deref_mut(), bar0, u64::MAX) };
         for i in 0..MAX_HW_CHANNELS {
-            if mgr.channels[i].in_use && !mgr.channels[i].stuck {
-                let h = mgr.channels[i].context_handle;
-                unsafe { mgr.destroy_channel(gsp.as_deref_mut(), bar0, u64::MAX, h) };
-            }
+            // A group's owner after the channels that joined it.
+            unsafe { mgr.destroy_slot(gsp.as_deref_mut(), bar0, u64::MAX, i, true) };
         }
         // Forced software retirement (1418B23D6) does not establish
         // that the last hardware user has gone. Preserve the tree.

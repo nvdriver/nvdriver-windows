@@ -65,6 +65,10 @@ struct Session<'a> {
     gsp: &'a mut GspRuntimeSession,
     bar: &'a mut MappedBar0,
     client: u32,
+    /// The last request: its object, and its reply as `release_continues`
+    /// takes it.
+    object: u32,
+    reply: Result<u32, u32>,
     /// A request got no reply. The firmware may still be working on it, so
     /// nothing more is asked in this pass.
     silent: bool,
@@ -73,12 +77,21 @@ struct Session<'a> {
 }
 
 impl Session<'_> {
+    fn note(&mut self, object: u32, reply: Result<NvStatus, NvStatus>) -> bool {
+        self.object = object;
+        self.reply = match reply {
+            Ok(s) => Ok(s.0),
+            Err(e) => Err(e.0),
+        };
+        self.silent |= self.reply.is_err();
+        self.reply == Ok(NvStatus::OK.0)
+    }
+
     fn control(&mut self, target: u32, cmd: u32, data: &mut [u8]) -> bool {
         let reply = self
             .gsp
             .forward_rm_control_obj_live(self.bar, self.client, target, cmd, data);
-        self.silent |= reply.is_err();
-        matches!(reply, Ok(NvStatus::OK))
+        self.note(target, reply)
     }
 
     fn free(&mut self, parent: u32, object: &mut u32) -> bool {
@@ -87,19 +100,21 @@ impl Session<'_> {
         }
         // 1402FA1C2, 1402FE2B4. The synchronous status is authoritative.
         if parent == 0 {
+            self.object = *object;
+            self.reply = Ok(NvStatus::INVALID_ARGUMENT.0);
             return false;
         }
         let reply = self
             .gsp
             .forward_rm_free_live(self.bar, self.client, parent, *object);
-        self.silent |= reply.is_err();
-        match reply {
-            Ok(NvStatus::OK) => {}
+        self.note(*object, reply);
+        match self.reply {
+            Ok(0) => {}
             // The free sent before got no reply and this one finds no
             // object: the firmware finished the first after the wait
             // ended. Its reply was dropped by sequence, so this is the
             // only answer there will be, and the object is gone.
-            Ok(NvStatus::OBJECT_NOT_FOUND) if self.unanswered == *object => {
+            Ok(s) if s == NvStatus::OBJECT_NOT_FOUND.0 && self.unanswered == *object => {
                 crate::klog::record(b"HwFreeLate", u64::from(*object), u64::from(parent), 0, 0);
             }
             Ok(_) => return false,
@@ -113,6 +128,27 @@ impl Session<'_> {
         }
         *object = 0;
         true
+    }
+
+    /// The release stops at `step`: `RelFail` with the context, the step,
+    /// the object of the request that ended it and its reply (bit 63: there
+    /// was none). Steps: 3 stop of a sibling channel, 4 stop, 5 eviction,
+    /// 6 object, 7 channel, 8 object of a sibling channel, 9 sibling
+    /// channel, 10 context share, 11 group, 12 ZCull unbind and 13
+    /// preemption unbind (both only without a reply). Always false.
+    fn stopped(&self, context: u32, step: u64) -> bool {
+        let reply = match self.reply {
+            Ok(s) => u64::from(s),
+            Err(e) => (1 << 63) | u64::from(e),
+        };
+        crate::klog::record(
+            b"RelFail",
+            u64::from(context),
+            step,
+            u64::from(self.object),
+            reply,
+        );
+        false
     }
 }
 
@@ -177,14 +213,29 @@ impl HwChannel {
             gsp,
             bar,
             client: self.rm_client,
+            object: 0,
+            reply: Ok(0),
             silent: false,
             unanswered: 0,
         };
         if session.free(self.tsg_handle, &mut self.chan_handle)
-            && session.free(device, &mut self.tsg_handle)
+            && session.free(self.tsg_handle, &mut self.sib_share_handle)
+            && session.free(self.tsg_handle, &mut self.share_handle)
+            && (self.leave_group() || session.free(device, &mut self.tsg_handle))
         {
             self.retire_storage(storage);
         }
+    }
+
+    /// A channel that joined another context's group gives the handle up
+    /// without a FREE: the group is its owner's. False for an owner.
+    fn leave_group(&mut self) -> bool {
+        if self.guest_of == 0 {
+            return false;
+        }
+        self.tsg_handle = 0;
+        self.guest_of = 0;
+        true
     }
 
     #[inline(never)]
@@ -225,6 +276,9 @@ impl HwChannel {
         }
         self.in_use = false;
         self.ready = false;
+        self.orphan = false;
+        self.holder_stuck = false;
+        self.holder_stopped = false;
         self.context_handle = 0;
         self.stuck = false;
         self.release_begun = false;
@@ -232,6 +286,48 @@ impl HwChannel {
         self.stuck_subdevice = 0;
         self.free_unanswered = 0;
         self.stuck_context = 0;
+    }
+
+    /// Stop this channel and its siblings and free nothing: a group's
+    /// holder whose context was destroyed with work unfinished. True when
+    /// every STOP was accepted; the release then does not repeat them.
+    /// `immediate`: the holder is known hung, the stop does not wait.
+    #[inline(never)]
+    pub(super) fn stop_members(
+        &mut self,
+        gsp: Option<&mut GspRuntimeSession>,
+        bar: &mut MappedBar0,
+        immediate: bool,
+    ) -> bool {
+        let Some(g) = gsp.filter(|s| s.ready) else {
+            return false;
+        };
+        let mut session = Session {
+            gsp: g,
+            bar,
+            client: self.rm_client,
+            object: 0,
+            reply: Ok(0),
+            silent: false,
+            unanswered: 0,
+        };
+        let mut stopped = true;
+        for i in 0..=super::GR0_SIBLING_COUNT {
+            let member = match self.siblings.get(i) {
+                Some(sibling) => sibling.chan_handle,
+                None => self.chan_handle,
+            };
+            if member != 0 {
+                stopped &=
+                    session.control(member, CTRL_CHAN_STOP_CHANNEL, &mut [u8::from(immediate)]);
+                // No reply: the firmware is busy, the rest is not asked.
+                if session.silent {
+                    break;
+                }
+            }
+        }
+        self.holder_stopped = stopped;
+        stopped
     }
 
     /// The caller has withdrawn admission under the manager guard or
@@ -246,13 +342,30 @@ impl HwChannel {
         bar: &mut MappedBar0,
         mode: Release,
     ) -> bool {
+        let context = self.context_handle;
+        // Steps 1 and 2 of `RelFail`: no firmware session, and a channel
+        // that is still admitted or does not belong to this session (`c`:
+        // bit 0 admitted, bit 1 registered queue, bits 4.. the owner kind).
+        let refused = |step: u64, why: u64| {
+            crate::klog::record(b"RelFail", u64::from(context), step, why, 0);
+            false
+        };
         let Some(g) = gsp.filter(|s| s.ready) else {
-            return false;
+            return refused(1, 0);
         };
         let client = self.rm_client;
         let device = g.static_info.internal_device;
         if self.ready || self.primary_bound() || !self.matches_session(va, g) {
-            return false;
+            let owner = match self.owner {
+                Owner::Empty => 0,
+                Owner::Registered { .. } => 1,
+                Owner::Ordinary { .. } => 2,
+                Owner::Unresolved => 3,
+            };
+            return refused(
+                2,
+                u64::from(self.ready) | (u64::from(self.primary_bound()) << 1) | (owner << 4),
+            );
         }
         let Owner::Ordinary { subdevice, .. } = self.owner else {
             return self.release_service(va, Some(g), bar);
@@ -273,6 +386,8 @@ impl HwChannel {
             gsp: g,
             bar,
             client,
+            object: 0,
+            reply: Ok(0),
             silent: false,
             unanswered: self.free_unanswered,
         };
@@ -329,6 +444,8 @@ impl HwChannel {
             gsp: g,
             bar,
             client,
+            object: 0,
+            reply: Ok(0),
             silent: false,
             unanswered: self.free_unanswered,
         };
@@ -359,29 +476,54 @@ impl HwChannel {
     ) -> bool {
         let client = session.client;
         let forced = mode == Release::Forced;
+        // A quarantined channel has given its context up (`quarantine`).
+        let context = if self.stuck {
+            self.stuck_context
+        } else {
+            self.context_handle
+        };
         let graphics = matches!(self.node_ordinal, 0 | 3 | 4);
+        let plan = nv_win_core::wddm_state::release_plan(self.enable_sent, graphics);
         let parent = self.chan_handle;
         let group = self.tsg_handle;
         // Keep the established delegated commands separate from the
         // physical 1402BA310 -> A06F0301 and 141997F09 local paths.
         // Orderly: a rejected STOP must not progress to eviction or
-        // destruction. Forced: bImmediate = 1, so the firmware does not wait
-        // for a channel that cannot go idle, and its status is not a gate
-        // (the stock callers only assert on it); a missing reply still is.
-        let mut stop = [u8::from(forced)];
-        for sibling in &self.siblings {
-            if sibling.chan_handle != 0
-                && !session.control(sibling.chan_handle, CTRL_CHAN_STOP_CHANNEL, &mut stop)
-                && (!forced || session.silent)
-            {
-                return false;
-            }
+        // destruction, unless the channel was never enabled
+        // (`release_plan`): `RelStop` then records the refusal and the
+        // release goes on. Forced: bImmediate = 1, so the firmware does not
+        // wait for a channel that cannot go idle, and its status is not a
+        // gate (the stock callers only assert on it). A request without a
+        // reply ends the pass in either mode.
+        let mut members = [0u32; super::GR0_SIBLING_COUNT + 1];
+        for (member, sibling) in members.iter_mut().zip(&self.siblings) {
+            *member = sibling.chan_handle;
         }
-        if parent != 0
-            && !session.control(parent, CTRL_CHAN_STOP_CHANNEL, &mut stop)
-            && (!forced || session.silent)
-        {
-            return false;
+        members[super::GR0_SIBLING_COUNT] = parent;
+        for (i, &member) in members.iter().enumerate() {
+            if member == 0
+                || self.holder_stopped
+                || session.control(member, CTRL_CHAN_STOP_CHANNEL, &mut [u8::from(forced)])
+            {
+                continue;
+            }
+            let last = i == super::GR0_SIBLING_COUNT;
+            if session.silent
+                || (!forced
+                    && !nv_win_core::wddm_state::release_continues(
+                        session.reply,
+                        plan.stop_required,
+                    ))
+            {
+                return session.stopped(context, if last { 4 } else { 3 });
+            }
+            crate::klog::record(
+                b"RelStop",
+                u64::from(context),
+                u64::from(member),
+                u64::from(session.reply.unwrap_or(0)),
+                u64::from(forced),
+            );
         }
         if self.zcull_bound && parent != 0 {
             // 621.47 14198d890 -> 14198d0e0(context, 0): detach the image
@@ -401,20 +543,52 @@ impl HwChannel {
                 0,
             );
             if session.silent {
-                return false;
+                return session.stopped(context, 12);
             }
             self.zcull_bound = false;
         }
-        if graphics && parent != 0 {
+        if self.gfxp_bound {
+            // 621.47 141992e84 -> 140e743b0: the unbind (every address
+            // zero, mode 0) before the buffers go away.
+            let mut unbind = nv_win_core::wddm_state::gfxp_bind_params(client, group, None);
+            let detached = session.control(
+                subdevice,
+                nv_win_core::wddm_state::CTRL_INTERNAL_GR_CTXSW_PREEMPTION_BIND,
+                &mut unbind,
+            );
+            crate::klog::record(b"GfxpOff", u64::from(group), u64::from(detached), 0, 0);
+            if session.silent {
+                return session.stopped(context, 13);
+            }
+            self.gfxp_bound = false;
+        }
+        if plan.evict && parent != 0 {
             let mut eviction = [0u8; 20];
             eviction[..4].copy_from_slice(&ENGINE_GR0.to_le_bytes());
             eviction[4..8].copy_from_slice(&client.to_le_bytes());
             eviction[12..16].copy_from_slice(&client.to_le_bytes());
             eviction[16..].copy_from_slice(&parent.to_le_bytes());
-            if !session.control(subdevice, CTRL_GPU_EVICT_CTX, &mut eviction)
-                && (!forced || session.silent)
-            {
-                return false;
+            if !session.control(subdevice, CTRL_GPU_EVICT_CTX, &mut eviction) {
+                if session.silent
+                    || (!forced
+                        && !nv_win_core::wddm_state::release_continues(
+                            session.reply,
+                            plan.evict_required,
+                        ))
+                {
+                    return session.stopped(context, 5);
+                }
+                // A channel that never ran and has no context to evict, or
+                // a forced release: recorded, and the objects are freed
+                // below.
+                let status = session.reply.unwrap_or(0);
+                crate::klog::record(
+                    b"RelEvict",
+                    u64::from(context),
+                    u64::from(parent),
+                    u64::from(status),
+                    u64::from(forced),
+                );
             }
         }
         for child in [
@@ -425,11 +599,11 @@ impl HwChannel {
             &mut self.copy_handle,
         ] {
             if !session.free(parent, child) {
-                return false;
+                return session.stopped(context, 6);
             }
         }
         if !session.free(group, &mut self.chan_handle) {
-            return false;
+            return session.stopped(context, 7);
         }
         for sibling in &mut self.siblings {
             let member = sibling.chan_handle;
@@ -441,13 +615,24 @@ impl HwChannel {
                 &mut sibling.grce_handle,
             ] {
                 if !session.free(member, child) {
-                    return false;
+                    return session.stopped(context, 8);
                 }
             }
             if !session.free(group, &mut sibling.chan_handle) {
-                return false;
+                return session.stopped(context, 9);
             }
         }
-        session.free(device, &mut self.tsg_handle)
+        if !session.free(group, &mut self.sib_share_handle)
+            || !session.free(group, &mut self.share_handle)
+        {
+            return session.stopped(context, 10);
+        }
+        if !self.leave_group() && !session.free(device, &mut self.tsg_handle) {
+            return session.stopped(context, 11);
+        }
+        if !plan.stop_required {
+            crate::klog::record(b"RelHalf", u64::from(context), u64::from(parent), 0, 0);
+        }
+        true
     }
 }
