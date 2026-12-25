@@ -219,6 +219,11 @@ pub(crate) struct State {
     /// The completion thread is in, or about to enter, its idle wait
     /// while completion is by polling.
     idle: AtomicBool,
+    /// Submission routines that have returned. The completion thread
+    /// reads it before a pass and again after it raised `idle`, so work
+    /// issued directly (not through the queue) between its fence scan and
+    /// its wait is not slept through.
+    submits: AtomicU32,
 }
 
 // SAFETY: atomics, and a dispatcher object whose users the kernel
@@ -241,6 +246,7 @@ impl State {
             asked_dpc: AtomicU64::new(0),
             asked_submit: AtomicU64::new(0),
             idle: AtomicBool::new(false),
+            submits: AtomicU32::new(0),
         }
     }
 
@@ -490,6 +496,25 @@ impl State {
         self.idle.store(false, Ordering::SeqCst);
     }
 
+    /// The count of returned submission routines, read before a pass.
+    pub(crate) fn submit_mark(&self) -> u32 {
+        self.submits.load(Ordering::SeqCst)
+    }
+
+    /// A submission routine returns: counted before `idle` is read, as the
+    /// thread raises `idle` before it reads the count, so one of the two
+    /// sees the other. Returns whether the thread has to be woken.
+    pub(crate) fn submit_returned(&self) -> bool {
+        self.submits.fetch_add(1, Ordering::SeqCst);
+        self.idle_waiting()
+    }
+
+    /// Whether the idle wait may start: `idle` is raised and no submission
+    /// routine returned since `mark` was read.
+    pub(crate) fn idle_may_wait(&self, mark: u32) -> bool {
+        self.submits.load(Ordering::SeqCst) == mark
+    }
+
     /// Whether a returning submission routine has to end an idle wait.
     pub(crate) fn idle_waiting(&self) -> bool {
         self.idle.load(Ordering::SeqCst)
@@ -556,10 +581,11 @@ impl Drop for WakeAtExit {
         // SAFETY: the state of the adapter whose DDI call is returning;
         // Dxgkrnl keeps the adapter for the duration of the call.
         let state = unsafe { &*self.0 };
+        let idle = state.submit_returned();
         if on() {
             ask(&state.asked_submit);
             state.wake();
-        } else if state.idle_waiting() {
+        } else if idle {
             // Completion by polling: only an idle thread is woken, so a
             // busy one costs a submission one load.
             state.wake();

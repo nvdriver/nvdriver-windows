@@ -13,8 +13,9 @@
 /// promote 1 to 2 ms, a channel allocation 2.9 ms, the promote after the
 /// engine objects 4.5 ms. 6 ms covers the slowest of these with margin.
 pub const REPLY_SPIN_US: u32 = 6_000;
-/// Upper bound for an override of the polling time.
-pub const REPLY_SPIN_MAX_US: u32 = 50_000;
+/// Upper bound for an override of the polling time. Below the 25 ms slice
+/// in which callers split a wait, so no single slice is all polling.
+pub const REPLY_SPIN_MAX_US: u32 = 20_000;
 /// PAUSE instructions between two polls (stock's pause thunk).
 pub const REPLY_PAUSES: u32 = 20;
 
@@ -25,6 +26,11 @@ pub const fn spin_bound(requested_us: Option<u32>) -> u32 {
         Some(us) if us > REPLY_SPIN_MAX_US => REPLY_SPIN_MAX_US,
         Some(us) => us,
     }
+}
+
+/// When the polling for a request sent at `now_us` ends.
+pub const fn spin_until(now_us: u64, spin_us: u32) -> u64 {
+    now_us.saturating_add(spin_us as u64)
 }
 
 /// What the waiter does before it looks at the queue again.
@@ -51,6 +57,16 @@ impl ReplyWait {
         Self {
             deadline_us: now_us.saturating_add(timeout_us),
             spin_until_us: now_us.saturating_add(spin_us as u64),
+        }
+    }
+
+    /// One slice of the wait for a request whose polling time ends at
+    /// `spin_until_us`. Callers split one request into several waits; the
+    /// polling time is the request's, so a later slice only sleeps.
+    pub const fn slice(now_us: u64, timeout_us: u64, spin_until_us: u64) -> Self {
+        Self {
+            deadline_us: now_us.saturating_add(timeout_us),
+            spin_until_us,
         }
     }
 
@@ -112,6 +128,36 @@ mod tests {
         assert_eq!(spin_bound(Some(0)), 0);
         assert_eq!(spin_bound(Some(9_000)), 9_000);
         assert_eq!(spin_bound(Some(u32::MAX)), REPLY_SPIN_MAX_US);
+    }
+
+    #[test]
+    fn later_slices_of_one_request_only_sleep() {
+        // A request sent at t = 0 and waited for in 25 ms slices, with a
+        // firmware that never answers: 6 ms of polling in 500 ms, not 6 ms
+        // in each of the 20 slices.
+        let until = spin_until(0, REPLY_SPIN_US);
+        let mut polled = 0u64;
+        let mut t = 0u64;
+        while t < 500_000 {
+            let w = ReplyWait::slice(t, 25_000, until);
+            let mut now = t;
+            while w.step(now) != Step::Expired {
+                if w.step(now) == Step::Spin {
+                    polled += 100;
+                }
+                now += 100;
+            }
+            t = now;
+        }
+        assert_eq!(polled, REPLY_SPIN_US as u64);
+        // The largest override stays inside the first slice.
+        let until = spin_until(0, spin_bound(Some(u32::MAX)));
+        assert_eq!(
+            ReplyWait::slice(25_000, 25_000, until).step(25_000),
+            Step::Sleep
+        );
+        // A wait with no request before it (an event drain) never polls.
+        assert_eq!(ReplyWait::slice(9_000, 1_000, 0).step(9_000), Step::Sleep);
     }
 
     #[test]

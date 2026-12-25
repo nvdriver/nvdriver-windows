@@ -265,6 +265,31 @@ fn a_returning_submission_wakes_only_an_idle_polling_thread() {
 }
 
 #[test]
+fn a_direct_submission_between_the_scan_and_the_wait_is_not_slept_through() {
+    assert!(!on());
+    let state = State::new();
+    unsafe { state.open() };
+    // The thread reads the count, scans the fences and finds nothing.
+    let mark = state.submit_mark();
+    // A legacy submission issues its work without a queue entry and
+    // returns while the flag is still down: no wake.
+    drop(WakeAtExit(&raw const state));
+    assert_eq!(unsafe { KeReadStateEvent(state.wake.get()) }, 0);
+    // The thread raises the flag; the count tells it not to wait.
+    state.idle_enter();
+    assert!(!state.idle_may_wait(mark));
+    state.idle_leave();
+    // The next pass, with nothing returned in between, may wait.
+    let mark = state.submit_mark();
+    state.idle_enter();
+    assert!(state.idle_may_wait(mark));
+    // A submission returning now sees the flag and sets the event.
+    drop(WakeAtExit(&raw const state));
+    assert_ne!(unsafe { KeReadStateEvent(state.wake.get()) }, 0);
+    state.idle_leave();
+}
+
+#[test]
 fn an_idle_flag_before_open_wakes_nothing() {
     let state = State::new();
     state.idle_enter();

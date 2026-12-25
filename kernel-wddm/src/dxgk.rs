@@ -5115,6 +5115,9 @@ unsafe extern "system" fn hw_completion_poller(start_ctx: Pvoid) {
             state.settle();
         }
         let cur_us = unsafe { KeQueryUnbiasedInterruptTime() / 10 };
+        // Read before the scan: a submission routine that returns after
+        // this point changes it, whether it queued its work or issued it.
+        let submit_mark = state.submit_mark();
         let (fences_pending, fences_advanced) = unsafe { scan_channel_fences_ex(ptr) };
         if timed_out && fences_advanced {
             intr::count(intr::C_LATE);
@@ -5188,10 +5191,14 @@ unsafe extern "system" fn hw_completion_poller(start_ctx: Pvoid) {
             // submission routine that returns ends it (`WakeAtExit`), so
             // the first work after an idle spell does not wait for a
             // timer tick. A queue entry published before the flag was
-            // raised is seen by the check; one published after it sets
-            // the event.
+            // raised is seen by the check; one published after it
+            // raised sets the event. Work issued directly (a legacy
+            // submission after this pass's fence scan) leaves the queue
+            // empty: the count of returned submissions covers it.
             state.idle_enter();
-            if ctx.d3d_q_head.load(Ordering::Acquire) == ctx.d3d_q_tail.load(Ordering::Acquire) {
+            if state.idle_may_wait(submit_mark)
+                && ctx.d3d_q_head.load(Ordering::Acquire) == ctx.d3d_q_tail.load(Ordering::Acquire)
+            {
                 unsafe { state.idle_wait(10_000) };
             }
             state.idle_leave();

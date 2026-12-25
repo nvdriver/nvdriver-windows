@@ -253,6 +253,8 @@ pub struct GspRuntimeSession {
     commands: CommandQueue,
     messages: MessageCursor,
     pub rpc_seq: u32,
+    /// End of the polling time of the request sent last (`now_us`).
+    pub reply_spin_until_us: u64,
     pub log_cursor: LibosLogCursor,
     pub cc_state: ConfidentialComputeState,
     pub static_info: GspStaticConfigInfo,
@@ -382,6 +384,10 @@ impl GspRuntimeSession {
         if pages == 0 || total.div_ceil(MSG_PAGE_BYTES) != pages as usize {
             return Err(NvStatus::INVALID_ARGUMENT);
         }
+        self.reply_spin_until_us = nv_win_core::gpu::reply_wait::spin_until(
+            now_us(),
+            REPLY_SPIN_US.load(Ordering::Relaxed),
+        );
         let frame = self
             .scratch
             .get(..total)
@@ -447,7 +453,9 @@ impl GspRuntimeSession {
         let deadline = start.saturating_add(timeout_us);
         let mut spun_us = 0u32;
         let legacy = crate::hw_exec::exp(crate::hw_exec::EXP_NO_REPLY_SPIN);
-        let wait = ReplyWait::new(start, timeout_us, REPLY_SPIN_US.load(Ordering::Relaxed));
+        // The polling time belongs to the request, not to this slice of
+        // its wait: callers wait in slices of at most 25 ms.
+        let wait = ReplyWait::slice(start, timeout_us, self.reply_spin_until_us);
         let mut dma = QueueDma {
             shm: self
                 .shm_dma
