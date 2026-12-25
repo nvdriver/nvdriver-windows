@@ -149,6 +149,25 @@ struct ChipSpecs {
 fn chip_specs(identity: Option<ProbedIdentity>) -> ChipSpecs {
     let family = identity.map_or(ArchFamily::Blackwell2, |id| id.arch_family);
     match family {
+        ArchFamily::Blackwell2 if identity.is_some_and(|id| id.boot_id.implementation == 6) => {
+            // [O] GB206 on a retail RTX 5060 under stock 621.47 (#141): names, SM count,
+            // bus width, compute capability and PCIe link capability. `ProbedIdentity` carries no PCI
+            // device ID, so the RTX 5060 Ti (also GB206) gets this row too.
+            // max_threads_per_sm is the family value and was not observed on GB206.
+            ChipSpecs {
+                name: b"NVIDIA GeForce RTX 5060\0",
+                short_name: b"GB206-A\0",
+                pci_device_id: 0x2d05,
+                vram_mb: 8 * 1024,
+                bus_width_bits: 128,
+                sm_count: 30,
+                max_threads_per_sm: 1536,
+                cc_major: 12,
+                pcie_gen: 5,
+                pcie_lanes: 16,
+                uses_gsp: true,
+            }
+        }
         ArchFamily::Blackwell2 => ChipSpecs {
             name: b"NVIDIA GeForce RTX 5090\0",
             short_name: b"GB202-A\0",
@@ -526,13 +545,13 @@ fn handle_bus_pci_bar_info(specs: &ChipSpecs, params: &mut [u8]) -> NvStatus {
         return NvStatus::INVALID_ARGUMENT;
     }
     params.fill(0);
-    // 4 BARs matching live RTX 5090: BAR0 64 MiB, BAR1 full ReBAR VRAM, BAR2 32 MiB, BAR3 IO
+    // 4 BARs matching live RTX 5090: BAR0 64 MiB, BAR1 full ReBAR VRAM, BAR2 32 MiB, BAR3 IO.
+    // Stock RTX 5060 resources use the same BAR0 and BAR2 sizes ([O] 621.47).
     wr32(params, 0x00, 4);
     // Each entry is 24 bytes starting at +0x08: [flags:u32, barSizeMB:u32, barSizeBytes:u64, barOffset:u64]
-    let bar0_mb: u32 = if specs.pci_device_id == 0x2b85 {
-        64
-    } else {
-        16
+    let bar0_mb: u32 = match specs.pci_device_id {
+        0x2b85 | 0x2d05 => 64,
+        _ => 16,
     };
     let bar0_bytes = u64::from(bar0_mb) << 20;
     let bar1_mb = specs.vram_mb;
@@ -724,15 +743,11 @@ fn handle_clk_info(specs: &ChipSpecs, params: &mut [u8]) -> NvStatus {
     if params.len() < 12 {
         return NvStatus::INVALID_ARGUMENT;
     }
-    let sm_khz = if specs.pci_device_id == 0x2b85 {
-        2_407_000
-    } else {
-        1_530_000
-    };
-    let mem_khz = if specs.pci_device_id == 0x2b85 {
-        14_000_000
-    } else {
-        877_000
+    let (sm_khz, mem_khz) = match specs.pci_device_id {
+        0x2b85 => (2_407_000, 14_000_000),
+        // [O] CUDA rated clocks of one RTX 5060 board (621.47). Board partners can differ.
+        0x2d05 => (2_550_000, 14_001_000),
+        _ => (1_530_000, 877_000),
     };
     // Preserve params[0x04..0x10] (clkInfoListSize + NvP64 clkInfoList) when called as
     // pointer-bearing NV2080_CTRL_CMD_CLK_GET_INFO (0x2080_1002); admin.rs marshals entries.
@@ -750,10 +765,10 @@ fn handle_pmgr_power(specs: &ChipSpecs, params: &mut [u8]) -> NvStatus {
     if params.len() < 12 {
         return NvStatus::INVALID_ARGUMENT;
     }
-    let (draw_mw, limit_mw) = if specs.pci_device_id == 0x2b85 {
-        (42_000, 575_000)
-    } else {
-        (38_000, 300_000)
+    let (draw_mw, limit_mw) = match specs.pci_device_id {
+        0x2b85 => (42_000, 575_000),
+        0x2d05 => (27_900, 145_000), // [O] light-load draw and default limit (621.47)
+        _ => (38_000, 300_000),
     };
     wr32(params, 0x00, draw_mw);
     wr32(params, 0x04, limit_mw);
@@ -1338,5 +1353,118 @@ pub(super) fn dispatch_registered(
             }
         }
         _ => NvStatus::NOT_SUPPORTED,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::gpu::chip_arch::BootId;
+    use crate::gpu::gsp_rpc::GspAbiVersion;
+
+    fn blackwell2(implementation: u32) -> ProbedIdentity {
+        let boot42 = ((0x1b0 | implementation) << 20) | (0xa << 16) | (0x1 << 12);
+        ProbedIdentity {
+            boot0: 0,
+            boot42,
+            boot_id: BootId::decode(0, boot42),
+            arch_family: ArchFamily::Blackwell2,
+            gsp_abi: GspAbiVersion::R620,
+            gsp_firmware: Some("gsp_ga10x.bin"),
+        }
+    }
+
+    fn control<const N: usize>(
+        identity: Option<ProbedIdentity>,
+        control_cmd: u32,
+        mut params: [u8; N],
+    ) -> [u8; N] {
+        assert_eq!(
+            dispatch_rm_control(identity, control_cmd, &mut params),
+            NvStatus::OK
+        );
+        params
+    }
+
+    /// Builds a `count` + `(index, data)` list request and returns the data words.
+    fn indexed<const K: usize>(
+        identity: Option<ProbedIdentity>,
+        control_cmd: u32,
+        indices: [u32; K],
+    ) -> [u32; K] {
+        let mut params = [0u8; 0x1a4];
+        wr32(&mut params, 0, K as u32);
+        for (i, idx) in indices.into_iter().enumerate() {
+            wr32(&mut params, 4 + i * 8, idx);
+        }
+        let reply = control(identity, control_cmd, params);
+        core::array::from_fn(|i| rd32(&reply, 8 + i * 8))
+    }
+
+    // Expected values are [O] on a retail RTX 5060 (10de:2d05) under stock 621.47, see #141.
+    #[test]
+    fn gb206_reports_the_observed_rtx_5060_instead_of_the_rtx_5090() {
+        let gb206 = blackwell2(6);
+        assert_eq!(gb206.boot_id.chip_id, 0x1b6);
+        let id = Some(gb206);
+
+        let name = control(id, cmd::NV2080_CTRL_CMD_GPU_GET_NAME_STRING, [0xa5; 68]);
+        assert!(name[4..].starts_with(b"NVIDIA GeForce RTX 5060\0"));
+        let short = control(
+            id,
+            cmd::NV2080_CTRL_CMD_GPU_GET_SHORT_NAME_STRING,
+            [0xa5; 64],
+        );
+        assert!(short.starts_with(b"GB206-A\0"));
+
+        let pci = control(id, cmd::NV2080_CTRL_CMD_BUS_GET_PCI_INFO, [0; 16]);
+        assert_eq!(rd32(&pci, 0x00), 0x2d05_10de);
+        assert_eq!(rd32(&pci, 0x0c), 0x2d05);
+
+        // SHADER_PIPE_SUB_COUNT, SM_VERSION, TotalLaneCount, SM_COUNT
+        assert_eq!(
+            indexed(
+                id,
+                cmd::NV2080_CTRL_CMD_GR_GET_INFO_V2,
+                [0x08, 0x0c, 0x1d, 0x22]
+            ),
+            [30, 0x0a04, 3840, 30]
+        );
+        // BUS_WIDTH, RAM_SIZE (KiB)
+        assert_eq!(
+            indexed(id, cmd::NV2080_CTRL_CMD_FB_GET_INFO_V2, [0x05, 0x07]),
+            [128, 8 * 1024 * 1024]
+        );
+
+        let bars = control(id, cmd::NV2080_CTRL_CMD_BUS_GET_PCI_BAR_INFO, [0; 200]);
+        assert_eq!(
+            [rd32(&bars, 0x0c), rd32(&bars, 0x24), rd32(&bars, 0x3c)],
+            [64, 8192, 32]
+        );
+
+        let clk = control(id, cmd::NV2080_CTRL_CMD_CLK_GET_INFO, [0; 12]);
+        assert_eq!([rd32(&clk, 4), rd32(&clk, 8)], [2_550_000, 14_001_000]);
+
+        let power = control(id, cmd::NV2080_CTRL_CMD_PMGR_PWR_POLICY_LIMIT_GET, [0; 12]);
+        assert_eq!([rd32(&power, 4), rd32(&power, 8)], [145_000, 145_000]);
+    }
+
+    #[test]
+    fn gb206_row_leaves_gb202_and_unmeasured_blackwell2_dies_unchanged() {
+        // None and GB202 are the live-verified RTX 5090. GB203 has no measured row yet.
+        for id in [None, Some(blackwell2(2)), Some(blackwell2(3))] {
+            let name = control(id, cmd::NV2080_CTRL_CMD_GPU_GET_NAME_STRING, [0; 68]);
+            assert!(name[4..].starts_with(b"NVIDIA GeForce RTX 5090\0"));
+            assert_eq!(
+                indexed(id, cmd::NV2080_CTRL_CMD_GR_GET_INFO_V2, [0x07, 0x22]),
+                [11, 170]
+            );
+            let bars = control(id, cmd::NV2080_CTRL_CMD_BUS_GET_PCI_BAR_INFO, [0; 200]);
+            assert_eq!([rd32(&bars, 0x0c), rd32(&bars, 0x24)], [64, 32 * 1024]);
+            let clk = control(id, cmd::NV2080_CTRL_CMD_CLK_GET_INFO, [0; 12]);
+            assert_eq!([rd32(&clk, 4), rd32(&clk, 8)], [2_407_000, 14_000_000]);
+            let power = control(id, cmd::NV2080_CTRL_CMD_PMGR_PWR_POLICY_LIMIT_GET, [0; 12]);
+            assert_eq!([rd32(&power, 0), rd32(&power, 4)], [42_000, 575_000]);
+        }
     }
 }
