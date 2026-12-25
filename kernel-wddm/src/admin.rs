@@ -35,8 +35,7 @@ pub const FILE_DEVICE_SECURE_OPEN: u32 = 0x0000_0100;
 static ADMIN_DEVICE_OBJ: AtomicPtr<DeviceObject> = AtomicPtr::new(core::ptr::null_mut());
 static ADMIN_RM_SERVER: AtomicPtr<RmServer> = AtomicPtr::new(core::ptr::null_mut());
 static ADMIN_DRIVER_OBJ: AtomicPtr<DriverObject> = AtomicPtr::new(core::ptr::null_mut());
-static ADMIN_USE_FALLBACK_NAME: core::sync::atomic::AtomicBool =
-    core::sync::atomic::AtomicBool::new(false);
+static ADMIN_USE_FALLBACK_NAME: AtomicBool = AtomicBool::new(false);
 static ACTIVE_ADAPTER_CTX: AtomicPtr<WddmAdapterContext> = AtomicPtr::new(core::ptr::null_mut());
 static ADMIN_LOCK: SpinLock = SpinLock::uninit();
 

@@ -203,12 +203,14 @@ if (Test-Path (Join-Path $PackageDir 'nvcubins.bin')) {
         Sort-Object LastWriteTime -Descending |
         Select-Object -First 1 | ForEach-Object { Split-Path -Parent $_.FullName }
 }
-if ($hostUmdDir) {
-    $classRoot = "HKLM:\SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}"
-    $subkeys = Get-ChildItem $classRoot -ErrorAction SilentlyContinue | Where-Object { $_.PSChildName -match "^\d{4}$" }
-    foreach ($sk in $subkeys) {
-        $props = Get-ItemProperty $sk.PSPath -ErrorAction SilentlyContinue
-        if ($props.InfPath -and ($props.DriverDesc -match "nvdriver" -or $props.ProviderName -match "nvdriver")) {
+$classRoot = "HKLM:\SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}"
+$subkeys = Get-ChildItem $classRoot -ErrorAction SilentlyContinue | Where-Object { $_.PSChildName -match "^\d{4}$" }
+$boundSubkeys = @()
+foreach ($sk in $subkeys) {
+    $props = Get-ItemProperty $sk.PSPath -ErrorAction SilentlyContinue
+    if ($props.InfPath -and ($props.DriverDesc -match "nvdriver" -or $props.ProviderName -match "nvdriver")) {
+        $boundSubkeys += $sk
+        if ($hostUmdDir) {
             Write-Host "==> Wiring local DriverStore UMD paths on $($sk.PSChildName) from $hostUmdDir..." -ForegroundColor Cyan
             # Direct3D, Vulkan, OpenGL and OpenCL for 64- and 32-bit clients, all from the
             # same package; stale paths left on the key by an earlier package are removed.
@@ -222,14 +224,34 @@ Flush-SystemDrive
 
 Write-Host ""
 Write-Host "==> Verification: Win32_VideoController" -ForegroundColor Green
-Get-CimInstance Win32_VideoController | Select-Object Name, DriverVersion, Status, PNPDeviceID | Format-Table -AutoSize
+$controllers = @(Get-CimInstance Win32_VideoController -ErrorAction SilentlyContinue)
+$controllers | Select-Object Name, DriverVersion, Status, PNPDeviceID | Format-Table -AutoSize
+
+$boundControllers = @($controllers | Where-Object {
+    $_.Name -match "nvdriver" -or $_.Description -match "nvdriver" -or $_.InstalledDisplayDrivers -match "nvdriver_wddm"
+})
+if ($boundSubkeys.Count -eq 0 -and $boundControllers.Count -eq 0) {
+    $nvControllers = @($controllers | Where-Object { $_.PNPDeviceID -match "VEN_10DE" })
+    Write-Warning "pnputil staged $InfPath, but NO display adapter bound to nvdriver_wddm.sys."
+    if ($nvControllers.Count -gt 0) {
+        Write-Host "Detected NVIDIA adapter(s):" -ForegroundColor Yellow
+        foreach ($c in $nvControllers) {
+            Write-Host ("    {0} ({1}) [Status={2}, Driver={3}]" -f $c.Name, $c.PNPDeviceID, $c.Status, $c.DriverVersion) -ForegroundColor Yellow
+        }
+        Write-Host "Check whether your PCI hardware ID (PCI\VEN_10DE&DEV_xxxx) is listed in nvdriver_wddm.inf and supported by this build." -ForegroundColor Yellow
+    } else {
+        Write-Host "No NVIDIA PCI display adapter (VEN_10DE) was detected on this machine." -ForegroundColor Yellow
+    }
+    Write-Host "To remove the staged package, run: .\install_driver.ps1 -Uninstall" -ForegroundColor Yellow
+    exit 2
+}
 
 $nvSmi = Get-Command nvidia-smi -ErrorAction SilentlyContinue
 if ($nvSmi) {
     Write-Host "==> Verification: nvidia-smi" -ForegroundColor Green
     & $nvSmi.Source
 }
-Write-Host "Installation complete. To roll back cleanly at any time, run: .\install_driver.ps1 -Uninstall" -ForegroundColor Green
+Write-Host "Installation complete. Bound $($boundSubkeys.Count) adapter class key(s). To roll back cleanly at any time, run: .\install_driver.ps1 -Uninstall" -ForegroundColor Green
 
 # An explicit result: without it a caller sees the exit code of whichever native command ran last
 # (the optional nvidia-smi check above, or pnputil's 3010), not whether the installation succeeded.
