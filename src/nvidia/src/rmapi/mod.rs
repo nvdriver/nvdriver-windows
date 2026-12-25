@@ -2830,6 +2830,10 @@ pub fn fill_driver_caps_for_model(
         out[0x21f] = 1;
     }
     if out.len() >= 0x239 {
+        // +0x228, +0x230: InternalGpuVirtualAddressRangeStart = 0, InternalGpuVirtualAddressRangeEnd = 2^40 - 1
+        // (621.47 14195e2f1..312, 40 bits from 1418cebd4) so Windows internal DMA buffers and staging surfaces
+        // stay within the 40-bit GPFIFO entry VA range.
+        out[0x230..0x238].copy_from_slice(&((1u64 << 40) - 1).to_le_bytes());
         // +0x238: SupportSurpriseRemoval = TRUE
         out[0x238] = 1;
     }
