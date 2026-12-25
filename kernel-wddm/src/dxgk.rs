@@ -2551,6 +2551,27 @@ unsafe fn finish_start(
 }
 
 #[inline(never)]
+unsafe fn capture_os_version() -> nv_win_core::rmapi::OsVersionInfo {
+    let mut v: crate::nt::OsVersionInfoEx = unsafe { core::mem::zeroed() };
+    v.size = core::mem::size_of::<crate::nt::OsVersionInfoEx>() as u32;
+    if unsafe { crate::nt::RtlGetVersion(&mut v) } < 0 || v.major == 0 {
+        return nv_win_core::rmapi::OsVersionInfo::EMPTY;
+    }
+    nv_win_core::rmapi::OsVersionInfo {
+        size: nv_win_core::rmapi::OsVersionInfo::STRUCT_SIZE,
+        major: v.major,
+        minor: v.minor,
+        build: v.build,
+        platform: if v.platform != 0 { v.platform } else { 2 },
+        service_pack_major: v.service_pack_major,
+        service_pack_minor: v.service_pack_minor,
+        suite_mask: v.suite_mask,
+        product_type: v.product_type,
+        reserved: v.reserved,
+    }
+}
+
+#[inline(never)]
 unsafe fn start_runtime(
     ctx: &mut WddmAdapterContext,
     dxgk_interface: *const DxgkInterface,
@@ -2568,6 +2589,8 @@ unsafe fn start_runtime(
         (ticks as u64, frequency as u64)
     });
     ctx.rm_server.set_cpu_info(cpu);
+    ctx.rm_server
+        .set_os_version(unsafe { capture_os_version() });
 
     let st = unsafe { capture_device_info(ctx) };
     if st < 0 {
@@ -3964,11 +3987,31 @@ unsafe extern "system" fn dxgk_ddi_query_adapter_info(
                 };
                 out.fill(0);
                 // DXGK_GPUVERSION: BiosVersion[32] (UTF-16LE @ +0x00), GpuArchitecture[32] (@ +0x40)
-                for (i, &b) in b"98.02.2E.00.01".iter().enumerate() {
+                let bios: &[u8] = match ctx.adapter.identity.map(|id| id.boot_id.chip_id) {
+                    Some(0x1b2) | None => b"98.02.2E.00.01",
+                    _ => b"00.00.00.00.00",
+                };
+                for (i, &b) in bios.iter().take(31).enumerate() {
                     out[i * 2] = b;
                 }
-                for (i, &b) in b"Blackwell (GB202)".iter().enumerate() {
-                    out[0x40 + i * 2] = b;
+                let (fam, chip) = match ctx.adapter.identity {
+                    Some(id) => (
+                        nv_win_core::gpu::start_gate::family_name(id.arch_family).as_bytes(),
+                        nv_win_core::gpu::start_gate::chip_codename(id.boot_id.chip_id)
+                            .unwrap_or("GPU")
+                            .as_bytes(),
+                    ),
+                    None => (b"Blackwell".as_slice(), b"GB202".as_slice()),
+                };
+                let mut pos = 0usize;
+                for chunk in [fam, b" (".as_slice(), chip, b")".as_slice()] {
+                    for &b in chunk {
+                        if pos >= 31 {
+                            break;
+                        }
+                        out[0x40 + pos * 2] = b;
+                        pos += 1;
+                    }
                 }
                 NtStatus::SUCCESS.raw()
             }

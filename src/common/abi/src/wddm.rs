@@ -268,6 +268,8 @@ pub mod esc_id {
     pub const KMD_D3D_QUERY_06B: u32 = 0x0100_006b;
     /// KMD NVENC session caps (`0x34` bytes, `nvapi64_impl.dll` `0x18004c217`).
     pub const KMD_QUERY_NVENC_CAPS: u32 = 0x0100_010e;
+    /// KMD NVAPI handshake (`0x3c` bytes, `nvapi64_impl.dll`).
+    pub const KMD_NVAPI_NOP_2D: u32 = 0x0100_002d;
     /// CUDA KMD unified virtual address (UVA) range query (`0x45` bytes, `nvcuda64.dll` `0x1804c5b75`).
     pub const KMD_CUDA_QUERY_UVA_RANGE: u32 = 0x0100_0113;
     /// KMD WDDM caps query (`0x34` bytes, `nvcuda64.dll` `0x1804c74bf`).
@@ -308,6 +310,22 @@ pub mod esc_id {
     pub const KMD_CUDA_RELEASE_CONTEXT: u32 = 0x0100_016d;
     /// CUDA KMD query context ID (`0x34` bytes, `nvcuda64.dll` `0x1804c6e05`).
     pub const KMD_CUDA_QUERY_CTX_ID: u32 = 0x0100_0170;
+    /// NVAPI attached physical GPU list (`0x238` bytes, `nvapi64_impl.dll`).
+    pub const NVAPI_ENUM_ATTACHED_GPUS: u32 = 0x0700_0002;
+    /// NVAPI unattached physical GPU list (`0x238` bytes, `nvapi64_impl.dll`).
+    pub const NVAPI_ENUM_UNATTACHED_GPUS: u32 = 0x0700_0003;
+    /// NVAPI logical (SLI) GPU table (`0x8538` bytes, `nvapi64_impl.dll`).
+    pub const NVAPI_ENUM_LOGICAL_GPUS: u32 = 0x0700_0004;
+    /// NVAPI physical GPU ID -> logical GPU handle (`0x38` bytes, `nvapi64_impl.dll`).
+    pub const NVAPI_GPU_TO_LOGICAL: u32 = 0x0700_0005;
+    /// NVAPI logical GPU handle -> physical GPU ID list (`0x138` bytes, `nvapi64_impl.dll`).
+    pub const NVAPI_LOGICAL_TO_GPUS: u32 = 0x0700_0006;
+    /// NVAPI display/topology probe (`0xd038` bytes, `nvapi64_impl.dll`).
+    pub const NVAPI_QUERY_TOPOLOGY_12: u32 = 0x0700_0012;
+    /// NVAPI physical GPU ID -> primary GPU ID of its logical GPU (`0x38` bytes, `nvapi64_impl.dll`).
+    pub const NVAPI_GPU_TO_PRIMARY: u32 = 0x0700_0016;
+    /// NVAPI adapter capability query (`0x3c` bytes, `nvapi64_impl.dll`).
+    pub const NVAPI_QUERY_CAPS_AD: u32 = 0x0700_00ad;
     /// CUDA KMD set context param (`0x34` bytes, `nvcuda64.dll` `0x1804c6f7b`).
     pub const KMD_CUDA_SET_CTX_PARAM: u32 = 0x0100_0171;
     /// NVML KMD query power state (`0x36` bytes, `nvml.dll` `0x18016d046`).

@@ -234,8 +234,20 @@ pub const PRODUCTS: &[Product] = &[
         Route::BothGsp,
     ),
     p(
+        0x1e81,
+        "NVIDIA GeForce RTX 2080 SUPER",
+        ArchFamily::Turing,
+        Route::BothGsp,
+    ),
+    p(
         0x1e82,
         "NVIDIA GeForce RTX 2080",
+        ArchFamily::Turing,
+        Route::BothGsp,
+    ),
+    p(
+        0x1e84,
+        "NVIDIA GeForce RTX 2070 SUPER",
         ArchFamily::Turing,
         Route::BothGsp,
     ),
@@ -252,7 +264,31 @@ pub const PRODUCTS: &[Product] = &[
         Route::BothGsp,
     ),
     p(
+        0x1ec2,
+        "NVIDIA GeForce RTX 2070 SUPER",
+        ArchFamily::Turing,
+        Route::BothGsp,
+    ),
+    p(
+        0x1ec7,
+        "NVIDIA GeForce RTX 2070 SUPER",
+        ArchFamily::Turing,
+        Route::BothGsp,
+    ),
+    p(
         0x1f02,
+        "NVIDIA GeForce RTX 2070",
+        ArchFamily::Turing,
+        Route::BothGsp,
+    ),
+    p(
+        0x1f06,
+        "NVIDIA GeForce RTX 2060 SUPER",
+        ArchFamily::Turing,
+        Route::BothGsp,
+    ),
+    p(
+        0x1f07,
         "NVIDIA GeForce RTX 2070",
         ArchFamily::Turing,
         Route::BothGsp,
@@ -264,14 +300,44 @@ pub const PRODUCTS: &[Product] = &[
         Route::BothGsp,
     ),
     p(
+        0x1f42,
+        "NVIDIA GeForce RTX 2060 SUPER",
+        ArchFamily::Turing,
+        Route::BothGsp,
+    ),
+    p(
+        0x1f47,
+        "NVIDIA GeForce RTX 2060 SUPER",
+        ArchFamily::Turing,
+        Route::BothGsp,
+    ),
+    p(
         0x2182,
         "NVIDIA GeForce GTX 1660 Ti",
         ArchFamily::Turing,
         Route::BothGsp,
     ),
     p(
+        0x2184,
+        "NVIDIA GeForce GTX 1660",
+        ArchFamily::Turing,
+        Route::BothGsp,
+    ),
+    p(
         0x2187,
         "NVIDIA GeForce GTX 1650 SUPER",
+        ArchFamily::Turing,
+        Route::BothGsp,
+    ),
+    p(
+        0x21c4,
+        "NVIDIA GeForce GTX 1660 SUPER",
+        ArchFamily::Turing,
+        Route::BothGsp,
+    ),
+    p(
+        0x2191,
+        "NVIDIA GeForce GTX 1660 Ti",
         ArchFamily::Turing,
         Route::BothGsp,
     ),
@@ -325,8 +391,20 @@ pub const PRODUCTS: &[Product] = &[
         Route::BothGsp,
     ),
     p(
+        0x2207,
+        "NVIDIA GeForce RTX 3070 Ti",
+        ArchFamily::Ampere,
+        Route::BothGsp,
+    ),
+    p(
         0x2208,
         "NVIDIA GeForce RTX 3080 Ti",
+        ArchFamily::Ampere,
+        Route::BothGsp,
+    ),
+    p(
+        0x2216,
+        "NVIDIA GeForce RTX 3080",
         ArchFamily::Ampere,
         Route::BothGsp,
     ),
@@ -338,6 +416,12 @@ pub const PRODUCTS: &[Product] = &[
     ),
     p(0x2235, "NVIDIA A40", ArchFamily::Ampere, Route::BothGsp),
     p(0x2236, "NVIDIA A10", ArchFamily::Ampere, Route::BothGsp),
+    p(
+        0x2414,
+        "NVIDIA GeForce RTX 3060 Ti",
+        ArchFamily::Ampere,
+        Route::BothGsp,
+    ),
     p(
         0x2482,
         "NVIDIA GeForce RTX 3070 Ti",
@@ -351,7 +435,91 @@ pub const PRODUCTS: &[Product] = &[
         Route::BothGsp,
     ),
     p(
+        0x2486,
+        "NVIDIA GeForce RTX 3060 Ti",
+        ArchFamily::Ampere,
+        Route::BothGsp,
+    ),
+    p(
+        0x2487,
+        "NVIDIA GeForce RTX 3060",
+        ArchFamily::Ampere,
+        Route::BothGsp,
+    ),
+    p(
+        0x2488,
+        "NVIDIA GeForce RTX 3070",
+        ArchFamily::Ampere,
+        Route::BothGsp,
+    ),
+    p(
+        0x2489,
+        "NVIDIA GeForce RTX 3060 Ti",
+        ArchFamily::Ampere,
+        Route::BothGsp,
+    ),
+    p(
+        0x249c,
+        "NVIDIA GeForce RTX 3080 Laptop GPU",
+        ArchFamily::Ampere,
+        Route::BothGsp,
+    ),
+    p(
+        0x249d,
+        "NVIDIA GeForce RTX 3070 Laptop GPU",
+        ArchFamily::Ampere,
+        Route::BothGsp,
+    ),
+    p(
+        0x24a0,
+        "NVIDIA GeForce RTX 3070 Ti Laptop GPU",
+        ArchFamily::Ampere,
+        Route::BothGsp,
+    ),
+    p(
+        0x24c7,
+        "NVIDIA GeForce RTX 3060",
+        ArchFamily::Ampere,
+        Route::BothGsp,
+    ),
+    p(
+        0x24c9,
+        "NVIDIA GeForce RTX 3060 Ti",
+        ArchFamily::Ampere,
+        Route::BothGsp,
+    ),
+    p(
+        0x2503,
+        "NVIDIA GeForce RTX 3060",
+        ArchFamily::Ampere,
+        Route::BothGsp,
+    ),
+    p(
         0x2504,
+        "NVIDIA GeForce RTX 3060",
+        ArchFamily::Ampere,
+        Route::BothGsp,
+    ),
+    p(
+        0x2507,
+        "NVIDIA GeForce RTX 3050",
+        ArchFamily::Ampere,
+        Route::BothGsp,
+    ),
+    p(
+        0x2508,
+        "NVIDIA GeForce RTX 3050 OEM",
+        ArchFamily::Ampere,
+        Route::BothGsp,
+    ),
+    p(
+        0x2520,
+        "NVIDIA GeForce RTX 3060 Laptop GPU",
+        ArchFamily::Ampere,
+        Route::BothGsp,
+    ),
+    p(
+        0x2544,
         "NVIDIA GeForce RTX 3060",
         ArchFamily::Ampere,
         Route::BothGsp,
@@ -368,10 +536,34 @@ pub const PRODUCTS: &[Product] = &[
         ArchFamily::Ampere,
         Route::BothGsp,
     ),
+    p(
+        0x25a0,
+        "NVIDIA GeForce RTX 3050 Ti Laptop GPU",
+        ArchFamily::Ampere,
+        Route::BothGsp,
+    ),
+    p(
+        0x25a2,
+        "NVIDIA GeForce RTX 3050 Laptop GPU",
+        ArchFamily::Ampere,
+        Route::BothGsp,
+    ),
     // --- Ada Lovelace (AD102 / AD103 / AD104 / AD106 / AD107) ---
     p(
         0x2684,
         "NVIDIA GeForce RTX 4090",
+        ArchFamily::Ada,
+        Route::BothGsp,
+    ),
+    p(
+        0x2685,
+        "NVIDIA GeForce RTX 4090 D",
+        ArchFamily::Ada,
+        Route::BothGsp,
+    ),
+    p(
+        0x2689,
+        "NVIDIA GeForce RTX 4070 Ti SUPER",
         ArchFamily::Ada,
         Route::BothGsp,
     ),
@@ -402,8 +594,20 @@ pub const PRODUCTS: &[Product] = &[
         Route::BothGsp,
     ),
     p(
+        0x2705,
+        "NVIDIA GeForce RTX 4070 Ti SUPER",
+        ArchFamily::Ada,
+        Route::BothGsp,
+    ),
+    p(
         0x2782,
         "NVIDIA GeForce RTX 4070 Ti",
+        ArchFamily::Ada,
+        Route::BothGsp,
+    ),
+    p(
+        0x2783,
+        "NVIDIA GeForce RTX 4070 SUPER",
         ArchFamily::Ada,
         Route::BothGsp,
     ),
@@ -416,6 +620,12 @@ pub const PRODUCTS: &[Product] = &[
     p(0x27b8, "NVIDIA L4", ArchFamily::Ada, Route::BothGsp),
     p(
         0x2803,
+        "NVIDIA GeForce RTX 4060 Ti",
+        ArchFamily::Ada,
+        Route::BothGsp,
+    ),
+    p(
+        0x2805,
         "NVIDIA GeForce RTX 4060 Ti",
         ArchFamily::Ada,
         Route::BothGsp,
@@ -674,6 +884,23 @@ mod tests {
         assert_eq!(rtx3070ti.name, "NVIDIA GeForce RTX 3070 Ti");
         assert_eq!(rtx3070ti.family, ArchFamily::Ampere);
         assert_eq!(rtx3070ti.route, Route::BothGsp);
+
+        // Ampere GA102/GA104/GA106 & Turing/Ada SKUs synced with nvdriver/nvdriver
+        for (dev, expected_name, expected_family) in [
+            (0x2208, "NVIDIA GeForce RTX 3080 Ti", ArchFamily::Ampere),
+            (0x2482, "NVIDIA GeForce RTX 3070 Ti", ArchFamily::Ampere),
+            (0x2486, "NVIDIA GeForce RTX 3060 Ti", ArchFamily::Ampere),
+            (0x2504, "NVIDIA GeForce RTX 3060", ArchFamily::Ampere),
+            (0x2507, "NVIDIA GeForce RTX 3050", ArchFamily::Ampere),
+            (0x2705, "NVIDIA GeForce RTX 4070 Ti SUPER", ArchFamily::Ada),
+            (0x2783, "NVIDIA GeForce RTX 4070 SUPER", ArchFamily::Ada),
+            (0x2d05, "NVIDIA GeForce RTX 5060", ArchFamily::Blackwell2),
+            (0x1f06, "NVIDIA GeForce RTX 2060 SUPER", ArchFamily::Turing),
+        ] {
+            let prod = admit_pci_device(0x10de, dev).expect("GPU must be admitted");
+            assert_eq!(prod.name, expected_name);
+            assert_eq!(prod.family, expected_family);
+        }
 
         // Full generation sweep: Maxwell 1 -> Rubin + CMP unlock
         for (dev, expected_family, expected_route) in [

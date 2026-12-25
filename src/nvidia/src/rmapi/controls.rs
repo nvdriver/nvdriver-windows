@@ -132,23 +132,23 @@ pub const SYSTEM_FEATURES_UNLOCKED_MASK: u32 = (1 << 0) // Resizable BAR
 pub const NVENC_SESSIONS_UNLIMITED: u32 = 0xFFFF;
 
 #[derive(Clone, Copy, Debug)]
-struct ChipSpecs {
-    name: &'static [u8],
-    short_name: &'static [u8],
-    pci_device_id: u16,
-    vram_mb: u32,
-    bus_width_bits: u32,
-    sm_count: u32,
-    max_threads_per_sm: u32,
-    cc_major: u32,
-    pcie_gen: u32,
-    pcie_lanes: u32,
-    uses_gsp: bool,
+pub(super) struct ChipSpecs {
+    pub(super) name: &'static [u8],
+    pub(super) short_name: &'static [u8],
+    pub(super) pci_device_id: u16,
+    pub(super) vram_mb: u32,
+    pub(super) bus_width_bits: u32,
+    pub(super) sm_count: u32,
+    pub(super) max_threads_per_sm: u32,
+    pub(super) cc_major: u32,
+    pub(super) pcie_gen: u32,
+    pub(super) pcie_lanes: u32,
+    pub(super) uses_gsp: bool,
 }
 
-fn chip_specs(identity: Option<ProbedIdentity>) -> ChipSpecs {
+pub(super) fn chip_specs(identity: Option<ProbedIdentity>) -> ChipSpecs {
     let family = identity.map_or(ArchFamily::Blackwell2, |id| id.arch_family);
-    match family {
+    let mut specs = match family {
         ArchFamily::Blackwell2 => ChipSpecs {
             name: b"NVIDIA GeForce RTX 5090\0",
             short_name: b"GB202-A\0",
@@ -227,6 +227,54 @@ fn chip_specs(identity: Option<ProbedIdentity>) -> ChipSpecs {
                 cc_major: 8,
                 pcie_gen: 4,
                 pcie_lanes: 16,
+                uses_gsp: true,
+            }
+        }
+        ArchFamily::Ampere if identity.is_some_and(|id| id.boot_id.implementation == 4) => {
+            // GA104 (RTX 3070 / 3070 Ti / 3060 Ti): 256-bit GDDR6/GDDR6X, 8 GiB, cc 8.6
+            ChipSpecs {
+                name: b"NVIDIA GeForce RTX 3070 Ti\0",
+                short_name: b"GA104\0",
+                pci_device_id: 0x2482,
+                vram_mb: 8 * 1024,
+                bus_width_bits: 256,
+                sm_count: 48,
+                max_threads_per_sm: 1536,
+                cc_major: 8,
+                pcie_gen: 4,
+                pcie_lanes: 16,
+                uses_gsp: true,
+            }
+        }
+        ArchFamily::Ampere if identity.is_some_and(|id| id.boot_id.implementation == 6) => {
+            // GA106 (RTX 3060 / 3050): 192-bit GDDR6, 12 GiB, cc 8.6
+            ChipSpecs {
+                name: b"NVIDIA GeForce RTX 3060\0",
+                short_name: b"GA106\0",
+                pci_device_id: 0x2504,
+                vram_mb: 12 * 1024,
+                bus_width_bits: 192,
+                sm_count: 28,
+                max_threads_per_sm: 1536,
+                cc_major: 8,
+                pcie_gen: 4,
+                pcie_lanes: 16,
+                uses_gsp: true,
+            }
+        }
+        ArchFamily::Ampere if identity.is_some_and(|id| id.boot_id.implementation == 7) => {
+            // GA107 (RTX 3050): 128-bit GDDR6, 8 GiB, cc 8.6
+            ChipSpecs {
+                name: b"NVIDIA GeForce RTX 3050\0",
+                short_name: b"GA107\0",
+                pci_device_id: 0x2582,
+                vram_mb: 8 * 1024,
+                bus_width_bits: 128,
+                sm_count: 20,
+                max_threads_per_sm: 1536,
+                cc_major: 8,
+                pcie_gen: 4,
+                pcie_lanes: 8,
                 uses_gsp: true,
             }
         }
@@ -311,7 +359,21 @@ fn chip_specs(identity: Option<ProbedIdentity>) -> ChipSpecs {
             pcie_lanes: 16,
             uses_gsp: true,
         },
+    };
+    if let Some(id) = identity {
+        if id.pci_device_id != 0 {
+            specs.pci_device_id = id.pci_device_id;
+            if let Some(name) = id.product_name() {
+                specs.name = name.as_bytes();
+            }
+            if id.pci_device_id == 0x2208 {
+                specs.vram_mb = 12 * 1024;
+                specs.sm_count = 80;
+            }
+        }
+        specs.short_name = id.chip_short_name().as_bytes();
     }
+    specs
 }
 
 #[inline(always)]
@@ -425,9 +487,10 @@ fn handle_gpu_name(specs: &ChipSpecs, short: bool, params: &mut [u8]) -> NvStatu
         (specs.name, 4)
     };
     params.fill(0);
-    let max_len = params.len().saturating_sub(dst_off);
-    let n = src.len().min(max_len);
-    params[dst_off..dst_off + n].copy_from_slice(&src[..n]);
+    let max_len = params.len().saturating_sub(dst_off).saturating_sub(1);
+    let trimmed = src.strip_suffix(b"\0").unwrap_or(src);
+    let n = trimmed.len().min(max_len);
+    params[dst_off..dst_off + n].copy_from_slice(&trimmed[..n]);
     NvStatus::OK
 }
 

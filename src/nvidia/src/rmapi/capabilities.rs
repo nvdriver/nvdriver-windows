@@ -143,6 +143,85 @@ fn cache_mode(fb: u8, query: impl FnOnce(&mut [u8]) -> NvStatus) -> u32 {
 }
 
 #[inline(never)]
+pub(super) fn fb_entry_for_chip(idx: u32, identity: Option<ProbedIdentity>, vram_kb: u32) -> u32 {
+    if gb202(identity) {
+        return fb_entry(idx, vram_kb);
+    }
+    let specs = super::controls::chip_specs(identity);
+    match idx {
+        0x0b => specs.bus_width_bits,
+        0x0d => match identity.map(|id| id.arch_family) {
+            Some(crate::gpu::chip_arch::ArchFamily::Ampere)
+                if identity.is_some_and(|id| id.boot_id.implementation == 0) =>
+            {
+                0x0f // HBM2
+            }
+            Some(crate::gpu::chip_arch::ArchFamily::Hopper) => 0x13, // HBM3
+            Some(
+                crate::gpu::chip_arch::ArchFamily::Ampere
+                | crate::gpu::chip_arch::ArchFamily::Ada
+                | crate::gpu::chip_arch::ArchFamily::Turing,
+            ) => 0x10, // GDDR6 / GDDR6X
+            _ => fb_entry(idx, vram_kb),
+        },
+        0x1b => chip_l2_bytes(identity),
+        _ => fb_entry(idx, vram_kb),
+    }
+}
+
+fn chip_l2_bytes(identity: Option<ProbedIdentity>) -> u32 {
+    use crate::gpu::chip_arch::ArchFamily;
+    match identity {
+        Some(id) if id.arch_family == ArchFamily::Ampere => match id.boot_id.implementation {
+            0 => 40 * 1024 * 1024, // GA100
+            2 => 6 * 1024 * 1024,  // GA102
+            4 => 4 * 1024 * 1024,  // GA104
+            6 => 3 * 1024 * 1024,  // GA106
+            7 => 2 * 1024 * 1024,  // GA107
+            _ => 4 * 1024 * 1024,
+        },
+        Some(id) if id.arch_family == ArchFamily::Turing => 5 * 1024 * 1024,
+        Some(id) if id.arch_family == ArchFamily::Ada => 72 * 1024 * 1024,
+        Some(id) if id.arch_family == ArchFamily::Hopper => 50 * 1024 * 1024,
+        _ => L2_BYTES,
+    }
+}
+
+#[inline(never)]
+pub(super) fn write_private_gsp_compat(out: &mut [u8], identity: ProbedIdentity) {
+    // Stock 621.47 on GA10x GSP-RM (`EnableGpuFirmware=1`) sets bit 23 of `+0x128`
+    // (i.e. bit 7 `0x80` of `FIFO[0]` at `+0x12a`: `0x2006_1881` -> `0x2086_1081`)
+    // to inform D3D/CUDA UMDs that GSP-RM is active. Without this bit on GA10x,
+    // `nvwgf2umx.dll` emits CPU-RM-only software methods (`C797 0x10b0`), causing
+    // GSP-RM `Xid 69` / TDR.
+    let specs = super::controls::chip_specs(Some(identity));
+    out[0x20..0x24].copy_from_slice(&bus_entry(0, 0).to_le_bytes());
+    out[0x24..0x28].copy_from_slice(&specs.bus_width_bits.to_le_bytes());
+    let l2_bytes = chip_l2_bytes(Some(identity));
+    for (offset, value) in [
+        (0x78, 0x2_0000u32),
+        (0x94, 0x8000),
+        (0x98, 0x8000),
+        (0x9c, 0x2_0000),
+        (0xa0, 0x2_0000),
+    ] {
+        out[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+    }
+    let gsp_fifo: [u8; 2] = [FIFO[0] | 0x80, FIFO[1]];
+    out[0x124..0x127].copy_from_slice(&HOST);
+    out[0x127..0x12a].copy_from_slice(&FB);
+    out[0x12a..0x12c].copy_from_slice(&gsp_fifo);
+    out[0x12c..0x143].copy_from_slice(&GR);
+    let mode = cache_mode(FB[0], |reply| {
+        control(cmd::NV2080_CTRL_CMD_FB_GET_GPU_CACHE_INFO, reply)
+    });
+    out[0x100..0x104].copy_from_slice(&mode.to_le_bytes());
+    out[0xfc..0x100].copy_from_slice(&(l2_bytes >> 10).to_le_bytes());
+    let gr_flags = u32::from(GR[1] & 0x20) << 6;
+    out[0xa4..0xa8].copy_from_slice(&gr_flags.to_le_bytes());
+}
+
+#[inline(never)]
 pub(super) fn write_private(out: &mut [u8]) {
     // 0x1419695aa, 0x141969a40, 0x141950539. The summary and both
     // indexed caches describe the same successful BUS and FB queries.
