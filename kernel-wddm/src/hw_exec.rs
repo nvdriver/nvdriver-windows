@@ -387,6 +387,27 @@ pub fn exp(bit: u32) -> bool {
     exp_mask() & bit != 0
 }
 
+/// What is known of a graphics preemption bind after its control call.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum GfxpBind {
+    /// The firmware confirmed it: the group names the buffers.
+    Bound,
+    /// The firmware answered with a refusal: the group does not name them.
+    Refused,
+    /// No confirmed reply. The firmware may have taken the request, so the buffers
+    /// are treated as named until the channel's release is confirmed.
+    Unknown,
+}
+
+#[inline]
+pub(crate) fn gfxp_bind_outcome(reply: Result<NvStatus, NvStatus>) -> GfxpBind {
+    match reply {
+        Ok(NvStatus::OK) => GfxpBind::Bound,
+        Ok(_) => GfxpBind::Refused,
+        Err(_) => GfxpBind::Unknown,
+    }
+}
+
 /// Diagnostic counters read by `IOCTL_NV_ADMIN_TRIAL`.
 pub const TRIAL_COUNTERS: usize = 24;
 pub static TRIAL_COUNT: [AtomicU32; TRIAL_COUNTERS] = [const { AtomicU32::new(0) }; TRIAL_COUNTERS];
@@ -809,7 +830,7 @@ pub struct HwChannel {
     pub sib_share_handle: u32,
     /// Slot, plus one, of the channel that owns `tsg_handle` when this
     /// channel joined another context's group. Zero: the group is its own.
-    pub guest_of: u8,
+    pub guest_of: u16,
     /// An enable was sent for this channel, whatever the reply. Until then
     /// the channel has never been on a runlist (`release_plan`).
     enable_sent: bool,
@@ -1898,9 +1919,14 @@ impl HwExecManager {
     /// context (1419900c0 steps 3 and 4): the graphics form at 14198fcb2
     /// (140e725c0, selector 1: five buffers) and the compute form at
     /// 141990163 (140e74250). Both name the channel group and go to the
-    /// adapter's client and subdevice. A failure leaves the channel as it
+    /// adapter's client and subdevice. A refusal leaves the channel as it
     /// is without the switch (stock fails the context, 14198fcb2 ->
     /// C000000Dh).
+    ///
+    /// `None`: the graphics bind was sent and no reply came. Firmware may
+    /// have taken it, so the buffers stay mapped and reserved until the
+    /// channel's release is confirmed, and the caller must not go on to
+    /// schedule the channel.
     #[inline(never)]
     unsafe fn bind_preemption(
         &mut self,
@@ -1909,10 +1935,10 @@ impl HwExecManager {
         va_idx: usize,
         ch_idx: usize,
         group: u32,
-    ) {
+    ) -> Option<()> {
         let mask = exp_mask();
         if mask & (EXP_GFXP_BIND | EXP_COMPUTE_PREEMPT) == 0 {
-            return;
+            return Some(());
         }
         let client = gsp.static_info.internal_client;
         let subdevice = gsp.static_info.internal_subdevice;
@@ -1966,8 +1992,10 @@ impl HwExecManager {
                     pa | (len >> 12),
                     u64::from(result.unwrap_or_else(|e| e).0),
                 );
-                if !ok {
-                    self.unmap_gfxp(ch_idx, bar0);
+                match gfxp_bind_outcome(result) {
+                    GfxpBind::Bound => {}
+                    GfxpBind::Refused => self.unmap_gfxp(ch_idx, bar0),
+                    GfxpBind::Unknown => return None,
                 }
             } else {
                 klog::record(
@@ -2004,6 +2032,7 @@ impl HwExecManager {
                 u64::from(result.unwrap_or_else(|e| e).0),
             );
         }
+        Some(())
     }
 
     /// Write the entries of the channel's graphics preemption range
@@ -3086,7 +3115,7 @@ impl HwExecManager {
         ch.fb_slot_tag = fb_slot_tag;
         ch.share_handle = 0;
         ch.sib_share_handle = 0;
-        ch.guest_of = host.map_or(0, |(i, ..)| i as u8 + 1);
+        ch.guest_of = host.map_or(0, |(i, ..)| i as u16 + 1);
         ch.enable_sent = false;
         ch.owner_pid = 0;
         ch.submissions.store(0, Ordering::Relaxed);
@@ -3299,7 +3328,7 @@ impl HwExecManager {
             if host.is_none() {
                 // Both are per group; the group's owner has issued them.
                 unsafe { self.bind_gr_zcull(gsp, bar0, va_idx, ch_idx, chan_h) };
-                unsafe { self.bind_preemption(gsp, bar0, va_idx, ch_idx, tsg_h) };
+                unsafe { self.bind_preemption(gsp, bar0, va_idx, ch_idx, tsg_h) }?;
             }
             // 140e0f091..af: complete primary setup before v168.
             primary_token = Self::submit_token(gsp, bar0, chan_h);
@@ -3613,6 +3642,19 @@ impl HwExecManager {
     }
 
     /// Finds the active `HwChannel` index for `context_handle`.
+    /// The contexts whose channel joined the group of `context_handle`'s
+    /// channel. `destroy_channel` takes their channels down with the
+    /// group, so their outstanding records are withdrawn with the owner's.
+    pub fn guest_contexts(&self, context_handle: u32) -> impl Iterator<Item = u32> + '_ {
+        let host = (0..MAX_HW_CHANNELS).find(|&i| {
+            self.channels[i].in_use && self.channels[i].context_handle == context_handle
+        });
+        self.channels
+            .iter()
+            .filter(move |c| c.in_use && host.is_some_and(|i| usize::from(c.guest_of) == i + 1))
+            .map(|c| c.context_handle)
+    }
+
     pub fn find_channel(&self, context_handle: u32) -> Option<usize> {
         for i in 0..MAX_HW_CHANNELS {
             if self.channels[i].in_use
@@ -4018,7 +4060,9 @@ impl HwExecManager {
         for i in 0..MAX_HW_CHANNELS {
             if self.channels[i].in_use && self.channels[i].context_handle == context_handle {
                 // The caller has already withdrawn this context's outstanding
-                // records. Close lookup before any destructive operation.
+                // records, and those of the contexts that joined its group
+                // (`guest_contexts`). Close lookup before any destructive
+                // operation.
                 self.channels[i].ready = false;
                 self.channels[i].primary = primary::Queue::Empty;
                 // Disarm poller thread cleanly before freeing sem_dma / GSP channel state.

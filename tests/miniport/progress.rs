@@ -298,3 +298,52 @@ fn routed_inline_list_waits_for_a_busy_sibling() {
         nt::ExFreePoolWithTag(m.cast(), nt::NVWIN_POOL_TAG);
     }
 }
+
+/// A channel in the last slot can host a group: the slot-plus-one tag of
+/// its guest does not fit eight bits. The guests of a context are the
+/// contexts whose records its destruction withdraws with its own.
+#[test]
+fn the_guests_of_a_group_are_found_for_every_host_slot() {
+    use super::{HwExecManager, MAX_HW_CHANNELS};
+    use crate::nt;
+
+    let m = unsafe { HwExecManager::alloc_uninit() };
+    assert!(!m.is_null());
+    let hw = unsafe { &mut *m };
+    let host = MAX_HW_CHANNELS - 1;
+    hw.channels[host].in_use = true;
+    hw.channels[host].context_handle = 0x10;
+    for (slot, context) in [(0, 0x20), (7, 0x30)] {
+        hw.channels[slot].in_use = true;
+        hw.channels[slot].context_handle = context;
+        hw.channels[slot].guest_of = u16::try_from(host + 1).unwrap();
+    }
+    // In a group of its own, and a released slot that still carries a tag.
+    hw.channels[1].in_use = true;
+    hw.channels[1].context_handle = 0x40;
+    hw.channels[2].context_handle = 0x50;
+    hw.channels[2].guest_of = u16::try_from(host + 1).unwrap();
+    assert!(hw.guest_contexts(0x10).eq([0x20, 0x30]));
+    assert_eq!(hw.guest_contexts(0x20).count(), 0);
+    assert_eq!(hw.guest_contexts(0x40).count(), 0);
+    assert_eq!(hw.guest_contexts(0x99).count(), 0);
+    unsafe { nt::ExFreePoolWithTag(m.cast(), nt::NVWIN_POOL_TAG) };
+}
+
+/// Only an answered refusal says the firmware does not name the buffers.
+#[test]
+fn a_lost_preemption_bind_reply_is_not_a_refusal() {
+    use super::{gfxp_bind_outcome, GfxpBind};
+    use nv_win_abi::NvStatus;
+
+    assert_eq!(gfxp_bind_outcome(Ok(NvStatus::OK)), GfxpBind::Bound);
+    assert_eq!(
+        gfxp_bind_outcome(Ok(NvStatus::NOT_SUPPORTED)),
+        GfxpBind::Refused
+    );
+    assert_eq!(gfxp_bind_outcome(Err(NvStatus::TIMEOUT)), GfxpBind::Unknown);
+    assert_eq!(
+        gfxp_bind_outcome(Err(NvStatus::NOT_SUPPORTED)),
+        GfxpBind::Unknown
+    );
+}

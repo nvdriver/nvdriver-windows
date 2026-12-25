@@ -6287,6 +6287,12 @@ unsafe extern "system" fn dxgk_ddi_destroy_context(h_context: Pvoid) -> NtStatus
                             &ctx.paging_events,
                         );
                         records.withdraw(w.handle);
+                        // The channels that joined this context's group
+                        // go down with it (`destroy_channel`): what they
+                        // still have outstanding can no longer be observed.
+                        for guest in hw.guest_contexts(w.handle) {
+                            records.withdraw(guest);
+                        }
                     }
                 }
                 retained_directories(&ctx.paging_batches, &ctx.tracking)
