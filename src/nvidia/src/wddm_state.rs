@@ -127,6 +127,10 @@ pub enum GrRole {
     Graphics,
     Producer,
     Child,
+    /// A compute-only channel on its own subcontext of a graphics group:
+    /// the objects 621.47 14198e250 / 14198e4b0 give a type-2 queue channel
+    /// (copy on the second engine instance, compute; no 3D, 2D, inline).
+    ComputeQueue,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -174,7 +178,7 @@ impl GrObjects {
         let engine = match role {
             GrRole::Graphics => partners.primary,
             GrRole::Producer => 0,
-            GrRole::Child => partners.secondary,
+            GrRole::Child | GrRole::ComputeQueue => partners.secondary,
         };
         if engine != 0 {
             required(0xcab5, engine, &mut self.copy)?;
@@ -302,6 +306,155 @@ pub fn zcull_slot(base: u64, end: u64, spec: GrBufferSpec, index: usize) -> Opti
     }
     let start = base.checked_add(stride.checked_mul(index as u64)?)?;
     (start.checked_add(spec.size as u64)? <= end).then_some(start)
+}
+
+/// Firmware form of `2080_1211h` (`GR_CTXSW_PREEMPTION_BIND`): host RM of
+/// 621.47 forwards the same 70h bytes as this command (export record
+/// 140ee1bc0 -> 1403cfe80).
+pub const CTRL_INTERNAL_GR_CTXSW_PREEMPTION_BIND: u32 = 0x2080_0a09;
+pub const PREEMPTION_BIND_BYTES: usize = 0x70;
+/// Engine-context ids `0Bh..0Fh` of the static table: the five graphics
+/// preemption buffers of one context, in the order of the bind block.
+pub const GFXP_BUFFERS: usize = 5;
+const GR_ENGINE_ID_GFXP_FIRST: usize = 0x0b;
+
+/// Raw size and alignment of the five graphics preemption buffers.
+/// 621.47 141976020 keeps each pair as the firmware returns it (adapter
+/// `+39DCh..+3A00h`) and replaces an alignment of zero by 1000h
+/// (141979461..146f).
+pub fn gfxp_specs(properties: &[u8]) -> Option<[(u64, u64); GFXP_BUFFERS]> {
+    let mut out = [(0u64, 0u64); GFXP_BUFFERS];
+    for (i, slot) in out.iter_mut().enumerate() {
+        let offset = (GR_ENGINE_ID_GFXP_FIRST + i) * 8;
+        let pair = properties.get(offset..offset + 8)?;
+        let size = u64::from(u32::from_le_bytes(pair[..4].try_into().ok()?));
+        let alignment = u64::from(u32::from_le_bytes(pair[4..].try_into().ok()?));
+        let alignment = if alignment == 0 { 0x1000 } else { alignment };
+        if !alignment.is_power_of_two() {
+            return None;
+        }
+        *slot = (size, alignment);
+    }
+    Some(out)
+}
+
+/// 621.47 140e725c0, selector 1: the five addresses laid out from `base`
+/// (`cur = alignup(base, align0)`, then per buffer with a size
+/// `addr = alignup(cur, align)`, `cur = addr + size`; a buffer without a
+/// size has address zero), and the end of the last one.
+pub fn gfxp_layout(
+    base: u64,
+    specs: &[(u64, u64); GFXP_BUFFERS],
+) -> Option<([u64; GFXP_BUFFERS], u64)> {
+    let up = |v: u64, a: u64| -> Option<u64> {
+        let m = a.max(1).checked_sub(1)?;
+        Some(v.checked_add(m)? & !m)
+    };
+    let mut out = [0u64; GFXP_BUFFERS];
+    let mut cur = up(base, specs[0].1)?;
+    for (addr, &(size, alignment)) in out.iter_mut().zip(specs) {
+        if size != 0 {
+            *addr = up(cur, alignment)?;
+            cur = addr.checked_add(size)?;
+        }
+    }
+    Some((out, cur))
+}
+
+/// 621.47 140e725c0 (bind, selector 1) and 140e743b0 (unbind): `+0` = 2,
+/// `+4` the channel's client, `+8` the channel group, `+10h..+30h` the five
+/// addresses, `+58h` = 1. `None` is the unbind: every address zero and
+/// `+58h` = 0.
+pub fn gfxp_bind_params(
+    client: u32,
+    group: u32,
+    addresses: Option<&[u64; GFXP_BUFFERS]>,
+) -> [u8; PREEMPTION_BIND_BYTES] {
+    let mut out = [0u8; PREEMPTION_BIND_BYTES];
+    out[0x00..0x04].copy_from_slice(&2u32.to_le_bytes());
+    out[0x04..0x08].copy_from_slice(&client.to_le_bytes());
+    out[0x08..0x0c].copy_from_slice(&group.to_le_bytes());
+    if let Some(addresses) = addresses {
+        for (i, a) in addresses.iter().enumerate() {
+            out[0x10 + 8 * i..0x18 + 8 * i].copy_from_slice(&a.to_le_bytes());
+        }
+        out[0x58..0x5c].copy_from_slice(&1u32.to_le_bytes());
+    }
+    out
+}
+
+/// 621.47 140e74250(chan, b): the compute form, `+0` = 1, `+5Ch` = b + 1,
+/// everything else zero.
+pub fn compute_preemption_params(client: u32, group: u32, b: bool) -> [u8; PREEMPTION_BIND_BYTES] {
+    let mut out = [0u8; PREEMPTION_BIND_BYTES];
+    out[0x00..0x04].copy_from_slice(&1u32.to_le_bytes());
+    out[0x04..0x08].copy_from_slice(&client.to_le_bytes());
+    out[0x08..0x0c].copy_from_slice(&group.to_le_bytes());
+    out[0x5c..0x60].copy_from_slice(&(u32::from(b) + 1).to_le_bytes());
+    out
+}
+
+/// Which refusals end the release of a channel before its objects are
+/// freed, child first. The stop and, on the graphics engine, the eviction
+/// are always asked for.
+///
+/// A channel for which no enable was ever sent (its construction stopped at
+/// a refused allocation) has never been on a runlist, and the firmware may
+/// hold no context of it. A refusal of its stop or eviction that comes with
+/// a status therefore does not keep it: its objects are freed as those of a
+/// construction that fails before the channel exists are. For a channel
+/// that was enabled, a refused stop still ends the release.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ReleasePlan {
+    /// A refusal of the stop ends the release.
+    pub stop_required: bool,
+    /// The eviction of the graphics context is asked for.
+    pub evict: bool,
+    /// A refusal of the eviction ends the release.
+    pub evict_required: bool,
+}
+
+/// `enable_sent`: an enable was sent for the channel, whatever the reply.
+/// `graphics`: the channel is on the graphics engine.
+pub const fn release_plan(enable_sent: bool, graphics: bool) -> ReleasePlan {
+    ReleasePlan {
+        stop_required: enable_sent,
+        evict: graphics,
+        evict_required: enable_sent && graphics,
+    }
+}
+
+/// Whether the release goes on after a control whose reply is `reply`
+/// (`Ok` carries the status the firmware returned, `Err` a request without a
+/// reply). A request without a reply always ends it: what the firmware did
+/// is unknown. A returned refusal ends it only where `required`.
+pub const fn release_continues(reply: Result<u32, u32>, required: bool) -> bool {
+    match reply {
+        Ok(0) => true,
+        Ok(_) => !required,
+        Err(_) => false,
+    }
+}
+
+/// The channel layout bits of the experiment mask (`Trial\Exp`) that are on
+/// without any `Trial` key: 400h (the direct and the compute queue of an
+/// address space are channels of one group), 1000h (the sibling channels
+/// name a share) and 4000h (that share is one of their own with flags 1).
+/// Builds 2559 and 2561 measured this layout against the one before it.
+pub const EXP_DEFAULT_LAYOUT: u32 = 0x5400;
+/// Trial bit: the layout bits are taken as the mask gives them, so the bit
+/// alone turns the layout of 2552 back on (a group per channel) and the bit
+/// with layout bits selects exactly those.
+pub const EXP_OLD_LAYOUT: u32 = 0x10_0000;
+
+/// The experiment mask the driver acts on for the mask `raw` that was read
+/// from `Trial\Exp` or set by the trial request (zero when there is none).
+pub const fn effective_exp(raw: u32) -> u32 {
+    if raw & EXP_OLD_LAYOUT != 0 {
+        raw
+    } else {
+        raw | EXP_DEFAULT_LAYOUT
+    }
 }
 
 /// GB202 registered primary queue, fresh uncompressed class 3Eh allocation.
@@ -2986,6 +3139,10 @@ mod tests {
         assert_eq!(check(GrRole::Graphics, 11, &graphics).1, None);
         assert_eq!(check(GrRole::Child, 11, &[(0xcab5, 11), compute]).1, None);
         assert_eq!(check(GrRole::Child, 0, &[compute]).1, None);
+        assert_eq!(
+            check(GrRole::ComputeQueue, 11, &[(0xcab5, 11), compute]).1,
+            None
+        );
         let only_compute = GrObjects {
             compute: 1,
             ..GrObjects::default()
@@ -3112,6 +3269,123 @@ mod tests {
         assert_eq!(unbound[0x08..0x10], [0; 8]);
         assert_eq!(unbound[0x10..0x14], 1u32.to_le_bytes());
         assert_eq!(CTRL_INTERNAL_GR_CTXSW_ZCULL_BIND, 0x2080_0a04);
+    }
+
+    #[test]
+    fn preemption_bind_blocks_follow_the_stock_layout() {
+        // The pairs the firmware reports on GB202 (build 2532 log).
+        let mut table = [0u8; 0xd0];
+        let pairs = [
+            (0x53_8000u32, 0x1000u32),
+            (0x4d_0000, 0x100),
+            (0x2_0000, 0x100),
+            (0x2d0_6080, 0x1000),
+            (0x8_2000, 0),
+        ];
+        for (i, (size, alignment)) in pairs.iter().enumerate() {
+            let at = (0x0b + i) * 8;
+            table[at..at + 4].copy_from_slice(&size.to_le_bytes());
+            table[at + 4..at + 8].copy_from_slice(&alignment.to_le_bytes());
+        }
+        let specs = gfxp_specs(&table).unwrap();
+        assert_eq!(specs[4], (0x8_2000, 0x1000));
+        let mut specs = specs;
+        specs[4].1 = 0x100;
+        let base = 0x00ff_c000_0000u64;
+        let (addresses, end) = gfxp_layout(base, &specs).unwrap();
+        assert_eq!(
+            addresses,
+            [
+                base,
+                base + 0x53_8000,
+                base + 0xa0_8000,
+                base + 0xa2_8000,
+                base + 0x372_e100
+            ]
+        );
+        assert_eq!(end, base + 0x37b_0100);
+        // A buffer without a size has no address and takes no room.
+        let mut sparse = specs;
+        sparse[1].0 = 0;
+        let (a, _) = gfxp_layout(base, &sparse).unwrap();
+        assert_eq!((a[1], a[2]), (0, base + 0x53_8000));
+        assert!(gfxp_layout(u64::MAX - 0x100, &specs).is_none());
+        assert!(gfxp_specs(&table[..0x7c]).is_none());
+
+        let bound = gfxp_bind_params(0xc1d0_0001, 0x7700_0002, Some(&addresses));
+        assert_eq!(bound[0x00..0x04], 2u32.to_le_bytes());
+        assert_eq!(bound[0x04..0x08], 0xc1d0_0001u32.to_le_bytes());
+        assert_eq!(bound[0x08..0x10], 0x7700_0002u64.to_le_bytes());
+        assert_eq!(bound[0x10..0x18], base.to_le_bytes());
+        assert_eq!(bound[0x30..0x38], (base + 0x372_e100).to_le_bytes());
+        assert_eq!(bound[0x38..0x58], [0; 0x20]);
+        assert_eq!(bound[0x58..0x5c], 1u32.to_le_bytes());
+        assert_eq!(bound[0x5c..0x70], [0; 0x14]);
+        let unbound = gfxp_bind_params(1, 2, None);
+        assert_eq!(unbound[0x00..0x04], 2u32.to_le_bytes());
+        assert_eq!(unbound[0x0c..0x70], [0; 0x64]);
+        for (b, mode) in [(false, 1u32), (true, 2)] {
+            let compute = compute_preemption_params(1, 2, b);
+            assert_eq!(compute[0x00..0x04], 1u32.to_le_bytes());
+            assert_eq!(compute[0x04..0x0c], [1, 0, 0, 0, 2, 0, 0, 0]);
+            assert_eq!(compute[0x0c..0x5c], [0; 0x50]);
+            assert_eq!(compute[0x5c..0x60], mode.to_le_bytes());
+            assert_eq!(compute[0x60..0x70], [0; 0x10]);
+        }
+        assert_eq!(CTRL_INTERNAL_GR_CTXSW_PREEMPTION_BIND, 0x2080_0a09);
+    }
+
+    #[test]
+    fn the_shared_group_is_on_without_a_mask_and_one_bit_turns_it_off() {
+        // No `Trial` key, or a mask of other bits: the layout is on.
+        assert_eq!(effective_exp(0), EXP_DEFAULT_LAYOUT);
+        assert_eq!(effective_exp(0x180), 0x180 | EXP_DEFAULT_LAYOUT);
+        assert_eq!(effective_exp(EXP_DEFAULT_LAYOUT), EXP_DEFAULT_LAYOUT);
+        // The trial bit alone: the layout of 2552, no layout bit set.
+        assert_eq!(effective_exp(EXP_OLD_LAYOUT) & EXP_DEFAULT_LAYOUT, 0);
+        // The trial bit with layout bits: exactly those.
+        assert_eq!(
+            effective_exp(EXP_OLD_LAYOUT | 0x400) & EXP_DEFAULT_LAYOUT,
+            0x400
+        );
+        // The bit is none of the layout bits and none of the bits in use.
+        assert_eq!(EXP_OLD_LAYOUT & (EXP_DEFAULT_LAYOUT | 0xf_ffff), 0);
+    }
+
+    #[test]
+    fn a_refusal_does_not_keep_a_channel_that_was_never_enabled() {
+        // Enabled graphics channel: a refused stop or eviction ends it.
+        let live = release_plan(true, true);
+        assert_eq!(
+            (live.stop_required, live.evict, live.evict_required),
+            (true, true, true)
+        );
+        // Enabled copy or paging channel: stop only.
+        let copy = release_plan(true, false);
+        assert_eq!(
+            (copy.stop_required, copy.evict, copy.evict_required),
+            (true, false, false)
+        );
+        // Construction stopped before the enable (refused sibling channel,
+        // refused engine object): both are asked, neither refusal keeps it.
+        let half = release_plan(false, true);
+        assert_eq!(
+            (half.stop_required, half.evict, half.evict_required),
+            (false, true, false)
+        );
+        let half_copy = release_plan(false, false);
+        assert_eq!((half_copy.stop_required, half_copy.evict), (false, false));
+
+        // Accepted: on. Refused with a status: on only where not required.
+        assert!(release_continues(Ok(0), true));
+        assert!(!release_continues(Ok(0x31), live.stop_required));
+        assert!(!release_continues(Ok(0x31), live.evict_required));
+        assert!(release_continues(Ok(0x31), half.stop_required));
+        assert!(release_continues(Ok(0x31), half.evict_required));
+        // No reply: what the firmware holds is unknown, the channel stays.
+        assert!(!release_continues(Err(0x65), half.stop_required));
+        assert!(!release_continues(Err(0x65), half.evict_required));
+        assert!(!release_continues(Err(0x65), live.evict_required));
     }
 
     #[test]
