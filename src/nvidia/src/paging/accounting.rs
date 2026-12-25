@@ -63,7 +63,7 @@ impl Charge {
     pub fn update(
         &mut self,
         mode: Mode,
-        bytes: u32,
+        bytes: u64,
         adapter: &mut Counters,
         owner: Option<Owner<'_>>,
     ) -> bool {
@@ -80,21 +80,20 @@ impl Charge {
         if active == self.active {
             return false;
         }
-        let size = u64::from(bytes);
-        adapter.adjust(mode, size);
+        adapter.adjust(mode, bytes);
         if let Some(owner) = owner {
-            owner.counters.adjust(mode, size);
-            owner.counters.statistics(mode, size);
+            owner.counters.adjust(mode, bytes);
+            owner.counters.statistics(mode, bytes);
         }
-        adapter.statistics(mode, size);
+        adapter.statistics(mode, bytes);
         self.active = active;
         true
     }
 
     /// 140dfecec..dfed15. The final release only adjusts the adapter.
-    pub fn finalize(&mut self, bytes: u32, adapter: &mut Counters) {
+    pub fn finalize(&mut self, bytes: u64, adapter: &mut Counters) {
         if self.active {
-            adapter.current = adapter.current.wrapping_sub(u64::from(bytes));
+            adapter.current = adapter.current.wrapping_sub(bytes);
             self.active = false;
         }
     }

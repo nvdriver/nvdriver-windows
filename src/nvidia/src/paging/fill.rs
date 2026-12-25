@@ -19,9 +19,10 @@ impl Format {
 #[derive(Clone, Copy, Debug)]
 pub struct Surface {
     pub format: Format,
-    /// V+D8 and V+E0 are DWORD reads even with QWORD backing.
+    /// V+D8 and V+E0 are DWORD reads even with QWORD backing. The size is kept
+    /// whole here so allocations of 4 GiB or more are cleared and accounted in full.
     pub extent: u32,
-    pub size: u32,
+    pub size: u64,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -55,7 +56,7 @@ impl Request {
         plan.account = surface.is_some() && self.offset == 0 && self.progress == 0;
         let (span, length, format) = match surface {
             Some(s) => (
-                self.bytes.min(u64::from(s.size)),
+                self.bytes.min(s.size),
                 self.bytes.min(u64::from(s.extent)),
                 s.format,
             ),

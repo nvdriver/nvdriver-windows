@@ -1,5 +1,5 @@
 //! Offline traces for the 621.01 CPU update workers. No DMA or hardware.
-use nv_win_core::mmu::update::*;
+use nv_win_core::mmu::{pool::PoolPages, update::*};
 
 #[derive(Debug, Eq, PartialEq)]
 enum Event {
@@ -65,6 +65,26 @@ fn update(level: Level, count: u32) -> Update {
         protection: 0,
         allocation_offset: 0,
         first_va: 0,
+    }
+}
+
+#[test]
+fn system_pages_of_an_allocation_are_coherent_and_cached_on_request_only() {
+    for (attribute, expected) in [(0, 0x2260d), (4, 0x22605), (8, 0x2260d), (0xc, 0x2260d)] {
+        let mut m = Memory {
+            // Valid and CacheCoherent, in the implicit system segment.
+            primary: vec![p(5, 0x22)],
+            ..Default::default()
+        };
+        update(Level::Leaf, 1)
+            .write(
+                &mut m,
+                512,
+                Policy::default(),
+                Some(Placement::of([6; 3], false, 0, attribute)),
+            )
+            .unwrap();
+        assert_eq!(m.events, [Write(0, expected)]);
     }
 }
 
@@ -326,4 +346,88 @@ fn segment_resolution_keeps_the_extra_leaf_selector_distinct() {
     assert!(Segment::resolve(3, 2, 2, 1, 1).directory_local);
     assert_eq!(Segment::resolve(3, 2, 2, 1, 1).base, 0);
     assert!(!Segment::resolve(1, 2, 15, 1, 0).leaf_local);
+}
+
+#[test]
+fn images_of_vulkan_are_compressed_on_a_card() {
+    let image = |special| Placement {
+        kind: 6,
+        alternate_kind: 8,
+        alternate: true,
+        special,
+        ..Placement::default()
+    };
+    for special in [false, true] {
+        for (protection, kind) in [
+            (0, 8),
+            (0x1000_0005, 8),
+            (0x1000_0015, 8),
+            (0x1000_0001, 9),
+            (0x1000_0011, 9),
+            (0x1000_0009, 9),
+        ] {
+            let kind_of = |local| image(special).kind(Policy::CARD, local, 65536, protection);
+            assert_eq!(kind_of(true), kind, "{protection:x}");
+            assert_eq!(kind_of(false), 6, "{protection:x}");
+        }
+    }
+    let plain = Placement {
+        alternate: false,
+        ..image(true)
+    };
+    assert_eq!(plain.kind(Policy::CARD, true, 65536, 0x1000_0015), 6);
+}
+
+#[test]
+fn a_pool_of_vulkan_has_plain_and_compressed_pages() {
+    let a = Placement {
+        kind: 6,
+        alternate_kind: 8,
+        alternate: true,
+        special: true,
+        ..Placement::default()
+    };
+    let (pages, pool) = (PoolPages::default(), Policy::CARD);
+    let kinds = |u: Update, policy: Policy, pages: Option<&PoolPages>| {
+        let mut m = Memory {
+            primary: vec![p(0x41, 0x10)],
+            secondary: vec![p(0x441, 0x200)],
+            ..Memory::default()
+        };
+        u.write_pages(&mut m, 512, policy, Some(a), pages).unwrap();
+        m.events
+            .iter()
+            .filter_map(|e| match e {
+                Write(_, v) if v & 1 != 0 => Some(v >> 8 & 15),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    let leaf = |offset: u64, protection: u64| Update {
+        flags: 9,
+        allocation_offset: offset,
+        protection,
+        ..update(Level::Leaf, 2)
+    };
+    let (plain, packed, view) = (0x1000_0011, 0x1000_0015, 0x1000_0009);
+    assert_eq!(kinds(leaf(0, plain), pool, Some(&pages)), [6, 6]);
+    assert_eq!(kinds(leaf(0x1_0000, packed), pool, Some(&pages)), [8, 8]);
+    assert_eq!(kinds(leaf(0, view), pool, Some(&pages)), [6, 6]);
+    assert_eq!(kinds(leaf(0x1_0000, view), pool, Some(&pages)), [9, 9]);
+    let windows = Policy {
+        system: true,
+        ..pool
+    };
+    assert_eq!(kinds(leaf(0x2_0000, 0), windows, Some(&pages)), [9, 9]);
+    assert_eq!(kinds(leaf(0x2_0000, plain), pool, Some(&pages)), [6, 6]);
+    assert_eq!(kinds(leaf(0x1_0000, packed), pool, None), [6, 6]);
+    let large = |offset: u64, protection: u64| Update {
+        flags: 1,
+        allocation_offset: offset,
+        protection,
+        ..update(Level::Middle, 1)
+    };
+    assert_eq!(kinds(large(0x20_0000, packed), pool, Some(&pages)), [8]);
+    assert_eq!(kinds(leaf(0x3f_0000, view), pool, Some(&pages)), [9, 9]);
+    assert_eq!(kinds(large(0x40_0000, plain), pool, Some(&pages)), [6]);
 }

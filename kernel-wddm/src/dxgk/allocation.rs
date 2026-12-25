@@ -4,6 +4,7 @@
 
 use super::*;
 use core::ptr::{addr_of_mut, null_mut};
+use nv_win_core::mmu::pool::PoolPages;
 use nv_win_core::paging::{accounting, residency};
 use nv_win_core::wddm_state::{allocation as model, AllocationInput, WddmAllocationEntry};
 
@@ -122,6 +123,8 @@ pub(super) struct Backing {
     /// 621.47 B+7c..7e and the 1400a6710 predicate. Written once before
     /// the allocation is published to VidMm.
     kinds: model::kinds::PteKinds,
+    /// Which pages of a memory pool are compressed. All zero: nothing is mapped yet.
+    pages: PoolPages,
     // state_lock protects next. The resident mutex protects the
     // per-allocation list and retirement against a pinned concurrent Open.
     next: *mut Backing,
@@ -195,7 +198,7 @@ pub(super) unsafe fn register(
                     extended_mask: false,
                     // 1418db5f0 keeps an explicit request when the
                     // framebuffer capability byte 0 has bit 3.
-                    preserve_cache: crate::hw_exec::exp(crate::hw_exec::EXP_STOCK_CACHE),
+                    preserve_cache: true,
                     align_pitch: false,
                     granularity: 0,
                 };
@@ -256,10 +259,9 @@ impl Drop for Pin {
                 // the owning callback or device for this entire scope.
                 if (*self.0).charge.active {
                     let _guard = (*self.1).state_lock.lock_raise_to_dpc();
-                    (*self.0).charge.finalize(
-                        (*self.0).input.size as u32,
-                        &mut (*self.1).allocations.bytes,
-                    );
+                    (*self.0)
+                        .charge
+                        .finalize((*self.0).input.size, &mut (*self.1).allocations.bytes);
                 }
                 free(self.0);
             }
@@ -281,19 +283,30 @@ unsafe fn lookup(ctx: *mut WddmAdapterContext, value: Pvoid) -> Option<Pin> {
     }
 }
 
-/// The PTE kinds of a registered allocation and whether it asked for a
-/// compressible mapping. A handle that is no longer registered has none.
-pub(super) unsafe fn pte_kinds(
-    ctx: *mut WddmAdapterContext,
-    value: Pvoid,
-) -> Option<(model::kinds::PteKinds, u32, u32)> {
-    unsafe {
-        let pin = lookup(ctx, value)?;
-        Some((
-            (*pin.0).kinds,
-            (*pin.0).metadata.surface.usage(),
-            (*pin.0).metadata.cache_attr(),
-        ))
+/// A registered allocation whose pages are being mapped. It lives as long as this does.
+pub(super) struct Mapped(Pin);
+
+impl Mapped {
+    /// `None`: the handle is no longer registered.
+    pub(super) unsafe fn of(ctx: *mut WddmAdapterContext, value: Pvoid) -> Option<Self> {
+        unsafe { lookup(ctx, value) }.map(Self)
+    }
+
+    /// Its PTE kinds and whether it asked for a compressible mapping.
+    pub(super) fn kinds(&self) -> model::kinds::PteKinds {
+        unsafe { (*self.0 .0).kinds }
+    }
+
+    pub(super) fn usage(&self) -> u32 {
+        unsafe { (*self.0 .0).metadata.surface.usage() }
+    }
+
+    pub(super) fn cache_attr(&self) -> u32 {
+        unsafe { (*self.0 .0).metadata.cache_attr() }
+    }
+
+    pub(super) fn pages(&self) -> &PoolPages {
+        unsafe { &(*self.0 .0).pages }
     }
 }
 
@@ -416,12 +429,8 @@ unsafe fn charge(ctx: *mut WddmAdapterContext, a: *mut Backing, mode: accounting
     // SAFETY: state_lock serializes the adapter counters.
     unsafe {
         let _state = (*ctx).state_lock.lock_raise_to_dpc();
-        (*a).charge.update(
-            mode,
-            (*a).input.size as u32,
-            &mut (*ctx).allocations.bytes,
-            None,
-        );
+        (*a).charge
+            .update(mode, (*a).input.size, &mut (*ctx).allocations.bytes, None);
     }
 }
 

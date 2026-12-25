@@ -134,13 +134,11 @@ pub(super) unsafe fn apply(
         allocation_offset: u.allocation_offset_in_bytes,
         first_va: u.first_pte_virtual_address,
     };
-    // 621.47 1418bf6e0: capability 37h is set and 58h is clear for
-    // architecture 1B0h outside a virtual GPU guest. Other chips keep
-    // the allocation kind 6, so the flag has no effect there.
+    // Chips other than architecture 1B0h keep allocation kind 6, so the flags
+    // of Policy::CARD have no effect there.
     let policy = Policy {
         system,
-        cap55: true,
-        ..Policy::default()
+        ..Policy::CARD
     };
     if physical {
         // 14199e140, 1419a2de3. LOCAL has base zero. The two-segment
@@ -207,32 +205,28 @@ pub(super) unsafe fn apply(
     }
     // 621.47 1419b22a0 and 1419b1fb0. The allocation supplies B+7d for a
     // compression-eligible mapping and B+7e otherwise (1400a64d0). Usage
-    // bit 25 takes the adapter +C18C path, which is zero on this adapter,
-    // so such an allocation is never eligible.
-    let alloc_placement = if !u.h_allocation.is_null()
-        && (level == Level::Middle || level == Level::Leaf)
-    {
-        let (kinds, usage, attr) =
-            unsafe { allocation::pte_kinds(core::ptr::from_mut(ctx), u.h_allocation) }.unwrap_or((
+    // bit 25 takes the adapter +C18C path (`Policy::CARD`).
+    let named = !u.h_allocation.is_null() && (level == Level::Middle || level == Level::Leaf);
+    let mapped = if named {
+        unsafe { allocation::Mapped::of(core::ptr::from_mut(ctx), u.h_allocation) }
+    } else {
+        None
+    };
+    let alloc_placement = if named {
+        let (kinds, usage, attr) = mapped.as_ref().map_or(
+            (
                 nv_win_core::wddm_state::allocation::kinds::PteKinds::PLAIN,
                 0,
                 8,
-            ));
-        // 1419a8160 tests the allocation's own attribute. Without the
-        // experiment every system-memory page of an allocation is cached.
-        let cache = if crate::hw_exec::exp(crate::hw_exec::EXP_STOCK_CACHE) {
-            attr
-        } else {
-            4
-        };
-        Some(nv_win_core::mmu::update::Placement {
-            kind: kinds.kinds[2],
-            alternate_kind: kinds.kinds[1],
-            alternate: kinds.compressed,
-            special: usage & (1 << 25) != 0,
-            cache,
-            ..nv_win_core::mmu::update::Placement::default()
-        })
+            ),
+            |m| (m.kinds(), m.usage(), m.cache_attr()),
+        );
+        Some(nv_win_core::mmu::update::Placement::of(
+            kinds.kinds,
+            kinds.compressed,
+            usage,
+            attr,
+        ))
     } else {
         None
     };
@@ -244,11 +238,12 @@ pub(super) unsafe fn apply(
     // fill_page_table_level_desc currently publishes 4096 bytes for every
     // level. The 44-bit OS root spans multiple hardware pages on stock.
     let result = request
-        .write(
+        .write_pages(
             &mut tables,
             4096 / size_of::<u64>(),
             policy,
             alloc_placement,
+            mapped.as_ref().map(allocation::Mapped::pages),
         )
         .map_err(|e| match e {
             Error::Bounds => NtStatus::INVALID_PARAMETER,
