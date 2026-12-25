@@ -693,16 +693,26 @@ fn a_sibling_is_asked_for_once_however_many_submissions_wait_for_it() {
     assert!(c.ready, "the channel itself is as it was");
     assert_eq!(c.siblings[0].chan_handle, 0, "no request was made");
 
-    // Second submission for the same sibling: no second attempt. The
-    // dispatcher's readiness check rejects it (the sibling is not ready).
+    // The dispatcher reports the fence of this work as faulted: it is for
+    // a sibling that will never exist. Work for the channel itself or for
+    // the sibling still pending is not.
+    assert!(hw.channels[1].lazy_dead(0, false, &counts, None));
+    assert!(!hw.channels[1].lazy_dead(4, false, &[9], None));
+    assert!(!hw.channels[1].lazy_dead(0, false, &[1, 0, 1], None));
+
+    // Second submission for the same sibling: no second attempt, and the
+    // same faulted report.
     assert_eq!(hw.channels[1].lazy_need(0, false, &counts, None), 0);
+    assert!(hw.channels[1].lazy_dead(0, false, &counts, None));
     assert_eq!(
         unsafe { hw.materialize_members(None, &mut bar, 1, 2) },
         Materialized::Failed
     );
     assert_eq!(hw.channels[1].lazy_failed, 2);
     let entry = 0x2_0060_0000u64 + (1 << 22) + 0x40;
-    assert_eq!(hw.ring_routes(1, &[entry]).map(|r| r[1]), Some(1));
+    let route = hw.ring_routes(1, &[entry]).expect("still its channel");
+    assert_eq!(route[1], 1);
+    assert!(hw.channels[1].lazy_dead(1, false, &[], Some(&route)));
     assert!(!hw.channels[1].siblings[0].ready);
 
     // The other sibling is still there to ask for; a session that is not
@@ -753,6 +763,7 @@ fn the_second_submission_finds_the_sibling_the_first_one_built() {
     c.siblings[0].work_submit_token = 0x55;
     assert!(!c.sibling_unbuilt(0) && c.sibling_unbuilt(1));
     assert_eq!(c.lazy_need(0, false, &[1, 3, 0], None), 0);
+    assert!(!c.lazy_dead(0, false, &[1, 3, 0], None));
     assert_eq!(
         unsafe { hw.materialize_members(None, &mut bar, 0, 2) },
         Materialized::Ready

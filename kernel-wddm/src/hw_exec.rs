@@ -1016,23 +1016,44 @@ impl HwChannel {
         counts: &[u32],
         routes: Option<&[u16; INLINE_ROUTES]>,
     ) -> u32 {
-        let mut left = self.lazy_pending;
-        if left == 0 || !self.in_use || !self.ready {
+        if !self.in_use || !self.ready {
             return 0;
         }
-        let mut need = 0;
+        self.members_written(self.lazy_pending, pre, indexed, counts, routes)
+    }
+
+    /// The submission writes to a sibling whose first use failed to build
+    /// it: the work can never run.
+    pub fn lazy_dead(
+        &self,
+        pre: usize,
+        indexed: bool,
+        counts: &[u32],
+        routes: Option<&[u16; INLINE_ROUTES]>,
+    ) -> bool {
+        self.members_written(self.lazy_failed, pre, indexed, counts, routes) != 0
+    }
+
+    /// The member bits of `set` (never the producer, bit 0) that a
+    /// submission writes entries to.
+    fn members_written(
+        &self,
+        set: u32,
+        pre: usize,
+        indexed: bool,
+        counts: &[u32],
+        routes: Option<&[u16; INLINE_ROUTES]>,
+    ) -> u32 {
+        let mut left = set & !1;
+        let mut written = 0;
         while left != 0 {
             let bit = left.trailing_zeros();
             left &= left - 1;
-            // Pending members never include the producer (bit 0).
-            let Some(index) = (bit as usize).checked_sub(1) else {
-                continue;
-            };
-            if sibling_work(index, pre, indexed, counts, routes) != 0 {
-                need |= 1 << bit;
+            if sibling_work(bit as usize - 1, pre, indexed, counts, routes) != 0 {
+                written |= 1 << bit;
             }
         }
-        need
+        written
     }
 }
 

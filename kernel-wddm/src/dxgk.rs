@@ -7803,28 +7803,57 @@ unsafe fn service_deferred_submissions_ex(
                             } else {
                                 None
                             };
+                            let (lazy_counts, lazy_routes): (&[u32], _) = if item.legacy {
+                                (&[], legacy_routes.as_ref())
+                            } else {
+                                (counts, routes)
+                            };
                             let need = hw.channels[ch_idx].lazy_need(
                                 inline.len(),
                                 item.indexed,
-                                if item.legacy { &[] } else { counts },
-                                if item.legacy {
-                                    legacy_routes.as_ref()
-                                } else {
-                                    routes
-                                },
+                                lazy_counts,
+                                lazy_routes,
                             );
                             if need != 0 {
                                 let gsp = unsafe { ctx.gsp_session.as_mut() };
-                                let built = unsafe {
+                                let _ = unsafe {
                                     hw.materialize_members(gsp, &mut ctx.bar0_map, ch_idx, need)
                                 };
-                                if built == crate::hw_exec::Materialized::Failed {
-                                    // As a sibling refused at creation: the
-                                    // context takes no further submission.
-                                    // This one is rejected just below.
-                                    let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
-                                    ctx.wddm_state.fail_context(item.ch);
+                            }
+                            if hw.channels[ch_idx].lazy_dead(
+                                inline.len(),
+                                item.indexed,
+                                lazy_counts,
+                                lazy_routes,
+                            ) {
+                                // The sibling this work is for could not be
+                                // built, now or for an earlier submission.
+                                // The DDI has returned and the work can never
+                                // run: as for a missing channel below, its
+                                // fence is reported as faulted, in order, and
+                                // the context takes no further submission.
+                                // Paging work is never reported.
+                                klog::record(
+                                    b"LazyDead",
+                                    u64::from(item.ch),
+                                    (u64::from(item.node_ord) << 32) | u64::from(item.fence_id),
+                                    u64::from(need),
+                                    u64::from(hw.channels[ch_idx].lazy_failed),
+                                );
+                                let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
+                                ctx.wddm_state.fail_context(item.ch);
+                                let records = &mut ctx.tracking[i];
+                                if !paging_work && records.fault(item.ticket, scheduler_ticks()) {
+                                    if !records.end_issue(item.ticket, true) {
+                                        break;
+                                    }
+                                } else if let Some(record) = records.record(item.ticket) {
+                                    record.check_channel(false, true);
                                 }
+                                dec_queued(lane);
+                                ctx.d3d_q_head
+                                    .store(head.wrapping_add(1), Ordering::Release);
+                                continue;
                             }
                             let state = unsafe {
                                 if item.legacy {
