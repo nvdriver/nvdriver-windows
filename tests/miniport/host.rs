@@ -241,14 +241,33 @@ extern "system" fn PsGetCurrentProcessId() -> crate::nt::Handle {
 /// caller clear it and restore it.
 pub static CALLER_IS_ADMIN: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(true);
+/// An impersonating caller: 0 = the thread has no client token, otherwise the
+/// `SECURITY_IMPERSONATION_LEVEL` of its client token plus one (1 = anonymous,
+/// 2 = identification, 3 = impersonation, 4 = delegation).
+pub static CLIENT_LEVEL_PLUS_ONE: std::sync::atomic::AtomicU32 =
+    std::sync::atomic::AtomicU32::new(0);
+/// What the fake client token answers to `SeTokenIsAdmin`.
+pub static CLIENT_IS_ADMIN: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 /// Captures taken and not yet released.
 pub static SUBJECT_CAPTURES: AtomicUsize = AtomicUsize::new(0);
+
+/// Distinct fake token addresses, so that `SeTokenIsAdmin` answers for the token it is given.
+const PRIMARY_TOKEN: usize = 0x1000;
+const CLIENT_TOKEN: usize = 0x2000;
 
 #[unsafe(no_mangle)]
 unsafe extern "system" fn SeCaptureSubjectContext(subject: *mut crate::nt::SecuritySubjectContext) {
     SUBJECT_CAPTURES.fetch_add(1, Ordering::SeqCst);
-    // A process token and no impersonation.
-    unsafe { (*subject).primary_token = core::ptr::dangling_mut::<u8>().cast() };
+    // A process token always; a client token when the test makes the thread impersonate.
+    unsafe { (*subject).primary_token = PRIMARY_TOKEN as crate::nt::Pvoid };
+    let level = CLIENT_LEVEL_PLUS_ONE.load(Ordering::SeqCst);
+    if level != 0 {
+        unsafe {
+            (*subject).client_token = CLIENT_TOKEN as crate::nt::Pvoid;
+            (*subject).impersonation_level = level - 1;
+        }
+    }
 }
 
 #[unsafe(no_mangle)]
@@ -257,8 +276,12 @@ unsafe extern "system" fn SeReleaseSubjectContext(_: *mut crate::nt::SecuritySub
 }
 
 #[unsafe(no_mangle)]
-extern "system" fn SeTokenIsAdmin(_: crate::nt::Pvoid) -> u8 {
-    u8::from(CALLER_IS_ADMIN.load(Ordering::SeqCst))
+extern "system" fn SeTokenIsAdmin(token: crate::nt::Pvoid) -> u8 {
+    match token as usize {
+        PRIMARY_TOKEN => u8::from(CALLER_IS_ADMIN.load(Ordering::SeqCst)),
+        CLIENT_TOKEN => u8::from(CLIENT_IS_ADMIN.load(Ordering::SeqCst)),
+        _ => 0,
+    }
 }
 
 /// The number of installed process callbacks. The real call fails with

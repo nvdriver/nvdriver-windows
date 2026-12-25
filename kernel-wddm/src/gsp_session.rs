@@ -836,6 +836,7 @@ impl GspRuntimeSession {
     #[inline(never)]
     fn release_dma(&mut self) {
         self.ready = false;
+        self.power_range = None;
         self.fsp_sent = false;
         self.phase = BootPhase::Reset;
         self.static_info = GspStaticConfigInfo::default();
@@ -1750,6 +1751,7 @@ impl GspRuntimeSession {
         timeout_us: u64,
     ) -> Result<(), NvStatus> {
         self.ready = false;
+        self.power_range = None;
         let deadline = now_us().saturating_add(timeout_us);
         let mut nocat = 0u64;
         loop {
@@ -1819,6 +1821,8 @@ impl GspRuntimeSession {
         self.static_info = self.config.info();
         self.internal_subdevice = self.static_info.internal_subdevice;
         self.phase = BootPhase::Ready;
+        // Bounds of an earlier start are not trusted: read them from this firmware instance.
+        self.power_range = None;
         self.ready = true;
         self.release_ucodes_dma();
         klog::record(
@@ -2321,7 +2325,7 @@ impl GspRuntimeSession {
 
     /// Host check of a set control before it is forwarded (issue #204). Only the power limit
     /// set has one: its value must lie inside the range the firmware reports in the power
-    /// policy table. The table is read once per session. IRQL <= `DISPATCH_LEVEL`.
+    /// policy table. The table is read once per start of the firmware. IRQL <= `DISPATCH_LEVEL`.
     #[inline(never)]
     pub fn vet_set_control(
         &mut self,
@@ -2349,7 +2353,23 @@ impl GspRuntimeSession {
                 unsafe { ExFreePoolWithTag(raw, NVWIN_POOL_TAG) };
             }
         }
-        set_gate::check_power_limit(params, self.power_range)
+        let vetted = set_gate::check_power_limit(params, self.power_range);
+        if let Err(st) = vetted {
+            let mw = params
+                .get(4..8)
+                .map_or(0, |b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]));
+            let (min_mw, max_mw) = self
+                .power_range
+                .map_or((0, 0), |range| (range.min_mw, range.max_mw));
+            klog::record(
+                b"SetRange",
+                u64::from(cmd),
+                u64::from(mw),
+                (u64::from(max_mw) << 32) | u64::from(min_mw),
+                u64::from(st.0),
+            );
+        }
+        vetted
     }
 
     /// Dispatches a WDDM escape through `RmServer`, forwarding flat `NV0080`/`NV2080`
