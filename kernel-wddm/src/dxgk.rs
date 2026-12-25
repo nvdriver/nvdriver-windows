@@ -3986,10 +3986,11 @@ unsafe extern "system" fn dxgk_ddi_query_adapter_info(
                     )
                 };
                 out.fill(0);
-                // DXGK_GPUVERSION: BiosVersion[32] (UTF-16LE @ +0x00), GpuArchitecture[32] (@ +0x40)
+                // DXGK_GPUVERSION: BiosVersion[32] (UTF-16LE @ +0x00), GpuArchitecture[32] (@ +0x40).
+                // Non-GB202 uses an unverified placeholder BIOS string until live VBIOS version readout lands.
                 let bios: &[u8] = match ctx.adapter.identity.map(|id| id.boot_id.chip_id) {
                     Some(0x1b2) | None => b"98.02.2E.00.01",
-                    _ => b"00.00.00.00.00",
+                    _ => b"00.00.00.00.00", // unverified placeholder
                 };
                 for (i, &b) in bios.iter().take(31).enumerate() {
                     out[i * 2] = b;

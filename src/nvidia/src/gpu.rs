@@ -100,12 +100,13 @@ impl ProbedIdentity {
         }
     }
 
-    /// Short silicon codename matching stock RM `GET_SHORT_NAME_STRING` (preserves `"GB202-A"`).
+    /// Short silicon codename matching stock RM `GET_SHORT_NAME_STRING`
+    /// (`[O]` stock `621.47`: `"GB202-A"` on RTX 5090, `"GB206-A"` on RTX 5060 per #142).
     pub fn chip_short_name(&self) -> &'static str {
-        if self.boot_id.chip_id == 0x1b2 {
-            "GB202-A"
-        } else {
-            start_gate::chip_codename(self.boot_id.chip_id).unwrap_or("NVIDIA")
+        match self.boot_id.chip_id {
+            0x1b2 => "GB202-A",
+            0x1b6 => "GB206-A",
+            chip => start_gate::chip_codename(chip).unwrap_or("NVIDIA"),
         }
     }
 }

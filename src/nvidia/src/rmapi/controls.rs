@@ -244,7 +244,8 @@ pub(super) fn chip_specs(identity: Option<ProbedIdentity>) -> ChipSpecs {
             }
         }
         ArchFamily::Ampere if identity.is_some_and(|id| id.boot_id.implementation == 4) => {
-            // GA104 (RTX 3070 / 3070 Ti / 3060 Ti): 256-bit GDDR6/GDDR6X, 8 GiB, cc 8.6
+            // Unverified offline estimate (no Windows stock capture; unreachable live while
+            // `start_gate` admits probed Blackwell2 only): GA104 (RTX 3070 / 3070 Ti / 3060 Ti).
             ChipSpecs {
                 name: b"NVIDIA GeForce RTX 3070 Ti\0",
                 short_name: b"GA104\0",
@@ -261,7 +262,8 @@ pub(super) fn chip_specs(identity: Option<ProbedIdentity>) -> ChipSpecs {
             }
         }
         ArchFamily::Ampere if identity.is_some_and(|id| id.boot_id.implementation == 6) => {
-            // GA106 (RTX 3060 / 3050): 192-bit GDDR6, 12 GiB, cc 8.6
+            // Unverified offline estimate (no Windows stock capture; unreachable live while
+            // `start_gate` admits probed Blackwell2 only): GA106 (RTX 3060 / 3050).
             ChipSpecs {
                 name: b"NVIDIA GeForce RTX 3060\0",
                 short_name: b"GA106\0",
@@ -278,7 +280,8 @@ pub(super) fn chip_specs(identity: Option<ProbedIdentity>) -> ChipSpecs {
             }
         }
         ArchFamily::Ampere if identity.is_some_and(|id| id.boot_id.implementation == 7) => {
-            // GA107 (RTX 3050): 128-bit GDDR6, 8 GiB, cc 8.6
+            // Unverified offline estimate (no Windows stock capture; unreachable live while
+            // `start_gate` admits probed Blackwell2 only): GA107 (RTX 3050).
             ChipSpecs {
                 name: b"NVIDIA GeForce RTX 3050\0",
                 short_name: b"GA107\0",
@@ -388,6 +391,8 @@ pub(super) fn chip_specs(identity: Option<ProbedIdentity>) -> ChipSpecs {
             if let Some(name) = id.product_name() {
                 specs.name = name.as_bytes();
             }
+            // Unverified offline estimate (unreachable live while start_gate admits Blackwell2 only):
+            // GA102 RTX 3080 Ti (0x2208) is 12 GiB / 80 SMs rather than the 24 GiB / 82 SM RTX 3090 row.
             if id.pci_device_id == 0x2208 {
                 specs.vram_mb = 12 * 1024;
                 specs.sm_count = 80;

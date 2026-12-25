@@ -2255,16 +2255,21 @@ pub fn fill_umdriver_private_with_inventory(
                 out[off..off + 4].copy_from_slice(&0x0000_0180u32.to_le_bytes());
             }
         }
-        // Supported GPU RM class list at `+0xb998` (count) and `+0xb99c` (class IDs),
-        // exact 140-entry list verified against stock nvlddmkm.sys (621.01) on RTX 5090 / GB202.
+        // Supported GPU RM class list at `+0xb998` (count) and `+0xb99c` (class IDs).
+        // `classes::GB202` is the exact 140-entry list verified against stock nvlddmkm.sys
+        // (621.01) on RTX 5090 / GB202. The Turing, Ampere, Volta, Hopper, and Ada lists
+        // below are UNVERIFIED offline estimates (no Windows stock capture) and cannot be
+        // reached live while `start_gate` admits probed Blackwell2 only.
         let classes: &[u32] = match identity.map(|id| id.arch_family) {
             Some(crate::gpu::chip_arch::ArchFamily::Volta) => {
                 &[0xc3c0, 0xc397, 0xc3b5, 0xc36f, 0x90f1, 0x2080, 0x0080]
             }
+            // Unverified offline estimate (unreachable live while start_gate refuses non-Blackwell2).
             Some(crate::gpu::chip_arch::ArchFamily::Turing) => &[
                 0xc5c0, 0xc597, 0xc5b5, 0xc46f, 0xc461, 0x902d, 0xa140, 0x90f1, 0x2080, 0x0080,
                 0xa0bc, 0xc4b0,
             ],
+            // Unverified offline estimate (unreachable live while start_gate refuses non-Blackwell2).
             Some(crate::gpu::chip_arch::ArchFamily::Ampere) => &[
                 0xc7c0, 0xc797, 0xc7b5, 0xc6b5, 0xc56f, 0x902d, 0xa140, 0x90f1, 0x2080, 0x0080,
                 0xa0bc, 0xc6b0,
@@ -2281,13 +2286,15 @@ pub fn fill_umdriver_private_with_inventory(
         if status != NvStatus::OK {
             return Err(status);
         }
-        // Internal shader binary ISA arch at `+0x1893` (0x6001 = Turing SM 7.5,
-        // 0x7001 = GA100 SM 8.0, 0x7002 = GA10x SM 8.6, 0x9000 = Ada,
-        // 0x9001 = Hopper, 0x9004 = Blackwell GB202).
+        // Internal shader binary ISA arch at `+0x1893`.
+        // Only Blackwell GB202 (`0x9004`) is captured from stock 621.01; the Turing (`0x6001`),
+        // Ampere (`0x7001`/`0x7002`), Volta, Ada, and Hopper IDs below are UNVERIFIED offline
+        // estimates and cannot be reached live while `start_gate` admits probed Blackwell2 only.
         let shader_isa_id: u32 = match identity.map(|id| id.arch_family) {
             Some(crate::gpu::chip_arch::ArchFamily::Volta) => 0x7000,
-            Some(crate::gpu::chip_arch::ArchFamily::Turing) => 0x6001,
+            Some(crate::gpu::chip_arch::ArchFamily::Turing) => 0x6001, // unverified
             Some(crate::gpu::chip_arch::ArchFamily::Ampere) => {
+                // unverified
                 if identity.is_some_and(|id| id.boot_id.implementation == 0) {
                     0x7001
                 } else {
@@ -6746,7 +6753,7 @@ mod tests {
                 0x2d05u16,
                 0x0000_0000u32,
                 "NVIDIA GeForce RTX 5060",
-                "GB206",
+                "GB206-A",
             ),
         ] {
             let boot42 = (chip_id << 20) | (0xa << 16) | (0x1 << 12);

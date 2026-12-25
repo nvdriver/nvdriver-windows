@@ -142,6 +142,11 @@ fn cache_mode(fb: u8, query: impl FnOnce(&mut [u8]) -> NvStatus) -> u32 {
     }
 }
 
+/// Per-chip `NV2080_CTRL_FB_INFO` overrides for non-GB202 identities.
+///
+/// Unverified offline estimates for non-Blackwell2 families (RAM type `0x0d` and L2 cache
+/// sizes below have no Windows stock capture and cannot be reached live while `start_gate`
+/// admits probed Blackwell2 only).
 #[inline(never)]
 pub(super) fn fb_entry_for_chip(idx: u32, identity: Option<ProbedIdentity>, vram_kb: u32) -> u32 {
     if gb202(identity) {
@@ -154,14 +159,14 @@ pub(super) fn fb_entry_for_chip(idx: u32, identity: Option<ProbedIdentity>, vram
             Some(crate::gpu::chip_arch::ArchFamily::Ampere)
                 if identity.is_some_and(|id| id.boot_id.implementation == 0) =>
             {
-                0x0f // HBM2
+                0x0f // unverified: HBM2
             }
-            Some(crate::gpu::chip_arch::ArchFamily::Hopper) => 0x13, // HBM3
+            Some(crate::gpu::chip_arch::ArchFamily::Hopper) => 0x13, // unverified: HBM3
             Some(
                 crate::gpu::chip_arch::ArchFamily::Ampere
                 | crate::gpu::chip_arch::ArchFamily::Ada
                 | crate::gpu::chip_arch::ArchFamily::Turing,
-            ) => 0x10, // GDDR6 / GDDR6X
+            ) => 0x10, // unverified: GDDR6 / GDDR6X
             _ => fb_entry(idx, vram_kb),
         },
         0x1b => chip_l2_bytes(identity),
@@ -169,6 +174,8 @@ pub(super) fn fb_entry_for_chip(idx: u32, identity: Option<ProbedIdentity>, vram
     }
 }
 
+/// Unverified offline L2 cache byte estimates for non-Blackwell2 architectures
+/// (no Windows stock capture; unreachable live while `start_gate` refuses non-Blackwell2).
 fn chip_l2_bytes(identity: Option<ProbedIdentity>) -> u32 {
     use crate::gpu::chip_arch::ArchFamily;
     match identity {
