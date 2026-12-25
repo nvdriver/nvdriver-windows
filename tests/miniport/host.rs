@@ -233,6 +233,15 @@ extern "system" fn KeDelayExecutionThread(_: i8, _: u8, _: *const i64) -> crate:
 }
 
 #[unsafe(no_mangle)]
+extern "system" fn ExSetTimerResolution(desired: u32, set: u8) -> u32 {
+    if set != 0 {
+        desired
+    } else {
+        156_250
+    }
+}
+
+#[unsafe(no_mangle)]
 extern "system" fn PsGetCurrentProcessId() -> crate::nt::Handle {
     std::process::id() as usize as crate::nt::Handle
 }

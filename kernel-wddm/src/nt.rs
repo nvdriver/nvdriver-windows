@@ -478,6 +478,9 @@ unsafe extern "system" {
         alertable: u8,
         interval: *const i64,
     ) -> NtStatusRaw;
+    /// Requests (`set_resolution` != 0) or releases a system clock-interrupt interval, in 100 ns
+    /// units. Returns the resolution in effect.
+    pub fn ExSetTimerResolution(desired_time: u32, set_resolution: u8) -> u32;
     pub fn KeQueryUnbiasedInterruptTime() -> u64;
 
     pub fn KeBugCheckEx(

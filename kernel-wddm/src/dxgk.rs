@@ -527,6 +527,8 @@ pub struct WddmAdapterContext {
     pub d3d_q: [PendingD3dSub; scheduler::DISPATCH_SLOTS],
     pub d3d_q_head: AtomicU32,
     pub d3d_q_tail: AtomicU32,
+    /// Counts submission DDI calls. The completion poller restarts its burst window when it changes.
+    pub submit_seq: AtomicU32,
     pub gsp_session: *mut GspRuntimeSession,
     pub hw_exec: *mut HwExecManager,
     poller: poller::Worker,
@@ -5050,6 +5052,15 @@ unsafe extern "system" fn hw_completion_poller(start_ctx: Pvoid) {
         unsafe { PsTerminateSystemThread(NtStatus::INSUFFICIENT_RESOURCES.raw()) };
         return;
     }
+    // Every GPU completion is reported from this thread, and its sleeps are rounded up to the
+    // system clock tick (15.6 ms unless raised). Request a 0.5 ms tick while the poller runs, so
+    // that it can sleep one tick while work is in flight instead of spinning a full CPU core.
+    let timer_res = unsafe { crate::nt::ExSetTimerResolution(POLLER_TIMER_RES_100NS, 1) };
+    klog::record(b"PollTmr", u64::from(timer_res), 0, 0, 0);
+    let fine_tick = nv_win_core::scheduler::poll_tick::poller_can_sleep(timer_res);
+    let mut qpc_freq: i64 = 0;
+    unsafe { crate::nt::KeQueryPerformanceCounter(&mut qpc_freq) };
+    let mut burst = nv_win_core::scheduler::poll_tick::BurstWindow::new();
     let mut last_active_us: u64 = 0;
     let mut last_retire_us: u64 = 0;
     // Completion by interrupt: the thread waits instead of polling. The
@@ -5148,7 +5159,29 @@ unsafe extern "system" fn hw_completion_poller(start_ctx: Pvoid) {
             }
             continue;
         }
-        if any_pending {
+        let now_qpc = unsafe { crate::nt::KeQueryPerformanceCounter(core::ptr::null_mut()) };
+        // Progress = a fence advanced or a new submission arrived (see `BurstWindow`).
+        let in_burst = burst.observe(
+            now_qpc,
+            qpc_freq,
+            fences_advanced,
+            ctx.submit_seq.load(Ordering::Acquire),
+        );
+        let step =
+            nv_win_core::scheduler::poll_tick::fine_step(recently_active, fine_tick, in_burst);
+        if step == nv_win_core::scheduler::poll_tick::PollStep::Spin {
+            // Within the burst window: next pass right away.
+            core::hint::spin_loop();
+        } else if step == nv_win_core::scheduler::poll_tick::PollStep::SleepTick {
+            // With the fine tick in effect, sleep one tick (<= 0.5 ms of completion latency)
+            // instead of spinning: the spin deadline below only advances once per clock tick,
+            // so each spin ran until the next tick and kept one CPU core fully busy. Within a
+            // short window after the last completion or submission (a burst of dependent work,
+            // including the gap between a completion and the submission that depends on it) the
+            // poller keeps polling back to back instead, timed with the performance counter.
+            let interval: i64 = -1_000;
+            unsafe { KeDelayExecutionThread(0, 0, &interval) };
+        } else if any_pending {
             core::hint::spin_loop();
         } else if recently_active {
             let spin_dl = unsafe { KeQueryUnbiasedInterruptTime() }.saturating_add(100);
@@ -5163,8 +5196,12 @@ unsafe extern "system" fn hw_completion_poller(start_ctx: Pvoid) {
             unsafe { KeDelayExecutionThread(0, 0, &interval) };
         }
     }
+    unsafe { crate::nt::ExSetTimerResolution(0, 0) };
     unsafe { PsTerminateSystemThread(0) };
 }
+
+/// Clock tick requested while the completion poller runs: 0.5 ms (100 ns units).
+const POLLER_TIMER_RES_100NS: u32 = 5_000;
 
 /// One read-side interval per pass. 140E00760 and 1418B2390
 /// serialize software withdrawal separately from a device release.
@@ -6685,6 +6722,7 @@ unsafe extern "system" fn dxgk_ddi_submit_command(
         return NtStatus::SUCCESS.raw();
     }
     let ctx = unsafe { &mut *miniport_device_context.cast::<WddmAdapterContext>() };
+    ctx.submit_seq.fetch_add(1, Ordering::Release);
     let arg = unsafe { &*args };
     let fence_id = arg.submission_fence_id;
     let (ch, node_ord, physical, policy, original_device) = if arg.h_context.is_null() {
@@ -6885,6 +6923,7 @@ unsafe extern "system" fn dxgk_ddi_submit_command_virtual(
         return NtStatus::INVALID_PARAMETER.raw();
     }
     let ctx = unsafe { &mut *miniport_device_context.cast::<WddmAdapterContext>() };
+    ctx.submit_seq.fetch_add(1, Ordering::Release);
     let (mut ch, node_ord, physical, mut policy, original_device) = if arg.h_context.is_null() {
         (
             0,
