@@ -65,9 +65,10 @@ const NONSTALL_SUBTREE: u32 = 1;
 /// `Trial\IntrCompletion` at device start. Bit 0: the completion thread
 /// waits for the interrupt instead of polling. Bit 1: it also waits while
 /// the paging channel has work outstanding (the copy engine's launch asks
-/// for a non-blocking interrupt, `LAUNCH_DMA` 4Ch). Bit 3 (experiment): the
-/// thread runs at priority 16 while it waits. Bits 8..15 (experiment): the
-/// thread polls for that many units of 10 us before each wait.
+/// for a non-blocking interrupt, `LAUNCH_DMA` 4Ch). Bits 8..15 (experiment):
+/// the thread polls for that many units of 10 us before each wait.
+/// (The completion thread always runs at `LOW_REALTIME_PRIORITY` (16) so
+/// CPU-heavy shader compilation cannot starve fence retirement into a TDR.)
 pub(crate) static MODE: AtomicU32 = AtomicU32::new(0);
 
 /// Diagnostic counters, read by `IOCTL_NV_ADMIN_TRIAL`.
@@ -173,10 +174,6 @@ pub(crate) fn from_100ns(units: u64, hz: u64) -> u64 {
 
 fn elapsed_100ns(from: u64, to: u64, hz: u64) -> u32 {
     to_100ns(to.saturating_sub(from), hz).min(u64::from(u32::MAX)) as u32
-}
-
-pub(crate) fn high_priority() -> bool {
-    MODE.load(Ordering::Relaxed) & 9 == 9
 }
 
 pub(crate) fn on() -> bool {

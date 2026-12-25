@@ -327,22 +327,21 @@ impl DxgkInterface {
     }
 }
 
-/// Decode the inline GPFIFO list of a submission without a resident
-/// array into `out`. A compute context's 0x354 list also holds the entries
-/// of its subcontext table at +0x178 (621.47 140e62a61..140e62b9b), and
-/// 140e5ea49..140e5ecd9 sends pair s to subcontext channel s: `groups` then
-/// describes the routes, and stays empty for every other list. `None`
-/// refuses the submission: a part of a list must never be published.
+/// Classify and count the inline GPFIFO list of a submission without a
+/// resident array, without allocating an inline staging buffer on the submit
+/// DDI's stack. A compute context's 0x354 list also holds the entries of its
+/// subcontext table at +0x178 (621.47 140e62a61..140e62b9b), and
+/// 140e5ea49..140e5ecd9 sends pair s to subcontext channel s. Returns
+/// `Some((count, routed))` on success, or `None` to refuse an oversize/invalid
+/// routed list (a partial list must never be published).
 #[inline(never)]
-fn decode_inline_list(
+fn inspect_inline_list(
     pdata: &[u8],
     off: usize,
     primary: u32,
-    out: &mut [u64; nv_win_core::wddm_state::INLINE_GP_CAPACITY],
-    groups: &mut nv_win_core::wddm_state::InlineGroups,
     (ch, node_ord, fence_id): (u32, u32, u32),
-) -> Option<usize> {
-    use nv_win_core::wddm_state::{decode_inline_gp, decode_inline_routes, InlineList};
+) -> Option<(usize, bool)> {
+    use nv_win_core::wddm_state::{count_inline_gp, count_inline_routes, InlineList};
     let list = if off == 0x354 {
         nv_win_core::wddm_state::inline_gp_list(pdata)
     } else {
@@ -350,13 +349,11 @@ fn decode_inline_list(
     };
     match list {
         InlineList::Routed(_) => {
-            *groups = decode_inline_routes(pdata, out)?;
-            trace_routed_peak(groups, ch, fence_id);
-            Some(groups.total())
+            let n = count_inline_routes(pdata)?;
+            Some((n, n != 0))
         }
         InlineList::Oversize(total) => {
-            // Stock admits this list (8 * total below the private size
-            // less 0x590). We cannot stage it.
+            // Exceeds Win10/11 private-data staging capacity (383 entries).
             klog::record(
                 b"SubBig",
                 u64::from(ch),
@@ -366,28 +363,58 @@ fn decode_inline_list(
             );
             None
         }
-        InlineList::Plain(_) => Some(decode_inline_gp(
-            &pdata[off..],
-            (off == 0x354).then_some(primary),
-            out,
+        InlineList::Plain(_) => Some((
+            count_inline_gp(&pdata[off..], (off == 0x354).then_some(primary)),
+            false,
         )),
+    }
+}
+
+/// Decode a previously validated inline GPFIFO list directly into a reserved
+/// NonPagedPool dispatch queue slot (`slot.pre_gp` and `slot.routes`), keeping
+/// the 383-entry staging array completely off the kernel stack.
+#[inline(never)]
+fn decode_inline_into_slot(
+    pdata: &[u8],
+    off: usize,
+    primary: u32,
+    routed: bool,
+    out: &mut [u64; paging::DESCRIPTORS],
+    routes: &mut [u16; nv_win_core::wddm_state::INLINE_ROUTES],
+    (ch, fence_id): (u32, u32),
+) -> usize {
+    use nv_win_core::wddm_state::{decode_inline_gp, decode_inline_routes_into};
+    if routed {
+        let Some(n) = decode_inline_routes_into(pdata, out, routes) else {
+            return 0;
+        };
+        trace_routed_peak(routes, n as u16, ch, fence_id);
+        n
+    } else {
+        decode_inline_gp(&pdata[off..], (off == 0x354).then_some(primary), out)
     }
 }
 
 /// Trace each new largest routed inline list: the most entries for one
 /// subcontext, then the most in total.
 #[inline(never)]
-fn trace_routed_peak(groups: &nv_win_core::wddm_state::InlineGroups, ch: u32, fence_id: u32) {
+fn trace_routed_peak(
+    routes: &[u16; nv_win_core::wddm_state::INLINE_ROUTES],
+    total: u16,
+    ch: u32,
+    fence_id: u32,
+) {
     static PEAK: AtomicU32 = AtomicU32::new(0);
-    let (own, most) = groups.peaks();
-    let key = (u32::from(most) << 8) | groups.total() as u32;
+    let own = routes[0];
+    let most = routes[1..].iter().copied().max().unwrap_or(0);
+    let key = (u32::from(most) << 16) | u32::from(total);
     if PEAK.fetch_max(key, Ordering::Relaxed) < key {
         klog::record(
             b"SubRoute",
             u64::from(ch),
             u64::from(fence_id),
             u64::from(most),
-            (u64::from(own) << 32) | groups.total() as u64,
+            (u64::from(own) << 32) | u64::from(total),
         );
     }
 }
@@ -423,7 +450,7 @@ pub struct PendingD3dSub {
     pub pre_gp: [u64; paging::DESCRIPTORS],
     /// Entries of `pre_gp` per destination when `subctx` is set: the
     /// context's channel, then the channel of each subcontext table pair.
-    pub routes: [u8; nv_win_core::wddm_state::INLINE_ROUTES],
+    pub routes: [u16; nv_win_core::wddm_state::INLINE_ROUTES],
 }
 
 /// Per-adapter kernel context allocated in NonPagedPool during `DxgkDdiAddDevice`.
@@ -4984,14 +5011,19 @@ unsafe extern "system" fn hw_completion_poller(start_ctx: Pvoid) {
         unsafe { PsTerminateSystemThread(NtStatus::INSUFFICIENT_RESOURCES.raw()) };
         return;
     }
+    // Always run the completion thread at LOW_REALTIME_PRIORITY (16) so
+    // CPU-bound shader compilation or foreground game threads cannot starve
+    // fence notifications for >2 s and trigger false VIDEO_TDR_FAILURE resets.
+    #[cfg(not(test))]
+    unsafe {
+        crate::nt::KeSetPriorityThread(crate::nt::PsGetCurrentThread(), 16);
+    }
     let mut last_active_us: u64 = 0;
     let mut last_retire_us: u64 = 0;
     // Completion by interrupt: the thread waits instead of polling. The
     // switch can change while the device runs (`IOCTL_NV_ADMIN_TRIAL`).
     let mut enabled = false;
     let mut timed_out = false;
-    #[cfg(not(test))]
-    let mut high_priority = false;
     while !unsafe { (*ptr).poller.stopping() } {
         // The creator finishes output initialization before publication.
         if !unsafe { (*ptr).access.bound() } {
@@ -5011,17 +5043,6 @@ unsafe extern "system" fn hw_completion_poller(start_ctx: Pvoid) {
                 unsafe { intr_switch(ptr, IntrSwitch::Enable) };
             }
             enabled = state.live();
-        }
-        #[cfg(not(test))]
-        if (enabled && intr::high_priority()) != high_priority {
-            // Experiment (mode bit 3): the wake preempts ordinary threads.
-            high_priority = !high_priority;
-            unsafe {
-                crate::nt::KeSetPriorityThread(
-                    crate::nt::PsGetCurrentThread(),
-                    if high_priority { 16 } else { 8 },
-                )
-            };
         }
         if enabled {
             state.settle();
@@ -6855,10 +6876,15 @@ unsafe extern "system" fn dxgk_ddi_submit_command_virtual(
         paging_summary();
     }
 
-    // Decode pre-encoded 64-bit Blackwell GPFIFO entries from nvcuda64.dll's NVDA private data.
+    // Decode pre-encoded 64-bit GPFIFO entries from nvcuda64.dll's NVDA private data.
     // CRITICAL: use `dma_buffer_umd_private_data_size` (actual UMD payload copied by dxgkrnl),
-    // NOT `dma_buffer_private_data_size` (full reusable 0x400 kernel buffer with stale tail bytes!).
-    let mut gp_entries = [0u64; nv_win_core::wddm_state::INLINE_GP_CAPACITY];
+    // NOT `dma_buffer_private_data_size` (full reusable kernel buffer with stale tail bytes!).
+    // Inline lists (up to 383 entries) are inspected without a stack buffer and decoded directly
+    // into the reserved NonPagedPool dispatch queue slot; only the 32-entry resident prefix uses
+    // stack storage here.
+    let mut prefix_gp = [0u64; nv_win_core::wddm_state::GP_PREFIX_CAPACITY];
+    let mut inline_src: Option<(&[u8], usize, u32)> = None;
+    let mut fallback_gp = false;
     let mut gp_count = 0usize;
     let mut d3d_gp_va = 0u64;
     let mut d3d_gp_count = 0u32;
@@ -6868,7 +6894,6 @@ unsafe extern "system" fn dxgk_ddi_submit_command_virtual(
     let mut d3d_sub_offsets = [0u32; GP_CHANNELS];
     let mut d3d_has_extra = false;
     let mut inline_subctx = false;
-    let mut inline_groups = nv_win_core::wddm_state::InlineGroups::default();
     let umd_priv_sz = if arg.dma_buffer_umd_private_data_size != 0 {
         arg.dma_buffer_umd_private_data_size
             .min(arg.dma_buffer_private_data_size)
@@ -6905,18 +6930,16 @@ unsafe extern "system" fn dxgk_ddi_submit_command_virtual(
             // inline GPFIFO entries at off == 0x354 are ONLY used when gp_va (pdata[0x20]) == 0,
             // and bounded by h18 (pdata[0x18]) so stale tail bytes are never read.
             if (off == 0x30 || (off == 0x354 && h20_hdr == 0)) && off + 8 <= pdata.len() {
-                let Some(n) = decode_inline_list(
-                    pdata,
-                    off,
-                    h18_hdr,
-                    &mut gp_entries,
-                    &mut inline_groups,
-                    (ch, node_ord, fence_id),
-                ) else {
+                let Some((n, routed)) =
+                    inspect_inline_list(pdata, off, h18_hdr, (ch, node_ord, fence_id))
+                else {
                     return NtStatus::INVALID_PARAMETER.raw();
                 };
                 gp_count = n;
-                inline_subctx = inline_groups.total() != 0;
+                inline_subctx = routed;
+                if n != 0 {
+                    inline_src = Some((pdata, off, h18_hdr));
+                }
             }
             if gp_count == 0 && off >= 0x28 {
                 // NVDA private data fields (nvlddmkm.sys 0x140e3c6a0 + 0x140e59173..0x140e595a0):
@@ -6984,12 +7007,7 @@ unsafe extern "system" fn dxgk_ddi_submit_command_virtual(
                         && off == 0x354
                         && pdata.len() >= 0x2a
                         && (pdata[0x29] & 0x20) == 0;
-                    // The resident path is entered only with gp_count == 0
-                    // (0x140e3c72a..731). Reuse the inline staging space.
-                    let prefix = gp_entries
-                        .first_chunk_mut::<{ nv_win_core::wddm_state::GP_PREFIX_CAPACITY }>()
-                        .unwrap();
-                    match nv_win_core::wddm_state::decode_gp_prefix(pdata, group, prefix) {
+                    match nv_win_core::wddm_state::decode_gp_prefix(pdata, group, &mut prefix_gp) {
                         Some(n) => {
                             indexed = group && n != 0;
                             d3d_pre_n = n as u8;
@@ -7065,7 +7083,8 @@ unsafe extern "system" fn dxgk_ddi_submit_command_virtual(
             arg.dma_buffer_size,
             false,
         ) {
-            gp_entries[0] = gp.0;
+            prefix_gp[0] = gp.0;
+            fallback_gp = true;
             gp_count = 1;
         }
     }
@@ -7152,14 +7171,24 @@ unsafe extern "system" fn dxgk_ddi_submit_command_virtual(
                         return NtStatus::INVALID_PARAMETER.raw();
                     }
                 }
-            } else {
-                let n = if d3d_gp_count == 0 && !d3d_has_extra {
-                    gp_count
-                } else {
-                    d3d_pre_n as usize
-                };
+            } else if let Some((pdata, off, primary)) = inline_src {
+                let n = decode_inline_into_slot(
+                    pdata,
+                    off,
+                    primary,
+                    inline_subctx,
+                    &mut slot.pre_gp,
+                    &mut slot.routes,
+                    (ch, fence_id),
+                );
                 slot.pre_n = n as u16;
-                slot.pre_gp[..n].copy_from_slice(&gp_entries[..n]);
+            } else if fallback_gp {
+                slot.pre_n = 1;
+                slot.pre_gp[0] = prefix_gp[0];
+            } else {
+                let n = d3d_pre_n as usize;
+                slot.pre_n = n as u16;
+                slot.pre_gp[..n].copy_from_slice(&prefix_gp[..n]);
             }
             let sequence = reserve_gp_sequence(&mut ctx.gp_sequences, lane).unwrap();
             slot.kind = scheduler::SUBMIT;
@@ -7176,9 +7205,6 @@ unsafe extern "system" fn dxgk_ddi_submit_command_virtual(
             slot.lane = lane as u8;
             slot.indexed = indexed;
             slot.subctx = inline_subctx;
-            if inline_subctx {
-                inline_groups.expand(&mut slot.routes);
-            }
             slot.original_device = original_device;
             slot.ch = ch;
             slot.node_ord = node_ord;

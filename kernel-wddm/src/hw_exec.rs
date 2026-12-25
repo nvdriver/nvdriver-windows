@@ -793,7 +793,7 @@ fn sibling_work(
     pre: usize,
     indexed: bool,
     counts: &[u32],
-    routes: Option<&[u8; INLINE_ROUTES]>,
+    routes: Option<&[u16; INLINE_ROUTES]>,
 ) -> u32 {
     if let Some(routes) = routes {
         routes.get(index + 1).copied().map_or(0, u32::from)
@@ -808,7 +808,7 @@ fn sibling_work(
 /// siblings' entries. Without routes the whole list is the channel's.
 fn inline_split<'a>(
     entries: &'a [u64],
-    routes: Option<&[u8; INLINE_ROUTES]>,
+    routes: Option<&[u16; INLINE_ROUTES]>,
 ) -> (&'a [u64], &'a [u64]) {
     let own = routes.map_or(entries.len(), |r| usize::from(r[0]).min(entries.len()));
     entries.split_at(own)
@@ -3312,7 +3312,7 @@ impl HwExecManager {
     /// more than one entry, no sibling channels, no ring base yet, the ring
     /// of subcontext 0, or a sibling that was never constructed. Callers
     /// pass the result to `group_readiness` before submitting.
-    pub fn ring_routes(&self, ch_idx: usize, entries: &[u64]) -> Option<[u8; INLINE_ROUTES]> {
+    pub fn ring_routes(&self, ch_idx: usize, entries: &[u64]) -> Option<[u16; INLINE_ROUTES]> {
         let ch = &self.channels[ch_idx];
         let &[entry] = entries else {
             return None;
@@ -3326,7 +3326,7 @@ impl HwExecManager {
         if slot == 0 || slot > num_sibs || !ch.siblings[slot - 1].ready {
             return None;
         }
-        let mut routes = [0u8; INLINE_ROUTES];
+        let mut routes = [0u16; INLINE_ROUTES];
         routes[slot] = 1;
         Some(routes)
     }
@@ -3345,7 +3345,7 @@ impl HwExecManager {
         fence_id: u32,
         engine_ordinal: u32,
         fast_spin_us: u64,
-        routes: Option<&[u8; INLINE_ROUTES]>,
+        routes: Option<&[u16; INLINE_ROUTES]>,
     ) -> bool {
         if self.channels[ch_idx].primary_bound() {
             return false;
@@ -3775,7 +3775,7 @@ impl HwExecManager {
         pre: usize,
         indexed: bool,
         counts: &[u32],
-        routes: Option<&[u8; INLINE_ROUTES]>,
+        routes: Option<&[u16; INLINE_ROUTES]>,
     ) -> Readiness {
         let ch = &self.channels[id];
         if ch.primary_bound() || counts.len() > GP_CHANNELS {
@@ -3955,7 +3955,7 @@ impl HwExecManager {
         sub_offsets: &[u32; GP_CHANNELS],
         pre_gp: &[u64],
         indexed: bool,
-        routes: Option<&[u8; INLINE_ROUTES]>,
+        routes: Option<&[u16; INLINE_ROUTES]>,
         sequence: u32,
         lane: usize,
         fence_id: u32,
