@@ -24,9 +24,13 @@ pub const ACCT_GET_PIDS: u32 = 0x0000_0b04;
 pub const TEST_ONLY_STATUS: NvStatus = NvStatus(0x7e);
 
 /// The controls whose 621.47 table entry carries the test-only flag (`0x100000`). Stock
-/// answers `0x7e` before any handler runs. Sorted.
-pub const TEST_ONLY: [u32; 23] = [
+/// answers `0x7e` before any handler runs. Sorted. 27 entries from a scan of every
+/// control table of the image; the ten ids of the 580.178.04 tables are all among them.
+pub const TEST_ONLY: [u32; 27] = [
     0x0080_1801,
+    0x0100_010b,
+    0x0100_010c,
+    0x0100_010d,
     0x2080_01a9,
     0x2080_01aa,
     0x2080_01ac,
@@ -48,6 +52,7 @@ pub const TEST_ONLY: [u32; 23] = [
     0x2080_2217,
     0x2080_3605,
     0x2080_3606,
+    0x2082_0003,
     0x208f_1206,
 ];
 
@@ -112,6 +117,11 @@ mod tests {
     #[test]
     fn test_only_controls_answer_7e_and_never_reach_the_firmware() {
         assert!(TEST_ONLY.windows(2).all(|w| w[0] < w[1]));
+        assert_eq!(TEST_ONLY.len(), 27);
+        // Classes 0x0100 and 0x2082 carry the flag too.
+        for cmd in [0x0100_010b, 0x0100_010c, 0x0100_010d, 0x2082_0003] {
+            assert!(is_test_only(cmd), "{cmd:#x}");
+        }
         for cmd in TEST_ONLY {
             let mut p = [0xa5u8; 16];
             assert_eq!(answer(cmd, &mut p, None), Some(NvStatus(0x7e)), "{cmd:#x}");
