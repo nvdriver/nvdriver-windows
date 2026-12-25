@@ -1478,10 +1478,20 @@ impl RmServer {
     /// - `0x0700_0006` (`0x138` B): `+0x30` logical handle -> `+0x34` count, `+0x38` `ids[64]`
     /// - `0x0700_0012` (`0xd038` B): trailing `1` at `+0xd034`
     /// - `0x0700_0016` (`0x38` B): `+0x30` gpu_id -> `+0x34` primary gpu_id
-    /// - `0x0700_00ad` (`0x3c` B): `+0x34 = 0x3200`, `+0x38 = 1`
+    /// - `0x0700_00ad` (`0x3c` B): `+0x30` gpu_id -> `+0x34 = 0x3200`, `+0x38 = 1`
+    ///
+    /// Returns the packet status word (`+0x2c`). An unknown GPU id or logical
+    /// handle is not an escape failure on stock: measured on an RTX 5090, the
+    /// escape returns `STATUS_SUCCESS` and the packet status carries
+    /// `0xffff_ffee` (unknown GPU id; `0x0700_0005`, `0016`, `00ad`) or
+    /// `0xffff_ffeb` (unknown logical handle; `0x0700_0006`). `0x0700_0016`
+    /// also sets `+0x34` to `0xffff_ffff`, and `0x0700_0012` returns `+0x30`
+    /// zeroed.
     #[inline(never)]
-    fn handle_nvapi_enum(&self, id: u32, payload: &mut [u8]) -> Result<(), NvStatus> {
+    fn handle_nvapi_enum(&self, id: u32, payload: &mut [u8]) -> Result<u32, NvStatus> {
         const LOGICAL: u32 = 0xaa00_0001;
+        const ST_BAD_GPU_ID: u32 = 0xffff_ffee;
+        const ST_BAD_LOGICAL: u32 = 0xffff_ffeb;
         let min_payload = match id {
             esc_id::NVAPI_ENUM_LOGICAL_GPUS => 0x8508,
             esc_id::NVAPI_GPU_TO_LOGICAL | esc_id::NVAPI_GPU_TO_PRIMARY => 0x08,
@@ -1499,6 +1509,9 @@ impl RmServer {
         let mut wr = |off: usize, v: u32| payload[off..off + 4].copy_from_slice(&v.to_le_bytes());
         match id {
             esc_id::NVAPI_QUERY_CAPS_AD => {
+                if !attached || in0 != gpu_id {
+                    return Ok(ST_BAD_GPU_ID);
+                }
                 wr(0x04, 0x3200);
                 wr(0x08, 1);
             }
@@ -1511,7 +1524,14 @@ impl RmServer {
                     gpu_id
                 };
                 if !attached || in0 != want {
-                    return Err(NvStatus::INVALID_ARGUMENT);
+                    return Ok(match id {
+                        esc_id::NVAPI_LOGICAL_TO_GPUS => ST_BAD_LOGICAL,
+                        esc_id::NVAPI_GPU_TO_PRIMARY => {
+                            wr(0x04, 0xffff_ffff);
+                            ST_BAD_GPU_ID
+                        }
+                        _ => ST_BAD_GPU_ID,
+                    });
                 }
                 match id {
                     esc_id::NVAPI_GPU_TO_LOGICAL => wr(0x04, LOGICAL),
@@ -1523,6 +1543,7 @@ impl RmServer {
                 }
             }
             esc_id::NVAPI_QUERY_TOPOLOGY_12 => {
+                wr(0x00, 0);
                 wr(0xd004, 1);
             }
             esc_id::NVAPI_ENUM_UNATTACHED_GPUS => {
@@ -1551,7 +1572,7 @@ impl RmServer {
             }
             _ => return Err(NvStatus::NOT_SUPPORTED),
         }
-        Ok(())
+        Ok(NVL_ESC_STATUS_SUCCESS)
     }
 
     #[inline(never)]
@@ -1599,7 +1620,11 @@ impl RmServer {
             | esc_id::NVAPI_LOGICAL_TO_GPUS
             | esc_id::NVAPI_QUERY_TOPOLOGY_12
             | esc_id::NVAPI_GPU_TO_PRIMARY
-            | esc_id::NVAPI_QUERY_CAPS_AD => self.handle_nvapi_enum(hdr.escape_id, payload)?,
+            | esc_id::NVAPI_QUERY_CAPS_AD => {
+                let status = self.handle_nvapi_enum(hdr.escape_id, payload)?;
+                buf[0x2c..0x30].copy_from_slice(&status.to_le_bytes());
+                return Ok(total_size);
+            }
             esc_id::KMD_ADAPTER_INFO => self.handle_kmd_adapter_info(identity, payload)?,
             esc_id::KMD_GET_REGISTRY_DWORD => {
                 if payload.len() < 12 {
@@ -6952,13 +6977,13 @@ mod tests {
             (
                 esc_id::NVAPI_QUERY_TOPOLOGY_12,
                 0xd038,
-                &[(0x34, 0), (0xd034, 1)][..],
+                &[(0x30, 0), (0x34, 0), (0xd034, 1)][..],
             ),
             (esc_id::NVAPI_GPU_TO_PRIMARY, 0x38, &[(0x34, 0x0100)][..]),
             (
                 esc_id::NVAPI_QUERY_CAPS_AD,
                 0x3c,
-                &[(0x34, 0x3200), (0x38, 1)][..],
+                &[(0x30, 0x0100), (0x34, 0x3200), (0x38, 1)][..],
             ),
             (esc_id::KMD_NVAPI_NOP_2D, 0x3c, &[][..]),
         ] {
@@ -6967,8 +6992,14 @@ mod tests {
                 .encode(&mut buf[..NVL_ESC_HEADER_BYTES])
                 .unwrap();
             match eid {
-                esc_id::NVAPI_GPU_TO_LOGICAL | esc_id::NVAPI_GPU_TO_PRIMARY => {
+                esc_id::NVAPI_GPU_TO_LOGICAL
+                | esc_id::NVAPI_GPU_TO_PRIMARY
+                | esc_id::NVAPI_QUERY_CAPS_AD => {
                     buf[0x30..0x34].copy_from_slice(&0x0100u32.to_le_bytes());
+                }
+                // Stock returns request `+0x30` zeroed.
+                esc_id::NVAPI_QUERY_TOPOLOGY_12 => {
+                    buf[0x30..0x34].copy_from_slice(&0x1234_5678u32.to_le_bytes());
                 }
                 esc_id::NVAPI_LOGICAL_TO_GPUS => {
                     buf[0x30..0x34].copy_from_slice(&0xaa00_0001u32.to_le_bytes());
@@ -6989,26 +7020,68 @@ mod tests {
             );
         }
 
-        // Wrong GPU/logical IDs are rejected on lookup escapes.
-        for eid in [
-            esc_id::NVAPI_GPU_TO_LOGICAL,
-            esc_id::NVAPI_LOGICAL_TO_GPUS,
-            esc_id::NVAPI_GPU_TO_PRIMARY,
+        // Unknown GPU ids / logical handles: stock keeps the escape successful and
+        // reports through the packet status (measured on an RTX 5090, 621.47).
+        for (eid, sz, bad, status, words) in [
+            (
+                esc_id::NVAPI_GPU_TO_LOGICAL,
+                0x38usize,
+                0xdead_beefu32,
+                0xffff_ffeeu32,
+                &[(0x34usize, 0u32)][..],
+            ),
+            (
+                esc_id::NVAPI_LOGICAL_TO_GPUS,
+                0x138,
+                0xdead_beef,
+                0xffff_ffeb,
+                &[(0x34, 0), (0x38, 0)][..],
+            ),
+            (
+                esc_id::NVAPI_GPU_TO_PRIMARY,
+                0x38,
+                0xdead_beef,
+                0xffff_ffee,
+                &[(0x34, 0xffff_ffff)][..],
+            ),
+            (
+                esc_id::NVAPI_QUERY_CAPS_AD,
+                0x3c,
+                0xdead_beef,
+                0xffff_ffee,
+                &[(0x34, 0), (0x38, 0)][..],
+            ),
+            (
+                esc_id::NVAPI_QUERY_CAPS_AD,
+                0x3c,
+                0,
+                0xffff_ffee,
+                &[(0x34, 0), (0x38, 0)][..],
+            ),
         ] {
-            let sz = if eid == esc_id::NVAPI_LOGICAL_TO_GPUS {
-                0x138
-            } else {
-                0x38
-            };
             let mut buf = vec![0u8; sz];
             mk_hdr(eid, sz)
                 .encode(&mut buf[..NVL_ESC_HEADER_BYTES])
                 .unwrap();
-            buf[0x30..0x34].copy_from_slice(&0xdead_beefu32.to_le_bytes());
+            buf[0x30..0x34].copy_from_slice(&bad.to_le_bytes());
+            assert_eq!(srv.dispatch_nvl_escape(Some(ga104), &mut buf), Ok(sz));
             assert_eq!(
-                srv.dispatch_nvl_escape(Some(ga104), &mut buf),
-                Err(NvStatus::INVALID_ARGUMENT)
+                u32::from_le_bytes(buf[0x2c..0x30].try_into().unwrap()),
+                status,
+                "{eid:#x} status"
             );
+            assert_eq!(
+                u32::from_le_bytes(buf[0x30..0x34].try_into().unwrap()),
+                bad,
+                "{eid:#x} request id kept"
+            );
+            for &(off, want) in words {
+                assert_eq!(
+                    u32::from_le_bytes(buf[off..off + 4].try_into().unwrap()),
+                    want,
+                    "{eid:#x}+{off:#x}"
+                );
+            }
         }
 
         // Other GB202 SKUs (e.g., RTX 5090 D, PCI ID 0x2b87) stay on the captured GB202 path.
