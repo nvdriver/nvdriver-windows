@@ -65,7 +65,7 @@ pub fn vram_segment_size(bar1_size: u64, regions: &[FbRegion]) -> u64 {
 /// - `[zcull_fb_base, zcull_fb_end)`: per-channel ZCull context images
 /// - `[main_fb_base, main_fb_end)`: per-channel GR `MAIN` context images (4 MiB aligned)
 /// - `[bar1_fb_base, bar1_fb_end)`: BAR1 page directory/table backing store
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct KmdFbWindows {
     pub wddm_local_bytes: u64,
     pub gr_fb_base: u64,
@@ -79,6 +79,19 @@ pub struct KmdFbWindows {
 }
 
 impl KmdFbWindows {
+    /// Zeroed sentinel indicating GSP-RM has not populated dynamic windows yet.
+    pub const EMPTY: Self = Self {
+        wddm_local_bytes: 0,
+        gr_fb_base: 0,
+        gr_fb_end: 0,
+        zcull_fb_base: 0,
+        zcull_fb_end: 0,
+        main_fb_base: 0,
+        main_fb_end: 0,
+        bar1_fb_base: 0,
+        bar1_fb_end: 0,
+    };
+
     /// Exact legacy GB202 32 GiB layout (`0x7_8000_0000..0x7_9c80_0000`).
     pub const LEGACY_GB202: Self = Self {
         wddm_local_bytes: LEGACY_VRAM_SEGMENT_CAP,

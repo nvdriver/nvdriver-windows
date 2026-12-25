@@ -158,7 +158,7 @@ pub(super) unsafe fn apply(
                 || table & 7 != 0
                 || table
                     .checked_add(end)
-                    .is_none_or(|end| end > segments::local_bytes(ctx.adapter.bar1.size)))
+                    .is_none_or(|end| end > ctx.local_segment_bytes()))
         {
             return Err(NtStatus::INVALID_PARAMETER);
         }

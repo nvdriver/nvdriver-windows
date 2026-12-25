@@ -3573,10 +3573,10 @@ struct SegmentDescription {
     aperture_pages: Option<u32>,
 }
 
-fn segment_description(
+fn segment_description_with_local(
     seg_index: u32,
     host: Option<crate::segments::HostAperture>,
-    bar1_size: u64,
+    local_bytes: u64,
     coherent_bytes: Option<u64>,
 ) -> Result<SegmentDescription, NvStatus> {
     use crate::segments;
@@ -3602,7 +3602,7 @@ fn segment_description(
             let flags = 0x0008_0800 | if host.is_some() { 0x2000 } else { 0 };
             (
                 flags,
-                segments::local_bytes(bar1_size),
+                local_bytes,
                 0,
                 host.map_or(0, |h| h.physical),
                 host.map(|h| h.pages),
@@ -3619,11 +3619,11 @@ fn segment_description(
     })
 }
 
-/// 621.01 V200 at 1419b5ea0 and V208 at 1419b5a10. The bank table
-/// pointer is caller-owned even when the bank count becomes zero.
-pub fn fill_legacy_segment(
+/// 621.01 V200 at 1419b5ea0 and V208 at 1419b5a10 with an explicit local VRAM
+/// segment size (derived from GSP-RM FB regions).
+pub fn fill_legacy_segment_with_local(
     seg_index: u32,
-    bar1_size: u64,
+    local_bytes: u64,
     coherent_bytes: Option<u64>,
     version3: bool,
     out: &mut [u8],
@@ -3637,7 +3637,7 @@ pub fn fill_legacy_segment(
         return Err(NvStatus::INVALID_ARGUMENT);
     }
     // The CPU host aperture exists only on the WDDM 2.x descriptor.
-    let d = segment_description(seg_index, None, bar1_size, coherent_bytes)?;
+    let d = segment_description_with_local(seg_index, None, local_bytes, coherent_bytes)?;
     out[base..base + 8].fill(0);
     out[base + 8..base + 16].copy_from_slice(&d.cpu.to_le_bytes());
     out[base + 16..base + 24].copy_from_slice(&d.size.to_le_bytes());
@@ -3652,13 +3652,30 @@ pub fn fill_legacy_segment(
     Ok(())
 }
 
-/// 621.01 1419b5bd0, WDDM 2.x descriptor export for the two
-/// ordinary ranges. The input index is zero-based. Keep reserved bits,
-/// fields belonging to inactive capabilities and stride padding intact.
-pub fn fill_segment_descriptor4(
+/// 621.01 V200 at 1419b5ea0 and V208 at 1419b5a10. The bank table
+/// pointer is caller-owned even when the bank count becomes zero.
+pub fn fill_legacy_segment(
+    seg_index: u32,
+    bar1_size: u64,
+    coherent_bytes: Option<u64>,
+    version3: bool,
+    out: &mut [u8],
+) -> Result<(), NvStatus> {
+    fill_legacy_segment_with_local(
+        seg_index,
+        crate::segments::local_bytes(bar1_size),
+        coherent_bytes,
+        version3,
+        out,
+    )
+}
+
+/// 621.01 1419b5bd0, WDDM 2.x descriptor export with an explicit local VRAM
+/// segment size (derived from GSP-RM FB regions).
+pub fn fill_segment_descriptor4_with_local(
     seg_index: u32,
     host: Option<crate::segments::HostAperture>,
-    bar1_size: u64,
+    local_bytes: u64,
     coherent_bytes: Option<u64>,
     out: &mut [u8],
 ) -> Result<(), NvStatus> {
@@ -3671,7 +3688,7 @@ pub fn fill_segment_descriptor4(
         limit,
         cpu,
         aperture_pages,
-    } = segment_description(seg_index, host, bar1_size, coherent_bytes)?;
+    } = segment_description_with_local(seg_index, host, local_bytes, coherent_bytes)?;
     // 1419b5c1a..5d52 owns bits 0..13, 16..20 on this interface.
     let saved = u32::from_le_bytes(out[0..4].try_into().unwrap());
     out[..4].copy_from_slice(&((saved & !0x001f_3fff) | flags).to_le_bytes());
@@ -3688,6 +3705,25 @@ pub fn fill_segment_descriptor4(
     // Absent an RM 2080133c result, both ranges have zero exclusions.
     out[0x38..0x3c].fill(0);
     Ok(())
+}
+
+/// 621.01 1419b5bd0, WDDM 2.x descriptor export for the two
+/// ordinary ranges. The input index is zero-based. Keep reserved bits,
+/// fields belonging to inactive capabilities and stride padding intact.
+pub fn fill_segment_descriptor4(
+    seg_index: u32,
+    host: Option<crate::segments::HostAperture>,
+    bar1_size: u64,
+    coherent_bytes: Option<u64>,
+    out: &mut [u8],
+) -> Result<(), NvStatus> {
+    fill_segment_descriptor4_with_local(
+        seg_index,
+        host,
+        crate::segments::local_bytes(bar1_size),
+        coherent_bytes,
+        out,
+    )
 }
 
 /// Stateless/top-level escape entry point for `DxgkDdiEscape` (dispatches both `NVDA` and `NVWN`).
@@ -5225,6 +5261,27 @@ mod tests {
         assert_eq!(node_raw[0x48], 1); // GpuMmuSupported
         fill_node_metadata(3, &mut node_raw).unwrap();
         assert_eq!(u32::from_le_bytes(node_raw[0..4].try_into().unwrap()), 0); // OTHER
+    }
+
+    #[test]
+    fn segment_descriptors_accept_dynamic_gsp_local_ceiling() {
+        let windows = crate::gpu::vram_layout::KmdFbWindows::compute(0x1_e800_0000, 8u64 << 30);
+        let mut desc4 = [0u8; 0x58];
+        fill_segment_descriptor4_with_local(1, None, windows.wddm_local_bytes, None, &mut desc4)
+            .unwrap();
+        assert_eq!(
+            u64::from_le_bytes(desc4[0x10..0x18].try_into().unwrap()),
+            windows.wddm_local_bytes
+        );
+        assert!(windows.wddm_local_bytes < (8u64 << 30));
+
+        let mut legacy = [0u8; 0x48];
+        fill_legacy_segment_with_local(1, windows.wddm_local_bytes, None, true, &mut legacy)
+            .unwrap();
+        assert_eq!(
+            u64::from_le_bytes(legacy[0x18..0x20].try_into().unwrap()),
+            windows.wddm_local_bytes
+        );
     }
 
     #[test]

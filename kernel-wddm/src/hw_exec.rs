@@ -92,48 +92,26 @@ const KMD_UMD_PROVIDER_BYTES: usize = 0x1_0000;
 /// like `MAIN` and `PATCH`, so `Span` gives them the context encoding.
 const KMD_ZCULL_VA_BASE: u64 = 0x0000_00ff_f920_0000;
 const KMD_ZCULL_VA_END: u64 = KMD_VA_BASE;
-/// GR global buffers in local video memory (IDs 3..7).
-const KMD_GR_FB_BASE: u64 = 0x0000_0007_8000_0000;
-const KMD_GR_FB_END: u64 = 0x0000_0007_8400_0000;
-/// Local video memory behind the ZCull images, directly above the GR
-/// global reserve and outside the 30 GiB VidMm local segment. 621.47
-/// builds the image's allocation record with segment selectors 1/1/1
-/// (141923f39 record `+24h`, copied to private `+72h/+76h/+7Ah` at
-/// 419249b5), which is the local segment. The window is used only while
-/// it lies below the framebuffer length the firmware reports.
-const KMD_ZCULL_FB_BASE: u64 = 0x0000_0007_8400_0000;
-const KMD_ZCULL_FB_END: u64 = 0x0000_0007_8c00_0000;
 const _: () = assert!(
-    KMD_ZCULL_FB_BASE >= KMD_GR_FB_END
-        && KMD_ZCULL_FB_BASE >= nv_win_core::segments::local_bytes(u64::MAX)
+    nv_win_core::gpu::vram_layout::KmdFbWindows::LEGACY_GB202.zcull_fb_base
+        >= nv_win_core::gpu::vram_layout::KmdFbWindows::LEGACY_GB202.gr_fb_end
+        && nv_win_core::gpu::vram_layout::KmdFbWindows::LEGACY_GB202.zcull_fb_base
+            >= nv_win_core::segments::local_bytes(u64::MAX)
 );
 const _: () = assert!(
     KMD_ZCULL_VA_BASE >= KMD_UMD_PROVIDER_VA_BASE + KMD_UMD_PROVIDER_BYTES as u64
         && KMD_ZCULL_VA_BASE & 0x1f_ffff == 0
         && KMD_ZCULL_VA_END > KMD_ZCULL_VA_BASE
 );
-/// Local video memory behind the per-context `MAIN` images, directly above
-/// the ZCull window: one slot of the per-channel address stride for each
-/// channel index. 621.47 141923bb0 builds the `MAIN` record as it builds
-/// the ZCull record, with segment selectors 1/1/1 (record `+24h = 1`), so
-/// stock keeps this image in the local video-memory segment. The window is
-/// used only while it lies below the framebuffer length the firmware
-/// reports and inside BAR1.
-const KMD_MAIN_FB_BASE: u64 = 0x0000_0007_8c00_0000;
-/// Two 64 KiB pages the BAR1 self-test may overwrite at start, before
-/// any channel exists: the first `MAIN` slot, which is zeroed again when
-/// a channel takes it.
-pub const BAR1_PROBE_FB: u64 = KMD_MAIN_FB_BASE;
-const KMD_MAIN_FB_END: u64 = KMD_MAIN_FB_BASE + MAX_FB_SLOTS as u64 * KMD_CH_GR_STRIDE;
 const _: () = assert!(
-    KMD_MAIN_FB_BASE >= KMD_ZCULL_FB_END
-        && KMD_MAIN_FB_BASE & (KMD_CH_GR_STRIDE - 1) == 0
-        && KMD_MAIN_FB_END == 0x0000_0007_9c00_0000
+    nv_win_core::gpu::vram_layout::KmdFbWindows::LEGACY_GB202.main_fb_base
+        >= nv_win_core::gpu::vram_layout::KmdFbWindows::LEGACY_GB202.zcull_fb_end
+        && nv_win_core::gpu::vram_layout::KmdFbWindows::LEGACY_GB202.main_fb_base
+            & (KMD_CH_GR_STRIDE - 1)
+            == 0
+        && nv_win_core::gpu::vram_layout::KmdFbWindows::LEGACY_GB202.main_fb_end
+            == 0x0000_0007_9c00_0000
 );
-/// Local video memory behind the BAR1 directories and tables, directly
-/// above the `MAIN` window (`bar1::Bar1`): 4.4 MiB for a 32 GiB BAR1.
-pub const KMD_BAR1_FB_BASE: u64 = KMD_MAIN_FB_END;
-pub const KMD_BAR1_FB_END: u64 = KMD_BAR1_FB_BASE + 0x0080_0000;
 // These helpers take a checked channel index. Use the allocation
 // geometry again when publishing the channel's tracking address.
 fn primary_gp_base(slot: usize) -> u64 {
@@ -763,6 +741,10 @@ pub struct HwExecManager {
     /// not bound, video memory is reached at its own offset, as builds
     /// up to 20.0.16.2520 did.
     pub fb_cpu: (u64, u64),
+    /// Dynamic KMD local VRAM windows (GR globals, ZCull, MAIN, BAR1 tables)
+    /// derived from GSP-RM's FB region table so 8–32 GiB GPUs keep hot GR
+    /// buffers in local VRAM strictly below WPR2/FRTS reserved regions.
+    pub fb_windows: nv_win_core::gpu::vram_layout::KmdFbWindows,
     /// Bitmask of channels with a live `sem_cpu_va` so `scan_channel_fences`
     /// only touches active channel cache lines instead of streaming every slot.
     pub active_channel_mask: [AtomicU64; CHANNEL_MASK_WORDS],
@@ -1012,6 +994,7 @@ impl HwExecManager {
         unsafe {
             ptr::write_bytes(p, 0, 1);
             (*p).next_rm_handle = 0x7700_0001;
+            (*p).fb_windows = nv_win_core::gpu::vram_layout::KmdFbWindows::LEGACY_GB202;
             (*p).indices.initialize();
         }
         p
@@ -1328,9 +1311,14 @@ impl HwExecManager {
         );
         // Place hot GPU-only global GR rendering buffers (indices 0..5 = IDs 3..7:
         // BUNDLE_CB, PAGEPOOL, ATTRIBUTE_CB, RTV_CB, GFXP_POOL) in dedicated local
-        // GDDR7 VRAM above the 30 GiB VidMm ceiling (0x7_8000_0000..0x7_8400_0000).
-        let mut vram_cursor: u64 = KMD_GR_FB_BASE;
-        let vram_end: u64 = KMD_GR_FB_END;
+        // VRAM within the dynamic KMD window strictly above the VidMm local segment
+        // and below GSP-RM's WPR2/FRTS reserves.
+        let mut vram_cursor: u64 = self.fb_windows.gr_fb_base;
+        let vram_end: u64 = if gsp.static_info.fb_length != 0 {
+            self.fb_windows.gr_fb_end.min(gsp.static_info.fb_length)
+        } else {
+            self.fb_windows.gr_fb_end
+        };
         let specs = self.gr_global.specs;
         for (i, spec) in specs.iter().enumerate() {
             if spec.size == 0 {
@@ -1498,9 +1486,9 @@ impl HwExecManager {
         {
             return None;
         }
-        let pa = KMD_MAIN_FB_BASE + ch_idx as u64 * KMD_CH_GR_STRIDE;
+        let pa = self.fb_windows.main_fb_base + ch_idx as u64 * KMD_CH_GR_STRIDE;
         let end = pa.checked_add(len as u64)?;
-        if end > KMD_MAIN_FB_END.min(gsp.static_info.fb_length) {
+        if end > self.fb_windows.main_fb_end.min(gsp.static_info.fb_length) {
             return None;
         }
         unsafe { self.zero_fb(bar0, pa, len) }.then_some(pa)
@@ -1671,9 +1659,9 @@ impl HwExecManager {
     ///
     /// The image is zeroed local video memory at a fixed per-channel
     /// address, as the stock record's segment selectors ask
-    /// (`KMD_ZCULL_FB_BASE`). A system-memory image measured 8% slower in
-    /// Steel Nomad than no bind at all. Every failure leaves the channel
-    /// usable with ZCull unbound.
+    /// (`self.fb_windows.zcull_fb_base`). A system-memory image measured 8%
+    /// slower in Steel Nomad than no bind at all. Every failure leaves the
+    /// channel usable with ZCull unbound.
     #[inline(never)]
     unsafe fn bind_gr_zcull(
         &mut self,
@@ -1698,7 +1686,7 @@ impl HwExecManager {
         };
         let (va, pa) = {
             use nv_win_core::wddm_state::zcull_slot;
-            let fb_end = KMD_ZCULL_FB_END.min(gsp.static_info.fb_length);
+            let fb_end = self.fb_windows.zcull_fb_end.min(gsp.static_info.fb_length);
             // The address follows the channel's slot in its address space,
             // the video memory its video-memory slot.
             let ch = &self.channels[ch_idx];
@@ -1707,7 +1695,7 @@ impl HwExecManager {
             };
             match (
                 zcull_slot(KMD_ZCULL_VA_BASE, KMD_ZCULL_VA_END, spec, ch.va_slot),
-                zcull_slot(KMD_ZCULL_FB_BASE, fb_end, spec, fb),
+                zcull_slot(self.fb_windows.zcull_fb_base, fb_end, spec, fb),
             ) {
                 (Some(va), Some(pa)) => (va, pa),
                 _ => return fail(1),

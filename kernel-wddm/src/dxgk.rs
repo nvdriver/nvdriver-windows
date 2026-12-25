@@ -152,9 +152,12 @@ use nv_win_core::gpu::MmioAccess;
 use nv_win_core::mmu::process::{Reservation, ReservationPolicy};
 use nv_win_core::mmu::{update::Entry as DxgkPte, Aperture};
 use nv_win_core::paging;
+#[cfg(test)]
+use nv_win_core::rmapi::fill_segment_descriptor4;
 use nv_win_core::rmapi::{
     dispatch_escape, fill_driver_caps_for_model, fill_gpu_mmu_caps, fill_node_metadata,
-    fill_page_table_level_desc, fill_query_segment4_header, fill_segment_descriptor4, RmServer,
+    fill_page_table_level_desc, fill_query_segment4_header, fill_segment_descriptor4_with_local,
+    RmServer,
 };
 use nv_win_core::scheduler::{self, Observation, Preemption};
 use nv_win_core::segments;
@@ -521,6 +524,23 @@ pub struct WddmAdapterContext {
     /// start at PASSIVE_LEVEL. State 0 is not read, 1 valid, 2 refused.
     memsys_state: AtomicU32,
     memsys: [u8; 0x28],
+    /// Dynamic KMD local VRAM layout derived from GSP-RM's FB region table.
+    /// Zeroed (`EMPTY`) until GSP-RM finishes startup; `local_segment_bytes`
+    /// falls back to `segments::local_bytes(adapter.bar1.size)` when empty.
+    pub fb_windows: nv_win_core::gpu::vram_layout::KmdFbWindows,
+}
+
+impl WddmAdapterContext {
+    /// Effective VidMm Segment 2 (`LOCAL`) byte limit: uses the GSP-RM
+    /// region-bounded ceiling once populated, otherwise the legacy BAR1 cap.
+    #[inline]
+    pub(crate) fn local_segment_bytes(&self) -> u64 {
+        if self.fb_windows.wddm_local_bytes != 0 {
+            self.fb_windows.wddm_local_bytes
+        } else {
+            segments::local_bytes(self.adapter.bar1.size)
+        }
+    }
 }
 
 /// NonPagedPool wrapper handed back to `dxgkrnl` as `hDevice` from `DxgkDdiCreateDevice`.
@@ -2842,6 +2862,18 @@ unsafe fn start_runtime(
         if gsp.ready && gsp.static_info.fb_length != 0 {
             ctx.rm_server.set_vram_total(gsp.static_info.fb_length);
         }
+        let fb_windows = gsp.fb_windows(ctx.bar1_size);
+        ctx.fb_windows = fb_windows;
+        if let Some(hw) = unsafe { ctx.hw_exec.as_mut() } {
+            hw.fb_windows = fb_windows;
+        }
+        klog::record(
+            b"FbLayout",
+            fb_windows.wddm_local_bytes,
+            fb_windows.gr_fb_base,
+            fb_windows.main_fb_base,
+            fb_windows.bar1_fb_base,
+        );
         // PASSIVE_LEVEL, after the internal subdevice has been negotiated
         // and before publishing this adapter to the admin interface.
         if gsp.ready && identity.gsp_abi == nv_win_core::gpu::gsp_rpc::GspAbiVersion::R620 {
@@ -2876,14 +2908,14 @@ unsafe fn start_runtime(
             // The BAR1 bind registers are derived for GB202 only
             // (621.47 140a384e0). A failed bind leaves the local
             // segment without CPU access.
-            let scratch = crate::hw_exec::BAR1_PROBE_FB;
-            let tables = crate::hw_exec::KMD_BAR1_FB_BASE;
+            let scratch = ctx.fb_windows.main_fb_base;
+            let tables = ctx.fb_windows.bar1_fb_base;
             // The tables are installed on every start. `Trial\Bar1` = 0
             // leaves BAR1 as the firmware left it, for diagnosis.
             let bind = unsafe { driver_settings::trial_dword("Bar1") } != Some(0);
             let (pa, size) = (ctx.bar1_pa, ctx.bar1_size);
             let fits = crate::bar1::Bar1::table_bytes(tables, size).is_some_and(|bytes| {
-                tables + bytes <= crate::hw_exec::KMD_BAR1_FB_END.min(gsp.static_info.fb_length)
+                tables + bytes <= ctx.fb_windows.bar1_fb_end.min(gsp.static_info.fb_length)
             });
             if bind
                 && identity.boot_id.chip_id == 0x1b2
@@ -3060,6 +3092,7 @@ unsafe fn stop_runtime(ctx_ptr: *mut WddmAdapterContext) -> NtStatusRaw {
     }
     ctx.rm_server.recovery.clear();
     ctx.rm_server.engines = nv_win_core::rmapi::engines::EngineInventory::EMPTY;
+    ctx.fb_windows = nv_win_core::gpu::vram_layout::KmdFbWindows::EMPTY;
     ctx.adapter.stop();
     unsafe { release_device_info(ctx) };
     ctx.rm_server.unregister_gpu();
@@ -3595,7 +3628,9 @@ unsafe extern "system" fn dxgk_ddi_unload() {
 /// writable elements at the requested stride. The two legacy layouts
 /// have no stride member. 621.01 1419523b0, 1419524a8, 141955a00.
 unsafe fn query_segments(ctx: &WddmAdapterContext, q: &mut DxgkArgQueryAdapterInfo) -> NtStatusRaw {
-    use nv_win_core::rmapi::{coherent_aperture_bytes, fill_legacy_segment, fill_segment_header};
+    use nv_win_core::rmapi::{
+        coherent_aperture_bytes, fill_legacy_segment_with_local, fill_segment_header,
+    };
     let modern = q.r#type == 11;
     let header_size = if modern { 0x28 } else { 0x20 };
     if q.output_data.is_null()
@@ -3625,7 +3660,7 @@ unsafe fn query_segments(ctx: &WddmAdapterContext, q: &mut DxgkArgQueryAdapterIn
         }
         let aperture =
             coherent_aperture_bytes(ctx.adapter.identity, ctx.rm_server.system_memory_bytes);
-        let bar = ctx.adapter.bar1;
+        let local = ctx.local_segment_bytes();
         // 621.47 1419c0da0: the local segment is not `CpuVisible`; the CPU
         // reaches it through the host aperture, a range of BAR1 that
         // `DxgkDdiMapCpuHostAperture` fills. Without a bound BAR1 the
@@ -3634,9 +3669,9 @@ unsafe fn query_segments(ctx: &WddmAdapterContext, q: &mut DxgkArgQueryAdapterIn
         for i in 0..segments::COUNT {
             let d = unsafe { core::slice::from_raw_parts_mut(ptr.add(i as usize * stride), len) };
             let result = if modern {
-                fill_segment_descriptor4(i, host, bar.size, aperture, d)
+                fill_segment_descriptor4_with_local(i, host, local, aperture, d)
             } else {
-                fill_legacy_segment(i, bar.size, aperture, q.r#type == 5, d)
+                fill_legacy_segment_with_local(i, local, aperture, q.r#type == 5, d)
             };
             if let Err(status) = result {
                 return NtStatus::from_nv_status(status).raw();
@@ -4546,7 +4581,7 @@ unsafe fn create_allocation_record(
     );
     if !placement.fits(
         input.size,
-        segments::local_bytes(ctx.adapter.bar1.size),
+        ctx.local_segment_bytes(),
         segments::aperture_bytes(aperture),
     ) {
         return Err(NtStatus::NO_MEMORY);
@@ -5553,7 +5588,12 @@ unsafe extern "system" fn dxgk_ddi_map_cpu_host_aperture(
     // SAFETY: Dxgkrnl keeps the context alive across the call.
     let bar1 = unsafe { &mut *(&raw mut (*ctx).bar1) };
     let mut bar0 = unsafe { crate::pci::RawBar0::of(&raw const (*ctx).bar0_map) };
-    let limit = segments::local_bytes(unsafe { (&raw const (*ctx).adapter.bar1.size).read() });
+    let fb_local = unsafe { (&raw const (*ctx).fb_windows.wddm_local_bytes).read() };
+    let limit = if fb_local != 0 {
+        fb_local
+    } else {
+        segments::local_bytes(unsafe { (&raw const (*ctx).adapter.bar1.size).read() })
+    };
     let mut bytes = 0u64;
     let mut ok = true;
     for run in map_runs(aperture, segment) {

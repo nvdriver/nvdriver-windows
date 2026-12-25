@@ -301,6 +301,39 @@ impl GspRuntimeSession {
         }
     }
 
+    /// Computes dynamic KMD FB windows and WDDM local segment ceiling from
+    /// GSP-RM's decoded FB region table (`R620StaticConfig`), avoiding WPR2/FRTS
+    /// reserved heaps and hardcoded 30 GiB addresses on 8–24 GiB GPUs.
+    #[inline(never)]
+    pub(crate) fn fb_windows(&self, bar1_size: u64) -> nv_win_core::gpu::vram_layout::KmdFbWindows {
+        use nv_win_core::gpu::gsp_rpc::{FbRegion, MAX_FB_REGIONS};
+        use nv_win_core::gpu::vram_layout::{contiguous_unreserved_end, KmdFbWindows};
+
+        let mut regions = [FbRegion::default(); MAX_FB_REGIONS];
+        let count = if self.ready && self.phase == BootPhase::Ready {
+            self.config.fb_regions(&mut regions)
+        } else {
+            0
+        };
+        let usable = if count > 0 {
+            contiguous_unreserved_end(&regions[..count])
+        } else if self.static_info.fb_length >= (1 << 30) && self.static_info.fb_length < (30 << 30)
+        {
+            // No explicit region table decoded, but total FB is below 30 GiB:
+            // reserve a conservative 512 MiB top margin for WPR2/GSP heaps.
+            self.static_info.fb_length.saturating_sub(512 << 20)
+        } else {
+            0
+        };
+        if usable >= (1 << 30) {
+            KmdFbWindows::compute(usable, bar1_size)
+        } else {
+            let mut legacy = KmdFbWindows::LEGACY_GB202;
+            legacy.wddm_local_bytes = nv_win_core::segments::local_bytes(bar1_size);
+            legacy
+        }
+    }
+
     /// Allocates and zero-initializes a `GspRuntimeSession` in NonPagedPool.
     #[inline(never)]
     pub unsafe fn alloc_uninit() -> *mut Self {
