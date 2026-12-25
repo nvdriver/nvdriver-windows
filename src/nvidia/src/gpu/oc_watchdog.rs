@@ -358,6 +358,11 @@ impl Watchdog {
                         return self.begin_stop(reason);
                     }
                 }
+                // Readings can stop at any time, not only at the comparison:
+                // a backed-off load without a temperature is taken off.
+                if self.rising_checked && temp.is_none() {
+                    return self.begin_stop(Reason::SensorLost);
+                }
                 if self.rising_checked && temp.is_some_and(|mc| mc < self.limits.back_off_mc) {
                     self.watch(input.armed);
                 }
@@ -678,6 +683,35 @@ mod tests {
         assert_eq!(w.tick(&missing(3000)), Action::None);
         assert_eq!(w.tick(&missing(3100)), Action::BlockSubmissions);
         assert_eq!(w.reason(), Reason::SensorLost);
+    }
+
+    #[test]
+    fn readings_lost_after_the_comparison_stop_the_load() {
+        // Backed off at 84 C, steady at the comparison: stays backed off.
+        let mut w = backed_off(100, 84);
+        assert_eq!(w.tick(&at(2100, 84)), Action::None);
+        assert_eq!(w.state(), State::BackedOff);
+        // The readings disappear. Under 500 ms the last one still counts.
+        assert_eq!(w.tick(&missing(2200)), Action::None);
+        assert_eq!(w.tick(&missing(2699)), Action::None);
+        assert_eq!(w.state(), State::BackedOff);
+        // Lost: a backed-off load without a temperature is taken off.
+        assert_eq!(w.tick(&missing(2700)), Action::BlockSubmissions);
+        assert_eq!(
+            (w.state(), w.reason()),
+            (State::Blocking, Reason::SensorLost)
+        );
+        assert_eq!(w.stops(), 1);
+    }
+
+    #[test]
+    fn a_short_gap_in_the_readings_after_the_comparison_is_not_a_loss() {
+        let mut w = backed_off(100, 84);
+        assert_eq!(w.tick(&at(2100, 84)), Action::None);
+        assert_eq!(w.tick(&missing(2200)), Action::None);
+        assert_eq!(w.tick(&missing(2600)), Action::None);
+        assert_eq!(w.tick(&at(2650, 80)), Action::None);
+        assert_eq!(w.state(), State::Watching);
     }
 
     #[test]

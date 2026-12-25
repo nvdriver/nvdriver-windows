@@ -8718,6 +8718,37 @@ unsafe fn recover_hung_channels(
     tracking: &mut [scheduler::Tracking; GP_LANES],
     paging_batches: &paging::Batches<256>,
 ) -> bool {
+    unsafe {
+        recover_hung_channels_until(
+            hw_exec,
+            gsp_session,
+            bar0_map,
+            state_lock,
+            tracking,
+            paging_batches,
+            None,
+        )
+    }
+}
+
+/// [`recover_hung_channels`] under a deadline in microseconds of unbiased
+/// interrupt time. The deadline is checked before each channel: once it
+/// has passed, the channels not yet reached keep their work and the
+/// result is false (klog `TdrDeadl`: channels left). One channel's own
+/// teardown is not interrupted.
+///
+/// # Safety
+/// As [`recover_hung_channels`].
+#[inline(never)]
+unsafe fn recover_hung_channels_until(
+    hw_exec: *mut HwExecManager,
+    gsp_session: *mut GspRuntimeSession,
+    bar0_map: &mut MappedBar0,
+    state_lock: &SpinLock,
+    tracking: &mut [scheduler::Tracking; GP_LANES],
+    paging_batches: &paging::Batches<256>,
+    deadline_us: Option<u64>,
+) -> bool {
     // One bit per channel slot: the table does not fit the kernel stack as
     // a list of handles. A context has one channel, so no two bits name
     // the same context.
@@ -8755,7 +8786,14 @@ unsafe fn recover_hung_channels(
         retained_directories(paging_batches, &tracking[..])
     };
     let mut all_released = true;
+    let mut done = 0usize;
     for i in (0..crate::hw_exec::MAX_HW_CHANNELS).filter(|i| hung[i / 64] >> (i % 64) & 1 != 0) {
+        if deadline_passed(deadline_us, unsafe { KeQueryUnbiasedInterruptTime() / 10 }) {
+            klog::record(b"TdrDeadl", (n - done) as u64, done as u64, 0, 0);
+            all_released = false;
+            break;
+        }
+        done += 1;
         // The slot keeps its context until the release below succeeds.
         let h = unsafe { (*hw_exec).channels[i].context_handle };
         let gsp = unsafe { &mut *gsp_session };
@@ -8770,6 +8808,11 @@ unsafe fn recover_hung_channels(
     let still = pending_channel_dma(unsafe { hw_exec.as_ref() }, None);
     klog::record(b"TdrPost", u64::from(still), u64::from(all_released), 0, 0);
     all_released && !still
+}
+
+/// True when `deadline_us` is set and `now_us` has reached it.
+pub(crate) fn deadline_passed(deadline_us: Option<u64>, now_us: u64) -> bool {
+    deadline_us.is_some_and(|end| now_us >= end)
 }
 
 /// True while a channel of `context` is still allocated. A failed GSP-RM

@@ -25,16 +25,18 @@
 //! The firmware's thermal shutdown is never read, written or disabled by this file.
 
 use super::{
-    klog, recover_hung_channels, GspLockGuard, GspRuntimeSession, HwExecManager, MappedBar0,
+    deadline_passed, klog, recover_hung_channels_until, GspLockGuard, GspRuntimeSession, HwExecManager, MappedBar0,
     WddmAdapterContext, NVWIN_POOL_TAG,
 };
 use crate::gsp_session::{ThermalSample, ThermalSource};
 use crate::nt::{
-    ExAllocatePool2, ExFreePoolWithTag, KeStallExecutionProcessor, POOL_FLAG_NON_PAGED,
+    ExAllocatePool2, ExFreePoolWithTag, KeQueryUnbiasedInterruptTime, KeStallExecutionProcessor,
+    POOL_FLAG_NON_PAGED,
 };
 use core::sync::atomic::{AtomicU32, Ordering};
 use nv_win_core::gpu::oc_watchdog::{
     restore_defaults, Action, Control, Input, Limits, Restored, StepResult, Watchdog, PERIOD_MS,
+    STEP_BOUND_MS,
 };
 
 /// `Trial\OcForce`, honoured only with the test bit: what the hardware test makes fail.
@@ -516,18 +518,35 @@ fn work_pending(hw: Option<&HwExecManager>) -> (bool, bool) {
 /// Stop load step 2. `Done` when no client channel owns work afterwards. `Pending` when a
 /// lock was busy or the paging channel had work in flight (the routine below refuses then),
 /// so that the watchdog asks again inside the step's bound. `Failed` when GSP-RM did not
-/// release a channel.
+/// release a channel, or when the step's deadline passed with work still owned.
+///
+/// One deadline of [`STEP_BOUND_MS`] from entry covers the wait for the dispatch mutex,
+/// the GSP owner and the channel shutdown: the mutex wait is timed, and the shutdown
+/// checks the deadline before each channel. A single channel's teardown is not
+/// interrupted, so the overrun is at most one channel's firmware waits.
 ///
 /// klog `OcStopCh`: 0 nothing owned work, 1 channels released, 2 not all released, 3 paging
-/// work in flight; and the records of the routine it shares with the timeout reset
-/// (`TdrHung`, `TdrRebld`, `TdrPost`).
+/// work in flight, 4 deadline passed before the shutdown began; and the records of the
+/// routine it shares with the timeout reset (`TdrHung`, `TdrRebld`, `TdrPost`, `TdrDeadl`).
 ///
 /// # Safety
 /// PASSIVE_LEVEL on the completion thread, holding no lock.
 #[inline(never)]
 unsafe fn stop_channels(ctx: &mut WddmAdapterContext) -> StepResult {
+    let deadline_us = unsafe { KeQueryUnbiasedInterruptTime() / 10 } + STEP_BOUND_MS * 1000;
+    unsafe { stop_channels_until(ctx, deadline_us) }
+}
+
+/// [`stop_channels`] with its deadline in microseconds of unbiased interrupt time.
+///
+/// # Safety
+/// As [`stop_channels`].
+#[inline(never)]
+unsafe fn stop_channels_until(ctx: &mut WddmAdapterContext, deadline_us: u64) -> StepResult {
+    let now_us = unsafe { KeQueryUnbiasedInterruptTime() / 10 };
+    let left_ms = deadline_us.saturating_sub(now_us) / 1000;
     // The order of the timeout reset: dispatch mutex, then the GSP owner.
-    let Some(_dispatch) = (unsafe { ctx.dispatch_mutex.acquire() }) else {
+    let Some(_dispatch) = (unsafe { ctx.dispatch_mutex.acquire_within(left_ms as u32) }) else {
         return StepResult::Pending;
     };
     let Some(_owner) = GspLockGuard::try_acquire(&ctx.gsp_lock) else {
@@ -543,16 +562,24 @@ unsafe fn stop_channels(ctx: &mut WddmAdapterContext) -> StepResult {
         klog::record(b"OcStopCh", 3, 0, 0, 0);
         return StepResult::Pending;
     }
+    if deadline_passed(Some(deadline_us), unsafe {
+        KeQueryUnbiasedInterruptTime() / 10
+    }) {
+        // The locks took the whole step: nothing was stopped, the next step is due.
+        klog::record(b"OcStopCh", 4, 0, 0, 0);
+        return StepResult::Failed;
+    }
     // SAFETY: PASSIVE_LEVEL with the dispatch mutex and the GSP owner held, as the
     // routine requires; this thread is the completion scan, so no scan runs beside it.
     let released = unsafe {
-        recover_hung_channels(
+        recover_hung_channels_until(
             ctx.hw_exec,
             ctx.gsp_session,
             &mut ctx.bar0_map,
             &ctx.state_lock,
             &mut ctx.tracking,
             &ctx.paging_batches,
+            Some(deadline_us),
         )
     };
     klog::record(b"OcStopCh", if released { 1 } else { 2 }, 0, 0, 0);

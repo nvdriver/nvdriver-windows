@@ -201,3 +201,55 @@ fn forced_fault_backs_off_once_per_excursion() {
 fn nothing_owns_work_without_a_channel_manager() {
     assert_eq!(work_pending(None), (false, false));
 }
+
+#[test]
+fn a_deadline_is_passed_at_its_time_and_never_without_one() {
+    assert!(!deadline_passed(None, u64::MAX));
+    assert!(!deadline_passed(Some(1000), 999));
+    assert!(deadline_passed(Some(1000), 1000));
+}
+
+#[test]
+fn stop_channels_does_not_wait_for_a_held_dispatch_mutex() {
+    with_adapter(|ctx| {
+        // SAFETY: the mutex is resident in the fixture for the whole closure.
+        let held = unsafe {
+            crate::sync::DispatchMutex::acquire_resident(&raw const ctx.dispatch_mutex)
+        };
+        assert!(held.is_some());
+        // The timed wait gives up: the watchdog asks again inside the step's bound.
+        assert_eq!(unsafe { stop_channels(ctx) }, StepResult::Pending);
+        drop(held);
+        assert_eq!(unsafe { stop_channels(ctx) }, StepResult::Done);
+    });
+}
+
+#[test]
+fn stop_channels_past_its_deadline_fails_the_step_and_touches_no_channel() {
+    use crate::dxgk::HwExecManager;
+    use core::sync::atomic::Ordering;
+    with_adapter(|ctx| {
+        ctx.hw_exec = unsafe { HwExecManager::alloc_uninit() };
+        assert!(!ctx.hw_exec.is_null());
+        let ch = unsafe { &mut (*ctx.hw_exec).channels[0] };
+        ch.in_use = true;
+        ch.context_handle = 0xc000_0002;
+        ch.node_ordinal = 0;
+        ch.submitted_fence.store(7, Ordering::Release);
+        ch.notified_fence.store(6, Ordering::Release);
+        // A deadline that is already over when the locks are held.
+        assert_eq!(unsafe { stop_channels_until(ctx, 0) }, StepResult::Failed);
+        let ch = unsafe { &(*ctx.hw_exec).channels[0] };
+        assert!(ch.in_use);
+        assert_eq!(
+            (
+                ch.submitted_fence.load(Ordering::Acquire),
+                ch.notified_fence.load(Ordering::Acquire)
+            ),
+            (Some(7), Some(6))
+        );
+        // Both locks were given back.
+        assert!(unsafe { ctx.dispatch_mutex.acquire() }.is_some());
+        assert!(crate::dxgk::GspLockGuard::try_acquire(&ctx.gsp_lock).is_some());
+    });
+}
