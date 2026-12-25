@@ -228,6 +228,7 @@ impl HwChannel {
         }
         self.in_use = false;
         self.ready = false;
+        self.orphan = false;
         self.context_handle = 0;
     }
 

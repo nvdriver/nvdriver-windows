@@ -4,6 +4,14 @@ Running engineering log for `nvdriver-windows` (latest status at the top). Updat
 
 ---
 
+
+## 2026-12-25: shared group lifetime reworked after the 5090 gate (trial build 20.0.16.2599, not yet run)
+
+- MEASURED on 2595 (VFIO guest, RTX 5090): direct context destroyed while the compute queue of the same device had work pending: 20 of 20 rounds failed (compute fence never completes, node 4 hung, reset timeout, device removed; two bugchecks 0x116). Main's layout: 20 of 20 pass. Cause READ: the host's destruction took the joined compute channel down and withdrew its records.
+- Change `[V]`: a group lives as long as any channel in it. `HwExecManager::destroy_slot`: while channels of other contexts are in a channel's group, its slot stays as the group's holder (`orphan`, no context, klog `HwOrphan`) and nothing of it is stopped or freed in RM; it is released by the ordinary sequence when the last member is (`HwOrphanEnd`). DestroyContext withdraws only its own context's records. Timeout recovery and teardown release members first (`with_guests`). A holder takes no new member (`may_host`): a new direct context gets a group of its own.
+- Not verified until the hardware run: the firmware side of an idle direct channel staying in the group (expected harmless: nothing changes in RM at that moment); the release sequence of the holder after its last member; direct work still queued at DestroyContext is no longer stopped at once when a compute context survives.
+- Gate to repeat on 2599: `pr198/ctxorder.py` order mode 20 rounds (must be 20 of 20), kill mode, 1,000 queue rounds, forced hangs on nodes 3 and 0, the paired benchmark. The nowait mode bugchecks main's layout too (#277) and is not a criterion for this change.
+
 ## 2026-12-24 · 736 · 2562 measured, restart trials, rebase onto #184 (trial build 20.0.16.2563 measured against 2562)
 
 Issues #153, #196. Branch `perf/hw-queues`, rebased onto `origin/main` `eab3c93` (#184; no conflicts). 2562 = `a15c839` before the rebase (`C:\Temp\pkg_2562`, signed `.sys` SHA-256 `37C1BFDE...`). Disposable VFIO Windows VM.

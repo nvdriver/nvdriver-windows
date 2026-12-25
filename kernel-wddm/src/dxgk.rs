@@ -6286,13 +6286,10 @@ unsafe extern "system" fn dxgk_ddi_destroy_context(h_context: Pvoid) -> NtStatus
                             &mut ctx.paging_batches.progress,
                             &ctx.paging_events,
                         );
+                        // Only this context's: the contexts whose channel
+                        // joined its group keep their channel and complete
+                        // (`destroy_slot`).
                         records.withdraw(w.handle);
-                        // The channels that joined this context's group
-                        // go down with it (`destroy_channel`): what they
-                        // still have outstanding can no longer be observed.
-                        for guest in hw.guest_contexts(w.handle) {
-                            records.withdraw(guest);
-                        }
                     }
                 }
                 retained_directories(&ctx.paging_batches, &ctx.tracking)
@@ -8703,13 +8700,16 @@ unsafe fn recover_hung_channels(
     };
     let mut all_released = true;
     for i in (0..crate::hw_exec::MAX_HW_CHANNELS).filter(|i| hung[i / 64] >> (i % 64) & 1 != 0) {
-        // The slot keeps its context until the release below succeeds.
+        // Every record is dropped above, so the channels that joined this
+        // channel's group go with it and no slot is left holding a group
+        // unless a release fails. A slot released as such a channel by an
+        // earlier pass is no longer in use.
         let h = unsafe { (*hw_exec).channels[i].context_handle };
         let gsp = unsafe { &mut *gsp_session };
-        unsafe { (*hw_exec).destroy_channel(Some(gsp), bar0_map, retained, h) };
-        // destroy_channel clears the channel's fences before it asks GSP-RM
-        // to free it, so only a released channel proves the work stopped.
-        let released = !context_channel_allocated(unsafe { hw_exec.as_ref() }, h);
+        unsafe { (*hw_exec).destroy_slot(Some(gsp), bar0_map, retained, i, true) };
+        // The release clears the channel's fences before it asks GSP-RM
+        // to free it, so only a released slot proves the work stopped.
+        let released = !unsafe { (*hw_exec).channels[i].in_use };
         all_released &= released;
         klog::record(b"TdrRebld", u64::from(h), u64::from(released), 0, 0);
     }

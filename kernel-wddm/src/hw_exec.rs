@@ -831,6 +831,12 @@ pub struct HwChannel {
     /// Slot, plus one, of the channel that owns `tsg_handle` when this
     /// channel joined another context's group. Zero: the group is its own.
     pub guest_of: u16,
+    /// The context of this channel is destroyed, but channels of other
+    /// contexts are still in its group. The slot holds the group and what
+    /// belongs to it (the context images, the preemption buffers, the
+    /// video-memory slot) until the last of them is released; nothing of
+    /// it has been stopped or freed in RM. `context_handle` is zero.
+    pub orphan: bool,
     /// An enable was sent for this channel, whatever the reply. Until then
     /// the channel has never been on a runlist (`release_plan`).
     enable_sent: bool,
@@ -893,6 +899,20 @@ pub struct HwChannel {
 }
 
 impl HwChannel {
+    /// A compute queue's channel in address space `va_idx` may join this
+    /// channel's group: a ready direct-queue channel that owns its group
+    /// and has a context share. A channel whose context is gone (`orphan`)
+    /// takes no new member: its group ends with the members it has.
+    pub fn may_host(&self, va_idx: usize) -> bool {
+        self.in_use
+            && self.ready
+            && !self.orphan
+            && self.node_ordinal == 3
+            && self.vaspace_idx == va_idx
+            && self.guest_of == 0
+            && self.share_handle != 0
+    }
+
     /// Video-memory slot of the channel's `MAIN` and ZCull images.
     pub fn fb_slot(&self) -> Option<usize> {
         usize::from(self.fb_slot_tag).checked_sub(1)
@@ -3029,14 +3049,12 @@ impl HwExecManager {
             && exp(EXP_SHARED_GROUP);
         let host = if shared && node_ordinal == 4 {
             self.channels.iter().enumerate().find_map(|(i, c)| {
-                (c.in_use
-                    && c.ready
-                    && c.node_ordinal == 3
-                    && c.vaspace_idx == va_idx
-                    && c.guest_of == 0
-                    && c.share_handle != 0
-                    && c.matches_session(va, gsp))
-                .then_some((i, c.tsg_handle, c.main_ctx_va, c.patch_ctx_va))
+                (c.may_host(va_idx) && c.matches_session(va, gsp)).then_some((
+                    i,
+                    c.tsg_handle,
+                    c.main_ctx_va,
+                    c.patch_ctx_va,
+                ))
             })
         } else {
             None
@@ -3641,20 +3659,14 @@ impl HwExecManager {
             })
     }
 
-    /// Finds the active `HwChannel` index for `context_handle`.
-    /// The contexts whose channel joined the group of `context_handle`'s
-    /// channel. `destroy_channel` takes their channels down with the
-    /// group, so their outstanding records are withdrawn with the owner's.
-    pub fn guest_contexts(&self, context_handle: u32) -> impl Iterator<Item = u32> + '_ {
-        let host = (0..MAX_HW_CHANNELS).find(|&i| {
-            self.channels[i].in_use && self.channels[i].context_handle == context_handle
-        });
+    /// A channel of another context is still in the group of slot `i`.
+    pub fn has_guests(&self, i: usize) -> bool {
         self.channels
             .iter()
-            .filter(move |c| c.in_use && host.is_some_and(|i| usize::from(c.guest_of) == i + 1))
-            .map(|c| c.context_handle)
+            .any(|c| c.in_use && usize::from(c.guest_of) == i + 1)
     }
 
+    /// Finds the active `HwChannel` index for `context_handle`.
     pub fn find_channel(&self, context_handle: u32) -> Option<usize> {
         for i in 0..MAX_HW_CHANNELS {
             if self.channels[i].in_use
@@ -4024,7 +4036,8 @@ impl HwExecManager {
         }
     }
 
-    /// Withdraw a channel, then release children before their dependent DMA.
+    /// Withdraw the channel of `context_handle`, then release children
+    /// before their dependent DMA (`destroy_slot`, guests left alone).
     ///
     /// # Safety
     /// Hold the same owner guard as the completion scan, or have exclusive
@@ -4032,81 +4045,120 @@ impl HwExecManager {
     #[inline(never)]
     pub unsafe fn destroy_channel(
         &mut self,
-        mut gsp: Option<&mut GspRuntimeSession>,
+        gsp: Option<&mut GspRuntimeSession>,
         bar0: &mut MappedBar0,
         retained: u64,
         context_handle: u32,
     ) {
-        // A group goes with its owner, so the channels that joined it go
-        // first. Their contexts stay and get a channel in a group of their
-        // own on their next root update.
-        if let Some(i) = (0..MAX_HW_CHANNELS)
-            .find(|&i| self.channels[i].in_use && self.channels[i].context_handle == context_handle)
-        {
+        if let Some(i) = (0..MAX_HW_CHANNELS).find(|&i| {
+            let c = &self.channels[i];
+            c.in_use && !c.orphan && c.context_handle == context_handle
+        }) {
+            unsafe { self.destroy_slot(gsp, bar0, retained, i, false) };
+        }
+    }
+
+    /// Withdraw the channel in slot `i` and release it.
+    ///
+    /// A group lives as long as any channel in it. While channels of other
+    /// contexts are in the group of this channel, nothing of it is stopped
+    /// or freed: the slot stays as the group's holder (`orphan`,
+    /// `HwOrphan`) with no context, and the other contexts keep running
+    /// and completing. The holder is released, by the ordinary sequence,
+    /// when the last of them is (`HwOrphanEnd`). 621.47 destroys the
+    /// contexts of a device in any order.
+    ///
+    /// `with_guests`: the channels in this channel's group are released
+    /// first (timeout recovery and teardown, where the caller has dropped
+    /// every outstanding record).
+    ///
+    /// # Safety
+    /// As `destroy_channel`.
+    #[inline(never)]
+    pub unsafe fn destroy_slot(
+        &mut self,
+        mut gsp: Option<&mut GspRuntimeSession>,
+        bar0: &mut MappedBar0,
+        retained: u64,
+        i: usize,
+        with_guests: bool,
+    ) {
+        if i >= MAX_HW_CHANNELS || !self.channels[i].in_use {
+            return;
+        }
+        let context_handle = self.channels[i].context_handle;
+        let host = usize::from(self.channels[i].guest_of).checked_sub(1);
+        if with_guests {
             for j in 0..MAX_HW_CHANNELS {
                 if self.channels[j].in_use && usize::from(self.channels[j].guest_of) == i + 1 {
-                    let guest = self.channels[j].context_handle;
                     klog::record(
                         b"HwGuestOff",
                         u64::from(context_handle),
-                        u64::from(guest),
+                        u64::from(self.channels[j].context_handle),
                         0,
                         0,
                     );
-                    unsafe { self.destroy_channel(gsp.as_deref_mut(), bar0, retained, guest) };
+                    unsafe { self.destroy_slot(gsp.as_deref_mut(), bar0, retained, j, false) };
                 }
             }
         }
-        for i in 0..MAX_HW_CHANNELS {
-            if self.channels[i].in_use && self.channels[i].context_handle == context_handle {
-                // The caller has already withdrawn this context's outstanding
-                // records, and those of the contexts that joined its group
-                // (`guest_contexts`). Close lookup before any destructive
-                // operation.
-                self.channels[i].ready = false;
-                self.channels[i].primary = primary::Queue::Empty;
-                // Disarm poller thread cleanly before freeing sem_dma / GSP channel state.
-                self.active_channel_mask[i / 64].fetch_and(!(1u64 << (i % 64)), Ordering::Release);
-                self.channels[i].sem_cpu_va.store(0, Ordering::Release);
-                self.channels[i].submitted_fence.clear();
-                self.channels[i].notified_fence.clear();
-                self.channels[i].stall_fence.store(0, Ordering::Release);
-                self.channels[i].hung_logged.store(0, Ordering::Release);
-                self.channels[i]
-                    .pending_sib_mask
-                    .store(0, Ordering::Release);
-                for sib in &mut self.channels[i].siblings {
-                    sib.sem_cpu_va.store(0, Ordering::Release);
-                    sib.submitted_fence.clear();
-                }
-                // 140E007D5 withdraws the owner under synchronization.
-                // The poller cannot outlive the guard. A failed RM release
-                // retains all dependent DMA and the directory association.
-                // A guest that could not be released still has its channel
-                // under this group: the group stays until the guest is gone,
-                // as every parent stays until its child's FREE succeeded.
-                if self
-                    .channels
-                    .iter()
-                    .any(|c| c.in_use && usize::from(c.guest_of) == i + 1)
-                {
-                    klog::record(b"RelFail", u64::from(context_handle), 12, 0, 0);
-                    return;
-                }
-                let vi = self.channels[i].vaspace_idx;
-                let Some(va) = self.vaspaces.get_mut(vi) else {
-                    return;
-                };
-                if !self.channels[i].release_objects(va, gsp.as_deref_mut(), bar0) {
-                    return;
-                }
-                let slot = self.channels[i].va_slot;
-                self.channels[i].retire_storage(va.private.get_mut(slot).and_then(Option::as_mut));
-                self.unmap_gfxp(i, bar0);
-                self.settle_private(vi, bar0);
-                self.reclaim_directory(vi, retained, gsp.as_deref_mut(), bar0);
-                break;
+        // The caller has already withdrawn this context's outstanding
+        // records. Close lookup before any destructive operation.
+        self.channels[i].ready = false;
+        self.channels[i].primary = primary::Queue::Empty;
+        // Disarm poller thread cleanly before freeing sem_dma / GSP channel state.
+        self.active_channel_mask[i / 64].fetch_and(!(1u64 << (i % 64)), Ordering::Release);
+        self.channels[i].sem_cpu_va.store(0, Ordering::Release);
+        self.channels[i].submitted_fence.clear();
+        self.channels[i].notified_fence.clear();
+        self.channels[i].stall_fence.store(0, Ordering::Release);
+        self.channels[i].hung_logged.store(0, Ordering::Release);
+        self.channels[i]
+            .pending_sib_mask
+            .store(0, Ordering::Release);
+        for sib in &mut self.channels[i].siblings {
+            sib.sem_cpu_va.store(0, Ordering::Release);
+            sib.submitted_fence.clear();
+        }
+        if self.has_guests(i) {
+            // Also a guest whose release failed: every parent stays until
+            // its child's FREE succeeded.
+            if !self.channels[i].orphan {
+                klog::record(
+                    b"HwOrphan",
+                    u64::from(context_handle),
+                    i as u64,
+                    u64::from(self.channels[i].tsg_handle),
+                    u64::from(with_guests),
+                );
             }
+            self.channels[i].orphan = true;
+            self.channels[i].context_handle = 0;
+            return;
+        }
+        // 140E007D5 withdraws the owner under synchronization.
+        // The poller cannot outlive the guard. A failed RM release
+        // retains all dependent DMA and the directory association.
+        let vi = self.channels[i].vaspace_idx;
+        let Some(va) = self.vaspaces.get_mut(vi) else {
+            return;
+        };
+        if !self.channels[i].release_objects(va, gsp.as_deref_mut(), bar0) {
+            return;
+        }
+        let slot = self.channels[i].va_slot;
+        self.channels[i].retire_storage(va.private.get_mut(slot).and_then(Option::as_mut));
+        self.unmap_gfxp(i, bar0);
+        self.settle_private(vi, bar0);
+        self.reclaim_directory(vi, retained, gsp.as_deref_mut(), bar0);
+        // The last channel of a group whose owner's context is gone.
+        if let Some(h) = host
+            && self.channels[h].in_use
+            && self.channels[h].orphan
+            && !self.has_guests(h)
+        {
+            klog::record(b"HwOrphanEnd", h as u64, u64::from(context_handle), 0, 0);
+            unsafe { self.destroy_slot(gsp, bar0, retained, h, false) };
         }
     }
 
@@ -4726,10 +4778,8 @@ impl HwExecManager {
         }
         let mgr = unsafe { &mut *ptr };
         for i in 0..MAX_HW_CHANNELS {
-            if mgr.channels[i].in_use {
-                let h = mgr.channels[i].context_handle;
-                unsafe { mgr.destroy_channel(gsp.as_deref_mut(), bar0, u64::MAX, h) };
-            }
+            // A group's owner after the channels that joined it.
+            unsafe { mgr.destroy_slot(gsp.as_deref_mut(), bar0, u64::MAX, i, true) };
         }
         // Forced software retirement (1418B23D6) does not establish
         // that the last hardware user has gone. Preserve the tree.
