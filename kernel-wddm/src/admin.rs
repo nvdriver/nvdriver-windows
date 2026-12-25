@@ -764,7 +764,12 @@ unsafe fn handle_admin_rm_control_nvos54(
             if can_gsp {
                 let gsp = unsafe { &mut *gsp_ptr };
                 if gsp.ready {
-                    match gsp.forward_rm_control_live(&mut bar0, req.cmd, params_slice) {
+                    // The host range check applies to administrators as well (#204).
+                    let vetted = gsp.vet_set_control(&mut bar0, req.cmd, params_slice);
+                    match vetted.and_then(|()| {
+                        gsp.forward_rm_control_live(&mut bar0, req.cmd, params_slice)
+                    }) {
+                        Err(st) if vetted.is_err() => st,
                         Ok(st) if req.cmd == 0x2080_1823 => {
                             nv_win_core::rmapi::controls::finish_bus_info(
                                 st,

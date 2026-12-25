@@ -127,7 +127,7 @@ pub const NVP64_CONTROLS_580: [u32; 53] = [
 
 /// Controls outside the `NvP64` lists that stock CPU-RM never sends flat to GSP-RM
 /// (FINN-serialized or deprecated v1 controls).
-pub const POINTER_CONTROLS: [u32; 13] = [
+pub const POINTER_CONTROLS: [u32; 16] = [
     0x0080_1b01, // NV0080_CTRL_CMD_NVENC_GET_CAPS
     0x2080_0610, // NV2080_CTRL_CMD_I2C_ACCESS
     0x2080_0806, // NV2080_CTRL_CMD_BIOS_GET_NBSI_OBJ
@@ -141,6 +141,13 @@ pub const POINTER_CONTROLS: [u32; 13] = [
     0x2080_0802, // NV2080_CTRL_CMD_BIOS_GET_INFO
     0x2080_1301, // NV2080_CTRL_CMD_FB_GET_INFO
     0x2080_1802, // NV2080_CTRL_CMD_BUS_GET_INFO
+    // Issue #205. READ in 621.47: these are in the host-side table of controls whose
+    // parameters hold user-mode pointers (`140ed5490`); stock rebuilds a flat control from
+    // them (`0x2080E06B` becomes `0x2080E06C` in `140162e00`). 19 more of that table are
+    // not yet listed here.
+    0x2080_a06a, // P-states 2.0 query, pointer form
+    0x2080_d003, // clock family, pointer form
+    0x2080_e06b, // P-states 2.0 set (clock offsets, per-P-state voltage), pointer form
 ];
 
 /// Returns true if `cmd` holds an `NvP64` user pointer or requires CPU-RM handling under `abi`.
@@ -213,5 +220,17 @@ mod tests {
         assert!(forwards_flat(GspAbiVersion::R620, 0x2080_0110));
         // ROUTE_TO_PHYSICAL flat exception:
         assert!(forwards_flat(GspAbiVersion::R620, 0x5080_0101));
+    }
+
+    #[test]
+    fn pointer_form_pstate_controls_are_never_forwarded() {
+        for abi in [GspAbiVersion::R620, GspAbiVersion::R580] {
+            for cmd in [0x2080_a06a, 0x2080_d003, 0x2080_e06b] {
+                assert!(holds_user_pointer(abi, cmd), "{cmd:#x}");
+                assert!(!forwards_flat(abi, cmd), "{cmd:#x}");
+            }
+            // The flat control stock builds from the pointer form stays forwardable.
+            assert!(forwards_flat(abi, 0x2080_e06c));
+        }
     }
 }

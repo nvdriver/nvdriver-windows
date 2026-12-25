@@ -8208,6 +8208,33 @@ unsafe extern "system" fn dxgk_ddi_escape(
         Ok(false) => return NtStatus::SUCCESS.raw(),
         Ok(true) => {}
     }
+    // Set controls of the tuning families are for administrators only (issue #204). Stock
+    // answers 0x1B to an unelevated power limit set (MEASURED); the request never reaches the
+    // firmware. Checked here, at PASSIVE_LEVEL in the caller's thread, before any pointer
+    // parameter is touched.
+    if buf.len() >= 0x3c {
+        let eid = u32::from_le_bytes(buf[0x10..0x14].try_into().unwrap());
+        let status_off = match eid {
+            0x0500_002b => 0x40usize,
+            0x0500_0024 => 0x4c,
+            _ => 0,
+        };
+        if status_off != 0 {
+            let cmd = u32::from_le_bytes(buf[0x38..0x3c].try_into().unwrap());
+            if nv_win_core::rmapi::set_gate::is_set_control(cmd) {
+                let admin = crate::nt::caller_is_administrator();
+                if let Err(st) = nv_win_core::rmapi::set_gate::caller_may_send(cmd, admin) {
+                    klog::record(b"SetDeny", u64::from(cmd), u64::from(eid), 0, 0);
+                    if buf.len() >= status_off + 4 {
+                        buf[status_off..status_off + 4].copy_from_slice(&st.0.to_le_bytes());
+                    }
+                    buf[0x2c..0x30]
+                        .copy_from_slice(&nv_win_abi::wddm::NVL_ESC_STATUS_SUCCESS.to_le_bytes());
+                    return NtStatus::SUCCESS.raw();
+                }
+            }
+        }
+    }
     // Handle pointer-bearing `NV2080_CTRL_CMD_GR_GET_INFO` (`0x2080_1201`) at PASSIVE_LEVEL
     // before raising to DISPATCH_LEVEL (for both RM_CONTROL 0x0500_0024 and RM_CONTROL_INLINE 0x0500_002b).
     if buf.len() >= 0x50 {

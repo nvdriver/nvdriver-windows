@@ -237,6 +237,30 @@ extern "system" fn PsGetCurrentProcessId() -> crate::nt::Handle {
     std::process::id() as usize as crate::nt::Handle
 }
 
+/// What the fake primary token answers to `SeTokenIsAdmin`. Tests that need an unelevated
+/// caller clear it and restore it.
+pub static CALLER_IS_ADMIN: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(true);
+/// Captures taken and not yet released.
+pub static SUBJECT_CAPTURES: AtomicUsize = AtomicUsize::new(0);
+
+#[unsafe(no_mangle)]
+unsafe extern "system" fn SeCaptureSubjectContext(subject: *mut crate::nt::SecuritySubjectContext) {
+    SUBJECT_CAPTURES.fetch_add(1, Ordering::SeqCst);
+    // A process token and no impersonation.
+    unsafe { (*subject).primary_token = core::ptr::dangling_mut::<u8>().cast() };
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "system" fn SeReleaseSubjectContext(_: *mut crate::nt::SecuritySubjectContext) {
+    SUBJECT_CAPTURES.fetch_sub(1, Ordering::SeqCst);
+}
+
+#[unsafe(no_mangle)]
+extern "system" fn SeTokenIsAdmin(_: crate::nt::Pvoid) -> u8 {
+    u8::from(CALLER_IS_ADMIN.load(Ordering::SeqCst))
+}
+
 /// The number of installed process callbacks. The real call fails with
 /// STATUS_INVALID_PARAMETER for a second install or an unknown removal.
 pub static PROCESS_CALLBACKS: AtomicUsize = AtomicUsize::new(0);

@@ -5528,6 +5528,60 @@ fn reported_vram_kb(ctx: &mut WddmAdapterContext) -> u32 {
     word(0x34) - word(0x38)
 }
 
+/// Sends an inline RM control through `DxgkDdiEscape` and returns (NTSTATUS, escape status,
+/// RM status).
+fn inline_control(ctx: &mut WddmAdapterContext, cmd: u32, params: &[u8]) -> (i32, u32, u32) {
+    let mut packet = [0u8; 0x60];
+    let total = 0x44 + params.len();
+    for (at, value) in [
+        (0, 0x4e56_4441u32),
+        (4, 0x0001_0002),
+        (8, total as u32),
+        (0xc, 0x4e56_2a2a),
+        (0x10, 0x0500_002b),
+        (0x14, 1),
+        (0x38, cmd),
+        (0x3c, params.len() as u32),
+        (0x40, 0xdead_beef),
+    ] {
+        packet[at..at + 4].copy_from_slice(&value.to_le_bytes());
+    }
+    packet[0x44..total].copy_from_slice(params);
+    let mut escape: DxgkArgEscape = unsafe { core::mem::zeroed() };
+    escape.private_driver_data = packet.as_mut_ptr().cast();
+    escape.private_driver_data_size = total as u32;
+    let nt = unsafe { dxgk_ddi_escape(from_mut(ctx).cast(), &escape) };
+    let word = |at: usize| u32::from_le_bytes(packet[at..at + 4].try_into().unwrap());
+    (nt, word(0x2c), word(0x40))
+}
+
+/// Issue #204: stock answers 0x1B to an unelevated power limit set (MEASURED).
+#[test]
+fn set_controls_are_refused_for_a_caller_without_administrator_rights() {
+    use crate::host::{CALLER_IS_ADMIN, SUBJECT_CAPTURES};
+    use core::sync::atomic::Ordering;
+    residency_case(|ctx, _| {
+        let mut limit = [0u8; 12];
+        limit[0] = 1;
+        limit[1] = 0xfe;
+        limit[4..8].copy_from_slice(&575_000u32.to_le_bytes());
+
+        CALLER_IS_ADMIN.store(false, Ordering::SeqCst);
+        let refused = inline_control(ctx, 0x2080_e61e, &limit);
+        let fan = inline_control(ctx, 0x2080_c531, &limit);
+        // A query of the same family group stays open to everyone.
+        let query = inline_control(ctx, 0x2080_a61d, &limit);
+        CALLER_IS_ADMIN.store(true, Ordering::SeqCst);
+        let admin = inline_control(ctx, 0x2080_e61e, &limit);
+
+        assert_eq!(refused, (0, 1, 0x1b));
+        assert_eq!(fan, (0, 1, 0x1b));
+        assert_ne!(query.2, 0x1b);
+        assert_ne!(admin.2, 0x1b);
+        assert_eq!(SUBJECT_CAPTURES.load(Ordering::SeqCst), 0);
+    });
+}
+
 #[test]
 fn virtual_transfer_moves_the_charge_and_the_reported_memory() {
     residency_case(|ctx, q| {

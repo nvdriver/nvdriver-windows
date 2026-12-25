@@ -257,6 +257,8 @@ pub struct GspRuntimeSession {
     /// Startup snapshot for GR discovery on this internal subdevice.
     pub r620_engines: Option<nv_win_core::rmapi::engines::EngineInventory>,
     pub internal_subdevice: u32,
+    /// Power limit range the firmware reported, once a query of the policy table succeeded.
+    power_range: Option<nv_win_core::rmapi::set_gate::PowerRange>,
     pub shm_dma: Option<DmaAllocation>,
     pub rmargs_dma: Option<DmaAllocation>,
     pub rmargs_shared_page_dma: Option<DmaAllocation>,
@@ -314,6 +316,7 @@ impl GspRuntimeSession {
             ptr::write_bytes(ptr, 0, 1);
             (*ptr).phase = BootPhase::Reset;
             (*ptr).r620_engines = None;
+            (*ptr).power_range = None;
             let queues = Queues::r620(R620QueueConfig::default());
             (*ptr).queues = queues;
             (*ptr).commands = CommandQueue::new(queues.command_count);
@@ -2316,6 +2319,39 @@ impl GspRuntimeSession {
         }
     }
 
+    /// Host check of a set control before it is forwarded (issue #204). Only the power limit
+    /// set has one: its value must lie inside the range the firmware reports in the power
+    /// policy table. The table is read once per session. IRQL <= `DISPATCH_LEVEL`.
+    #[inline(never)]
+    pub fn vet_set_control(
+        &mut self,
+        bar0: &mut MappedBar0,
+        cmd: u32,
+        params: &[u8],
+    ) -> Result<(), NvStatus> {
+        use nv_win_core::rmapi::set_gate;
+        if cmd != set_gate::POWER_LIMIT_SET {
+            return Ok(());
+        }
+        if self.power_range.is_none() {
+            let size = set_gate::POWER_POLICY_TABLE_SIZE;
+            // SAFETY: plain non-paged allocation, freed below.
+            let raw = unsafe { ExAllocatePool2(POOL_FLAG_NON_PAGED, size, NVWIN_POOL_TAG) };
+            if !raw.is_null() {
+                // SAFETY: `raw` is `size` zeroed bytes owned by this function.
+                let table = unsafe { core::slice::from_raw_parts_mut(raw.cast::<u8>(), size) };
+                if self.forward_rm_control_live(bar0, set_gate::POWER_POLICY_TABLE, table)
+                    == Ok(NvStatus::OK)
+                {
+                    self.power_range = set_gate::PowerRange::from_table(table);
+                }
+                // SAFETY: allocated above with the same tag.
+                unsafe { ExFreePoolWithTag(raw, NVWIN_POOL_TAG) };
+            }
+        }
+        set_gate::check_power_limit(params, self.power_range)
+    }
+
     /// Dispatches a WDDM escape through `RmServer`, forwarding flat `NV0080`/`NV2080`
     /// `RM_CONTROL_INLINE` (`0x0500_002b`) controls directly over the live `GB202` GSP-RM ring
     /// using GSP's pre-allocated shadow handles and multi-record `CONTINUATION_RECORD` framing.
@@ -2380,7 +2416,10 @@ impl GspRuntimeSession {
                             && gsp_pointer_controls::forwards_flat(abi, ch.cmd)
                         {
                             let params = &mut payload[RmControlInlineHeader::SIZE..need];
-                            match self.forward_rm_control_live(bar0, ch.cmd, params) {
+                            let vetted = self.vet_set_control(bar0, ch.cmd, params);
+                            match vetted
+                                .and_then(|()| self.forward_rm_control_live(bar0, ch.cmd, params))
+                            {
                                 Ok(st) => {
                                     let st = if ch.cmd == 0x2080_1823 {
                                         nv_win_core::rmapi::controls::finish_bus_info(
