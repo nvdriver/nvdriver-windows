@@ -149,7 +149,7 @@ fn cache_mode(fb: u8, query: impl FnOnce(&mut [u8]) -> NvStatus) -> u32 {
 /// admits probed Blackwell2 only).
 #[inline(never)]
 pub(super) fn fb_entry_for_chip(idx: u32, identity: Option<ProbedIdentity>, vram_kb: u32) -> u32 {
-    if gb202(identity) {
+    if super::controls::specs_are_gb202(identity) {
         return fb_entry(idx, vram_kb);
     }
     let specs = super::controls::chip_specs(identity);
@@ -167,10 +167,39 @@ pub(super) fn fb_entry_for_chip(idx: u32, identity: Option<ProbedIdentity>, vram
                 | crate::gpu::chip_arch::ArchFamily::Ada
                 | crate::gpu::chip_arch::ArchFamily::Turing,
             ) => 0x10, // unverified: GDDR6 / GDDR6X
-            _ => fb_entry(idx, vram_kb),
+            // GDDR7 (0x15) is the GB202 capture. Not known for the other rows.
+            _ => 0,
         },
         0x1b => chip_l2_bytes(identity),
-        _ => fb_entry(idx, vram_kb),
+        // RAM_SIZE / TOTAL_RAM_SIZE and the heap words follow the chip's own
+        // VRAM. The 0x20c40 KiB and 0x6d00 KiB reserves are GB202 measurements
+        // and are not subtracted for another chip.
+        0x07..=0x0a | 0x12 | 0x16 | 0x20 => vram_kb,
+        // BAR1 covers the whole VRAM on every row (`handle_bus_pci_bar_info`).
+        0x05 | 0x1d | 0x1f => vram_kb,
+        // 8 FBPs (0x19), 16 LTCs (0x22) and the remaining words are counts and
+        // sizes read from the GB202 capture: not reported for another chip.
+        _ => 0,
+    }
+}
+
+/// Cached `NV2080_CTRL_BUS_INFO` entry of the private reply. The table is the
+/// GB202 attach capture: its PCIe capability, link-control and error words
+/// (0x03..0x0c, 0x14, 0x16..0x18, 0x2d..0x30) are that card's link and belong
+/// to no other chip. Another chip keeps the bus type and its own bus number;
+/// the GART words are the Blackwell2 57-bit VA limit and stay within that
+/// family.
+#[inline(never)]
+pub(super) fn bus_entry_for_chip(idx: u32, identity: Option<ProbedIdentity>, gpu_id: u32) -> u32 {
+    if super::controls::specs_are_gb202(identity) {
+        return bus_entry(idx, gpu_id);
+    }
+    let blackwell2 =
+        identity.is_some_and(|id| id.arch_family == crate::gpu::chip_arch::ArchFamily::Blackwell2);
+    match idx {
+        0x00 | 0x0f => bus_entry(idx, gpu_id),
+        0x0d | 0x32 if blackwell2 => bus_entry(idx, gpu_id),
+        _ => 0,
     }
 }
 
@@ -190,7 +219,9 @@ fn chip_l2_bytes(identity: Option<ProbedIdentity>) -> u32 {
         Some(id) if id.arch_family == ArchFamily::Turing => 5 * 1024 * 1024,
         Some(id) if id.arch_family == ArchFamily::Ada => 72 * 1024 * 1024,
         Some(id) if id.arch_family == ArchFamily::Hopper => 50 * 1024 * 1024,
-        _ => L2_BYTES,
+        // 96 MiB is the GB202 capture (and the missing identity).
+        _ if super::controls::specs_are_gb202(identity) => L2_BYTES,
+        _ => 0,
     }
 }
 

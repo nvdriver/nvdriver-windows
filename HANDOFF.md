@@ -5,6 +5,12 @@ Running engineering log for `nvdriver-windows` (latest status at the top). Updat
 ---
 
 
+## 2026-12-25: GB202 captures taken off the other chips (#203, build 20.0.16.2612, host tests only)
+
+- Change `[V]`: the captured RTX 5090 values in the host-built replies now belong to chip `0x1b2` (and the missing identity) instead of to the Blackwell2 family or to the match fallback. GB206 has its own observed row (#141 / #142). GB203 / GB205 / GB207 have no capture and report zero (not reported) for counts, clocks and power; on a started adapter their VRAM is the framebuffer length the firmware reported. Pascal, Maxwell, Blackwell1 and Rubin no longer fall through to the 5090 device ID, class list, shader ISA, RAM type and L2 size.
+- GB202 bytes: `src/nvidia/tests/gb202_replies_pinned.rs` digests the three private layouts and every control of the stateless dispatcher; the digests are identical on main abe030c and on this change.
+- Not run on Windows or the card. Check on the 5090: private reply and NVML / nvidia-smi / CUDA device properties byte-identical to the previous build.
+
 ## 2026-12-25: shared group lifetime reworked after the 5090 gate (trial build 20.0.16.2599, not yet run)
 
 - MEASURED on 2595 (VFIO guest, RTX 5090): direct context destroyed while the compute queue of the same device had work pending: 20 of 20 rounds failed (compute fence never completes, node 4 hung, reset timeout, device removed; two bugchecks 0x116). Main's layout: 20 of 20 pass. Cause READ: the host's destruction took the joined compute channel down and withdrew its records.
