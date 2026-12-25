@@ -4,12 +4,73 @@ Running engineering log for `nvdriver-windows` (latest status at the top). Updat
 
 ---
 
-## 2026-12-24 · 736 · 2562 measured, restart trials, rebase onto #184 (trial build 20.0.16.2563, pre-flight)
+## 2026-12-24 · 736 · 2562 measured, restart trials, rebase onto #184 (trial build 20.0.16.2563 measured against 2562)
 
 Issues #153, #196. Branch `perf/hw-queues`, rebased onto `origin/main` `eab3c93` (#184; no conflicts). 2562 = `a15c839` before the rebase (`C:\Temp\pkg_2562`, signed `.sys` SHA-256 `37C1BFDE...`). Disposable VFIO Windows VM.
 
 - 2563 (pre-flight) is 2562 plus #184 and #188 from main, nothing else: the GPU cache attribute of a system-memory page comes from its allocation (2562: every such page cached unless `Trial\Exp` mask 8), and `Placement::of` sets masks 40h. `validate_all` 6/6 (`C:\Temp\agentwork\a5p2c\validate_2563.log`).
 - Plan: 2562 against 2563 in alternating boots (A1 2562, B1 2563, A2 2562, B2 2563), since a hot install locks the desktop and the attribute is fixed when an allocation is created. Each boot: Cyberpunk, Steel Nomad, Speed Way DX12, Wukong once, then `cbprobe`, `cbts`, `tlbprobe`, `upprobe` twice; request / kept counters and fault records per arm. Every install is a guarded trial; last good is 2562 (set after the restart trials below).
+
+Results:
+
+- MEASURED, 2562 default layout, no `Trial\Exp`, boot of 18:00 (`C:\Temp\agentwork\a5p2b\quick.log`), one run each, no fault record:
+
+| workload | 2562 | 2552 / mask-0 reference |
+|---|---|---|
+| Steel Nomad | 13,405 (575 W, 64 C) | 12,780 to 12,841 |
+| Speed Way DX12 (suite tag `sbedx`) | 49,678 | 44,166 to 44,855 |
+| Cyberpunk | 71.13 fps | 69.67 to 71.24 fps |
+| Wukong (1080p, cinematic), average / minimum | 110 / 64 fps | 109 to 110 fps average |
+
+  Forced hang on node 3 and on node 0 in the same boot: both recovered, d3d12 16/16 and cuda 6/6 after each, 44 slots in use before and after, minidump count 5.
+- MEASURED, gate on 2562 default layout in the boot of 18:54 (`a5p2b\gate_g2.log`), run again because the default changed:
+
+| step | result |
+|---|---|
+| forced hang node 3, twice | recovered; d3d12 16/16, cuda 6/6 after each |
+| forced hang node 0, twice | recovered (24 s and 14 s); d3d12 16/16, cuda 6/6 after each; device OK |
+| Steel Nomad loop, 20 minutes | 7 runs, 13,296 to 13,381, no fault record |
+| capability groups | d3d12 16/16, d3d11 3/3, opencl 4/4, cuda 6/6, directml 3/3 |
+| 1,000 queue create / release rounds | PASS, worst round 90 ms, slots 45 -> 45 |
+| probe sweep, 249 metrics against stock, twice | below 0.90: 44 and 47; 0.90 to 1.10: 163 and 159; above 1.10: 42 and 43 (2561 mask 0: 53 / 160 / 36) |
+| minidumps | 5, unchanged |
+
+  Probe metrics where mask 5400h was below 0.95 of mask 0 on 2561 (12 of 249, `a5p2b\probes_m.txt`, `probes_0.txt`): `par2` heavy_ms_per_packet x32 0.529 and x8 0.556 (stock's level, 0.99 / 1.00 of stock: compute no longer waits behind it); `cbts_a` cb_300k.exec_ms 0.652; `cbts_solo` cb_300k.exec_ms 0.868; `gpubench_a` tex_rand.med_ms 0.883; `cbprobe_solo` cbonly_100k 0.923; `upprobe` 256M cpu_read_MBps 0.927; `par` compute_64k.alone 0.928; `gpubench3` rt_tiny+big churn 0.938; `tlbprobe` upload_1x16MiB 0.949; `cbts_a` cb_30k.exec_ms 0.950. 35 metrics above 1.05. The two sweeps of 2562 with the same mask differ by up to 1.49 on single `cb_300k` lines, so single lines of that list are inside the run-to-run spread.
+- MEASURED, the warm restart of 15:06 (guest clock) on 2562, hot-installed over 2561 after the gate: the VM never reached Windows (host: two hours in firmware, "Display output is not active", one vCPU at 100 %, no disk write; a warm VM reset did not help; a cold start booted in 20 s). The guest's System log shows the normal end of shutdown (1074, 6006, Kernel-Power 109 / 577, Kernel-General 13) and then the cold boot. Issue #196.
+- MEASURED, restart trials (gap = System log 1074 to the next Kernel-General 12; the host watchdog would show as more than 300 s):
+
+| trial | build / layout | what ran in the boot before the restart | gap | result |
+|---|---|---|---|---|
+| 0 | 2562 default, hot over 2561 | 4 h on 2561: three-arm benchmarks, gate under 5400h, hot install, `par` x3 | 7,448 s | hung in firmware |
+| h1 (host) | 2562 default, cold boot | `par.py` | 16 s | clean, then rolled back by the boot guard |
+| h2 (host) | 2552 | `par.py` | 16 s | clean |
+| d1 | 2562 default, hot over 2552 | hot install, `par` + `par2` | 18 s | clean |
+| a1 | 2562 default | the four workloads, forced hang node 3 and node 0 | 20 s | clean |
+| a2 | 2562 default | `par` + `par2` | 14 s | clean |
+| c1 | 2562 default | nothing (desktop only) | 14 s | clean |
+| b1 | 2562, mask 10_0000h admitted (old layout) | `par` + `par2` | 14 s | clean |
+| b2 | 2562, mask 10_0000h admitted (old layout) | `par` + `par2` | 14 s | clean |
+| a3 | 2562 default | `par` + `par2` | 15 s | clean |
+| d2 | 2562 default, `Trial\Exp` 0 admitted | `par` x3, the whole gate above, hot reinstall of 2562 over itself, `par` x3 | 20 s | clean |
+
+  Not reproduced: 9 clean warm restarts of 2562 (7 with the shared group, 2 with the old layout). The hang does not follow the layout in these trials, so nothing in the release path was changed. Open item, issue #196: stock's `DxgkDdiSetPowerState` on the shutdown transition is not read; ours touches no hardware there (READ: `wddm_state::set_power_state`), and `dxgk_ddi_reset_device` is empty as stock's is [A].
+- The rollback of 2562 to 2552 after the host's first trial was the boot guard (MEASURED, `C:\Temp\bootguard.log`): a trial build survives one boot unless `C:\Temp\trial_pending.txt` is reset or removed; the host's restart was the second boot.
+- Last good: 2562 (`C:\Temp\last_good.txt`), set after trial d2: restarts clean, every workload at or above 2552's range.
+- MEASURED, #184 on GB202: 2562 (A, before #184) against 2563 (B, `ded956b`, signed `.sys` SHA-256 `A15B69A6...`) in four alternating boots, one run of each workload per boot, then the four probe families twice (`C:\Temp\agentwork\a5p2c\arm_A1.log`, `arm_B1.log`, `arm_A2.log`, `arm_B2.log`, `ab_probes.txt`). Not same-boot: a hot install locks the desktop, and the attribute is fixed when an allocation is created.
+
+| workload | A1 2562 | B1 2563 | A2 2562 | B2 2563 | 2552 / mask-0 reference |
+|---|---|---|---|---|---|
+| Cyberpunk, fps | 70.77 | 70.53 | 70.49 | 71.20 | 69.67 to 71.24 |
+| Steel Nomad | 13,398 | 13,382 | 13,395 | 13,322 | 12,780 to 12,841 |
+| Speed Way DX12 (suite tag `sbedx`) | 49,416 | 49,534 | 49,512 | 49,600 | 44,166 to 44,855 |
+| Wukong, average / minimum fps | 109 / 58 | 110 / 63 | 110 / 58 | 110 / 64 | 109 to 110 average |
+| fault records | none | none | none | none | |
+| allocations by requested cache mode 0 / 1 / 2 at the end of the arm | 7 / 23,768 / 8,994 | 7 / 23,762 / 9,076 | 7 / 23,567 / 9,067 | 7 / 23,456 / 9,046 | |
+| kept mode 1 / 2 | 0 / 32,769 | 23,762 / 9,083 | 0 / 32,641 | 23,456 / 9,053 | |
+
+  Every workload of 2563 is inside the range of 2562 (Steel Nomad on 2562 in this entry: 13,296 to 13,405; B2's 13,322 is inside it) and above 2552. Probes (`cbprobe`, `cbts`, `tlbprobe`, `upprobe`; 118 time and rate metrics, 4 values per arm): one metric is slower on 2563 outside both arms' ranges, `cbts_a` cb_10k.wall_ms, 0.353 ms (0.268 to 0.383) against 0.398 ms (0.388 to 0.407), ratio 0.89; none is faster outside the ranges. `cbts` cb_300k.gpu_ms was 2.76 and 2.87 ms in boot B1 against 2.30 to 2.44 on 2562, and 2.32 and 2.33 in boot B2, so it does not follow the build. `upprobe` copy and CPU read rates are within 1 % at every size from 1 MiB up. Single outliers of 12 to 33 ms in `tlbprobe` default_64x16MiB occur in both arms (A2, B1, B2). Minidump count 5 throughout.
+- READ: the kept mode is bits 3:2 of attribute word 2, and the leaf writer maps a page GPU-cached when they equal 1 (`Metadata::cache_attr`). 2562 kept mode 2 for every allocation and mapped all of them cached without looking at it; 2563 keeps the request, so about 9,000 of 32,500 allocations (those that ask for mode 2) are no longer GPU-cached. INFERRED from the table: on this card in this VM those allocations do not carry the cost that milestone 732 measured (Cyberpunk 21.78 -> 72.16 fps); the allocations that matter there ask for mode 1 and stay cached. Not measured: bare metal, and a CPU where the coherent mapping changes behaviour (#184's reason).
+- 2563 has had two warm restarts (16 s and 20 s) and no gate run (forced hangs, queue rounds) of its own. Last good stays 2562; the guest was put back on 2562 (hot install, then restart).
 
 ---
 
