@@ -28,6 +28,17 @@ pub const fn spin_bound(requested_us: Option<u32>) -> u32 {
     }
 }
 
+/// Microseconds for a count of a counter running at `hz`. Zero for an
+/// unknown frequency, which ends any polling at once.
+pub const fn counter_us(count: u64, hz: u64) -> u64 {
+    if hz == 0 {
+        return 0;
+    }
+    (count / hz)
+        .saturating_mul(1_000_000)
+        .saturating_add((count % hz).saturating_mul(1_000_000) / hz)
+}
+
 /// When the polling for a request sent at `now_us` ends.
 pub const fn spin_until(now_us: u64, spin_us: u32) -> u64 {
     now_us.saturating_add(spin_us as u64)
@@ -75,9 +86,17 @@ impl ReplyWait {
     }
 
     pub const fn step(&self, now_us: u64) -> Step {
+        self.step_at(now_us, now_us)
+    }
+
+    /// As `step`, with the polling time measured on its own clock. The
+    /// caller's timeout clock may advance only at timer ticks (the
+    /// interrupt time does); a polling time of a few milliseconds needs a
+    /// counter with finer steps, or it ends a tick early or late.
+    pub const fn step_at(&self, now_us: u64, spin_clock_us: u64) -> Step {
         if now_us >= self.deadline_us {
             Step::Expired
-        } else if now_us < self.spin_until_us {
+        } else if spin_clock_us < self.spin_until_us {
             Step::Spin
         } else {
             Step::Sleep
@@ -158,6 +177,24 @@ mod tests {
         );
         // A wait with no request before it (an event drain) never polls.
         assert_eq!(ReplyWait::slice(9_000, 1_000, 0).step(9_000), Step::Sleep);
+    }
+
+    #[test]
+    fn the_polling_time_does_not_follow_the_ticks_of_the_timeout_clock() {
+        // The timeout clock stands at 0 for a 15.6 ms tick; the counter
+        // runs. Polling ends after 6 ms of the counter, not at the tick.
+        let until = spin_until(counter_us(0, 10_000_000), REPLY_SPIN_US);
+        let w = ReplyWait::slice(0, 25_000, until);
+        assert_eq!(w.step_at(0, 5_999), Step::Spin);
+        assert_eq!(w.step_at(0, 6_000), Step::Sleep);
+        // A tick right after the request does not erase the polling time.
+        assert_eq!(w.step_at(15_600, 200), Step::Spin);
+        // The timeout stays on the caller's clock.
+        assert_eq!(w.step_at(25_000, 200), Step::Expired);
+        assert_eq!(counter_us(10_000_000, 10_000_000), 1_000_000);
+        assert_eq!(counter_us(15, 10_000_000), 1);
+        assert_eq!(counter_us(u64::MAX, 3), u64::MAX);
+        assert_eq!(counter_us(5, 0), 0);
     }
 
     #[test]

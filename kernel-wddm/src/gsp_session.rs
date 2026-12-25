@@ -92,6 +92,26 @@ fn now_us() -> u64 {
     unsafe { KeQueryUnbiasedInterruptTime() / 10 }
 }
 
+/// Microseconds of the performance counter: the clock of a reply wait's
+/// polling time. The interrupt time behind `now_us` advances at timer
+/// ticks, which can be longer than the polling time itself.
+#[inline]
+fn spin_clock_us() -> u64 {
+    static HZ: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+    let mut hz = HZ.load(Ordering::Relaxed);
+    // SAFETY: callable at any IRQL; the frequency is a resident local.
+    let count = if hz == 0 {
+        let mut reported = 0i64;
+        let count = unsafe { crate::nt::KeQueryPerformanceCounter(&mut reported) };
+        hz = reported.max(0) as u64;
+        HZ.store(hz, Ordering::Relaxed);
+        count
+    } else {
+        unsafe { crate::nt::KeQueryPerformanceCounter(core::ptr::null_mut()) }
+    };
+    nv_win_core::gpu::reply_wait::counter_us(count.max(0) as u64, hz)
+}
+
 /// Volatile byte copy to coherent DMA memory (avoids SIMD/CRT memcpy).
 #[inline(never)]
 unsafe fn copy_to_dma(dst: *mut u8, src: &[u8]) {
@@ -253,7 +273,7 @@ pub struct GspRuntimeSession {
     commands: CommandQueue,
     messages: MessageCursor,
     pub rpc_seq: u32,
-    /// End of the polling time of the request sent last (`now_us`).
+    /// End of the polling time of the request sent last (`spin_clock_us`).
     pub reply_spin_until_us: u64,
     pub log_cursor: LibosLogCursor,
     pub cc_state: ConfidentialComputeState,
@@ -385,7 +405,7 @@ impl GspRuntimeSession {
             return Err(NvStatus::INVALID_ARGUMENT);
         }
         self.reply_spin_until_us = nv_win_core::gpu::reply_wait::spin_until(
-            now_us(),
+            spin_clock_us(),
             REPLY_SPIN_US.load(Ordering::Relaxed),
         );
         let frame = self
@@ -499,7 +519,7 @@ impl GspRuntimeSession {
                 }
                 continue;
             }
-            match wait.step(now_us()) {
+            match wait.step_at(now_us(), spin_clock_us()) {
                 ReplyStep::Expired => return Ok(None),
                 ReplyStep::Spin => {
                     // 1401b9f40: poll, the pause thunk, timeout check.
