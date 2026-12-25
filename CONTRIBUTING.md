@@ -60,3 +60,4 @@ powershell -NoProfile -ExecutionPolicy Bypass -File tools\install_driver.ps1 -Pa
 - **Add unit tests:** Every bug fix or new subsystem behavior should include host unit tests (`cargo test`) that fail without the fix and pass with it.
 - **WDK & Windows compatibility:** Read [docs/WDK_COMPAT.md](docs/WDK_COMPAT.md) before adding OS-version checks or WDDM DDI bindings.
 - **Automated review gate:** All PRs with code changes require a completed CodeRabbit review (or Greptile review if CodeRabbit is rate-limited) on the latest commit with all actionable findings resolved before merge (see [AGENTS.md](AGENTS.md)).
+- **Third-party sources:** A change that ports an algorithm, table or sequence from another open-source project (for example NVIDIA's `open-gpu-kernel-modules`) names the source in the file's comments and adds the file to [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
