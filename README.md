@@ -292,6 +292,15 @@ Interested in pure-Rust Windows WDDM kernel drivers, `#![no_std]` systems progra
 
 Built upon the pioneering open-source work of **[`nvdriver/nvdriver`](https://github.com/nvdriver/nvdriver)** (Eric Hartford and all `nvdriver` contributors).
 
+Everyone who has sent code is listed on the [contributors page](https://github.com/nvdriver/nvdriver-windows/graphs/contributors); each merged PR keeps its author on the commit.
+
+The maintainers' test card is an RTX 5090 in a VFIO guest. What this repository knows about other cards and about bare metal comes from contributors who ran it on their own hardware. Merged so far:
+
+- **[@AcidSecs](https://github.com/AcidSecs)** — bare-metal runs on an RTX PRO 4000 Blackwell (GB203) on an Intel host, which found that system-memory pages were mapped non-coherent ([#184](https://github.com/nvdriver/nvdriver-windows/pull/184)); a VFIO guest does not show that fault.
+- **[@jolbol1](https://github.com/jolbol1)** — the RTX 3070 Ti (GA104) report against stock 621.47 in a VFIO guest ([`reports/rtx3070ti-ga104-vfio-2026-12-22.md`](reports/rtx3070ti-ga104-vfio-2026-12-22.md), [#188](https://github.com/nvdriver/nvdriver-windows/pull/188)).
+
+A report like these, with what was run and what was not, is as welcome as code.
+
 ## License
 
 Released under the [MIT License](LICENSE).
