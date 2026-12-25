@@ -3719,3 +3719,219 @@ fn private_slot_returns_after_a_completed_invalidate() {
     }
     assert_eq!(crate::host::pool_balance(), before);
 }
+
+// The fatal state, the unanswered count, the ECC acknowledgement and the
+// shutdown unload, on the same fake ring.
+fn fake_now() -> u64 {
+    unsafe { crate::nt::KeQueryUnbiasedInterruptTime() }
+}
+
+fn sent_rpc(f: &mut Fixture, slot: u32) -> RpcHeader {
+    let s = unsafe { &mut *f.session };
+    let start = s.queues.cmdq_entry(slot) as usize + MSG_ELEM_HDR_620_NO_ENC;
+    let mem = unsafe { s.shm_dma.as_mut().unwrap().as_bytes_mut() };
+    RpcHeader::decode(&mem[start..start + RPC_HEADER_BYTES]).unwrap()
+}
+
+#[test]
+fn a_fatal_event_ends_the_wait_and_refuses_every_later_request() {
+    for id in [event::PMU_HALTED, event::FORCED_DRIVER_SHUTDOWN] {
+        let mut f = Fixture::new();
+        f.inject_legacy_event(0, id, 0);
+        f.bar.write32(NV_PGSP_QUEUE_TAIL_0, 1);
+        let s = unsafe { &mut *f.session };
+        s.ready = true;
+        let start = fake_now();
+        // The request is sent, the event arrives instead of the reply,
+        // and the wait is over long before its 500 ms.
+        assert_eq!(
+            s.forward_rm_free_live(&mut f.bar, 11, 22, 33),
+            Err(NvStatus::RESET_REQUIRED)
+        );
+        assert!(fake_now() - start < 1_000_000, "{id:#x}");
+        assert!(s.health.fatal());
+        assert_eq!(s.health.unanswered(), 0);
+        let (seq, head) = (s.rpc_seq, f.bar.read32(NV_PGSP_QUEUE_HEAD_0));
+        assert_eq!((seq, head), (1, 1));
+        // Nothing further is sent by any of the four request paths.
+        let mut arg = [0u8; 16];
+        assert_eq!(
+            s.forward_rm_free_live(&mut f.bar, 11, 22, 33),
+            Err(NvStatus::RESET_REQUIRED)
+        );
+        assert_eq!(
+            s.forward_rm_control_obj_live(&mut f.bar, 11, 22, METHOD, &mut arg),
+            Err(NvStatus::RESET_REQUIRED)
+        );
+        assert_eq!(
+            s.send_live_rpc(&mut f.bar, func::NOP, &mut arg, 1000),
+            Err(NvStatus::RESET_REQUIRED)
+        );
+        assert_eq!(
+            s.forward_rm_alloc_live(&mut f.bar, 11, 22, 33, 0x80, &mut arg),
+            AllocReceipt::Absent(NvStatus::RESET_REQUIRED)
+        );
+        assert_eq!((s.rpc_seq, f.bar.read32(NV_PGSP_QUEUE_HEAD_0)), (seq, head));
+        // A stop does not talk to it either, and ends the fatal state for
+        // the next start.
+        unsafe { s.stop_live(&mut f.bar) };
+        assert_eq!((s.rpc_seq, f.bar.read32(NV_PGSP_QUEUE_HEAD_0)), (seq, head));
+        assert!(!s.ready && !s.health.fatal());
+    }
+}
+
+#[test]
+fn the_third_unanswered_request_in_a_row_gives_gsp_rm_up() {
+    let mut f = Fixture::new();
+    let s = unsafe { &mut *f.session };
+    s.ready = true;
+    for n in 1..=2 {
+        assert_eq!(
+            s.forward_rm_free_live(&mut f.bar, 11, 22, 33),
+            Err(NvStatus::TIMEOUT)
+        );
+        assert_eq!((s.health.unanswered(), s.health.fatal()), (n, false));
+    }
+    // An answer starts the run again.
+    let mut reply = RpcHeader::request(func::FREE, 16, s.rpc_seq, 0);
+    reply.rpc_result = 0;
+    pack_message_620(f.page(0), NVDM_TYPE_RM_RPC, &reply, &[0; 16], false, None).unwrap();
+    f.bar.write32(NV_PGSP_QUEUE_TAIL_0, 1);
+    let s = unsafe { &mut *f.session };
+    assert_eq!(
+        s.forward_rm_free_live(&mut f.bar, 11, 22, 33),
+        Ok(NvStatus::OK)
+    );
+    assert_eq!(s.health.unanswered(), 0);
+    let mut arg = [0u8; 16];
+    assert_eq!(
+        s.forward_rm_control_obj_live(&mut f.bar, 11, 22, METHOD, &mut arg),
+        Err(NvStatus::TIMEOUT)
+    );
+    assert_eq!(
+        s.forward_rm_alloc_live(&mut f.bar, 11, 22, 33, 0x80, &mut arg),
+        AllocReceipt::Unresolved(NvStatus::TIMEOUT)
+    );
+    assert!(!s.health.fatal());
+    assert_eq!(
+        s.send_live_rpc(&mut f.bar, func::NOP, &mut arg, 1000),
+        Err(NvStatus::TIMEOUT)
+    );
+    assert!(s.health.fatal());
+    let seq = s.rpc_seq;
+    assert_eq!(
+        s.forward_rm_free_live(&mut f.bar, 11, 22, 33),
+        Err(NvStatus::RESET_REQUIRED)
+    );
+    assert_eq!(s.rpc_seq, seq);
+}
+
+#[test]
+fn an_ecc_fast_path_event_is_acknowledged_once_without_a_wait() {
+    let mut f = Fixture::new();
+    f.inject_legacy_event(0, event::ECC_POSSIBLE_ERR_FAST_PATH, 0);
+    f.bar.write32(NV_PGSP_QUEUE_TAIL_0, 1);
+    let start = fake_now();
+    assert!(matches!(
+        f.receive(),
+        Ok(Some(Msg620::Rpc(h, 0))) if h.function == event::ECC_POSSIBLE_ERR_FAST_PATH
+    ));
+    assert!(fake_now() - start < 10_000);
+    let ack = sent_rpc(&mut f, 0);
+    assert_eq!(
+        (ack.function, ack.length as usize, ack.sequence),
+        (func::ECC_NOTIFIER_WRITE_ACK, RPC_HEADER_BYTES, 0)
+    );
+    let s = unsafe { &mut *f.session };
+    assert_eq!((s.rpc_seq, f.bar.read32(NV_PGSP_QUEUE_HEAD_0)), (1, 1));
+    assert!(!s.health.fatal());
+    // No second acknowledgement without a second event.
+    assert!(matches!(f.receive(), Ok(None)));
+    let s = unsafe { &mut *f.session };
+    assert_eq!((s.rpc_seq, f.bar.read32(NV_PGSP_QUEUE_HEAD_0)), (1, 1));
+}
+
+#[test]
+fn a_gpu_that_is_gone_gets_no_request() {
+    let mut f = Fixture::new();
+    let s = unsafe { &mut *f.session };
+    s.ready = true;
+    s.mark_gone();
+    let mut arg = [0u8; 16];
+    assert_eq!(
+        s.forward_rm_free_live(&mut f.bar, 11, 22, 33),
+        Err(NvStatus::GPU_IS_LOST)
+    );
+    assert_eq!(
+        s.forward_rm_control_obj_live(&mut f.bar, 11, 22, METHOD, &mut arg),
+        Err(NvStatus::GPU_IS_LOST)
+    );
+    assert_eq!((s.rpc_seq, f.bar.read32(NV_PGSP_QUEUE_HEAD_0)), (0, 0));
+    unsafe { s.shutdown_unload(&mut f.bar) };
+    assert_eq!((s.rpc_seq, f.bar.read32(NV_PGSP_QUEUE_HEAD_0)), (0, 0));
+    assert!(!s.ready);
+}
+
+fn sent_unload(f: &mut Fixture, slot: u32) -> (u32, u64) {
+    let s = unsafe { &mut *f.session };
+    let start = s.queues.cmdq_entry(slot) as usize;
+    let mem = unsafe { s.shm_dma.as_mut().unwrap().as_bytes_mut() };
+    let (kind, body) = unpack_raw_620(&mem[start..start + MSG_PAGE_BYTES], false).unwrap();
+    assert_eq!(kind, NVDM_TYPE_GMCAPI);
+    let header = GmcApiHeader::decode(body).unwrap();
+    assert_eq!(header.size, 8);
+    let flags = u64::from_le_bytes(
+        body[GMCAPI_HEADER_BYTES..GMCAPI_HEADER_BYTES + 8]
+            .try_into()
+            .unwrap(),
+    );
+    (header.command_id(), flags)
+}
+
+#[test]
+fn shutdown_unload_sends_flags_8_and_waits_only_for_the_processor() {
+    // The processor reports suspended (mailbox 0 bit 31) or halted.
+    for (register, value) in [
+        (NV_PGSP_FALCON_MAILBOX0, 1u32 << 31),
+        (NV_PGSP_RISCV_CPUCTL, RISCV_CPUCTL_HALTED),
+    ] {
+        let mut f = Fixture::new();
+        let s = unsafe { &mut *f.session };
+        s.ready = true;
+        s.fsp_sent = true;
+        // The register changes only after the request: a bit that was
+        // set before it proves nothing about this unload.
+        let start = fake_now();
+        crate::host::script_register_after_send(register, value);
+        unsafe { s.shutdown_unload(&mut f.bar) };
+        assert!(fake_now() - start < 1_000_000);
+        assert_eq!(
+            sent_unload(&mut f, 0),
+            (gmcapi_cmd::GSP_UNLOAD, gmcapi_cmd::UNLOAD_SHUTDOWN)
+        );
+        let s = unsafe { &mut *f.session };
+        assert!(!s.ready && s.fsp_sent && s.shm_dma.is_some());
+        assert_eq!((s.rpc_seq, f.bar.read32(NV_PGSP_QUEUE_HEAD_0)), (1, 1));
+        // A later D0 or a second D3 sends nothing.
+        unsafe { s.shutdown_unload(&mut f.bar) };
+        assert_eq!(
+            s.forward_rm_free_live(&mut f.bar, 11, 22, 33),
+            Err(NvStatus::NOT_SUPPORTED)
+        );
+        assert_eq!((s.rpc_seq, f.bar.read32(NV_PGSP_QUEUE_HEAD_0)), (1, 1));
+    }
+}
+
+#[test]
+fn shutdown_unload_gives_up_after_its_bound_and_keeps_the_dma() {
+    let mut f = Fixture::new();
+    let s = unsafe { &mut *f.session };
+    s.ready = true;
+    s.fsp_sent = true;
+    let start = fake_now();
+    unsafe { s.shutdown_unload(&mut f.bar) };
+    let waited = (fake_now() - start) / 10;
+    assert!((3_000_000..3_200_000).contains(&waited), "{waited}");
+    assert!(!s.ready && s.shm_dma.is_some());
+    assert_eq!(sent_unload(&mut f, 0).1, 8);
+}

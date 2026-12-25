@@ -90,6 +90,12 @@ pub mod gmcapi_cmd {
     /// `0x0001_0004` (`621.01` `0x1401ba4eb`): 8-byte `u64` flags payload (`0` = full driver
     /// unload; bit 0 = suspend).
     pub const GSP_UNLOAD: u32 = 0x0001_0004;
+    /// Flags word of `GSP_UNLOAD` (621.47 1401baeb6..1401baf1f): a sleep
+    /// sends 3, a hibernate 7, a shutdown or restart 8.
+    pub const UNLOAD_PM_TRANSITION: u64 = 1;
+    pub const UNLOAD_MODE_2: u64 = 2;
+    pub const UNLOAD_HIBERNATE: u64 = 4;
+    pub const UNLOAD_SHUTDOWN: u64 = 8;
     pub const GSP_SUSPEND: u32 = 0x0001_0004;
     pub const GSP_RESUME_DONE: u32 = 0x0001_0005;
 }
@@ -385,6 +391,8 @@ pub mod func {
     pub const GSP_INIT_POST_OBJGPU: u32 = 0x4a;
     pub const GSP_RM_CONTROL: u32 = 0x4c;
     pub const GSP_RM_ALLOC: u32 = 0x67;
+    /// Host to GSP-RM, empty payload, no reply (621.47 1402fe090).
+    pub const ECC_NOTIFIER_WRITE_ACK: u32 = 0xca;
     pub const NUM_FUNCTIONS_620: u32 = 233;
 }
 
@@ -398,12 +406,123 @@ pub mod event {
     pub const MMU_FAULT_QUEUED: u32 = 0x1005;
     pub const OS_ERROR_LOG: u32 = 0x1006;
     pub const UCODE_LIBOS_PRINT: u32 = 0x100c;
+    pub const GSP_LOCKDOWN_NOTICE: u32 = 0x101c;
     pub const GSP_POST_NOCAT_RECORD: u32 = 0x1020;
+    pub const FECS_ERROR: u32 = 0x1021;
+    pub const RECOVERY_ACTION: u32 = 0x1022;
+    pub const TRIGGER_BUGCHECK: u32 = 0x1023;
     pub const BIND_BAR2: u32 = 0x1024;
     pub const FORCED_DRIVER_SHUTDOWN: u32 = 0x1025;
     pub const GSP_LOAD_EXEC_GENERIC_BOOTLOADER: u32 = 0x1026;
     pub const GSP_LOAD_EXEC_HS_BINARY: u32 = 0x1027;
+    pub const PMU_HALTED: u32 = 0x1029;
+    pub const ECC_POSSIBLE_ERR_FAST_PATH: u32 = 0x102a;
     pub const NUM_EVENTS_620: u32 = 0x102e;
+}
+
+/// What the host does with an event besides logging it (621.47 dispatcher
+/// 1401b1e70).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EventAction {
+    None,
+    /// PMU_HALTED and FORCED_DRIVER_SHUTDOWN set the fatal byte.
+    Fatal,
+    /// ECC_POSSIBLE_ERR_FAST_PATH is answered with one
+    /// `func::ECC_NOTIFIER_WRITE_ACK`, sent without a reply wait.
+    AckEcc,
+}
+
+pub const fn event_action(function: u32) -> EventAction {
+    match function {
+        event::PMU_HALTED | event::FORCED_DRIVER_SHUTDOWN => EventAction::Fatal,
+        event::ECC_POSSIBLE_ERR_FAST_PATH => EventAction::AckEcc,
+        _ => EventAction::None,
+    }
+}
+
+/// Requests in a row that may go unanswered before GSP-RM is given up.
+/// Stock counts three since boot with its default timeout; the waits here
+/// are much shorter, so only an unbroken run counts.
+pub const UNANSWERED_LIMIT: u8 = 3;
+
+/// Whether requests may still be sent to this GSP-RM. A fatal state lasts
+/// until the firmware is started again.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub struct SessionHealth {
+    unanswered: u8,
+    fatal: bool,
+}
+
+impl SessionHealth {
+    pub const fn new() -> Self {
+        Self {
+            unanswered: 0,
+            fatal: false,
+        }
+    }
+
+    pub const fn fatal(&self) -> bool {
+        self.fatal
+    }
+
+    pub const fn unanswered(&self) -> u8 {
+        self.unanswered
+    }
+
+    pub fn set_fatal(&mut self) {
+        self.fatal = true;
+    }
+
+    /// A reply arrived for the request that was waited on.
+    pub fn answered(&mut self) {
+        self.unanswered = 0;
+    }
+
+    /// A wait ran to its deadline. True when this one made the state fatal.
+    pub fn timed_out(&mut self) -> bool {
+        self.unanswered = self.unanswered.saturating_add(1);
+        if self.unanswered >= UNANSWERED_LIMIT && !self.fatal {
+            self.fatal = true;
+            return true;
+        }
+        false
+    }
+
+    /// 621.47 1401ba91d refuses a send, and 1401ba3cc leaves a wait, with
+    /// this status once the fatal byte is set.
+    pub const fn gate(&self) -> Result<(), NvStatus> {
+        if self.fatal {
+            Err(NvStatus::RESET_REQUIRED)
+        } else {
+            Ok(())
+        }
+    }
+}
+
+/// What `DxgkDdiSetPowerState` does on the adapter beyond recording the
+/// state (621.47 141959184..141959226).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PowerStep {
+    /// D0, D1, D2, and D3 for sleep or hibernate: recorded only here.
+    Record,
+    /// D3 with a shutdown action: GSP-RM is unloaded.
+    ShutdownUnload,
+}
+
+/// `DEVICE_POWER_STATE` D3 and the three `POWER_ACTION` shutdown values
+/// (shutdown, shutdown-reset, shutdown-off), which stock treats alike.
+pub const POWER_DEVICE_D3: u32 = 4;
+pub const ADAPTER_HARDWARE_UID: u32 = 0xffff_ffff;
+
+pub const fn power_step(hardware_uid: u32, device_power_state: u32, action: u32) -> PowerStep {
+    if hardware_uid == ADAPTER_HARDWARE_UID
+        && device_power_state == POWER_DEVICE_D3
+        && matches!(action, 4..=6)
+    {
+        PowerStep::ShutdownUnload
+    } else {
+        PowerStep::Record
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1501,6 +1620,103 @@ impl ContinuationAssembler {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn events_that_change_the_session() {
+        assert_eq!(event_action(event::PMU_HALTED), EventAction::Fatal);
+        assert_eq!(
+            event_action(event::FORCED_DRIVER_SHUTDOWN),
+            EventAction::Fatal
+        );
+        assert_eq!(
+            event_action(event::ECC_POSSIBLE_ERR_FAST_PATH),
+            EventAction::AckEcc
+        );
+        for id in [
+            event::POST_EVENT,
+            event::RC_TRIGGERED,
+            event::MMU_FAULT_QUEUED,
+            event::OS_ERROR_LOG,
+            event::GSP_LOCKDOWN_NOTICE,
+            event::GSP_POST_NOCAT_RECORD,
+            event::FECS_ERROR,
+            event::RECOVERY_ACTION,
+            event::TRIGGER_BUGCHECK,
+            event::BIND_BAR2,
+        ] {
+            assert_eq!(event_action(id), EventAction::None, "{id:#x}");
+        }
+        assert_eq!(
+            [
+                event::GSP_LOCKDOWN_NOTICE,
+                event::FECS_ERROR,
+                event::RECOVERY_ACTION,
+                event::TRIGGER_BUGCHECK,
+                event::PMU_HALTED,
+                event::ECC_POSSIBLE_ERR_FAST_PATH,
+            ],
+            [0x101c, 0x1021, 0x1022, 0x1023, 0x1029, 0x102a]
+        );
+        assert_eq!(func::ECC_NOTIFIER_WRITE_ACK, 0xca);
+    }
+
+    #[test]
+    fn third_unanswered_request_in_a_row_is_fatal() {
+        let mut h = SessionHealth::new();
+        assert_eq!(h.gate(), Ok(()));
+        assert!(!h.timed_out());
+        assert!(!h.timed_out());
+        // An answer in between starts the run again.
+        h.answered();
+        assert!(!h.timed_out());
+        assert!(!h.timed_out());
+        assert_eq!(h.gate(), Ok(()));
+        assert!(h.timed_out());
+        assert_eq!(h.gate(), Err(NvStatus::RESET_REQUIRED));
+        assert_eq!(NvStatus::RESET_REQUIRED.0, 0x62);
+        // Reported once; an answer does not clear a fatal state.
+        assert!(!h.timed_out());
+        h.answered();
+        assert!(h.fatal());
+        assert_eq!(SessionHealth::new().gate(), Ok(()));
+    }
+
+    #[test]
+    fn a_fatal_event_refuses_without_any_timeout() {
+        let mut h = SessionHealth::new();
+        h.set_fatal();
+        assert_eq!(h.unanswered(), 0);
+        assert_eq!(h.gate(), Err(NvStatus::RESET_REQUIRED));
+    }
+
+    #[test]
+    fn only_d3_with_a_shutdown_action_on_the_adapter_unloads() {
+        let adapter = ADAPTER_HARDWARE_UID;
+        for action in 0..=7 {
+            let want = if (4..=6).contains(&action) {
+                PowerStep::ShutdownUnload
+            } else {
+                PowerStep::Record
+            };
+            assert_eq!(power_step(adapter, 4, action), want, "action {action}");
+            // A child device, and every state above D3, only records.
+            assert_eq!(power_step(0x100, 4, action), PowerStep::Record);
+            for state in 1..=3 {
+                assert_eq!(power_step(adapter, state, action), PowerStep::Record);
+            }
+        }
+        assert_eq!(gmcapi_cmd::UNLOAD_SHUTDOWN, 8);
+        assert_eq!(
+            gmcapi_cmd::UNLOAD_PM_TRANSITION | gmcapi_cmd::UNLOAD_MODE_2,
+            3
+        );
+        assert_eq!(
+            gmcapi_cmd::UNLOAD_PM_TRANSITION
+                | gmcapi_cmd::UNLOAD_MODE_2
+                | gmcapi_cmd::UNLOAD_HIBERNATE,
+            7
+        );
+    }
     #[test]
     fn recovery_event_is_bounded_by_both_declared_and_received_sizes() {
         let mut bytes = [0xa5; RPC_HEADER_BYTES + 64];

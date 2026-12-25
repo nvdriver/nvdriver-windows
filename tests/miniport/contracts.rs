@@ -7060,6 +7060,7 @@ fn adapter_queries_reach_the_firmware_one_at_a_time() {
         // only, as Dxgkrnl passes it to concurrent callbacks.
         let adapter = from_mut(ctx) as usize;
         let ptr = adapter as *const WddmAdapterContext;
+        let health = unsafe { &raw mut (*session).health };
         let issued = || unsafe {
             (
                 (&raw const (*session).rpc_seq).read(),
@@ -7078,6 +7079,10 @@ fn adapter_queries_reach_the_firmware_one_at_a_time() {
             alone.1.wrapping_sub(before.1),
         );
         assert!(step.0 != 0 && step.1 != 0, "the control was not issued");
+        // That was one unanswered request. Three more in a row would mark
+        // this firmware fatal before the last reader sends, so the run
+        // starts again here; this test is about the lock, not that rule.
+        unsafe { health.write(nv_win_core::gpu::gsp_rpc::SessionHealth::new()) };
 
         let finished = AtomicU32::new(0);
         let guard = GspLockGuard::acquire(unsafe { &(*ptr).gsp_lock });

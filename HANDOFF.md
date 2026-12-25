@@ -4,6 +4,19 @@ Running engineering log for `nvdriver-windows` (latest status at the top). Updat
 
 ---
 
+## 2026-12-25 · GSP-RM unload at shutdown; a fatal firmware state ends waits (20.0.16.2601, offline only)
+
+Issues #196, #217, #220, #239, #242, #249. Branch `fix/shutdown-unload-and-fatal-wait`. Nothing here has run on Windows or on a card: the Windows build, the stack and PE gates, the restart series and the forced-hang gate are still to do.
+
+- READ (stock 621.47, static): `DxgkDdiSetPowerState` to D3 on the adapter (uid FFFFFFFFh) with action 4, 5 or 6 unloads GSP-RM: message 10004h in function 26h with flags 8, no reply wait, then a wait for mailbox 0 bit 31 bounded by 1.5 times the RM default timeout (that value is not known statically); the DDI returns success whatever happens and a later D0 does nothing in RM.
+- READ in this tree: until now that DDI only recorded the state, so the card went into a restart with GSP-RM running. StopDevice sends the same message with flags 0, waits up to 5 s for a reply and tests `RISCV_CPUCTL` HALTED; it is not changed. Stock's unload does not wait for a reply on any path; what flags stock uses at StopDevice was not read.
+- New: D3 with a shutdown action runs the StopDevice order up to the channels (adapter withdrawn, users drained, completion thread joined, interrupt tree masked, channels freed), then sends the unload with flags 8 and waits at most 3 s for mailbox 0 bit 31 newly set, or HALTED. The session is left not ready, the DMA stays for a later StopDevice. Sleep and hibernate are as before (state recorded only). `Trial\Exp` bit 100_0000h restores the old behaviour.
+- READ (stock): PMU_HALTED (1029h) and FORCED_DRIVER_SHUTDOWN (1025h) set a fatal byte; a wait leaves and a send is refused with 62h; ECC_POSSIBLE_ERR_FAST_PATH (102Ah) is answered from the receive path with function CAh, empty, no reply wait; a third unanswered request since boot is fatal (same count in the Linux driver, `RPC_TIMEOUT_RESET_THRESHOLD`).
+- New: the same, with one deliberate difference: only three unanswered requests in a row count, because the waits here are 500 ms and stock's are its much longer default. Surprise removal marks the session gone (0Fh, no further request). The state is cleared by StopDevice and at the next start, not by an engine reset.
+- klog kinds: `GspFatal` (1 = event, 2 = third timeout), `GspTmo`, `GspEccAck`, `GspGone`, `GspShut` (1 suspended, 2 halted, 3 gone, 0 gave up; mailbox before and after; microseconds), `GspShutSkip`, `GspUnlSkip`, `PwrShut`.
+- [V] offline on Linux: fmt, clippy `-D warnings`, workspace tests, miniport tests (counts in the PR).
+- The hardware run must show: `GspShut` with 1 or 2 on a restart and its time; mailbox 0 bit 31 clear in normal operation (the wait ignores a bit that was already set); the restart series of #196 with and without the trial bit; shutdown, sleep and hibernate each once; the forced-hang gate with no `GspFatal`; no `GspTmo` during a benchmark.
+
 ## 2026-12-24 · 736 · Review fixes for PR #178: results on 20.0.16.2552 (now last good)
 
 Issue #153. PR #178, branch `perf/intr-completion`, code on `ed49d19` (2552, signed `.sys` SHA-256 `82898DEDCFC112AF0B3767112FB7B424A5AA6CCE042ADD725CEA7CCE0FE3694C`, `C:\Temp\pkg_2552`). All of it in the disposable VFIO Windows VM; nothing on bare metal. One hot install, two guarded restarts, minidump count 5 throughout (unchanged), boot guard 0 -> 1 on both boots.

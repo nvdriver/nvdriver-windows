@@ -3028,6 +3028,24 @@ unsafe extern "system" fn dxgk_ddi_stop_device(miniport_device_context: Pvoid) -
 /// the lifetime gate for every adapter field accessed by the worker.
 #[inline(never)]
 unsafe fn stop_runtime(ctx_ptr: *mut WddmAdapterContext) -> NtStatusRaw {
+    unsafe { stop_runtime_for(ctx_ptr, StopKind::Stop) }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StopKind {
+    /// StopDevice, RemoveDevice and the failed-start unwind.
+    Stop,
+    /// D3 for a shutdown or restart: the same order up to and including the
+    /// GSP-RM unload, which is sent with the shutdown flag and not waited
+    /// on for a reply. What a later StopDevice still releases (adapter
+    /// state, device information, the registered GPU) is left alone, and
+    /// every step before it is safe to run a second time. No log file is
+    /// written: the file systems may already be down.
+    Shutdown,
+}
+
+#[inline(never)]
+unsafe fn stop_runtime_for(ctx_ptr: *mut WddmAdapterContext, kind: StopKind) -> NtStatusRaw {
     unsafe { (*ctx_ptr).access.unbind() };
     clear_active_adapter_ctx(ctx_ptr);
     // Requests of the control device that read the context before it was
@@ -3068,6 +3086,14 @@ unsafe fn stop_runtime(ctx_ptr: *mut WddmAdapterContext) -> NtStatusRaw {
             return NtStatus::UNSUCCESSFUL.raw();
         }
         ctx.hw_exec = core::ptr::null_mut();
+    }
+    if kind == StopKind::Shutdown {
+        // BAR1 keeps its binding for the later StopDevice; nothing uses
+        // it once the channels are gone.
+        if !ctx.gsp_session.is_null() {
+            unsafe { (*ctx.gsp_session).shutdown_unload(&mut ctx.bar0_map) };
+        }
+        return NtStatus::SUCCESS.raw();
     }
     {
         // The device stops either way. Every other user of BAR1 is gone
@@ -3403,22 +3429,35 @@ unsafe extern "system" fn dxgk_ddi_control_interrupt3(
 
 unsafe extern "system" fn dxgk_ddi_set_power_state(
     miniport_device_context: Pvoid,
-    _hardware_uid: u32,
+    hardware_uid: u32,
     device_power_state: u32,
-    _action_type: u32,
+    action_type: u32,
 ) -> NtStatusRaw {
     klog::record(
         b"SetPwr",
-        u64::from(_hardware_uid),
+        u64::from(hardware_uid),
         u64::from(device_power_state),
-        u64::from(_action_type),
+        u64::from(action_type),
         0,
     );
     if miniport_device_context.is_null() {
         return NtStatus::INVALID_PARAMETER.raw();
     }
     let ctx = unsafe { &mut *miniport_device_context.cast::<WddmAdapterContext>() };
-    NtStatus::from_nv_status(ctx.wddm_state.set_power_state(device_power_state)).raw()
+    let status = NtStatus::from_nv_status(ctx.wddm_state.set_power_state(device_power_state)).raw();
+    // 621.47 141959a0b: D3 with a shutdown, restart or power-off action
+    // unloads GSP-RM. The DDI never fails because of it (1419592c0
+    // returns 0 whatever RM reports).
+    if status == 0
+        && nv_win_core::gpu::gsp_rpc::power_step(hardware_uid, device_power_state, action_type)
+            == nv_win_core::gpu::gsp_rpc::PowerStep::ShutdownUnload
+        && !crate::hw_exec::exp(crate::hw_exec::EXP_NO_SHUTDOWN_UNLOAD)
+    {
+        let stopped =
+            unsafe { stop_runtime_for(miniport_device_context.cast(), StopKind::Shutdown) };
+        klog::record(b"PwrShut", u64::from(stopped as u32), 0, 0, 0);
+    }
+    status
 }
 
 unsafe extern "system" fn dxgk_ddi_reset_device(_miniport_device_context: Pvoid) {}
@@ -9035,6 +9074,15 @@ unsafe extern "system" fn dxgk_ddi_notify_surprise_removal(
     _removal_type: u32,
 ) -> NtStatusRaw {
     if !miniport_device_context.is_null() {
+        // No request is sent to a GPU that is gone, and a wait in progress
+        // ends on its next pass instead of at its deadline. The session
+        // lock is not taken: the waiter holds it.
+        let session =
+            unsafe { (*miniport_device_context.cast::<WddmAdapterContext>()).gsp_session };
+        if !session.is_null() {
+            unsafe { (*session).mark_gone() };
+            klog::record(b"GspGone", u64::from(_removal_type), 0, 0, 0);
+        }
         clear_active_adapter_ctx(miniport_device_context.cast::<WddmAdapterContext>());
     }
     NtStatus::SUCCESS.raw()

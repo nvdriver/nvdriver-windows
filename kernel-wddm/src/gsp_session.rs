@@ -37,8 +37,8 @@ use nv_win_core::gpu::gsp_queue::{
 };
 use nv_win_core::gpu::gsp_rpc::{
     event, func, gmcapi_cmd, pack_gmcapi_620, pack_message_620, pack_rpc_chunk_620, unpack_raw_620,
-    BootPhase, Error as RpcError, GmcApiHeader, GspStaticConfigInfo, GspSystemInfo, InitEffect,
-    R620Interfaces, R620StaticConfig, RecoveryEvent, RpcHeader, GMCAPI_HEADER_BYTES,
+    BootPhase, Error as RpcError, EventAction, GmcApiHeader, GspStaticConfigInfo, GspSystemInfo,
+    InitEffect, R620Interfaces, R620StaticConfig, RecoveryEvent, RpcHeader, GMCAPI_HEADER_BYTES,
     MCTP_MAGIC_SEEN, MSG_ELEM_HDR_620_NO_ENC, MSG_PAGE_BYTES, NVDM_TYPE_GMCAPI, NVDM_TYPE_RM_RPC,
     NV_PGSP_CMDQ_TAIL_0, NV_PGSP_MSGQ_TAIL_0, NV_PGSP_QUEUE_HEAD_0, NV_PGSP_QUEUE_TAIL_0,
     RPC_HEADER_BYTES,
@@ -247,6 +247,10 @@ pub struct GspRuntimeSession {
     commands: CommandQueue,
     messages: MessageCursor,
     pub rpc_seq: u32,
+    /// Unanswered requests and the fatal state of this GSP-RM.
+    pub health: nv_win_core::gpu::gsp_rpc::SessionHealth,
+    /// Set by the surprise-removal notification, read by every wait.
+    pub gone: core::sync::atomic::AtomicBool,
     pub log_cursor: LibosLogCursor,
     pub cc_state: ConfidentialComputeState,
     pub static_info: GspStaticConfigInfo,
@@ -299,6 +303,38 @@ impl GspRuntimeSession {
         } else {
             None
         }
+    }
+
+    /// 621.47 1401ba91d refuses a send to a GSP-RM marked fatal, and
+    /// 1401ba10e..86 ends a wait on a GPU that is gone. `None` while
+    /// requests may be sent.
+    pub(crate) fn refusal(&self) -> Option<NvStatus> {
+        if self.gone.load(core::sync::atomic::Ordering::Acquire) {
+            return Some(NvStatus::GPU_IS_LOST);
+        }
+        self.health.gate().err()
+    }
+
+    /// From `DxgkDdiNotifySurpriseRemoval`, without the session lock: a
+    /// wait in progress reads it on its next pass.
+    pub(crate) fn mark_gone(&self) {
+        self.gone.store(true, core::sync::atomic::Ordering::Release);
+    }
+
+    /// A request went unanswered. The third in a row marks GSP-RM fatal.
+    #[inline(never)]
+    fn wait_expired(&mut self, function: u32, sequence: u32) -> NvStatus {
+        klog::record(
+            b"GspTmo",
+            u64::from(function),
+            u64::from(sequence),
+            u64::from(self.health.unanswered()) + 1,
+            0,
+        );
+        if self.health.timed_out() {
+            klog::record(b"GspFatal", 2, u64::from(function), u64::from(sequence), 0);
+        }
+        NvStatus::TIMEOUT
     }
 
     /// Allocates and zero-initializes a `GspRuntimeSession` in NonPagedPool.
@@ -528,7 +564,37 @@ impl GspRuntimeSession {
                         }
                         Ok(None) => {}
                     }
-                    Msg620::Rpc(rpc, plen)
+                    match nv_win_core::gpu::gsp_rpc::event_action(rpc.function) {
+                        EventAction::None => Msg620::Rpc(rpc, plen),
+                        EventAction::Fatal => {
+                            if !self.health.fatal() {
+                                klog::record(
+                                    b"GspFatal",
+                                    1,
+                                    u64::from(rpc.function),
+                                    u64::from(rpc.sequence),
+                                    0,
+                                );
+                            }
+                            self.health.set_fatal();
+                            Msg620::Rpc(rpc, plen)
+                        }
+                        EventAction::AckEcc => {
+                            // 1401b1f84 -> 1402fe090: one send from within
+                            // the receive path, no reply wait. The send
+                            // reuses the scratch page, so the event is
+                            // returned without its payload.
+                            let sent = self.push_rpc(Some(bar0), func::ECC_NOTIFIER_WRITE_ACK, &[]);
+                            klog::record(
+                                b"GspEccAck",
+                                u64::from(rpc.sequence),
+                                u64::from(sent.is_ok()),
+                                u64::from(sent.unwrap_or(0)),
+                                0,
+                            );
+                            Msg620::Rpc(rpc, 0)
+                        }
+                    }
                 }
                 Err(_) => {
                     klog::record(b"GspRpcEr", body.len() as u64, 0, 0, 0);
@@ -749,7 +815,16 @@ impl GspRuntimeSession {
             return;
         }
         let gsp_active = (bar0.read32(NV_PGSP_RISCV_CPUCTL) & RISCV_CPUCTL_ACTIVE) != 0;
-        if self.ready || (self.fsp_sent && self.shm_dma.is_some() && gsp_active) {
+        let refused = self.refusal();
+        if let Some(status) = refused {
+            // Nothing is sent to a GSP-RM marked fatal or to a GPU that
+            // is gone; the halt check below still decides about the DMA.
+            klog::record(b"GspUnlSkip", u64::from(status.0), 0, 0, 0);
+            self.ready = false;
+        }
+        if refused.is_none()
+            && (self.ready || (self.fsp_sent && self.shm_dma.is_some() && gsp_active))
+        {
             // R620 (`621.01` `0x1401ba4eb`): `GMCAPI_CMD_GSP_UNLOAD (0x0001_0004)` with 8-byte
             // `0u64` flags payload cleanly shuts down GSP-RM, tears down WPR2, and halts RISC-V.
             zero_bytes(&mut self.wire_buf[..8]);
@@ -792,6 +867,8 @@ impl GspRuntimeSession {
             u64::from(bar0.read32(NV_PFB_PRI_MMU_WPR2_ADDR_LO)),
             u64::from(bar0.read32(NV_PFB_PRI_MMU_WPR2_ADDR_HI)),
         );
+        // The next start boots GSP-RM again and begins a new count.
+        self.health = nv_win_core::gpu::gsp_rpc::SessionHealth::new();
         if halted {
             fsp::program_sysmem_flush(bar0, 0);
             self.fsp_sent = false;
@@ -801,6 +878,70 @@ impl GspRuntimeSession {
             klog::record(b"GspLeakDm", 1, 0, 0, 0);
             self.phase = BootPhase::Reset;
         }
+    }
+
+    /// GSP-RM unload for a shutdown or restart (621.47 140123820 ->
+    /// 1401badc0 with mode 0): `GSP_UNLOAD` with flags 8 is sent and no
+    /// reply is waited for; the only wait is for the processor to report
+    /// itself suspended (mailbox 0 bit 31, 14096fff0) or halted, and it is
+    /// bounded. A failure is recorded and never returned: the power DDI
+    /// succeeds whatever GSP-RM does. The DMA stays allocated; a later
+    /// StopDevice releases it through `stop_live` once the halt is seen.
+    #[inline(never)]
+    pub unsafe fn shutdown_unload(&mut self, bar0: &mut MappedBar0) {
+        const SUSPENDED: u32 = 1 << 31;
+        const WAIT_US: u64 = 3_000_000;
+        if !self.ready {
+            return;
+        }
+        // From here nothing else is sent to this GSP-RM.
+        self.ready = false;
+        if !bar0.contains32(0) {
+            return;
+        }
+        if bar0.read32(0) == u32::MAX {
+            self.mark_gone();
+        }
+        if let Some(status) = self.refusal() {
+            klog::record(b"GspShutSkip", u64::from(status.0), 0, 0, 0);
+            return;
+        }
+        let before = bar0.read32(NV_PGSP_FALCON_MAILBOX0);
+        let flags = nv_win_core::gpu::gsp_rpc::gmcapi_cmd::UNLOAD_SHUTDOWN;
+        self.wire_buf[..8].copy_from_slice(&flags.to_le_bytes());
+        let sent = self.push_wire_gmcapi(Some(bar0), gmcapi_cmd::GSP_UNLOAD, 8, 0);
+        let start = now_us();
+        let dl = start.saturating_add(WAIT_US);
+        let mut done = 0u64;
+        while sent.is_ok() && now_us() < dl {
+            // Events keep arriving until the processor stops; reading
+            // them keeps the ring from filling.
+            let _ = self.recv_msg_620(bar0, 2000);
+            let cpuctl = bar0.read32(NV_PGSP_RISCV_CPUCTL);
+            let mailbox = bar0.read32(NV_PGSP_FALCON_MAILBOX0);
+            if cpuctl == u32::MAX && mailbox == u32::MAX {
+                done = 3;
+                break;
+            }
+            if cpuctl & RISCV_CPUCTL_HALTED != 0 {
+                done = 2;
+                break;
+            }
+            // A value that was already set before the request proves
+            // nothing about this unload.
+            if mailbox & SUSPENDED != 0 && before & SUSPENDED == 0 {
+                done = 1;
+                break;
+            }
+            sleep_us(2_000);
+        }
+        klog::record(
+            b"GspShut",
+            done | (u64::from(sent.is_err()) << 8),
+            u64::from(bar0.read32(NV_PGSP_RISCV_CPUCTL)),
+            (u64::from(before) << 32) | u64::from(bar0.read32(NV_PGSP_FALCON_MAILBOX0)),
+            now_us().saturating_sub(start),
+        );
     }
 
     /// Releases the temporary `ucodes_ga10x.bin` Radix3 DMA buffers (freed right after
@@ -948,6 +1089,9 @@ impl GspRuntimeSession {
             return Err(NvStatus::STATE_IN_USE);
         }
         self.release_dma();
+        self.health = nv_win_core::gpu::gsp_rpc::SessionHealth::new();
+        self.gone
+            .store(false, core::sync::atomic::Ordering::Release);
 
         // Pre-flight WPR2 guard (`kgspIsWpr2Up_GH100`, `621.01` `0x140955850`): if WPR2 is
         // already locked from an abnormal prior shutdown, FSP will refuse a second CoT.
@@ -1901,6 +2045,9 @@ impl GspRuntimeSession {
         if !self.ready || self.shm_dma.is_none() {
             return Err(NvStatus::NOT_SUPPORTED);
         }
+        if let Some(status) = self.refusal() {
+            return Err(status);
+        }
         let seq = self.push_rpc(Some(bar0), function, payload)?;
         let dl = now_us().saturating_add(timeout_us);
         while now_us() < dl {
@@ -1913,12 +2060,16 @@ impl GspRuntimeSession {
                     if pstart + n <= self.scratch.len() {
                         payload[..n].copy_from_slice(&self.scratch[pstart..pstart + n]);
                     }
+                    self.health.answered();
                     return Ok(NvStatus(rpc.rpc_result));
                 }
                 _ => {}
             }
+            if let Some(status) = self.refusal() {
+                return Err(status);
+            }
         }
-        Err(NvStatus::TIMEOUT)
+        Err(self.wait_expired(function, seq))
     }
 
     /// Forwards one flat RM control live to RTX 5090 GSP-RM targeting an arbitrary `(client, object)`.
@@ -1934,6 +2085,9 @@ impl GspRuntimeSession {
         use nv_win_core::gpu::gsp_rpc::{RmControlHeader, RM_CONTROL_HEADER_BYTES};
         if !self.ready || client == 0 || object == 0 {
             return Err(NvStatus::NOT_SUPPORTED);
+        }
+        if let Some(status) = self.refusal() {
+            return Err(status);
         }
         let total = RM_CONTROL_HEADER_BYTES
             .checked_add(params.len())
@@ -1954,6 +2108,7 @@ impl GspRuntimeSession {
             let left = dl.saturating_sub(now_us());
             match self.recv_msg_620(bar0, left.min(25_000))? {
                 Some(Msg620::Rpc(rpc, plen)) if parts.matches(&rpc) => {
+                    self.health.answered();
                     let start = MSG_ELEM_HDR_620_NO_ENC + RPC_HEADER_BYTES;
                     let data = self
                         .scratch
@@ -1996,8 +2151,11 @@ impl GspRuntimeSession {
                 }
                 _ => {}
             }
+            if let Some(status) = self.refusal() {
+                return Err(status);
+            }
         }
-        Err(NvStatus::TIMEOUT)
+        Err(self.wait_expired(func::GSP_RM_CONTROL, seq))
     }
 
     /// Forwards one flat `NV0080` or `NV2080` RM control live to RTX 5090 GSP-RM using the
@@ -2089,6 +2247,9 @@ impl GspRuntimeSession {
         if !self.ready || client == 0 {
             return AllocReceipt::Absent(NvStatus::NOT_SUPPORTED);
         }
+        if let Some(status) = self.refusal() {
+            return AllocReceipt::Absent(status);
+        }
         let req = RmAllocHeader {
             client,
             parent,
@@ -2134,6 +2295,7 @@ impl GspRuntimeSession {
                     if rpc.function == func::GSP_RM_ALLOC && rpc.sequence == seq =>
                 {
                     let pstart = MSG_ELEM_HDR_620_NO_ENC + RPC_HEADER_BYTES;
+                    self.health.answered();
                     if rpc.rpc_result != 0 {
                         return Err(rpc_status(rpc.rpc_result, false));
                     }
@@ -2158,8 +2320,11 @@ impl GspRuntimeSession {
                 }
                 _ => {}
             }
+            if let Some(status) = self.refusal() {
+                return Err(status);
+            }
         }
-        Err(NvStatus::TIMEOUT)
+        Err(self.wait_expired(func::GSP_RM_ALLOC, seq))
     }
 
     /// Frees an RM object live on RTX 5090 GSP-RM (`func::FREE = 0x0a`, `FreePayload`).
@@ -2174,6 +2339,9 @@ impl GspRuntimeSession {
         use nv_win_core::gpu::gsp_rpc::{FreePayload, FREE_PAYLOAD_BYTES};
         if !self.ready || client == 0 || object == 0 {
             return Err(NvStatus::NOT_SUPPORTED);
+        }
+        if let Some(status) = self.refusal() {
+            return Err(status);
         }
         let req = FreePayload {
             client,
@@ -2194,12 +2362,16 @@ impl GspRuntimeSession {
                     // 1402fa1c2 and 1402fe2b4 preserve the common
                     // synchronous result, including on a header-only
                     // response. P+0c at 1402fe2cf is diagnostic only.
+                    self.health.answered();
                     return Ok(nv_win_core::gpu::gsp_rpc::rpc_status(rpc.rpc_result, false));
                 }
                 _ => {}
             }
+            if let Some(status) = self.refusal() {
+                return Err(status);
+            }
         }
-        Err(NvStatus::TIMEOUT)
+        Err(self.wait_expired(func::FREE, seq))
     }
 
     /// Queries live GPU temperature in deci-Celsius (`1 = 0.1 C`, matching `DXGK_ADAPTER_PERFDATA`)

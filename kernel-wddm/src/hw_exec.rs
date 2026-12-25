@@ -275,6 +275,11 @@ pub const EXP_ONE_MAIN_KICK: u32 = 4;
 pub const EXP_TIMESLICE_COMPUTE: u32 = 0x10;
 pub const EXP_TIMESLICE_GRAPHICS: u32 = 0x20;
 
+/// `DxgkDdiSetPowerState` to D3 for a shutdown or restart only records the
+/// state, as before, and leaves GSP-RM running. Without the bit GSP-RM is
+/// unloaded there, as stock does. For a paired restart series.
+pub const EXP_NO_SHUTDOWN_UNLOAD: u32 = 0x100_0000;
+
 #[inline]
 pub fn exp(bit: u32) -> bool {
     EXP.load(Ordering::Relaxed) & bit != 0
