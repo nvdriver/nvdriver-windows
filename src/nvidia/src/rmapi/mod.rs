@@ -199,6 +199,7 @@ pub struct RmServer {
     cpu: cpu::CpuInfo,
     os_version: OsVersionInfo,
     next_client_handle: u32,
+    next_escape_token: u32,
     /// Process whose request is being dispatched. Only set inside `with_caller`.
     caller: u64,
     next_gpu_va: u64,
@@ -239,6 +240,7 @@ impl RmServer {
             cpu: cpu::CpuInfo::EMPTY,
             os_version: OsVersionInfo::EMPTY,
             next_client_handle: 0xC1D0_0001,
+            next_escape_token: 0x5A17_0001,
             caller: 0,
             next_gpu_va: GPU_VA_BASE,
             vram_total: DEFAULT_VRAM_BYTES,
@@ -266,6 +268,7 @@ impl RmServer {
         self.cpu = cpu::CpuInfo::EMPTY;
         self.os_version = OsVersionInfo::EMPTY;
         self.next_client_handle = 0xC1D0_0001;
+        self.next_escape_token = 0x5A17_0001;
         self.caller = 0;
         self.next_gpu_va = GPU_VA_BASE;
         self.vram_total = DEFAULT_VRAM_BYTES;
@@ -1208,11 +1211,35 @@ impl RmServer {
                 payload[0..4].copy_from_slice(&1u32.to_le_bytes());
                 Ok(())
             }
-            esc_id::KMD_QUERY_NVENC_CAPS => {
+            esc_id::KMD_QUERY_GPU_ID => {
                 if payload.len() < 4 {
                     return Err(NvStatus::INVALID_ARGUMENT);
                 }
-                payload[0..4].copy_from_slice(&controls::NVENC_SESSIONS_UNLIMITED.to_le_bytes());
+                payload[0..4].copy_from_slice(&self.gpu_id().to_le_bytes());
+                Ok(())
+            }
+            esc_id::KMD_NVAPI_NOP_2D => Ok(()),
+            esc_id::KMD_CUDA_INIT_ADAPTER => {
+                // Stock 621.47 leaves caller's +0x30 untouched and returns a fresh unique
+                // non-zero 32-bit token at +0x34 (`payload[4..8]`).
+                if payload.len() < 8 {
+                    return Err(NvStatus::INVALID_ARGUMENT);
+                }
+                let seq = self.next_escape_token;
+                self.next_escape_token = seq.wrapping_add(1).max(1);
+                let mut x = seq.wrapping_mul(0x9e37_79b1);
+                x ^= x >> 16;
+                x = x.wrapping_mul(0x85eb_ca6b);
+                x ^= x >> 13;
+                let token = if x == 0 { 1 } else { x };
+                payload[4..8].copy_from_slice(&token.to_le_bytes());
+                Ok(())
+            }
+            esc_id::KMD_CUDA_QUERY_GPU_VA_CAPS => {
+                if payload.len() < 4 {
+                    return Err(NvStatus::INVALID_ARGUMENT);
+                }
+                payload[0..4].copy_from_slice(&0u32.to_le_bytes());
                 Ok(())
             }
             esc_id::KMD_QUERY_TCC_MODE | esc_id::KMD_NVML_QUERY_POWER_STATE => {
@@ -1222,9 +1249,7 @@ impl RmServer {
                 }
                 Ok(())
             }
-            esc_id::KMD_CUDA_INIT_ADAPTER
-            | esc_id::KMD_CUDA_QUERY_GPU_VA_CAPS
-            | esc_id::KMD_CUDA_FREE_SYNC_OBJ
+            esc_id::KMD_CUDA_FREE_SYNC_OBJ
             | esc_id::KMD_CUDA_SET_CONTEXT_ATTR
             | esc_id::KMD_CUDA_QUERY_ENGINE_CAPS
             | esc_id::KMD_CUDA_RESERVE_VA
@@ -1398,14 +1423,25 @@ impl RmServer {
             }
             esc_id::KMD_CUDA_QUERY_UVA_RANGE => {
                 // `nvcuda64.dll` (`0x1804c5b75` / `0x1804df83e`, `0x45` B = `0x30` hdr + 21 B):
-                // payload[0] = valid (1), payload[5..13] = va_start, payload[13..21] = va_end.
+                // payload[0] = valid (1), payload[1..5] = gran, payload[5..13] = va_start,
+                // payload[13..21] = va_end. Stock 621.47 on GA10x reports 2 MiB gran and
+                // [0x2000_0000, 0xffff_ffff].
                 if payload.len() < 0x15 {
                     return Err(NvStatus::INVALID_ARGUMENT);
                 }
                 payload.fill(0);
                 payload[0] = 1;
-                payload[5..13].copy_from_slice(&0x0000_0100_0000_0000u64.to_le_bytes());
-                payload[13..21].copy_from_slice(&0x0000_7000_0000_0000u64.to_le_bytes());
+                if matches!(
+                    identity.map(|id| id.arch_family),
+                    Some(crate::gpu::chip_arch::ArchFamily::Ampere)
+                ) {
+                    payload[1..5].copy_from_slice(&0x0020_0000u32.to_le_bytes());
+                    payload[5..13].copy_from_slice(&0x0000_0000_2000_0000u64.to_le_bytes());
+                    payload[13..21].copy_from_slice(&0x0000_0000_ffff_ffffu64.to_le_bytes());
+                } else {
+                    payload[5..13].copy_from_slice(&0x0000_0100_0000_0000u64.to_le_bytes());
+                    payload[13..21].copy_from_slice(&0x0000_7000_0000_0000u64.to_le_bytes());
+                }
                 Ok(())
             }
             esc_id::KMD_CUDA_QUERY_VA_162 => {
@@ -1468,6 +1504,91 @@ impl RmServer {
         }
     }
 
+    /// NVAPI physical/logical GPU enumeration and topology escapes (`0x0700_xxxx`,
+    /// issues `#129`, `#158`). Layouts verified against stock `621.47` (`[O]`):
+    /// - `0x0700_0002` attached GPUs (`0x238` B): `+0x34` count, `+0x38` `ids[64]`, `+0x138` `active[64]`
+    /// - `0x0700_0003` unattached GPUs (`0x238` B): `+0x34` count = 0
+    /// - `0x0700_0004` logical GPUs (`0x8538` B): `+0x34` count, `+0x38` entry `{ handle, ids[128], +0x204 n, +0x208 first, +0x210 1 }`
+    /// - `0x0700_0005` (`0x38` B): `+0x30` gpu_id -> `+0x34` logical handle (`0xaa00_0001`)
+    /// - `0x0700_0006` (`0x138` B): `+0x30` logical handle -> `+0x34` count, `+0x38` `ids[64]`
+    /// - `0x0700_0012` (`0xd038` B): trailing `1` at `+0xd034`
+    /// - `0x0700_0016` (`0x38` B): `+0x30` gpu_id -> `+0x34` primary gpu_id
+    /// - `0x0700_00ad` (`0x3c` B): `+0x34 = 0x3200`, `+0x38 = 1`
+    #[inline(never)]
+    fn handle_nvapi_enum(&self, id: u32, payload: &mut [u8]) -> Result<(), NvStatus> {
+        const LOGICAL: u32 = 0xaa00_0001;
+        let min_payload = match id {
+            esc_id::NVAPI_ENUM_LOGICAL_GPUS => 0x8508,
+            esc_id::NVAPI_GPU_TO_LOGICAL | esc_id::NVAPI_GPU_TO_PRIMARY => 0x08,
+            esc_id::NVAPI_LOGICAL_TO_GPUS => 0x108,
+            esc_id::NVAPI_QUERY_TOPOLOGY_12 => 0xd008,
+            esc_id::NVAPI_QUERY_CAPS_AD => 0x0c,
+            _ => 0x208,
+        };
+        if payload.len() < min_payload {
+            return Err(NvStatus::INVALID_ARGUMENT);
+        }
+        let attached = self.registration.attached();
+        let gpu_id = self.gpu_id();
+        let in0 = u32::from_le_bytes(payload[0..4].try_into().unwrap());
+        let mut wr = |off: usize, v: u32| payload[off..off + 4].copy_from_slice(&v.to_le_bytes());
+        match id {
+            esc_id::NVAPI_QUERY_CAPS_AD => {
+                wr(0x04, 0x3200);
+                wr(0x08, 1);
+            }
+            esc_id::NVAPI_GPU_TO_LOGICAL
+            | esc_id::NVAPI_GPU_TO_PRIMARY
+            | esc_id::NVAPI_LOGICAL_TO_GPUS => {
+                let want = if id == esc_id::NVAPI_LOGICAL_TO_GPUS {
+                    LOGICAL
+                } else {
+                    gpu_id
+                };
+                if !attached || in0 != want {
+                    return Err(NvStatus::INVALID_ARGUMENT);
+                }
+                match id {
+                    esc_id::NVAPI_GPU_TO_LOGICAL => wr(0x04, LOGICAL),
+                    esc_id::NVAPI_GPU_TO_PRIMARY => wr(0x04, gpu_id),
+                    _ => {
+                        wr(0x04, 1);
+                        wr(0x08, gpu_id);
+                    }
+                }
+            }
+            esc_id::NVAPI_QUERY_TOPOLOGY_12 => {
+                wr(0xd004, 1);
+            }
+            esc_id::NVAPI_ENUM_UNATTACHED_GPUS => {
+                wr(0x04, 0);
+            }
+            esc_id::NVAPI_ENUM_ATTACHED_GPUS => {
+                if attached {
+                    wr(0x04, 1);
+                    wr(0x08, gpu_id);
+                    wr(0x108, 1);
+                } else {
+                    wr(0x04, 0);
+                }
+            }
+            esc_id::NVAPI_ENUM_LOGICAL_GPUS => {
+                if attached {
+                    wr(0x04, 1);
+                    wr(0x08, LOGICAL);
+                    wr(0x0c, gpu_id);
+                    wr(0x20c, 1);
+                    wr(0x210, gpu_id);
+                    wr(0x218, 1);
+                } else {
+                    wr(0x04, 0);
+                }
+            }
+            _ => return Err(NvStatus::NOT_SUPPORTED),
+        }
+        Ok(())
+    }
+
     #[inline(never)]
     fn handle_share(&self, payload: &mut [u8]) -> Result<(), NvStatus> {
         let mut req = RmShare::decode(payload).map_err(|_| NvStatus::INVALID_ARGUMENT)?;
@@ -1506,6 +1627,14 @@ impl RmServer {
         let payload = &mut buf[NVL_ESC_HEADER_BYTES..];
         match hdr.escape_id {
             esc_id::KMD_QUERY_RECOVERY_STATS => return self.recovery.query(self.gpu_id(), buf),
+            esc_id::NVAPI_ENUM_ATTACHED_GPUS
+            | esc_id::NVAPI_ENUM_UNATTACHED_GPUS
+            | esc_id::NVAPI_ENUM_LOGICAL_GPUS
+            | esc_id::NVAPI_GPU_TO_LOGICAL
+            | esc_id::NVAPI_LOGICAL_TO_GPUS
+            | esc_id::NVAPI_QUERY_TOPOLOGY_12
+            | esc_id::NVAPI_GPU_TO_PRIMARY
+            | esc_id::NVAPI_QUERY_CAPS_AD => self.handle_nvapi_enum(hdr.escape_id, payload)?,
             esc_id::KMD_ADAPTER_INFO => self.handle_kmd_adapter_info(identity, payload)?,
             esc_id::KMD_GET_REGISTRY_DWORD => {
                 if payload.len() < 12 {
@@ -1560,7 +1689,8 @@ impl RmServer {
             | esc_id::KMD_D3D_SET_CTX_PROP
             | esc_id::KMD_D3D_QUERY_152
             | esc_id::KMD_D3D_QUERY_06B
-            | esc_id::KMD_QUERY_NVENC_CAPS
+            | esc_id::KMD_QUERY_GPU_ID
+            | esc_id::KMD_NVAPI_NOP_2D
             | esc_id::KMD_CUDA_QUERY_UVA_RANGE
             | esc_id::KMD_QUERY_WDDM_CAPS
             | esc_id::KMD_QUERY_TCC_MODE
@@ -6784,6 +6914,175 @@ mod tests {
         assert_eq!(rd(0x0024), 256); // 256-bit GDDR6X bus width
         assert_eq!(rd(0xb99c), 0xc7c0);
         assert_eq!(rd(0x1893), 0x7002);
+    }
+
+    #[test]
+    fn nvapi_enum_gpu_id_and_cuda_escapes_match_stock_621_47() {
+        let mut srv = RmServer::new();
+        srv.set_gpu_id(0x0100);
+        let mk_hdr = |eid: u32, sz: usize| NvlEscapeHeader {
+            signature: NVL_ESC_SIGNATURE,
+            version: NVL_ESC_VERSION_1_2,
+            size: sz as u32,
+            client_signature: NVL_ESC_CLIENT_SIGNATURE,
+            escape_id: eid,
+            reserved0: [0; 3],
+            context_id: 0,
+            reserved1: [0; 3],
+        };
+        let boot42 = (0x174 << 20) | (0xa << 16) | (0x1 << 12);
+        let ga104 = ProbedIdentity {
+            boot0: 0x1740_00a1,
+            boot42,
+            boot_id: BootId::decode(0x1740_00a1, boot42),
+            arch_family: ArchFamily::Ampere,
+            gsp_abi: GspAbiVersion::R620,
+            gsp_firmware: Some("gsp_ga10x.bin"),
+            pci_device_id: 0x2482,
+            pci_subsys_id: 0x1653_19da,
+        };
+
+        for (eid, sz, words) in [
+            (
+                esc_id::NVAPI_ENUM_ATTACHED_GPUS,
+                0x238usize,
+                &[(0x34usize, 1u32), (0x38, 0x0100), (0x138, 1)][..],
+            ),
+            (esc_id::NVAPI_ENUM_UNATTACHED_GPUS, 0x238, &[(0x34, 0)][..]),
+            (
+                esc_id::NVAPI_ENUM_LOGICAL_GPUS,
+                0x8538,
+                &[
+                    (0x34, 1),
+                    (0x38, 0xaa00_0001),
+                    (0x3c, 0x0100),
+                    (0x23c, 1),
+                    (0x240, 0x0100),
+                    (0x248, 1),
+                ][..],
+            ),
+            (
+                esc_id::NVAPI_GPU_TO_LOGICAL,
+                0x38,
+                &[(0x34, 0xaa00_0001)][..],
+            ),
+            (
+                esc_id::NVAPI_LOGICAL_TO_GPUS,
+                0x138,
+                &[(0x34, 1), (0x38, 0x0100)][..],
+            ),
+            (
+                esc_id::NVAPI_QUERY_TOPOLOGY_12,
+                0xd038,
+                &[(0x34, 0), (0xd034, 1)][..],
+            ),
+            (esc_id::NVAPI_GPU_TO_PRIMARY, 0x38, &[(0x34, 0x0100)][..]),
+            (
+                esc_id::NVAPI_QUERY_CAPS_AD,
+                0x3c,
+                &[(0x34, 0x3200), (0x38, 1)][..],
+            ),
+            (esc_id::KMD_QUERY_GPU_ID, 0x34, &[(0x30, 0x0100)][..]),
+            (esc_id::KMD_NVAPI_NOP_2D, 0x3c, &[][..]),
+            (esc_id::KMD_CUDA_QUERY_GPU_VA_CAPS, 0x38, &[(0x30, 0)][..]),
+        ] {
+            let mut buf = vec![0u8; sz];
+            mk_hdr(eid, sz)
+                .encode(&mut buf[..NVL_ESC_HEADER_BYTES])
+                .unwrap();
+            match eid {
+                esc_id::NVAPI_GPU_TO_LOGICAL | esc_id::NVAPI_GPU_TO_PRIMARY => {
+                    buf[0x30..0x34].copy_from_slice(&0x0100u32.to_le_bytes());
+                }
+                esc_id::NVAPI_LOGICAL_TO_GPUS => {
+                    buf[0x30..0x34].copy_from_slice(&0xaa00_0001u32.to_le_bytes());
+                }
+                _ => {}
+            }
+            assert_eq!(srv.dispatch_nvl_escape(Some(ga104), &mut buf), Ok(sz));
+            for &(off, want) in words {
+                assert_eq!(
+                    u32::from_le_bytes(buf[off..off + 4].try_into().unwrap()),
+                    want,
+                    "{eid:#x}+{off:#x}"
+                );
+            }
+            assert_eq!(
+                u32::from_le_bytes(buf[0x2c..0x30].try_into().unwrap()),
+                NVL_ESC_STATUS_SUCCESS
+            );
+        }
+
+        // Wrong GPU/logical IDs are rejected on lookup escapes.
+        for eid in [
+            esc_id::NVAPI_GPU_TO_LOGICAL,
+            esc_id::NVAPI_LOGICAL_TO_GPUS,
+            esc_id::NVAPI_GPU_TO_PRIMARY,
+        ] {
+            let sz = if eid == esc_id::NVAPI_LOGICAL_TO_GPUS {
+                0x138
+            } else {
+                0x38
+            };
+            let mut buf = vec![0u8; sz];
+            mk_hdr(eid, sz)
+                .encode(&mut buf[..NVL_ESC_HEADER_BYTES])
+                .unwrap();
+            buf[0x30..0x34].copy_from_slice(&0xdead_beefu32.to_le_bytes());
+            assert_eq!(
+                srv.dispatch_nvl_escape(Some(ga104), &mut buf),
+                Err(NvStatus::INVALID_ARGUMENT)
+            );
+        }
+
+        // 0x0100_0144 preserves caller +0x30 and returns distinct non-zero tokens at +0x34.
+        let mut init1 = vec![0u8; 0x3c];
+        mk_hdr(esc_id::KMD_CUDA_INIT_ADAPTER, 0x3c)
+            .encode(&mut init1[..NVL_ESC_HEADER_BYTES])
+            .unwrap();
+        init1[0x30..0x34].copy_from_slice(&0x1234_5678u32.to_le_bytes());
+        let mut init2 = init1.clone();
+        srv.dispatch_nvl_escape(Some(ga104), &mut init1).unwrap();
+        srv.dispatch_nvl_escape(Some(ga104), &mut init2).unwrap();
+        assert_eq!(&init1[0x30..0x34], &0x1234_5678u32.to_le_bytes());
+        assert_eq!(&init2[0x30..0x34], &0x1234_5678u32.to_le_bytes());
+        let tok1 = u32::from_le_bytes(init1[0x34..0x38].try_into().unwrap());
+        let tok2 = u32::from_le_bytes(init2[0x34..0x38].try_into().unwrap());
+        assert_ne!(tok1, 0);
+        assert_ne!(tok2, 0);
+        assert_ne!(tok1, tok2);
+
+        // 0x0100_0113 on Ampere returns stock 621.47 GA10x 32-bit UVA range.
+        let mut uva = vec![0u8; 0x45];
+        mk_hdr(esc_id::KMD_CUDA_QUERY_UVA_RANGE, 0x45)
+            .encode(&mut uva[..NVL_ESC_HEADER_BYTES])
+            .unwrap();
+        srv.dispatch_nvl_escape(Some(ga104), &mut uva).unwrap();
+        assert_eq!(uva[0x30], 1);
+        assert_eq!(
+            u32::from_le_bytes(uva[0x31..0x35].try_into().unwrap()),
+            0x20_0000
+        );
+        assert_eq!(
+            u64::from_le_bytes(uva[0x35..0x3d].try_into().unwrap()),
+            0x2000_0000
+        );
+        assert_eq!(
+            u64::from_le_bytes(uva[0x3d..0x45].try_into().unwrap()),
+            0xffff_ffff
+        );
+
+        // Detached adapter enumerates 0 attached / logical GPUs.
+        srv.detach_gpu();
+        let mut attached = vec![0u8; 0x238];
+        mk_hdr(esc_id::NVAPI_ENUM_ATTACHED_GPUS, 0x238)
+            .encode(&mut attached[..NVL_ESC_HEADER_BYTES])
+            .unwrap();
+        srv.dispatch_nvl_escape(Some(ga104), &mut attached).unwrap();
+        assert_eq!(
+            u32::from_le_bytes(attached[0x34..0x38].try_into().unwrap()),
+            0
+        );
     }
 }
 

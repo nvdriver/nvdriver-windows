@@ -9,6 +9,10 @@ $ErrorActionPreference = 'Stop'
 $packager = Join-Path $PSScriptRoot 'package_driver.ps1'
 $stage = Join-Path ([IO.Path]::GetTempPath()) ("nvdriver-check-" + [Guid]::NewGuid().ToString('N'))
 $names = @('nvcubins.bin', 'nvapi64_impl.dll', 'nvapi_impl.dll')
+$optionalNames = @(
+    'nvrtum64.dll', 'nvgpucomp64.dll', 'nvoptix.bin',
+    '_nvngx.dll', 'nvngx.dll', 'nvngx_dlssg.dll'
+)
 
 function Test-StagingResult([bool]$UseHostFiles) {
     & $packager -OutDir $stage -StageHostUmdData:$UseHostFiles
@@ -48,6 +52,23 @@ function Test-StagingResult([bool]$UseHostFiles) {
             }
         } elseif ((Test-Path -LiteralPath $file) -or $inf -match $item) {
             throw "Host companion leaked into clean package $name"
+        }
+    }
+    foreach ($name in $optionalNames) {
+        $file = Join-Path $stage $name
+        $item = [regex]::Escape($name)
+        if ($UseHostFiles) {
+            $src = Join-Path $folder $name
+            $expect = (Test-Path -LiteralPath $src) -and
+                ((Get-AuthenticodeSignature -LiteralPath $src).Status -eq 'Valid')
+            if ($expect) {
+                if (!(Test-Path -LiteralPath $file)) { throw "Missing optional companion $name" }
+                if ((Get-FileHash $file).Hash -ne (Get-FileHash $src).Hash) {
+                    throw "Optional companion differs from selected package for $name"
+                }
+            }
+        } elseif ((Test-Path -LiteralPath $file) -or $inf -match $item) {
+            throw "Optional host companion leaked into clean package $name"
         }
     }
     if (!$UseHostFiles -and $inf -match 'FileRepository\\') { throw 'Host path in clean package' }

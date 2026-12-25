@@ -91,7 +91,23 @@ function Find-LocalUmdPackage {
                 break
             }
         }
-        if ($valid) { return [pscustomobject]@{ Directory = $dir; Files = $files } }
+        if ($valid) {
+            # OptiX (nvoptix.dll) and DLSS/NGX (_nvngx.dll) load companion files from the
+            # active adapter's DriverStore directory (D3DKMT DRIVERSTOREPATH). Stage any
+            # Authenticode-verified optional companions present in this same matched package.
+            $optionalCompanions = @(
+                'nvrtum64.dll', 'nvgpucomp64.dll', 'nvoptix.bin',
+                '_nvngx.dll', 'nvngx.dll', 'nvngx_dlssg.dll'
+            )
+            foreach ($opt in $optionalCompanions) {
+                $optPath = Join-Path $dir $opt
+                if ((Test-Path -LiteralPath $optPath) -and
+                    (Get-AuthenticodeSignature -LiteralPath $optPath).Status -eq 'Valid') {
+                    $files += $opt
+                }
+            }
+            return [pscustomobject]@{ Directory = $dir; Files = $files }
+        }
     }
     throw 'Could not match signed local UMD companions to the installed NVAPI loaders.'
 }
@@ -99,7 +115,11 @@ function Find-LocalUmdPackage {
 New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
 $OutDir = (Resolve-Path -LiteralPath $OutDir).ProviderPath
 $stagedInf = Join-Path $OutDir 'nvdriver_wddm.inf'
-$companions = @('nvcubins.bin', 'nvapi64_impl.dll', 'nvapi_impl.dll')
+$companions = @(
+    'nvcubins.bin', 'nvapi64_impl.dll', 'nvapi_impl.dll',
+    'nvrtum64.dll', 'nvgpucomp64.dll', 'nvoptix.bin',
+    '_nvngx.dll', 'nvngx.dll', 'nvngx_dlssg.dll'
+)
 $localUmd = $null
 if ($StageHostUmdData) {
     if (($OutDir.TrimEnd('\') + '\').StartsWith(($RepoRoot + '\'), [StringComparison]::OrdinalIgnoreCase)) {
