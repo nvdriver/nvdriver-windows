@@ -132,21 +132,21 @@ pub const SYSTEM_FEATURES_UNLOCKED_MASK: u32 = (1 << 0) // Resizable BAR
 pub const NVENC_SESSIONS_UNLIMITED: u32 = 0xFFFF;
 
 #[derive(Clone, Copy, Debug)]
-struct ChipSpecs {
-    name: &'static [u8],
-    short_name: &'static [u8],
-    pci_device_id: u16,
-    vram_mb: u32,
-    bus_width_bits: u32,
-    sm_count: u32,
-    max_threads_per_sm: u32,
-    cc_major: u32,
-    pcie_gen: u32,
-    pcie_lanes: u32,
-    uses_gsp: bool,
+pub(super) struct ChipSpecs {
+    pub(super) name: &'static [u8],
+    pub(super) short_name: &'static [u8],
+    pub(super) pci_device_id: u16,
+    pub(super) vram_mb: u32,
+    pub(super) bus_width_bits: u32,
+    pub(super) sm_count: u32,
+    pub(super) max_threads_per_sm: u32,
+    pub(super) cc_major: u32,
+    pub(super) pcie_gen: u32,
+    pub(super) pcie_lanes: u32,
+    pub(super) uses_gsp: bool,
 }
 
-fn chip_specs(identity: Option<ProbedIdentity>) -> ChipSpecs {
+pub(super) fn chip_specs(identity: Option<ProbedIdentity>) -> ChipSpecs {
     let family = identity.map_or(ArchFamily::Blackwell2, |id| id.arch_family);
     let mut specs = match family {
         ArchFamily::Blackwell2 => ChipSpecs {

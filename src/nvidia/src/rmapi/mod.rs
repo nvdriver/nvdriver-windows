@@ -129,6 +129,67 @@ impl RmObjectEntry {
     }
 }
 
+/// Snapshot of Windows `RTL_OSVERSIONINFOEXW` (`0x11c` bytes) captured via
+/// `RtlGetVersion` at `PASSIVE_LEVEL` and copied into `KMTQAITYPE_UMDRIVERPRIVATE`
+/// `+0x1767..+0x1883` (`621.47 0x1419633ce`, issue `#149`).
+///
+/// `nvoglv64.dll` (`0x180a887a0`) and `nvwgf2umx.dll` (`0x1802498dd`) read
+/// `dwMajorVersion` and `dwBuildNumber` directly from this block to select
+/// shared-texture runtime metadata layouts; zeros break OpenGL/Vulkan windows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OsVersionInfo {
+    pub size: u32,
+    pub major: u32,
+    pub minor: u32,
+    pub build: u32,
+    pub platform: u32,
+    pub service_pack_major: u16,
+    pub service_pack_minor: u16,
+    pub suite_mask: u16,
+    pub product_type: u8,
+    pub reserved: u8,
+}
+
+impl OsVersionInfo {
+    /// Unpopulated sentinel (`size == 0`) used by stateless offline wire models.
+    pub const EMPTY: Self = Self {
+        size: 0,
+        major: 0,
+        minor: 0,
+        build: 0,
+        platform: 0,
+        service_pack_major: 0,
+        service_pack_minor: 0,
+        suite_mask: 0,
+        product_type: 0,
+        reserved: 0,
+    };
+
+    pub const STRUCT_SIZE: u32 = 0x11c;
+    pub const PRIVATE_OFFSET: usize = 0x1767;
+    pub const PRIVATE_END: usize = Self::PRIVATE_OFFSET + Self::STRUCT_SIZE as usize; // 0x1883
+
+    #[inline(never)]
+    pub fn write_private(&self, out: &mut [u8]) {
+        if out.len() != UMDRIVERPRIVATE_SIZE_621 || self.size != Self::STRUCT_SIZE {
+            return;
+        }
+        let dst = &mut out[Self::PRIVATE_OFFSET..Self::PRIVATE_END];
+        dst.fill(0);
+        dst[0x00..0x04].copy_from_slice(&self.size.to_le_bytes());
+        dst[0x04..0x08].copy_from_slice(&self.major.to_le_bytes());
+        dst[0x08..0x0c].copy_from_slice(&self.minor.to_le_bytes());
+        dst[0x0c..0x10].copy_from_slice(&self.build.to_le_bytes());
+        dst[0x10..0x14].copy_from_slice(&self.platform.to_le_bytes());
+        // 0x14..0x114: szCSDVersion ([u16; 128], zeroed for Windows 10/11)
+        dst[0x114..0x116].copy_from_slice(&self.service_pack_major.to_le_bytes());
+        dst[0x116..0x118].copy_from_slice(&self.service_pack_minor.to_le_bytes());
+        dst[0x118..0x11a].copy_from_slice(&self.suite_mask.to_le_bytes());
+        dst[0x11a] = self.product_type;
+        dst[0x11b] = self.reserved;
+    }
+}
+
 /// Stateful `#![no_std]` RM client/object/DMA handle server for Windows escape dispatch.
 pub struct RmServer {
     pub recovery: recovery::RecoveryCounters,
@@ -136,6 +197,7 @@ pub struct RmServer {
     pub system_memory_bytes: u64,
     pub host_bridge: crate::gpu::pci_inventory::Bridge,
     cpu: cpu::CpuInfo,
+    os_version: OsVersionInfo,
     next_client_handle: u32,
     /// Process whose request is being dispatched. Only set inside `with_caller`.
     caller: u64,
@@ -175,6 +237,7 @@ impl RmServer {
             system_memory_bytes: 0,
             host_bridge: crate::gpu::pci_inventory::Bridge::EMPTY,
             cpu: cpu::CpuInfo::EMPTY,
+            os_version: OsVersionInfo::EMPTY,
             next_client_handle: 0xC1D0_0001,
             caller: 0,
             next_gpu_va: GPU_VA_BASE,
@@ -201,6 +264,7 @@ impl RmServer {
         self.system_memory_bytes = 0;
         self.host_bridge = crate::gpu::pci_inventory::Bridge::EMPTY;
         self.cpu = cpu::CpuInfo::EMPTY;
+        self.os_version = OsVersionInfo::EMPTY;
         self.next_client_handle = 0xC1D0_0001;
         self.caller = 0;
         self.next_gpu_va = GPU_VA_BASE;
@@ -333,6 +397,7 @@ impl RmServer {
             if let Some(uuid) = self.registration.uuid() {
                 out[0x15cb..0x15db].copy_from_slice(uuid);
             }
+            self.os_version.write_private(out);
         }
         if let Some(clocks) = self.clocks {
             clocks.write(out);
@@ -383,6 +448,14 @@ impl RmServer {
 
     pub fn set_cpu_info(&mut self, cpu: cpu::CpuInfo) {
         self.cpu = cpu;
+    }
+
+    pub fn set_os_version(&mut self, os_version: OsVersionInfo) {
+        self.os_version = os_version;
+    }
+
+    pub fn os_version(&self) -> OsVersionInfo {
+        self.os_version
     }
 
     pub fn cpu_info(&self) -> &cpu::CpuInfo {
@@ -1954,24 +2027,36 @@ pub fn fill_umdriver_private_with_inventory(
         {
             const FB_CACHE_OFF: usize = 0x11ab;
             const FB_CACHE_COUNT: usize = 69;
+            let specs = controls::chip_specs(identity);
             if single_gb202 && capabilities::gb202(identity) {
                 capabilities::write_private(out);
+            } else if out.len() == UMDRIVERPRIVATE_SIZE_621 {
+                if let Some(id) = identity {
+                    if id.gsp_firmware.is_some() {
+                        capabilities::write_private_gsp_compat(out, id);
+                    }
+                }
             }
             let vram_kb: u32 = match identity.map(|id| id.arch_family) {
-                Some(crate::gpu::chip_arch::ArchFamily::Ada) => 24 * 1024 * 1024,
-                Some(crate::gpu::chip_arch::ArchFamily::Hopper) => 80 * 1024 * 1024,
-                Some(crate::gpu::chip_arch::ArchFamily::Volta) => 32 * 1024 * 1024,
-                _ => capabilities::GB202_RAM_KIB,
+                Some(crate::gpu::chip_arch::ArchFamily::Blackwell2) | None => {
+                    capabilities::GB202_RAM_KIB
+                }
+                _ => specs.vram_mb * 1024,
             };
             for i in 0..FB_CACHE_COUNT {
                 let off = FB_CACHE_OFF + i * 8;
                 let idx = i as u32;
-                let val = capabilities::fb_entry(idx, vram_kb);
+                let val = capabilities::fb_entry_for_chip(idx, identity, vram_kb);
                 out[off..off + 4].copy_from_slice(&idx.to_le_bytes());
                 out[off + 4..off + 8].copy_from_slice(&val.to_le_bytes());
             }
         }
         let pci_bus = (gpu_id >> 8) & 0xff;
+        // 621.47 `0x14195db60` (`parity.md` A04): first 0x58 bytes of
+        // `NV0000_CTRL_CMD_SYSTEM_GET_CPU_INFO` at `+0x1573..+0x15cb`.
+        if out.len() == UMDRIVERPRIVATE_SIZE_621 {
+            cpu.write_private_prefix(&mut out[0x1573..0x15cb]);
+        }
         // No stateless UUID. The live serializer uses the registered
         // adapter's firmware identity after writing the common fields.
         out[0x15cb..0x15db].fill(0);
@@ -2042,10 +2127,10 @@ pub fn fill_umdriver_private_with_inventory(
     if out.len() >= UMDRIVERPRIVATE_SIZE_621 {
         // Total local VRAM in bytes at `+0xb968` (`nvdxgdmal64.dll` `0x180004095` -> `cuDeviceTotalMem_v2`).
         let vram_bytes: u64 = match identity.map(|id| id.arch_family) {
-            Some(crate::gpu::chip_arch::ArchFamily::Ada) => 24u64 * 1024 * 1024 * 1024,
-            Some(crate::gpu::chip_arch::ArchFamily::Hopper) => 80u64 * 1024 * 1024 * 1024,
-            Some(crate::gpu::chip_arch::ArchFamily::Volta) => 32u64 * 1024 * 1024 * 1024,
-            _ => 32_607u64 * 1024 * 1024, // 32607 MiB matching live RTX 5090 usable VRAM
+            Some(crate::gpu::chip_arch::ArchFamily::Blackwell2) | None => {
+                32_607u64 * 1024 * 1024 // 32607 MiB matching live RTX 5090 usable VRAM
+            }
+            _ => u64::from(controls::chip_specs(identity).vram_mb) << 20,
         };
         let sysmem_budget = if single_gb202 && capabilities::gb202(identity) {
             system_aperture_budget(system_memory_bytes).unwrap_or(0)
@@ -2075,6 +2160,14 @@ pub fn fill_umdriver_private_with_inventory(
             Some(crate::gpu::chip_arch::ArchFamily::Volta) => {
                 &[0xc3c0, 0xc397, 0xc3b5, 0xc36f, 0x90f1, 0x2080, 0x0080]
             }
+            Some(crate::gpu::chip_arch::ArchFamily::Turing) => &[
+                0xc5c0, 0xc597, 0xc5b5, 0xc46f, 0xc461, 0x902d, 0xa140, 0x90f1, 0x2080, 0x0080,
+                0xa0bc, 0xc4b0,
+            ],
+            Some(crate::gpu::chip_arch::ArchFamily::Ampere) => &[
+                0xc7c0, 0xc797, 0xc7b5, 0xc6b5, 0xc56f, 0x902d, 0xa140, 0x90f1, 0x2080, 0x0080,
+                0xa0bc, 0xc6b0,
+            ],
             Some(crate::gpu::chip_arch::ArchFamily::Hopper) => {
                 &[0xcbc0, 0xcb97, 0xc8b5, 0xc86f, 0x90f1, 0x2080, 0x0080]
             }
@@ -2087,9 +2180,19 @@ pub fn fill_umdriver_private_with_inventory(
         if status != NvStatus::OK {
             return Err(status);
         }
-        // Internal shader binary ISA arch at `+0x1893` (0x9004 = Blackwell GB202).
+        // Internal shader binary ISA arch at `+0x1893` (0x6001 = Turing SM 7.5,
+        // 0x7001 = GA100 SM 8.0, 0x7002 = GA10x SM 8.6, 0x9000 = Ada,
+        // 0x9001 = Hopper, 0x9004 = Blackwell GB202).
         let shader_isa_id: u32 = match identity.map(|id| id.arch_family) {
             Some(crate::gpu::chip_arch::ArchFamily::Volta) => 0x7000,
+            Some(crate::gpu::chip_arch::ArchFamily::Turing) => 0x6001,
+            Some(crate::gpu::chip_arch::ArchFamily::Ampere) => {
+                if identity.is_some_and(|id| id.boot_id.implementation == 0) {
+                    0x7001
+                } else {
+                    0x7002
+                }
+            }
             Some(crate::gpu::chip_arch::ArchFamily::Ada) => 0x9000,
             Some(crate::gpu::chip_arch::ArchFamily::Hopper) => 0x9001,
             _ => 0x9004,
@@ -6612,6 +6715,75 @@ mod tests {
             }
             assert!(umd[0xcd78..].starts_with(want_short.as_bytes()));
         }
+    }
+
+    #[test]
+    fn umdriver_private_writes_os_version_cpu_prefix_and_ga10x_gsp_caps() {
+        let mut srv = RmServer::new();
+        let cpu = cpu::CpuInfo::detect(
+            |leaf, _| match leaf {
+                0 => [7, 0x756e_6547, 0x6c65_746e, 0x4965_6e69],
+                1 => [0x0009_0672, 16 << 16, 0x7ff8_3203, 0xbfeb_fbff],
+                7 => [0, 1 << 9, 0, 0],
+                0x8000_0000 => [0x8000_0004, 0, 0, 0],
+                0x8000_0002 => [0x6874_3231, 0x6e65_4720, 0x746e_4920, 0x5228_6c65],
+                0x8000_0003 => [0x4320_2952, 0x2865_726f, 0x294d_5420, 0x3769_2020],
+                0x8000_0004 => [0x3732_312d, 0x004b_3030, 0, 0],
+                _ => [0; 4],
+            },
+            20,
+            true,
+            0x7,
+            3600,
+        );
+        srv.set_cpu_info(cpu);
+        srv.set_os_version(OsVersionInfo {
+            size: OsVersionInfo::STRUCT_SIZE,
+            major: 10,
+            minor: 0,
+            build: 26100,
+            platform: 2,
+            service_pack_major: 0,
+            service_pack_minor: 0,
+            suite_mask: 0x110,
+            product_type: 1,
+            reserved: 0,
+        });
+        let boot42 = (0x174 << 20) | (0xa << 16) | (0x1 << 12);
+        let ga104 = ProbedIdentity {
+            boot0: 0x1740_00a1,
+            boot42,
+            boot_id: BootId::decode(0x1740_00a1, boot42),
+            arch_family: ArchFamily::Ampere,
+            gsp_abi: GspAbiVersion::R620,
+            gsp_firmware: Some("gsp_ga10x.bin"),
+            pci_device_id: 0x2482,
+            pci_subsys_id: 0x1653_19da,
+        };
+        let mut out = vec![0u8; UMDRIVERPRIVATE_SIZE_621];
+        srv.write_private(Some(ga104), 1, &mut out).unwrap();
+
+        let rd = |off: usize| u32::from_le_bytes(out[off..off + 4].try_into().unwrap());
+        // Issue #149: RTL_OSVERSIONINFOEXW at +0x1767..+0x1883.
+        assert_eq!(rd(0x1767), 0x11c);
+        assert_eq!(rd(0x176b), 10);
+        assert_eq!(rd(0x176f), 0);
+        assert_eq!(rd(0x1773), 26100);
+        assert_eq!(rd(0x1777), 2);
+        assert_eq!(u16::from_le_bytes([out[0x187f], out[0x1880]]), 0x110);
+        assert_eq!(out[0x1881], 1);
+
+        // Parity group A04: first 0x58 bytes of SYSTEM_GET_CPU_INFO at +0x1573..+0x15cb.
+        let mut ctrl = [0u8; 0x6c];
+        assert_eq!(cpu.write_control(&mut ctrl), NvStatus::OK);
+        assert_eq!(&out[0x1573..0x15cb], &ctrl[..0x58]);
+
+        // GA104 GSP-RM bit 23 at +0x128 (FIFO[0] |= 0x80 => 0x2086_1081),
+        // Ampere class list leading with 0xc7c0, and SM 8.6 shader ISA 0x7002.
+        assert_eq!(rd(0x0128), 0x2086_1081);
+        assert_eq!(rd(0x0024), 256); // 256-bit GDDR6X bus width
+        assert_eq!(rd(0xb99c), 0xc7c0);
+        assert_eq!(rd(0x1893), 0x7002);
     }
 }
 

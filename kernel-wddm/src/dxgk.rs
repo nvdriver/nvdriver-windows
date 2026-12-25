@@ -2578,6 +2578,27 @@ unsafe fn finish_start(
 }
 
 #[inline(never)]
+unsafe fn capture_os_version() -> nv_win_core::rmapi::OsVersionInfo {
+    let mut v: crate::nt::OsVersionInfoEx = unsafe { core::mem::zeroed() };
+    v.size = core::mem::size_of::<crate::nt::OsVersionInfoEx>() as u32;
+    if unsafe { crate::nt::RtlGetVersion(&mut v) } < 0 || v.major == 0 {
+        return nv_win_core::rmapi::OsVersionInfo::EMPTY;
+    }
+    nv_win_core::rmapi::OsVersionInfo {
+        size: nv_win_core::rmapi::OsVersionInfo::STRUCT_SIZE,
+        major: v.major,
+        minor: v.minor,
+        build: v.build,
+        platform: if v.platform != 0 { v.platform } else { 2 },
+        service_pack_major: v.service_pack_major,
+        service_pack_minor: v.service_pack_minor,
+        suite_mask: v.suite_mask,
+        product_type: v.product_type,
+        reserved: v.reserved,
+    }
+}
+
+#[inline(never)]
 unsafe fn start_runtime(
     ctx: &mut WddmAdapterContext,
     dxgk_interface: *const DxgkInterface,
@@ -2595,6 +2616,8 @@ unsafe fn start_runtime(
         (ticks as u64, frequency as u64)
     });
     ctx.rm_server.set_cpu_info(cpu);
+    ctx.rm_server
+        .set_os_version(unsafe { capture_os_version() });
 
     let st = unsafe { capture_device_info(ctx) };
     if st < 0 {
