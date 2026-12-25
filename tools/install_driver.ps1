@@ -182,11 +182,39 @@ if (-not (Test-Path -LiteralPath $UmdRegistry)) {
 . $UmdRegistry
 
 # Install driver via pnputil
+# Packages named nvdriver_wddm.inf already in the DriverStore, so that a package this run adds
+# and that then binds nothing can be told apart from one that was there before.
+function Get-NvStagedPackages {
+    $out = pnputil /enum-drivers | Out-String
+    $names = @()
+    foreach ($blk in ($out -split "(?m)^\s*\r?\n")) {
+        if ($blk -match "nvdriver_wddm\.inf" -and $blk -match "(?i)\b(oem\d+\.inf)\b") {
+            $names += $Matches[1].ToLowerInvariant()
+        }
+    }
+    return $names
+}
+$stagedBefore = @(Get-NvStagedPackages)
+$packageVersion = Get-NvInfDriverVersion -InfText (Get-Content -Raw -LiteralPath $InfPath)
+
 Write-Host "==> Installing $InfPath via pnputil..." -ForegroundColor Cyan
-pnputil /add-driver $InfPath /install | Out-Host
+$pnpOut = pnputil /add-driver $InfPath /install | Out-String
 $pnpExit = $LASTEXITCODE
+Write-Host $pnpOut
 if ($pnpExit -ne 0 -and $pnpExit -ne 3010) {
     throw "pnputil /add-driver failed with exit code $pnpExit"
+}
+$publishedInf = Get-NvPublishedInfName -PnpUtilOutput $pnpOut
+
+# Removes the package this run staged when no device uses it, and says what it did. A package
+# that was in the DriverStore before this run is left alone. pnputil refuses the delete (no
+# /force here) when a device is bound to the package, so a bound package is never removed.
+function Remove-NvUnboundPackage {
+    if (-not $publishedInf) { return "The package was left staged in the DriverStore (its published name is not known)." }
+    if ($stagedBefore -contains $publishedInf) { return "Package $publishedInf was in the DriverStore before this run and was left there." }
+    pnputil /delete-driver $publishedInf | Out-Null
+    if ($LASTEXITCODE -eq 0) { return "Package $publishedInf, which this run staged, was removed from the DriverStore." }
+    return "Package $publishedInf was left staged in the DriverStore (pnputil /delete-driver exit $LASTEXITCODE)."
 }
 
 # Verify that at least one physically present display adapter actually bound to
@@ -202,11 +230,15 @@ $probeBoundDevices = {
             if ($svc -ieq 'nvdriver_wddm') {
                 $problem = (Get-PnpDeviceProperty -InstanceId $dev.InstanceId -KeyName 'DEVPKEY_Device_ProblemCode' -ErrorAction SilentlyContinue).Data
                 if ($null -eq $problem) { $problem = 0 }
+                $infName = (Get-PnpDeviceProperty -InstanceId $dev.InstanceId -KeyName 'DEVPKEY_Device_DriverInfPath' -ErrorAction SilentlyContinue).Data
+                $drvVer = (Get-PnpDeviceProperty -InstanceId $dev.InstanceId -KeyName 'DEVPKEY_Device_DriverVersion' -ErrorAction SilentlyContinue).Data
                 $found += [pscustomobject]@{
-                    Name        = $dev.FriendlyName
-                    InstanceId  = $dev.InstanceId
-                    Status      = $dev.Status
-                    ProblemCode = [int]$problem
+                    Name          = $dev.FriendlyName
+                    InstanceId    = $dev.InstanceId
+                    Status        = $dev.Status
+                    ProblemCode   = [int]$problem
+                    InfName       = "$infName"
+                    DriverVersion = "$drvVer"
                 }
             }
         }
@@ -214,11 +246,15 @@ $probeBoundDevices = {
         $presentDisplay = @(Get-CimInstance -ClassName Win32_PnPEntity -Filter "PNPClass='Display' AND Present=TRUE" -ErrorAction SilentlyContinue)
         foreach ($dev in $presentDisplay) {
             if ($dev.Service -ieq 'nvdriver_wddm') {
+                $signed = Get-CimInstance -ClassName Win32_PnPSignedDriver -ErrorAction SilentlyContinue |
+                    Where-Object { $_.DeviceID -eq $dev.PNPDeviceID } | Select-Object -First 1
                 $found += [pscustomobject]@{
-                    Name        = $dev.Name
-                    InstanceId  = $dev.PNPDeviceID
-                    Status      = $dev.Status
-                    ProblemCode = [int]$dev.ConfigManagerErrorCode
+                    Name          = $dev.Name
+                    InstanceId    = $dev.PNPDeviceID
+                    Status        = $dev.Status
+                    ProblemCode   = [int]$dev.ConfigManagerErrorCode
+                    InfName       = "$($signed.InfName)"
+                    DriverVersion = "$($signed.DriverVersion)"
                 }
             }
         }
@@ -232,10 +268,31 @@ if ($installState.Outcome -eq 'NoBoundDevice' -or $installState.Outcome -eq 'Fai
     Write-Host "==> Diagnostics: Win32_VideoController" -ForegroundColor Yellow
     Get-CimInstance Win32_VideoController | Select-Object Name, DriverVersion, Status, PNPDeviceID | Format-Table -AutoSize
     if ($installState.Outcome -eq 'NoBoundDevice') {
-        throw "Driver package was staged in the DriverStore, but no present GPU bound to service 'nvdriver_wddm'. Check that your GPU PCI ID is listed in nvdriver_wddm.inf and supported by this build."
+        $left = Remove-NvUnboundPackage
+        throw "No present GPU bound to service 'nvdriver_wddm'. Check that your GPU PCI ID is listed in nvdriver_wddm.inf and supported by this build. $left"
     }
     $detail = ($installState.FailedDevices | ForEach-Object { "$($_.Name) [$($_.InstanceId)] Status=$($_.Status) ProblemCode=$($_.ProblemCode)" }) -join "; "
     throw "nvdriver_wddm bound to present GPU(s) but did not start cleanly: $detail"
+}
+
+# A device on service 'nvdriver_wddm' is not proof that THIS package bound: an older nvdriver
+# package may still hold the GPU (the new INF has no line for it, or Windows ranked the
+# installed driver higher). Compare each bound device's package with the one just added.
+$binding = Test-NvDriverPackageBinding -BoundDevices $installState.BoundDevices -PublishedInf $publishedInf -PackageVersion $packageVersion
+$describe = { param($devs) ($devs | ForEach-Object { "$($_.Name) [$($_.InstanceId)] on $($_.InfName) version $($_.DriverVersion)" }) -join "; " }
+$wanted = "$publishedInf version $packageVersion".Trim()
+if ($binding.Outcome -eq 'Mismatched') {
+    $detail = & $describe $binding.OtherDevices
+    if ($installState.Outcome -eq 'RebootRequired') {
+        Write-Warning "The GPU is still on another nvdriver package and a restart is pending ($detail; installed package: $wanted). After the restart, check that the driver version is $packageVersion."
+    } else {
+        $left = Remove-NvUnboundPackage
+        throw "The package just installed ($wanted) did not bind any GPU. The GPU is still running another nvdriver package: $detail. Either this package's nvdriver_wddm.inf has no line for the GPU, or Windows kept the installed driver because it ranks at least as high (same or newer version). Run .\install_driver.ps1 -Uninstall first, then install again. $left"
+    }
+} elseif ($binding.Outcome -eq 'Partial' -and $binding.OtherDevices.Count -gt 0) {
+    Write-Warning "Not every nvdriver GPU is on the package just installed ($wanted). Still on another package: $(& $describe $binding.OtherDevices)"
+} elseif ($binding.Outcome -eq 'Unknown' -or $binding.UnknownDevices.Count -gt 0) {
+    Write-Warning "Could not confirm that the GPU is bound to the package just installed ($wanted): the device's INF name and driver version could not be read."
 }
 
 # Wire the local DriverStore UMD paths (Direct3D / Vulkan / OpenGL / OpenCL, 64- and 32-bit)

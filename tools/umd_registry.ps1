@@ -221,3 +221,68 @@ function Wait-NvDriverBindState {
     }
     return $last
 }
+
+# The published DriverStore name ("oem12.inf") pnputil printed for the package it just added.
+# The surrounding text is localized; the published name is not. Returns $null when absent.
+function Get-NvPublishedInfName {
+    [CmdletBinding()]
+    param([AllowNull()][AllowEmptyString()][string]$PnpUtilOutput)
+
+    if ([string]::IsNullOrEmpty($PnpUtilOutput)) { return $null }
+    $m = [regex]::Matches($PnpUtilOutput, '(?i)\boem\d+\.inf\b')
+    if ($m.Count -eq 0) { return $null }
+    return $m[$m.Count - 1].Value.ToLowerInvariant()
+}
+
+# The version field of an INF's "DriverVer = mm/dd/yyyy,a.b.c.d" line, or $null.
+function Get-NvInfDriverVersion {
+    [CmdletBinding()]
+    param([AllowNull()][AllowEmptyString()][string]$InfText)
+
+    if ([string]::IsNullOrEmpty($InfText)) { return $null }
+    $m = [regex]::Match($InfText, '(?im)^\s*DriverVer\s*=\s*[^,;\r\n]*,\s*([0-9]+(?:\.[0-9]+){1,3})')
+    if ($m.Success) { return $m.Groups[1].Value }
+    return $null
+}
+
+# Pure decision helper for install_driver.ps1: is each present adapter on service
+# 'nvdriver_wddm' bound to the package that was just installed, or still to an older one?
+# A device is compared by published INF name when both sides are known, else by driver
+# version, else it is Unknown. Devices carry InfName and DriverVersion (either may be empty).
+#   Matched     every bound device is on the new package
+#   Partial     some are, some are on another package
+#   Mismatched  none is on the new package (at least one is known to be on another)
+#   Unknown     nothing could be compared
+function Test-NvDriverPackageBinding {
+    [CmdletBinding()]
+    param(
+        [AllowEmptyCollection()][AllowNull()][object[]]$BoundDevices = @(),
+        [AllowNull()][AllowEmptyString()][string]$PublishedInf,
+        [AllowNull()][AllowEmptyString()][string]$PackageVersion
+    )
+
+    $matched = @(); $other = @(); $unknown = @()
+    foreach ($dev in @($BoundDevices | Where-Object { $null -ne $_ })) {
+        $inf = "$($dev.InfName)".Trim()
+        $ver = "$($dev.DriverVersion)".Trim()
+        if ($PublishedInf -and $inf) {
+            if ($inf -ieq $PublishedInf) { $matched += $dev } else { $other += $dev }
+        } elseif ($PackageVersion -and $ver) {
+            if ($ver -eq $PackageVersion) { $matched += $dev } else { $other += $dev }
+        } else {
+            $unknown += $dev
+        }
+    }
+    $outcome = if ($other.Count -gt 0 -and $matched.Count -gt 0) { 'Partial' }
+        elseif ($other.Count -gt 0) { 'Mismatched' }
+        elseif ($matched.Count -gt 0 -and $unknown.Count -eq 0) { 'Matched' }
+        elseif ($matched.Count -gt 0) { 'Partial' }
+        else { 'Unknown' }
+    return [pscustomobject]@{
+        Outcome        = $outcome
+        MatchedDevices = $matched
+        OtherDevices   = $other
+        UnknownDevices = $unknown
+    }
+}
+

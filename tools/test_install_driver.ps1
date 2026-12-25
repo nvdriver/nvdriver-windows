@@ -113,4 +113,54 @@ Assert-Eq $r.Outcome 'Failed' 'wait-persistent-code43'
 Assert-Eq $script:calls 4 'wait-persistent-calls'
 Assert-Eq $script:sleeps 3 'wait-persistent-sleeps'
 
-Write-Host 'PASS install_driver bind/start decision and retry tests (10 cases)'
+# 11. Published INF name from pnputil output (text around it is localized).
+Assert-Eq (Get-NvPublishedInfName -PnpUtilOutput "Adding driver package:  nvdriver_wddm.inf`r`nDriver package added successfully.`r`nPublished Name:         OEM42.inf`r`n") 'oem42.inf' 'published-name'
+Assert-Eq (Get-NvPublishedInfName -PnpUtilOutput "Treiberpaket wurde erfolgreich hinzugefuegt. (Bereits im System vorhanden)`r`nVeroeffentlichter Name: oem7.inf") 'oem7.inf' 'published-name-localized'
+Assert-Eq (Get-NvPublishedInfName -PnpUtilOutput 'Failed to add driver package') $null 'published-name-absent'
+Assert-Eq (Get-NvPublishedInfName -PnpUtilOutput '') $null 'published-name-empty'
+
+# 12. Package version from the INF.
+Assert-Eq (Get-NvInfDriverVersion -InfText "[Version]`r`nClass = Display`r`nDriverVer = 12/25/2026,20.0.16.2602`r`n") '20.0.16.2602' 'inf-version'
+Assert-Eq (Get-NvInfDriverVersion -InfText "; DriverVer = 01/01/2020,1.2.3.4`r`nDriverVer=12/25/2026, 20.0.16.2602 ; comment") '20.0.16.2602' 'inf-version-comment'
+Assert-Eq (Get-NvInfDriverVersion -InfText "[Version]`r`nClass = Display") $null 'inf-version-absent'
+
+function New-BoundGpu {
+    param([string]$InfName, [string]$DriverVersion, [string]$InstanceId = 'PCI\VEN_10DE&DEV_2B85\0')
+    [pscustomobject]@{ Name = 'NVIDIA GeForce RTX 5090'; InstanceId = $InstanceId; Status = 'OK'; ProblemCode = 0
+                       InfName = $InfName; DriverVersion = $DriverVersion }
+}
+
+# 13. Issue #200: an older nvdriver package still holds the GPU -> Mismatched, by INF name.
+$old = New-BoundGpu -InfName 'oem11.inf' -DriverVersion '20.0.16.2594'
+$r = Test-NvDriverPackageBinding -BoundDevices @($old) -PublishedInf 'oem12.inf' -PackageVersion '20.0.16.2595'
+Assert-Eq $r.Outcome 'Mismatched' 'binding-old-package'
+Assert-Eq $r.OtherDevices.Count 1 'binding-old-package-count'
+
+# 14. The new package bound -> Matched; the INF name decides even when versions are equal.
+$new = New-BoundGpu -InfName 'OEM12.INF' -DriverVersion '20.0.16.2595'
+Assert-Eq (Test-NvDriverPackageBinding -BoundDevices @($new) -PublishedInf 'oem12.inf' -PackageVersion '20.0.16.2595').Outcome 'Matched' 'binding-new-package'
+$sameVer = New-BoundGpu -InfName 'oem11.inf' -DriverVersion '20.0.16.2595'
+Assert-Eq (Test-NvDriverPackageBinding -BoundDevices @($sameVer) -PublishedInf 'oem12.inf' -PackageVersion '20.0.16.2595').Outcome 'Mismatched' 'binding-same-version-other-inf'
+
+# 15. Published name unknown: fall back to the driver version.
+Assert-Eq (Test-NvDriverPackageBinding -BoundDevices @($old) -PublishedInf $null -PackageVersion '20.0.16.2595').Outcome 'Mismatched' 'binding-version-fallback-old'
+Assert-Eq (Test-NvDriverPackageBinding -BoundDevices @($new) -PublishedInf '' -PackageVersion '20.0.16.2595').Outcome 'Matched' 'binding-version-fallback-new'
+
+# 16. Nothing to compare -> Unknown (a warning in the installer, not a failure).
+$blank = New-BoundGpu -InfName '' -DriverVersion ''
+Assert-Eq (Test-NvDriverPackageBinding -BoundDevices @($blank) -PublishedInf 'oem12.inf' -PackageVersion '20.0.16.2595').Outcome 'Unknown' 'binding-unknown'
+Assert-Eq (Test-NvDriverPackageBinding -BoundDevices @($new) -PublishedInf $null -PackageVersion $null).Outcome 'Unknown' 'binding-no-reference'
+Assert-Eq (Test-NvDriverPackageBinding -BoundDevices @() -PublishedInf 'oem12.inf' -PackageVersion '1.0').Outcome 'Unknown' 'binding-empty'
+# A device from the older probe shape (no InfName / DriverVersion members) is Unknown too.
+Assert-Eq (Test-NvDriverPackageBinding -BoundDevices @($okGpu) -PublishedInf 'oem12.inf' -PackageVersion '1.0').Outcome 'Unknown' 'binding-legacy-shape'
+
+# 17. Two GPUs, one on each package -> Partial; one matched and one unreadable -> Partial.
+$second = New-BoundGpu -InfName 'oem11.inf' -DriverVersion '20.0.16.2594' -InstanceId 'PCI\VEN_10DE&DEV_2B85\1'
+$r = Test-NvDriverPackageBinding -BoundDevices @($new, $second) -PublishedInf 'oem12.inf' -PackageVersion '20.0.16.2595'
+Assert-Eq $r.Outcome 'Partial' 'binding-partial'
+Assert-Eq $r.OtherDevices[0].InstanceId 'PCI\VEN_10DE&DEV_2B85\1' 'binding-partial-id'
+$r = Test-NvDriverPackageBinding -BoundDevices @($new, $blank) -PublishedInf 'oem12.inf' -PackageVersion '20.0.16.2595'
+Assert-Eq $r.Outcome 'Partial' 'binding-partial-unknown'
+Assert-Eq $r.OtherDevices.Count 0 'binding-partial-unknown-other'
+
+Write-Host 'PASS install_driver bind/start decision, retry and package-binding tests (17 cases)'
