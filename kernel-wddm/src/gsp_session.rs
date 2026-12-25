@@ -380,8 +380,16 @@ impl GspRuntimeSession {
 
     /// From `DxgkDdiNotifySurpriseRemoval`, without the session lock: a
     /// wait in progress reads it on its next pass.
-    pub(crate) fn mark_gone(&self) {
-        self.gone.store(true, core::sync::atomic::Ordering::Release);
+    ///
+    /// Takes a pointer and touches only the atomic: the waiter holds an
+    /// exclusive reference to the session, so no reference to the whole
+    /// of it may be formed here.
+    ///
+    /// # Safety
+    /// `session` points to a live session.
+    pub(crate) unsafe fn mark_gone(session: *const Self) {
+        let gone = unsafe { &*core::ptr::addr_of!((*session).gone) };
+        gone.store(true, core::sync::atomic::Ordering::Release);
     }
 
     /// A request went unanswered. The third in a row marks GSP-RM fatal.
@@ -1033,7 +1041,7 @@ impl GspRuntimeSession {
             return;
         }
         if bar0.read32(0) == u32::MAX {
-            self.mark_gone();
+            unsafe { Self::mark_gone(self) };
         }
         if let Some(status) = self.refusal() {
             klog::record(b"GspShutSkip", u64::from(status.0), 0, 0, 0);

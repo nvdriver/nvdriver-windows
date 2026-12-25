@@ -3872,7 +3872,7 @@ fn no_ecc_acknowledgement_goes_to_a_fatal_firmware_or_a_gone_gpu() {
     let mut f = Fixture::new();
     f.inject_legacy_event(0, event::ECC_POSSIBLE_ERR_FAST_PATH, 0);
     f.bar.write32(NV_PGSP_QUEUE_TAIL_0, 1);
-    unsafe { &*f.session }.mark_gone();
+    unsafe { GspRuntimeSession::mark_gone(f.session) };
     assert!(matches!(f.receive(), Ok(Some(Msg620::Rpc(..)))));
     let s = unsafe { &mut *f.session };
     assert_eq!((s.rpc_seq, f.bar.read32(NV_PGSP_QUEUE_HEAD_0)), (0, 0));
@@ -3940,7 +3940,7 @@ fn a_gpu_that_is_gone_gets_no_request() {
     let mut f = Fixture::new();
     let s = unsafe { &mut *f.session };
     s.ready = true;
-    s.mark_gone();
+    unsafe { GspRuntimeSession::mark_gone(s) };
     let mut arg = [0u8; 16];
     assert_eq!(
         s.forward_rm_free_live(&mut f.bar, 11, 22, 33),
@@ -4047,4 +4047,54 @@ fn recovery_and_lockdown_events_are_kept_until_the_next_start() {
     unsafe { s.stop_live(&mut f.bar) };
     assert_eq!(s.recovery.action(), 0);
     assert!(!s.lockdown);
+}
+
+impl Fixture {
+    fn inject_error_log(&mut self, slot: u32, text: &[u8]) {
+        let mut payload = std::vec![0u8; 272];
+        payload[0..4].copy_from_slice(&79u32.to_le_bytes());
+        payload[16..16 + text.len()].copy_from_slice(text);
+        let rpc = RpcHeader::request(event::OS_ERROR_LOG, payload.len() as u32, 38, 0);
+        pack_message_620(
+            self.page(slot),
+            NVDM_TYPE_RM_RPC,
+            &rpc,
+            &payload,
+            false,
+            None,
+        )
+        .unwrap();
+    }
+}
+
+fn klog_count(needle: &[u8]) -> usize {
+    let mut out = std::vec![0u8; 1 << 20];
+    let n = crate::klog::read_into(&mut out);
+    out[..n].windows(needle.len()).filter(|w| *w == needle).count()
+}
+
+// The Xid text of an OS_ERROR_LOG is recorded by the receive that
+// consumed it: a reply wait (where it used to be lost) or the drain.
+#[test]
+fn error_log_text_is_recorded_once_from_a_reply_wait_and_from_the_drain() {
+    let mut f = Fixture::new();
+    f.inject_error_log(0, b"xid-in-reply-wait-7741");
+    // The wait ends on the fatal event behind it, with no reply.
+    f.inject_legacy_event(1, event::PMU_HALTED, 0);
+    f.bar.write32(NV_PGSP_QUEUE_TAIL_0, 2);
+    let s = unsafe { &mut *f.session };
+    s.ready = true;
+    assert_eq!(
+        s.forward_rm_free_live(&mut f.bar, 11, 22, 33),
+        Err(NvStatus::RESET_REQUIRED)
+    );
+    assert_eq!(klog_count(b"GspErr xid-in-reply-wait-7741"), 1);
+
+    let mut f = Fixture::new();
+    f.inject_error_log(0, b"xid-in-drain-7742");
+    f.bar.write32(NV_PGSP_QUEUE_TAIL_0, 1);
+    let s = unsafe { &mut *f.session };
+    s.ready = true;
+    s.drain_events_to_klog(&mut f.bar);
+    assert_eq!(klog_count(b"GspErr xid-in-drain-7742"), 1);
 }

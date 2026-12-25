@@ -3108,8 +3108,15 @@ unsafe fn stop_runtime_for(ctx_ptr: *mut WddmAdapterContext, kind: StopKind) -> 
         match stop_teardown(freed, refusal.is_some()) {
             StopTeardown::Freed => {}
             StopTeardown::Held => {
-                klog::record(b"StopHeld", 0, 0, 0, 0);
-                return NtStatus::UNSUCCESSFUL.raw();
+                let shutdown = kind == StopKind::Shutdown;
+                klog::record(b"StopHeld", u64::from(shutdown), 0, 0, 0);
+                if !shutdown {
+                    return NtStatus::UNSUCCESSFUL.raw();
+                }
+                // A shutdown has no later attempt, and stock unloads
+                // GSP-RM whatever came before. The manager is withdrawn
+                // and its memory kept, as for an abandoned stop, and the
+                // unload below is still sent.
             }
             StopTeardown::Abandoned => {
                 // GSP-RM is fatal or the GPU is gone: no request can
@@ -9123,7 +9130,7 @@ unsafe extern "system" fn dxgk_ddi_notify_surprise_removal(
         let session =
             unsafe { (*miniport_device_context.cast::<WddmAdapterContext>()).gsp_session };
         if !session.is_null() {
-            unsafe { (*session).mark_gone() };
+            unsafe { GspRuntimeSession::mark_gone(session) };
             klog::record(b"GspGone", u64::from(_removal_type), 0, 0, 0);
         }
         clear_active_adapter_ctx(miniport_device_context.cast::<WddmAdapterContext>());
