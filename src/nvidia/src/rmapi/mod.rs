@@ -2127,8 +2127,13 @@ pub fn fill_umdriver_private_with_inventory(
             if single_gb202 && capabilities::gb202(identity) {
                 capabilities::write_private(out);
             } else if out.len() == UMDRIVERPRIVATE_SIZE_621 {
+                // Never on Blackwell2: GB203/205/206/207 start live and have
+                // no capture behind these bytes, so they keep the values the
+                // common serializer wrote (see `write_private_gsp_compat`).
                 if let Some(id) = identity {
-                    if id.gsp_firmware.is_some() {
+                    if id.gsp_firmware.is_some()
+                        && id.arch_family != crate::gpu::chip_arch::ArchFamily::Blackwell2
+                    {
                         capabilities::write_private_gsp_compat(out, id);
                     }
                 }

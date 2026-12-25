@@ -187,6 +187,16 @@ fn chip_l2_bytes(identity: Option<ProbedIdentity>) -> u32 {
     }
 }
 
+/// GSP-RM capability bytes for the families that cannot reach a live start
+/// today (Turing, Ampere, Ada, ...): the GB202 HOST/FB/FIFO/GR tables with bit
+/// 23 of `+0x128` set, plus the bus, cache and GR summary words.
+///
+/// Unverified on Blackwell, and the caller does not apply it to any
+/// `ArchFamily::Blackwell2` identity. The only evidence is the GA10x note
+/// below; the one Blackwell capture (GB202) has bit 23 of `+0x128` clear, and
+/// there is no capture at all for GB203/205/206/207, which are admitted to a
+/// live start. Those cards keep the bytes the common serializer writes until a
+/// stock capture says otherwise.
 #[inline(never)]
 pub(super) fn write_private_gsp_compat(out: &mut [u8], identity: ProbedIdentity) {
     // Stock 621.47 on GA10x GSP-RM (`EnableGpuFirmware=1`) sets bit 23 of `+0x128`

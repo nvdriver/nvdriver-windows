@@ -4,11 +4,13 @@
 //! (`10de:2b87`) and a GB203 card must answer the per-row controls exactly as
 //! the RTX 5090 does. CPU tests only; the expected values are the ones the
 //! handlers returned for every Blackwell2 identity before the change.
+use nv_win_abi::wddm::UMDRIVERPRIVATE_SIZE_621;
 use nv_win_abi::NvStatus;
 use nv_win_core::gpu::chip_arch::{ArchFamily, BootId};
 use nv_win_core::gpu::gsp_rpc::GspAbiVersion;
 use nv_win_core::gpu::ProbedIdentity;
 use nv_win_core::rmapi::controls::dispatch_rm_control;
+use nv_win_core::rmapi::fill_umdriver_private;
 
 const GB202: u32 = 0x1b2;
 const GB203: u32 = 0x1b3;
@@ -76,4 +78,48 @@ fn bar0_clocks_and_power_do_not_depend_on_the_pci_device_id() {
             assert_eq!(rd32(&power, 0x0c), 0, "{device:#x} {command:#x}");
         }
     }
+}
+
+/// The `UMDRIVERPRIVATE` ranges the GSP compatibility profile writes: bus type
+/// and width, the cache and GR summary words, and the HOST/FB/FIFO/GR
+/// capability tables at `+0x124..+0x143` (bit 23 of `+0x128` included).
+const GSP_COMPAT_RANGES: [core::ops::Range<usize>; 5] = [
+    0x20..0x28,
+    0x78..0x7c,
+    0x94..0xa8,
+    0xfc..0x104,
+    0x124..0x143,
+];
+
+#[test]
+fn gsp_compat_profile_is_not_applied_to_blackwell2() {
+    let private = |chip_id, device| {
+        let mut out = vec![0u8; UMDRIVERPRIVATE_SIZE_621];
+        fill_umdriver_private(Some(blackwell2(chip_id, device)), 0, 0x0100, &mut out).unwrap();
+        out
+    };
+
+    // GB203 starts live and has no capture behind these bytes: they stay as
+    // the common serializer leaves them, which is zero.
+    let gb203 = private(GB203, 0x2c02);
+    for range in GSP_COMPAT_RANGES {
+        assert!(
+            gb203[range.clone()].iter().all(|&b| b == 0),
+            "GB203 {range:#x?}: {:02x?}",
+            &gb203[range.clone()]
+        );
+    }
+    assert_eq!(rd32(&gb203, 0x128), 0);
+
+    // GB202 keeps its captured tables whatever the PCI device ID.
+    let rtx5090 = private(GB202, 0x2b85);
+    let rtx5090d = private(GB202, 0x2b87);
+    for range in GSP_COMPAT_RANGES {
+        assert_eq!(
+            rtx5090[range.clone()],
+            rtx5090d[range.clone()],
+            "{range:#x?}"
+        );
+    }
+    assert_eq!(rd32(&rtx5090d, 0x128), 0x2006_1081);
 }
