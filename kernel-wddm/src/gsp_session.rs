@@ -2174,7 +2174,19 @@ impl GspRuntimeSession {
                 {
                     let pstart = MSG_ELEM_HDR_620_NO_ENC + RPC_HEADER_BYTES;
                     if rpc.rpc_result != 0 {
-                        return Err(rpc_status(rpc.rpc_result, false));
+                        // The reply to this request, carrying a refusal:
+                        // the object does not exist, as after a status in
+                        // the reply's own header. The control and FREE
+                        // paths return this word as their status too.
+                        // Build 2560 took it for a request without a known
+                        // outcome, which kept the channel of a refused
+                        // sibling or object from ever being released.
+                        let status = rpc_status(rpc.rpc_result, false);
+                        return if status == NvStatus::OK {
+                            Err(NvStatus::INVALID_DATA)
+                        } else {
+                            Ok(status)
+                        };
                     }
                     if plen < RM_ALLOC_HEADER_BYTES || pstart + plen > self.scratch.len() {
                         return Err(NvStatus::INVALID_DATA);
