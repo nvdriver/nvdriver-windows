@@ -21,7 +21,7 @@ The sections further down record earlier bring-up waves on earlier builds. They 
 
 Equal on both: all Direct3D 12 capability tiers and compute, Direct3D 11, DirectML, Vulkan 1.4 enumeration and extension sets, the OpenGL 4.6 context, the CUDA device query, NVML power limits. Not working on nvdriver, each with its issue: CUDA contexts, NVENC and OpenCL on `2534` ([#150](https://github.com/nvdriver/nvdriver-windows/issues/150), which also bugchecks through [#151](https://github.com/nvdriver/nvdriver-windows/issues/151); on `2537` CUDA contexts and OpenCL run and NVENC and NVDEC session creation fail with an error, [#164](https://github.com/nvdriver/nvdriver-windows/issues/164)); Vulkan device creation ([#130](https://github.com/nvdriver/nvdriver-windows/issues/130)); OpenGL framebuffer objects ([#159](https://github.com/nvdriver/nvdriver-windows/issues/159)); Direct3D video decode ([#160](https://github.com/nvdriver/nvdriver-windows/issues/160), [#161](https://github.com/nvdriver/nvdriver-windows/issues/161)); NVAPI ([#158](https://github.com/nvdriver/nvdriver-windows/issues/158)); NGX / DLSS ([#129](https://github.com/nvdriver/nvdriver-windows/issues/129)); hardware scheduling ([#153](https://github.com/nvdriver/nvdriver-windows/issues/153)); idle power management ([#154](https://github.com/nvdriver/nvdriver-windows/issues/154)); telemetry fields ([#155](https://github.com/nvdriver/nvdriver-windows/issues/155), [#156](https://github.com/nvdriver/nvdriver-windows/issues/156), [#157](https://github.com/nvdriver/nvdriver-windows/issues/157), [#132](https://github.com/nvdriver/nvdriver-windows/issues/132)); driver model 2.6 against 3.2 ([#152](https://github.com/nvdriver/nvdriver-windows/issues/152)).
 
-Statements below that the measurement contradicts: "WDDM 2.4" and "WDDM 3.3" (measured 2.6), live CUDA beyond device discovery, NVDEC, "unlimited NVENC sessions", full encoder telemetry, NVAPI controls.
+The retracted Wave 17–27 parity tables have been removed; historical Wave 1–16 bring-up notes remain below (and in `reports/`) for reference only, and where they mention "WDDM 2.4" / "WDDM 3.3" (measured 2.6) or "unlimited NVENC sessions" / NVDEC / full encoder telemetry, the 2026-12-23 capsweep above governs.
 
 ## Unlock status, 2026-12-23
 
@@ -91,21 +91,6 @@ Target coverage across all **43 discrete GPU chip tuples** (Maxwell 1 through Bl
 
 ---
 
-## Verified Windows Workloads & Subsystem Parity (historical, earlier builds, not re-measured)
-
-*(Waves 17–20 live silicon verification `[H]` verified `nvdriver_wddm.sys` `v0.5.7.155` (`oem188.inf`) on VFIO RTX 5090 across CUDA 13.5 compute, `llama.cpp` + `Qwen4-35B-A3B` (`62.06 tok/s`, FlashAttention + 87 CUDA Graphs), Windows ML / DirectML / Inbox `Windows.AI.MachineLearning.dll` / ORT-CUDA (4/4 PASS x2 back-to-back, `1.43e-06`–`1.67e-06` accuracy), and `strata` + `Qwen4-35B-A3B` + Direct NVMe Engrams + MTP + OpenAI HTTP API (`75.2 tok/s`). See `reports/wave17-20-cuda-winml-strata-qwen4.md`.)*
-
-| Subsystem / Workload | Verification Scope | Result vs. Stock NVIDIA Windows Driver |
-|---|---|---|
-| **WDDM 2.4 Miniport & GSP-RM Bring-Up (`nvdriver_wddm.sys`)** | `DriverEntry`, `DxgkInitialize (0x9006)`, BAR0/1/2, FSP CoT, WPR2, R620 `GMCAPI_CMD_GSP_INIT` -> `GspReady`, `ADAPTERPERFDATA` live temp, clean `GMCAPI_CMD_GSP_UNLOAD`, `pci.sys` V2 SBR fallback | **Live Verified `[H]`** on RTX 5090 (`v0.5.1.5`, `oem21.inf`, `Status: OK`, `0` BSODs) |
-| **Wire Surface (`\\.\NvAdminDevice` & `D3DKMTEscape`)** | `0x08DE0004`, `0x08DE0008`, live `GSP_RM_CONTROL` (`NVOS54` + inline `0x0500_002b`) + `0x47` continuations, CUDA/Vulkan KMD escapes, `UMDRIVERPRIVATE (0xCDF8)` | **Live Verified `[H]`** on RTX 5090 |
-| **NVML / `nvidia-smi` & Telemetry** | `nvidia-smi` & `nvidia-smi -q`: live GPU temp (`28–29 C`), `T.Limit`, power (`41–43W / 575W`), `P0`, VRAM (`0MiB / 32607MiB`), UUID, Part Number, GSP `620.67.01` | **Live Verified `[H]`** (`rc = 0`, **zero `ERR!` cells**; minor `Bus-Id` `00:00.0` polish pending) |
-| **CUDA & AI Compute (`nvcuda64.dll`, CUDA 13.5)** | `live-wire-probe`, `llama.cpp` + `Qwen4-35B-A3B` (`62.06 tok/s`, FlashAttention, 87 CUDA Graphs), `strata` + `Qwen4-35B-A3B` (`75.2 tok/s`, `--ple-io direct`, MTP), ORT CUDA EP (`546/546` nodes, `2.92 ms`, `max_abs_err=1.67e-06`) | **Live Verified E2E `[H]`** (`v0.5.7.155`, `oem188.inf`) |
-| **Windows Desktop (WDDM VidPn / DWM)** | WDDM 2.4 display DDIs, DCB connector enumeration, EDID, multi-monitor modesetting, HDR, VRR/G-Sync | *WDDM 2.4 display DDIs live started `[H]`; offline 4K VRR/MPO3 `[V]`; live monitor scanout is Wave 17* |
-| **D3D12 / DirectML / Windows ML & Vulkan** | DXGI RTX 5090 (`30720 MiB`), ORT DirectML EP (`31.59 ms`, `max_abs_err=1.43e-06`, `cos_sim=1.00000000`), Inbox `Windows.AI.MachineLearning.dll` (`47.35 ms`, `max_abs_err=1.43e-06`), GB202 `SM_120` ISA (`0x9004`), 4 MiB Node 3 local memory, `nvoglv64.dll` ICD init | **D3D12 / DirectML / Inbox WinML Live Verified E2E `[H]`** (`v0.5.7.155`, 4/4 PASS x2) |
-
----
-
 ## Target Artificial Restrictions to Leave Unlocked (policy; see "Unlock status" above for what is measured)
 
 Following [`nvdriver/nvdriver`](https://github.com/nvdriver/nvdriver), `nvdriver-windows` does **not** reproduce NVIDIA's software-only product-tier, brand, or virtualization lockouts where the underlying silicon supports the feature:
@@ -119,9 +104,3 @@ Following [`nvdriver/nvdriver`](https://github.com/nvdriver/nvdriver), `nvdriver
 | **Brand-Based NVENC Session & Telemetry Throttling** | No `bIsGeForce`/`bIsQuadro`/`bIsTesla` feature stripping, no consumer NVENC session cap, and full encoder telemetry. |
 | **Workstation / Perf-Mode Brand Downgrades** | Enforce only genuine physical silicon limits, never artificial SKU masks. |
 | **Opt-in Memory / Clock Tuning (e.g., GV100 HBM2)** | Keep safe stock clocks by default, with explicit opt-in controls and automatic rollback/restore where verified on silicon. |
-
-## Waves 21-27 (2026-12-07 — `v20.0.16.2147`)
-- Full 4-driver REA parity inventory (`docs/REA_4DRIVER_PARITY_MATRIX.md`) across `582.78`, `582.99`, `621.14`, `621.47`.
-- Live RTX 5090 silicon parity verified for Vulkan 1.4, OpenGL 4.6, D3D12 3D Graphics, D3D11 Compute + 3D Graphics, CUDA 13.5 (`llama.cpp` + `strata`), Windows ML / DirectML, and `nvidia-smi -q` (0 `ERR!`).
-- Blackwell video engine classes (`NVDEC`/`NVENC`/`OFA`/`NVJPG`) advertised with `NVENC_SESSIONS_UNLIMITED = 0xFFFF`, `P2P_CAPS_UNLOCKED_MASK`, and unprivileged profiling preserved.
-- Ported applicable last-7-days Linux `nvdriver` PRs (#791, #795, #796, #772, #820) with unit test coverage.
