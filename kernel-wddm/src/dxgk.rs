@@ -7795,6 +7795,37 @@ unsafe fn service_deferred_submissions_ex(
                                     );
                                 }
                             }
+                            // Sibling channels left for their first use
+                            // (issue #279) are built here, under the GSP
+                            // owner guard, before the rings are checked.
+                            let legacy_routes = if item.legacy {
+                                hw.ring_routes(ch_idx, inline)
+                            } else {
+                                None
+                            };
+                            let need = hw.channels[ch_idx].lazy_need(
+                                inline.len(),
+                                item.indexed,
+                                if item.legacy { &[] } else { counts },
+                                if item.legacy {
+                                    legacy_routes.as_ref()
+                                } else {
+                                    routes
+                                },
+                            );
+                            if need != 0 {
+                                let gsp = unsafe { ctx.gsp_session.as_mut() };
+                                let built = unsafe {
+                                    hw.materialize_members(gsp, &mut ctx.bar0_map, ch_idx, need)
+                                };
+                                if built == crate::hw_exec::Materialized::Failed {
+                                    // As a sibling refused at creation: the
+                                    // context takes no further submission.
+                                    // This one is rejected just below.
+                                    let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
+                                    ctx.wddm_state.fail_context(item.ch);
+                                }
+                            }
                             let state = unsafe {
                                 if item.legacy {
                                     hw.legacy_readiness(ch_idx, item.fence_id, inline)

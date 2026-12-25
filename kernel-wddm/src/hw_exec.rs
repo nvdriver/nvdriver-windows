@@ -364,6 +364,36 @@ pub const EXP_REFUSE_SIBLING: u32 = 0x4_0000;
 pub const EXP_REFUSE_OBJECT: u32 = 0x8_0000;
 /// The class both tests ask for.
 const CLASS_REFUSED: u32 = 0xdead;
+/// The sibling channels of a context are all built with its channel, as
+/// builds up to 2613 did. Clear (the default): a context without the
+/// indexed producer gets its channel only, and a sibling channel is built
+/// by the first submission that writes to it (`materialize_members`).
+/// Issue #279: the two sibling channels of a D3D12 queue cost about 11 ms
+/// of its creation, also for a queue that never writes to them.
+pub const EXP_EAGER_SIBLINGS: u32 = 0x1000_0000;
+
+/// The members of `members` that are left for their first use: all of
+/// them for a context without the indexed producer (bit 0), none with it
+/// (the producer is written by every submission and is built before the
+/// attached channels, 0x141983625), none under `EXP_EAGER_SIBLINGS`, and
+/// none while the release test refuses the first sibling at creation.
+pub fn lazy_members(members: u32, mask: u32) -> u32 {
+    if members & 1 != 0 || mask & (EXP_EAGER_SIBLINGS | EXP_REFUSE_SIBLING) != 0 {
+        0
+    } else {
+        members
+    }
+}
+
+/// Outcome of `materialize_members`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Materialized {
+    /// Every member asked for is built (or none was left to build).
+    Ready,
+    /// A member could not be built. It is not asked for again: a
+    /// submission that writes to it is rejected.
+    Failed,
+}
 
 #[cfg(test)]
 std::thread_local! {
@@ -903,6 +933,16 @@ pub struct HwChannel {
     pub main_ctx_dma: Option<DmaAllocation>,
     pub patch_ctx_dma: Option<DmaAllocation>,
     pub num_siblings: u8,
+    /// Member bits (as `gp_members` gives them) of the sibling channels
+    /// that are counted in `num_siblings` and not built yet.
+    pub lazy_pending: u32,
+    /// Member bits whose first use failed to build the channel.
+    pub lazy_failed: u32,
+    /// What `alloc_gr0_siblings` needs for the members left: the images
+    /// of the group and the role of the channel.
+    lazy_main_va: u64,
+    lazy_patch_va: u64,
+    lazy_compute_queue: bool,
     pub siblings: [SiblingChannel; GR0_SIBLING_COUNT],
 }
 
@@ -958,6 +998,41 @@ impl HwChannel {
     /// a subcontext table go to them.
     pub fn has_subcontexts(&self) -> bool {
         self.node_ordinal == 0 && self.num_siblings > 0
+    }
+
+    /// Sibling `index` belongs to the channel's layout and is not built:
+    /// it waits for its first use, or that first use failed.
+    pub fn sibling_unbuilt(&self, index: usize) -> bool {
+        index < GP_PRODUCER && (self.lazy_pending | self.lazy_failed) & (2 << index) != 0
+    }
+
+    /// The member bits a submission writes to that are still waiting to
+    /// be built. `counts`, `routes`, `pre` and `indexed` as for
+    /// `group_readiness`. Zero for a channel that is not ready.
+    pub fn lazy_need(
+        &self,
+        pre: usize,
+        indexed: bool,
+        counts: &[u32],
+        routes: Option<&[u16; INLINE_ROUTES]>,
+    ) -> u32 {
+        let mut left = self.lazy_pending;
+        if left == 0 || !self.in_use || !self.ready {
+            return 0;
+        }
+        let mut need = 0;
+        while left != 0 {
+            let bit = left.trailing_zeros();
+            left &= left - 1;
+            // Pending members never include the producer (bit 0).
+            let Some(index) = (bit as usize).checked_sub(1) else {
+                continue;
+            };
+            if sibling_work(index, pre, indexed, counts, routes) != 0 {
+                need |= 1 << bit;
+            }
+        }
+        need
     }
 }
 
@@ -2265,7 +2340,13 @@ impl HwExecManager {
         } else {
             0
         };
-        if share != 0 && exp(EXP_SIBLING_ASYNC_SHARE) {
+        if share != 0 && exp(EXP_SIBLING_ASYNC_SHARE) && self.channels[ch_idx].sib_share_handle != 0
+        {
+            // A later call for members left for their first use: the
+            // share of the earlier ones (only an accepted share is kept
+            // while members are pending).
+            share = self.channels[ch_idx].sib_share_handle;
+        } else if share != 0 && exp(EXP_SIBLING_ASYNC_SHARE) {
             // Class 9067h, 10h bytes: address space, flags 1, id 0.
             let h = self.alloc_rm_handle();
             let va_h = self.vaspaces[va_idx].gsp_vaspace_handle;
@@ -2511,17 +2592,22 @@ impl HwExecManager {
 
     /// Initialize members only after the parent group is enabled.
     #[inline(never)]
+    /// `only`: the member bits to initialize (a sibling is initialized
+    /// once: its first entry binds its objects and its semaphore starts
+    /// at zero). `expected`: how many of them must come up.
     unsafe fn init_gr0_siblings(
         &mut self,
         bar0: &mut MappedBar0,
         ch_idx: usize,
-        num_siblings: u8,
+        only: u32,
+        expected: u32,
     ) -> bool {
         let mut ok_cnt = 0u32;
         let mut s = 0usize;
         while s < GR0_SIBLING_COUNT {
             let sib = &mut self.channels[ch_idx].siblings[s];
-            if sib.chan_handle == 0 {
+            let bit = if s == GP_PRODUCER { 1 } else { 2u32 << s };
+            if sib.chan_handle == 0 || only & bit == 0 {
                 s += 1;
                 continue;
             }
@@ -2616,7 +2702,112 @@ impl HwExecManager {
             }
             s += 1;
         }
-        ok_cnt == u32::from(num_siblings)
+        ok_cnt == expected
+    }
+
+    /// Build the sibling channels `need` (member bits) of channel
+    /// `ch_idx` that were left for their first use, on behalf of the
+    /// submission that is about to write to them. The channel's group is
+    /// scheduled already, so the schedule control is issued again for the
+    /// new members, as it is for a compute queue's channel that joins a
+    /// running group. The caller holds the GSP owner guard and runs at
+    /// passive level (the dispatcher of the completion thread).
+    ///
+    /// A member is asked for once. `Failed` moves every member asked for
+    /// that did not come up to `lazy_failed`; the channel itself stays as
+    /// it is, and what was built stays for the context's release.
+    #[inline(never)]
+    pub unsafe fn materialize_members(
+        &mut self,
+        gsp: Option<&mut GspRuntimeSession>,
+        bar0: &mut MappedBar0,
+        ch_idx: usize,
+        need: u32,
+    ) -> Materialized {
+        let Some(ch) = self.channels.get(ch_idx) else {
+            return Materialized::Failed;
+        };
+        let build = need & ch.lazy_pending;
+        if build == 0 {
+            return if need & ch.lazy_failed != 0 {
+                Materialized::Failed
+            } else {
+                Materialized::Ready
+            };
+        }
+        let (va_idx, tsg_h, chan_h, node) = (
+            ch.vaspace_idx,
+            ch.tsg_handle,
+            ch.chan_handle,
+            ch.node_ordinal,
+        );
+        let (main_va, patch_va, compute_queue) =
+            (ch.lazy_main_va, ch.lazy_patch_va, ch.lazy_compute_queue);
+        // Asked for once, whatever the outcome.
+        let ch = &mut self.channels[ch_idx];
+        ch.lazy_pending &= !build;
+        ch.lazy_failed |= build;
+        let usable = ch.in_use
+            && ch.ready
+            && !ch.orphan
+            && tsg_h != 0
+            && chan_h != 0
+            && va_idx < MAX_HW_VASPACES
+            && self.vaspaces[va_idx].attached();
+        let Some(gsp) = gsp.filter(|g| usable && g.ready) else {
+            klog::record(b"LazyFail", u64::from(chan_h), u64::from(build), 0, 0);
+            return Materialized::Failed;
+        };
+        let t0 = unsafe { KeQueryUnbiasedInterruptTime() };
+        let created = unsafe {
+            self.alloc_gr0_siblings(
+                gsp,
+                bar0,
+                va_idx,
+                ch_idx,
+                tsg_h,
+                main_va,
+                patch_va,
+                build,
+                compute_queue,
+            )
+        };
+        // The members that have their token are the ones to start. A
+        // construction that stopped part way leaves the rest failed.
+        let mut built = 0u32;
+        let mut left = build;
+        while left != 0 {
+            let bit = left.trailing_zeros();
+            left &= left - 1;
+            if self.channels[ch_idx].siblings[bit as usize - 1].work_submit_token != 0 {
+                built |= 1 << bit;
+            }
+        }
+        debug_assert_eq!(built.count_ones(), u32::from(created));
+        let started = built != 0
+            && Self::enable_group(gsp, bar0, chan_h, tsg_h, node)
+            && unsafe { self.init_gr0_siblings(bar0, ch_idx, built, built.count_ones()) };
+        gsp.drain_events_to_klog(bar0);
+        let us = unsafe { KeQueryUnbiasedInterruptTime() }.wrapping_sub(t0) / 10;
+        if started {
+            self.channels[ch_idx].lazy_failed &= !built;
+        }
+        klog::record(
+            if started && built == build {
+                b"LazySib"
+            } else {
+                b"LazyFail"
+            },
+            u64::from(chan_h),
+            (u64::from(build) << 32) | u64::from(built),
+            1,
+            us,
+        );
+        if started && built == build {
+            Materialized::Ready
+        } else {
+            Materialized::Failed
+        }
     }
 
     /// Enqueues a slice of GPFIFO entries + WFI `SEM_RELEASE(fence_id)` on `siblings[s]` and rings doorbell.
@@ -3169,6 +3360,8 @@ impl HwExecManager {
         ch.fb_slot_tag = fb_slot_tag;
         ch.share_handle = 0;
         ch.sib_share_handle = 0;
+        ch.lazy_pending = 0;
+        ch.lazy_failed = 0;
         ch.guest_of = host.map_or(0, |(i, ..)| i as u16 + 1);
         ch.enable_sent = false;
         ch.owner_pid = 0;
@@ -3343,6 +3536,7 @@ impl HwExecManager {
         let primary_token;
         let mut objects = primary::StartObjects::NEW;
         let mut num_siblings: u8 = 0;
+        let mut lazy = 0u32;
         if route == nv_win_core::rmapi::ChannelEngine::Graphics {
             // The parent of each graphics object is the channel, one
             // level below its TSG (621.01 0x1405b3d26..0x1405b3d36).
@@ -3386,7 +3580,17 @@ impl HwExecManager {
             }
             // 140e0f091..af: complete primary setup before v168.
             primary_token = Self::submit_token(gsp, bar0, chan_h);
-            if primary_token.is_some() && members != 0 {
+            lazy = lazy_members(members, exp_mask());
+            if primary_token.is_some() && lazy != 0 {
+                // Counted, not built: `materialize_members` builds each
+                // on the first submission that writes to it.
+                num_siblings = lazy.count_ones() as u8;
+                let ch = &mut self.channels[ch_idx];
+                ch.lazy_main_va = main_ctx_va;
+                ch.lazy_patch_va = patch_ctx_va;
+                ch.lazy_compute_queue = compute_queue;
+            } else if primary_token.is_some() && members != 0 {
+                lazy = 0;
                 num_siblings = unsafe {
                     self.alloc_gr0_siblings(
                         gsp,
@@ -3459,6 +3663,8 @@ impl HwExecManager {
         ch.ready = false;
         ch.work_submit_token = primary_token.unwrap_or(0);
         ch.num_siblings = num_siblings;
+        ch.lazy_pending = if primary_token.is_some() { lazy } else { 0 };
+        ch.lazy_failed = 0;
 
         // 14197F960 calls E30480 before 1982310. Resolve the registered
         // views and seed tracking before the group can start. The cold
@@ -3595,7 +3801,9 @@ impl HwExecManager {
                 }
             }
             gsp.drain_events_to_klog(bar0);
-            if num_siblings > 0 && !unsafe { self.init_gr0_siblings(bar0, ch_idx, num_siblings) } {
+            // Members left for their first use start then.
+            let built = u32::from(num_siblings) - self.channels[ch_idx].lazy_pending.count_ones();
+            if built > 0 && !unsafe { self.init_gr0_siblings(bar0, ch_idx, u32::MAX, built) } {
                 // Keep channel backing pinned until the context teardown.
                 self.channels[ch_idx].ready = false;
                 return None;
@@ -3870,7 +4078,13 @@ impl HwExecManager {
         let va = entry & 0x0000_00ff_ffff_fffc;
         let slot = (va.wrapping_sub(ch.pb0_ring_base) >> 22) as usize;
         let num_sibs = (ch.num_siblings as usize).min(GP_PRODUCER);
-        if slot == 0 || slot > num_sibs || !ch.siblings[slot - 1].ready {
+        // A sibling that is not built yet is still the entry's channel:
+        // the dispatcher builds it before the readiness check, and a
+        // sibling whose build failed rejects the entry there.
+        if slot == 0
+            || slot > num_sibs
+            || !(ch.siblings[slot - 1].ready || ch.sibling_unbuilt(slot - 1))
+        {
             return None;
         }
         let mut routes = [0u16; INLINE_ROUTES];
