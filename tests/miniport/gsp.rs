@@ -3775,3 +3775,63 @@ fn private_slot_returns_after_a_completed_invalidate() {
     }
     assert_eq!(crate::host::pool_balance(), before);
 }
+
+#[test]
+fn a_spent_control_budget_sends_nothing() {
+    let mut f = Fixture::new();
+    let s = unsafe { &mut *f.session };
+    s.ready = true;
+    while now_us() < 2 {}
+    s.control_deadline_us = 1;
+    let mut arg = [0x5a; 16];
+    let status = s.forward_rm_control_obj_live(&mut f.bar, 11, 22, 0x2080_852b, &mut arg);
+    assert_eq!(status, Err(NvStatus::TIMEOUT));
+    assert_eq!(arg, [0x5a; 16]);
+    let start = s.queues.cmdq_entry(0) as usize;
+    let mem = unsafe { s.shm_dma.as_mut().unwrap().as_bytes_mut() };
+    assert!(mem[start..start + 0x80].iter().all(|&b| b == 0));
+}
+
+#[test]
+fn a_control_budget_ends_the_reply_wait_early() {
+    let mut f = Fixture::new();
+    let s = unsafe { &mut *f.session };
+    s.ready = true;
+    let start = now_us();
+    s.control_deadline_us = start + 20_000;
+    let mut arg = [0u8; 16];
+    // No reply is scripted: the wait ends at the budget, not at the 500 ms of a request.
+    let status = s.forward_rm_control_obj_live(&mut f.bar, 11, 22, 0x2080_852b, &mut arg);
+    assert_eq!(status, Err(NvStatus::TIMEOUT));
+    assert!(now_us() - start < 100_000, "{}", now_us() - start);
+}
+
+#[test]
+fn a_silent_firmware_costs_one_thermal_poll_its_budget_and_no_verdict_on_the_channels() {
+    let mut f = Fixture::new();
+    let s = unsafe { &mut *f.session };
+    s.ready = true;
+    s.static_info.internal_client = 11;
+    s.internal_subdevice = 22;
+    let mut buf = std::vec![0u8; ThermalSource::BUFFER];
+    for poll in 1..=3u8 {
+        let start = now_us();
+        let sample = unsafe { s.poll_thermal(&mut f.bar, &mut buf) };
+        let spent = now_us() - start;
+        assert!(sample.reading.gpu_mc.is_none());
+        assert_eq!(sample.source, 0);
+        // One budget for all requests of the poll, not 500 ms for each.
+        assert!(
+            spent < ThermalSource::POLL_BUDGET_US + 50_000,
+            "poll {poll}: {spent}"
+        );
+        assert_eq!(s.control_deadline_us, 0);
+        // A probe cut short by the budget decides nothing, three times at most.
+        assert_eq!(
+            matches!(s.thermal, ThermalSource::Unprobed),
+            poll < 3,
+            "poll {poll}"
+        );
+    }
+    assert!(matches!(s.thermal, ThermalSource::Single));
+}

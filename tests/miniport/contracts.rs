@@ -7350,3 +7350,23 @@ fn adapter_queries_reach_the_firmware_one_at_a_time() {
         assert_eq!(crate::host::pool_balance(), base);
     });
 }
+
+#[test]
+fn stopping_client_channels_keeps_the_paging_lanes_records() {
+    with_adapter(|ctx| {
+        let paging = gp_lane(nv_win_core::wddm_state::PAGING_NODE, 0).unwrap();
+        let client = (0..GP_LANES).find(|&l| !paging_lane(l)).unwrap();
+        assert!(paging_lane(paging) && paging_lane(paging + 7));
+        for lane in [paging, client] {
+            accept_submission(&ctx.lanes[lane], &mut ctx.tracking[lane], 1, 1, 7, true);
+            assert_eq!(ctx.tracking[lane].outstanding(), 1);
+        }
+        // The watchdog's stop: client lanes only.
+        discard_records(&mut ctx.tracking, true);
+        assert_eq!(ctx.tracking[paging].outstanding(), 1);
+        assert_eq!(ctx.tracking[client].outstanding(), 0);
+        // The timeout reset: every lane.
+        discard_records(&mut ctx.tracking, false);
+        assert_eq!(ctx.tracking[paging].outstanding(), 0);
+    });
+}

@@ -8714,6 +8714,7 @@ unsafe fn recover_hung_channels(
             tracking,
             paging_batches,
             None,
+            false,
         )
     }
 }
@@ -8723,6 +8724,13 @@ unsafe fn recover_hung_channels(
 /// has passed, the channels not yet reached keep their work and the
 /// result is false (klog `TdrDeadl`: channels left). One channel's own
 /// teardown is not interrupted.
+///
+/// `keep_paging`: the records of the paging node's lanes are left alone.
+/// The timeout reset drops every lane, because Windows resets the whole
+/// adapter then. A caller that stops client channels only must not: a
+/// paging request queued but not yet issued has equal fences, so its
+/// channel is not seen as busy, and dropping its record would lose work
+/// Windows still waits for.
 ///
 /// # Safety
 /// As [`recover_hung_channels`].
@@ -8735,6 +8743,7 @@ unsafe fn recover_hung_channels_until(
     tracking: &mut [scheduler::Tracking; GP_LANES],
     paging_batches: &paging::Batches<256>,
     deadline_us: Option<u64>,
+    keep_paging: bool,
 ) -> bool {
     // One bit per channel slot: the table does not fit the kernel stack as
     // a list of handles. A context has one channel, so no two bits name
@@ -8770,9 +8779,7 @@ unsafe fn recover_hung_channels_until(
     // them first, as DestroyContext withdraws them before its release.
     let retained = {
         let _guard = unsafe { state_lock.lock_raise_to_dpc() };
-        for records in tracking.iter_mut() {
-            records.discard();
-        }
+        discard_records(tracking, keep_paging);
         retained_directories(paging_batches, &tracking[..])
     };
     let mut all_released = true;
@@ -8801,6 +8808,21 @@ unsafe fn recover_hung_channels_until(
     let still = pending_channel_dma(unsafe { hw_exec.as_ref() }, None);
     klog::record(b"TdrPost", u64::from(still), u64::from(all_released), 0, 0);
     all_released && !still
+}
+
+/// Drops the outstanding records of every lane, or with `keep_paging` of
+/// every lane but the paging node's. Under the state lock.
+fn discard_records(tracking: &mut [scheduler::Tracking; GP_LANES], keep_paging: bool) {
+    for (lane, records) in tracking.iter_mut().enumerate() {
+        if !(keep_paging && paging_lane(lane)) {
+            records.discard();
+        }
+    }
+}
+
+/// True for a lane of the paging node (`wddm_state::gp_lane`: eight lanes a node).
+pub(crate) fn paging_lane(lane: usize) -> bool {
+    lane / 8 == nv_win_core::wddm_state::PAGING_NODE as usize
 }
 
 /// True when `deadline_us` is set and `now_us` has reached it.

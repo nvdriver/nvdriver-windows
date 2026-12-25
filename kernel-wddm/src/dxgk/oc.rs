@@ -501,10 +501,9 @@ fn restore_fan() -> Restored {
 fn work_pending(hw: Option<&HwExecManager>) -> (bool, bool) {
     let (mut client, mut paging) = (false, false);
     for ch in hw.map_or(&[][..], |hw| &hw.channels[..]) {
-        if ch.in_use
-            && ch.submitted_fence.load(Ordering::Acquire)
-                != ch.notified_fence.load(Ordering::Acquire)
-        {
+        // `unfinished` and not the two fences alone: a holder that could not be stopped
+        // has no fences left and still owns work, and so does a busy sibling.
+        if ch.unfinished() {
             if ch.node_ordinal == nv_win_core::wddm_state::PAGING_NODE {
                 paging = true;
             } else {
@@ -524,6 +523,12 @@ fn work_pending(hw: Option<&HwExecManager>) -> (bool, bool) {
 /// the GSP owner and the channel shutdown: the mutex wait is timed, and the shutdown
 /// checks the deadline before each channel. A single channel's teardown is not
 /// interrupted, so the overrun is at most one channel's firmware waits.
+///
+/// Work is judged by `HwChannel::unfinished`, which also counts a holder that could not be
+/// stopped and a busy sibling. The shared routine tears down the channels whose fences
+/// differ or that are such holders; if only other work is left, it releases nothing and
+/// the step fails, so the watchdog goes on to the next step instead of calling the load
+/// stopped. Only the client lanes' records are dropped: the paging lanes keep theirs.
 ///
 /// klog `OcStopCh`: 0 nothing owned work, 1 channels released, 2 not all released, 3 paging
 /// work in flight, 4 deadline passed before the shutdown began; and the records of the
@@ -580,6 +585,8 @@ unsafe fn stop_channels_until(ctx: &mut WddmAdapterContext, deadline_us: u64) ->
             &mut ctx.tracking,
             &ctx.paging_batches,
             Some(deadline_us),
+            // Client channels only: queued paging work keeps its records.
+            true,
         )
     };
     klog::record(b"OcStopCh", if released { 1 } else { 2 }, 0, 0, 0);

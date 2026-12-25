@@ -215,6 +215,11 @@ impl ThermalSource {
         nv_win_core::gpu::thermal_channels::ChannelLayout::R620;
     /// Size of the buffer [`GspRuntimeSession::poll_thermal`] needs.
     pub const BUFFER: usize = Self::LAYOUT.buffer_size();
+    /// Time all requests of one [`GspRuntimeSession::poll_thermal`] may take together.
+    /// Half of the 500 ms after which the watchdog counts the sensor as lost, so that a
+    /// silent firmware is seen as missing readings and not as a stalled thread. The time
+    /// a healthy firmware takes for the channel requests is not measured yet.
+    pub const POLL_BUDGET_US: u64 = 250_000;
 }
 
 /// One poll of the temperatures.
@@ -298,6 +303,11 @@ pub struct GspRuntimeSession {
     /// Where the temperatures of this firmware session come from.
     thermal: ThermalSource,
     thermal_misses: u8,
+    /// While non-zero: no live control waits for its reply past this time (microseconds
+    /// of unbiased interrupt time), and none is sent after it. Set only for the span of
+    /// one thermal poll, so that a firmware that stopped answering cannot hold the
+    /// completion thread for a full reply wait per request.
+    control_deadline_us: u64,
     pub shm_dma: Option<DmaAllocation>,
     pub rmargs_dma: Option<DmaAllocation>,
     pub rmargs_shared_page_dma: Option<DmaAllocation>,
@@ -360,6 +370,7 @@ impl GspRuntimeSession {
             (*ptr).power_set_seen = false;
             (*ptr).thermal = ThermalSource::Unprobed;
             (*ptr).thermal_misses = 0;
+            (*ptr).control_deadline_us = 0;
             let queues = Queues::r620(R620QueueConfig::default());
             (*ptr).queues = queues;
             (*ptr).commands = CommandQueue::new(queues.command_count);
@@ -1991,12 +2002,20 @@ impl GspRuntimeSession {
         if total > self.wire_buf.len() {
             return Err(NvStatus::INVALID_ARGUMENT);
         }
+        // A caller's budget that is already spent: nothing is sent.
+        let budget = self.control_deadline_us;
+        if budget != 0 && now_us() >= budget {
+            return Err(NvStatus::TIMEOUT);
+        }
         let req_hdr = RmControlHeader::request(client, object, cmd, params.len() as u32, 0);
         let encoded_len = req_hdr
             .encode(params, &mut self.wire_buf)
             .map_err(|_| NvStatus::INVALID_ARGUMENT)?;
         let seq = self.push_wire_rpc(Some(bar0), func::GSP_RM_CONTROL, encoded_len)?;
-        let dl = now_us().saturating_add(500_000);
+        let mut dl = now_us().saturating_add(500_000);
+        if budget != 0 {
+            dl = dl.min(budget);
+        }
         use nv_win_core::gpu::gsp_rpc::{rpc_status, ContinuationAssembler, RPC_MAX_LENGTH_620};
         let fragmented = total > RPC_MAX_LENGTH_620 - RPC_HEADER_BYTES;
         let mut parts = ContinuationAssembler::new(func::GSP_RM_CONTROL, seq, total);
@@ -2321,15 +2340,58 @@ impl GspRuntimeSession {
     /// GPU temperature agreed with the single read once (klog `ThermMap`, `ThermRaw`), and are
     /// given up after three replies in a row without a plausible GPU temperature (`ThermSrc`).
     ///
+    /// All requests of one poll share one deadline of [`ThermalSource::POLL_BUDGET_US`]: a
+    /// request is not sent after it and no reply is awaited past it, so a firmware that
+    /// stopped answering costs the caller at most that long per poll and the reading is
+    /// reported missing (klog `ThermSlow`: time spent in microseconds, source state).
+    ///
     /// `buf` is non-paged and at least `ThermalSource::BUFFER` bytes. PASSIVE_LEVEL, GSP owner held.
     #[inline(never)]
     pub unsafe fn poll_thermal(&mut self, bar0: &mut MappedBar0, buf: &mut [u8]) -> ThermalSample {
-        let mut sample = ThermalSample::default();
         if !self.ready || buf.len() < ThermalSource::BUFFER {
-            return sample;
+            return ThermalSample::default();
         }
+        let start = now_us();
+        self.control_deadline_us = start.saturating_add(ThermalSource::POLL_BUDGET_US).max(1);
+        let sample = unsafe { self.poll_thermal_within(bar0, buf) };
+        let end = self.control_deadline_us;
+        self.control_deadline_us = 0;
+        let now = now_us();
+        if sample.reading.gpu_mc.is_none() && now >= end {
+            klog::record(
+                b"ThermSlow",
+                now.saturating_sub(start),
+                u64::from(matches!(self.thermal, ThermalSource::Channels(_))),
+                0,
+                0,
+            );
+        }
+        sample
+    }
+
+    /// The requests of [`Self::poll_thermal`], under the deadline it set.
+    #[inline(never)]
+    unsafe fn poll_thermal_within(
+        &mut self,
+        bar0: &mut MappedBar0,
+        buf: &mut [u8],
+    ) -> ThermalSample {
+        let mut sample = ThermalSample::default();
         if matches!(self.thermal, ThermalSource::Unprobed) {
-            self.thermal = unsafe { self.probe_thermal_channels(bar0, buf) };
+            let verdict = unsafe { self.probe_thermal_channels(bar0, buf) };
+            if now_us() >= self.control_deadline_us {
+                // The budget ended inside the probe: its verdict says nothing about the
+                // channels. Ask again on the next poll, three times at most, then keep
+                // to the single read (klog `ThermSrc` 3).
+                self.thermal_misses = self.thermal_misses.saturating_add(1);
+                if self.thermal_misses >= 3 {
+                    self.thermal = ThermalSource::Single;
+                    self.thermal_misses = 0;
+                    klog::record(b"ThermSrc", 3, 0, 0, 0);
+                }
+                return sample;
+            }
+            self.thermal = verdict;
             self.thermal_misses = 0;
         }
         if let ThermalSource::Channels(map) = self.thermal {
