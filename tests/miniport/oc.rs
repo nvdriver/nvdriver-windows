@@ -47,7 +47,7 @@ fn report_needs_the_whole_buffer_and_starts_idle() {
     with_adapter(|ctx| {
         assert_eq!(ctx.oc.report(&mut [0u8; STATE_WORDS * 4 - 1]), None);
         let words = report(ctx);
-        assert_eq!(words[W_VERSION], 1);
+        assert_eq!(words[W_VERSION], 2);
         assert_eq!(words[W_STATE], State::Idle as u32);
         assert_eq!(words[W_BLOCKED], 0);
         assert!(!ctx.oc.blocked());

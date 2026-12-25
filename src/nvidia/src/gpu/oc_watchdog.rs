@@ -8,7 +8,9 @@
 //! - **Back off**: restore every control to its default; the workload continues.
 //! - **Stop load**: steps 1 to 5 of the design, in order, each bounded.
 //! - A reading that is missing for [`SENSOR_LOST_MS`] counts as too hot.
-//! - The watchdog resumes only below the back off threshold, and never after step 5.
+//! - A back off ends, and a stop resumes, only [`HYSTERESIS_MC`] below the back off
+//!   threshold, on a tick that has a reading, and with no fault, power or fan condition
+//!   standing. A stop lasts at least [`MIN_STOP_MS`]. Nothing resumes after step 5.
 
 /// Sampling period.
 pub const PERIOD_MS: u64 = 100;
@@ -25,6 +27,13 @@ pub const COOL_CHECK_MS: u64 = 5_000;
 /// Power above the applied limit by more than [`POWER_OVER_PERCENT`] for this long backs off.
 pub const POWER_OVER_MS: u64 = 1_000;
 pub const POWER_OVER_PERCENT: u64 = 5;
+/// A back off ends, and a stop resumes, only this far below the back off threshold.
+/// Measured on the RTX 5090 without it: two back offs for one crossing of the threshold.
+pub const HYSTERESIS_MC: i32 = 3_000;
+/// Submissions stay refused at least this long after the load was taken off. Measured on
+/// the RTX 5090 without it: the sensor fell 9 C within 100 ms of the load going away and the
+/// stop lasted about 200 ms.
+pub const MIN_STOP_MS: u64 = 5_000;
 
 /// Thresholds in millidegrees Celsius.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -278,6 +287,21 @@ impl Watchdog {
         }
         let temp = self.temp(now);
         let at_stop = temp.is_some_and(|mc| mc >= self.limits.stop_mc);
+        let power_over = input.power.is_some_and(|p| {
+            u64::from(p.drawn_mw) * 100 > u64::from(p.limit_mw) * (100 + POWER_OVER_PERCENT)
+        });
+        let fan_stalled = input
+            .fan
+            .is_some_and(|f| f.commanded_percent > 0 && f.rpm == 0);
+        // Cool enough to go back to watching: a reading of THIS tick (a missing reading
+        // counts as too hot), the hysteresis below the back off threshold, and nothing
+        // else that would back off again at once.
+        let clear = input
+            .temp_mc
+            .is_some_and(|mc| mc < self.limits.back_off_mc.saturating_sub(HYSTERESIS_MC))
+            && !input.fault
+            && !power_over
+            && !fan_stalled;
         match self.state {
             State::Idle => {
                 if input.armed {
@@ -293,9 +317,6 @@ impl Watchdog {
                 if at_stop {
                     return self.begin_stop(Reason::Temperature);
                 }
-                let power_over = input.power.is_some_and(|p| {
-                    u64::from(p.drawn_mw) * 100 > u64::from(p.limit_mw) * (100 + POWER_OVER_PERCENT)
-                });
                 if power_over {
                     self.power_over_since.get_or_insert(now);
                 } else {
@@ -315,10 +336,7 @@ impl Watchdog {
                     .is_some_and(|since| now.saturating_sub(since) >= POWER_OVER_MS)
                 {
                     Reason::Power
-                } else if input
-                    .fan
-                    .is_some_and(|f| f.commanded_percent > 0 && f.rpm == 0)
-                {
+                } else if fan_stalled {
                     Reason::Fan
                 } else {
                     return Action::None;
@@ -363,7 +381,9 @@ impl Watchdog {
                 if self.rising_checked && temp.is_none() {
                     return self.begin_stop(Reason::SensorLost);
                 }
-                if self.rising_checked && temp.is_some_and(|mc| mc < self.limits.back_off_mc) {
+                // A standing fault, power or fan condition keeps the back off: one back
+                // off for as long as it is reported, not one every hold time.
+                if self.rising_checked && clear {
                     self.watch(input.armed);
                 }
                 Action::None
@@ -388,7 +408,10 @@ impl Watchdog {
                         return Action::DeclareUnknown;
                     }
                 }
-                if !self.restore_failed && temp.is_some_and(|mc| mc < self.limits.back_off_mc) {
+                if !self.restore_failed
+                    && clear
+                    && now.saturating_sub(self.stopped_at) >= MIN_STOP_MS
+                {
                     self.watch(input.armed);
                     return Action::Resume;
                 }
@@ -629,11 +652,64 @@ mod tests {
         assert_eq!(w.state(), State::BackedOff);
         assert_eq!(w.tick(&at(2200, 83)), Action::None);
         assert_eq!(w.state(), State::BackedOff);
+        // Below the threshold but inside the hysteresis: still backed off.
         assert_eq!(w.tick(&at(2300, 82)), Action::None);
+        assert_eq!(w.tick(&at(2400, 80)), Action::None);
+        assert_eq!(w.state(), State::BackedOff);
+        assert_eq!(w.tick(&at(2500, 79)), Action::None);
         assert_eq!(w.state(), State::Watching);
         // A new excursion backs off again.
-        assert_eq!(w.tick(&at(2400, 83)), Action::RestoreDefaults);
+        assert_eq!(w.tick(&at(2600, 83)), Action::RestoreDefaults);
         assert_eq!(w.back_offs(), 2);
+    }
+
+    #[test]
+    fn a_temperature_hovering_at_the_threshold_backs_off_once() {
+        // Measured on the RTX 5090 without hysteresis: 65.1, 64.7 after the hold, 65.2
+        // gave two back offs for one crossing.
+        let mut w = backed_off(100, 83);
+        for (i, c) in [83, 82, 83, 82, 84, 82, 83].into_iter().enumerate() {
+            assert_eq!(w.tick(&at(2100 + i as u64 * 2000, c)), Action::None);
+            assert_eq!(w.state(), State::BackedOff);
+        }
+        assert_eq!(w.back_offs(), 1);
+    }
+
+    #[test]
+    fn a_standing_fault_backs_off_once_and_stays_backed_off_until_it_clears() {
+        let mut w = watching();
+        let fault = |t| Input {
+            fault: true,
+            ..at(t, 60)
+        };
+        assert_eq!(w.tick(&fault(100)), Action::RestoreDefaults);
+        w.result(Action::RestoreDefaults, StepResult::Done, 100);
+        assert_eq!(w.reason(), Reason::Fault);
+        let mut t = 200;
+        while t < 30_000 {
+            assert_eq!(w.tick(&fault(t)), Action::None);
+            assert_eq!(w.state(), State::BackedOff);
+            t += PERIOD_MS;
+        }
+        assert_eq!((w.back_offs(), w.stops()), (1, 0));
+        // The fault is no longer reported: back to watching.
+        assert_eq!(w.tick(&at(t, 60)), Action::None);
+        assert_eq!(w.state(), State::Watching);
+    }
+
+    #[test]
+    fn a_back_off_is_not_left_on_a_tick_without_a_reading() {
+        let mut w = backed_off(100, 84);
+        assert_eq!(w.tick(&at(2100, 70)), Action::None);
+        assert_eq!(w.state(), State::Watching);
+        let mut w = backed_off(100, 84);
+        assert_eq!(w.tick(&at(2000, 70)), Action::None);
+        // The comparison falls on a tick without a reading: the last one (70 C) is not
+        // used to leave the back off.
+        assert_eq!(w.tick(&missing(2100)), Action::None);
+        assert_eq!(w.state(), State::BackedOff);
+        assert_eq!(w.tick(&at(2200, 70)), Action::None);
+        assert_eq!(w.state(), State::Watching);
     }
 
     #[test]
@@ -710,7 +786,7 @@ mod tests {
         assert_eq!(w.tick(&at(2100, 84)), Action::None);
         assert_eq!(w.tick(&missing(2200)), Action::None);
         assert_eq!(w.tick(&missing(2600)), Action::None);
-        assert_eq!(w.tick(&at(2650, 80)), Action::None);
+        assert_eq!(w.tick(&at(2650, 79)), Action::None);
         assert_eq!(w.state(), State::Watching);
     }
 
@@ -936,16 +1012,59 @@ mod tests {
         // Between the thresholds after the check: still stopped.
         assert_eq!(w.tick(&at(5300, 84)), Action::None);
         assert_eq!(w.state(), State::Stopped);
-        assert_eq!(w.tick(&at(5400, 82)), Action::Resume);
+        // Below the threshold but inside the hysteresis: still stopped.
+        assert_eq!(w.tick(&at(5400, 82)), Action::None);
+        assert_eq!(w.tick(&at(5500, 80)), Action::None);
+        assert_eq!(w.state(), State::Stopped);
+        assert_eq!(w.tick(&at(5600, 79)), Action::Resume);
         assert_eq!(w.state(), State::Watching);
         // The next excursion starts from scratch.
-        assert_eq!(w.tick(&at(5500, 83)), Action::RestoreDefaults);
+        assert_eq!(w.tick(&at(5700, 83)), Action::RestoreDefaults);
+    }
+
+    #[test]
+    fn a_stop_lasts_at_least_the_minimum_time_however_fast_the_sensor_falls() {
+        // Measured on the RTX 5090: 56.3 -> 47.0 C within one tick of the load going away,
+        // and the resume one tick later.
+        let mut w = stopped();
+        let mut t = 500;
+        while t < 300 + MIN_STOP_MS {
+            assert_eq!(w.tick(&at(t, 45)), Action::None, "at {t} ms");
+            assert_eq!(w.state(), State::Stopped);
+            t += PERIOD_MS;
+        }
+        assert_eq!(w.tick(&at(300 + MIN_STOP_MS, 45)), Action::Resume);
+        assert_eq!(w.state(), State::Watching);
+    }
+
+    #[test]
+    fn a_stop_does_not_resume_on_a_tick_without_a_reading() {
+        // Measured on the RTX 5090: a resume was taken on a tick whose reading was missing,
+        // from the last reading.
+        let mut w = stopped();
+        assert_eq!(w.tick(&at(5200, 45)), Action::None);
+        assert_eq!(w.tick(&missing(5300)), Action::None);
+        assert_eq!(w.tick(&missing(5400)), Action::None);
+        assert_eq!(w.state(), State::Stopped);
+        assert_eq!(w.tick(&at(5500, 45)), Action::Resume);
+    }
+
+    #[test]
+    fn a_stop_does_not_resume_while_a_fault_is_reported() {
+        let mut w = stopped();
+        let fault = Input {
+            fault: true,
+            ..at(5400, 45)
+        };
+        assert_eq!(w.tick(&fault), Action::None);
+        assert_eq!(w.state(), State::Stopped);
+        assert_eq!(w.tick(&at(5500, 45)), Action::Resume);
     }
 
     #[test]
     fn stopped_and_disarmed_resumes_to_idle() {
         let mut w = stopped();
-        let mut cool = at(500, 60);
+        let mut cool = at(300 + MIN_STOP_MS, 60);
         cool.armed = false;
         assert_eq!(w.tick(&cool), Action::Resume);
         assert_eq!(w.state(), State::Idle);

@@ -295,11 +295,16 @@ pub struct GspRuntimeSession {
     pub internal_subdevice: u32,
     /// Power limit range the firmware reported, once a query of the policy table succeeded.
     power_range: Option<nv_win_core::rmapi::set_gate::PowerRange>,
-    /// The power limit in force at the first read of the policy table of this firmware
-    /// session. That read precedes every set this driver forwards, so it is the default.
+    /// The default power limit the policy table of this firmware session reports (the
+    /// table's value does not follow a set: measured on the RTX 5090).
     power_default_mw: Option<u32>,
-    /// A power limit set passed the range check since the last restore.
+    /// A power limit set passed the range check since the start of the firmware.
     power_set_seen: bool,
+    /// A power limit set above the default passed the range check since the last restore.
+    /// Only then does a back off send the default: it never raises a limit.
+    power_raised: bool,
+    /// Longest time one thermal poll took in this firmware session, in microseconds.
+    thermal_poll_max_us: u32,
     /// Where the temperatures of this firmware session come from.
     thermal: ThermalSource,
     thermal_misses: u8,
@@ -368,6 +373,8 @@ impl GspRuntimeSession {
             (*ptr).power_range = None;
             (*ptr).power_default_mw = None;
             (*ptr).power_set_seen = false;
+            (*ptr).power_raised = false;
+            (*ptr).thermal_poll_max_us = 0;
             (*ptr).thermal = ThermalSource::Unprobed;
             (*ptr).thermal_misses = 0;
             (*ptr).control_deadline_us = 0;
@@ -2322,13 +2329,25 @@ impl GspRuntimeSession {
         self.power_range = None;
         self.power_default_mw = None;
         self.power_set_seen = false;
+        self.power_raised = false;
+        self.thermal_poll_max_us = 0;
         self.thermal = ThermalSource::Unprobed;
         self.thermal_misses = 0;
     }
 
-    /// The default power limit and whether a set was forwarded since the last restore.
-    pub fn power_default(&self) -> (Option<u32>, bool) {
-        (self.power_default_mw, self.power_set_seen)
+    /// The default power limit, whether a set was forwarded since the start of the
+    /// firmware, and whether one above the default was since the last restore.
+    pub fn power_default(&self) -> (Option<u32>, bool, bool) {
+        (
+            self.power_default_mw,
+            self.power_set_seen,
+            self.power_raised,
+        )
+    }
+
+    /// Longest time one [`Self::poll_thermal`] took in this firmware session, microseconds.
+    pub fn thermal_poll_max_us(&self) -> u32 {
+        self.thermal_poll_max_us
     }
 
     /// GPU, hotspot and memory junction temperature in one request (`0x2080_853b`), or the
@@ -2357,6 +2376,8 @@ impl GspRuntimeSession {
         let end = self.control_deadline_us;
         self.control_deadline_us = 0;
         let now = now_us();
+        let spent = u32::try_from(now.saturating_sub(start)).unwrap_or(u32::MAX);
+        self.thermal_poll_max_us = self.thermal_poll_max_us.max(spent);
         if sample.reading.gpu_mc.is_none() && now >= end {
             klog::record(
                 b"ThermSlow",
@@ -2499,8 +2520,11 @@ impl GspRuntimeSession {
     }
 
     /// Restores the power limit to the default of this firmware session through the same
-    /// range check as any other set. Nothing is sent when no set was forwarded since the
-    /// start of the firmware or the last restore. klog `OcPwrDef`: milliwatts, status.
+    /// range check as any other set. Nothing is sent unless a set ABOVE the default was
+    /// forwarded since the start of the firmware or the last restore: a limit the user
+    /// lowered stays where it is, because a back off must never raise a limit (measured on
+    /// the RTX 5090: 500 W restored to 575 W heated the card into a stop).
+    /// klog `OcPwrDef`: milliwatts, status.
     /// PASSIVE_LEVEL, GSP owner held.
     #[inline(never)]
     pub fn restore_power_default(
@@ -2509,7 +2533,7 @@ impl GspRuntimeSession {
     ) -> nv_win_core::gpu::oc_watchdog::Restored {
         use nv_win_core::gpu::oc_watchdog::Restored;
         use nv_win_core::rmapi::set_gate;
-        let (Some(mw), true) = (self.power_default_mw, self.power_set_seen) else {
+        let (Some(mw), true) = (self.power_default_mw, self.power_raised) else {
             return Restored::NothingToRestore;
         };
         let mut request = set_gate::power_limit_request(mw);
@@ -2523,7 +2547,7 @@ impl GspRuntimeSession {
         };
         klog::record(b"OcPwrDef", u64::from(mw), u64::from(status.0), 0, 0);
         if sent == Ok(NvStatus::OK) {
-            self.power_set_seen = false;
+            self.power_raised = false;
             Restored::Done
         } else {
             Restored::Failed
@@ -2636,7 +2660,7 @@ impl GspRuntimeSession {
                     == Ok(NvStatus::OK)
                 {
                     self.power_range = set_gate::PowerRange::from_table(table);
-                    self.power_default_mw = set_gate::power_limit_in_table(table);
+                    self.power_default_mw = set_gate::power_default_in_table(table);
                 }
                 // SAFETY: allocated above with the same tag.
                 unsafe { ExFreePoolWithTag(raw, NVWIN_POOL_TAG) };
@@ -2644,6 +2668,9 @@ impl GspRuntimeSession {
         }
         let vetted = set_gate::check_power_limit(params, self.power_range);
         self.power_set_seen |= vetted.is_ok();
+        // The restore's own request is the default and so never sets this.
+        self.power_raised |=
+            vetted.is_ok() && set_gate::power_limit_raises(params, self.power_default_mw);
         if let Err(st) = vetted {
             let mw = params
                 .get(4..8)

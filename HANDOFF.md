@@ -4,6 +4,16 @@ Running engineering log for `nvdriver-windows` (latest status at the top). Updat
 
 ---
 
+## 2026-12-25 · Overclock watchdog: fixes after the first hardware run (build number stays 20.0.16.2605, host work only)
+
+Branch `feat/oc-watchdog`, merged with main `068c667`. Hardware run of head `a8313f7`: `docs/OVERCLOCK_DESIGN.md` 4.1.2.
+
+- `IOCTL_NV_ADMIN_OC_STATE` is `0x08DE00F8` (was the kernel log's `0x08DE00F0`); `tools/oc_state.py` follows; a host test keeps the control device's numbers distinct. The report is 21 words, version 2: word 20 is the longest thermal poll in microseconds, flags bit 2 says a limit above default is set.
+- A back off never raises a limit: the power default is sent only after a set above it (`set_gate::power_limit_raises`, `GspRuntimeSession::power_raised`). `TABLE_CURRENT` is `TABLE_DEFAULT`.
+- `IOCTL_NV_ADMIN_TRIAL` refuses a mask from a caller without administrator rights (`STATUS_ACCESS_DENIED`, klog `TrialDeny`); reading stays open.
+- Watchdog: 3 C hysteresis for leaving a back off and for a resume, 5 s minimum stop, no return to watching on a sample without a reading or while a fault, power or fan condition is reported. The still-rising rule is unchanged.
+- [V] offline only. To re-check on the card: state readable through `tools/oc_state.py` unmodified; stage 3a one back off per crossing; stage 3b a 500 W limit stays 500 W through a back off (no `OcPwrDef`) and the run finishes; stage 4 a stop lasts at least 5 s and resumes below threshold minus 3 C; `OcForce` 2 one back off; an unelevated mask write is refused; `poll_max_us` at idle and under load. Scripts that replace the mask must run elevated.
+
 ## 2026-12-25 · Overclock design step 2: thermal channels, safety watchdog, restore-defaults path (trial build 20.0.16.2605, pre-flight, nothing run on hardware)
 
 Branch `feat/oc-watchdog` on `cfd856a`. `docs/OVERCLOCK_DESIGN.md` 4.1 and 4.1.1; Linux issues #269, #270. Host work only: no build of the `.sys`, no VM, no GPU.

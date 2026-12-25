@@ -52,7 +52,7 @@ static TEST_STOP_C: AtomicU32 = AtomicU32::new(0);
 static TEST_FORCE: AtomicU32 = AtomicU32::new(0);
 
 /// Words of the state report (`IOCTL_NV_ADMIN_OC_STATE`), all `u32`, little endian.
-pub(crate) const STATE_WORDS: usize = 20;
+pub(crate) const STATE_WORDS: usize = 21;
 /// Version of the report.
 const W_VERSION: usize = 0;
 /// `oc_watchdog::State`.
@@ -85,10 +85,15 @@ const W_TICKS: usize = 16;
 const W_MISSED: usize = 17;
 /// Default power limit of this firmware session in milliwatts, 0 when not read yet.
 const W_POWER_DEFAULT_MW: usize = 18;
-/// Bit 0: a power limit set was forwarded since the last restore. Bit 1: the last restore failed.
+/// Bit 0: a power limit set was forwarded since the firmware started. Bit 1: the last
+/// restore failed. Bit 2: a power limit above the default was set since the last restore.
 const W_FLAGS: usize = 19;
+/// Longest time one thermal poll took since the firmware started, in microseconds
+/// (budget: `ThermalSource::POLL_BUDGET_US`).
+const W_POLL_MAX_US: usize = 20;
 
-const VERSION: u32 = 1;
+/// 2: `W_POLL_MAX_US` added, `W_FLAGS` bit 2 added and bit 0 no longer cleared by a restore.
+const VERSION: u32 = 2;
 pub(crate) const NO_READING: u32 = 0x8000_0000;
 
 /// Per-adapter state other threads read. Zero-valid.
@@ -185,6 +190,8 @@ pub(super) struct Runtime {
     last_action: u32,
     power_default_mw: u32,
     power_set_seen: bool,
+    power_raised: bool,
+    poll_max_us: u32,
 }
 
 impl Runtime {
@@ -198,6 +205,8 @@ impl Runtime {
             last_action: 0,
             power_default_mw: 0,
             power_set_seen: false,
+            power_raised: false,
+            poll_max_us: 0,
         }
     }
 
@@ -312,9 +321,11 @@ impl Runtime {
             let mut bar0 = MappedBar0::registers(&raw const ctx.bar0_map);
             let gsp: &mut GspRuntimeSession = &mut *(&raw const ctx.gsp_session).read();
             let sample = gsp.poll_thermal(&mut bar0, buf);
-            let (default_mw, set_seen) = gsp.power_default();
+            let (default_mw, set_seen, raised) = gsp.power_default();
             self.power_default_mw = default_mw.unwrap_or(0);
             self.power_set_seen = set_seen;
+            self.power_raised = raised;
+            self.poll_max_us = gsp.thermal_poll_max_us();
             sample
         }
     }
@@ -367,7 +378,7 @@ impl Runtime {
 
     fn publish(&self, shared: &Shared, arming: &Arming, sample: &ThermalSample) {
         let limits = self.watchdog.limits();
-        let words: [(usize, u32); 16] = [
+        let words: [(usize, u32); 17] = [
             (W_STATE, self.watchdog.state() as u32),
             (
                 W_ARMED,
@@ -387,12 +398,15 @@ impl Runtime {
             (W_TICKS, self.ticks),
             (W_MISSED, self.missed),
             (W_POWER_DEFAULT_MW, self.power_default_mw),
+            (W_POLL_MAX_US, self.poll_max_us),
         ];
         for (index, value) in words {
             shared.words[index].store(value, Ordering::Relaxed);
         }
         shared.words[W_FLAGS].store(
-            u32::from(self.power_set_seen) | u32::from(self.watchdog.restore_failed()) << 1,
+            u32::from(self.power_set_seen)
+                | u32::from(self.watchdog.restore_failed()) << 1
+                | u32::from(self.power_raised) << 2,
             Ordering::Relaxed,
         );
     }

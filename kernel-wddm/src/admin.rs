@@ -74,13 +74,17 @@ pub const IOCTL_NV_ADMIN_CHANNELS: u32 = 0x08DE_00E8;
 /// Read-only state of the safety watchdog (`docs/OVERCLOCK_DESIGN.md` 4.1): no input,
 /// the reply is `dxgk::oc::STATE_WORDS` 32-bit words (state, thresholds, temperatures,
 /// reason and counters; the words are named in `dxgk/oc.rs`). It changes nothing, so any
-/// caller that can open the control device may read it.
-pub const IOCTL_NV_ADMIN_OC_STATE: u32 = 0x08DE_00F0;
+/// caller that can open the control device may read it. (`0x08DE_00F0` and `0x08DE_00F4`
+/// are the kernel log's, `klog.rs`.)
+pub const IOCTL_NV_ADMIN_OC_STATE: u32 = 0x08DE_00F8;
 
 /// Experiment switch and diagnostic counters. Request: empty, or
 /// `{ u32 mask }` or `{ u32 mask, u32 interrupt_mode }` to replace the
 /// experiment mask (and the completion mode), which is refused unless
-/// the experimenter created `Trial\Exp` before the device started. Reply:
+/// the experimenter created `Trial\Exp` before the device started, and
+/// refused with `STATUS_ACCESS_DENIED` for a caller without administrator
+/// rights: the mask holds the bit that arms the safety watchdog, and an
+/// unelevated process must not be able to clear it. Anyone may read. Reply:
 /// `{ u32 mask, u32 admitted, u32 counters[16], { u32 site, u32 count }[32],
 /// u32 interrupt_mode, u32 interrupt_counters[intr::COUNTERS] }`
 /// (`hw_exec::TRIAL_COUNT`, `hw_exec::FLUSH_SITE_*`, `dxgk::intr`).
@@ -96,6 +100,8 @@ struct TrialWords<'a> {
     admitted: &'a AtomicU32,
     mask: &'a AtomicU32,
     mode: &'a AtomicU32,
+    /// The caller may replace the mask and the mode.
+    administrator: bool,
 }
 
 fn handle_trial(buf: &mut [u8], in_len: usize) -> Result<usize, NtStatus> {
@@ -106,6 +112,9 @@ fn handle_trial(buf: &mut [u8], in_len: usize) -> Result<usize, NtStatus> {
             admitted: &crate::hw_exec::EXP_ADMITTED,
             mask: &crate::hw_exec::EXP,
             mode: &crate::dxgk::intr::MODE,
+            // Asked only for a request that carries a mask; a report needs no rights.
+            // PASSIVE_LEVEL in the requesting thread (see `refuse_unelevated_set`).
+            administrator: in_len >= 4 && crate::nt::caller_is_administrator(),
         },
     )
 }
@@ -124,6 +133,10 @@ fn trial_exchange(buf: &mut [u8], in_len: usize, live: &TrialWords) -> Result<us
     {
         if live.admitted.load(Ordering::Relaxed) != 1 {
             return Err(NtStatus::INVALID_DEVICE_REQUEST);
+        }
+        if !live.administrator {
+            klog::record(b"TrialDeny", u64::from(mask), 0, 0, 0);
+            return Err(NtStatus::ACCESS_DENIED);
         }
         live.mask.store(mask, Ordering::Release);
         klog::record(b"TrialExp", u64::from(mask), 1, 0, 0xa);
@@ -173,6 +186,7 @@ mod trial_tests {
             admitted: &admitted,
             mask: &mask,
             mode: &mode,
+            administrator: true,
         };
         for len in [4, 8, 9, TRIAL_REPLY_BYTES / 2, TRIAL_REPLY_BYTES - 1] {
             let mut buf = std::vec![0u8; len];
@@ -202,6 +216,7 @@ mod trial_tests {
             admitted: &admitted,
             mask: &mask,
             mode: &mode,
+            administrator: true,
         };
         // No request: a report only.
         let mut buf = std::vec![0u8; TRIAL_REPLY_BYTES];
@@ -230,6 +245,59 @@ mod trial_tests {
         );
         assert_eq!(mask.load(Ordering::Relaxed), 4);
         assert_eq!(mode.load(Ordering::Relaxed), 0x1409);
+    }
+
+    /// Measured on the RTX 5090 before this check: an unelevated process cleared the bit
+    /// that arms the safety watchdog (state 1 -> 0).
+    #[test]
+    fn a_caller_without_administrator_rights_reads_but_cannot_replace_the_mask() {
+        let armed = crate::hw_exec::EXP_OC_WATCHDOG_TEST;
+        let (admitted, mask, mode) = (AtomicU32::new(1), AtomicU32::new(armed), AtomicU32::new(3));
+        let live = TrialWords {
+            admitted: &admitted,
+            mask: &mask,
+            mode: &mode,
+            administrator: false,
+        };
+        let mut buf = std::vec![0u8; TRIAL_REPLY_BYTES];
+        for in_len in [4, 8] {
+            buf[..8].fill(0);
+            assert_eq!(
+                trial_exchange(&mut buf, in_len, &live),
+                Err(NtStatus::ACCESS_DENIED)
+            );
+            assert_eq!(mask.load(Ordering::Relaxed), armed);
+            assert_eq!(mode.load(Ordering::Relaxed), 3);
+        }
+        // A report needs no rights.
+        assert_eq!(trial_exchange(&mut buf, 0, &live), Ok(TRIAL_REPLY_BYTES));
+        assert_eq!((word(&buf, 0), word(&buf, MODE_WORD)), (armed, 3));
+    }
+
+    /// The control device dispatches by number, first match wins: two requests with one
+    /// number means the second can never be reached (`OC_STATE` had `READ_KLOG`'s).
+    #[test]
+    fn every_request_of_the_control_device_has_its_own_number() {
+        let numbers = [
+            ("ENUM_ADAPTERS", IOCTL_NV_ADMIN_ENUM_ADAPTERS),
+            ("ESCAPE", IOCTL_NV_ADMIN_ESCAPE),
+            ("TRIAL", IOCTL_NV_ADMIN_TRIAL),
+            ("PEEK", IOCTL_NV_ADMIN_PEEK),
+            ("FORCE_HANG", IOCTL_NV_ADMIN_FORCE_HANG),
+            ("CHANNELS", IOCTL_NV_ADMIN_CHANNELS),
+            ("FORCE_NO_ROOT", IOCTL_NV_ADMIN_FORCE_NO_ROOT),
+            ("READ_KLOG", IOCTL_NV_ADMIN_READ_KLOG),
+            ("CLEAR_KLOG", IOCTL_NV_ADMIN_CLEAR_KLOG),
+            ("OC_STATE", IOCTL_NV_ADMIN_OC_STATE),
+        ];
+        for (i, (name, number)) in numbers.iter().enumerate() {
+            // METHOD_BUFFERED, as the dispatch routine requires.
+            assert_eq!(number & 3, 0, "{name}");
+            for (other, other_number) in &numbers[i + 1..] {
+                assert_ne!(number, other_number, "{name} and {other}");
+            }
+        }
+        assert_eq!(IOCTL_NV_ADMIN_OC_STATE, 0x08DE_00F8);
     }
 }
 

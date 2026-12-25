@@ -30,7 +30,9 @@ pub const POWER_POLICY_TABLE_SIZE: usize = 0x5020;
 const POLICY_INDEX: u8 = 1;
 const POLICY_INPUT: u8 = 0xfe;
 const TABLE_MIN: usize = 0x8f4;
-const TABLE_CURRENT: usize = 0x8f8;
+/// The default limit, not the limit in force. Measured on the RTX 5090: 575,000 mW before a
+/// set of 500 W, after it and after the restore.
+const TABLE_DEFAULT: usize = 0x8f8;
 const TABLE_MAX: usize = 0x8fc;
 
 /// True for the set controls of the clock (`D0`), perf (`E0`), thermal and fan (`C5`),
@@ -64,16 +66,17 @@ impl PowerRange {
             let bytes = reply.get(at..at + 4)?;
             Some(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
         };
-        let (min_mw, current, max_mw) = (word(TABLE_MIN)?, word(TABLE_CURRENT)?, word(TABLE_MAX)?);
-        (min_mw != 0 && min_mw <= current && current <= max_mw).then_some(Self { min_mw, max_mw })
+        let (min_mw, default, max_mw) = (word(TABLE_MIN)?, word(TABLE_DEFAULT)?, word(TABLE_MAX)?);
+        (min_mw != 0 && min_mw <= default && default <= max_mw).then_some(Self { min_mw, max_mw })
     }
 }
 
-/// The limit in force that a reply of [`POWER_POLICY_TABLE`] reports, when the reply holds a
-/// plausible range. Read before any set of a firmware session it is the default.
-pub fn power_limit_in_table(reply: &[u8]) -> Option<u32> {
+/// The default limit that a reply of [`POWER_POLICY_TABLE`] reports, when the reply holds a
+/// plausible range. The value does not follow a set (measured), so it is the default whenever
+/// it is read.
+pub fn power_default_in_table(reply: &[u8]) -> Option<u32> {
     PowerRange::from_table(reply)?;
-    let bytes = reply.get(TABLE_CURRENT..TABLE_CURRENT + 4)?;
+    let bytes = reply.get(TABLE_DEFAULT..TABLE_DEFAULT + 4)?;
     Some(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
 }
 
@@ -84,6 +87,17 @@ pub fn power_limit_request(mw: u32) -> [u8; POWER_LIMIT_SET_SIZE] {
     out[1] = POLICY_INPUT;
     out[4..8].copy_from_slice(&mw.to_le_bytes());
     out
+}
+
+/// Whether a power limit set asks for more than the default, so that a back off has
+/// something to take back. A back off never raises a limit: a set at or below the default
+/// leaves nothing to restore. With the default unknown every set counts as raising.
+pub fn power_limit_raises(params: &[u8], default_mw: Option<u32>) -> bool {
+    let Some(bytes) = params.get(4..8) else {
+        return false;
+    };
+    let mw = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+    default_mw.is_none_or(|default| mw > default)
 }
 
 /// Host check of a power limit set, before it is forwarded to the firmware.
@@ -127,19 +141,33 @@ mod tests {
     #[test]
     fn table_reports_the_limit_in_force_and_the_request_carries_it() {
         let mut table = [0u8; POWER_POLICY_TABLE_SIZE];
-        assert_eq!(power_limit_in_table(&table), None);
+        assert_eq!(power_default_in_table(&table), None);
         table[TABLE_MIN..TABLE_MIN + 4].copy_from_slice(&400_000u32.to_le_bytes());
-        table[TABLE_CURRENT..TABLE_CURRENT + 4].copy_from_slice(&575_000u32.to_le_bytes());
+        table[TABLE_DEFAULT..TABLE_DEFAULT + 4].copy_from_slice(&575_000u32.to_le_bytes());
         table[TABLE_MAX..TABLE_MAX + 4].copy_from_slice(&600_000u32.to_le_bytes());
-        assert_eq!(power_limit_in_table(&table), Some(575_000));
-        assert_eq!(power_limit_in_table(&table[..TABLE_MAX + 3]), None);
+        assert_eq!(power_default_in_table(&table), Some(575_000));
+        assert_eq!(power_default_in_table(&table[..TABLE_MAX + 3]), None);
         // The request for it is the one stock's tool sends, and it passes the range check.
         let request = power_limit_request(575_000);
         assert_eq!(request, [1, 0xfe, 0, 0, 0x18, 0xc6, 0x08, 0, 0, 0, 0, 0]);
         assert_eq!(check_power_limit(&request, RANGE), Ok(()));
         // A table whose current value is outside its own range reports nothing.
-        table[TABLE_CURRENT..TABLE_CURRENT + 4].copy_from_slice(&700_000u32.to_le_bytes());
-        assert_eq!(power_limit_in_table(&table), None);
+        table[TABLE_DEFAULT..TABLE_DEFAULT + 4].copy_from_slice(&700_000u32.to_le_bytes());
+        assert_eq!(power_default_in_table(&table), None);
+    }
+
+    #[test]
+    fn only_a_set_above_the_default_leaves_something_to_restore() {
+        // Measured on the RTX 5090: restoring 575 W over a user's 500 W heated the card and
+        // the workload was then stopped.
+        let default = Some(575_000);
+        assert!(!power_limit_raises(&power_limit_request(500_000), default));
+        assert!(!power_limit_raises(&power_limit_request(575_000), default));
+        assert!(power_limit_raises(&power_limit_request(575_001), default));
+        assert!(power_limit_raises(&power_limit_request(600_000), default));
+        // Default not known: nothing vouches that the value is not a raise.
+        assert!(power_limit_raises(&power_limit_request(500_000), None));
+        assert!(!power_limit_raises(&[1, 0xfe, 0, 0], default));
     }
 
     #[test]

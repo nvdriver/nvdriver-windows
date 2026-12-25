@@ -2,7 +2,8 @@
 
 Status: **approved by the owner on 2026-12-24 (section 8). Implemented so far: step 1 of the work order (trace and
 the below-minimum request), the host-side gate of issue #204, and the code of step 2 (watchdog, thermal channels,
-restore-defaults path; section 4.1.1), which runs only behind a test switch and has not run on hardware yet.
+restore-defaults path; section 4.1.1), which runs only behind a test switch; its first head ran on one RTX 5090
+(section 4.1.2) and the fixes made after that run have not.
 Not implemented: the adapter-wide reset and the bus-level reset of 4.1 steps 3 and 4 (a stop that needs them
 goes to step 5), the power and fan inputs of the watchdog, the trial, and any interface that raises a setting.**
 No value above the stock defaults has been written to the GPU yet. The firmware's own thermal shutdown is never
@@ -82,8 +83,10 @@ Until then it is listed here and absent from the driver.
 - Samples GPU temperature, hot-spot and memory temperature where reported, board power, fan tachometer, and the
   driver's own error counters. Period 100 ms.
 - **Back off** (default 83 °C, or power above the applied limit by more than 5% for one second, or a fan that
-  reads 0 rpm while commanded above 0): restore every control to its default, log the reason, tell the user
-  interface. The workload keeps running.
+  reads 0 rpm while commanded above 0): take back every control that was raised above its default, log the
+  reason, tell the user interface. The workload keeps running. A back off never raises anything: a control the
+  user set below its default (a lower power limit) stays where it is. The back off ends only 3 °C below its
+  threshold, on a sample that has a reading, and not while its cause (a fault, power, a fan) is still reported.
 - **Stop load** (default 87 °C, or temperature still rising 2 s after a back off): in addition, take the load off
   the GPU, in this order, each step bounded:
   1. Refuse new submissions and discard work that is queued in the driver but not yet given to the GPU.
@@ -100,8 +103,9 @@ Until then it is listed here and absent from the driver.
      shown, and only the firmware's own slowdown and shutdown remain as protection. The same holds when the
      load is gone (steps 1 to 4 succeeded) but the temperature is still at or above the threshold 5 s later.
      In neither case does the driver resume work on its own.
-  Applications see a device-removed error. Work resumes only when the temperature is below the back-off
-  threshold and, after step 3 or later, only for newly created devices; after step 5 only after a restart.
+  Applications see a device-removed error. Work resumes only when the temperature is 3 °C below the back-off
+  threshold on a sample that has a reading, no earlier than 5 s after the load was taken off and, after step 3
+  or later, only for newly created devices; after step 5 only after a restart.
 - **Fault** (a timeout reset, a GPU exception reported by the firmware, a lost sensor reading for 500 ms): restore
   defaults. A raised setting never survives a driver reset.
 - A missing or implausible sensor reading counts as too hot. The watchdog cannot be switched off while a setting
@@ -109,16 +113,21 @@ Until then it is listed here and absent from the driver.
 
 #### 4.1.1 What is implemented (work order step 2, build 20.0.16.2605)
 
-State of the code, not of the proof: none of this has run on a GPU yet. Everything below is covered by host
-tests only, and the watchdog runs only with the test switch described at the end.
+The first head of this work ran on one RTX 5090 in the VFIO guest (2026-12-25, local build 20.0.16.2606, default
+range only, highest real temperature 70 °C); what that run measured is in 4.1.2. The changes made after it
+(hysteresis, minimum stop time, never-raise restore, the administrator check on the test switch, the state
+request's number) are covered by host tests only. The watchdog runs only with the test switch described at the end.
 
 - **Decisions** (`src/nvidia/src/gpu/oc_watchdog.rs`, a state machine without hardware access): the thresholds
   and bounds of 4.1 as written. Choices the text above leaves open, made here: the thresholds apply to the GPU
   temperature (the channel `nvidia-smi` shows), while hot-spot and memory temperature are read and reported
   but have no threshold yet; a sensor is "lost" after 500 ms without a reading, and until then the last reading
   is used; "still rising" means at least 1 °C above the temperature at the back off, compared once, 2 s later;
-  after a back off the watchdog stays backed off for those 2 s even if the temperature falls at once; a restore
-  that fails or cannot be done within 1 s stops the load, and submissions then stay refused until a restart.
+  after a back off the watchdog stays backed off for those 2 s even if the temperature falls at once, and after
+  them until a sample reads below the threshold minus 3 °C (`HYSTERESIS_MC`) with no fault, power or fan
+  condition reported, so a standing fault is one back off and not one every 2 s; a stop lasts at least 5 s
+  (`MIN_STOP_MS`) and ends on the same condition; a sample without a reading never ends a back off or a stop; a
+  restore that fails or cannot be done within 1 s stops the load, and submissions then stay refused until a restart.
 - **Temperatures** (`src/nvidia/src/gpu/thermal_channels.rs`, `GspRuntimeSession::poll_thermal`): GPU, hot-spot
   and memory junction in one request (`0x2080853B`), after the channel list (`0x2080853A`). The list layout on
   the 620 firmware is MEASURED on one RTX 5090. The layout of the temperature reply on that firmware is
@@ -126,9 +135,10 @@ tests only, and the watchdog runs only with the test switch described at the end
   the single read (`0x2080852B`) within 20 °C once per firmware start; otherwise, and after three replies
   without a plausible value, the single read is used. A value outside the channel's own range or outside
   -40..150 °C is treated as missing.
-- **Restore defaults**: the power limit is set back to the value the firmware reported at the first read of the
-  policy table after its start (INFERRED to be the default: that read precedes every set this driver forwards),
-  through the same range check as any other set, and only if a set was forwarded since. Clock, voltage and fan
+- **Restore defaults**: the power limit is set back to the default the firmware reports in its policy table
+  (MEASURED: the table's middle value is the default and does not follow a set), through the same range check
+  as any other set, and only if a set ABOVE that default was forwarded since the firmware started or since the
+  last restore. A limit at or below the default is left alone: restoring it would raise it. Clock, voltage and fan
   restores are stubs that report "nothing to restore", because the driver cannot move those controls; they are
   called in the order clocks, voltage, power limit, fan.
 - **Stop load, as implemented on the completion thread** (`kernel-wddm/src/dxgk/oc.rs`):
@@ -145,18 +155,48 @@ tests only, and the watchdog runs only with the test switch described at the end
   So today a stop either ends at step 2 or at step 5.
 - **Not sampled yet**: board power, fan tachometer and the firmware's exception reports. The state machine has
   these inputs and tests for them; the driver does not feed them.
-- **Reading the state**: `IOCTL_NV_ADMIN_OC_STATE` on the control device, read-only, no elevation needed. Every
+- **Reading the state**: `IOCTL_NV_ADMIN_OC_STATE` (`0x08DE00F8`) on the control device, read-only, no elevation
+  needed; 21 words, the last one the longest thermal poll of the firmware session in microseconds. Every
   transition is in the kernel log (`OcWd`, `OcRestore`, `OcPwrDef`, `OcStopCh`, `OcRefuse`, `OcUnknown`,
   `ThermMap`, `ThermRaw`, `ThermSrc`).
 - **Test switch**: bit `0x4000000` of `Trial\Exp` makes the watchdog run as if a setting were away from its
   default. `Trial\OcBackOffC` and `Trial\OcStopC` lower the thresholds (whole degrees; a value above the
   default is ignored). `Trial\OcForce` injects faults: 1 drops the sensor reading, 2 reports a fault, 4 reports
   step 2 as failed after carrying it out. Without the test bit the watchdog does not run, because no interface
-  of this build moves a setting above its default.
+  of this build moves a setting above its default. Replacing the mask at run time (`IOCTL_NV_ADMIN_TRIAL`) needs
+  administrator rights; the real arming of work order step 3 must not depend on a bit at all.
 - **Open, found while implementing**: the range check of issue #204 accepts a power limit up to the firmware's
   maximum (600 W on the measured card), which is above its default (575 W), from an administrator. The watchdog
   does not arm on that today. Work order step 3 has to arm it on any limit above the default, or refuse such a
   limit until then.
+
+#### 4.1.2 Measured on the RTX 5090 (VFIO guest, 2026-12-25, head a8313f7 as build 20.0.16.2606)
+
+Nothing was set above a default. No bugcheck, no minidump and no timeout reset by Windows in the run.
+
+- **Layout of `0x2080853B`**: header `0x28`, records of `0x12c` bytes, temperature at record `+4` in 1/256 °C.
+  Confirmed by an independent user-mode query. GPU channel 1 agrees with `nvidia-smi` within 0.06 °C at idle.
+- **Hot-spot channel 0 carries no value on this board**: its record reads raw `0xff00` in every sample, idle and
+  under load, and the watchdog reports it as missing. There is no hot-spot reading to put a threshold on. The
+  memory channel 2 reads 48 to 72 °C.
+- **Policy table**: 400 / 575 / 600 W before a set of 500 W, after it and after the restore. The middle value is
+  the default.
+- **Thermal poll budget**: no `ThermSlow` and no `ThermSrc` record in about 25 minutes of captures. The watchdog
+  does miss samples while another control holds the GSP owner: about 2 % under load.
+- **Works as designed**: unarmed there are no ticks and no cost; a back off at the threshold; stop steps 1 and 2
+  with the application seeing a removed device and a new process rendering afterwards; step 5 after 5 s with
+  the thresholds below idle, cleared by a device restart; the injected step failure walks actions 2 to 6; a
+  lost sensor backs off at 501 ms and stops 2,017 ms later; a reported fault backs off without a stop.
+- **Fixed after the run** (host tests only since): the state request had the kernel log's number and could not
+  be read; a back off raised a 500 W limit to 575 W and the still-rising rule then stopped the workload; an
+  unelevated process could clear the arming bit; two back offs for one crossing, a stop of about 200 ms, a
+  back off every 2.1 s under a standing fault; a resume on a sample without a reading.
+- **Step 2's teardown is not exercised yet**: in every stop the refusals of step 1 had already left no channel
+  with work (`OcStopCh 0`). The channel teardown and Windows' reaction to it need a client that keeps
+  submitting after the refusal.
+- **Open, cause not identified**: while submissions are refused (states 7 and 8) `dwm.exe` crashes and restarts
+  about every 5 s, the watchdog then misses more than half of its samples, and both restarts of Windows issued
+  from state 8 took 254 s against the usual 15 to 20 s.
 
 ### 4.2 Trial and confirmation
 

@@ -3834,4 +3834,71 @@ fn a_silent_firmware_costs_one_thermal_poll_its_budget_and_no_verdict_on_the_cha
         );
     }
     assert!(matches!(s.thermal, ThermalSource::Single));
+    // The longest poll is kept for the state report, and forgotten with the session.
+    let longest = u64::from(s.thermal_poll_max_us());
+    assert!(
+        (ThermalSource::POLL_BUDGET_US / 2..ThermalSource::POLL_BUDGET_US + 50_000)
+            .contains(&longest),
+        "{longest}"
+    );
+    s.forget_session_facts();
+    assert_eq!(s.thermal_poll_max_us(), 0);
+}
+
+/// Measured on the RTX 5090: a back off restored 575 W over the user's 500 W, the card
+/// heated and the workload was stopped. A back off never raises a limit.
+#[test]
+fn a_power_limit_at_or_below_the_default_is_not_restored() {
+    use nv_win_core::gpu::oc_watchdog::Restored;
+    use nv_win_core::rmapi::set_gate;
+    let mut f = Fixture::new();
+    let s = unsafe { &mut *f.session };
+    s.ready = true;
+    s.static_info.internal_client = 11;
+    s.internal_subdevice = 22;
+    let mut table = std::vec![0u8; set_gate::POWER_POLICY_TABLE_SIZE];
+    for (at, mw) in [(0x8f4, 400_000u32), (0x8f8, 575_000), (0x8fc, 600_000)] {
+        table[at..at + 4].copy_from_slice(&mw.to_le_bytes());
+    }
+    s.power_range = set_gate::PowerRange::from_table(&table);
+    s.power_default_mw = set_gate::power_default_in_table(&table);
+    assert_eq!(s.power_default(), (Some(575_000), false, false));
+
+    let sent = |s: &mut GspRuntimeSession| {
+        let start = s.queues.cmdq_entry(0) as usize;
+        let mem = unsafe { s.shm_dma.as_mut().unwrap().as_bytes_mut() };
+        mem[start..start + 0x80].iter().any(|&b| b != 0)
+    };
+    for mw in [500_000, 575_000] {
+        let request = set_gate::power_limit_request(mw);
+        assert_eq!(
+            s.vet_set_control(&mut f.bar, set_gate::POWER_LIMIT_SET, &request),
+            Ok(())
+        );
+        assert_eq!(s.power_default(), (Some(575_000), true, false), "{mw}");
+        assert_eq!(
+            s.restore_power_default(&mut f.bar),
+            Restored::NothingToRestore
+        );
+        assert!(!sent(s), "{mw}: nothing goes to the firmware");
+    }
+    // A refused set (above the maximum) raises nothing either.
+    let request = set_gate::power_limit_request(650_000);
+    assert!(s
+        .vet_set_control(&mut f.bar, set_gate::POWER_LIMIT_SET, &request)
+        .is_err());
+    assert_eq!(s.power_default(), (Some(575_000), true, false));
+    // A set above the default is taken back; with a silent firmware the restore fails
+    // and stays owed.
+    let request = set_gate::power_limit_request(600_000);
+    assert_eq!(
+        s.vet_set_control(&mut f.bar, set_gate::POWER_LIMIT_SET, &request),
+        Ok(())
+    );
+    assert_eq!(s.power_default(), (Some(575_000), true, true));
+    s.control_deadline_us = now_us() + 20_000;
+    assert_eq!(s.restore_power_default(&mut f.bar), Restored::Failed);
+    s.control_deadline_us = 0;
+    assert!(sent(s));
+    assert_eq!(s.power_default(), (Some(575_000), true, true));
 }
