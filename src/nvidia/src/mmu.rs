@@ -394,6 +394,160 @@ pub fn encode_dual_pde0_v3(
     Ok([lo, hi])
 }
 
+/// Invalid GMMU Ver2 (Pascal..Ada) PDE: `APERTURE = INVALID` (bits 2:1 = 0).
+pub const V2_PDE_INVALID: u64 = 0;
+
+/// GMMU Ver2 (Turing/Ampere/Ada) SKED reflected page leaf PTE (`VALID = 1`, `KIND = 0x0F`).
+/// Returned via `CreateContext +0xd90` (CUDA `"NV**"` & D3D `"NVDX"`) and escape `0x0200_0002 +0x50`
+/// for OptiX and DXR ray-tracing scheduler reflection.
+pub const V2_PTE_SKED_REFLECTED: u64 = 1 | (0x0fu64 << 56);
+
+/// Ampere/Turing/Ada GMMU Ver2 PTE kinds (`gp100/dev_mmu.h`, `tu102/dev_mmu.h`).
+pub mod v2_kind {
+    pub const PITCH: u8 = 0x00;
+    pub const Z16: u8 = 0x01;
+    pub const S8Z24: u8 = 0x02;
+    pub const Z32F: u8 = 0x04;
+    pub const ZF32_X24S8: u8 = 0x05;
+    pub const GENERIC_MEMORY: u8 = 0x06;
+    pub const GENERIC_MEMORY_COMPRESSIBLE: u8 = 0x08;
+    pub const GENERIC_MEMORY_COMPRESSIBLE_DISABLE_PLC: u8 = 0x09;
+    pub const SKED_REFLECTED: u8 = 0x0f;
+
+    /// Maps an allocation private-data format code (`+0x28`) and compressibility flag to the
+    /// matching Ampere/Turing Ver2 PTE kind, preventing `3D-Z KIND Violation` on depth buffers
+    /// and enabling color compression on local surfaces.
+    pub const fn for_format(format_code: u32, tiled: bool, compressible: bool) -> u8 {
+        if !tiled {
+            return PITCH;
+        }
+        match format_code {
+            // D16 / Z16 depth formats
+            0x2d | 0x37 => Z16,
+            // D24S8 / X24S8 / D24X8 depth-stencil formats
+            0x2e | 0x2f | 0x30 | 0x38 => S8Z24,
+            // D32F depth formats
+            0x31 | 0x39 => Z32F,
+            // D32S8X24 / S8 depth-stencil formats
+            0x32 | 0x33 | 0x3a | 0x3b => ZF32_X24S8,
+            _ if compressible => GENERIC_MEMORY_COMPRESSIBLE,
+            _ => GENERIC_MEMORY,
+        }
+    }
+
+    /// Resolves a per-mapping `DriverProtection` override on Ver2 placed depth/color resources:
+    /// tag 0 supplies an explicit 8-bit Ver2 kind in bits 15:8 (`protection & 1 != 0`).
+    pub const fn apply_driver_protection(base_kind: u8, protection: u64) -> u8 {
+        if protection & 1 == 0 {
+            return base_kind;
+        }
+        let tag = (protection as u32) >> 28;
+        if tag == 0 {
+            ((protection >> 8) & 0xff) as u8
+        } else {
+            base_kind
+        }
+    }
+}
+
+/// Encodes a GMMU Ver2 single Page Directory Entry (`PDE3`/`PDE2`/`PDE1`, 8 B).
+pub fn encode_pde_v2(child_pa: u64, aperture: Aperture, volatile: bool) -> Result<u64, Error> {
+    if child_pa & 0xfff != 0 {
+        return Err(Error::Alignment);
+    }
+    let (ap, addr) = match aperture {
+        Aperture::Video => {
+            if child_pa >> 12 > 0x01ff_ffff {
+                return Err(Error::AddressWidth);
+            }
+            (1u64, (child_pa >> 12) << 8)
+        }
+        Aperture::SystemCoherent | Aperture::SystemNonCoherent => {
+            if child_pa >> 12 > 0x3fff_ffff_ffff {
+                return Err(Error::AddressWidth);
+            }
+            let ap = if aperture == Aperture::SystemCoherent {
+                2u64
+            } else {
+                3u64
+            };
+            (ap, (child_pa >> 12) << 8)
+        }
+        Aperture::Peer(_) => return Err(Error::InvalidAperture),
+    };
+    Ok(addr | (ap << 1) | ((volatile as u64) << 3))
+}
+
+/// Encodes a GMMU Ver2 16-byte dual `PDE0` (`[lo = BIG 64K, hi = SMALL 4K]`).
+pub fn encode_dual_pde0_v2(
+    big: Option<(u64, Aperture, bool)>,
+    small: Option<(u64, Aperture, bool)>,
+) -> Result<[u64; 2], Error> {
+    let lo = match big {
+        Some((pa, ap, vol)) => {
+            if pa & 0xff != 0 {
+                return Err(Error::Alignment);
+            }
+            let (ap_bits, units) = match ap {
+                Aperture::Video => (1u64, 1u64 << 29),
+                Aperture::SystemCoherent => (2, 1 << 50),
+                Aperture::SystemNonCoherent => (3, 1 << 50),
+                Aperture::Peer(_) => return Err(Error::InvalidAperture),
+            };
+            if pa >> 8 >= units {
+                return Err(Error::AddressWidth);
+            }
+            ((pa >> 8) << 4) | (ap_bits << 1) | (u64::from(vol) << 3)
+        }
+        None => V2_PDE_INVALID,
+    };
+    let hi = match small {
+        Some((pa, ap, vol)) => encode_pde_v2(pa, ap, vol)?,
+        None => V2_PDE_INVALID,
+    };
+    Ok([lo, hi])
+}
+
+/// Encodes a GMMU Ver2 (Ampere/Turing/Ada) leaf PTE with explicit 8-bit `kind` in bits 63:56.
+pub fn encode_pte_v2_with_kind(p: Pte, kind: u8) -> Result<u64, Error> {
+    let p = Pte {
+        access_counters_disabled: false,
+        ..p
+    };
+    let base = encode_pte(Architecture::Ampere, p, K4)?;
+    Ok((base & !(0xffu64 << 56)) | (u64::from(kind) << 56))
+}
+
+/// Computes the 4-level Ampere/Turing/Ada (`Ver2`, 49-bit VA) page-table indices
+/// `(pd3, pd2, pd1, pd0, pte_4k)` for `gpu_va`.
+pub const fn v2_va_indices(gpu_va: u64) -> [u16; 5] {
+    [
+        ((gpu_va >> 47) & 0x3) as u16,   // PD3 (49-bit top 2 bits)
+        ((gpu_va >> 38) & 0x1ff) as u16, // PD2
+        ((gpu_va >> 29) & 0x1ff) as u16, // PD1
+        ((gpu_va >> 21) & 0xff) as u16,  // PD0 (2 MiB cover)
+        ((gpu_va >> 12) & 0x1ff) as u16, // PTE (4 KiB leaf)
+    ]
+}
+
+/// Entries in one WDDM leaf page table: 512 x 4 KiB or 32 x 64 KiB covering one 2 MiB `PDE0`.
+pub const fn wddm_leaf_entries(use_64k_pages: bool) -> usize {
+    if use_64k_pages {
+        32
+    } else {
+        512
+    }
+}
+
+/// Allocation alignment granule: 64 KiB for VRAM-capable allocations >= 64 KiB, else 4 KiB.
+pub const fn wddm_allocation_alignment(size: u64, may_use_vram: bool) -> u64 {
+    if may_use_vram && size >= 0x1_0000 {
+        0x1_0000
+    } else {
+        0x1000
+    }
+}
+
 /// Computes the 5-level Blackwell/Hopper (`Ver3`, 57-bit VA) page-table indices
 /// `(pd4, pd3, pd2, pd1, pd0, pte_4k)` for `gpu_va`.
 pub const fn v3_va_indices(gpu_va: u64) -> [u16; 6] {
@@ -589,5 +743,56 @@ mod tests {
         let idx = v3_va_indices(va);
         assert_eq!(idx[3], 8); // (1u64 << 32) >> 29 == 8
         let _ = encode_pde_v3(0x0020_0000, Aperture::Video, false).unwrap();
+    }
+
+    #[test]
+    fn ver2_pde_pte_sked_and_depth_kinds_match_ampere() {
+        assert_eq!(
+            encode_pde_v2(0x1234_5000, Aperture::SystemCoherent, true),
+            Ok((0x12345 << 8) | (2 << 1) | (1 << 3))
+        );
+        assert_eq!(
+            encode_pde_v2(0x2_f6a0_0000, Aperture::Video, false),
+            Ok((0x2f6a00 << 8) | (1 << 1))
+        );
+        assert_eq!(
+            encode_dual_pde0_v2(
+                Some((0x0abc_d000, Aperture::Video, false)),
+                Some((0x1234_5000, Aperture::Video, false)),
+            ),
+            Ok([(0x0abc_d000 >> 4) | (1 << 1), (0x12345 << 8) | (1 << 1)])
+        );
+        assert_eq!(V2_PTE_SKED_REFLECTED, 1 | (0x0fu64 << 56));
+        assert_eq!(v2_kind::for_format(0x2d, true, false), v2_kind::Z16);
+        assert_eq!(v2_kind::for_format(0x2e, true, false), v2_kind::S8Z24);
+        assert_eq!(v2_kind::for_format(0x31, true, false), v2_kind::Z32F);
+        assert_eq!(v2_kind::for_format(0x32, true, false), v2_kind::ZF32_X24S8);
+        assert_eq!(
+            v2_kind::for_format(0x07, true, true),
+            v2_kind::GENERIC_MEMORY_COMPRESSIBLE
+        );
+        assert_eq!(v2_kind::for_format(0x07, false, true), v2_kind::PITCH);
+        assert_eq!(
+            v2_kind::apply_driver_protection(v2_kind::GENERIC_MEMORY, 0x0501),
+            v2_kind::ZF32_X24S8
+        );
+        let p = Pte {
+            address: 0x4_b39d_d000,
+            aperture: Aperture::SystemCoherent,
+            protection: Protection::ReadWriteAtomic,
+            cached: true,
+            access_counters_disabled: true,
+        };
+        assert_eq!(
+            encode_pte_v2_with_kind(p, v2_kind::GENERIC_MEMORY),
+            Ok(1 | (2 << 1) | (0x4b39dd << 8) | (6u64 << 56))
+        );
+        assert_eq!(v2_va_indices(1u64 << 47), [1, 0, 0, 0, 0]);
+        assert_eq!(
+            wddm_leaf_entries(true) << 16,
+            wddm_leaf_entries(false) << 12
+        );
+        assert_eq!(wddm_allocation_alignment(0x1_0000, true), 0x1_0000);
+        assert_eq!(wddm_allocation_alignment(0x1_0000, false), 0x1000);
     }
 }

@@ -45,6 +45,17 @@ pub const fn local_bytes(bar1_bytes: u64) -> u64 {
     }
 }
 
+/// Dynamic local segment size bounded by GSP-RM's contiguous unreserved VRAM ceiling
+/// (minus KMD internal windows) and `bar1_bytes`, preventing ReBAR WPR2 overruns on
+/// 8–32 GiB GPUs.
+pub const fn local_bytes_for_layout(bar1_bytes: u64, usable_fb_end: u64) -> u64 {
+    if usable_fb_end >= (1 << 30) {
+        crate::gpu::vram_layout::KmdFbWindows::compute(usable_fb_end, bar1_bytes).wddm_local_bytes
+    } else {
+        local_bytes(bar1_bytes)
+    }
+}
+
 pub const fn aperture_bytes(measured: Option<u64>) -> u64 {
     match measured {
         Some(bytes) => bytes,

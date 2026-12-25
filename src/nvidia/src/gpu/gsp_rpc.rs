@@ -1090,6 +1090,18 @@ impl GspSystemInfo {
 /// Core `GspStaticConfigInfo` subset returned by `GET_GSP_STATIC_INFO` (`0x41`).
 pub const GSP_STATIC_CONFIG_INFO_BYTES: usize = 0x80;
 
+/// Maximum number of frame-buffer regions returned by GSP-RM (`NV2080_CTRL_FB_GET_FB_REGION_INFO`).
+pub const MAX_FB_REGIONS: usize = 16;
+
+/// One frame-buffer region reported by GSP-RM in `GSP_INIT` (`fbRegionInfoParams`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FbRegion {
+    pub base: u64,
+    pub limit: u64,
+    pub reserved: u64,
+    pub protected: bool,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct GspStaticConfigInfo {
     pub fb_length: u64,
@@ -1715,5 +1727,39 @@ mod tests {
         let dec_rpc = RpcHeader::decode(raw).unwrap();
         assert_eq!(dec_rpc.length, (chunk.len() + RPC_HEADER_BYTES) as u32);
         assert_eq!(&raw[RPC_HEADER_BYTES..], &chunk);
+    }
+
+    #[test]
+    fn r620_static_config_projects_fb_regions_into_pma_and_vram_layout() {
+        let mut cfg = R620StaticConfig::default();
+        // Tag 0x10 (count=2), scope 0 region [0, 0x1_e7ff_ffff] unreserved,
+        // scope 1 region [0x1_e800_0000, 0x1_ffff_ffff] reserved + protected (WPR2/FRTS).
+        let words: [u64; 10] = [
+            0x0000_0002_0000_0010, // kind=0 scalar u32 tag=0x10 val=2
+            0x0000_0003_2000_1011, // kind=2 (3x u64) scope=0 tags 0x1011..=0x1013
+            0x0,
+            0x1_e7ff_ffff,
+            0x0,
+            0x0000_0003_2001_1011, // kind=2 (3x u64) scope=1 tags 0x1011..=0x1013
+            0x1_e800_0000,
+            0x1_ffff_ffff,
+            0x1800_0000,
+            0x0000_0004_0001_0012, // kind=0 scalar u32 scope=1 tag=0x12 flags bit 2 (protected)
+        ];
+        let mut raw = [0u8; 80];
+        for (i, w) in words.iter().enumerate() {
+            raw[i * 8..i * 8 + 8].copy_from_slice(&w.to_le_bytes());
+        }
+        cfg.decode(&raw, |_| {}).unwrap();
+        assert_eq!(cfg.fb_region_count(), 2);
+        let mut regs = [FbRegion::default(); MAX_FB_REGIONS];
+        let n = cfg.fb_regions(&mut regs);
+        assert_eq!(n, 2);
+        assert!(!regs[0].protected);
+        assert!(regs[1].protected);
+        let end = crate::gpu::vram_layout::vram_segment_size(8 << 30, &regs[..n]);
+        assert_eq!(end, 0x1_e800_0000);
+        let pma = crate::gpu::fb_heap_gmc::PmaRegions::of(&regs[..n]).unwrap();
+        assert_eq!(pma.usable, 0x1_e800_0000);
     }
 }

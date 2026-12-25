@@ -2,7 +2,10 @@
 //! The reply is a stream of descriptors. The destination belongs to one GPU
 //! initialization attempt and has a different layout from the R580 wire codec.
 
-use super::{copy_slice, rd_u32, rd_u64, wr_u32, wr_u64, zero_slice, Error, GspStaticConfigInfo};
+use super::{
+    copy_slice, rd_u32, rd_u64, wr_u32, wr_u64, zero_slice, Error, FbRegion, GspStaticConfigInfo,
+    MAX_FB_REGIONS,
+};
 
 /// Actions outside the cleared static configuration. Deliver at the point of
 /// receipt, including duplicates and actions preceding a later decoder error.
@@ -58,6 +61,36 @@ impl R620StaticConfig {
         };
         copy_slice(&mut info.gpu_name, &self.data[0x548..0x588]);
         info
+    }
+
+    /// Number of frame-buffer regions decoded from R620 `GSP_INIT` (tag `0x10`, at most 16).
+    pub fn fb_region_count(&self) -> usize {
+        (rd_u32(&self.data, 0x140) as usize).min(MAX_FB_REGIONS)
+    }
+
+    /// Returns decoded frame-buffer region `index` (`0..self.fb_region_count()`).
+    pub fn fb_region(&self, index: usize) -> Option<FbRegion> {
+        if index >= self.fb_region_count() {
+            return None;
+        }
+        let slot = index * 0x38;
+        Some(FbRegion {
+            base: rd_u64(&self.data, slot + 0x148),
+            limit: rd_u64(&self.data, slot + 0x150),
+            reserved: rd_u64(&self.data, slot + 0x158),
+            protected: self.data[slot + 0x166] != 0,
+        })
+    }
+
+    /// Copies all decoded frame-buffer regions into `out` and returns the count written.
+    pub fn fb_regions(&self, out: &mut [FbRegion; MAX_FB_REGIONS]) -> usize {
+        let count = self.fb_region_count();
+        for (i, dst) in out.iter_mut().enumerate().take(count) {
+            if let Some(r) = self.fb_region(i) {
+                *dst = r;
+            }
+        }
+        count
     }
 
     /// Walk the complete words reported by the transport. The payload extent
