@@ -3063,6 +3063,9 @@ enum Hung {
     RefusedStops,
     /// The firmware answers the retry but refuses the channel free.
     RefusedFree,
+    /// The retry's channel free gets no reply, the firmware frees the
+    /// channel afterwards, and the repeated free finds no object.
+    DelayedFree,
 }
 
 /// The release script of the three-channel group: (function, payload).
@@ -3206,6 +3209,42 @@ fn hung_release(
     } else {
         usize::MAX
     };
+    if case == Hung::DelayedFree {
+        // Nine requests answered, the channel free (index 9) is not.
+        for (i, entry) in forced.iter().take(9).enumerate() {
+            reply(f, base + i as u32, entry, 0);
+        }
+        crate::host::script_reply_tail(Some(base + 9));
+        assert_eq!(
+            unsafe { hw.recover_stuck(Some(s), &mut f.bar, u64::MAX) },
+            (1, 0)
+        );
+        sent_matches(f, base, &forced[..10]);
+        let ch = &hw.channels[0];
+        assert!(ch.in_use && ch.stuck && ch.userd_dma.is_some());
+        assert_eq!((ch.compute_handle, ch.chan_handle), (0, group + 1));
+        // The late success arrives and is dropped by sequence. The free is
+        // sent again and finds no object (0x57): the channel is gone, and
+        // the pass goes on to the other members and the group.
+        reply(f, base + 9, &forced[9], 0);
+        let next = base + 10;
+        let mut again = forced[..4].to_vec();
+        again.extend_from_slice(&forced[9..]);
+        for (i, entry) in again.iter().enumerate() {
+            reply(f, next + i as u32, entry, if i == 4 { 0x57 } else { 0 });
+        }
+        crate::host::script_reply_tail(Some(next + again.len() as u32));
+        assert_eq!(
+            unsafe { hw.recover_stuck(Some(s), &mut f.bar, u64::MAX) },
+            (1, 1)
+        );
+        sent_matches(f, next, &again);
+        crate::host::script_reply_tail(None);
+        let ch = &hw.channels[0];
+        assert!(!ch.in_use && !ch.stuck && ch.userd_dma.is_none());
+        assert_eq!(hw.stuck_channels(), 0);
+        return;
+    }
     let sent = forced.len().min(fail.saturating_add(1));
     for (i, entry) in forced.iter().take(sent).enumerate() {
         reply(f, base + i as u32, entry, if i == fail { 0x56 } else { 0 });
@@ -3269,6 +3308,15 @@ fn a_channel_known_hung_is_freed_when_its_stops_are_refused() {
 fn a_refused_free_keeps_the_quarantine_and_the_next_pass_resumes() {
     let before = crate::host::pool_balance();
     HUNG_RELEASE.set(Some(Hung::RefusedFree));
+    gr_token_failure(3, None);
+    HUNG_RELEASE.set(None);
+    assert_eq!(crate::host::pool_balance(), before);
+}
+
+#[test]
+fn a_free_answered_late_is_not_asked_for_forever() {
+    let before = crate::host::pool_balance();
+    HUNG_RELEASE.set(Some(Hung::DelayedFree));
     gr_token_failure(3, None);
     HUNG_RELEASE.set(None);
     assert_eq!(crate::host::pool_balance(), before);

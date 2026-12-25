@@ -68,6 +68,8 @@ struct Session<'a> {
     /// A request got no reply. The firmware may still be working on it, so
     /// nothing more is asked in this pass.
     silent: bool,
+    /// The object whose free got no reply, in this pass or an earlier one.
+    unanswered: u32,
 }
 
 impl Session<'_> {
@@ -91,8 +93,23 @@ impl Session<'_> {
             .gsp
             .forward_rm_free_live(self.bar, self.client, parent, *object);
         self.silent |= reply.is_err();
-        if !matches!(reply, Ok(NvStatus::OK)) {
-            return false;
+        match reply {
+            Ok(NvStatus::OK) => {}
+            // The free sent before got no reply and this one finds no
+            // object: the firmware finished the first after the wait
+            // ended. Its reply was dropped by sequence, so this is the
+            // only answer there will be, and the object is gone.
+            Ok(NvStatus::OBJECT_NOT_FOUND) if self.unanswered == *object => {
+                crate::klog::record(b"HwFreeLate", u64::from(*object), u64::from(parent), 0, 0);
+            }
+            Ok(_) => return false,
+            Err(_) => {
+                self.unanswered = *object;
+                return false;
+            }
+        }
+        if self.unanswered == *object {
+            self.unanswered = 0;
         }
         *object = 0;
         true
@@ -161,6 +178,7 @@ impl HwChannel {
             bar,
             client: self.rm_client,
             silent: false,
+            unanswered: 0,
         };
         if session.free(self.tsg_handle, &mut self.chan_handle)
             && session.free(device, &mut self.tsg_handle)
@@ -212,6 +230,7 @@ impl HwChannel {
         self.release_begun = false;
         self.release_silent = false;
         self.stuck_subdevice = 0;
+        self.free_unanswered = 0;
         self.stuck_context = 0;
     }
 
@@ -255,9 +274,11 @@ impl HwChannel {
             bar,
             client,
             silent: false,
+            unanswered: self.free_unanswered,
         };
         let done = self.release_ordinary(&mut session, device, subdevice, mode);
         self.release_silent = session.silent;
+        self.free_unanswered = session.unanswered;
         if !done {
             return false;
         }
@@ -309,8 +330,11 @@ impl HwChannel {
             bar,
             client,
             silent: false,
+            unanswered: self.free_unanswered,
         };
-        if !self.release_ordinary(&mut session, device, subdevice, Release::Forced) {
+        let done = self.release_ordinary(&mut session, device, subdevice, Release::Forced);
+        self.free_unanswered = session.unanswered;
+        if !done {
             return if session.silent {
                 Retry::Silent
             } else {

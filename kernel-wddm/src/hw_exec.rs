@@ -722,6 +722,10 @@ pub struct HwChannel {
     /// The last release pass ended on a request without a reply.
     release_silent: bool,
     stuck_subdevice: u32,
+    /// The object whose free got no reply. The firmware may have freed
+    /// it since; its late reply is dropped by sequence, so the answer to
+    /// the repeated free is what tells.
+    free_unanswered: u32,
     /// The context the quarantined channel belonged to (diagnostic).
     pub stuck_context: u32,
     /// Forced hang (`Trial\Hang`): the doorbell of this channel is withheld.
