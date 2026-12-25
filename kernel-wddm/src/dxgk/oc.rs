@@ -25,8 +25,8 @@
 //! The firmware's thermal shutdown is never read, written or disabled by this file.
 
 use super::{
-    deadline_passed, klog, recover_hung_channels_until, GspLockGuard, GspRuntimeSession, HwExecManager, MappedBar0,
-    WddmAdapterContext, NVWIN_POOL_TAG,
+    deadline_passed, klog, recover_hung_channels_until, GspLockGuard, GspRuntimeSession,
+    HwExecManager, MappedBar0, WddmAdapterContext, NVWIN_POOL_TAG,
 };
 use crate::gsp_session::{ThermalSample, ThermalSource};
 use crate::nt::{

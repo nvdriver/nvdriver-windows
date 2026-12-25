@@ -213,9 +213,8 @@ fn a_deadline_is_passed_at_its_time_and_never_without_one() {
 fn stop_channels_does_not_wait_for_a_held_dispatch_mutex() {
     with_adapter(|ctx| {
         // SAFETY: the mutex is resident in the fixture for the whole closure.
-        let held = unsafe {
-            crate::sync::DispatchMutex::acquire_resident(&raw const ctx.dispatch_mutex)
-        };
+        let held =
+            unsafe { crate::sync::DispatchMutex::acquire_resident(&raw const ctx.dispatch_mutex) };
         assert!(held.is_some());
         // The timed wait gives up: the watchdog asks again inside the step's bound.
         assert_eq!(unsafe { stop_channels(ctx) }, StepResult::Pending);
