@@ -237,20 +237,38 @@ extern "system" fn PsGetCurrentProcessId() -> crate::nt::Handle {
     std::process::id() as usize as crate::nt::Handle
 }
 
+/// The fake caller state is per thread: the miniport calls these fakes on the thread of the
+/// test that issued the request, so one test's caller never leaks into a test running beside it.
+pub struct CallerCell(&'static std::thread::LocalKey<core::cell::Cell<u32>>);
+
+impl CallerCell {
+    pub fn store<T: Into<u32>>(&self, value: T, _: Ordering) {
+        self.0.with(|cell| cell.set(value.into()));
+    }
+
+    pub fn load(&self, _: Ordering) -> u32 {
+        self.0.with(core::cell::Cell::get)
+    }
+}
+
+std::thread_local! {
+    static CALLER_IS_ADMIN_CELL: core::cell::Cell<u32> = const { core::cell::Cell::new(1) };
+    static CLIENT_LEVEL_CELL: core::cell::Cell<u32> = const { core::cell::Cell::new(0) };
+    static CLIENT_IS_ADMIN_CELL: core::cell::Cell<u32> = const { core::cell::Cell::new(0) };
+    static SUBJECT_CAPTURES_CELL: core::cell::Cell<u32> = const { core::cell::Cell::new(0) };
+}
+
 /// What the fake primary token answers to `SeTokenIsAdmin`. Tests that need an unelevated
 /// caller clear it and restore it.
-pub static CALLER_IS_ADMIN: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(true);
+pub static CALLER_IS_ADMIN: CallerCell = CallerCell(&CALLER_IS_ADMIN_CELL);
 /// An impersonating caller: 0 = the thread has no client token, otherwise the
 /// `SECURITY_IMPERSONATION_LEVEL` of its client token plus one (1 = anonymous,
 /// 2 = identification, 3 = impersonation, 4 = delegation).
-pub static CLIENT_LEVEL_PLUS_ONE: std::sync::atomic::AtomicU32 =
-    std::sync::atomic::AtomicU32::new(0);
+pub static CLIENT_LEVEL_PLUS_ONE: CallerCell = CallerCell(&CLIENT_LEVEL_CELL);
 /// What the fake client token answers to `SeTokenIsAdmin`.
-pub static CLIENT_IS_ADMIN: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
+pub static CLIENT_IS_ADMIN: CallerCell = CallerCell(&CLIENT_IS_ADMIN_CELL);
 /// Captures taken and not yet released.
-pub static SUBJECT_CAPTURES: AtomicUsize = AtomicUsize::new(0);
+pub static SUBJECT_CAPTURES: CallerCell = CallerCell(&SUBJECT_CAPTURES_CELL);
 
 /// Distinct fake token addresses, so that `SeTokenIsAdmin` answers for the token it is given.
 const PRIMARY_TOKEN: usize = 0x1000;
@@ -258,7 +276,7 @@ const CLIENT_TOKEN: usize = 0x2000;
 
 #[unsafe(no_mangle)]
 unsafe extern "system" fn SeCaptureSubjectContext(subject: *mut crate::nt::SecuritySubjectContext) {
-    SUBJECT_CAPTURES.fetch_add(1, Ordering::SeqCst);
+    SUBJECT_CAPTURES_CELL.with(|cell| cell.set(cell.get() + 1));
     // A process token always; a client token when the test makes the thread impersonate.
     unsafe { (*subject).primary_token = PRIMARY_TOKEN as crate::nt::Pvoid };
     let level = CLIENT_LEVEL_PLUS_ONE.load(Ordering::SeqCst);
@@ -272,14 +290,14 @@ unsafe extern "system" fn SeCaptureSubjectContext(subject: *mut crate::nt::Secur
 
 #[unsafe(no_mangle)]
 unsafe extern "system" fn SeReleaseSubjectContext(_: *mut crate::nt::SecuritySubjectContext) {
-    SUBJECT_CAPTURES.fetch_sub(1, Ordering::SeqCst);
+    SUBJECT_CAPTURES_CELL.with(|cell| cell.set(cell.get() - 1));
 }
 
 #[unsafe(no_mangle)]
 extern "system" fn SeTokenIsAdmin(token: crate::nt::Pvoid) -> u8 {
     match token as usize {
-        PRIMARY_TOKEN => u8::from(CALLER_IS_ADMIN.load(Ordering::SeqCst)),
-        CLIENT_TOKEN => u8::from(CLIENT_IS_ADMIN.load(Ordering::SeqCst)),
+        PRIMARY_TOKEN => u8::from(CALLER_IS_ADMIN.load(Ordering::SeqCst) != 0),
+        CLIENT_TOKEN => u8::from(CLIENT_IS_ADMIN.load(Ordering::SeqCst) != 0),
         _ => 0,
     }
 }

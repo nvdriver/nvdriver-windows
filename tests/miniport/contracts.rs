@@ -5596,7 +5596,7 @@ fn an_impersonating_caller_is_judged_by_its_client_token() {
             let answer = crate::nt::caller_is_administrator();
             CALLER_IS_ADMIN.store(true, Ordering::SeqCst);
             CLIENT_IS_ADMIN.store(false, Ordering::SeqCst);
-            CLIENT_LEVEL_PLUS_ONE.store(0, Ordering::SeqCst);
+            CLIENT_LEVEL_PLUS_ONE.store(0u32, Ordering::SeqCst);
             answer
         };
         // No impersonation: the process token decides.
