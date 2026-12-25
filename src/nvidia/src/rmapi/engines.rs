@@ -83,6 +83,32 @@ fn copy_instance(id: u8) -> Option<u8> {
     }
 }
 
+/// Public RM video/media engine counts discovered from `GET_ENGINES_V2`.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct VideoEngineCounts {
+    pub nvdec: u8,
+    pub nvenc: u8,
+    pub ofa: u8,
+    pub nvjpg: u8,
+}
+
+/// R620 public RM engine ID classification (`NV2080_ENGINE_TYPE_*`).
+pub const fn is_nvenc_id(id: u8) -> bool {
+    matches!(id, 19..=21)
+}
+
+pub const fn is_nvdec_id(id: u8) -> bool {
+    matches!(id, 26..=33)
+}
+
+pub const fn is_ofa_id(id: u8) -> bool {
+    matches!(id, 22 | 34 | 63)
+}
+
+pub const fn is_nvjpg_id(id: u8) -> bool {
+    matches!(id, 35..=42)
+}
+
 pub const ATTR_CMD: u32 = 0x2080_0184;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -253,6 +279,26 @@ impl EngineInventory {
         bits
     }
 
+    /// Counts discovered video decode/encode/OFA/NVJPG engines in this inventory.
+    pub fn video_engines(&self) -> VideoEngineCounts {
+        let mut counts = VideoEngineCounts::default();
+        if self.status != NvStatus::OK {
+            return counts;
+        }
+        for &id in &self.ids[..usize::from(self.count)] {
+            if is_nvdec_id(id) {
+                counts.nvdec = counts.nvdec.saturating_add(1);
+            } else if is_nvenc_id(id) {
+                counts.nvenc = counts.nvenc.saturating_add(1);
+            } else if is_ofa_id(id) {
+                counts.ofa = counts.ofa.saturating_add(1);
+            } else if is_nvjpg_id(id) {
+                counts.nvjpg = counts.nvjpg.saturating_add(1);
+            }
+        }
+        counts
+    }
+
     pub fn write(&self, out: &mut [u8]) -> NvStatus {
         if out.len() != SIZE {
             return NvStatus::INVALID_ARGUMENT;
@@ -313,6 +359,11 @@ mod tests {
         let expected = [1, 64, 83, 19, 35, 27, 63, 34, 62];
         let inv = EngineInventory::from_compact_mask(bits).unwrap();
         assert_eq!(inv.mask(), bits);
+        let vid = inv.video_engines();
+        assert_eq!(vid.nvenc, 1);
+        assert_eq!(vid.nvdec, 1);
+        assert_eq!(vid.nvjpg, 1);
+        assert_eq!(vid.ofa, 2);
         let mut out = [0xcc; SIZE];
         assert_eq!(inv.write(&mut out), NvStatus::OK);
         assert_eq!(out[0], expected.len() as u8);

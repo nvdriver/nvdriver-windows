@@ -198,6 +198,7 @@ pub struct RmServer {
     pub host_bridge: crate::gpu::pci_inventory::Bridge,
     cpu: cpu::CpuInfo,
     os_version: OsVersionInfo,
+    nvenc_sessions: crate::gpu::video_falcon::NvencSessionTracker,
     next_client_handle: u32,
     next_escape_token: u32,
     /// Process whose request is being dispatched. Only set inside `with_caller`.
@@ -239,6 +240,7 @@ impl RmServer {
             host_bridge: crate::gpu::pci_inventory::Bridge::EMPTY,
             cpu: cpu::CpuInfo::EMPTY,
             os_version: OsVersionInfo::EMPTY,
+            nvenc_sessions: crate::gpu::video_falcon::NvencSessionTracker::new(),
             next_client_handle: 0xC1D0_0001,
             next_escape_token: 0x5A17_0001,
             caller: 0,
@@ -267,6 +269,7 @@ impl RmServer {
         self.host_bridge = crate::gpu::pci_inventory::Bridge::EMPTY;
         self.cpu = cpu::CpuInfo::EMPTY;
         self.os_version = OsVersionInfo::EMPTY;
+        self.nvenc_sessions = crate::gpu::video_falcon::NvencSessionTracker::new();
         self.next_client_handle = 0xC1D0_0001;
         self.next_escape_token = 0x5A17_0001;
         self.caller = 0;
@@ -1395,13 +1398,19 @@ impl RmServer {
             }
             // 0x0100_0119: KMD_NVENC_SESSION_RESERVE (0x38 B) / 0x0100_013f: KMD_NVENC_SESSION_RELEASE (0x44 B)
             // / 0x0100_0089: KMD_VIDEO_CTX_INIT (0x34 B).
+            // Unrestricted concurrent NVENC sessions (no GeForce 3/5/8 session cap).
             0x0100_0119 => {
+                let active = self.nvenc_sessions.open_session()?;
                 if payload.len() >= 4 {
-                    payload[0..4].copy_from_slice(&1u32.to_le_bytes());
+                    payload[0..4].copy_from_slice(&active.to_le_bytes());
                 }
                 Ok(())
             }
-            0x0100_013f | 0x0100_0089 => Ok(()),
+            0x0100_013f => {
+                self.nvenc_sessions.close_session();
+                Ok(())
+            }
+            0x0100_0089 => Ok(()),
             // 0x0100_0021: KMD_QUERY_RESET_COUNT (0x38 B, 8-byte payload {is_lost=0, reset_count=0}).
             0x0100_0021 | 0x0100_007c | 0x0100_0088 => {
                 payload.fill(0);
@@ -1669,11 +1678,15 @@ impl RmServer {
                 }
             }
             0x0100_0119 => {
+                let active = self.nvenc_sessions.open_session().unwrap_or(1);
                 if payload.len() >= 4 {
-                    payload[0..4].copy_from_slice(&1u32.to_le_bytes());
+                    payload[0..4].copy_from_slice(&active.to_le_bytes());
                 }
             }
-            0x0100_013f | 0x0100_0089 => {}
+            0x0100_013f => {
+                self.nvenc_sessions.close_session();
+            }
+            0x0100_0089 => {}
             0x0100_0021 | 0x0100_007c | 0x0100_0088 => {
                 payload.fill(0);
             }
@@ -2013,26 +2026,7 @@ pub fn fill_umdriver_private_with_inventory(
         // Compact 0x040D UMDRIVERPRIVATE class list parsed by `nvcuvid.dll` (`+0x3424`/`+0x35a00`)
         // for both `cuvidGetDecoderCaps` (NVDEC) and `nvEncodeAPI64.dll` (NVENC):
         // `+0xE9` = class count, `+0xED..` = RM class IDs.
-        const COMPACT_CLASSES: [u32; 17] = [
-            0x0000_0080, // NV01_DEVICE_0
-            0x0000_2080, // NV20_SUBDEVICE_0
-            0x0000_90f1, // FERMI_VASPACE_A
-            0x0000_503b, // NV50_P2P (unlocked)
-            0x0000_a0bc, // NVENC_SW_SESSION (unlocked)
-            0x0000_c96f, // HOPPER_CHANNEL_GPFIFO_A (sets [rbx+88h] in nvcuvid+0x35cf6)
-            0x0000_ca6f, // BLACKWELL_CHANNEL_GPFIFO_B
-            0x0000_cab5, // BLACKWELL_DMA_COPY_B
-            0x0000_cd97, // BLACKWELL_A (3D)
-            0x0000_cec0, // BLACKWELL_COMPUTE_B
-            0x0000_ceb0, // BLACKWELL_NVDEC (GB202)
-            0x0000_ceb7, // BLACKWELL_NVENC (GB202)
-            0x0000_ced0, // BLACKWELL_NVJPG (GB202)
-            0x0000_cefa, // BLACKWELL_OFA (GB202)
-            0x0000_cdb0, // ADA_NVDEC fallback
-            0x0000_c9b7, // ADA_NVENC fallback
-            0x0000_cdfa, // ADA_OFA fallback
-        ];
-        // 0x141958103 uses the same ordered cache as the full reply.
+        // 0x141958103 uses the same ordered cache as the full reply for GB202.
         if capabilities::gb202(identity) {
             let status = classes::write_list(classes::GB202, &mut out[0xe9..]);
             return if status == NvStatus::OK {
@@ -2041,8 +2035,9 @@ pub fn fill_umdriver_private_with_inventory(
                 Err(status)
             };
         }
-        out[0x00e9..0x00ed].copy_from_slice(&(COMPACT_CLASSES.len() as u32).to_le_bytes());
-        for (i, &cls) in COMPACT_CLASSES.iter().enumerate() {
+        let (arch_classes, arch_len) = controls::arch_class_list(identity);
+        out[0x00e9..0x00ed].copy_from_slice(&(arch_len as u32).to_le_bytes());
+        for (i, &cls) in arch_classes[..arch_len].iter().enumerate() {
             let off = 0x00ed + i * 4;
             out[off..off + 4].copy_from_slice(&cls.to_le_bytes());
         }
@@ -7143,6 +7138,131 @@ mod tests {
         assert_eq!(
             u32::from_le_bytes(attached[0x34..0x38].try_into().unwrap()),
             0
+        );
+    }
+
+    #[test]
+    fn arch_video_classes_and_unrestricted_nvenc_sessions() {
+        use crate::gpu::chip_arch::{ArchFamily, BootId};
+        use crate::gpu::gsp_rpc::GspAbiVersion;
+        use crate::gpu::ProbedIdentity;
+        use nv_win_abi::wddm::{NvlEscapeHeader, NVL_ESC_HEADER_BYTES};
+        use std::vec::Vec;
+
+        let ga104_b42 = (0x17u32 << 24) | (0x4u32 << 20);
+        let ga104 = ProbedIdentity {
+            boot0: 0x1740_00a1,
+            boot42: ga104_b42,
+            boot_id: BootId::decode(0x1740_00a1, ga104_b42),
+            arch_family: ArchFamily::Ampere,
+            gsp_abi: GspAbiVersion::R620,
+            gsp_firmware: Some("gsp_ga10x.bin"),
+            pci_device_id: 0x2482,
+            pci_subsys_id: 0x1653_19da,
+        };
+        let tu117_b42 = (0x16u32 << 24) | (0x7u32 << 20);
+        let tu117 = ProbedIdentity {
+            boot0: 0x1670_00a1,
+            boot42: tu117_b42,
+            boot_id: BootId::decode(0x1670_00a1, tu117_b42),
+            arch_family: ArchFamily::Turing,
+            gsp_abi: GspAbiVersion::R620,
+            gsp_firmware: Some("gsp_tu10x.bin"),
+            pci_device_id: 0x1f91,
+            pci_subsys_id: 0,
+        };
+        let mut srv = RmServer::new();
+
+        // Compact 0x040d UMDRIVERPRIVATE (nvcuvid / nvEncodeAPI64) reports Ampere classes on GA104.
+        let mut compact = vec![0u8; nv_win_abi::wddm::UMDRIVERPRIVATE_COMPACT_SIZE];
+        fill_umdriver_private(Some(ga104), 0, 0x0100, &mut compact).unwrap();
+        let cnt = u32::from_le_bytes(compact[0xe9..0xed].try_into().unwrap()) as usize;
+        let classes: Vec<u32> = (0..cnt)
+            .map(|i| u32::from_le_bytes(compact[0xed + i * 4..0xf1 + i * 4].try_into().unwrap()))
+            .collect();
+        for expected in [
+            0xa0bc, 0xc56f, 0xc797, 0xc7c0, 0xc6b0, 0xc7b7, 0xc6fa, 0xc4d1,
+        ] {
+            assert!(
+                classes.contains(&expected),
+                "missing GA104 class 0x{expected:x}"
+            );
+        }
+
+        // TU117 reports its special 0xb4b7 NVENC class and omits post-Turing OFA/NVJPG.
+        let mut cls_params = vec![0u8; 4 + 24 * 4];
+        assert_eq!(
+            srv.dispatch_control_params(
+                Some(tu117),
+                0,
+                0,
+                controls::cmd::NV0080_CTRL_CMD_GPU_GET_CLASSLIST_V2,
+                &mut cls_params,
+            ),
+            NvStatus::OK
+        );
+        let t_cnt = u32::from_le_bytes(cls_params[0..4].try_into().unwrap()) as usize;
+        let t_classes: Vec<u32> = (0..t_cnt)
+            .map(|i| u32::from_le_bytes(cls_params[4 + i * 4..8 + i * 4].try_into().unwrap()))
+            .collect();
+        assert!(t_classes.contains(&0xb4b7));
+        assert!(t_classes.contains(&0xc4b0));
+        assert!(!t_classes.contains(&0xc6fa));
+
+        // 0x0100_0119 / 0x0100_013f track unrestricted concurrent NVENC sessions (> 8 GeForce cap).
+        let mk = |eid: u32, sz: usize| {
+            let mut b = vec![0u8; sz];
+            NvlEscapeHeader {
+                signature: NVL_ESC_SIGNATURE,
+                version: NVL_ESC_VERSION_1_2,
+                size: sz as u32,
+                client_signature: NVL_ESC_CLIENT_SIGNATURE,
+                escape_id: eid,
+                reserved0: [0; 3],
+                context_id: 0,
+                reserved1: [0; 3],
+            }
+            .encode(&mut b[..NVL_ESC_HEADER_BYTES])
+            .unwrap();
+            b
+        };
+        for expected in 1..=12u32 {
+            let mut res = mk(0x0100_0119, 0x38);
+            srv.dispatch_nvl_escape(Some(ga104), &mut res).unwrap();
+            assert_eq!(
+                u32::from_le_bytes(res[0x30..0x34].try_into().unwrap()),
+                expected
+            );
+        }
+        let mut rel = mk(0x0100_013f, 0x44);
+        srv.dispatch_nvl_escape(Some(ga104), &mut rel).unwrap();
+        let mut res = mk(0x0100_0119, 0x38);
+        srv.dispatch_nvl_escape(Some(ga104), &mut res).unwrap();
+        assert_eq!(u32::from_le_bytes(res[0x30..0x34].try_into().unwrap()), 12);
+
+        // NVA0BC_CTRL_CMD_NVENC_SW_SESSION_UPDATE_INFO rejects non-zero count with null pointer.
+        let mut bad_upd = [0u8; 32];
+        bad_upd[16..20].copy_from_slice(&2u32.to_le_bytes());
+        assert_eq!(
+            srv.dispatch_control_params(
+                Some(ga104),
+                0,
+                0,
+                controls::cmd::NVA0BC_CTRL_CMD_NVENC_SW_SESSION_UPDATE_INFO,
+                &mut bad_upd,
+            ),
+            NvStatus::INVALID_ARGUMENT
+        );
+        let mut ok_upd = [0u8; 32];
+        assert_eq!(
+            srv.dispatch_control_params(
+                Some(ga104),
+                0,
+                0,
+                controls::cmd::NVA0BC_CTRL_CMD_NVENC_SW_SESSION_UPDATE_INFO,
+                &mut ok_upd,
+            ),
+            NvStatus::OK
         );
     }
 }

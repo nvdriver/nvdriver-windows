@@ -111,9 +111,11 @@ pub mod cmd {
     // NV2080_CTRL_GSP_*
     pub const NV2080_CTRL_CMD_GSP_GET_FEATURES: u32 = 0x2080_3601;
 
-    // VASpace & NVENC session controls
+    // VASpace & NVENC/NVFBC session controls
     pub const NV90F1_CTRL_CMD_VASPACE_GET_GMMU_FORMAT: u32 = 0x90f1_0101;
     pub const NVA0BC_CTRL_CMD_NVENC_SW_SESSION_UPDATE_INFO: u32 = 0xa0bc_0101;
+    pub const NVA0BC_CTRL_CMD_NVENC_SW_SESSION_UPDATE_INFO_V2: u32 = 0xa0bc_0102;
+    pub const NVA0BD_CTRL_CMD_NVFBC_SW_SESSION_UPDATE_INFO: u32 = 0xa0bd_0101;
 }
 
 /// Unlocked capability bits advertised in `NV0000_CTRL_CMD_SYSTEM_GET_P2P_CAPS*`.
@@ -434,6 +436,97 @@ fn handle_sys_features(params: &mut [u8]) -> NvStatus {
     NvStatus::OK
 }
 
+/// Architecture-aware RM class list for non-GB202 GPUs (Maxwell through Blackwell).
+/// Includes the exact channel/3D/compute/copy classes alongside hardware video
+/// engines (`NVDEC`, `NVENC`, `OFA`, `NVJPG`) and unlocked `0xa0bc` `NVENC_SW_SESSION`.
+pub(super) fn arch_class_list(identity: Option<ProbedIdentity>) -> ([u32; 22], usize) {
+    use crate::gpu::{ofa_nvjpg, video_falcon::VideoEngine};
+
+    let Some(id) = identity else {
+        const DEFAULT_BLACKWELL: [u32; 21] = [
+            0x0080, // NV01_DEVICE_0
+            0x2080, // NV20_SUBDEVICE_0
+            0x90f1, // FERMI_VASPACE_A
+            0x503b, // NV50_P2P (unlocked)
+            0xa0bc, // NVENC_SW_SESSION (unlocked)
+            0xb2cc, // MAXWELL_PROFILER_DEVICE (unprivileged)
+            0xc96f, // HOPPER_CHANNEL_GPFIFO_A
+            0xca6f, // BLACKWELL_CHANNEL_GPFIFO_B
+            0xce97, // BLACKWELL_B (3D)
+            0xcab5, // BLACKWELL_DMA_COPY_A
+            0xceb5, // BLACKWELL_DMA_COPY_B
+            0xcec0, // BLACKWELL_COMPUTE_B (GB202)
+            0xcdc0, // BLACKWELL_COMPUTE_A
+            0xd1b0, // NVD1B0_VIDEO_DECODER (Blackwell NVDEC)
+            0xcfb0, // NVCFB0_VIDEO_DECODER
+            0xceb0, // NVCEB0_VIDEO_DECODER
+            0xd1b7, // NVD1B7_VIDEO_ENCODER (Blackwell NVENC)
+            0xcfb7, // NVCFB7_VIDEO_ENCODER
+            0xceb7, // NVCEB7_VIDEO_ENCODER
+            0xcefa, // NVCEFA_VIDEO_OFA (Blackwell OFA)
+            0xc9d1, // NVC9D1_VIDEO_NVJPG (NVJPG)
+        ];
+        let mut out = [0u32; 22];
+        out[..DEFAULT_BLACKWELL.len()].copy_from_slice(&DEFAULT_BLACKWELL);
+        return (out, DEFAULT_BLACKWELL.len());
+    };
+
+    let arch = id.boot_id.architecture;
+    let imp = id.boot_id.implementation;
+    let nvdec = VideoEngine::Nvdec0.class_id_for_chip(arch, imp);
+    let nvenc = VideoEngine::Nvenc0.class_id_for_chip(arch, imp);
+    let ofa = ofa_nvjpg::ofa_class_for_arch(arch);
+    let nvjpg = ofa_nvjpg::nvjpg_class_for_arch(arch);
+
+    let (gpfifo, gr3d, compute, copy) = match id.arch_family {
+        ArchFamily::Maxwell1 | ArchFamily::Maxwell2 => (0xb06f, 0xb197, 0xb1c0, 0xb0b5),
+        ArchFamily::Pascal => (0xc06f, 0xc197, 0xc1c0, 0xc1b5),
+        ArchFamily::Volta => (0xc36f, 0xc397, 0xc3c0, 0xc3b5),
+        ArchFamily::Turing => (0xc46f, 0xc597, 0xc5c0, 0xc5b5),
+        ArchFamily::Ampere => (0xc56f, 0xc797, 0xc7c0, 0xc7b5),
+        ArchFamily::Ada => (0xc86f, 0xc997, 0xc9c0, 0xc8b5),
+        ArchFamily::Hopper => (0xc86f, 0xcb97, 0xcbc0, 0xc8b5),
+        ArchFamily::Blackwell1 | ArchFamily::Blackwell2 | ArchFamily::Rubin => {
+            (0xca6f, 0xce97, 0xcec0, 0xceb5)
+        }
+    };
+
+    let mut out = [0u32; 22];
+    let base = [
+        0x0080, // NV01_DEVICE_0
+        0x2080, // NV20_SUBDEVICE_0
+        0x90f1, // FERMI_VASPACE_A
+        0x902d, // FERMI_TWOD_A
+        0x503b, // NV50_P2P (unlocked)
+        0xa0bc, // NVENC_SW_SESSION (unlocked)
+        0xa0bd, // NVFBC_SW_SESSION (unlocked)
+        0xb2cc, // MAXWELL_PROFILER_DEVICE (unprivileged)
+        gpfifo, gr3d, compute, copy, nvdec, nvenc,
+    ];
+    let mut n = base.len();
+    out[..n].copy_from_slice(&base);
+    if let Some(c) = ofa {
+        out[n] = c;
+        n += 1;
+    }
+    if let Some(c) = nvjpg {
+        out[n] = c;
+        n += 1;
+    }
+    if matches!(
+        id.arch_family,
+        ArchFamily::Blackwell1 | ArchFamily::Blackwell2 | ArchFamily::Rubin
+    ) {
+        for extra in [0xc96f, 0xcab5, 0xcdc0, 0xceb0, 0xceb7] {
+            if !out[..n].contains(&extra) && n < out.len() {
+                out[n] = extra;
+                n += 1;
+            }
+        }
+    }
+    (out, n)
+}
+
 #[inline(never)]
 fn handle_dev_classlist(identity: Option<ProbedIdentity>, params: &mut [u8]) -> NvStatus {
     if super::capabilities::gb202(identity) {
@@ -442,32 +535,10 @@ fn handle_dev_classlist(identity: Option<ProbedIdentity>, params: &mut [u8]) -> 
     if params.len() < 8 {
         return NvStatus::INVALID_ARGUMENT;
     }
-    const CLASSES: [u32; 21] = [
-        0x0080, // NV01_DEVICE_0
-        0x2080, // NV20_SUBDEVICE_0
-        0x90f1, // FERMI_VASPACE_A
-        0x503b, // NV50_P2P (unlocked)
-        0xa0bc, // NVENC_SW_SESSION (unlocked)
-        0xb2cc, // MAXWELL_PROFILER_DEVICE (unprivileged)
-        0xc96f, // HOPPER_CHANNEL_GPFIFO_A
-        0xca6f, // BLACKWELL_CHANNEL_GPFIFO_B
-        0xce97, // BLACKWELL_B (3D)
-        0xcab5, // BLACKWELL_DMA_COPY_A
-        0xceb5, // BLACKWELL_DMA_COPY_B
-        0xcec0, // BLACKWELL_COMPUTE_B (GB202)
-        0xcdc0, // BLACKWELL_COMPUTE_A
-        0xd1b0, // NVD1B0_VIDEO_DECODER (Blackwell NVDEC)
-        0xcfb0, // NVCFB0_VIDEO_DECODER
-        0xceb0, // NVCEB0_VIDEO_DECODER
-        0xd1b7, // NVD1B7_VIDEO_ENCODER (Blackwell NVENC)
-        0xcfb7, // NVCFB7_VIDEO_ENCODER
-        0xceb7, // NVCEB7_VIDEO_ENCODER
-        0xcefa, // NVCEFA_VIDEO_OFA (Blackwell OFA)
-        0xc9d1, // NVC9D1_VIDEO_NVJPG (NVJPG)
-    ];
-    let cap = ((params.len() - 4) / 4).min(CLASSES.len());
+    let (classes, len) = arch_class_list(identity);
+    let cap = ((params.len() - 4) / 4).min(len);
     wr32(params, 0, cap as u32);
-    for (i, &cls) in CLASSES[..cap].iter().enumerate() {
+    for (i, &cls) in classes[..cap].iter().enumerate() {
         wr32(params, 4 + i * 4, cls);
     }
     NvStatus::OK
@@ -1151,7 +1222,22 @@ pub(super) fn dispatch_registered(
             wr32(params, 0, u32::from(fmt));
             NvStatus::OK
         }
-        cmd::NVA0BC_CTRL_CMD_NVENC_SW_SESSION_UPDATE_INFO => NvStatus::OK,
+        cmd::NVA0BC_CTRL_CMD_NVENC_SW_SESSION_UPDATE_INFO => {
+            // `NV_A0BC_CTRL_NVENC_SW_SESSION_UPDATE_INFO_PARAMS` (32 B):
+            // +16 = timestampBufferSize (entries), +24 = NvP64 timestampBuffer.
+            // Null pointer matches zero entries; reject malformed non-zero count
+            // with null pointer or > 0x10000 entries.
+            if params.len() == 32 {
+                let count = rd32(params, 16);
+                let ptr = u64::from_le_bytes(params[24..32].try_into().unwrap());
+                if (count == 0) != (ptr == 0) || count > 0x1_0000 {
+                    return NvStatus::INVALID_ARGUMENT;
+                }
+            }
+            NvStatus::OK
+        }
+        cmd::NVA0BC_CTRL_CMD_NVENC_SW_SESSION_UPDATE_INFO_V2
+        | cmd::NVA0BD_CTRL_CMD_NVFBC_SW_SESSION_UPDATE_INFO => NvStatus::OK,
         // NV0090 (KERNEL_GRAPHICS_CONTEXT) controls queried by nvoglv64.dll during vkCreateDevice
         // (e.g. 0x0090_010B = set/configure graphics context property, 4-byte param).
         0x0090_0100..=0x0090_01ff => NvStatus::OK,
