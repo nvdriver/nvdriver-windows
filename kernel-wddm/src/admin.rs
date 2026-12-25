@@ -726,43 +726,48 @@ unsafe fn handle_admin_rm_control_nvos54(
     };
 
     let rm_st = if !ctx_ptr.is_null() {
-        let ctx = unsafe { &mut *ctx_ptr };
-        let identity = ctx.adapter.identity;
-        let _gsp_guard = crate::dxgk::GspLockGuard::acquire(&ctx.gsp_lock);
-        let _state_guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
-        if !bus_v2_raw.is_null() && !ctx.gsp_session.is_null() {
+        // Field-scoped raw-pointer access avoids aliasing UB with concurrent
+        // WDDM DDIs or other `\Device\NvAdmin` IOCTLs (issue #181).
+        let identity = unsafe { (&raw const (*ctx_ptr).adapter.identity).read() };
+        let _gsp_guard =
+            crate::dxgk::GspLockGuard::acquire(unsafe { &*(&raw const (*ctx_ptr).gsp_lock) });
+        let _state_guard = unsafe { (&*(&raw const (*ctx_ptr).state_lock)).lock_raise_to_dpc() };
+        let gsp_ptr = unsafe { (&raw const (*ctx_ptr).gsp_session).read() };
+        let mut bar0 = unsafe { crate::pci::MappedBar0::registers(&raw const (*ctx_ptr).bar0_map) };
+        let rm_server = unsafe { &mut *(&raw mut (*ctx_ptr).rm_server) };
+        if !bus_v2_raw.is_null() && !gsp_ptr.is_null() {
             let vslice =
                 unsafe { core::slice::from_raw_parts_mut(bus_v2_raw.cast::<u8>(), bus_v2_len) };
-            let gsp = unsafe { &mut *ctx.gsp_session };
+            let gsp = unsafe { &mut *gsp_ptr };
             let st = gsp
-                .forward_rm_control_live(&mut ctx.bar0_map, 0x2080_1823, vslice)
+                .forward_rm_control_live(&mut bar0, 0x2080_1823, vslice)
                 .unwrap_or_else(|status| status);
-            nv_win_core::rmapi::controls::finish_bus_info(st, ctx.rm_server.gpu_id(), vslice)
-        } else if !clk_v2_raw.is_null() && !ctx.gsp_session.is_null() {
+            nv_win_core::rmapi::controls::finish_bus_info(st, rm_server.gpu_id(), vslice)
+        } else if !clk_v2_raw.is_null() && !gsp_ptr.is_null() {
             let vslice =
                 unsafe { core::slice::from_raw_parts_mut(clk_v2_raw.cast::<u8>(), clk_v2_len) };
-            let gsp = unsafe { &mut *ctx.gsp_session };
-            gsp.forward_rm_control_live(&mut ctx.bar0_map, 0x2080_1037, vslice)
+            let gsp = unsafe { &mut *gsp_ptr };
+            gsp.forward_rm_control_live(&mut bar0, 0x2080_1037, vslice)
                 .unwrap_or_else(|status| status)
         } else {
             // The shared forwarding predicate below also keeps the R620
             // identity provider (2080014ah) on the same path as KMT escapes.
             let keep_local_first = matches!(req.cmd, 0x2080_0406 | 0x0080_0289 | 0x2080_0142);
             let can_gsp = !keep_local_first
-                && !ctx.gsp_session.is_null()
+                && !gsp_ptr.is_null()
                 && matches!(req.cmd >> 16, 0x0080 | 0x2080)
                 && nv_win_core::gpu::gsp_pointer_controls::forwards_flat(
                     nv_win_core::gpu::gsp_rpc::GspAbiVersion::R620,
                     req.cmd,
                 );
             if can_gsp {
-                let gsp = unsafe { &mut *ctx.gsp_session };
+                let gsp = unsafe { &mut *gsp_ptr };
                 if gsp.ready {
-                    match gsp.forward_rm_control_live(&mut ctx.bar0_map, req.cmd, params_slice) {
+                    match gsp.forward_rm_control_live(&mut bar0, req.cmd, params_slice) {
                         Ok(st) if req.cmd == 0x2080_1823 => {
                             nv_win_core::rmapi::controls::finish_bus_info(
                                 st,
-                                ctx.rm_server.gpu_id(),
+                                rm_server.gpu_id(),
                                 params_slice,
                             )
                         }
@@ -773,7 +778,7 @@ unsafe fn handle_admin_rm_control_nvos54(
                         {
                             st
                         }
-                        Err(_) => ctx.rm_server.dispatch_control_params(
+                        Err(_) => rm_server.dispatch_control_params(
                             identity,
                             req.h_client,
                             req.h_object,
@@ -782,7 +787,7 @@ unsafe fn handle_admin_rm_control_nvos54(
                         ),
                     }
                 } else {
-                    ctx.rm_server.dispatch_control_params(
+                    rm_server.dispatch_control_params(
                         identity,
                         req.h_client,
                         req.h_object,
@@ -791,7 +796,7 @@ unsafe fn handle_admin_rm_control_nvos54(
                     )
                 }
             } else {
-                ctx.rm_server.dispatch_control_params(
+                rm_server.dispatch_control_params(
                     identity,
                     req.h_client,
                     req.h_object,
@@ -1042,17 +1047,19 @@ unsafe fn handle_admin_device_control(irp: *mut Irp) -> NtStatusRaw {
     let res = if ioctl == IOCTL_NV_ADMIN_ESCAPE && esc_id == esc_id::RM_CONTROL {
         unsafe { handle_admin_rm_control_nvos54(ctx_ptr, buf) }
     } else if !ctx_ptr.is_null() {
-        let ctx = unsafe { &mut *ctx_ptr };
-        let identity = ctx.adapter.identity;
-        let _gsp_guard = crate::dxgk::GspLockGuard::acquire(&ctx.gsp_lock);
-        let _state_guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
+        // Field-scoped raw-pointer access avoids aliasing UB with concurrent
+        // WDDM DDIs or other `\Device\NvAdmin` IOCTLs (issue #181).
+        let identity = unsafe { (&raw const (*ctx_ptr).adapter.identity).read() };
+        let _gsp_guard =
+            crate::dxgk::GspLockGuard::acquire(unsafe { &*(&raw const (*ctx_ptr).gsp_lock) });
+        let _state_guard = unsafe { (&*(&raw const (*ctx_ptr).state_lock)).lock_raise_to_dpc() };
+        let rm_server = unsafe { &mut *(&raw mut (*ctx_ptr).rm_server) };
         if ioctl == IOCTL_NV_ADMIN_ENUM_ADAPTERS {
-            ctx.rm_server.dispatch_admin_enum_adapters(buf)
+            rm_server.dispatch_admin_enum_adapters(buf)
         } else {
-            ctx.rm_server
-                .with_caller(process_exit::current_process(), |server| {
-                    server.dispatch_admin_mode(identity, buf, mode)
-                })
+            rm_server.with_caller(process_exit::current_process(), |server| {
+                server.dispatch_admin_mode(identity, buf, mode)
+            })
         }
     } else {
         let srv_ptr = ADMIN_RM_SERVER.load(Ordering::Acquire);
