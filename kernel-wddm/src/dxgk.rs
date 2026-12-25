@@ -8336,18 +8336,23 @@ unsafe extern "system" fn dxgk_ddi_escape(
                         // prevent AB-BA deadlock and acquiring gsp_lock at DISPATCH_LEVEL.
                         let _gsp_guard =
                             GspLockGuard::acquire(unsafe { &*(&raw const (*ctx_ptr).gsp_lock) });
+                        // The round trip runs under gsp_lock only, at PASSIVE_LEVEL, as the
+                        // 0x2080_1037 escape below does; state_lock is taken only to read the
+                        // GPU id.
+                        let st = {
+                            let gsp_ptr = unsafe { (&raw const (*ctx_ptr).gsp_session).read() };
+                            let mut bar0 =
+                                unsafe { MappedBar0::registers(&raw const (*ctx_ptr).bar0_map) };
+                            if !gsp_ptr.is_null() {
+                                let gsp = unsafe { &mut *gsp_ptr };
+                                gsp.forward_rm_control_live(&mut bar0, 0x2080_1823, vslice)
+                                    .unwrap_or_else(|status| status)
+                            } else {
+                                nv_win_abi::NvStatus::NOT_SUPPORTED
+                            }
+                        };
                         let _state_guard =
                             unsafe { (&*(&raw const (*ctx_ptr).state_lock)).lock_raise_to_dpc() };
-                        let gsp_ptr = unsafe { (&raw const (*ctx_ptr).gsp_session).read() };
-                        let mut bar0 =
-                            unsafe { MappedBar0::registers(&raw const (*ctx_ptr).bar0_map) };
-                        let st = if !gsp_ptr.is_null() {
-                            let gsp = unsafe { &mut *gsp_ptr };
-                            gsp.forward_rm_control_live(&mut bar0, 0x2080_1823, vslice)
-                                .unwrap_or_else(|status| status)
-                        } else {
-                            nv_win_abi::NvStatus::NOT_SUPPORTED
-                        };
                         let rm_server = unsafe { &*(&raw const (*ctx_ptr).rm_server) };
                         (st, rm_server.gpu_id())
                     };
