@@ -151,6 +151,14 @@ def audit_pe_image(img: Pe64Image, disasm: str | None = None) -> Dict[str, objec
 def run_llvm_objdump(pe_path: Path) -> str:
     objdump = shutil.which("llvm-objdump")
     if not objdump:
+        for candidate in (
+            Path(r"C:\Program Files\LLVM\bin\llvm-objdump.exe"),
+            Path(r"C:\Program Files (x86)\LLVM\bin\llvm-objdump.exe"),
+        ):
+            if candidate.is_file():
+                objdump = str(candidate)
+                break
+    if not objdump:
         raise RuntimeError("llvm-objdump not found in PATH")
     proc = subprocess.run(
         [objdump, "-d", "--no-show-raw-insn", str(pe_path)],

@@ -19,8 +19,22 @@ fn find_wdk_km_x64_dir() -> Option<PathBuf> {
     versions.pop().map(|v| v.join("km").join("x64"))
 }
 
+fn find_llvm_dlltool() -> Option<PathBuf> {
+    for dir in [
+        r"C:\Program Files\LLVM\bin",
+        r"C:\Program Files (x86)\LLVM\bin",
+    ] {
+        let candidate = Path::new(dir).join("llvm-dlltool.exe");
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
 fn generate_import_lib(def_path: &Path, out_lib: &Path) {
-    let dlltool_status = Command::new("llvm-dlltool")
+    let dlltool = find_llvm_dlltool().unwrap_or_else(|| PathBuf::from("llvm-dlltool"));
+    let dlltool_status = Command::new(dlltool)
         .args(["-m", "i386:x86-64", "-d"])
         .arg(def_path)
         .arg("-l")
