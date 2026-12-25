@@ -3339,10 +3339,14 @@ unsafe extern "system" fn dxgk_ddi_set_power_state(
     if miniport_device_context.is_null() {
         return NtStatus::INVALID_PARAMETER.raw();
     }
-    let ctx = unsafe { &mut *miniport_device_context.cast::<WddmAdapterContext>() };
-    let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
-    let gated = ctx.wddm_state.sleep_hibernate_gated;
-    match ctx.wddm_state.apply_power_transition(
+    let ctx = miniport_device_context.cast::<WddmAdapterContext>();
+    // No reference to the whole context is formed: other callbacks may hold
+    // references to it on other threads.
+    let _guard = unsafe { (*(&raw const (*ctx).state_lock)).lock_raise_to_dpc() };
+    // SAFETY: `wddm_state` is used only under `state_lock`, held above.
+    let state = unsafe { &mut *(&raw mut (*ctx).wddm_state) };
+    let gated = state.sleep_hibernate_gated;
+    match state.apply_power_transition(
         hardware_uid,
         device_power_state,
         action_type,
@@ -9106,43 +9110,70 @@ unsafe extern "system" fn dxgk_ddi_calibrate_gpu_clock(
     unsafe { clock::calibrate(ctx, node_ordinal, engine_ordinal, clock_calibration.cast()) }
 }
 
+/// No reference to the whole context is formed, shared or exclusive: other
+/// callbacks may hold references to it on other threads. The lifecycle and
+/// the session pointer are read by raw pointer, the registers are reached
+/// through a handle read from the mapping, and `stable_power_state` is
+/// written by raw pointer under `state_lock`. Lock order is `gsp_lock`
+/// then `state_lock`; `state_lock` is not held across the RM control.
+///
+/// # Safety
+/// IRQL: `PASSIVE_LEVEL`. `adapter` is null or the adapter's device context;
+/// `args` is null or points to a readable `u32`.
 unsafe extern "system" fn dxgk_ddi_set_stable_power_state(adapter: Pvoid, args: Pvoid) {
     if adapter.is_null() || args.is_null() {
         return;
     }
-    let ctx = unsafe { &mut *adapter.cast::<WddmAdapterContext>() };
-    if ctx.adapter.lifecycle != nv_win_core::gpu::AdapterLifecycle::Started {
+    let ctx = adapter.cast::<WddmAdapterContext>();
+    // SAFETY: the lifecycle is written only by StartDevice and StopDevice,
+    // which Dxgkrnl does not run beside this DDI.
+    if unsafe { (&raw const (*ctx).adapter.lifecycle).read() }
+        != nv_win_core::gpu::AdapterLifecycle::Started
+    {
         return;
     }
     // 621.01 141889316..325: only u32(args+0) == 1 enables; all other values disable.
     let raw_enable = unsafe { *args.cast::<u32>() };
     let enable = raw_enable == 1;
     let mut payload = nv_win_core::wddm_state::WddmState::stable_power_payload(enable);
-    let _owner = GspLockGuard::acquire(&ctx.gsp_lock);
-    let Some(gsp) = (unsafe { ctx.gsp_session.as_mut() }) else {
+    let set_state = |value: bool| {
+        // SAFETY: the field is written only under `state_lock`, through a
+        // raw pointer, so no reference to the adapter state is formed.
+        unsafe {
+            let _guard = (*(&raw const (*ctx).state_lock)).lock_raise_to_dpc();
+            (&raw mut (*ctx).wddm_state.stable_power_state).write(value);
+        }
+    };
+    // SAFETY: the lock lives in the context for the adapter's lifetime and
+    // is itself shared state.
+    let _owner = GspLockGuard::acquire(unsafe { &*(&raw const (*ctx).gsp_lock) });
+    // SAFETY: read under the guard; the session is a pool allocation of its
+    // own, and the guard makes this the only reference to it.
+    let Some(gsp) = (unsafe { (&raw const (*ctx).gsp_session).read().as_mut() }) else {
         // Without a live GSP RM backend, do not claim stable power changed.
         return;
     };
     if !gsp.ready {
         return;
     }
+    // SAFETY: the mapping is written only by StartDevice and StopDevice,
+    // which Dxgkrnl does not run beside this DDI.
+    let mut bar0 = unsafe { MappedBar0::registers(&raw const (*ctx).bar0_map) };
     if enable {
-        let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
-        ctx.wddm_state.stable_power_state = true;
+        set_state(true);
     }
     let ok = matches!(
         gsp.forward_rm_control_live(
-            &mut ctx.bar0_map,
+            &mut bar0,
             nv_win_core::wddm_state::WddmState::RM_CTRL_STABLE_POWER_STATE,
             &mut payload,
         ),
         Ok(nv_win_abi::NvStatus::OK)
     );
-    let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
-    if enable && !ok {
-        ctx.wddm_state.stable_power_state = false;
-    } else if !enable && ok {
-        ctx.wddm_state.stable_power_state = false;
+    // A failed enable clears the state set above; a disable clears it only
+    // after success and otherwise keeps the prior value.
+    if enable != ok {
+        set_state(false);
     }
 }
 
