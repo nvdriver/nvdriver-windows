@@ -516,65 +516,92 @@ pub fn write_region_image<S: Services>(
             .and_then(|rest| rest.get(..bytes as usize))
             .ok_or(Error::Layout)
     };
+    // Validate every slice and lookup before acquiring the transfer mapping.
+    for (index, placed) in composed.clients.iter().take(composed.count).enumerate() {
+        let placed = placed.as_ref().ok_or(Error::Layout)?;
+        let header = (index as u32) * wpr_blob::WPR_HEADER_BYTES as u32;
+        part(header, wpr_blob::WPR_HEADER_BYTES as u32)?;
+        part(
+            placed.placement.lsb_offset,
+            wpr_blob::LSB_HEADER_BYTES as u32,
+        )?;
+        lookups(placed.falcon_id, used.nvdec_select_word.is_some()).ok_or(Error::Layout)?;
+        if placed.boot_descriptor {
+            part(
+                placed.placement.bootloader_data_offset,
+                wpr_blob::BOOT_DESCRIPTOR_BYTES as u32,
+            )?;
+        }
+        part(placed.placement.image_offset, placed.image_bytes & !3)?;
+    }
+    let terminator = (composed.count as u32) * wpr_blob::WPR_HEADER_BYTES as u32;
+    part(terminator, 4)?;
+
     if !io.transfer_begin(region, TRANSFER_FLAGS)? {
         return Ok(NO_MEMORY);
     }
-    let mut count = 0u32;
-    for placed in composed.clients.iter().take(composed.count) {
-        let placed = placed.as_ref().ok_or(Error::Layout)?;
-        let header = count * wpr_blob::WPR_HEADER_BYTES as u32;
-        io.copy_to(
-            region,
-            u64::from(header),
-            part(header, wpr_blob::WPR_HEADER_BYTES as u32)?,
-        )?;
-        let lsb = placed.placement.lsb_offset;
-        io.copy_to(
-            region,
-            u64::from(lsb),
-            part(lsb, wpr_blob::LSB_HEADER_BYTES as u32)?,
-        )?;
-        let lookups =
-            lookups(placed.falcon_id, used.nvdec_select_word.is_some()).ok_or(Error::Layout)?;
-        for _ in 0..lookups {
-            let value = io.read32(flcn::REG_10AC08)?;
-            if (value ^ used.pmu_debug_word) >> 20 & 1 != 0 {
-                return Err(Error::Changed(flcn::REG_10AC08));
-            }
-        }
-        // The argument address of the boot descriptor needs the DMEM size.
-        let (register, expected) = match placed.falcon_id {
-            wpr_blob::FALCON_PMU => (PMU_BASE + HWCFG, Some(used.pmu_hwcfg)),
-            wpr_blob::FALCON_SEC2 => (SEC2_BASE + HWCFG, Some(used.sec2_hwcfg)),
-            _ => (0, None),
-        };
-        if let Some(expected) = expected {
-            if wpr_blob::dmem_bytes(io.read32(register)?) != wpr_blob::dmem_bytes(expected) {
-                return Err(Error::Changed(register));
-            }
-        }
-        if placed.boot_descriptor {
-            let offset = placed.placement.bootloader_data_offset;
+    let body: Result<(), Error> = (|| {
+        for (count, placed) in composed.clients.iter().take(composed.count).enumerate() {
+            let placed = placed.as_ref().ok_or(Error::Layout)?;
+            let header = (count as u32) * wpr_blob::WPR_HEADER_BYTES as u32;
             io.copy_to(
                 region,
-                u64::from(offset),
-                part(offset, wpr_blob::BOOT_DESCRIPTOR_BYTES as u32)?,
+                u64::from(header),
+                part(header, wpr_blob::WPR_HEADER_BYTES as u32)?,
             )?;
+            let lsb = placed.placement.lsb_offset;
+            io.copy_to(
+                region,
+                u64::from(lsb),
+                part(lsb, wpr_blob::LSB_HEADER_BYTES as u32)?,
+            )?;
+            let lookups =
+                lookups(placed.falcon_id, used.nvdec_select_word.is_some()).ok_or(Error::Layout)?;
+            for _ in 0..lookups {
+                let value = io.read32(flcn::REG_10AC08)?;
+                if (value ^ used.pmu_debug_word) >> 20 & 1 != 0 {
+                    return Err(Error::Changed(flcn::REG_10AC08));
+                }
+            }
+            // The argument address of the boot descriptor needs the DMEM size.
+            let (register, expected) = match placed.falcon_id {
+                wpr_blob::FALCON_PMU => (PMU_BASE + HWCFG, Some(used.pmu_hwcfg)),
+                wpr_blob::FALCON_SEC2 => (SEC2_BASE + HWCFG, Some(used.sec2_hwcfg)),
+                _ => (0, None),
+            };
+            if let Some(expected) = expected {
+                if wpr_blob::dmem_bytes(io.read32(register)?) != wpr_blob::dmem_bytes(expected) {
+                    return Err(Error::Changed(register));
+                }
+            }
+            if placed.boot_descriptor {
+                let offset = placed.placement.bootloader_data_offset;
+                io.copy_to(
+                    region,
+                    u64::from(offset),
+                    part(offset, wpr_blob::BOOT_DESCRIPTOR_BYTES as u32)?,
+                )?;
+            }
+            let offset = placed.placement.image_offset;
+            let words = part(offset, placed.image_bytes & !3)?;
+            io.gpu_section(true)?;
+            let store = io.store_words(region, u64::from(offset), words);
+            let close = io.gpu_section(false);
+            match (store, close) {
+                (Err(err), _) => return Err(err.into()),
+                (Ok(()), Err(err)) => return Err(err.into()),
+                (Ok(()), Ok(())) => {}
+            }
         }
-        io.gpu_section(true)?;
-        let offset = placed.placement.image_offset;
-        io.store_words(
-            region,
-            u64::from(offset),
-            part(offset, placed.image_bytes & !3)?,
-        )?;
-        io.gpu_section(false)?;
-        count += 1;
+        io.store_words(region, u64::from(terminator), part(terminator, 4)?)?;
+        Ok(())
+    })();
+    let end = io.transfer_end(region, TRANSFER_FLAGS);
+    match (body, end) {
+        (Err(err), _) => Err(err),
+        (Ok(()), Err(err)) => Err(err.into()),
+        (Ok(()), Ok(())) => Ok(NvStatus::OK),
     }
-    let terminator = count * wpr_blob::WPR_HEADER_BYTES as u32;
-    io.store_words(region, u64::from(terminator), part(terminator, 4)?)?;
-    io.transfer_end(region, TRANSFER_FLAGS)?;
-    Ok(NvStatus::OK)
 }
 
 /// SEC2 state bytes of the Falcon object beyond `nvdec_hs_run::Falcon`.
@@ -731,19 +758,34 @@ fn gather<S: Services>(
             }
             let buffer = buffer.get_mut(..bytes as usize).ok_or(Error::Buffer)?;
             io.gpu_section(true)?;
-            for (index, descriptor) in [primary, shadow].into_iter().enumerate() {
-                if !io.map(descriptor, 0)? {
-                    io.gpu_section(false)?;
-                    return Ok(NO_MEMORY);
+            let copy_result: Result<NvStatus, Error> = (|| {
+                for (index, descriptor) in [primary, shadow].into_iter().enumerate() {
+                    if !io.map(descriptor, 0)? {
+                        return Ok(NO_MEMORY);
+                    }
+                    let op = if index == 0 {
+                        io.copy_from(descriptor, 0, buffer)
+                    } else {
+                        io.copy_to(descriptor, 0, buffer)
+                    };
+                    let unmap = io.unmap(descriptor, UNMAP_RELEASE);
+                    match (op, unmap) {
+                        (Err(err), _) => return Err(err.into()),
+                        (Ok(()), Err(err)) => return Err(err.into()),
+                        (Ok(()), Ok(())) => {}
+                    }
                 }
-                if index == 0 {
-                    io.copy_from(descriptor, 0, buffer)?;
-                } else {
-                    io.copy_to(descriptor, 0, buffer)?;
-                }
-                io.unmap(descriptor, UNMAP_RELEASE)?;
+                Ok(NvStatus::OK)
+            })();
+            let close = io.gpu_section(false);
+            let copy_status = match (copy_result, close) {
+                (Err(err), _) => return Err(err),
+                (Ok(_), Err(err)) => return Err(err.into()),
+                (Ok(st), Ok(())) => st,
+            };
+            if copy_status != NvStatus::OK {
+                return Ok(copy_status);
             }
-            io.gpu_section(false)?;
         }
     }
     // OBJACR+368 (_nv016963rm) is a constant zero; _nv016932rm then looks
@@ -979,89 +1021,192 @@ fn launch<S: Services>(
         flags: 0,
     })? {
         Ok(instance) => instance,
-        Err(_) => return Err(Error::Layout),
+        Err(_) => {
+            state.byte_628 = false;
+            let _ = flcn::wr(io, falcon, INDEX * 4, saved_register);
+            falcon.byte_3a7 = saved.1;
+            state.byte_3aa = saved.2;
+            return Err(Error::Layout);
+        }
     };
-    let Ok(instance_address) = io.descriptor_allocate(instance, TAG_INSTANCE)? else {
-        return Err(Error::Layout);
-    };
-    let mut status = io.fill(instance, 0)?;
-    let mut space = false;
-    if status == NvStatus::OK {
-        status = io.address_space_create(FALCON_VA_START, FALCON_VA_LIMIT, FALCON_VA_FLAGS)?;
+    let mut space_created = false;
+    let mut space_pinned = false;
+    let mut mapped_address: Option<u64> = None;
+    let mut started = false;
+
+    let body: Result<NvStatus, Error> = (|| {
+        let Ok(instance_address) = io.descriptor_allocate(instance, TAG_INSTANCE)? else {
+            return Err(Error::Layout);
+        };
+        let mut status = io.fill(instance, 0)?;
         if status == NvStatus::OK {
-            space = true;
-            status = io.address_space_pin()?;
+            status = io.address_space_create(FALCON_VA_START, FALCON_VA_LIMIT, FALCON_VA_FLAGS)?;
             if status == NvStatus::OK {
-                status = io.instance_block_init(instance)?;
+                space_created = true;
+                status = io.address_space_pin()?;
+                if status == NvStatus::OK {
+                    space_pinned = true;
+                    status = io.instance_block_init(instance)?;
+                }
+            }
+        }
+        if status != NvStatus::OK {
+            return Ok(status);
+        }
+        // Falcon+270, _nv028379rm.
+        if io.page_size(image)? != NvStatus::OK {
+            return Ok(NvStatus::INVALID_ARGUMENT);
+        }
+        let address = match io.address_space_map(image, FALCON_MAP_FLAGS)? {
+            Ok(address) => address,
+            Err(status) => return Ok(status),
+        };
+        mapped_address = Some(address);
+        put_u64(descriptor, 0x24, address);
+        let data = crate::le::idx::u64(descriptor, 0x40).wrapping_add(address);
+        put_u64(descriptor, 0x40, data);
+        if space_created {
+            bind(
+                io,
+                falcon,
+                state,
+                instance_address,
+                inputs.instance_space,
+                INDEX,
+            )?;
+        }
+        // The status of the descriptor transfer is only logged.
+        dmem(io, falcon, 0, descriptor)?;
+        let hardware = flcn::rd(io, falcon, HWCFG)?;
+        flcn::imem(
+            io,
+            falcon,
+            code_area,
+            falcon_imem::Transfer {
+                destination: (hardware & 0x1ff)
+                    .wrapping_sub(bytes >> 8)
+                    .wrapping_mul(0x100),
+                bytes,
+                secure: 0,
+                tag: entry << 8,
+                port: 0,
+            },
+            inputs.max_imem_words,
+        )?;
+        flcn::wr(io, falcon, flcn::MAILBOX0, 0xfe)?;
+        flcn::wr(io, falcon, flcn::BOOTVEC, entry << 8)?;
+        // Falcon+1c8, _nv028764rm.
+        if flcn::rd(io, falcon, flcn::CPUCTL)? & flcn::CPUCTL_ALIAS_EN != 0 {
+            flcn::wr(io, falcon, flcn::CPUCTL_ALIAS, flcn::CPUCTL_STARTCPU)?;
+        } else {
+            flcn::wr(io, falcon, flcn::CPUCTL, flcn::CPUCTL_STARTCPU)?;
+        }
+        started = true;
+        state.byte_3b1 = true;
+        // Falcon+268, _nv028781rm.
+        let status = flcn::wait_halt_for(io, falcon, 0, 0)?;
+        if status == NvStatus::OK {
+            started = false;
+            flcn::wr(io, falcon, IRQSCLR, 0)?;
+            io.address_space_unmap(address, image)?;
+            mapped_address = None;
+            state.byte_628 = false;
+            io.address_space_unpin()?;
+            space_pinned = false;
+            io.address_space_destroy()?;
+            space_created = false;
+            release(io, Some(instance))?;
+            state.byte_3b1 = false;
+        }
+        Ok(status)
+    })();
+
+    // Clean up any resources still held after an early failure or halt timeout.
+    // If SEC2 was started and did not halt cleanly, stop SEC2 before unmapping or freeing
+    // DMA memory; retain handles if stopping SEC2 or tearing down the space fails.
+    let mut cleanup_err: Option<Error> = None;
+    let mut record_err = |err: Error| {
+        if cleanup_err.is_none() {
+            cleanup_err = Some(err);
+        }
+    };
+    let still_holding =
+        started || mapped_address.is_some() || space_pinned || space_created || state.byte_628;
+    if still_holding {
+        let mut can_release_dma = true;
+        if started {
+            match stop_sec2(io, falcon, inputs) {
+                Ok(()) => {
+                    started = false;
+                    state.byte_3b1 = false;
+                }
+                Err(err) => {
+                    can_release_dma = false;
+                    record_err(err);
+                }
+            }
+        }
+        if can_release_dma {
+            if let Some(address) = mapped_address {
+                match io.address_space_unmap(address, image) {
+                    Ok(()) => {
+                        mapped_address = None;
+                    }
+                    Err(err) => {
+                        can_release_dma = false;
+                        record_err(err.into());
+                    }
+                }
+            }
+            if can_release_dma && space_pinned {
+                match io.address_space_unpin() {
+                    Ok(()) => {
+                        space_pinned = false;
+                    }
+                    Err(err) => {
+                        can_release_dma = false;
+                        record_err(err.into());
+                    }
+                }
+            }
+            if can_release_dma && space_created {
+                match io.address_space_destroy() {
+                    Ok(()) => {
+                        space_created = false;
+                        state.byte_628 = false;
+                    }
+                    Err(err) => {
+                        can_release_dma = false;
+                        record_err(err.into());
+                    }
+                }
+            } else if can_release_dma {
+                state.byte_628 = false;
+            }
+            if can_release_dma {
+                if let Err(err) = release(io, Some(instance)) {
+                    record_err(err);
+                }
             }
         }
     }
-    if status != NvStatus::OK {
-        return Ok(status);
-    }
-    // Falcon+270, _nv028379rm.
-    if io.page_size(image)? != NvStatus::OK {
-        return Ok(NvStatus::INVALID_ARGUMENT);
-    }
-    let address = match io.address_space_map(image, FALCON_MAP_FLAGS)? {
-        Ok(address) => address,
-        Err(status) => return Ok(status),
-    };
-    put_u64(descriptor, 0x24, address);
-    let data = crate::le::idx::u64(descriptor, 0x40).wrapping_add(address);
-    put_u64(descriptor, 0x40, data);
-    if space {
-        bind(
-            io,
-            falcon,
-            state,
-            instance_address,
-            inputs.instance_space,
-            INDEX,
-        )?;
-    }
-    // The status of the descriptor transfer is only logged.
-    dmem(io, falcon, 0, descriptor)?;
-    let hardware = flcn::rd(io, falcon, HWCFG)?;
-    flcn::imem(
-        io,
-        falcon,
-        code_area,
-        falcon_imem::Transfer {
-            destination: (hardware & 0x1ff)
-                .wrapping_sub(bytes >> 8)
-                .wrapping_mul(0x100),
-            bytes,
-            secure: 0,
-            tag: entry << 8,
-            port: 0,
-        },
-        inputs.max_imem_words,
-    )?;
-    flcn::wr(io, falcon, flcn::MAILBOX0, 0xfe)?;
-    flcn::wr(io, falcon, flcn::BOOTVEC, entry << 8)?;
-    // Falcon+1c8, _nv028764rm.
-    if flcn::rd(io, falcon, flcn::CPUCTL)? & flcn::CPUCTL_ALIAS_EN != 0 {
-        flcn::wr(io, falcon, flcn::CPUCTL_ALIAS, flcn::CPUCTL_STARTCPU)?;
-    } else {
-        flcn::wr(io, falcon, flcn::CPUCTL, flcn::CPUCTL_STARTCPU)?;
-    }
-    state.byte_3b1 = true;
-    // Falcon+268, _nv028781rm: only a halt in time removes the address space.
-    let status = flcn::wait_halt_for(io, falcon, 0, 0)?;
-    if status == NvStatus::OK {
-        flcn::wr(io, falcon, IRQSCLR, 0)?;
-        io.address_space_unmap(address, image)?;
-        state.byte_628 = false;
-        io.address_space_unpin()?;
-        io.address_space_destroy()?;
-        release(io, Some(instance))?;
-        state.byte_3b1 = false;
-    }
-    flcn::wr(io, falcon, INDEX * 4, saved_register)?;
+    let _ = (started, mapped_address, space_pinned, space_created);
+    let restore = flcn::wr(io, falcon, INDEX * 4, saved_register);
     falcon.byte_3a7 = saved.1;
     state.byte_3aa = saved.2;
-    Ok(status)
+    match body {
+        Err(err) => Err(err),
+        Ok(status) => {
+            if status != NvStatus::OK {
+                Ok(status)
+            } else if let Some(err) = cleanup_err {
+                Err(err)
+            } else {
+                restore?;
+                Ok(status)
+            }
+        }
+    }
 }
 
 /// Replacement-only cleanup, not a call site of the original: the disable
@@ -1230,62 +1375,90 @@ pub fn run_hs<S: Services>(
         Ok(image) => image,
         Err(status) => return Ok(status),
     };
-    let mut status = match io.descriptor_allocate(image, TAG_HS_IMAGE)? {
-        Ok(_) => NvStatus::OK,
-        Err(status) => status,
-    };
-    if status == NvStatus::OK {
-        io.gpu_section(true)?;
-        let mapped = io.map(image, 0)?;
-        if mapped {
-            io.copy_to(image, 0, source)?;
-            io.unmap(image, UNMAP_RELEASE)?;
-        }
-        io.gpu_section(false)?;
-        io.bus_flush()?;
-        if !mapped {
-            status = NO_MEMORY;
-        }
-    }
-    if status == NvStatus::OK {
-        let mut descriptor = [0u8; 0x54];
-        for (index, value) in inputs.stale.into_iter().enumerate() {
-            put(&mut descriptor, 4 + index * 4, value);
-        }
-        for (offset, value) in [
-            (0x20, 1),
-            (0x2c, layout[0]),
-            (0x30, layout[1]),
-            (0x34, layout[5]),
-            (0x38, layout[6]),
-            (0x40, layout[2]),
-            (0x48, layout[3]),
-        ] {
-            put(&mut descriptor, offset, value);
-        }
-        if inputs.lpwr_234 {
-            io.lpwr_slot_178()?;
-        }
-        if inputs.gpu_1e70_108 {
-            io.gpu_1e70_slot_100()?;
-        }
-        status = launch(
-            io,
-            pack,
-            workspace,
-            loader_scratch,
-            falcon,
-            state,
-            inputs,
-            &mut descriptor,
-            image,
-        )?;
+    let mut launched = false;
+    let body: Result<NvStatus, Error> = (|| {
+        let mut status = match io.descriptor_allocate(image, TAG_HS_IMAGE)? {
+            Ok(_) => NvStatus::OK,
+            Err(status) => status,
+        };
         if status == NvStatus::OK {
-            status = run_status(io, falcon)?;
+            io.gpu_section(true)?;
+            let upload: Result<bool, Error> = (|| {
+                let mapped = io.map(image, 0)?;
+                if mapped {
+                    let copy = io.copy_to(image, 0, source);
+                    let unmap = io.unmap(image, UNMAP_RELEASE);
+                    match (copy, unmap) {
+                        (Err(err), _) => return Err(err.into()),
+                        (Ok(()), Err(err)) => return Err(err.into()),
+                        (Ok(()), Ok(())) => {}
+                    }
+                }
+                Ok(mapped)
+            })();
+            let close = io.gpu_section(false);
+            let mapped = match (upload, close) {
+                (Err(err), _) => return Err(err),
+                (Ok(_), Err(err)) => return Err(err.into()),
+                (Ok(mapped), Ok(())) => mapped,
+            };
+            io.bus_flush()?;
+            if !mapped {
+                status = NO_MEMORY;
+            }
         }
+        if status == NvStatus::OK {
+            let mut descriptor = [0u8; 0x54];
+            for (index, value) in inputs.stale.into_iter().enumerate() {
+                put(&mut descriptor, 4 + index * 4, value);
+            }
+            for (offset, value) in [
+                (0x20, 1),
+                (0x2c, layout[0]),
+                (0x30, layout[1]),
+                (0x34, layout[5]),
+                (0x38, layout[6]),
+                (0x40, layout[2]),
+                (0x48, layout[3]),
+            ] {
+                put(&mut descriptor, offset, value);
+            }
+            if inputs.lpwr_234 {
+                io.lpwr_slot_178()?;
+            }
+            if inputs.gpu_1e70_108 {
+                io.gpu_1e70_slot_100()?;
+            }
+            launched = true;
+            status = launch(
+                io,
+                pack,
+                workspace,
+                loader_scratch,
+                falcon,
+                state,
+                inputs,
+                &mut descriptor,
+                image,
+            )?;
+            if status == NvStatus::OK {
+                status = run_status(io, falcon)?;
+            }
+        }
+        Ok(status)
+    })();
+    // Only free the HS image when SEC2 is no longer running and its Falcon VA mapping is gone.
+    let can_release = !launched || (!state.byte_3b1 && !state.byte_628);
+    if can_release {
+        let rel = release(io, Some(image));
+        match (body, rel) {
+            (Err(err), _) => Err(err),
+            (Ok(_), Err(err)) => Err(err),
+            (Ok(status), Ok(())) => Ok(status),
+        }
+    } else {
+        body
     }
-    release(io, Some(image))?;
-    Ok(status)
 }
 
 /// The region check _nv016974rm: both regions as OBJACR+150 reads them

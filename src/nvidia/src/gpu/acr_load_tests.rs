@@ -47,6 +47,10 @@ pub(crate) struct Model {
     pub(crate) ce_calls: Vec<(usize, usize, u64, u32)>,
     /// Optional status override for `copy_region_ce`.
     pub(crate) ce_status: Option<NvStatus>,
+    /// Optional error injection for `store_words`.
+    pub(crate) store_words_error: Option<NvStatus>,
+    /// Optional error injection for `copy_from`.
+    pub(crate) copy_from_error: Option<NvStatus>,
 }
 
 pub(crate) const CUT: NvStatus = NvStatus(0xffff);
@@ -357,6 +361,9 @@ impl Services for Model {
         bytes: &[u8],
     ) -> Result<(), NvStatus> {
         assert_eq!(bytes.len() % 4, 0);
+        if let Some(err) = self.store_words_error {
+            return Err(err);
+        }
         self.trace.push(format!(
             "s:{:x}+{:x}",
             self.at(descriptor) + offset,
@@ -372,6 +379,9 @@ impl Services for Model {
         offset: u64,
         bytes: &mut [u8],
     ) -> Result<(), NvStatus> {
+        if let Some(err) = self.copy_from_error {
+            return Err(err);
+        }
         self.trace.push(format!(
             "l:{:x}+{:x}",
             self.at(descriptor) + offset,
@@ -1209,4 +1219,222 @@ fn gather_copy_engine_branch_matches_nv016753rm() {
     io.ce_status = Some(NvStatus(0x56));
     let st_err = gather(&mut io, &regions, props, &mut desc, &mut shadow_buf).unwrap();
     assert_eq!(st_err, NvStatus(0x56));
+}
+
+#[test]
+fn write_region_image_validates_slices_and_cleans_up_on_error() {
+    let mut composed = Composed::EMPTY;
+    composed.count = 1;
+    composed.clients[0] = Some(wpr_blob::Placed {
+        falcon_id: wpr_blob::FALCON_PMU,
+        image_bytes: 0x100,
+        boot_descriptor: false,
+        placement: crate::gpu::lsf_entry::Placement {
+            lsb_offset: 0x100,
+            image_offset: 0x300,
+            bootloader_data_offset: 0,
+            next_offset: 0x400,
+            span_bytes: 0x100,
+        },
+    });
+
+    // Truncated image must fail before `transfer_begin`.
+    let mut io = Model::default();
+    let region = io.add(0x1000, Some(PRIMARY));
+    let short_image = vec![0u8; 0x380];
+    assert_eq!(
+        write_region_image(&mut io, region, &short_image, &composed, &TRACED),
+        Err(Error::Layout)
+    );
+    assert!(io.trace.is_empty());
+
+    // `Error::Changed` during register verification must still call `transfer_end`.
+    let full_image = vec![0u8; 0x1000];
+    let mut io = Model {
+        reads: BTreeMap::from([(flcn::REG_10AC08, vec![1 << 20])]),
+        ..Model::default()
+    };
+    let region = io.add(0x1000, Some(PRIMARY));
+    assert_eq!(
+        write_region_image(&mut io, region, &full_image, &composed, &TRACED),
+        Err(Error::Changed(flcn::REG_10AC08))
+    );
+    assert!(io.trace.iter().any(|e| e.starts_with("M:")));
+    assert!(io.trace.iter().any(|e| e.starts_with("U:")));
+
+    // `store_words` error must close BOTH `gpu_section(false)` and `transfer_end`.
+    let mut io = Model {
+        reads: BTreeMap::from([
+            (flcn::REG_10AC08, vec![TRACED.pmu_debug_word]),
+            (PMU_BASE + HWCFG, vec![TRACED.pmu_hwcfg]),
+        ]),
+        store_words_error: Some(NvStatus::TIMEOUT),
+        ..Model::default()
+    };
+    let region = io.add(0x1000, Some(PRIMARY));
+    assert_eq!(
+        write_region_image(&mut io, region, &full_image, &composed, &TRACED),
+        Err(Error::Provider(NvStatus::TIMEOUT))
+    );
+    assert!(io.trace.iter().any(|e| e == "gs:1"));
+    assert!(io.trace.iter().any(|e| e == "gs:0"));
+    assert!(io.trace.iter().any(|e| e.starts_with("U:")));
+}
+
+#[test]
+fn gather_cpu_copy_unmaps_and_closes_gpu_section_on_error() {
+    let mut io = model("fail= buffer=1", "", "", &[]);
+    io.copy_from_error = Some(NvStatus::TIMEOUT);
+    let regions = traced_regions(&mut io);
+    let mut desc = [0u8; 0x78];
+    let mut shadow_buf = vec![0u8; regions.bytes as usize];
+    assert_eq!(
+        gather(
+            &mut io,
+            &regions,
+            Properties::GV100_CPU_COPY,
+            &mut desc,
+            &mut shadow_buf,
+        ),
+        Err(Error::Provider(NvStatus::TIMEOUT))
+    );
+    assert!(io.trace.iter().any(|e| e == "gs:1"));
+    assert!(io.trace.iter().any(|e| e.starts_with("m:")));
+    assert!(io.trace.iter().any(|e| e.starts_with("u:")));
+    assert!(io.trace.iter().any(|e| e == "gs:0"));
+}
+
+fn minimal_boot_loader_pack() -> Vec<u8> {
+    let mut meta = [0u8; 16];
+    meta[12..16].copy_from_slice(&256u32.to_le_bytes());
+    let code = [0u8; 256];
+    crate::gpu::firmware_pack::tests::build(&[
+        (0, BUNDLE_BOOT_LOADER, 0x12, 16, 0, &meta),
+        (1, BUNDLE_BOOT_LOADER, 0x23, 256, 0, &code),
+    ])
+}
+
+#[test]
+fn launch_cleans_up_address_space_and_instance_on_pin_failure() {
+    let pack_bytes = minimal_boot_loader_pack();
+    let pack = Pack::parse(&pack_bytes).unwrap();
+    let mut workspace = Box::new(Workspace::new());
+    let mut scratch = vec![0u8; 256 + flcn::SMALL_RECORD_BYTES];
+    let mut io = model(
+        "fail=pin:1:2c ia=0 ix=10 ba=0 bx=e va=1000",
+        "80=0 20c=0 200=1fecdff1 87048=0 8712c=0 873c0=0 87040=0 8710c=0 87004=0",
+        "",
+        &[0x7_fdf7_9000],
+    );
+    let image = io.add(0x1000, Some(0x7_fdf7_8000));
+    let mut falcon = gv100_sec2(BOOT0);
+    let mut state = Sec2State::default();
+    let mut descriptor = [0u8; 0x54];
+    let status = launch(
+        &mut io,
+        &pack,
+        &mut workspace,
+        &mut scratch,
+        &mut falcon,
+        &mut state,
+        &stop_inputs(),
+        &mut descriptor,
+        image,
+    )
+    .unwrap();
+    assert_eq!(status, NvStatus(0x2c));
+    assert!(!state.byte_628);
+    assert!(!state.byte_3b1);
+    assert!(io.trace.iter().any(|e| e == "vd"));
+    assert!(io.trace.iter().any(|e| e.starts_with("df:")));
+    assert!(io.trace.iter().any(|e| e.starts_with("dd:")));
+}
+
+#[test]
+fn launch_stops_sec2_before_freeing_dma_on_timeout_and_retains_when_stop_fails() {
+    let pack_bytes = minimal_boot_loader_pack();
+    let pack = Pack::parse(&pack_bytes).unwrap();
+    let mut workspace = Box::new(Workspace::new());
+    let mut scratch = vec![0u8; 256 + flcn::SMALL_RECORD_BYTES];
+    let base_reads = "80=0 20c=0 200=1fecdff1 87048=0 87058=0 87090=0 8712c=0 87268=100 873c0=0 \
+                      87040=0 8710c=0 87004=0 87604=0 870a4=0 87008=8 870dc=5000,0 87010=0 \
+                      87108=20420100 87180=0 871c0=0 87100=0";
+
+    // Timeout with working stop_sec2: stops SEC2 first, then unmaps, unpins, destroys AS, frees instance.
+    let mut io = model(
+        "fail= ia=0 ix=10 ba=0 bx=e va=1000",
+        base_reads,
+        "0,0,65",
+        &[0x7_fdf7_9000],
+    );
+    let image = io.add(0x1000, Some(0x7_fdf7_8000));
+    let mut falcon = gv100_sec2(BOOT0);
+    let mut state = Sec2State::default();
+    let mut descriptor = [0u8; 0x54];
+    let status = launch(
+        &mut io,
+        &pack,
+        &mut workspace,
+        &mut scratch,
+        &mut falcon,
+        &mut state,
+        &stop_inputs(),
+        &mut descriptor,
+        image,
+    )
+    .unwrap();
+    assert_eq!(status, flcn::TIMEOUT);
+    assert!(!state.byte_3b1);
+    assert!(!state.byte_628);
+    let stop_pos = io
+        .trace
+        .iter()
+        .rposition(|e| e == "w:200:1fec9ff1")
+        .expect("SEC2 stopped via PMC before releasing DMA");
+    let unmap_pos = io
+        .trace
+        .iter()
+        .position(|e| e.starts_with("vu:"))
+        .expect("HS image unmapped after SEC2 stop");
+    assert!(stop_pos < unmap_pos);
+    assert!(io.trace.iter().any(|e| e == "vq"));
+    assert!(io.trace.iter().any(|e| e == "vd"));
+    assert!(io.trace.iter().any(|e| e.starts_with("df:")));
+
+    // Timeout when stop_sec2 fails: must NOT unmap, destroy AS, or release instance; keeps byte_3b1 & byte_628 set.
+    let mut io2 = model(
+        "fail= ia=0 ix=10 ba=0 bx=e va=1000",
+        base_reads,
+        "0,0,65",
+        &[0x7_fdf7_9000],
+    );
+    // Cut on the PMC read inside stop_sec2 right after wait_halt_for times out.
+    let stop_read_pos = io
+        .trace
+        .iter()
+        .rposition(|e| e == "r:200:1fecdff1")
+        .unwrap();
+    io2.cut_at = Some(stop_read_pos);
+    let image2 = io2.add(0x1000, Some(0x7_fdf7_8000));
+    let mut falcon2 = gv100_sec2(BOOT0);
+    let mut state2 = Sec2State::default();
+    let mut descriptor2 = [0u8; 0x54];
+    let status2 = launch(
+        &mut io2,
+        &pack,
+        &mut workspace,
+        &mut scratch,
+        &mut falcon2,
+        &mut state2,
+        &stop_inputs(),
+        &mut descriptor2,
+        image2,
+    )
+    .unwrap();
+    assert_eq!(status2, flcn::TIMEOUT);
+    assert!(state2.byte_3b1);
+    assert!(state2.byte_628);
+    assert!(!io2.trace.iter().any(|e| e.starts_with("vu:")));
+    assert!(!io2.trace.iter().any(|e| e == "vd"));
+    assert!(!io2.trace.iter().any(|e| e.starts_with("df:")));
 }
