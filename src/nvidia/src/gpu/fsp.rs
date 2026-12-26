@@ -1,11 +1,12 @@
-//! FSP Chain-of-Trust boot of GSP-FMC on Blackwell 2 (`GB202` RTX 5090..`GB207`).
+//! Chain-of-Trust (`COTv2`) boot of GSP-FMC on Blackwell 2 (`GB202..GB207` via FSP,
+//! `GB20B`/`GB20C` via SEC2).
 //!
-//! Ported cleanly from `nvdriver/src/nvidia/src/gpu/fsp.rs` (`#![no_std]`, `#![forbid(unsafe_code)]`)
-//! over `crate::gpu::MmioAccess`.
+//! Ported cleanly from `nvdriver/src/nvidia/src/gpu/fsp.rs` (`94c9f3f4`, `#![no_std]`,
+//! `#![forbid(unsafe_code)]`) over `crate::gpu::MmioAccess`.
 
 pub mod transport;
 
-use crate::gpu::chip_arch::ArchFamily;
+use crate::gpu::chip_arch::{ArchFamily, BootId};
 use crate::gpu::gsp_rpc::mctp_create_nvdm_header;
 use crate::gpu::MmioAccess;
 use nv_win_abi::NvStatus;
@@ -13,10 +14,12 @@ use nv_win_abi::NvStatus;
 /// `NV_THERM_I2CS_SCRATCH_FSP_BOOT_COMPLETE` (GB202).
 pub const THERM_FSP_BOOT_COMPLETE: u32 = 0x00ad_00bc;
 pub const FSP_BOOT_SUCCESS: u32 = 0xff;
+/// `NV_PMC_SCRATCH_RESET_PLUS_2` (`GB20B`/`GB20C` FWSEC/SEC2 boot-complete scratch).
+pub const PMC_SCRATCH_RESET_PLUS_2: u32 = 0x0000_05e0;
 /// `NV_PGSP_FALCON_HWCFG2`.
 pub const NV_PGSP_FALCON_HWCFG2: u32 = 0x0011_00f4;
 
-/// RM channel 0 FSP EMEM & queue doorbell registers.
+/// RM channel 0 FSP EMEM & queue doorbell registers (`GB202..GB207`).
 pub const FSP_EMEMC: u32 = 0x008f_2ac0;
 pub const FSP_EMEMD: u32 = 0x008f_2ac4;
 pub const FSP_QUEUE_HEAD: u32 = 0x008f_2c00;
@@ -24,10 +27,19 @@ pub const FSP_QUEUE_TAIL: u32 = 0x008f_2c04;
 pub const FSP_MSGQ_HEAD: u32 = 0x008f_2c80;
 pub const FSP_MSGQ_TAIL: u32 = 0x008f_2c84;
 pub const FSP_SCRATCH_GROUP_2: u32 = 0x008f_0320;
+
+/// RM channel 0 SEC2 EMEM & queue doorbell registers (`GB20B`/`GB20C`, `dev_sec_pri.h`).
+pub const SEC2_EMEMC: u32 = 0x0084_0ac0;
+pub const SEC2_EMEMD: u32 = 0x0084_0ac4;
+pub const SEC2_QUEUE_HEAD: u32 = 0x0084_0c00;
+pub const SEC2_QUEUE_TAIL: u32 = 0x0084_0c04;
+pub const SEC2_MSGQ_HEAD: u32 = 0x0084_0c80;
+pub const SEC2_MSGQ_TAIL: u32 = 0x0084_0c84;
+
 const EMEMC_AINCW: u32 = 1 << 24;
 const EMEMC_AINCR: u32 = 1 << 25;
 
-/// `NV_PFB_FBHUB0_PCIE_FLUSH_SYSMEM_ADDR_LO/HI` (GB20x).
+/// `NV_PFB_FBHUB0_PCIE_FLUSH_SYSMEM_ADDR_LO/HI` (GB20x / GB20B).
 pub const FBHUB0_FLUSH_SYSMEM_LO: u32 = 0x008a_1d58;
 pub const FBHUB0_FLUSH_SYSMEM_HI: u32 = 0x008a_1d5c;
 
@@ -36,7 +48,50 @@ pub const NV_PBUS_SW_SCRATCH_FRTS_SYSMEM_LO: u32 = 0x0000_14f4;
 pub const NV_PBUS_SW_SCRATCH_FRTS_SYSMEM_HI: u32 = 0x0000_14f8;
 pub const NV_PBUS_SW_SCRATCH_FRTS_SYSMEM_SIZE: u32 = 0x0000_14fc;
 
+/// Register set for one RM chain-of-trust EMEM channel (FSP on `GB20x`, SEC2 on `GB20B`/`GB20C`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CotChannel {
+    pub boot_complete_reg: u32,
+    pub boot_complete_val: u32,
+    pub ememc: u32,
+    pub ememd: u32,
+    pub queue_head: u32,
+    pub queue_tail: u32,
+    pub msgq_head: u32,
+    pub msgq_tail: u32,
+    pub scratch_group_2: Option<u32>,
+}
+
+/// FSP RM channel 0 (`GB202..GB207`).
+pub const FSP_CHANNEL: CotChannel = CotChannel {
+    boot_complete_reg: THERM_FSP_BOOT_COMPLETE,
+    boot_complete_val: FSP_BOOT_SUCCESS,
+    ememc: FSP_EMEMC,
+    ememd: FSP_EMEMD,
+    queue_head: FSP_QUEUE_HEAD,
+    queue_tail: FSP_QUEUE_TAIL,
+    msgq_head: FSP_MSGQ_HEAD,
+    msgq_tail: FSP_MSGQ_TAIL,
+    scratch_group_2: Some(FSP_SCRATCH_GROUP_2),
+};
+
+/// SEC2 RM channel 0 (`GB20B`/`GB20C`, `kernel_sec2_gb20b.c`).
+pub const SEC2_GB20B_CHANNEL: CotChannel = CotChannel {
+    boot_complete_reg: PMC_SCRATCH_RESET_PLUS_2,
+    boot_complete_val: FSP_BOOT_SUCCESS,
+    ememc: SEC2_EMEMC,
+    ememd: SEC2_EMEMD,
+    queue_head: SEC2_QUEUE_HEAD,
+    queue_tail: SEC2_QUEUE_TAIL,
+    msgq_head: SEC2_MSGQ_HEAD,
+    msgq_tail: SEC2_MSGQ_TAIL,
+    scratch_group_2: None,
+};
+
 pub const FSP_CHANNEL_BYTES: usize = 1024;
+/// MCTP single-packet SOM | EOM flags (bits 31:30).
+const MCTP_SOM_EOM: u32 = 0xc000_0000;
+/// GB20x R620 FSP single-packet MCTP header (SOM | EOM | SEID=1).
 const MCTP_SINGLE_PACKET: u32 = 0xc000_0001;
 const NVDM_TYPE_COT: u8 = 0x14;
 const NVDM_TYPE_FSP_RESPONSE: u8 = 0x15;
@@ -49,6 +104,9 @@ const COT_VERSION: u32 = 2;
 const HASH_BYTES: usize = 48;
 const PUBLIC_KEY_BYTES: usize = 97;
 const SIGNATURE_BYTES: usize = 96;
+/// RSA-3K key and signature lengths used by `GB20B`/`GB20C` SEC2 COT (`g_kernel_sec2_nvoc.c`).
+pub const RSA3K_PUBLIC_KEY_BYTES: usize = 384;
+pub const RSA3K_SIGNATURE_BYTES: usize = 384;
 
 pub const FMC_ARGS_BYTES: usize = 88;
 /// R620 (`621.01`) `GSP_FMC_BOOT_PARAMS` size (`0x100` bytes with `"FMC "` header).
@@ -66,8 +124,64 @@ pub enum FspError {
     BadLayout,
 }
 
+/// Chain-of-trust transport and FMC signature profile for a Blackwell 2 chip.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CotProfile {
+    /// Discrete `GB202..GB207`: FSP channel 0 with ECDSA-P384 key (97 B) and signature (96 B).
+    FspEcdsaP384,
+    /// Integrated/SoC `GB20B`/`GB20C`: SEC2 channel 0 with RSA-3K key (384 B) and signature (384 B).
+    Sec2Rsa3k,
+}
+
+impl CotProfile {
+    /// Resolves the `COTv2` boot profile from a decoded `(PMC_BOOT_0, PMC_BOOT_42)` identity.
+    pub const fn for_boot_id(boot: &BootId) -> Option<Self> {
+        match boot.arch_family() {
+            Some(ArchFamily::Blackwell2) if matches!(boot.implementation, 0xb | 0xc) => {
+                Some(Self::Sec2Rsa3k)
+            }
+            Some(ArchFamily::Blackwell2) => Some(Self::FspEcdsaP384),
+            _ => None,
+        }
+    }
+
+    /// Returns the EMEM register set for this profile.
+    pub const fn channel(self) -> CotChannel {
+        match self {
+            Self::FspEcdsaP384 => FSP_CHANNEL,
+            Self::Sec2Rsa3k => SEC2_GB20B_CHANNEL,
+        }
+    }
+
+    /// Returns `(public_key_bytes, signature_bytes)` expected in the ELF32 FMC container.
+    pub const fn key_sig_sizes(self) -> (usize, usize) {
+        match self {
+            Self::FspEcdsaP384 => (PUBLIC_KEY_BYTES, SIGNATURE_BYTES),
+            Self::Sec2Rsa3k => (RSA3K_PUBLIC_KEY_BYTES, RSA3K_SIGNATURE_BYTES),
+        }
+    }
+}
+
 pub const fn boots_through_fsp(arch: ArchFamily) -> bool {
     matches!(arch, ArchFamily::Blackwell2)
+}
+
+/// Returns `true` for chips whose GSP-FMC boots through SEC2 `COTv2` (`GB20B`/`GB20C`).
+pub const fn boots_through_sec2_cot(boot: &BootId) -> bool {
+    matches!(CotProfile::for_boot_id(boot), Some(CotProfile::Sec2Rsa3k))
+}
+
+/// Returns `true` for chips that boot GSP-FMC via `NVDM_TYPE_COT` (FSP on `GB20x`, SEC2 on `GB20B`/`GB20C`).
+pub const fn boots_through_cot(boot: &BootId) -> bool {
+    CotProfile::for_boot_id(boot).is_some()
+}
+
+/// Returns the `COTv2` EMEM channel for `boot`, or `None` when the chip does not use this transport.
+pub const fn cot_channel_for_boot_id(boot: &BootId) -> Option<CotChannel> {
+    match CotProfile::for_boot_id(boot) {
+        Some(profile) => Some(profile.channel()),
+        None => None,
+    }
 }
 
 pub const fn frts_offset_from_fb_end(pmu_reserved: u64) -> u64 {
@@ -104,8 +218,9 @@ fn name_is(strings: &[u8], off: usize, want: &[u8]) -> bool {
     got[want.len()] == 0 && want.iter().zip(got).all(|(a, b)| a == b)
 }
 
-/// Parses an ELF32 FMC image into `(image, hash, public_key, signature)`.
-pub fn parse_fmc(elf: &[u8]) -> Result<Fmc<'_>, FspError> {
+/// Parses an ELF32 FMC image for `profile` into `(image, hash, public_key, signature)`.
+pub fn parse_fmc_for_profile(elf: &[u8], profile: CotProfile) -> Result<Fmc<'_>, FspError> {
+    let (key_bytes, sig_bytes) = profile.key_sig_sizes();
     if rd32(elf, 0)? != 0x464c_457f || (rd32(elf, 4)? & 0xffff) != 0x0101 {
         return Err(FspError::Unsupported);
     }
@@ -147,12 +262,17 @@ pub fn parse_fmc(elf: &[u8]) -> Result<Fmc<'_>, FspError> {
     };
     if fmc.image.is_empty()
         || fmc.hash.len() != HASH_BYTES
-        || fmc.public_key.len() != PUBLIC_KEY_BYTES
-        || fmc.signature.len() != SIGNATURE_BYTES
+        || fmc.public_key.len() != key_bytes
+        || fmc.signature.len() != sig_bytes
     {
         return Err(FspError::BadLayout);
     }
     Ok(fmc)
+}
+
+/// Parses a `GB20x` (`ECDSA-P384`) ELF32 FMC image into `(image, hash, public_key, signature)`.
+pub fn parse_fmc(elf: &[u8]) -> Result<Fmc<'_>, FspError> {
+    parse_fmc_for_profile(elf, CotProfile::FspEcdsaP384)
 }
 
 /// Writes a 12-byte single-packet FSP NVDM command with a 1-byte payload (`621.01` `0x140bb5bc0` / `0x140bb6130`).
@@ -183,6 +303,66 @@ pub fn program_frts_sysmem_scratch(io: &mut impl MmioAccess, frts_sysmem_pa: u64
     io.write32(NV_PBUS_SW_SCRATCH_FRTS_SYSMEM_SIZE, size_pages_valid);
 }
 
+/// Writes the 868-byte single-packet `NVDM_TYPE_COT` Chain-of-Trust message for `profile`.
+///
+/// - On [`CotProfile::FspEcdsaP384`] (`GB202..GB207`), populates optional FRTS sysmem/vidmem
+///   descriptors and copies the 97-byte ECDSA-P384 key and 96-byte signature.
+/// - On [`CotProfile::Sec2Rsa3k`] (`GB20B`/`GB20C`, `ksec2PrepareBootCommands_GB20B`), leaves
+///   both `frtsSysmem` and `frtsVidmem` zeroed and copies the 384-byte RSA-3K key and signature.
+pub fn write_cot_packet_for_profile(
+    out: &mut [u8],
+    profile: CotProfile,
+    fmc: &Fmc<'_>,
+    fmc_dma: u64,
+    args_dma: u64,
+    frts_from_fb_end: u64,
+    frts_sysmem_pa: u64,
+) -> Result<(), FspError> {
+    let (key_bytes, sig_bytes) = profile.key_sig_sizes();
+    if fmc.hash.len() != HASH_BYTES
+        || fmc.public_key.len() != key_bytes
+        || fmc.signature.len() != sig_bytes
+    {
+        return Err(FspError::BadLayout);
+    }
+    if out.len() < COT_PACKET_BYTES {
+        return Err(FspError::Truncated);
+    }
+    let mctp_hdr = match profile {
+        CotProfile::FspEcdsaP384 => MCTP_SINGLE_PACKET,
+        CotProfile::Sec2Rsa3k => MCTP_SOM_EOM,
+    };
+    let pkt = &mut out[..COT_PACKET_BYTES];
+    pkt.fill(0);
+    pkt[0..4].copy_from_slice(&mctp_hdr.to_le_bytes());
+    pkt[4..8].copy_from_slice(&mctp_create_nvdm_header(NVDM_TYPE_COT).to_le_bytes());
+
+    let p = &mut pkt[8..COT_PACKET_BYTES];
+    p[0..4].copy_from_slice(&(COT_VERSION | ((COT_BYTES as u32) << 16)).to_le_bytes());
+    p[4..12].copy_from_slice(&fmc_dma.to_le_bytes());
+    // GB202 (`621.01` `0x140bb452b..0x140bb4619` `kfspCreateAndPopulateCotPayload_GB202`):
+    // - `+0x0c` (`u64`): `frtsSysmemOffset`
+    // - `+0x14` (`u32`): `frtsSysmemSize` (`0x10_0000` when `frtsSysmemOffset != 0`)
+    // - `+0x18` (`u64`): `frtsVidmemOffset` (distance from FB end, 128 KiB aligned)
+    // - `+0x20` (`u32`): `frtsVidmemSize` (`0x10_0000` = 1 MiB)
+    // GB20B/GB20C (`ksec2PrepareBootCommands_GB20B`): both FRTS descriptors remain zero.
+    if profile == CotProfile::FspEcdsaP384 {
+        if frts_sysmem_pa != 0 {
+            p[12..20].copy_from_slice(&frts_sysmem_pa.to_le_bytes());
+            p[20..24].copy_from_slice(&FRTS_BYTES.to_le_bytes());
+        }
+        if frts_from_fb_end != 0 {
+            p[24..32].copy_from_slice(&frts_from_fb_end.to_le_bytes());
+            p[32..36].copy_from_slice(&FRTS_BYTES.to_le_bytes());
+        }
+    }
+    p[36..36 + HASH_BYTES].copy_from_slice(fmc.hash);
+    p[84..84 + key_bytes].copy_from_slice(fmc.public_key);
+    p[468..468 + sig_bytes].copy_from_slice(fmc.signature);
+    p[852..860].copy_from_slice(&args_dma.to_le_bytes());
+    Ok(())
+}
+
 /// Writes the 868-byte single-packet `NVDM_TYPE_COT` Chain-of-Trust message for GB20x FSP.
 pub fn write_cot_packet(
     out: &mut [u8],
@@ -191,7 +371,15 @@ pub fn write_cot_packet(
     args_dma: u64,
     frts_from_fb_end: u64,
 ) -> Result<(), FspError> {
-    write_cot_packet_with_frts_sysmem(out, fmc, fmc_dma, args_dma, frts_from_fb_end, 0)
+    write_cot_packet_for_profile(
+        out,
+        CotProfile::FspEcdsaP384,
+        fmc,
+        fmc_dma,
+        args_dma,
+        frts_from_fb_end,
+        0,
+    )
 }
 
 /// Writes the 868-byte `NVDM_TYPE_COT` message with optional FRTS sysmem buffer (`621.01` `0x140bb452b`).
@@ -203,35 +391,15 @@ pub fn write_cot_packet_with_frts_sysmem(
     frts_from_fb_end: u64,
     frts_sysmem_pa: u64,
 ) -> Result<(), FspError> {
-    if out.len() < COT_PACKET_BYTES {
-        return Err(FspError::Truncated);
-    }
-    let pkt = &mut out[..COT_PACKET_BYTES];
-    pkt.fill(0);
-    pkt[0..4].copy_from_slice(&MCTP_SINGLE_PACKET.to_le_bytes());
-    pkt[4..8].copy_from_slice(&mctp_create_nvdm_header(NVDM_TYPE_COT).to_le_bytes());
-
-    let p = &mut pkt[8..COT_PACKET_BYTES];
-    p[0..4].copy_from_slice(&(COT_VERSION | ((COT_BYTES as u32) << 16)).to_le_bytes());
-    p[4..12].copy_from_slice(&fmc_dma.to_le_bytes());
-    // GB202 (`621.01` `0x140bb452b..0x140bb4619` `kfspCreateAndPopulateCotPayload_GB202`):
-    // - `+0x0c` (`u64`): `frtsSysmemOffset`
-    // - `+0x14` (`u32`): `frtsSysmemSize` (`0x10_0000` when `frtsSysmemOffset != 0`)
-    // - `+0x18` (`u64`): `frtsVidmemOffset` (distance from FB end, 128 KiB aligned)
-    // - `+0x20` (`u32`): `frtsVidmemSize` (`0x10_0000` = 1 MiB)
-    if frts_sysmem_pa != 0 {
-        p[12..20].copy_from_slice(&frts_sysmem_pa.to_le_bytes());
-        p[20..24].copy_from_slice(&FRTS_BYTES.to_le_bytes());
-    }
-    if frts_from_fb_end != 0 {
-        p[24..32].copy_from_slice(&frts_from_fb_end.to_le_bytes());
-        p[32..36].copy_from_slice(&FRTS_BYTES.to_le_bytes());
-    }
-    p[36..36 + HASH_BYTES].copy_from_slice(fmc.hash);
-    p[84..84 + PUBLIC_KEY_BYTES].copy_from_slice(fmc.public_key);
-    p[468..468 + SIGNATURE_BYTES].copy_from_slice(fmc.signature);
-    p[852..860].copy_from_slice(&args_dma.to_le_bytes());
-    Ok(())
+    write_cot_packet_for_profile(
+        out,
+        CotProfile::FspEcdsaP384,
+        fmc,
+        fmc_dma,
+        args_dma,
+        frts_from_fb_end,
+        frts_sysmem_pa,
+    )
 }
 
 /// Writes the 88-byte R580 `GSP_FMC_BOOT_PARAMS` structure.
@@ -278,30 +446,6 @@ pub fn program_sysmem_flush(io: &mut impl MmioAccess, dma: u64) {
     io.write32(FBHUB0_FLUSH_SYSMEM_LO, dma as u32);
 }
 
-pub fn boot_complete(io: &impl MmioAccess) -> bool {
-    io.read32(THERM_FSP_BOOT_COMPLETE) == FSP_BOOT_SUCCESS
-}
-
-pub fn can_send(io: &impl MmioAccess) -> bool {
-    let head = io.read32(FSP_QUEUE_HEAD);
-    head != u32::MAX
-        && head == io.read32(FSP_QUEUE_TAIL)
-        && io.read32(FSP_MSGQ_HEAD) == io.read32(FSP_MSGQ_TAIL)
-}
-
-pub fn send(io: &mut impl MmioAccess, packet: &[u8]) -> Result<(), NvStatus> {
-    if packet.is_empty() || packet.len() > FSP_CHANNEL_BYTES || !packet.len().is_multiple_of(4) {
-        return Err(NvStatus::INVALID_ARGUMENT);
-    }
-    io.write32(FSP_EMEMC, EMEMC_AINCW);
-    for w in packet.as_chunks::<4>().0 {
-        io.write32(FSP_EMEMD, u32::from_le_bytes(*w));
-    }
-    io.write32(FSP_QUEUE_TAIL, packet.len() as u32 - 4);
-    io.write32(FSP_QUEUE_HEAD, 0);
-    Ok(())
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FspReply {
     pub task_id: u32,
@@ -309,30 +453,81 @@ pub struct FspReply {
     pub error: u32,
 }
 
-pub fn take_reply(io: &mut impl MmioAccess) -> Result<Option<FspReply>, NvStatus> {
-    let head = io.read32(FSP_MSGQ_HEAD);
-    let tail = io.read32(FSP_MSGQ_TAIL);
-    if head == tail {
-        return Ok(None);
+impl CotChannel {
+    /// Checks whether the COT peer (FSP on `GB20x`, FWSEC/SEC2 on `GB20B`/`GB20C`) finished secure boot.
+    pub fn boot_complete(&self, io: &impl MmioAccess) -> bool {
+        io.read32(self.boot_complete_reg) == self.boot_complete_val
     }
-    let bytes = tail.wrapping_sub(head).wrapping_add(4) as usize;
-    let mut w = [0u32; 5];
-    if (20..=FSP_CHANNEL_BYTES).contains(&bytes) {
-        io.write32(FSP_EMEMC, EMEMC_AINCR);
-        for v in &mut w {
-            *v = io.read32(FSP_EMEMD);
+
+    /// Checks whether both EMEM queues are empty and the GPU still responds.
+    pub fn can_send(&self, io: &impl MmioAccess) -> bool {
+        let head = io.read32(self.queue_head);
+        head != u32::MAX
+            && head == io.read32(self.queue_tail)
+            && io.read32(self.msgq_head) == io.read32(self.msgq_tail)
+    }
+
+    /// Writes one packet into channel 0 EMEM and rings `QUEUE_TAIL` strictly before `QUEUE_HEAD`.
+    pub fn send(&self, io: &mut impl MmioAccess, packet: &[u8]) -> Result<(), NvStatus> {
+        if packet.is_empty() || packet.len() > FSP_CHANNEL_BYTES || !packet.len().is_multiple_of(4)
+        {
+            return Err(NvStatus::INVALID_ARGUMENT);
         }
+        io.write32(self.ememc, EMEMC_AINCW);
+        for w in packet.as_chunks::<4>().0 {
+            io.write32(self.ememd, u32::from_le_bytes(*w));
+        }
+        // TAIL is the last word written; HEAD goes last because it interrupts the peer.
+        io.write32(self.queue_tail, packet.len() as u32 - 4);
+        io.write32(self.queue_head, 0);
+        Ok(())
     }
-    io.write32(FSP_MSGQ_TAIL, head);
-    io.write32(FSP_MSGQ_HEAD, head);
-    if w[1] != mctp_create_nvdm_header(NVDM_TYPE_FSP_RESPONSE) {
-        return Err(NvStatus::INVALID_ARGUMENT);
+
+    /// Takes the reply out of channel 0's message queue; `None` while there is none.
+    pub fn take_reply(&self, io: &mut impl MmioAccess) -> Result<Option<FspReply>, NvStatus> {
+        let head = io.read32(self.msgq_head);
+        let tail = io.read32(self.msgq_tail);
+        if head == tail {
+            return Ok(None);
+        }
+        let bytes = tail.wrapping_sub(head).wrapping_add(4) as usize;
+        let mut w = [0u32; 5];
+        if (20..=FSP_CHANNEL_BYTES).contains(&bytes) {
+            io.write32(self.ememc, EMEMC_AINCR);
+            for v in &mut w {
+                *v = io.read32(self.ememd);
+            }
+        }
+        // TAIL = HEAD: the packet was received (TAIL strictly before HEAD).
+        io.write32(self.msgq_tail, head);
+        io.write32(self.msgq_head, head);
+        if (w[0] & MCTP_SOM_EOM) != MCTP_SOM_EOM
+            || w[1] != mctp_create_nvdm_header(NVDM_TYPE_FSP_RESPONSE)
+        {
+            return Err(NvStatus::INVALID_DATA);
+        }
+        Ok(Some(FspReply {
+            task_id: w[2],
+            command: w[3],
+            error: w[4],
+        }))
     }
-    Ok(Some(FspReply {
-        task_id: w[2],
-        command: w[3],
-        error: w[4],
-    }))
+}
+
+pub fn boot_complete(io: &impl MmioAccess) -> bool {
+    FSP_CHANNEL.boot_complete(io)
+}
+
+pub fn can_send(io: &impl MmioAccess) -> bool {
+    FSP_CHANNEL.can_send(io)
+}
+
+pub fn send(io: &mut impl MmioAccess, packet: &[u8]) -> Result<(), NvStatus> {
+    FSP_CHANNEL.send(io, packet)
+}
+
+pub fn take_reply(io: &mut impl MmioAccess) -> Result<Option<FspReply>, NvStatus> {
+    FSP_CHANNEL.take_reply(io)
 }
 
 pub fn gsp_released(io: &impl MmioAccess) -> bool {
@@ -342,7 +537,111 @@ pub fn gsp_released(io: &impl MmioAccess) -> bool {
 
 #[cfg(test)]
 mod tests {
+    extern crate std;
+
     use super::*;
+    use core::cell::Cell;
+    use std::collections::BTreeMap;
+    use std::vec;
+    use std::vec::Vec;
+
+    fn fmc_elf(sections: &[(&str, Vec<u8>)]) -> Vec<u8> {
+        let mut shstrtab = vec![0u8];
+        let mut name_offs = Vec::new();
+        for (name, _) in sections {
+            name_offs.push(shstrtab.len() as u32);
+            shstrtab.extend_from_slice(name.as_bytes());
+            shstrtab.push(0);
+        }
+        let shstr_name_off = shstrtab.len() as u32;
+        shstrtab.extend_from_slice(b".shstrtab\0");
+
+        let mut blob = vec![0u8; 52];
+        blob[0..4].copy_from_slice(&0x464c_457fu32.to_le_bytes());
+        blob[4..8].copy_from_slice(&0x0001_0101u32.to_le_bytes());
+
+        let mut data_ranges = Vec::new();
+        for (_, data) in sections {
+            let off = blob.len() as u32;
+            blob.extend_from_slice(data);
+            data_ranges.push((off, data.len() as u32));
+        }
+        let shstr_off = blob.len() as u32;
+        blob.extend_from_slice(&shstrtab);
+
+        let shoff = blob.len() as u32;
+        let shnum = (sections.len() + 2) as u16;
+        let shstrndx = (sections.len() + 1) as u16;
+        blob[32..36].copy_from_slice(&shoff.to_le_bytes());
+        blob[46..48].copy_from_slice(&40u16.to_le_bytes());
+        blob[48..50].copy_from_slice(&shnum.to_le_bytes());
+        blob[50..52].copy_from_slice(&shstrndx.to_le_bytes());
+
+        let mut push_sh = |name: u32, off: u32, len: u32| {
+            let mut h = [0u8; 40];
+            h[0..4].copy_from_slice(&name.to_le_bytes());
+            h[16..20].copy_from_slice(&off.to_le_bytes());
+            h[20..24].copy_from_slice(&len.to_le_bytes());
+            blob.extend_from_slice(&h);
+        };
+        push_sh(0, 0, 0);
+        for (i, (off, len)) in data_ranges.iter().enumerate() {
+            push_sh(name_offs[i], *off, *len);
+        }
+        push_sh(shstr_name_off, shstr_off, shstrtab.len() as u32);
+        blob
+    }
+
+    struct MockChannel {
+        ch: CotChannel,
+        regs: BTreeMap<u32, u32>,
+        emem: Vec<u32>,
+        emem_idx: Cell<usize>,
+        order: Vec<u32>,
+    }
+
+    impl MockChannel {
+        fn new(ch: CotChannel) -> Self {
+            let mut regs = BTreeMap::new();
+            regs.insert(ch.boot_complete_reg, 0);
+            regs.insert(ch.queue_head, 0);
+            regs.insert(ch.queue_tail, 0);
+            regs.insert(ch.msgq_head, 0);
+            regs.insert(ch.msgq_tail, 0);
+            Self {
+                ch,
+                regs,
+                emem: Vec::new(),
+                emem_idx: Cell::new(0),
+                order: Vec::new(),
+            }
+        }
+    }
+
+    impl MmioAccess for MockChannel {
+        fn read32(&self, offset: u32) -> u32 {
+            if offset == self.ch.ememd {
+                let idx = self.emem_idx.get();
+                self.emem_idx.set(idx + 1);
+                return self.emem.get(idx).copied().unwrap_or(0);
+            }
+            self.regs.get(&offset).copied().unwrap_or(0)
+        }
+
+        fn write32(&mut self, offset: u32, value: u32) {
+            self.order.push(offset);
+            if offset == self.ch.ememc {
+                self.emem_idx.set(0);
+                if (value & EMEMC_AINCW) != 0 {
+                    self.emem.clear();
+                }
+            } else if offset == self.ch.ememd {
+                self.emem.push(value);
+            } else {
+                self.regs.insert(offset, value);
+            }
+        }
+    }
 
     #[test]
     fn builds_gb202_cot_packet_and_fmc_args() {
@@ -403,5 +702,201 @@ mod tests {
             u64::from_le_bytes(args620[0x88..0x90].try_into().unwrap()),
             0x4_0000_0000
         );
+    }
+
+    #[test]
+    fn gb20b_sec2_cotv2_rsa3k_fmc_parse_and_packet_layout() {
+        let gb202_elf = fmc_elf(&[
+            ("hash", vec![0xaa; HASH_BYTES]),
+            ("signature", vec![0xbb; SIGNATURE_BYTES]),
+            ("publickey", vec![0xcc; PUBLIC_KEY_BYTES]),
+            ("image", vec![0xdd; 4096]),
+        ]);
+        let gb20b_elf = fmc_elf(&[
+            ("hash", vec![0x11; HASH_BYTES]),
+            ("signature", vec![0x22; RSA3K_SIGNATURE_BYTES]),
+            ("publickey", vec![0x33; RSA3K_PUBLIC_KEY_BYTES]),
+            ("image", vec![0x44; 4096]),
+        ]);
+
+        let fmc = parse_fmc_for_profile(&gb20b_elf, CotProfile::Sec2Rsa3k).unwrap();
+        assert_eq!(
+            (fmc.public_key.len(), fmc.signature.len()),
+            (RSA3K_PUBLIC_KEY_BYTES, RSA3K_SIGNATURE_BYTES)
+        );
+        // Cross-profile key/signature sizes must be rejected.
+        assert_eq!(
+            parse_fmc_for_profile(&gb202_elf, CotProfile::Sec2Rsa3k),
+            Err(FspError::BadLayout)
+        );
+        assert_eq!(
+            parse_fmc_for_profile(&gb20b_elf, CotProfile::FspEcdsaP384),
+            Err(FspError::BadLayout)
+        );
+
+        let mut pkt = [0xffu8; COT_PACKET_BYTES];
+        write_cot_packet_for_profile(
+            &mut pkt,
+            CotProfile::Sec2Rsa3k,
+            &fmc,
+            0x2_0000_1000,
+            0x2_0000_2000,
+            0x1c0_0000,
+            0x3_0000_0000,
+        )
+        .unwrap();
+        assert_eq!(
+            u32::from_le_bytes(pkt[0..4].try_into().unwrap()),
+            MCTP_SOM_EOM
+        );
+        assert_eq!(
+            u32::from_le_bytes(pkt[4..8].try_into().unwrap()),
+            mctp_create_nvdm_header(NVDM_TYPE_COT)
+        );
+        assert_eq!(
+            u32::from_le_bytes(pkt[8..12].try_into().unwrap()),
+            COT_VERSION | ((COT_BYTES as u32) << 16)
+        );
+        assert_eq!(
+            u64::from_le_bytes(pkt[8 + 4..8 + 12].try_into().unwrap()),
+            0x2_0000_1000
+        );
+        // GB20B/GB20C zeros both frtsSysmem and frtsVidmem fields (`ksec2PrepareBootCommands_GB20B`).
+        assert_eq!(
+            u64::from_le_bytes(pkt[8 + 12..8 + 20].try_into().unwrap()),
+            0
+        );
+        assert_eq!(
+            u32::from_le_bytes(pkt[8 + 20..8 + 24].try_into().unwrap()),
+            0
+        );
+        assert_eq!(
+            u64::from_le_bytes(pkt[8 + 24..8 + 32].try_into().unwrap()),
+            0
+        );
+        assert_eq!(
+            u32::from_le_bytes(pkt[8 + 32..8 + 36].try_into().unwrap()),
+            0
+        );
+        assert!(pkt[8 + 36..8 + 84].iter().all(|&b| b == 0x11));
+        assert!(pkt[8 + 84..8 + 468].iter().all(|&b| b == 0x33));
+        assert!(pkt[8 + 468..8 + 852].iter().all(|&b| b == 0x22));
+        assert_eq!(
+            u64::from_le_bytes(pkt[8 + 852..8 + 860].try_into().unwrap()),
+            0x2_0000_2000
+        );
+    }
+
+    #[test]
+    fn gb20b_sec2_channel_handshake_boundaries_and_wraparound() {
+        let ch = SEC2_GB20B_CHANNEL;
+        let mut io = MockChannel::new(ch);
+
+        assert!(!ch.boot_complete(&io));
+        io.regs.insert(PMC_SCRATCH_RESET_PLUS_2, 0xfe);
+        assert!(!ch.boot_complete(&io));
+        io.regs.insert(PMC_SCRATCH_RESET_PLUS_2, FSP_BOOT_SUCCESS);
+        assert!(ch.boot_complete(&io));
+
+        assert!(ch.can_send(&io));
+        let packet: Vec<u8> = (0..COT_PACKET_BYTES as u32).map(|b| b as u8).collect();
+        ch.send(&mut io, &packet).unwrap();
+        assert_eq!(io.regs[&SEC2_QUEUE_TAIL], COT_PACKET_BYTES as u32 - 4);
+        assert_eq!(io.regs[&SEC2_QUEUE_HEAD], 0);
+        assert_eq!(
+            io.order[io.order.len() - 2..],
+            [SEC2_QUEUE_TAIL, SEC2_QUEUE_HEAD]
+        );
+        assert!(!ch.can_send(&io));
+
+        // Nonzero msgq_head with u32 wraparound: head=0xffff_fff8, tail=0x8 => 20 bytes.
+        io.emem = vec![
+            MCTP_SOM_EOM,
+            mctp_create_nvdm_header(NVDM_TYPE_FSP_RESPONSE),
+            1,
+            0x14,
+            0,
+        ];
+        io.regs.insert(SEC2_MSGQ_HEAD, 0xffff_fff8);
+        io.regs.insert(SEC2_MSGQ_TAIL, 0x0000_0008);
+        io.order.clear();
+        assert_eq!(
+            ch.take_reply(&mut io),
+            Ok(Some(FspReply {
+                task_id: 1,
+                command: 0x14,
+                error: 0,
+            }))
+        );
+        assert_eq!(
+            io.order[io.order.len() - 2..],
+            [SEC2_MSGQ_TAIL, SEC2_MSGQ_HEAD]
+        );
+        assert_eq!(io.regs[&SEC2_MSGQ_TAIL], 0xffff_fff8);
+        assert_eq!(io.regs[&SEC2_MSGQ_HEAD], 0xffff_fff8);
+
+        // Boundary lengths: 16 bytes rejected, 20 and 1024 accepted, 1028 rejected.
+        for (len_bytes, expect_ok) in [(16u32, false), (20, true), (1024, true), (1028, false)] {
+            io.emem = vec![
+                MCTP_SOM_EOM,
+                mctp_create_nvdm_header(NVDM_TYPE_FSP_RESPONSE),
+                2,
+                0x14,
+                0x77,
+            ];
+            io.regs.insert(SEC2_MSGQ_HEAD, 0x100);
+            io.regs.insert(SEC2_MSGQ_TAIL, 0x100 + len_bytes - 4);
+            let r = ch.take_reply(&mut io);
+            if expect_ok {
+                assert_eq!(
+                    r,
+                    Ok(Some(FspReply {
+                        task_id: 2,
+                        command: 0x14,
+                        error: 0x77,
+                    }))
+                );
+            } else {
+                assert_eq!(r, Err(NvStatus::INVALID_DATA));
+            }
+            assert_eq!(ch.take_reply(&mut io), Ok(None));
+        }
+
+        // Bad MCTP single-packet header (w[0] missing SOM|EOM) is rejected and drained.
+        io.emem = vec![
+            0x4000_0000,
+            mctp_create_nvdm_header(NVDM_TYPE_FSP_RESPONSE),
+            1,
+            0x14,
+            0,
+        ];
+        io.regs.insert(SEC2_MSGQ_HEAD, 0);
+        io.regs.insert(SEC2_MSGQ_TAIL, 16);
+        assert_eq!(ch.take_reply(&mut io), Err(NvStatus::INVALID_DATA));
+        assert_eq!(ch.take_reply(&mut io), Ok(None));
+    }
+
+    #[test]
+    fn gb20b_and_gb20c_boot_ids_route_to_sec2_while_gb202_stays_fsp() {
+        for (boot0, boot42) in [(0x1bb0_00a1u32, 0x1bba_1000u32), (0x1bc0_00a1, 0x1bc0_00a1)] {
+            let boot = BootId::decode(boot0, boot42);
+            assert!(boots_through_cot(&boot));
+            assert!(boots_through_sec2_cot(&boot));
+            assert_eq!(cot_channel_for_boot_id(&boot), Some(SEC2_GB20B_CHANNEL));
+            assert_eq!(CotProfile::for_boot_id(&boot), Some(CotProfile::Sec2Rsa3k));
+        }
+
+        let gb202 = BootId::decode(0x1b20_00a1, 0x1b20_00a1);
+        assert!(boots_through_cot(&gb202));
+        assert!(!boots_through_sec2_cot(&gb202));
+        assert_eq!(cot_channel_for_boot_id(&gb202), Some(FSP_CHANNEL));
+        assert_eq!(
+            CotProfile::for_boot_id(&gb202),
+            Some(CotProfile::FspEcdsaP384)
+        );
+
+        let ad102 = BootId::decode(0x1920_00a1, 0x1920_00a1);
+        assert!(!boots_through_cot(&ad102));
+        assert_eq!(cot_channel_for_boot_id(&ad102), None);
     }
 }
