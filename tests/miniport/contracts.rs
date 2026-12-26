@@ -3874,6 +3874,9 @@ fn publication_null_allocation_teardown() {
 #[derive(Default)]
 struct RangeProbe {
     requests: std::vec::Vec<Reservation>,
+    /// The processes that keep the driver's own addresses free, and the answer to that.
+    windows: std::vec::Vec<u64>,
+    window_status: i32,
     statuses: std::vec::Vec<i32>,
     nested_release: Option<(*mut WddmAdapterContext, Pvoid)>,
     released: Option<i32>,
@@ -3882,6 +3885,10 @@ struct RangeProbe {
 unsafe extern "system" fn reserve_probe(device: Handle, request: *mut Reservation) -> i32 {
     let probe = unsafe { &mut *device.cast::<RangeProbe>() };
     let r = unsafe { &mut *request };
+    if *r == Reservation::driver_window(r.process) {
+        probe.windows.push(r.process);
+        return probe.window_status;
+    }
     let status = probe
         .statuses
         .get(probe.requests.len())
@@ -3981,6 +3988,7 @@ fn publication_reservations_and_failures_preserve_the_ddi_contract() {
             (42, 0x120000000, 0x100000000, 0x400)
         );
         assert!(r.iter().all(|x| x.alignment == 0x20000000 && x.start == 0));
+        assert_eq!(probe.windows, [42]);
         let handle = ctx.wddm_state.process_owner(p as usize).unwrap();
         let ranges = ctx.wddm_state.process_ranges(handle).unwrap();
         assert_eq!(
@@ -4001,6 +4009,13 @@ fn publication_reservations_and_failures_preserve_the_ddi_contract() {
                 assert_eq!(probe.requests.len(), probe.statuses.len());
             }
         }
+        // Only a process that comes into being has that, and it can do without.
+        assert_eq!(probe.windows, [42]);
+        probe.statuses.clear();
+        probe.window_status = NtStatus::INVALID_PARAMETER.raw();
+        let p = create_owner(a, 43, 0).unwrap();
+        assert_eq!(probe.windows, [42, 43]);
+        assert_eq!(unsafe { dxgk_ddi_destroy_process(a, p) }, 0);
         ctx.reserve_range = None;
         assert_eq!(create_owner(a, 7, 0), Err(NtStatus::NO_MEMORY.raw()));
         let worker = create_owner(a, 7, 8).unwrap();

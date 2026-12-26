@@ -17,6 +17,8 @@ mod page_table;
 mod paging_sync;
 #[path = "dxgk/poller.rs"]
 mod poller;
+#[path = "dxgk/present.rs"]
+mod present;
 
 #[path = "cpu_sample.rs"]
 mod cpu_sample;
@@ -4875,21 +4877,7 @@ unsafe extern "system" fn dxgk_ddi_present(h_context: Pvoid, args: Pvoid) -> NtS
     if args.is_null() {
         return NtStatus::INVALID_PARAMETER.raw();
     }
-    static PRES_LOG: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
-    if !h_context.is_null() && PRES_LOG.fetch_add(1, Ordering::Relaxed) < 8 {
-        let p = args.cast::<u8>();
-        let dma = unsafe { core::ptr::read_unaligned(p.cast::<u64>()) };
-        let dma_sz = unsafe { core::ptr::read_unaligned(p.add(0x08).cast::<u32>()) };
-        let flags = unsafe { core::ptr::read_unaligned(p.add(0x6c).cast::<u32>()) };
-        klog::record(
-            b"Pres",
-            h_context as u64,
-            u64::from(flags),
-            dma,
-            u64::from(dma_sz),
-        );
-    }
-    NtStatus::SUCCESS.raw()
+    unsafe { present::present(h_context, args) }
 }
 
 unsafe extern "system" fn dxgk_ddi_present_to_hw_queue(
@@ -4979,6 +4967,16 @@ unsafe extern "system" fn dxgk_ddi_create_process(
         Some(callback) => NtStatus(unsafe { callback(device, request) }),
         None => NtStatus::NOT_SUPPORTED,
     });
+    // Every address space has the driver's own mappings. NVIDIA's libraries ask for anything below 2^40, so Windows has to
+    // know that these addresses are taken.
+    if result == NtStatus::SUCCESS
+        && let Some(callback) = reserve
+    {
+        let status = unsafe { callback(device, &mut Reservation::driver_window(os)) };
+        if status < 0 {
+            klog::record(b"VaWindow", status as u64, os, u64::from(flags), 0);
+        }
+    }
     let handle = pending.handle();
     let publication = {
         let _guard = unsafe { (&*(&raw const (*adapter).state_lock)).lock_raise_to_dpc() };

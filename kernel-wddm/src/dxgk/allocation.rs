@@ -601,6 +601,19 @@ pub(super) unsafe fn describe(ctx: *mut WddmAdapterContext, arg: &mut DxgkArgDes
     arg.refresh_rate = d.refresh;
 }
 
+/// How the surface behind an `hDeviceSpecificAllocation` is in memory.
+///
+/// # Safety
+/// `h` is null or an open allocation, as in the calls of `dxgkrnl`.
+pub(super) unsafe fn shape(h: Pvoid) -> Option<nv_win_core::present::Shape> {
+    let h = h.cast::<Opening>();
+    if h.is_null() || unsafe { (*h).backing }.is_null() {
+        return None;
+    }
+    let a = unsafe { &*(*h).backing };
+    Some(a.metadata.shape(&a.input))
+}
+
 // The registry alone uses the adapter lock. Per-device membership
 // follows D.V58 then D+50, inside A+260 when publishing a new H.
 // No pageable input, pool operation, callback or wait under the spinlock.
