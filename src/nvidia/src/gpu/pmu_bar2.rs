@@ -199,7 +199,10 @@ pub struct Space {
     /// A piece of the surface while it is filled.
     piece: Option<(u32, u32)>,
     removed: bool,
-    /// True once the final unmap has completed `io.unbind()` and only needs root release / flush.
+    /// True once `instance_block_init` or `map_finish` has started with a root
+    /// so abandoned setup cleanup must unbind before freeing any page levels.
+    root_may_be_bound: bool,
+    /// True once teardown has completed `io.unbind()` and only needs level release / flush.
     root_unbound: bool,
     failed: bool,
 }
@@ -246,6 +249,7 @@ impl Space {
             pending: None,
             piece: None,
             removed: false,
+            root_may_be_bound: false,
             root_unbound: false,
             failed: false,
         }
@@ -500,15 +504,24 @@ impl Space {
 
     /// Releases any allocated page levels from an abandoned setup attempt when no
     /// active mappings exist, so the caller can call [`Self::release`] cleanly.
+    ///
+    /// If the root may have been bound to the PMU (`instance_block_init` or
+    /// `map_finish` ran), this calls `io.unbind()` and requires `Ok(NvStatus::OK)`
+    /// before releasing any page table, directory, or root level so the PMU can
+    /// never read freed pages.
     pub fn release_unmapped_levels<I: Io>(&mut self, io: &mut I) -> Result<(), NvStatus> {
-        if self.in_use() {
+        if self.in_use() || self.tables.iter().flatten().any(|t| t.used != 0) {
             return Err(NvStatus::NOT_SUPPORTED);
+        }
+        if self.root_may_be_bound && !self.root_unbound && self.upper[0].is_some() {
+            let status = io.unbind()?;
+            if status != NvStatus::OK {
+                return Err(status);
+            }
+            self.root_unbound = true;
         }
         for index in (0..TABLES).rev() {
             if let Some(table) = self.tables[index] {
-                if table.used != 0 {
-                    return Err(NvStatus::NOT_SUPPORTED);
-                }
                 io.release_level(table.level.address)?;
                 self.tables[index] = None;
             }
@@ -520,6 +533,7 @@ impl Space {
             }
         }
         self.pending = None;
+        self.root_may_be_bound = false;
         self.root_unbound = false;
         Ok(())
     }
@@ -609,6 +623,7 @@ impl Space {
             .instance
             .zip(self.upper[0])
             .ok_or(NvStatus::INVALID_ARGUMENT)?;
+        self.root_may_be_bound = true;
         let high = (root.address >> 32) as u32;
         // Version 2 page tables with 64 KiB big pages, video memory target.
         let low = root.address as u32 & 0xffff_f000 | 0xc00;
@@ -757,6 +772,7 @@ impl Space {
         if self.ranges.iter().all(Option::is_some) {
             return Err(NvStatus::NOT_SUPPORTED);
         }
+        self.root_may_be_bound = true;
         if let Err(status) = self.levels_for(io, plan, pending.va, count)? {
             return Ok(status);
         }
@@ -979,6 +995,7 @@ impl Space {
         bar2_setup::flush_page_read(io, plan).map_err(status)?;
         self.ranges[slot] = None;
         self.removed = false;
+        self.root_may_be_bound = false;
         self.root_unbound = false;
         Ok(NvStatus::OK)
     }
@@ -1000,6 +1017,7 @@ impl Space {
         self.surface_cpu = None;
         self.surface_access = SurfaceAccess::Unclaimed;
         self.instance = None;
+        self.root_may_be_bound = false;
         self.root_unbound = false;
         Ok(())
     }

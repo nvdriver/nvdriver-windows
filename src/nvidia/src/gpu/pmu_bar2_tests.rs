@@ -1136,8 +1136,123 @@ fn retries_after_flush_unbind_and_level_setup_failures_preserve_exact_accounting
     io.fail_removal = None;
     assert_eq!(space.map_begin(&mut io, &plan), Ok(Ok(VA_START)));
     assert_eq!(io.allocated, 1);
-    // Abandoning setup before map_finish releases the retained root cleanly.
+    // Abandoning setup before instance_block_init/bind releases the retained root directly.
     assert_eq!(space.release_unmapped_levels(&mut io), Ok(()));
-    assert_eq!((io.allocated, io.released), (1, 1));
+    assert_eq!((io.allocated, io.released, io.unbound), (1, 1, 0));
+    assert_eq!(space.release(), Ok(()));
+}
+
+#[test]
+fn release_unmapped_levels_unbinds_live_root_before_freeing() {
+    let plan = v100_plan();
+
+    struct UnbindControlIo {
+        inner: Quiet,
+        unbind_result: Result<NvStatus, NvStatus>,
+        fail_entries_flush_once: bool,
+        fail_release_once: bool,
+    }
+    impl bar2_setup::Io for UnbindControlIo {
+        fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+            self.inner.read32(offset)
+        }
+        fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+            self.inner.write32(offset, value)
+        }
+        fn bar2_read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+            if self.fail_entries_flush_once && self.inner.allocated == 5 {
+                self.fail_entries_flush_once = false;
+                return Err(REMOVAL_ERROR);
+            }
+            self.inner.bar2_read32(offset)
+        }
+        fn bar2_write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+            self.inner.bar2_write32(offset, value)
+        }
+        fn write_combine_flush(&mut self) {
+            self.inner.write_combine_flush();
+        }
+        fn timeout_start(&mut self, w: Wait) {
+            self.inner.timeout_start(w);
+        }
+        fn timeout_check(&mut self, w: Wait) -> NvStatus {
+            self.inner.timeout_check(w)
+        }
+        fn l2_invalidate_evict(&mut self, v: u32) -> Result<(), NvStatus> {
+            self.inner.l2_invalidate_evict(v)
+        }
+    }
+    impl Io for UnbindControlIo {
+        fn bar2_copy_to(&mut self, at: u32, data: &[u8]) -> Result<(), NvStatus> {
+            self.inner.bar2_copy_to(at, data)
+        }
+        fn bar2_fill(&mut self, at: u32, byte: u8, len: u32) -> Result<(), NvStatus> {
+            self.inner.bar2_fill(at, byte, len)
+        }
+        fn bar2_write64(&mut self, at: u32, value: u64) -> Result<(), NvStatus> {
+            self.inner.bar2_write64(at, value)
+        }
+        fn allocate_level(&mut self) -> Result<Result<u64, NvStatus>, NvStatus> {
+            self.inner.allocate_level()
+        }
+        fn release_level(&mut self, address: u64) -> Result<(), NvStatus> {
+            if self.fail_release_once {
+                self.fail_release_once = false;
+                return Err(REMOVAL_ERROR);
+            }
+            self.inner.release_level(address)
+        }
+        fn unbind(&mut self) -> Result<NvStatus, NvStatus> {
+            match self.unbind_result {
+                Ok(NvStatus::OK) => self.inner.unbind(),
+                other => other,
+            }
+        }
+    }
+
+    // Follow the documented setup order: map_begin -> instance_block_init ->
+    // (caller binds root) -> map_finish fails during entries() flush after all 5 levels exist.
+    let mut io = UnbindControlIo {
+        inner: Quiet::new(),
+        unbind_result: Err(REMOVAL_ERROR),
+        fail_entries_flush_once: false,
+        fail_release_once: false,
+    };
+    let mut space = Space::new(0x2000, 2);
+    space.instance_block_zero(&mut io, &plan, 0x5000).unwrap();
+    space
+        .surface_zero(&mut io, &plan, 0x100_0000, 0x1000)
+        .unwrap();
+    assert_eq!(space.map_begin(&mut io, &plan), Ok(Ok(VA_START)));
+    assert_eq!(space.instance_block_init(&mut io, &plan), Ok(NvStatus::OK));
+    io.fail_entries_flush_once = true;
+    assert_eq!(space.map_finish(&mut io, &plan), Err(REMOVAL_ERROR));
+    assert_eq!(io.inner.allocated, 5);
+
+    // 1. Transport error from unbind must leave all 5 levels untouched.
+    assert_eq!(space.release_unmapped_levels(&mut io), Err(REMOVAL_ERROR));
+    assert_eq!((io.inner.released, io.inner.unbound), (0, 0));
+    assert!(space.root().is_some());
+
+    // 2. Non-OK RM status from unbind must also refuse to free any live level.
+    io.unbind_result = Ok(NvStatus::TIMEOUT);
+    assert_eq!(
+        space.release_unmapped_levels(&mut io),
+        Err(NvStatus::TIMEOUT)
+    );
+    assert_eq!((io.inner.released, io.inner.unbound), (0, 0));
+    assert!(space.root().is_some());
+
+    // 3. Once unbind succeeds, even if release_level fails once mid-cleanup,
+    //    retrying finishes freeing all 5 levels without double-unbinding.
+    io.unbind_result = Ok(NvStatus::OK);
+    io.fail_release_once = true;
+    assert_eq!(space.release_unmapped_levels(&mut io), Err(REMOVAL_ERROR));
+    assert_eq!((io.inner.released, io.inner.unbound), (0, 1));
+    assert_eq!(space.release_unmapped_levels(&mut io), Ok(()));
+    assert_eq!(
+        (io.inner.allocated, io.inner.released, io.inner.unbound),
+        (5, 5, 1)
+    );
     assert_eq!(space.release(), Ok(()));
 }
