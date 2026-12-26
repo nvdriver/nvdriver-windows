@@ -677,6 +677,37 @@ mod tests {
     }
 
     #[test]
+    fn purge_channel_preserves_order_across_wrapped_ring_boundary() {
+        let mut q: RcNotifyQueue<5> = RcNotifyQueue::new();
+        // Fill slots 0..5, then pop 3 so head advances to 3.
+        for chid in [10, 20, 30, 40, 50] {
+            assert!(q.push(pf_chid(chid)));
+        }
+        assert!(!q.push(pf_chid(60)));
+        assert_eq!(q.pop().unwrap().chid, 10);
+        assert_eq!(q.pop().unwrap().chid, 20);
+        assert_eq!(q.pop().unwrap().chid, 30);
+        assert_eq!(q.head, 3);
+
+        // Push 3 more so live entries span slots [3, 4, 0, 1, 2] across the wrap boundary,
+        // with matching chid 40 at slot 3 (pre-wrap) and slot 1 (post-wrap).
+        assert!(q.push(pf_chid(70)));
+        assert!(q.push(pf_chid(40)));
+        assert!(q.push(pf_chid(80)));
+        assert_eq!(q.len(), 5);
+
+        q.purge_channel(40, 0);
+        assert_eq!(q.len(), 3);
+        let mut out = Vec::new();
+        while let Some(r) = q.pop() {
+            out.push(r.chid);
+        }
+        assert_eq!(out, [50, 70, 80]);
+        assert!(q.is_empty());
+        assert_eq!(q.head, 0);
+    }
+
+    #[test]
     fn subdevice_action_table_frees_on_disable_and_single_delivery() {
         let mut tbl: SubdeviceActionTable<2> = SubdeviceActionTable::new();
         assert!(tbl.set_action(0xc1, 0x2080_0001, NotifyAction::Single));
