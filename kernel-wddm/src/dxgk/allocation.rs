@@ -76,6 +76,9 @@ const BUCKETS: usize = 256;
 pub(super) struct Store {
     pub(super) bytes: accounting::Counters,
     buckets: [*mut Backing; BUCKETS],
+    /// Retired allocations whose resident charge is still active while open handles retain them.
+    /// Linked via `Backing::next` under `state_lock`; unlinked in `Pin::drop` before `finalize`.
+    retired_resident: *mut Backing,
     pub count: usize,
     devices: *mut WddmDeviceWrapper,
 }
@@ -267,8 +270,7 @@ fn visit_resident_vram(
     // SAFETY: `ctx` is registered on `(*ctx).rm_server` in `register()` and cleared in `drain()`,
     // and RM control dispatch runs while `(*ctx).state_lock` is held.
     unsafe {
-        for &head in &(*ctx).allocations.buckets {
-            let mut a = head;
+        let mut emit = |mut a: *mut Backing| {
             while !a.is_null() {
                 if (*a).charge.active {
                     let bytes = (*a).input.size;
@@ -283,7 +285,11 @@ fn visit_resident_vram(
                 }
                 a = (*a).next;
             }
+        };
+        for &head in &(*ctx).allocations.buckets {
+            emit(head);
         }
+        emit((*ctx).allocations.retired_resident);
     }
 }
 
@@ -300,9 +306,18 @@ impl Drop for Pin {
                 // the owning callback or device for this entire scope.
                 if (*self.0).charge.active {
                     let _guard = (*self.1).state_lock.lock_raise_to_dpc();
+                    let store = &mut (*self.1).allocations;
+                    let mut pos = &mut store.retired_resident;
+                    while !(*pos).is_null() {
+                        if *pos == self.0 {
+                            *pos = (*self.0).next;
+                            break;
+                        }
+                        pos = &mut (**pos).next;
+                    }
                     (*self.0)
                         .charge
-                        .finalize((*self.0).input.size, &mut (*self.1).allocations.bytes);
+                        .finalize((*self.0).input.size, &mut store.bytes);
                 }
                 free(self.0);
             }
@@ -542,6 +557,12 @@ pub(super) unsafe fn retire(ctx: *mut WddmAdapterContext, value: Pvoid) {
                 pos = &mut (**pos).next;
             }
             *pos = (*a).next;
+            if (*a).charge.active {
+                (*a).next = store.retired_resident;
+                store.retired_resident = a;
+            } else {
+                (*a).next = null_mut();
+            }
             store.count -= 1;
         }
         // This thread still holds the temporary lookup pin.

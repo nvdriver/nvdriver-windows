@@ -8422,9 +8422,27 @@ fn get_pid_info_reports_live_wddm_resident_allocations() {
         assert_eq!(ctx.allocations.bytes.current, 0);
         assert_eq!(query_private_vram(ctx), 0);
 
-        // Re-resident then drain -> clears pid_vram_source and releases all pool cleanly.
+        // Re-resident, open on a WDDM device, and retire the allocation while the open handle
+        // still retains it: GET_PID_INFO must continue reporting its resident bytes until the
+        // last reference closes and finalizes the charge.
+        let dev = create_owner_device(from_mut(ctx).cast(), null_mut(), 0).unwrap();
+        let mut open_priv = [[0u8; 0x24a]; 1];
+        let mut open_item = open_items(&mut open_priv);
+        resolve_to(ctx, a, 0);
+        assert_eq!(try_open(dev, &mut open_item, 0, 0), 0);
         unsafe { allocation::account_transfer(ctx, &q, &tv_in) };
         assert_eq!(query_private_vram(ctx), alloc_bytes);
+
+        unsafe { allocation::retire(ctx, a) };
+        assert_eq!(ctx.allocations.count, 0);
+        assert_eq!(ctx.allocations.bytes.current, alloc_bytes);
+        assert_eq!(query_private_vram(ctx), alloc_bytes);
+
+        // Destroying the device closes the last open handle and drops resident bytes to 0.
+        assert_eq!(unsafe { dxgk_ddi_destroy_device(dev) }, 0);
+        assert_eq!(ctx.allocations.bytes.current, 0);
+        assert_eq!(query_private_vram(ctx), 0);
+
         unsafe { allocation::drain(ctx) };
         assert_eq!(query_private_vram(ctx), 0);
         assert_eq!((ctx.allocations.count, crate::host::pool_balance()), (0, 0));
