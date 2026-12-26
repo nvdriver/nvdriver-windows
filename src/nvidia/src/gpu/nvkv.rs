@@ -836,6 +836,12 @@ pub mod host_arch {
     pub const AARCH64: u32 = 4;
 }
 
+/// `NVGMC_SI_HOST_OS_TYPE_*` values matching `gmcapi.h` and Windows `621.01` (`0x1401add12`).
+pub mod host_os_type {
+    pub const UNIX: u32 = 1;
+    pub const WINDOWS: u32 = 2;
+}
+
 /// R620 `GMCAPI_CMD_GSP_INIT` system-info parameters (`_kgspEncodeSystemInfo` in `kernel_gsp.c`).
 #[derive(Clone, Copy, Debug)]
 pub struct R620SystemInfo {
@@ -854,6 +860,8 @@ pub struct R620SystemInfo {
     pub revision_id: u8,
     /// `NVGMC_SI_HOST_ARCH_*`; the caller supplies the host architecture.
     pub host_arch: u32,
+    /// `NVGMC_SI_HOST_OS_TYPE_*`; the caller supplies the host OS type (`host_os_type::WINDOWS` on Windows).
+    pub host_os_type: u32,
     /// PCI config mirror base and size (`(0, 0)` on chips without a mirror, e.g. Blackwell+).
     pub pci_config_mirror_base: u32,
     pub pci_config_mirror_size: u32,
@@ -918,7 +926,7 @@ impl R620SystemInfo {
             &[self.domain_bus_dev_fn()],
         )?;
         w.set_imm32(0, si_key::HOST_ARCH, self.host_arch)?;
-        w.set_imm32(0, si_key::HOST_OS_TYPE, 1)?; // NVGMC_SI_HOST_OS_TYPE_UNIX
+        w.set_imm32(0, si_key::HOST_OS_TYPE, self.host_os_type)?;
         w.set_seq32(
             0,
             si_key::PCI_CONFIG_MIRROR_BASE,
@@ -1596,6 +1604,7 @@ mod r620_tests {
             subdevice_id: 0x397d,
             revision_id: 0xa1,
             host_arch: host_arch::X86_64,
+            host_os_type: host_os_type::WINDOWS,
             pci_config_mirror_base: 0x0008_8000,
             pci_config_mirror_size: 0x0000_1000,
             flr_supported: false,
@@ -1626,6 +1635,7 @@ mod r620_tests {
         let mut found_dev_id = 0u32;
         let mut found_io_addr = 0u64;
         let mut found_host_arch = 0u32;
+        let mut found_host_os_type = 0u32;
         let mut found_console_mem = 0u64;
         let mut found_hyp = 0u32;
         let mut found_pcie_flags = 0u64;
@@ -1635,6 +1645,7 @@ mod r620_tests {
                 (si_key::PCI_DEVICE_ID, NvkvItem::U32(v)) => found_dev_id = v,
                 (si_key::GPU_PHYS_IO_ADDR, NvkvItem::U64(v)) => found_io_addr = v,
                 (si_key::HOST_ARCH, NvkvItem::U32(v)) => found_host_arch = v,
+                (si_key::HOST_OS_TYPE, NvkvItem::U32(v)) => found_host_os_type = v,
                 (si_key::CONSOLE_MEM_SIZE, NvkvItem::U64(v)) => found_console_mem = v,
                 (si_key::HYPERVISOR_TYPE, NvkvItem::U32(v)) => found_hyp = v,
                 (si_key::PCIE_FLAGS, NvkvItem::U64(v)) => found_pcie_flags = v,
@@ -1650,11 +1661,25 @@ mod r620_tests {
         assert_eq!(found_dev_id, 0x2504_10de);
         assert_eq!(found_io_addr, 0x1000);
         assert_eq!(found_host_arch, host_arch::X86_64);
+        assert_eq!(found_host_os_type, host_os_type::WINDOWS);
         assert_eq!(found_console_mem, 0x10_0000);
         assert_eq!(found_hyp, 3);
         assert_eq!(found_pcie_flags, 1u64 << 2); // bar0_64b_supported=true, flr_supported=false
         assert_ne!(found_plat_flags & (1u64 << 3), 0);
         assert_eq!(found_driver_ver, b"620.73.04\0");
+
+        let mut unix_si = si;
+        unix_si.host_os_type = host_os_type::UNIX;
+        let n_unix = unix_si.encode_nvkv(&mut tx).unwrap();
+        let mut unix_os_type = 0u32;
+        decode_nvkv(&tx[..n_unix], |_, key, item| {
+            if let (si_key::HOST_OS_TYPE, NvkvItem::U32(v)) = (key, item) {
+                unix_os_type = v;
+            }
+            true
+        })
+        .unwrap();
+        assert_eq!(unix_os_type, host_os_type::UNIX);
 
         // Build synthetic NVGMC_SC response and decode into R620GspStaticConfig
         let mut rx = vec![0u8; 1024];
