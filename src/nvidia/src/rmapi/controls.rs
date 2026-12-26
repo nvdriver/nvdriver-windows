@@ -42,6 +42,9 @@ pub mod cmd {
     pub const NV0000_CTRL_CMD_GPU_ASYNC_ATTACH_ID: u32 = 0x0000_0289;
     pub const NV0000_CTRL_CMD_GPU_WAIT_ATTACH_ID: u32 = 0x0000_0290;
 
+    // NV0073_CTRL_*
+    pub const NV0073_CTRL_CMD_SPECIFIC_HDMI_FRL_CAPACITY_COMPUTATION: u32 = 0x0073_02a8;
+
     // NV0080_CTRL_*
     pub const NV0080_CTRL_CMD_GPU_GET_NUM_SUBDEVICES: u32 = 0x0080_0280;
     pub const NV0080_CTRL_CMD_GPU_GET_VIRTUALIZATION_MODE: u32 = 0x0080_0289;
@@ -1399,6 +1402,9 @@ pub(super) fn dispatch_registered(
                 return NvStatus::INVALID_ARGUMENT;
             }
             NvStatus::OK
+        }
+        cmd::NV0073_CTRL_CMD_SPECIFIC_HDMI_FRL_CAPACITY_COMPUTATION => {
+            super::hdmi_frl::capacity(params)
         }
         cmd::NV0080_CTRL_CMD_GPU_GET_NUM_SUBDEVICES => {
             if params.len() < 4 {

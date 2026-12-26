@@ -33,11 +33,13 @@ mod virtualization_tests;
 /// This is distinct from the DDI registration interface number.
 pub const WDDM_VERSION: u32 = 0x2600;
 
+pub mod brand_caps;
 pub mod controls;
 pub mod cpu;
 pub mod engines;
 pub mod escape_table;
 pub mod gpu_info;
+pub mod hdmi_frl;
 pub mod kernel_graphics;
 pub mod l2_layout;
 pub mod set_gate;
