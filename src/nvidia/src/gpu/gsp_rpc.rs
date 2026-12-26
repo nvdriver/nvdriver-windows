@@ -2100,6 +2100,11 @@ mod tests {
         // 580.178.04 _nv019449rm -> _nv000019rm -> _nv019483rm. The 790e
         // LPC bridge takes precedence over a 14d8 host bridge (#260).
         let mut s = GspSystemInfo {
+            console_mem_size: 0x0000_0001_0040_0000,
+            oor_arch: 3,
+            upstream_l0s_unsupported: true,
+            upstream_l1_unsupported: true,
+            upstream_address_valid: true,
             fhb_bus_info: PciBusInfo {
                 device_id: 0x14d8,
                 vendor_id: 0x1022,
@@ -2107,7 +2112,7 @@ mod tests {
                 subvendor_id: 0x1043,
                 revision_id: 0x21,
             },
-            upstream_address_valid: true,
+            hypervisor_type: 4,
             host_page_size: 0x1000,
             ..GspSystemInfo::default()
         };
@@ -2121,15 +2126,21 @@ mod tests {
         });
         let mut buf = [0u8; GSP_SET_SYSTEM_INFO_BYTES];
         assert_eq!(s.encode(&mut buf).unwrap(), GSP_SET_SYSTEM_INFO_BYTES);
+        assert_eq!(rd_u32(&buf, 0x40), 0x0040_0000);
+        assert_eq!(rd_u32(&buf, 0x44), 0x0000_0001);
+        assert_eq!(buf[0x68], 3);
         assert_eq!(rd_u64(&buf, 0x70), 0x0020_0800_2081);
         assert_eq!(rd_u32(&buf, 0x78), 0x1042);
         assert_eq!(buf[0x7c], 0);
         assert_eq!(rd_u32(&buf, 0x80), 0x2003_000a);
+        assert_eq!(buf[0x84], 1);
+        assert_eq!(buf[0x85], 1);
         assert_eq!(buf[0x89], 1);
         assert_eq!(rd_u64(&buf, 0x8a), 0x1043_8809_1022_14d8);
         assert_eq!(buf[0x92], 0x21);
         assert_eq!(rd_u64(&buf, 0x94), 0x1043_87c0_1022_790e);
         assert_eq!(buf[0x9c], 0);
+        assert_eq!(rd_u32(&buf, 0x344), 4);
         assert_eq!(GspSystemInfo::decode(&buf).unwrap(), s);
     }
 
