@@ -494,7 +494,7 @@ unsafe fn restore(ctx: &mut WddmAdapterContext) -> StepResult {
         let mut bar0 = MappedBar0::registers(&raw const ctx.bar0_map);
         let gsp: &mut GspRuntimeSession = &mut *(&raw const ctx.gsp_session).read();
         restore_defaults(|control| match control {
-            Control::Clocks => restore_clocks(),
+            Control::Clocks => gsp.restore_clocks_default(&mut bar0),
             Control::Voltage => restore_voltage(),
             Control::PowerLimit => gsp.restore_power_default(&mut bar0),
             Control::Fan => restore_fan(),
@@ -506,12 +506,6 @@ unsafe fn restore(ctx: &mut WddmAdapterContext) -> StepResult {
         .fold(0u64, |acc, (i, &r)| acc | u64::from(r as u8) << (8 * i));
     klog::record(b"OcRestore", packed, u64::from(result_code(result)), 0, 0);
     result
-}
-
-/// STUB. This driver cannot move a clock offset, so there is none to restore. The restore
-/// belongs here once design step 5 adds the clock controls.
-fn restore_clocks() -> Restored {
-    Restored::NothingToRestore
 }
 
 /// STUB. This driver cannot move a voltage, so there is none to restore (design step 5).
