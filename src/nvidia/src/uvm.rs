@@ -6,19 +6,18 @@
 
 pub mod access_counter_packet;
 pub mod fault_packet;
+pub mod kepler_ce;
+pub mod kepler_host;
 pub mod lock_order;
+pub mod mmu_v1;
 pub mod mmu_v2;
 pub mod mmu_v3;
 pub mod pde0_split;
+pub mod perf_heuristics;
+pub mod pushbuffer;
 pub mod r620_poll;
 pub mod range_cursor;
-
-/// UVM `NV_STATUS` constants (`nvstatuscodes.h`).
-pub mod status {
-    use nv_win_abi::NvStatus;
-
-    pub const INVALID_ACCESS_TYPE: NvStatus = NvStatus(0x1d);
-}
+pub mod status;
 
 /// Core UVM VA-space protection flags shared by `mmu_v2` and `mmu_v3`.
 pub mod va_space {
