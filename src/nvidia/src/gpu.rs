@@ -4,6 +4,7 @@
 pub mod ada_tensor_unlock;
 pub mod chip_arch;
 pub mod clock;
+pub mod cuda_limit;
 pub mod display;
 pub mod fan_cooler;
 pub mod fault_notice;
