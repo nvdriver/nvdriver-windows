@@ -24,6 +24,214 @@ fn unchanged_member_can_require_a_switch() {
     assert_eq!(needs_switch(0, selected, &[member]), Ok(true));
 }
 
+fn member(eligible: bool, runtime: u64, usage: u64, debt: u64) -> Member {
+    Member {
+        eligible,
+        remaining: 0,
+        threshold: 1,
+        limit: 3,
+        selected_flag: false,
+        current_flag: false,
+        force_switch: false,
+        runtime,
+        usage,
+        debt,
+    }
+}
+
+fn selection(current: u32) -> Selection {
+    Selection {
+        current,
+        fixed: 0,
+        elapsed: 0,
+        charge: 0,
+        usage_limit: 100,
+        use_usage_scan: false,
+        use_fallback: false,
+        fallback_cursor: u32::MAX,
+    }
+}
+
+#[test]
+fn select_member_policies_fixed_default_and_round_robin() {
+    let mut members = [member(false, 0, 0, 0), member(true, 0, 0, 0)];
+    members[1].limit = 1;
+    members[1].selected_flag = true;
+    let mut fallback = member(true, 0, 0, 0);
+    let mut state = selection(0);
+    state.fixed = 7;
+
+    select_member(4, &mut state, &mut members, &mut fallback, |_| {}).unwrap();
+    assert_eq!(state.current, 7);
+
+    select_member(99, &mut state, &mut members, &mut fallback, |_| {}).unwrap();
+    assert_eq!(state.current, 0);
+
+    select_member(1, &mut state, &mut members, &mut fallback, |_| {}).unwrap();
+    assert_eq!(state.current, 1);
+    assert!(!members[1].selected_flag);
+}
+
+#[test]
+fn select_member_least_runtime_respects_policy_eligibility_and_quota() {
+    // Policy 2 skips ineligible slot 0, adds `elapsed` only to current slot 1 (10 + 25 = 35),
+    // and therefore selects slot 2 (runtime 20) and reloads its quota.
+    let mut members = [
+        member(false, 1, 0, 0),
+        member(true, 10, 0, 0),
+        member(true, 20, 0, 0),
+    ];
+    let mut fallback = member(true, 0, 0, 0);
+    let mut state = selection(1);
+    state.elapsed = 25;
+
+    select_member(2, &mut state, &mut members, &mut fallback, |_| {}).unwrap();
+    assert_eq!(state.current, 2);
+    assert_eq!(members[2].remaining, 2);
+    assert!(members[2].selected_flag);
+
+    // Policy 3 includes ineligible slot 0 (runtime 1) as the least-runtime candidate.
+    select_member(3, &mut state, &mut members, &mut fallback, |_| {}).unwrap();
+    assert_eq!(state.current, 0);
+    assert_eq!(members[0].remaining, 2);
+    assert!(members[0].selected_flag);
+
+    // Out-of-bounds `current` when no candidate is eligible returns INVALID_ARGUMENT.
+    let mut all_ineligible = [member(false, 0, 0, 0)];
+    let mut bad_state = selection(5);
+    assert_eq!(
+        select_member(
+            2,
+            &mut bad_state,
+            &mut all_ineligible,
+            &mut fallback,
+            |_| {}
+        ),
+        Err(NvStatus::INVALID_ARGUMENT)
+    );
+}
+
+#[test]
+fn select_member_usage_scan_normalizes_and_reports_diagnostics() {
+    // Both eligible members start >= usage_limit (100): scan records OverUsage and charges
+    // skip debit, then normalizes usages (subtracting min eligible usage, zeroing ineligible),
+    // and selects slot 1 on the post-normalization scan.
+    let mut members = [
+        member(false, 0, 500, 0),
+        member(true, 0, 120, 0),
+        member(true, 0, 150, 0),
+    ];
+    let mut fallback = member(true, 0, 0, 0);
+    let mut state = selection(0);
+    state.use_usage_scan = true;
+    state.usage_limit = 100;
+    state.charge = 10;
+
+    let mut events = Vec::new();
+    select_member(2, &mut state, &mut members, &mut fallback, |ev| {
+        events.push(ev)
+    })
+    .unwrap();
+    assert_eq!(state.current, 1);
+    assert_eq!(members[0].usage, 0);
+    assert_eq!(members[1].usage, 0);
+    assert_eq!(members[2].usage, 30);
+    assert_eq!(
+        events,
+        std::vec![
+            Diagnostic::OverUsage {
+                member: 1,
+                fallback_scan: false,
+            },
+            Diagnostic::OverUsage {
+                member: 2,
+                fallback_scan: false,
+            },
+            Diagnostic::NormalizeUsage,
+        ]
+    );
+
+    // When usage_limit is 0, even normalized 0 usage is >= limit, so NoCandidate fires.
+    let mut members = [member(true, 0, 0, 0)];
+    let mut state = selection(0);
+    state.use_usage_scan = true;
+    state.usage_limit = 0;
+    let mut events = Vec::new();
+    select_member(2, &mut state, &mut members, &mut fallback, |ev| {
+        events.push(ev)
+    })
+    .unwrap();
+    assert!(events.contains(&Diagnostic::NormalizeUsage));
+    assert!(events.contains(&Diagnostic::NoCandidate {
+        fallback_scan: false,
+    }));
+}
+
+#[test]
+fn select_member_fallback_scan_distributes_debt_and_selects_fallback() {
+    // 1. Pre-existing fallback debt >= 1_000_000 immediately selects the extra fallback slot.
+    let mut members = [member(true, 0, 0, 0), member(true, 0, 0, 0)];
+    let mut fallback = member(true, 0, 0, 1_000_000);
+    let mut state = selection(0);
+    state.use_fallback = true;
+    select_member(2, &mut state, &mut members, &mut fallback, |_| {}).unwrap();
+    assert_eq!(state.current, 2);
+
+    // 2. Skipping an ineligible member with a large charge overflows 0x50eaf7 distribution cap,
+    //    sending the remainder to `fallback.debt` and selecting the fallback slot mid-scan.
+    let mut members = [member(false, 0, 0, 8_000_000), member(true, 0, 0, 0)];
+    let mut fallback = member(true, 0, 0, 0);
+    let mut state = selection(0);
+    state.use_fallback = true;
+    state.charge = 100;
+    select_member(2, &mut state, &mut members, &mut fallback, |_| {}).unwrap();
+    // debt = 8_000_100; discounted = debt - (debt >> 3) = 7_000_088; distributed = 0x50eaf7 (5_303_031);
+    // fallback receives 7_000_088 - 5_303_031 = 1_697_057 >= 1_000_000 -> selects fallback (2).
+    assert_eq!(state.current, 2);
+    assert_eq!(state.fallback_cursor, 0);
+    assert_eq!(fallback.debt, 1_697_057);
+    let share = 0x50eaf7 / 2;
+    assert_eq!(members[0].debt, share);
+    assert_eq!(members[1].debt, share);
+
+    // 3. No eligible candidate under fallback scan selects fallback slot and emits NoCandidate.
+    let mut members = [member(false, 0, 0, 0)];
+    let mut fallback = member(true, 0, 0, 0);
+    let mut state = selection(0);
+    state.use_fallback = true;
+    let mut events = Vec::new();
+    select_member(2, &mut state, &mut members, &mut fallback, |ev| {
+        events.push(ev)
+    })
+    .unwrap();
+    assert_eq!(state.current, 1);
+    assert_eq!(
+        events,
+        std::vec![
+            Diagnostic::NormalizeUsage,
+            Diagnostic::NoCandidate {
+                fallback_scan: true,
+            },
+        ]
+    );
+}
+
+#[test]
+fn needs_switch_checks_index_change_force_switch_and_bounds() {
+    let mut members = [member(true, 0, 0, 0), member(true, 0, 0, 0)];
+    assert_eq!(needs_switch(0, 1, &members), Ok(true));
+    assert_eq!(needs_switch(0, 0, &members), Ok(false));
+    members[0].force_switch = true;
+    assert_eq!(needs_switch(0, 0, &members), Ok(true));
+    members[0].force_switch = false;
+    members[0].current_flag = true;
+    assert_eq!(needs_switch(0, 0, &members), Ok(true));
+    assert_eq!(
+        needs_switch(3, 3, &members),
+        Err(NvStatus::INVALID_ARGUMENT)
+    );
+}
+
 #[test]
 #[ignore = "requires the original FIFO channel rotation oracle"]
 fn compare_original_fifo_rotation() {
