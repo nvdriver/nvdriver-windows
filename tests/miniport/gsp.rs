@@ -3424,30 +3424,24 @@ fn hung_release(
             (1, 0)
         );
         let sent = (f.bar.read32(NV_PGSP_QUEUE_HEAD_0) - base) as usize;
-        // Before the first channel free (index 9): after it the stops of
-        // the next pass are no longer the same three.
-        assert!(sent > 0 && sent <= 9, "sent {sent}");
+        assert!(sent > 0 && sent < forced.len(), "sent {sent}");
         sent_matches(f, base, &forced[..sent]);
         assert!(hw.channels[0].in_use && hw.channels[0].stuck);
-        // The next pass resumes: the stops and the eviction again, then
-        // what was not yet freed.
-        let next = base + sent as u32;
-        let mut again = forced[..4.min(sent)].to_vec();
-        again.extend_from_slice(&forced[sent.max(4)..]);
-        if sent < 4 {
-            again = forced.clone();
+        // The next passes resume where the last one ended: what was
+        // answered (stops, eviction, frees) is not sent again, so passes
+        // this short still reach the end, one after the other.
+        let mut passes = 1;
+        while hw.stuck_channels() != 0 {
+            let before = f.bar.read32(NV_PGSP_QUEUE_HEAD_0);
+            let r =
+                unsafe { hw.recover_stuck_within(Some(s), &mut f.bar, u64::MAX, OUT_OF_TIME_US) };
+            passes += 1;
+            assert!(passes < 30 && f.bar.read32(NV_PGSP_QUEUE_HEAD_0) > before);
+            assert_eq!(r.0, 1);
         }
-        for (i, entry) in again.iter().enumerate() {
-            reply(f, next + i as u32, entry, 0);
-        }
-        crate::host::script_reply_tail(Some(next + again.len() as u32));
-        assert_eq!(
-            unsafe { hw.recover_stuck(Some(s), &mut f.bar, u64::MAX) },
-            (1, 1),
-            "after {sent} requests"
-        );
+        assert!(passes > 2, "passes {passes}");
         crate::host::script_reply_tail(None);
-        sent_matches(f, next, &again);
+        sent_matches(f, base, &forced);
         assert!(!hw.channels[0].in_use && hw.stuck_channels() == 0);
         return;
     }
@@ -3539,13 +3533,13 @@ fn hung_release(
         assert_eq!((ch.compute_handle, ch.chan_handle), (0, group + 1));
         // The late success arrives and is dropped by sequence. The free is
         // sent again and finds no object (0x57): the channel is gone, and
-        // the pass goes on to the other members and the group.
+        // the pass goes on to the other members and the group. The stops
+        // and the eviction were answered and are not sent again.
         reply(f, base + 9, &forced[9], 0);
         let next = base + 10;
-        let mut again = forced[..4].to_vec();
-        again.extend_from_slice(&forced[9..]);
+        let again = forced[9..].to_vec();
         for (i, entry) in again.iter().enumerate() {
-            reply(f, next + i as u32, entry, if i == 4 { 0x57 } else { 0 });
+            reply(f, next + i as u32, entry, if i == 0 { 0x57 } else { 0 });
         }
         crate::host::script_reply_tail(Some(next + again.len() as u32));
         assert_eq!(
@@ -3574,10 +3568,9 @@ fn hung_release(
         assert!(ch.in_use && ch.stuck && ch.userd_dma.is_some());
         assert_eq!((ch.compute_handle, ch.chan_handle), (0, group + 1));
         let next = base + sent as u32;
-        // The stops and the eviction are repeated; the five children that
-        // are gone are skipped.
-        let mut again = forced[..4].to_vec();
-        again.extend_from_slice(&forced[9..]);
+        // The stops and the eviction were answered and are not repeated;
+        // the five children that are gone are skipped.
+        let again = forced[9..].to_vec();
         for (i, entry) in again.iter().enumerate() {
             reply(f, next + i as u32, entry, 0);
         }

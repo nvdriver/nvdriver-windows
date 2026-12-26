@@ -177,6 +177,10 @@ impl Session<'_> {
     }
 }
 
+/// `HwChannel::forced_done`: the eviction was answered (bits 0.. are the
+/// stops of the member channels, the channel itself last).
+const FORCED_EVICTED: u64 = 1 << 63;
+
 /// How a release talks to the firmware.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Release {
@@ -544,14 +548,26 @@ impl HwChannel {
             *member = sibling.chan_handle;
         }
         members[super::GR0_SIBLING_COUNT] = parent;
+        // A quarantined channel keeps what the firmware has answered
+        // (`forced_done`): a bounded pass that ends between requests must
+        // not start at the first stop again, or a firmware that answers
+        // slowly never reaches the frees. Nothing restarts such a channel.
+        let keeps = forced && self.stuck;
         for (i, &member) in members.iter().enumerate() {
-            if member == 0
-                || self.holder_stopped
-                || session.control(member, CTRL_CHAN_STOP_CHANNEL, &mut [u8::from(forced)])
-            {
+            if member == 0 || self.holder_stopped || (keeps && self.forced_done >> i & 1 != 0) {
+                continue;
+            }
+            if session.control(member, CTRL_CHAN_STOP_CHANNEL, &mut [u8::from(forced)]) {
+                if keeps {
+                    self.forced_done |= 1 << i;
+                }
                 continue;
             }
             let last = i == super::GR0_SIBLING_COUNT;
+            if keeps && !session.silent {
+                // Answered and refused: not a gate, and not asked again.
+                self.forced_done |= 1 << i;
+            }
             if session.silent
                 || (!forced
                     && !nv_win_core::wddm_state::release_continues(
@@ -606,7 +622,7 @@ impl HwChannel {
             }
             self.gfxp_bound = false;
         }
-        if plan.evict && parent != 0 {
+        if plan.evict && parent != 0 && !(keeps && self.forced_done & FORCED_EVICTED != 0) {
             let mut eviction = [0u8; 20];
             eviction[..4].copy_from_slice(&ENGINE_GR0.to_le_bytes());
             eviction[4..8].copy_from_slice(&client.to_le_bytes());
@@ -633,6 +649,9 @@ impl HwChannel {
                     u64::from(status),
                     u64::from(forced),
                 );
+            }
+            if keeps {
+                self.forced_done |= FORCED_EVICTED;
             }
         }
         for child in [

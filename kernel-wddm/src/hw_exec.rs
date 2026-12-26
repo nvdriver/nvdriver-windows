@@ -900,6 +900,9 @@ pub struct HwChannel {
     release_begun: bool,
     /// The last release pass ended on a request without a reply.
     release_silent: bool,
+    /// What the firmware has answered for this quarantined channel: its
+    /// stops (one bit per member channel) and the eviction (bit 63).
+    forced_done: u64,
     /// The last release pass ended because its time was used up.
     release_expired: bool,
     /// While a pass over the quarantined channels runs: when it ends
@@ -4346,6 +4349,7 @@ impl HwExecManager {
             return;
         }
         ch.stuck = true;
+        ch.forced_done = 0;
         // A quarantined holder is not hung work the reset must release.
         ch.holder_stuck = false;
         ch.stuck_context = ch.context_handle;
