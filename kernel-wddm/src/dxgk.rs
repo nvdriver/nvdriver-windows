@@ -5477,6 +5477,34 @@ pub(crate) unsafe fn drain_pending_cuda_limit_disables_locked(ptr: *mut WddmAdap
     }
 }
 
+/// Drains queued `0x0080_2004` (`INTERNAL_PERF_CUDA_LIMIT_DISABLE`) obligations at `PASSIVE_LEVEL`
+/// without holding any lock on entry, retrying `Retryable` failures (such as `NV_ERR_BUSY_RETRY`)
+/// with a bounded 5 ms backoff while releasing `gsp_lock` between attempts (`#253`).
+///
+/// The caller must guarantee `ptr` remains pinned for the duration (e.g., `process_exit::DrainGuard`
+/// or `admin::AdapterUse`).
+#[inline(never)]
+pub(crate) unsafe fn drain_pending_cuda_limit_disables_with_retry(ptr: *mut WddmAdapterContext) {
+    const MAX_RETRIES: u32 = 8;
+    const RETRY_DELAY_100NS: i64 = -50_000; // 5 ms relative
+    for attempt in 0..=MAX_RETRIES {
+        {
+            let _gsp = GspLockGuard::acquire(unsafe { &*(&raw const (*ptr).gsp_lock) });
+            unsafe { drain_pending_cuda_limit_disables_locked(ptr) };
+        }
+        if !unsafe { (*ptr).cuda_limit_disable_pending.load(Ordering::Acquire) }
+            || attempt == MAX_RETRIES
+        {
+            break;
+        }
+        if crate::sync::SpinLock::current_irql() == crate::nt::PASSIVE_LEVEL {
+            unsafe { KeDelayExecutionThread(0, 0, &RETRY_DELAY_100NS) };
+        } else {
+            core::hint::spin_loop();
+        }
+    }
+}
+
 /// One read-side interval per pass. 140E00760 and 1418B2390
 /// serialize software withdrawal separately from a device release.
 /// Obtain the manager guard before loading any primary or sibling

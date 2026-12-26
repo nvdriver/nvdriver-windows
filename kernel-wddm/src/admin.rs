@@ -1369,9 +1369,9 @@ unsafe fn handle_admin_device_control(irp: *mut Irp) -> NtStatusRaw {
         // Field-scoped raw-pointer access avoids aliasing UB with concurrent
         // WDDM DDIs or other `\Device\NvAdmin` IOCTLs (issue #181).
         let identity = unsafe { (&raw const (*ctx_ptr).adapter.identity).read() };
-        let _gsp_guard =
-            crate::dxgk::GspLockGuard::acquire(unsafe { &*(&raw const (*ctx_ptr).gsp_lock) });
         let (r, needs_cuda_drain) = {
+            let _gsp_guard =
+                crate::dxgk::GspLockGuard::acquire(unsafe { &*(&raw const (*ctx_ptr).gsp_lock) });
             let _state_guard =
                 unsafe { (&*(&raw const (*ctx_ptr).state_lock)).lock_raise_to_dpc() };
             let gsp_ptr = unsafe { (&raw const (*ctx_ptr).gsp_session).read() };
@@ -1401,7 +1401,7 @@ unsafe fn handle_admin_device_control(irp: *mut Irp) -> NtStatusRaw {
             }
         };
         if needs_cuda_drain {
-            unsafe { crate::dxgk::drain_pending_cuda_limit_disables_locked(ctx_ptr) };
+            unsafe { crate::dxgk::drain_pending_cuda_limit_disables_with_retry(ctx_ptr) };
         }
         r
     } else {

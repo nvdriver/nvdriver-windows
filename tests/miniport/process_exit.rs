@@ -110,6 +110,7 @@ fn exit_synchronously_drains_cuda_limit_disable_on_exiting_thread() {
     use nv_win_abi::{NvStatus, Wire};
     use nv_win_core::gpu::cuda_limit::{
         CMD_INTERNAL_PERF_CUDA_LIMIT_DISABLE, CMD_INTERNAL_PERF_CUDA_LIMIT_SET_CONTROL,
+        NV_ERR_BUSY_RETRY,
     };
     use nv_win_core::gpu::gsp_rpc::{
         func, pack_message_620, unpack_message_620, RmControlHeader, RpcHeader, MSG_PAGE_BYTES,
@@ -118,13 +119,13 @@ fn exit_synchronously_drains_cuda_limit_disable_on_exiting_thread() {
     use nv_win_core::gpu::MmioAccess;
     use nv_win_core::rmapi::rm_class::NV01_DEVICE_0;
 
-    let push_reply = |gsp: &mut GspRuntimeSession, slot: u32, seq: u32, cmd: u32| {
+    let push_reply = |gsp: &mut GspRuntimeSession, slot: u32, seq: u32, cmd: u32, status: u32| {
         let mut body = [0u8; RM_CONTROL_HEADER_BYTES];
         RmControlHeader {
             client: 0xc1d0_0001,
             object: 0x0080_0001,
             cmd,
-            status: 0,
+            status,
             params_size: 0,
             flags: 0,
             metadata: [0, 0],
@@ -159,9 +160,17 @@ fn exit_synchronously_drains_cuda_limit_disable_on_exiting_thread() {
         gsp.ready = true;
         gsp.static_info.internal_client = 0xc1d0_0001;
         gsp.static_info.internal_device = 0x0080_0001;
-        push_reply(gsp, 0, 0, CMD_INTERNAL_PERF_CUDA_LIMIT_SET_CONTROL);
-        push_reply(gsp, 1, 1, CMD_INTERNAL_PERF_CUDA_LIMIT_DISABLE);
-        ctx.bar0_map.write32(NV_PGSP_QUEUE_TAIL_0, 2);
+        push_reply(gsp, 0, 0, CMD_INTERNAL_PERF_CUDA_LIMIT_SET_CONTROL, 0);
+        // First disable attempt returns NV_ERR_BUSY_RETRY; retry attempt succeeds.
+        push_reply(
+            gsp,
+            1,
+            1,
+            CMD_INTERNAL_PERF_CUDA_LIMIT_DISABLE,
+            NV_ERR_BUSY_RETRY.0,
+        );
+        push_reply(gsp, 2, 2, CMD_INTERNAL_PERF_CUDA_LIMIT_DISABLE, 0);
+        ctx.bar0_map.write32(NV_PGSP_QUEUE_TAIL_0, 3);
 
         // Allocate client + NV01_DEVICE_0 under CUDA_PID and enable the P2 limit.
         let mut h_client = 0u32;
@@ -219,14 +228,16 @@ fn exit_synchronously_drains_cuda_limit_disable_on_exiting_thread() {
         assert!(!ctx.rm_server.has_pending_cuda_limit_disables());
         assert!(!ctx.rm_server.has_active_cuda_limit());
         assert!(!ctx.cuda_limit_disable_pending.load(Ordering::Acquire));
-        assert_eq!(gsp.rpc_seq, 2);
+        assert_eq!(gsp.rpc_seq, 3);
 
         let mem = unsafe { gsp.shm_dma.as_ref().unwrap().as_bytes() };
-        let off1 = gsp.queues.cmdq_entry(1) as usize;
-        let (_, _, body1) = unpack_message_620(&mem[off1..off1 + MSG_PAGE_BYTES], false).unwrap();
-        let (hdr1, params1) = RmControlHeader::decode(body1).unwrap();
-        assert_eq!(hdr1.cmd, CMD_INTERNAL_PERF_CUDA_LIMIT_DISABLE);
-        assert!(params1.is_empty());
+        for slot in [1usize, 2usize] {
+            let off = gsp.queues.cmdq_entry(slot as u32) as usize;
+            let (_, _, body) = unpack_message_620(&mem[off..off + MSG_PAGE_BYTES], false).unwrap();
+            let (hdr, params) = RmControlHeader::decode(body).unwrap();
+            assert_eq!(hdr.cmd, CMD_INTERNAL_PERF_CUDA_LIMIT_DISABLE);
+            assert!(params.is_empty());
+        }
 
         remove_adapter(p);
         unsafe {

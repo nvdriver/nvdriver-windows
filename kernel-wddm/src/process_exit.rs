@@ -173,11 +173,10 @@ pub(crate) unsafe extern "system" fn on_process_notify(
         if let Some(guard) = drain_guard {
             // SAFETY: Both `ADAPTERS_LOCK` and `state_lock` are dropped (PASSIVE_LEVEL), and
             // `guard` keeps `DRAIN_USERS > 0` so `remove_adapter` waits before `StopDevice` tears
-            // down `gsp_session` or BAR0. Running the RPC on the exiting process's thread avoids
-            // touching the GPU completion poller or starving cleanup under continuous graphics.
+            // down `gsp_session` or BAR0. Running bounded retries on the exiting process's thread
+            // avoids touching the GPU completion poller or starving cleanup under busy graphics.
             unsafe {
-                let _gsp = crate::dxgk::GspLockGuard::acquire(&*(&raw const (*guard.0).gsp_lock));
-                crate::dxgk::drain_pending_cuda_limit_disables_locked(guard.0);
+                crate::dxgk::drain_pending_cuda_limit_disables_with_retry(guard.0);
             }
         }
     }
