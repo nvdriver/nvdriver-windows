@@ -1347,6 +1347,78 @@ impl GspSystemInfo {
             host_page_size: rd_u64(bytes, 0x398),
         })
     }
+
+    /// Computes and stores `console_mem_size` (`+0x40`) for the R580 `GSP_SET_SYSTEM_INFO` path
+    /// (ports `nvdriver/nvdriver` `5a51f93a`, issue `#238`):
+    ///
+    /// - Returns `0` when the display engine is fused off (`display_fused_off`) or the GPU is
+    ///   virtual (`is_virtual`, per [`is_virtual_device`]).
+    /// - Otherwise applies [`reserved_console_size_r580`], which omits the 256 KiB legacy VGA
+    ///   text reservation under passthrough (`passthru == true`) while keeping any firmware
+    ///   framebuffer console size (`fb_console > 0`) rounded up to 64 KiB.
+    pub fn set_r580_console_mem_size(
+        &mut self,
+        display_fused_off: bool,
+        is_virtual: bool,
+        fb_console: u64,
+        primary_vga: bool,
+        passthru: bool,
+    ) {
+        self.console_mem_size = if display_fused_off || is_virtual {
+            0
+        } else {
+            reserved_console_size_r580(fb_console, primary_vga, passthru)
+        };
+    }
+}
+
+/// Legacy VGA text console case of `RmSetConsolePreservationParams`: the boot VGA device without
+/// a firmware framebuffer console (`fb_console == 0`), whose VGA text memory sits at VRAM offset 0.
+pub const fn legacy_vga_console(fb_console: u64, primary_vga: bool) -> bool {
+    fb_console == 0 && primary_vga
+}
+
+/// `RmSetConsolePreservationParams`: `Ram.ReservedConsoleDispMemSize` sent to GSP-RM as
+/// `consoleMemSize` / `NVGMC_SI_CONSOLE_MEM_SIZE`.
+///
+/// `fb_console` is the size in bytes of a firmware framebuffer console mapped on this GPU (`0`
+/// when none). Without one, the boot VGA device (`primary_vga`) reserves 256 KiB (`0x4_0000`)
+/// for VGA text modes. Rounded up to 64 KiB (`NV_ALIGN_UP(size, 0x10000)`).
+pub const fn reserved_console_size(fb_console: u64, primary_vga: bool) -> u64 {
+    let size = if legacy_vga_console(fb_console, primary_vga) {
+        0x4_0000
+    } else {
+        fb_console
+    };
+    size.div_ceil(0x1_0000).saturating_mul(0x1_0000)
+}
+
+/// [`reserved_console_size`] as R580 CPU-RM computes it for `GspSystemInfo.consoleMemSize`
+/// (ports `nvdriver/nvdriver` `5a51f93a`, issue `#238`):
+///
+/// `RmDeterminePrimaryDevice` clears `primary_vga` under passthrough (`IS_PASSTHRU`), so a
+/// passed-through GPU receives no 256 KiB VGA text reservation while a firmware console mapped
+/// on the GPU (`fb_console > 0`) keeps its 64 KiB-aligned size.
+pub const fn reserved_console_size_r580(fb_console: u64, primary_vga: bool, passthru: bool) -> u64 {
+    reserved_console_size(fb_console, primary_vga && !passthru)
+}
+
+/// Returns `true` when the GPU is virtual (`GPU+0xe00`), matching `_nv031364rm` from
+/// `PMC_BOOT_1` (BAR0 `0x0000_0004`) bits `17:16`:
+///
+/// - `2` -> SR-IOV virtual function (`true`, does not invoke `read_8f020`)
+/// - `1` -> reads BAR0 `0x0008_f020` via `read_8f020` and checks `((val >> 12) & 3).wrapping_sub(1) > 2`
+///   (i.e. bits `13:12 == 0` -> `true`, `1..=3` -> `false`)
+/// - `0` or `3` -> physical GPU (`false`, does not invoke `read_8f020`)
+pub fn is_virtual_device<E>(
+    boot1: u32,
+    read_8f020: impl FnOnce() -> Result<u32, E>,
+) -> Result<bool, E> {
+    Ok(match (boot1 >> 16) & 3 {
+        2 => true,
+        1 => ((read_8f020()? >> 12) & 3).wrapping_sub(1) > 2,
+        _ => false,
+    })
 }
 
 /// Core `GspStaticConfigInfo` subset returned by `GET_GSP_STATIC_INFO` (`0x41`).
@@ -2175,5 +2247,68 @@ mod tests {
         s.set_pcie_chipset(false, false, 0, |_, _| unreachable!());
         assert_eq!(s.cl_pdb_properties, 1);
         assert_eq!(s.chipset, 0);
+    }
+
+    #[test]
+    fn r580_console_reservation_and_virtual_device_match_stock_rules() {
+        assert!(legacy_vga_console(0, true));
+        assert!(!legacy_vga_console(0, false));
+        assert!(!legacy_vga_console(0x30_0000, true));
+
+        // 64 KiB alignment and bare-metal vs passthrough behavior.
+        assert_eq!(reserved_console_size(0, false), 0);
+        assert_eq!(reserved_console_size(0, true), 0x4_0000);
+        assert_eq!(reserved_console_size(1, false), 0x1_0000);
+        assert_eq!(reserved_console_size(0x30_0001, true), 0x31_0000);
+
+        assert_eq!(reserved_console_size_r580(0, true, false), 0x4_0000);
+        assert_eq!(reserved_console_size_r580(0, false, false), 0);
+        assert_eq!(
+            reserved_console_size_r580(0x30_0000, true, false),
+            0x30_0000
+        );
+        // Under passthrough: no VGA text reservation, firmware console keeps its size.
+        assert_eq!(reserved_console_size_r580(0, true, true), 0);
+        assert_eq!(reserved_console_size_r580(0x30_0000, true, true), 0x30_0000);
+
+        // PMC_BOOT_1 virtual-device decoding (_nv031364rm).
+        assert_eq!(
+            is_virtual_device::<()>(0 << 16, || unreachable!()),
+            Ok(false)
+        );
+        assert_eq!(
+            is_virtual_device::<()>(3 << 16, || unreachable!()),
+            Ok(false)
+        );
+        assert_eq!(
+            is_virtual_device::<()>(2 << 16, || unreachable!()),
+            Ok(true)
+        );
+        assert_eq!(is_virtual_device::<()>(1 << 16, || Ok(0 << 12)), Ok(true));
+        for bits in 1u32..=3 {
+            assert_eq!(
+                is_virtual_device::<()>(1 << 16, || Ok(bits << 12)),
+                Ok(false)
+            );
+        }
+        assert_eq!(is_virtual_device(1 << 16, || Err(0x40u32)), Err(0x40));
+
+        // GspSystemInfo::set_r580_console_mem_size encodes +0x40 cleanly.
+        let mut s = GspSystemInfo::default();
+        s.set_r580_console_mem_size(false, false, 0, true, false);
+        assert_eq!(s.console_mem_size, 0x4_0000);
+        let mut wire = [0u8; GSP_SET_SYSTEM_INFO_BYTES];
+        s.encode(&mut wire).unwrap();
+        assert_eq!(rd_u64(&wire, 0x40), 0x4_0000);
+
+        // Passthrough clears VGA text reservation; virtual GPU or fused-off display clears all.
+        s.set_r580_console_mem_size(false, false, 0, true, true);
+        assert_eq!(s.console_mem_size, 0);
+        s.set_r580_console_mem_size(false, false, 0x30_0000, true, true);
+        assert_eq!(s.console_mem_size, 0x30_0000);
+        s.set_r580_console_mem_size(true, false, 0x30_0000, true, false);
+        assert_eq!(s.console_mem_size, 0);
+        s.set_r580_console_mem_size(false, true, 0x30_0000, true, false);
+        assert_eq!(s.console_mem_size, 0);
     }
 }
