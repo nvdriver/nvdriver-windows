@@ -15,7 +15,7 @@
 use crate::dxgk::WddmAdapterContext;
 use crate::nt::{Handle, PsGetCurrentProcessId, PsSetCreateProcessNotifyRoutineEx, Pvoid};
 use crate::sync::SpinLock;
-use core::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, Ordering};
 use nv_win_abi::NtStatus;
 
 /// Adapters beyond this count work as usual, but their clients outlive the process.
@@ -26,6 +26,19 @@ static REGISTERED: AtomicBool = AtomicBool::new(false);
 static ADAPTERS_LOCK: SpinLock = SpinLock::uninit();
 static ADAPTERS: [AtomicPtr<WddmAdapterContext>; MAX_ADAPTERS] =
     [const { AtomicPtr::new(core::ptr::null_mut()) }; MAX_ADAPTERS];
+/// Count of `on_process_notify` threads currently draining queued CUDA Force-P2 disables on a
+/// live adapter at `PASSIVE_LEVEL` after releasing `ADAPTERS_LOCK`. Incremented while holding
+/// `ADAPTERS_LOCK` so `remove_adapter` always observes it and waits before `StopDevice` tears
+/// down `gsp_session` or unmaps BAR0.
+static DRAIN_USERS: AtomicU32 = AtomicU32::new(0);
+
+struct DrainGuard(*mut WddmAdapterContext);
+
+impl Drop for DrainGuard {
+    fn drop(&mut self) {
+        DRAIN_USERS.fetch_sub(1, Ordering::SeqCst);
+    }
+}
 
 /// Process ID of the calling thread, the owner of the clients it creates.
 pub fn current_process() -> u64 {
@@ -72,36 +85,66 @@ pub fn add_adapter(ctx: *mut WddmAdapterContext) {
     }
 }
 
-/// Hides an adapter from the callback. On return the callback no longer uses it.
+/// Hides an adapter from the callback and waits for any in-flight `PASSIVE_LEVEL` CUDA-limit
+/// teardown drain to finish. On return the callback no longer uses `ctx`.
 pub fn remove_adapter(ctx: *mut WddmAdapterContext) {
     // SAFETY: called at PASSIVE_LEVEL without any other lock.
-    let _guard = unsafe { ADAPTERS_LOCK.lock_raise_to_dpc() };
-    for slot in &ADAPTERS {
-        if slot.load(Ordering::Relaxed) == ctx {
-            slot.store(core::ptr::null_mut(), Ordering::Relaxed);
+    {
+        let _guard = unsafe { ADAPTERS_LOCK.lock_raise_to_dpc() };
+        for slot in &ADAPTERS {
+            if slot.load(Ordering::Relaxed) == ctx {
+                slot.store(core::ptr::null_mut(), Ordering::Relaxed);
+            }
         }
+    }
+    // Wait until any `on_process_notify` thread that pinned the adapter under `ADAPTERS_LOCK`
+    // has finished its `0x0080_2004` drain before `StopDevice` stops GSP or unmaps BAR0.
+    let interval: i64 = -10_000;
+    while DRAIN_USERS.load(Ordering::SeqCst) != 0 {
+        if crate::sync::SpinLock::current_irql() != crate::nt::PASSIVE_LEVEL {
+            core::hint::spin_loop();
+            continue;
+        }
+        unsafe { crate::nt::KeDelayExecutionThread(0, 0, &interval) };
     }
 }
 
 /// Frees one client of `pid` on the adapter in `slot`. The locks are dropped between clients so
 /// that a process with many of them does not keep the processor at `DISPATCH_LEVEL`.
-fn release_adapter_client(slot: &AtomicPtr<WddmAdapterContext>, pid: u64) -> bool {
+///
+/// When `pin_for_drain` is `true` and freeing this client queued a pending `0x0080_2004` CUDA
+/// Force-P2 disable, increments `DRAIN_USERS` while still holding `ADAPTERS_LOCK` and returns
+/// a [`DrainGuard`] so the caller can run the GSP-RM RPC at `PASSIVE_LEVEL` after releasing both
+/// spinlocks.
+fn release_adapter_client(
+    slot: &AtomicPtr<WddmAdapterContext>,
+    pid: u64,
+    pin_for_drain: bool,
+) -> (bool, Option<DrainGuard>) {
     // SAFETY: an adapter leaves its slot under ADAPTERS_LOCK before it is stopped or freed, so it
     // stays valid here. Its state_lock serializes the server with the escape paths.
     unsafe {
         let _adapters = ADAPTERS_LOCK.lock_raise_to_dpc();
         let ctx = slot.load(Ordering::Relaxed);
         if ctx.is_null() {
-            return false;
+            return (false, None);
         }
         let _state = (*ctx).state_lock.lock_at_dpc();
         let released = (*ctx).rm_server.release_process_client(pid);
-        if (*ctx).rm_server.has_pending_cuda_limit_disables() {
+        let guard = if (*ctx).rm_server.has_pending_cuda_limit_disables() {
             (*ctx)
                 .cuda_limit_disable_pending
                 .store(true, Ordering::Release);
-        }
-        released
+            if pin_for_drain {
+                DRAIN_USERS.fetch_add(1, Ordering::SeqCst);
+                Some(DrainGuard(ctx))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        (released, guard)
     }
 }
 
@@ -117,7 +160,26 @@ pub(crate) unsafe extern "system" fn on_process_notify(
     }
     let pid = pid as usize as u64;
     for slot in &ADAPTERS {
-        while release_adapter_client(slot, pid) {}
+        let mut drain_guard: Option<DrainGuard> = None;
+        loop {
+            let (released, guard) = release_adapter_client(slot, pid, drain_guard.is_none());
+            if drain_guard.is_none() {
+                drain_guard = guard;
+            }
+            if !released {
+                break;
+            }
+        }
+        if let Some(guard) = drain_guard {
+            // SAFETY: Both `ADAPTERS_LOCK` and `state_lock` are dropped (PASSIVE_LEVEL), and
+            // `guard` keeps `DRAIN_USERS > 0` so `remove_adapter` waits before `StopDevice` tears
+            // down `gsp_session` or BAR0. Running the RPC on the exiting process's thread avoids
+            // touching the GPU completion poller or starving cleanup under continuous graphics.
+            unsafe {
+                let _gsp = crate::dxgk::GspLockGuard::acquire(&*(&raw const (*guard.0).gsp_lock));
+                crate::dxgk::drain_pending_cuda_limit_disables_locked(guard.0);
+            }
+        }
     }
     while crate::admin::release_process_client(pid) {}
 }

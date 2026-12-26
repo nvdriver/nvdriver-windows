@@ -97,3 +97,142 @@ fn registration_is_idempotent() {
         unregister();
     }
 }
+
+#[test]
+fn exit_synchronously_drains_cuda_limit_disable_on_exiting_thread() {
+    use crate::dma::{DmaAllocation, DEFAULT_DMA_MAX_PHYS};
+    use crate::gsp_session::GspRuntimeSession;
+    use crate::pci::MappedBar0;
+    use nv_win_abi::wddm::{
+        esc_id, NvlEscapeHeader, PciResourceBar, RmAlloc21, NVL_ESC_CLIENT_SIGNATURE,
+        NVL_ESC_HEADER_BYTES, NVL_ESC_SIGNATURE, NVL_ESC_VERSION_1_2,
+    };
+    use nv_win_abi::{NvStatus, Wire};
+    use nv_win_core::gpu::cuda_limit::{
+        CMD_INTERNAL_PERF_CUDA_LIMIT_DISABLE, CMD_INTERNAL_PERF_CUDA_LIMIT_SET_CONTROL,
+    };
+    use nv_win_core::gpu::gsp_rpc::{
+        func, pack_message_620, unpack_message_620, RmControlHeader, RpcHeader, MSG_PAGE_BYTES,
+        NVDM_TYPE_RM_RPC, NV_PGSP_QUEUE_TAIL_0, RM_CONTROL_HEADER_BYTES,
+    };
+    use nv_win_core::gpu::MmioAccess;
+    use nv_win_core::rmapi::rm_class::NV01_DEVICE_0;
+
+    let push_reply = |gsp: &mut GspRuntimeSession, slot: u32, seq: u32, cmd: u32| {
+        let mut body = [0u8; RM_CONTROL_HEADER_BYTES];
+        RmControlHeader {
+            client: 0xc1d0_0001,
+            object: 0x0080_0001,
+            cmd,
+            status: 0,
+            params_size: 0,
+            flags: 0,
+            metadata: [0, 0],
+        }
+        .encode(&[], &mut body)
+        .unwrap();
+        let mut rpc = RpcHeader::request(func::GSP_RM_CONTROL, body.len() as u32, seq, 0);
+        rpc.rpc_result = 0;
+        let mut page = [0u8; MSG_PAGE_BYTES];
+        pack_message_620(&mut page, NVDM_TYPE_RM_RPC, &rpc, &body, false, None).unwrap();
+        let off = gsp.queues.msgq_entry(slot) as usize;
+        let mem = unsafe { gsp.shm_dma.as_mut().unwrap().as_bytes_mut() };
+        mem[off..off + MSG_PAGE_BYTES].copy_from_slice(&page);
+    };
+
+    WddmAdapterContext::with_test_adapter(|ctx| {
+        const CUDA_PID: u64 = 0x3_0000_0042;
+        ctx.bar0_map = unsafe {
+            MappedBar0::map(PciResourceBar {
+                bar_index: 0,
+                flags: 0,
+                physical_address: 0x1000,
+                size: 0x112000,
+            })
+        }
+        .unwrap();
+        ctx.gsp_session = unsafe { GspRuntimeSession::alloc_uninit() };
+        let gsp = unsafe { &mut *ctx.gsp_session };
+        gsp.shm_dma = unsafe {
+            DmaAllocation::alloc_coherent(gsp.queues.total_bytes() as usize, DEFAULT_DMA_MAX_PHYS)
+        };
+        gsp.ready = true;
+        gsp.static_info.internal_client = 0xc1d0_0001;
+        gsp.static_info.internal_device = 0x0080_0001;
+        push_reply(gsp, 0, 0, CMD_INTERNAL_PERF_CUDA_LIMIT_SET_CONTROL);
+        push_reply(gsp, 1, 1, CMD_INTERNAL_PERF_CUDA_LIMIT_DISABLE);
+        ctx.bar0_map.write32(NV_PGSP_QUEUE_TAIL_0, 2);
+
+        // Allocate client + NV01_DEVICE_0 under CUDA_PID and enable the P2 limit.
+        let mut h_client = 0u32;
+        ctx.rm_server.with_caller_priv(CUDA_PID, false, |srv| {
+            let mut pkt = root_request();
+            srv.dispatch_nvl_escape(None, &mut pkt).unwrap();
+            let r = RmAlloc21::decode(&pkt[NVL_ESC_HEADER_BYTES..]).unwrap();
+            assert_eq!(r.status, NvStatus::OK.0);
+            h_client = r.h_new;
+
+            let mut dev_pkt = [0u8; NVL_ESC_HEADER_BYTES + RmAlloc21::SIZE];
+            NvlEscapeHeader {
+                signature: NVL_ESC_SIGNATURE,
+                version: NVL_ESC_VERSION_1_2,
+                size: dev_pkt.len() as u32,
+                client_signature: NVL_ESC_CLIENT_SIGNATURE,
+                escape_id: esc_id::RM_ALLOC_NVOS21,
+                reserved0: [0; 3],
+                context_id: 0,
+                reserved1: [0; 3],
+            }
+            .encode(&mut dev_pkt[..NVL_ESC_HEADER_BYTES])
+            .unwrap();
+            RmAlloc21 {
+                h_root: h_client,
+                h_parent: h_client,
+                h_new: 0x0080_0042,
+                class: NV01_DEVICE_0,
+                params: 0,
+                status: 0,
+                _pad: 0,
+            }
+            .encode(&mut dev_pkt[NVL_ESC_HEADER_BYTES..])
+            .unwrap();
+            srv.dispatch_nvl_escape(None, &mut dev_pkt).unwrap();
+            let d = RmAlloc21::decode(&dev_pkt[NVL_ESC_HEADER_BYTES..]).unwrap();
+            assert_eq!(d.status, NvStatus::OK.0);
+        });
+        assert_eq!(
+            gsp.set_cuda_limit_for_caller(
+                &mut ctx.bar0_map,
+                &mut ctx.rm_server,
+                h_client,
+                0x0080_0042,
+                &[1],
+            ),
+            Ok(NvStatus::OK)
+        );
+        assert_eq!(gsp.rpc_seq, 1);
+
+        let p = from_mut(ctx);
+        add_adapter(p);
+        notify(CUDA_PID, null_mut());
+        assert_eq!(DRAIN_USERS.load(Ordering::SeqCst), 0);
+        assert!(!ctx.rm_server.has_pending_cuda_limit_disables());
+        assert!(!ctx.rm_server.has_active_cuda_limit());
+        assert!(!ctx.cuda_limit_disable_pending.load(Ordering::Acquire));
+        assert_eq!(gsp.rpc_seq, 2);
+
+        let mem = unsafe { gsp.shm_dma.as_ref().unwrap().as_bytes() };
+        let off1 = gsp.queues.cmdq_entry(1) as usize;
+        let (_, _, body1) = unpack_message_620(&mem[off1..off1 + MSG_PAGE_BYTES], false).unwrap();
+        let (hdr1, params1) = RmControlHeader::decode(body1).unwrap();
+        assert_eq!(hdr1.cmd, CMD_INTERNAL_PERF_CUDA_LIMIT_DISABLE);
+        assert!(params1.is_empty());
+
+        remove_adapter(p);
+        unsafe {
+            GspRuntimeSession::destroy(ctx.gsp_session);
+            ctx.gsp_session = null_mut();
+            ctx.bar0_map.unmap();
+        }
+    });
+}

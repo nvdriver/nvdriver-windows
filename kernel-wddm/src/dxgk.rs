@@ -5312,9 +5312,6 @@ unsafe extern "system" fn hw_completion_poller(start_ctx: Pvoid) {
         any_pending |= unsafe { service_deferred_submissions_ex(ctx, run_retire) };
         unsafe { watchdog.poll(ctx, cur_us) };
         unsafe { stuck_retry_tick(ctx, cur_us) };
-        if !any_pending && ctx.cuda_limit_disable_pending.load(Ordering::Acquire) {
-            unsafe { drain_pending_cuda_limit_disables(ptr) };
-        }
         // Low-latency bounded spin (up to 50 us) when work is in flight or recently active
         // (20 ms burst window) so D3D12 multi-pass frames never hit 15.6 ms timer-tick stalls;
         // yield cleanly via KeDelayExecutionThread when genuinely idle.
@@ -5478,16 +5475,6 @@ pub(crate) unsafe fn drain_pending_cuda_limit_disables_locked(ptr: *mut WddmAdap
             break;
         }
     }
-}
-
-/// Non-blocking wrapper for the idle completion poller: skips if `gsp_lock` is currently contended
-/// so it never stalls concurrent escapes or submissions.
-#[inline(never)]
-unsafe fn drain_pending_cuda_limit_disables(ptr: *mut WddmAdapterContext) {
-    let Some(_owner) = GspLockGuard::try_acquire(unsafe { &*(&raw const (*ptr).gsp_lock) }) else {
-        return;
-    };
-    unsafe { drain_pending_cuda_limit_disables_locked(ptr) };
 }
 
 /// One read-side interval per pass. 140E00760 and 1418B2390
