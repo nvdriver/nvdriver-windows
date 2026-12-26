@@ -12,18 +12,30 @@ pub mod fault_ring;
 pub mod flush;
 pub mod gr_fault;
 pub mod host_aperture;
+pub mod kepler_page_table;
+pub mod kepler_pte;
 pub mod nbsi_prefix;
 pub mod pramin;
 pub mod process;
 pub mod progress;
 pub mod ramin;
 pub mod root;
+pub mod root_migration;
+pub mod system_os;
 pub mod update;
+pub mod v2_map;
 pub mod wddm;
 pub mod window;
 
 use crate::gpu::chip_arch::ArchFamily;
 use crate::gpu::MmioAccess;
+
+pub(crate) fn copy_slice<T: Copy>(dst: &mut [T], src: &[T]) {
+    assert_eq!(dst.len(), src.len());
+    for (slot, &value) in dst.iter_mut().zip(src) {
+        *slot = value;
+    }
+}
 
 /// BAR0 PRI MMU TLB invalidation registers (`NV_PFB_PRI_MMU_INVALIDATE_PDB` / `_INVALIDATE`).
 pub const NV_PFB_PRI_MMU_INVALIDATE_PDB: u32 = 0x0010_0cb8;
