@@ -15,4 +15,5 @@ pub mod scheduler;
 pub mod segments;
 pub mod settings;
 pub mod surface;
+pub mod uvm;
 pub mod wddm_state;
