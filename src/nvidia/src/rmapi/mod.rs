@@ -6,6 +6,7 @@ mod allocation;
 #[cfg(test)]
 mod allocation_tests;
 mod capabilities;
+pub mod caps_v1;
 pub mod channel;
 mod classes;
 mod dma;
