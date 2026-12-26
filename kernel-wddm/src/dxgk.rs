@@ -3788,6 +3788,12 @@ unsafe extern "system" fn dxgk_ddi_reset_engine(
     if payload.intervention || out.channel != 0 {
         return NtStatus::UNSUCCESSFUL.raw();
     }
+    // Only after a reset that succeeded; a failed one escalates to the
+    // adapter reset. `state_lock` is still held.
+    if hwq::tracking() {
+        let lost = hwq::engine_lost(&mut ctx.wddm_state.hwq, node);
+        klog::record(b"HwQRst", u64::from(node), lost as u64, 0, 0);
+    }
     NtStatus::SUCCESS.raw()
 }
 
@@ -9607,6 +9613,10 @@ unsafe fn reset_from_timeout(miniport_device_context: Pvoid) -> NtStatusRaw {
         lane.submitted
             .store(records.cursors().issued_fence, Ordering::Release);
         lane.preemption.reset_engine();
+    }
+    if hwq::tracking() {
+        let lost = ctx.wddm_state.hwq.adapter_reset();
+        klog::record(b"HwQRst", u64::from(u32::MAX), lost as u64, 0, 0);
     }
     NtStatus::from_nv_status(ctx.wddm_state.reset_from_timeout()).raw()
 }

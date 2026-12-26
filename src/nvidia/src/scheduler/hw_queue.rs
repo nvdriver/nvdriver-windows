@@ -325,6 +325,22 @@ impl Table {
         n
     }
 
+    /// The adapter was reset: no live queue has work in flight any more.
+    /// Nothing is reported, the queues are about to be destroyed. A held
+    /// queue lost its work when it was held and stays held. Returns how many
+    /// queues lost work.
+    pub fn adapter_reset(&mut self) -> usize {
+        let mut lost = 0;
+        for q in &mut self.queues {
+            if q.state == State::Live && q.in_flight != 0 {
+                q.completed = q.submitted;
+                q.in_flight = 0;
+                lost += 1;
+            }
+        }
+        lost
+    }
+
     /// The channel behind `binding` could not be released after a hang.
     /// The queue takes no more work and keeps its entry.
     pub fn hold(&mut self, binding: u32) -> bool {
@@ -604,6 +620,26 @@ mod tests {
         assert_eq!(t.engine_reset(3, &mut one), 1);
         assert_eq!((one[0].handle, one[0].value), (b, 7));
         assert_eq!(t.engine_reset(3, &mut one), 0);
+    }
+
+    #[test]
+    fn adapter_reset_takes_the_work_of_every_live_queue() {
+        let mut t = Table::new();
+        let a = t.create(1, 0).unwrap();
+        let b = t.create(1, 3).unwrap();
+        let held = t.create(2, 0).unwrap();
+        for (i, q) in [a, b, held].into_iter().enumerate() {
+            t.bind(q, i as u32 + 1);
+            t.accept(q, 5).unwrap();
+        }
+        t.hold(3);
+        assert_eq!(t.adapter_reset(), 2);
+        assert_eq!((t.in_flight(a), t.in_flight(b)), (0, 0));
+        assert_eq!(t.state(held), State::Held);
+        // A value from before the reset is not progress afterwards.
+        assert!(t.finished(a, 5).is_none());
+        assert_eq!(t.accept(a, 6), Ok(1));
+        assert_eq!(t.adapter_reset(), 1);
     }
 
     #[test]

@@ -4,6 +4,13 @@ Running engineering log for `nvdriver-windows` (latest status at the top). Updat
 
 ---
 
+## 2026-12-26 · Hardware queues: engine and timeout reset drop the work in flight (host work only)
+
+Issue #153, stacked on `feat/hwq-notify-gate`. Nothing here has run on a card or in the VM.
+
+- A successful `DxgkDdiResetEngine` clears the in-flight submissions of that node's queues in `hw_queue::Table`, `DxgkDdiResetFromTimeout` those of all queues (`Table::adapter_reset`). klog `HwQRst` (node or FFFFFFFFh, queues).
+- BOUNDARY: no progress fence is written and no lost value is reported to Dxgkrnl; what stock does is not read. No queue is bound today, so nothing is ever in flight.
+
 ## 2026-12-26 · Hardware queues: the 0Bh notification is tied to the advertised node (host work only)
 
 Issue #153, stacked on `perf/hwqueue-ddis`. Nothing here has run on a card or in the VM.
