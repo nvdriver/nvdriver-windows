@@ -226,6 +226,7 @@ fn hardware_submit_rejects_missing_inputs_before_publication() {
             owner: 0,
             fence_cpu_va: AtomicU64::new(0),
             fence_gpu_va: AtomicU64::new(0),
+            tracked: false,
         };
         let mut private = [0u64; 0x590 / 8];
         for missing in 0..4 {

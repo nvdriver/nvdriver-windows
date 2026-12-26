@@ -3119,7 +3119,14 @@ fn write_node_table(table: &mut [u8]) {
 
 /// Packed WDK DXGK_NODEMETADATA. The caller has separated the adapter
 /// index. Invalid ordinals fail before any output write (0x141944236).
-pub fn fill_node_metadata(node_ordinal: u32, out: &mut [u8]) -> Result<(), NvStatus> {
+/// `hw_queues`: the node reports `ContextSchedulingSupported`
+/// (`DXGK_NODEMETADATA_FLAGS` bit 0 at `+44h`), which makes Dxgkrnl create
+/// hardware queues on it. False gives the reply of every build so far.
+pub fn fill_node_metadata(
+    node_ordinal: u32,
+    hw_queues: bool,
+    out: &mut [u8],
+) -> Result<(), NvStatus> {
     let node = NODES
         .get(node_ordinal as usize)
         .ok_or(NvStatus::INVALID_ARGUMENT)?;
@@ -3128,6 +3135,10 @@ pub fn fill_node_metadata(node_ordinal: u32, out: &mut [u8]) -> Result<(), NvSta
     data[..4].copy_from_slice(&node.kind.to_le_bytes());
     for (dst, &c) in data[4..0x44].iter_mut().step_by(2).zip(node.name) {
         *dst = c;
+    }
+    if hw_queues {
+        data[0x44..0x48]
+            .copy_from_slice(&crate::scheduler::hw_queue::NODE_CONTEXT_SCHEDULING.to_le_bytes());
     }
     data[0x48] = 1;
     Ok(())
@@ -5955,10 +5966,10 @@ pub(crate) mod tests {
         assert_eq!(&plain[0x30..0x34], &[0xa5; 4]);
 
         let mut node_raw = [0u8; 0x4a];
-        fill_node_metadata(0, &mut node_raw).unwrap();
+        fill_node_metadata(0, false, &mut node_raw).unwrap();
         assert_eq!(u32::from_le_bytes(node_raw[0..4].try_into().unwrap()), 1); // 3D
         assert_eq!(node_raw[0x48], 1); // GpuMmuSupported
-        fill_node_metadata(3, &mut node_raw).unwrap();
+        fill_node_metadata(3, false, &mut node_raw).unwrap();
         assert_eq!(u32::from_le_bytes(node_raw[0..4].try_into().unwrap()), 0); // OTHER
     }
 
@@ -6309,7 +6320,7 @@ pub(crate) mod tests {
                 assert_eq!(&private[pos..pos + 4], &value.to_le_bytes());
             }
             let mut actual = [0x55; 0x4b];
-            fill_node_metadata(i as u32, &mut actual).unwrap();
+            fill_node_metadata(i as u32, false, &mut actual).unwrap();
             let mut expected = [0; 0x4b];
             expected[..4].copy_from_slice(&kind.to_le_bytes());
             for (k, c) in name.encode_utf16().enumerate() {
@@ -6318,18 +6329,22 @@ pub(crate) mod tests {
             expected[0x48] = 1;
             expected[0x4a] = 0x55;
             assert_eq!(actual, expected);
+            // Hardware queues change the flags word at +44h and nothing else.
+            fill_node_metadata(i as u32, true, &mut actual).unwrap();
+            expected[0x44] = 1;
+            assert_eq!(actual, expected);
         }
         let mut guard = [0x55; 0x4a];
         assert_eq!(
-            fill_node_metadata(9, &mut guard),
+            fill_node_metadata(9, false, &mut guard),
             Err(NvStatus::INVALID_ARGUMENT)
         );
         assert_eq!(
-            fill_node_metadata(u32::MAX, &mut guard),
+            fill_node_metadata(u32::MAX, false, &mut guard),
             Err(NvStatus::INVALID_ARGUMENT)
         );
         assert_eq!(
-            fill_node_metadata(0, &mut guard[..0x49]),
+            fill_node_metadata(0, false, &mut guard[..0x49]),
             Err(NvStatus::INVALID_ARGUMENT)
         );
         assert_eq!(guard, [0x55; 0x4a]);
