@@ -119,6 +119,9 @@ pub enum Unmap4k {
     Unreadable,
     /// The entry held a valid 2 MiB PTE ([`unmap_4k_now`]): it was split into a 4 KiB table in which the page is 0.
     Split,
+    /// A page-table store failed ([`Pde0Entry::stores_ok`]). During [`unmap_4k_now`], an incomplete 4 KiB table was
+    /// freed and not published so neighboring pages do not silently lose their mappings.
+    StoreFailed,
 }
 
 /// Unmaps 4 KiB page `index` (0..512) of the window of `entry`.
@@ -131,7 +134,11 @@ pub enum Unmap4k {
 pub fn unmap_4k<E: Pde0Entry>(entry: &mut E, index: u16) -> Unmap4k {
     if let Some(table) = entry.table() {
         entry.write_pte(table, index, 0);
-        return Unmap4k::Cleared;
+        return if entry.stores_ok() {
+            Unmap4k::Cleared
+        } else {
+            Unmap4k::StoreFailed
+        };
     }
     let Some(low) = entry.low() else {
         return Unmap4k::Unreadable;
@@ -185,7 +192,20 @@ pub fn unmap_4k_now<E: Pde0Entry>(entry: &mut E, index: u16) -> Unmap4k {
         };
         entry.write_pte(table, i, value);
     }
+    if !entry.stores_ok() {
+        // A child-table store failed while the 2 MiB PTE is still valid:
+        // free the incomplete table and leave the 2 MiB entry intact instead of dropping
+        // neighboring mappings.
+        entry.free_table(table);
+        entry.end_split();
+        return Unmap4k::StoreFailed;
+    }
     entry.clear();
+    if !entry.stores_ok() {
+        entry.free_table(table);
+        entry.end_split();
+        return Unmap4k::StoreFailed;
+    }
     if !entry.invalidate() {
         // The 2 MiB PTE is gone and stays gone: the window is unmapped until a later write.
         entry.free_table(table);
@@ -194,8 +214,17 @@ pub fn unmap_4k_now<E: Pde0Entry>(entry: &mut E, index: u16) -> Unmap4k {
         entry.end_split();
         return Unmap4k::NoMemory;
     }
-    entry.forget_unmapped();
     entry.write_pde(table);
+    if !entry.stores_ok() {
+        // The PDE store failed after clearing and invalidating the 2 MiB PTE:
+        // do not report a completed split or leak the unpublished table.
+        entry.free_table(table);
+        entry.forget_unmapped();
+        entry.set_pending_invalidate(false);
+        entry.end_split();
+        return Unmap4k::StoreFailed;
+    }
+    entry.forget_unmapped();
     // A failed second invalidate waits for the next write's retry (`write_4k`).
     let invalidated = entry.invalidate();
     entry.set_pending_invalidate(!invalidated);

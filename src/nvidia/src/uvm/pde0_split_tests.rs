@@ -53,6 +53,9 @@ struct Model {
     before: Vec<Option<u64>>,
     after: Vec<Option<u64>>,
     ops: Vec<Op>,
+    /// Optional store op that fails (leaves memory untouched and sets `store_failed`).
+    fail_store_on: Option<Op>,
+    store_failed: bool,
 }
 
 impl Model {
@@ -75,6 +78,8 @@ impl Model {
             before: std::vec![None; 512],
             after: std::vec![None; 512],
             ops: Vec::new(),
+            fail_store_on: None,
+            store_failed: false,
         }
     }
 
@@ -206,8 +211,12 @@ impl Pde0Entry for Model {
     }
 
     fn write_pte(&mut self, table: usize, index: u16, pte: u64) {
-        self.tables[table][usize::from(index)] = pte;
         self.ops.push(Op::Pte(table, index));
+        if self.fail_store_on == Some(Op::Pte(table, index)) {
+            self.store_failed = true;
+            return;
+        }
+        self.tables[table][usize::from(index)] = pte;
         self.check_walk();
     }
 
@@ -220,9 +229,13 @@ impl Pde0Entry for Model {
     }
 
     fn clear(&mut self) {
+        self.ops.push(Op::Clear);
+        if self.fail_store_on == Some(Op::Clear) {
+            self.store_failed = true;
+            return;
+        }
         self.low = 0;
         self.pde = None;
-        self.ops.push(Op::Clear);
         self.check_walk();
     }
 
@@ -232,9 +245,13 @@ impl Pde0Entry for Model {
             !self.tlb_2m,
             "PDE written while the TLB may hold the 2 MiB PTE"
         );
+        self.ops.push(Op::Pde(table));
+        if self.fail_store_on == Some(Op::Pde(table)) {
+            self.store_failed = true;
+            return;
+        }
         self.low = 0;
         self.pde = Some(table);
-        self.ops.push(Op::Pde(table));
         self.check_walk();
     }
 
@@ -271,6 +288,10 @@ impl Pde0Entry for Model {
         assert!(self.in_split);
         self.in_split = false;
         self.ops.push(Op::End);
+    }
+
+    fn stores_ok(&self) -> bool {
+        !self.store_failed
     }
 }
 
@@ -980,4 +1001,49 @@ fn split_2m_failures_leave_the_window_as_it_was() {
     assert_eq!(split_2m(&mut s.m), Split2m::UnmappedUnknown);
     assert!(s.m.ops.is_empty());
     assert_eq!(s.m.low, pte_2m);
+}
+
+/// Failed stores during `unmap_4k_now` must not publish an incomplete 4 KiB table or silently
+/// drop neighboring mappings.
+#[test]
+fn unmap_4k_now_aborts_on_failed_stores() {
+    let base = 0x4000_0000;
+    let pte_2m = sys(base);
+
+    // 1. Child-table PTE store fails before clearing the 2 MiB entry: 2 MiB PTE stays intact,
+    //    no neighboring mappings are lost, and the temporary table is freed.
+    let mut m = Model::with_2m(pte_2m);
+    m.fail_store_on = Some(Op::Pte(0, 42));
+    assert_eq!(unmap_4k_now(&mut m, 3), Unmap4k::StoreFailed);
+    assert_eq!((m.low, m.pde), (pte_2m, None));
+    assert!(m.tables.is_empty() && m.memory == 4);
+    assert!(!m.in_split);
+    assert!(m.unmapped[3]);
+    assert_eq!(m.translate(42), Some(sys(base + 42 * 0x1000)));
+    assert!(!m.ops.contains(&Op::Clear));
+
+    // 2. Clearing the 2 MiB entry fails: incomplete transition aborts without publishing PDE.
+    let mut m = Model::with_2m(pte_2m);
+    m.fail_store_on = Some(Op::Clear);
+    assert_eq!(unmap_4k_now(&mut m, 3), Unmap4k::StoreFailed);
+    assert_eq!((m.low, m.pde), (pte_2m, None));
+    assert!(m.tables.is_empty() && m.memory == 4);
+    assert!(!m.in_split);
+    assert!(!m.ops.contains(&Op::Pde(0)));
+
+    // 3. Publishing the new PDE fails after clearing and invalidating: returns StoreFailed,
+    //    frees the unpublished table, and leaves no stale pending_invalidate.
+    let mut m = Model::with_2m(pte_2m);
+    m.fail_store_on = Some(Op::Pde(0));
+    assert_eq!(unmap_4k_now(&mut m, 3), Unmap4k::StoreFailed);
+    assert_eq!((m.low, m.pde), (0, None));
+    assert!(m.tables.is_empty() && m.memory == 4);
+    assert!(!m.in_split && !m.pending_invalidate());
+
+    // 4. Direct 4 KiB unmap on an existing table also reports StoreFailed when write_pte fails.
+    let mut m = Model::with_2m(pte_2m);
+    assert_eq!(unmap_4k_now(&mut m, 3), Unmap4k::Split);
+    m.fail_store_on = Some(Op::Pte(0, 9));
+    assert_eq!(unmap_4k(&mut m, 9), Unmap4k::StoreFailed);
+    assert_eq!(m.translate(9), Some(sys(base + 9 * 0x1000)));
 }

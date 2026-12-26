@@ -287,13 +287,29 @@ pub const fn from_v2_pte(v2: u64) -> u64 {
 /// `NV_MMU_VER3_PDE_ADDRESS` / `_PTE_ADDRESS` (bits 51:12), in place.
 pub const PDE_ADDRESS: u64 = 0x000f_ffff_ffff_f000;
 
-/// The child table a directory entry points to: `None` for a PTE or an entry without one.
+/// `NV_MMU_VER3_DUAL_PDE_ADDRESS_BIG` (bits 51:8), in place (256-byte-aligned 64 KiB page table).
+pub const DUAL_PDE_ADDRESS_BIG: u64 = 0x000f_ffff_ffff_ff00;
+
+/// The child table a single PDE or the small (4 KiB) half of a dual PDE points to (4 KiB-aligned,
+/// bits 51:12): `None` for a PTE or an entry without a child table.
+/// For the big (64 KiB, 256-byte-aligned) half of a dual PDE, use [`dual_pde_big_child`].
 #[inline]
 pub const fn pde_child(entry: u64) -> Option<u64> {
     if entry & PTE_VALID_TRUE != 0 || entry & PDE_APERTURE_SYSTEM_NON_COHERENT_MEMORY == 0 {
         None
     } else {
         Some(entry & PDE_ADDRESS)
+    }
+}
+
+/// The child table the big (64 KiB) half of a dual PDE (`make_dual_pde(...)[0]`) points to
+/// (256-byte-aligned, bits 51:8): `None` for a PTE or an entry without a child table.
+#[inline]
+pub const fn dual_pde_big_child(entry: u64) -> Option<u64> {
+    if entry & PTE_VALID_TRUE != 0 || entry & PDE_APERTURE_SYSTEM_NON_COHERENT_MEMORY == 0 {
+        None
+    } else {
+        Some(entry & DUAL_PDE_ADDRESS_BIG)
     }
 }
 
@@ -593,6 +609,24 @@ mod tests {
         assert_eq!(pde_child(make_single_pde(None, false)), None);
         assert_eq!(pde_child(0), None);
         assert_eq!(pde_child(make_rm_pte(pa, false, 0, false, false)), None);
+
+        // Big-page dual PDE half uses 256-byte-aligned addresses (bits 51:8); bits 11:8 must be preserved.
+        let big_pa = 0x1_0000_0100;
+        let big_pa_max_low = 0x2_e71f_ff00;
+        assert_eq!(
+            dual_pde_big_child(make_dual_pde(Some((big_pa, false)), None, true)[0]),
+            Some(big_pa)
+        );
+        assert_eq!(
+            dual_pde_big_child(make_dual_pde(Some((big_pa_max_low, true)), None, false)[0]),
+            Some(big_pa_max_low)
+        );
+        assert_eq!(dual_pde_big_child(make_dual_pde(None, None, true)[0]), None);
+        assert_eq!(dual_pde_big_child(0), None);
+        assert_eq!(
+            dual_pde_big_child(make_rm_pte(pa, false, 0, false, false)),
+            None
+        );
     }
 
     #[test]
