@@ -6217,3 +6217,226 @@ fn disp_common_0073_lazy_alloc_reuse_refusal_and_unresolved_paths() {
         assert_eq!(s.rpc_seq, 0);
     }
 }
+
+#[test]
+fn cuda_limit_control_translates_refcounts_and_disables_on_teardown() {
+    use nv_win_core::gpu::cuda_limit::{
+        CMD_INTERNAL_PERF_CUDA_LIMIT_DISABLE, CMD_INTERNAL_PERF_CUDA_LIMIT_SET_CONTROL,
+        CMD_PERF_CUDA_LIMIT_SET_CONTROL, NV_ERR_INVALID_REQUEST, NV_ERR_INVALID_STATE,
+    };
+    use nv_win_core::gpu::gsp_rpc::{
+        func, pack_message_620, unpack_message_620, RmControlHeader, RpcHeader, MSG_PAGE_BYTES,
+        NVDM_TYPE_RM_RPC, RM_CONTROL_HEADER_BYTES,
+    };
+
+    let push_ctrl_reply =
+        |f: &mut Fixture, slot: u32, seq: u32, cmd: u32, status: u32, params: &[u8]| {
+            let total = RM_CONTROL_HEADER_BYTES + params.len();
+            let mut body = std::vec![0u8; total];
+            let hdr = RmControlHeader {
+                client: 0xc1d0_0001,
+                object: 0x0080_0001,
+                cmd,
+                status,
+                params_size: params.len() as u32,
+                flags: 0,
+                metadata: [0, 0],
+            };
+            hdr.encode(params, &mut body).unwrap();
+            let mut rpc = RpcHeader::request(func::GSP_RM_CONTROL, total as u32, seq, 0);
+            rpc.rpc_result = 0;
+            let mut page = [0u8; MSG_PAGE_BYTES];
+            pack_message_620(&mut page, NVDM_TYPE_RM_RPC, &rpc, &body, false, None).unwrap();
+            f.page(slot).copy_from_slice(&page);
+        };
+
+    // 1. 0x0080_1909 refcounting + translation to 0x0080_2009 on 0 <-> 1 transitions,
+    //    accepting header-only NV_OK (0 echoed bytes) on 0 -> 1 and echoed NV_OK on 1 -> 0.
+    {
+        let mut f = Fixture::new();
+        let s = unsafe { &mut *f.session };
+        s.ready = true;
+        s.static_info.internal_client = 0xc1d0_0001;
+        s.static_info.internal_device = 0x0080_0001;
+
+        // Invalid length and underflow at refcnt 0 fail locally without emitting RPCs.
+        assert_eq!(
+            s.forward_rm_control_live(&mut f.bar, CMD_PERF_CUDA_LIMIT_SET_CONTROL, &mut []),
+            Ok(NvStatus::INVALID_ARGUMENT)
+        );
+        let mut off = [0u8; 1];
+        assert_eq!(
+            s.forward_rm_control_live(&mut f.bar, CMD_PERF_CUDA_LIMIT_SET_CONTROL, &mut off),
+            Ok(NV_ERR_INVALID_REQUEST)
+        );
+        assert_eq!(s.rpc_seq, 0);
+
+        // Slot 0 (seq 0): header-only NV_OK for 0 -> 1 (0x0080_2009).
+        push_ctrl_reply(
+            &mut f,
+            0,
+            0,
+            CMD_INTERNAL_PERF_CUDA_LIMIT_SET_CONTROL,
+            0,
+            &[],
+        );
+        // Slot 1 (seq 1): echoed 1-byte NV_OK for 1 -> 0 (0x0080_2009).
+        push_ctrl_reply(
+            &mut f,
+            1,
+            1,
+            CMD_INTERNAL_PERF_CUDA_LIMIT_SET_CONTROL,
+            0,
+            &[0],
+        );
+        f.bar.write32(NV_PGSP_QUEUE_TAIL_0, 2);
+
+        // 0 -> 1 forwards 0x0080_2009 with [1] and accepts header-only NV_OK.
+        let mut on = [1u8; 1];
+        assert_eq!(
+            s.forward_rm_control_live(&mut f.bar, CMD_PERF_CUDA_LIMIT_SET_CONTROL, &mut on),
+            Ok(NvStatus::OK)
+        );
+        assert_eq!(s.cuda_limit.refcnt, 1);
+        assert_eq!(s.rpc_seq, 1);
+
+        // 1 -> 2 and 2 -> 1 complete locally with NV_OK without sending an RPC.
+        assert_eq!(
+            s.forward_rm_control_live(&mut f.bar, CMD_PERF_CUDA_LIMIT_SET_CONTROL, &mut on),
+            Ok(NvStatus::OK)
+        );
+        assert_eq!(s.cuda_limit.refcnt, 2);
+        assert_eq!(s.rpc_seq, 1);
+        assert_eq!(
+            s.forward_rm_control_live(&mut f.bar, CMD_PERF_CUDA_LIMIT_SET_CONTROL, &mut off),
+            Ok(NvStatus::OK)
+        );
+        assert_eq!(s.cuda_limit.refcnt, 1);
+        assert_eq!(s.rpc_seq, 1);
+
+        // 1 -> 0 forwards 0x0080_2009 with [0].
+        assert_eq!(
+            s.forward_rm_control_live(&mut f.bar, CMD_PERF_CUDA_LIMIT_SET_CONTROL, &mut off),
+            Ok(NvStatus::OK)
+        );
+        assert_eq!(s.cuda_limit.refcnt, 0);
+        assert_eq!(s.rpc_seq, 2);
+
+        // Verify exact wire commands on cmdq entries 0 and 1.
+        let mem = unsafe { s.shm_dma.as_ref().unwrap().as_bytes() };
+        for (slot, want_val) in [(0u32, 1u8), (1u32, 0u8)] {
+            let off_q = s.queues.cmdq_entry(slot) as usize;
+            let (_, rpc, body) =
+                unpack_message_620(&mem[off_q..off_q + MSG_PAGE_BYTES], false).unwrap();
+            assert_eq!(rpc.function, func::GSP_RM_CONTROL);
+            let (req, req_params) = RmControlHeader::decode(body).unwrap();
+            assert_eq!(req.client, 0xc1d0_0001);
+            assert_eq!(req.object, 0x0080_0001);
+            assert_eq!(req.cmd, CMD_INTERNAL_PERF_CUDA_LIMIT_SET_CONTROL);
+            assert_eq!(req.params_size, 1);
+            assert_eq!(req_params, &[want_val]);
+        }
+
+        // Idle disable is a no-op.
+        s.disable_cuda_limit_live(&mut f.bar);
+        assert_eq!(s.rpc_seq, 2);
+    }
+
+    // 2. Explicit RM error rolls back refcnt; truncated reply marks desynced and
+    //    disable_cuda_limit_live emits 0x0080_2004 (0 B) and clears state on NV_ERR_INVALID_STATE.
+    {
+        let mut f = Fixture::new();
+        let s = unsafe { &mut *f.session };
+        s.ready = true;
+        s.static_info.internal_client = 0xc1d0_0001;
+        s.static_info.internal_device = 0x0080_0001;
+
+        // Slot 0 (seq 0): explicit NOT_SUPPORTED rolls back refcnt cleanly.
+        push_ctrl_reply(
+            &mut f,
+            0,
+            0,
+            CMD_INTERNAL_PERF_CUDA_LIMIT_SET_CONTROL,
+            NvStatus::NOT_SUPPORTED.0,
+            &[],
+        );
+        // Slot 1 (seq 1): truncated/headerless reply (< RM_CONTROL_HEADER_BYTES) fails with INVALID_DATA & desyncs.
+        {
+            let short = [0u8; 8];
+            let mut rpc = RpcHeader::request(func::GSP_RM_CONTROL, short.len() as u32, 1, 0);
+            rpc.rpc_result = 0;
+            let mut page = [0u8; MSG_PAGE_BYTES];
+            pack_message_620(&mut page, NVDM_TYPE_RM_RPC, &rpc, &short, false, None).unwrap();
+            f.page(1).copy_from_slice(&page);
+        }
+        // Slot 2 (seq 2): 0x0080_2004 teardown disable confirmed via NV_ERR_INVALID_STATE.
+        push_ctrl_reply(
+            &mut f,
+            2,
+            2,
+            CMD_INTERNAL_PERF_CUDA_LIMIT_DISABLE,
+            NV_ERR_INVALID_STATE.0,
+            &[],
+        );
+        f.bar.write32(NV_PGSP_QUEUE_TAIL_0, 3);
+
+        let mut on = [1u8; 1];
+        assert_eq!(
+            s.forward_rm_control_live(&mut f.bar, CMD_PERF_CUDA_LIMIT_SET_CONTROL, &mut on),
+            Ok(NvStatus::NOT_SUPPORTED)
+        );
+        assert_eq!(s.cuda_limit.refcnt, 0);
+        assert!(!s.cuda_limit.desynced);
+
+        assert_eq!(
+            s.forward_rm_control_live(&mut f.bar, CMD_PERF_CUDA_LIMIT_SET_CONTROL, &mut on),
+            Err(NvStatus::INVALID_DATA)
+        );
+        assert!(s.cuda_limit.desynced);
+        assert!(s.cuda_limit.needs_disable());
+
+        s.disable_cuda_limit_live(&mut f.bar);
+        assert!(!s.cuda_limit.needs_disable());
+        assert_eq!(s.rpc_seq, 3);
+
+        let mem = unsafe { s.shm_dma.as_ref().unwrap().as_bytes() };
+        let off2 = s.queues.cmdq_entry(2) as usize;
+        let (_, rpc2, body2) =
+            unpack_message_620(&mem[off2..off2 + MSG_PAGE_BYTES], false).unwrap();
+        assert_eq!(rpc2.function, func::GSP_RM_CONTROL);
+        let (req2, req2_params) = RmControlHeader::decode(body2).unwrap();
+        assert_eq!(req2.cmd, CMD_INTERNAL_PERF_CUDA_LIMIT_DISABLE);
+        assert_eq!(req2.params_size, 0);
+        assert!(req2_params.is_empty());
+    }
+
+    // 3. stop_live drains active CUDA Force-P2 limit via 0x0080_2004 before sending
+    //    GSP_UNLOAD and clears session state on halt.
+    {
+        let mut f = Fixture::new();
+        let s = unsafe { &mut *f.session };
+        s.ready = true;
+        s.fsp_sent = true;
+        s.static_info.internal_client = 0xc1d0_0001;
+        s.static_info.internal_device = 0x0080_0001;
+        s.cuda_limit.refcnt = 2;
+
+        push_ctrl_reply(
+            &mut f,
+            0,
+            0,
+            CMD_INTERNAL_PERF_CUDA_LIMIT_DISABLE,
+            NvStatus::OK.0,
+            &[],
+        );
+        f.bar.write32(NV_PGSP_QUEUE_TAIL_0, 1);
+        f.bar.write32(NV_PGSP_RISCV_CPUCTL, RISCV_CPUCTL_HALTED);
+
+        unsafe { s.stop_live(&mut f.bar) };
+        assert!(!s.ready);
+        assert!(!s.cuda_limit.needs_disable());
+        assert_eq!(s.pending_cuda_disables.count(), 0);
+        // Slot 0 = 0x0080_2004 (seq 0), slot 1 = GSP_UNLOAD (seq 1).
+        assert_eq!(s.rpc_seq, 2);
+    }
+}

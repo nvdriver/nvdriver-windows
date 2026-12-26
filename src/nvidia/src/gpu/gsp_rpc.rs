@@ -293,6 +293,19 @@ impl RmControlHeader {
         }
         Ok(NvStatus(result.status))
     }
+
+    /// Finishes an input-only flat RM control reply (such as `0x0080_2009` or `0x0080_2004`).
+    ///
+    /// Requires the full [`RM_CONTROL_HEADER_BYTES`]-byte [`RmControlHeader`] prefix so
+    /// truncated or headerless replies return `Err(Error::BufferTooSmall)`, while accepting
+    /// header-only `NV_OK` replies that do not echo back input parameters.
+    pub fn finish_input_only(transport: NvStatus, body: &[u8]) -> Result<NvStatus, Error> {
+        if transport.0 != 0 {
+            return Ok(transport);
+        }
+        let result = Self::read_prefix(body)?;
+        Ok(NvStatus(result.status))
+    }
 }
 
 /// Exact 32-byte `rpc_gsp_rm_alloc_v03_00` header (`nvdriver` `[A]`).
@@ -2455,5 +2468,32 @@ mod tests {
         assert!(!asm.is_complete());
         assert_eq!(asm.received_bytes(), 4);
         assert_eq!(&out, b"ABCD");
+    }
+
+    #[test]
+    fn finish_input_only_accepts_header_only_and_rejects_truncated_prefix() {
+        // Transport-level error returns immediately without requiring a control header.
+        assert_eq!(
+            RmControlHeader::finish_input_only(NvStatus::TIMEOUT, &[]),
+            Ok(NvStatus::TIMEOUT)
+        );
+        // Headerless / truncated reply fails with Error::BufferTooSmall.
+        assert_eq!(
+            RmControlHeader::finish_input_only(NvStatus::OK, &[0u8; RM_CONTROL_HEADER_BYTES - 1]),
+            Err(Error::BufferTooSmall)
+        );
+        // Header-only NV_OK reply (0 echoed param bytes) succeeds.
+        let mut hdr_only = [0u8; RM_CONTROL_HEADER_BYTES];
+        hdr_only[8..12].copy_from_slice(&0x0080_2009u32.to_le_bytes());
+        assert_eq!(
+            RmControlHeader::finish_input_only(NvStatus::OK, &hdr_only),
+            Ok(NvStatus::OK)
+        );
+        // Non-zero RM status in header is returned verbatim.
+        hdr_only[12..16].copy_from_slice(&NvStatus::NOT_SUPPORTED.0.to_le_bytes());
+        assert_eq!(
+            RmControlHeader::finish_input_only(NvStatus::OK, &hdr_only),
+            Ok(NvStatus::NOT_SUPPORTED)
+        );
     }
 }
