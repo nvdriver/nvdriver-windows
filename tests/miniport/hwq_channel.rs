@@ -213,6 +213,84 @@ fn a_reset_stops_a_queue_channel_without_waiting_for_it() {
 }
 
 #[test]
+fn timeout_reset_refuses_a_previously_unreleased_queue_channel() {
+    with_firmware(None, |ctx, gsp| {
+        let (queue, h) = gr_queue(ctx);
+        assert_eq!(send(ctx, queue, 1), 0);
+        assert!(!drain_hw_queues_inner(ctx));
+        let i = unsafe { &*gsp.hw }.find_channel(channel_key(h)).unwrap();
+        unsafe { reset_queue_channels(ctx, None) };
+        let channel = &unsafe { &*gsp.hw }.channels[i];
+        assert!(channel.in_use && channel.stuck && channel.sem_dma.is_some());
+        let sem = channel.sem_dma.as_ref().unwrap().as_ptr();
+        assert_ne!(
+            unsafe { dxgk_ddi_reset_from_timeout(from_mut(ctx).cast()) },
+            0
+        );
+        let channel = &unsafe { &*gsp.hw }.channels[i];
+        assert!(channel.in_use && channel.stuck);
+        assert_eq!(channel.sem_dma.as_ref().unwrap().as_ptr(), sem);
+        unsafe { dxgk_ddi_destroy_hw_queue(queue.cast()) };
+        assert_eq!(ctx.wddm_state.hwq.in_use(), 0);
+        assert_ne!(
+            unsafe { dxgk_ddi_reset_from_timeout(from_mut(ctx).cast()) },
+            0
+        );
+        assert_eq!(
+            unsafe { &*gsp.hw }.channels[i]
+                .sem_dma
+                .as_ref()
+                .unwrap()
+                .as_ptr(),
+            sem
+        );
+    });
+}
+
+#[test]
+fn engine_reset_refuses_before_touching_sibling_queues_of_a_context() {
+    with_firmware(None, |ctx, gsp| {
+        ctx.adapter.lifecycle = nv_win_core::gpu::AdapterLifecycle::Started;
+        ctx.access.bind();
+        ctx.dxgk_interface.dxgk_cb_synchronize_execution = Some(run_at_once);
+        let (queue, h) = gr_queue(ctx);
+        let mut c = context(ctx, CONTEXT, GR_NODE + 1);
+        let sibling = create(&mut c);
+        let sibling_handle = unsafe { (*sibling).handle };
+        assert_eq!(send(ctx, queue, 1), 0);
+        assert!(!drain_hw_queues_inner(ctx));
+        let i = unsafe { &*gsp.hw }.find_channel(channel_key(h)).unwrap();
+        let hw = unsafe { &mut *gsp.hw };
+        let j = hw.channels.iter().position(|ch| !ch.in_use).unwrap();
+        hw.channels[j].in_use = true;
+        hw.channels[j].ready = true;
+        hw.channels[j].context_handle = channel_key(sibling_handle);
+        ctx.wddm_state
+            .hwq
+            .bind(sibling_handle, channel_key(sibling_handle));
+        assert_eq!(
+            ctx.wddm_state.hwq.binding(sibling_handle),
+            Some(channel_key(sibling_handle))
+        );
+        let first = sent(ctx);
+        let mut args = [GR_NODE, 0, 0];
+        assert_ne!(
+            unsafe { dxgk_ddi_reset_engine(from_mut(ctx).cast(), args.as_mut_ptr().cast()) },
+            0
+        );
+        assert_eq!(sent(ctx), first);
+        assert!(unsafe { &*gsp.hw }.channels[i].ready);
+        assert!(unsafe { &*gsp.hw }.channels[j].ready);
+        assert_eq!(ctx.wddm_state.hwq.in_flight(h), 1);
+        assert_eq!(ctx.wddm_state.hwq.state(sibling_handle), State::Live);
+        unsafe {
+            dxgk_ddi_destroy_hw_queue(queue.cast());
+            dxgk_ddi_destroy_hw_queue(sibling.cast());
+        }
+    });
+}
+
+#[test]
 fn guarded_access_never_binds_submits_or_drains() {
     with_firmware(None, |ctx, gsp| {
         let mut c = context(ctx, CONTEXT, GR_NODE);

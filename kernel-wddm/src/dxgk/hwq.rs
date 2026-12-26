@@ -14,11 +14,18 @@
 pub(crate) mod run;
 
 use super::intr;
-use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use core::sync::atomic::{AtomicBool, Ordering};
 use nv_win_core::scheduler::hw_queue::{Progress, Table};
 
 /// `Trial\HwQueues`, read at device start.
-static MODE: AtomicU32 = AtomicU32::new(0);
+#[cfg(not(test))]
+static MODE: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
+#[cfg(test)]
+std::thread_local! {
+    // Independent adapters in parallel callback tests must not inherit another test's trial bits.
+    static MODE: core::cell::Cell<u32> = const { core::cell::Cell::new(0) };
+}
 
 pub(crate) const TRACK: u32 = 1;
 pub(crate) const ADVERTISE: u32 = 2;
@@ -64,19 +71,29 @@ pub(crate) const fn channel_key(handle: u32) -> u32 {
 
 pub(crate) fn configure(value: Option<u32>) -> u32 {
     let mode = value.unwrap_or(0) & (TRACK | ADVERTISE);
+    #[cfg(test)]
+    MODE.set(mode);
+    #[cfg(not(test))]
     MODE.store(mode, Ordering::Relaxed);
     mode
 }
 
+fn mode() -> u32 {
+    #[cfg(test)]
+    return MODE.get();
+    #[cfg(not(test))]
+    MODE.load(Ordering::Relaxed)
+}
+
 /// The queue DDIs use the table.
 pub(crate) fn tracking() -> bool {
-    MODE.load(Ordering::Relaxed) & TRACK != 0
+    mode() & TRACK != 0
 }
 
 /// `node` reports that it takes hardware queues.
 pub(crate) fn advertised(node: u32) -> bool {
     advertised_in(
-        MODE.load(Ordering::Relaxed),
+        mode(),
         SUBMIT_READY && CALLBACKS_READY.load(Ordering::Acquire) && RESET_AND_INVALIDATION_READY,
         node,
     )

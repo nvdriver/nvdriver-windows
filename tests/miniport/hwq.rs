@@ -9,13 +9,9 @@ use crate::dxgk::{dxgk_ddi_reset_engine, dxgk_ddi_reset_from_timeout, Pvoid};
 use core::ptr::from_mut;
 use nv_win_core::scheduler::hw_queue::State;
 use std::boxed::Box;
-use std::sync::Mutex;
 
 #[path = "hwq_channel.rs"]
 mod channel;
-
-/// `MODE` is one value for the process: the tests that set it take turns.
-static SERIAL: Mutex<()> = Mutex::new(());
 
 const NOT_SUPPORTED: i32 = 0xC000_00BBu32 as i32;
 
@@ -24,7 +20,6 @@ fn with_adapter(mode: Option<u32>, f: impl FnOnce(&mut WddmAdapterContext)) {
         rm_pool, DisplayEngine, DxgkInterface, GpuAdapter, MappedBar0, RmServer, SpinLock,
         WddmState,
     };
-    let _turn = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let mut storage = Box::<WddmAdapterContext>::new_zeroed();
     let p = storage.as_mut_ptr();
     // SAFETY: the typed objects are written before a reference is made, as in AddDevice
@@ -78,8 +73,15 @@ fn submit(ctx: &mut WddmAdapterContext, queue: *mut WddmHwQueueWrapper, progress
 }
 
 #[test]
+fn queue_tracking_is_local_to_the_test_fixture() {
+    with_adapter(Some(TRACK), |_| {
+        assert!(!std::thread::spawn(tracking).join().unwrap());
+        assert!(tracking());
+    });
+}
+
+#[test]
 fn mode_keeps_only_its_bits_and_advertises_only_with_both() {
-    let _turn = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     assert_eq!(configure(None), 0);
     assert!(!tracking());
     assert_eq!(configure(Some(0xffff_fff0)), 0);
@@ -320,10 +322,9 @@ fn busy_queue(ctx: &mut WddmAdapterContext, node: u32) -> u32 {
     handle
 }
 
-/// An engine reset takes the work of that node's queues, a timeout reset
-/// that of all of them.
+/// Until invalidation and release are proved, resets must preserve the work.
 #[test]
-fn resets_drop_the_work_in_flight() {
+fn resets_refuse_while_hardware_queues_exist() {
     with_adapter(Some(TRACK), |ctx| {
         ctx.adapter.lifecycle = nv_win_core::gpu::AdapterLifecycle::Started;
         ctx.access.bind();
@@ -332,16 +333,15 @@ fn resets_drop_the_work_in_flight() {
         let mut arg = [NODE, 0, 0];
         let status =
             unsafe { dxgk_ddi_reset_engine(from_mut(ctx).cast(), arg.as_mut_ptr().cast()) };
-        assert_eq!(status, 0);
-        assert_eq!(ctx.wddm_state.hwq.in_flight(a), 0);
+        assert_ne!(status, 0);
+        assert_eq!(ctx.wddm_state.hwq.in_flight(a), 1);
         assert_eq!(ctx.wddm_state.hwq.in_flight(b), 1);
-        let a = busy_queue(ctx, NODE);
-        assert_eq!(
+        assert_ne!(
             unsafe { dxgk_ddi_reset_from_timeout(from_mut(ctx).cast()) },
             0
         );
-        assert_eq!(ctx.wddm_state.hwq.in_flight(a), 0);
-        assert_eq!(ctx.wddm_state.hwq.in_flight(b), 0);
+        assert_eq!(ctx.wddm_state.hwq.in_flight(a), 1);
+        assert_eq!(ctx.wddm_state.hwq.in_flight(b), 1);
     });
 }
 

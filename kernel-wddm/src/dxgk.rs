@@ -3788,6 +3788,14 @@ fn pending_channel_dma(hw: Option<&HwExecManager>, pair: Option<(u32, u32)>) -> 
     })
 }
 
+/// Caller holds `gsp_lock` and not `state_lock`. Refuse until all queue
+/// references and all channels can be accounted for during reset.
+fn hw_queue_reset_unresolved(ctx: &WddmAdapterContext) -> bool {
+    let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
+    ctx.wddm_state.hwq.in_use() != 0
+        || unsafe { ctx.hw_exec.as_ref() }.is_some_and(|hw| hw.channels.iter().any(|ch| ch.in_use))
+}
+
 /// PASSIVE_LEVEL. 140e55ed0. DXGKARG_RESETENGINE words 0 and 1
 /// select the lane. Word 2 is an output only after a true callback.
 unsafe extern "system" fn dxgk_ddi_reset_engine(
@@ -3817,6 +3825,9 @@ unsafe extern "system" fn dxgk_ddi_reset_engine(
     // 140e7c23e waits for the adapter mutex; an owner is waited for.
     let _owner = unsafe { GspLockGuard::acquire_passive(&ctx.gsp_lock) };
     if hwq::tracking() {
+        if hw_queue_reset_unresolved(ctx) {
+            return NtStatus::UNSUCCESSFUL.raw();
+        }
         // Before the pending-DMA check: a hung queue channel is torn down here.
         unsafe { reset_queue_channels(miniport_device_context.cast(), Some(node)) };
     }
@@ -3827,6 +3838,9 @@ unsafe extern "system" fn dxgk_ddi_reset_engine(
         return NtStatus::INVALID_PARAMETER.raw();
     };
     let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
+    if hwq::tracking() && ctx.wddm_state.hwq.in_use() != 0 {
+        return NtStatus::UNSUCCESSFUL.raw();
+    }
     let records = &mut ctx.tracking[i];
     let mut payload = ResetSync {
         intervention: device_busy || records.unresolved_dma(),
@@ -10293,6 +10307,9 @@ unsafe fn reset_from_timeout(miniport_device_context: Pvoid) -> NtStatusRaw {
     };
     let _owner = unsafe { GspLockGuard::acquire_passive(&ctx.gsp_lock) };
     if hwq::tracking() {
+        if hw_queue_reset_unresolved(ctx) {
+            return NtStatus::UNSUCCESSFUL.raw();
+        }
         unsafe { reset_queue_channels(miniport_device_context.cast(), None) };
     }
     // A channel whose release did not finish (the stop of a really hung
@@ -10333,6 +10350,9 @@ unsafe fn reset_from_timeout(miniport_device_context: Pvoid) -> NtStatusRaw {
         return NtStatus::UNSUCCESSFUL.raw();
     }
     let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
+    if hwq::tracking() && ctx.wddm_state.hwq.in_use() != 0 {
+        return NtStatus::UNSUCCESSFUL.raw();
+    }
     // Records of destroyed contexts stay outstanding until retired. Once
     // their channel is released they own no GPU-visible work; a channel
     // whose release failed keeps them live. Without this every TDR after the OS destroyed the
