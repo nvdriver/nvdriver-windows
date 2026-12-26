@@ -3225,6 +3225,100 @@ fn adapter_reset_quarantines_a_hung_channel_that_is_not_released() {
     })
 }
 
+/// A quarantined channel is tried again from the completion thread: early
+/// after a recovery event of the firmware, otherwise on the fallback time,
+/// and no more than `STUCK_RETRIES` times per quarantine.
+#[test]
+fn the_completion_thread_retries_a_quarantined_channel_after_the_recovery_event() {
+    use crate::hw_exec::{
+        STUCK_PEEK_US, STUCK_RETRIES, STUCK_RETRY_AFTER_EVENT_US, STUCK_RETRY_FALLBACK_US,
+    };
+    with_adapter(|ctx| {
+        ctx.adapter.lifecycle = nv_win_core::gpu::AdapterLifecycle::Started;
+        ctx.access.bind();
+        ctx.hw_exec = unsafe { HwExecManager::alloc_uninit() };
+        assert!(!ctx.hw_exec.is_null());
+        ctx.gsp_session = unsafe { GspRuntimeSession::alloc_uninit() };
+        assert!(!ctx.gsp_session.is_null());
+        let hw = unsafe { &mut *ctx.hw_exec };
+        // Nothing quarantined: nothing scheduled, the tick does nothing.
+        unsafe { stuck_retry_tick(ctx, u64::MAX / 2) };
+        assert_eq!(hw.stuck_retry_at_us.load(Ordering::Acquire), 0);
+        let ch = &mut hw.channels[0];
+        ch.in_use = true;
+        ch.context_handle = 0xc000_0002;
+        ch.node_ordinal = 4;
+        let gsp = unsafe { &mut *ctx.gsp_session };
+        // The release cannot finish (no usable session): quarantine.
+        unsafe { hw.destroy_channel(Some(gsp), &mut ctx.bar0_map, 0, 0xc000_0002) };
+        assert_eq!(hw.stuck_channels(), 1);
+        let at = hw.stuck_retry_at_us.load(Ordering::Acquire);
+        let t0 = at - STUCK_RETRY_FALLBACK_US;
+        assert!(at != 0);
+        assert_eq!(hw.stuck_retry_left.load(Ordering::Acquire), STUCK_RETRIES);
+        // Before the time, with no recovery event: no try.
+        unsafe { stuck_retry_tick(ctx, t0 + 1) };
+        assert_eq!(hw.stuck_retry_at_us.load(Ordering::Acquire), at);
+        assert_eq!(hw.stuck_retry_left.load(Ordering::Acquire), STUCK_RETRIES);
+        // The event queue is not looked at again within the peek interval.
+        gsp.rc_events = gsp.rc_events.wrapping_add(1);
+        unsafe { stuck_retry_tick(ctx, t0 + 2) };
+        assert_eq!(hw.stuck_retry_at_us.load(Ordering::Acquire), at);
+        // The firmware's recovery event is seen: the try moves up.
+        let seen = t0 + 1 + STUCK_PEEK_US;
+        unsafe { stuck_retry_tick(ctx, seen) };
+        let early = hw.stuck_retry_at_us.load(Ordering::Acquire);
+        assert_eq!(early, seen + STUCK_RETRY_AFTER_EVENT_US);
+        assert_eq!(hw.stuck_retry_left.load(Ordering::Acquire), STUCK_RETRIES);
+        // A held device guard postpones the try to the next pass.
+        let held = GspLockGuard::acquire(unsafe { &*(&raw const ctx.gsp_lock) });
+        unsafe { stuck_retry_tick(ctx, early) };
+        assert_eq!(hw.stuck_retry_at_us.load(Ordering::Acquire), early);
+        drop(held);
+        // The try: still not released here, so the next one is scheduled.
+        unsafe { stuck_retry_tick(ctx, early) };
+        assert_eq!(hw.stuck_channels(), 1);
+        assert_eq!(
+            hw.stuck_retry_left.load(Ordering::Acquire),
+            STUCK_RETRIES - 1
+        );
+        let mut next = hw.stuck_retry_at_us.load(Ordering::Acquire);
+        assert_eq!(next, early + STUCK_RETRY_FALLBACK_US);
+        // The tries are bounded; after the last nothing is scheduled and
+        // the next timeout reset or device stop tries.
+        let mut tries = 1;
+        while next != 0 {
+            unsafe { stuck_retry_tick(ctx, next) };
+            tries += 1;
+            assert!(tries <= STUCK_RETRIES);
+            next = hw.stuck_retry_at_us.load(Ordering::Acquire);
+        }
+        assert_eq!(tries, STUCK_RETRIES);
+        assert_eq!(hw.stuck_retry_left.load(Ordering::Acquire), 0);
+        assert_eq!(hw.stuck_channels(), 1);
+        unsafe { stuck_retry_tick(ctx, u64::MAX / 2) };
+        assert_eq!(hw.stuck_retry_at_us.load(Ordering::Acquire), 0);
+        // A new quarantine gets its own tries; a release ends them.
+        let ch = &mut hw.channels[1];
+        ch.in_use = true;
+        ch.context_handle = 0xc000_0003;
+        ch.node_ordinal = 4;
+        unsafe { hw.destroy_channel(Some(gsp), &mut ctx.bar0_map, 0, 0xc000_0003) };
+        assert_eq!(hw.stuck_channels(), 2);
+        let at = hw.stuck_retry_at_us.load(Ordering::Acquire);
+        assert_eq!(hw.stuck_retry_left.load(Ordering::Acquire), STUCK_RETRIES);
+        hw.channels[0].in_use = false;
+        hw.channels[1].in_use = false;
+        unsafe { stuck_retry_tick(ctx, at) };
+        assert_eq!(hw.stuck_retry_at_us.load(Ordering::Acquire), 0);
+        assert_eq!(hw.stuck_retry_left.load(Ordering::Acquire), 0);
+        unsafe { GspRuntimeSession::destroy(ctx.gsp_session) };
+        ctx.gsp_session = null_mut();
+        unsafe { ExFreePoolWithTag(ctx.hw_exec.cast(), NVWIN_POOL_TAG) };
+        ctx.hw_exec = null_mut();
+    })
+}
+
 /// Issue 277 as measured on 2602, in the shared-group layout: the direct
 /// context is destroyed first and its channel stays as the holder of the
 /// group (`HwOrphan`); the compute node hangs; DestroyContext of the

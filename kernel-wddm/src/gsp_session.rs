@@ -257,6 +257,10 @@ pub struct GspRuntimeSession {
     /// Startup snapshot for GR discovery on this internal subdevice.
     pub r620_engines: Option<nv_win_core::rmapi::engines::EngineInventory>,
     pub internal_subdevice: u32,
+    /// Recovery events (`RC_TRIGGERED`) received since the session was
+    /// allocated, wrapping. The firmware answers the requests it left
+    /// unanswered for a hung channel after this event.
+    pub rc_events: u32,
     /// Power limit range the firmware reported, once a query of the policy table succeeded.
     power_range: Option<nv_win_core::rmapi::set_gate::PowerRange>,
     pub shm_dma: Option<DmaAllocation>,
@@ -502,6 +506,7 @@ impl GspRuntimeSession {
                     }
                     match RecoveryEvent::decode(&rpc, body) {
                         Ok(Some(fault)) => {
+                            self.rc_events = self.rc_events.wrapping_add(1);
                             klog::record(
                                 b"GspRc",
                                 u64::from(fault.engine),

@@ -5150,6 +5150,7 @@ unsafe extern "system" fn hw_completion_poller(start_ctx: Pvoid) {
         let ctx = unsafe { &mut *ptr };
         let mut any_pending = fences_pending;
         any_pending |= unsafe { service_deferred_submissions_ex(ctx, run_retire) };
+        unsafe { stuck_retry_tick(ctx, cur_us) };
         // Low-latency bounded spin (up to 50 us) when work is in flight or recently active
         // (20 ms burst window) so D3D12 multi-pass frames never hit 15.6 ms timer-tick stalls;
         // yield cleanly via KeDelayExecutionThread when genuinely idle.
@@ -8851,6 +8852,101 @@ unsafe fn retry_stuck_channels(
     let (found, released) = unsafe { hw.recover_stuck(Some(gsp), bar0_map, retained) };
     drop(hw.take_retired_queue());
     klog::record(b"TdrStuck", u64::from(found), u64::from(released), 0, 0);
+}
+
+/// The completion thread's part in releasing quarantined channels: a hung
+/// engine gets no reply to the stop within its wait, but the firmware
+/// answers once its own recovery of the channel is done (a recovery event,
+/// then the late replies). Without this the release is tried only at the
+/// next timeout reset or device stop, and hangs less than about 30 s apart
+/// accumulate slots (RTX 5090, 20.0.16.2610: two per round).
+///
+/// A try is due `STUCK_RETRY_AFTER_EVENT_US` after a recovery event or
+/// `STUCK_RETRY_FALLBACK_US` after the quarantine. While one is scheduled
+/// the event queue is looked at every `STUCK_PEEK_US` when the device guard
+/// is free. At most `STUCK_RETRIES` tries per quarantine, each bounded by
+/// `recover_stuck`. klog `StuckTry` (quarantined before, released now,
+/// tries left, 1 = after an event).
+///
+/// # Safety
+/// PASSIVE_LEVEL on the completion thread, holding no lock.
+#[inline(never)]
+unsafe fn stuck_retry_tick(ctx: &mut WddmAdapterContext, now_us: u64) {
+    let Some(hw) = (unsafe { ctx.hw_exec.as_ref() }) else {
+        return;
+    };
+    let at = hw.stuck_retry_at_us.load(Ordering::Acquire);
+    if at == 0 || ctx.gsp_session.is_null() {
+        return;
+    }
+    let mut after_event = false;
+    if now_us < at {
+        if now_us < hw.stuck_peek_at_us.load(Ordering::Acquire) {
+            return;
+        }
+        hw.stuck_peek_at_us.store(
+            now_us.saturating_add(crate::hw_exec::STUCK_PEEK_US),
+            Ordering::Release,
+        );
+        let Some(_owner) = GspLockGuard::try_acquire(&ctx.gsp_lock) else {
+            return;
+        };
+        let Some(gsp) = (unsafe { ctx.gsp_session.as_mut() }) else {
+            return;
+        };
+        gsp.drain_events_to_klog(&mut ctx.bar0_map);
+        if gsp.rc_events == hw.stuck_rc_mark.load(Ordering::Acquire) {
+            return;
+        }
+        hw.stuck_rc_mark.store(gsp.rc_events, Ordering::Release);
+        // The late replies follow the event: try shortly after it.
+        hw.stuck_retry_at_us.store(
+            now_us
+                .saturating_add(crate::hw_exec::STUCK_RETRY_AFTER_EVENT_US)
+                .min(at)
+                .max(1),
+            Ordering::Release,
+        );
+        hw.stuck_event_seen.store(1, Ordering::Release);
+        return;
+    }
+    if hw.stuck_event_seen.swap(0, Ordering::AcqRel) != 0 {
+        after_event = true;
+    }
+    // The order of the timeout reset: dispatch mutex, then the device guard.
+    let Some(_dispatch) = (unsafe { ctx.dispatch_mutex.acquire() }) else {
+        return;
+    };
+    let Some(_owner) = GspLockGuard::try_acquire(&ctx.gsp_lock) else {
+        // Work in flight: the next pass of the thread tries again.
+        return;
+    };
+    let before = hw.stuck_channels();
+    unsafe {
+        retry_stuck_channels(
+            ctx.hw_exec,
+            ctx.gsp_session,
+            &mut ctx.bar0_map,
+            &ctx.state_lock,
+            &ctx.tracking,
+            &ctx.paging_batches,
+        )
+    };
+    let Some(hw) = (unsafe { ctx.hw_exec.as_ref() }) else {
+        return;
+    };
+    if let Some(gsp) = unsafe { ctx.gsp_session.as_ref() } {
+        hw.stuck_rc_mark.store(gsp.rc_events, Ordering::Release);
+    }
+    let after = hw.stuck_channels();
+    hw.settle_stuck_retry(now_us);
+    klog::record(
+        b"StuckTry",
+        before as u64,
+        before.saturating_sub(after) as u64,
+        u64::from(hw.stuck_retry_left.load(Ordering::Acquire)),
+        u64::from(after_event),
+    );
 }
 
 /// True while a channel of `context` is still allocated. A quarantined

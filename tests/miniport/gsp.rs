@@ -3120,6 +3120,9 @@ enum Hung {
     RefusedStops,
     /// The firmware answers the retry but refuses the channel free.
     RefusedFree,
+    /// Two quarantined channels: the first asked about gets no reply, and
+    /// the pass goes on to the second.
+    SkippedSilent,
     /// The retry's channel free gets no reply, the firmware frees the
     /// channel afterwards, and the repeated free finds no object.
     DelayedFree,
@@ -3338,6 +3341,54 @@ fn hung_release(
     // The context is gone: a second destroy finds nothing and asks nothing.
     unsafe { hw.destroy_channel(Some(s), &mut f.bar, u64::MAX, 11) };
     assert_eq!(f.bar.read32(NV_PGSP_QUEUE_HEAD_0), first + 1);
+    if case == Hung::SkippedSilent {
+        // A second quarantined channel in a later slot, in a group of its
+        // own; all that is left of it in the firmware is that group.
+        let other = group + 0x100;
+        hw.quarantined_member_for_test(9, 0);
+        hw.channels[9].guest_of = 0;
+        hw.channels[9].tsg_handle = other;
+        let mut buf = [0u8; 16];
+        let n = nv_win_core::gpu::gsp_rpc::FreePayload {
+            client: 123,
+            parent: 234,
+            object: other,
+            status: 0,
+        }
+        .encode(&mut buf)
+        .unwrap();
+        let free = (func::FREE, buf[..n].to_vec());
+        // The firmware does not answer the stop for slot 0 within its wait
+        // (request first + 1). The free for slot 9 (first + 2) is answered,
+        // after the two stop replies that come late and are dropped by
+        // sequence. The pass does not end at the missing reply.
+        reply(f, first, stop, 0);
+        reply(f, first + 1, &forced[0], 0);
+        reply(f, first + 2, &free, 0);
+        crate::host::script_reply_jump(first + 3);
+        assert_eq!(
+            unsafe { hw.recover_stuck(Some(s), &mut f.bar, u64::MAX) },
+            (2, 1)
+        );
+        sent_matches(f, first + 1, &[forced[0].clone(), free]);
+        assert!(hw.channels[0].in_use && hw.channels[0].stuck);
+        assert!(!hw.channels[9].in_use);
+        assert_eq!(hw.stuck_channels(), 1);
+        // The firmware answers for slot 0 as well.
+        let base = first + 3;
+        for (i, entry) in forced.iter().enumerate() {
+            reply(f, base + i as u32, entry, 0);
+        }
+        crate::host::script_reply_tail(Some(base + forced.len() as u32));
+        assert_eq!(
+            unsafe { hw.recover_stuck(Some(s), &mut f.bar, u64::MAX) },
+            (1, 1)
+        );
+        crate::host::script_reply_tail(None);
+        sent_matches(f, base, &forced);
+        assert!(!hw.channels[0].in_use && hw.stuck_channels() == 0);
+        return;
+    }
     // A retry against a firmware that is still silent costs one request
     // and leaves the quarantine as it is. It is always immediate.
     assert_eq!(
@@ -3470,6 +3521,15 @@ fn a_refused_free_keeps_the_quarantine_and_the_next_pass_resumes() {
 fn a_free_answered_late_is_not_asked_for_forever() {
     let before = crate::host::pool_balance();
     HUNG_RELEASE.set(Some(Hung::DelayedFree));
+    gr_token_failure(3, None);
+    HUNG_RELEASE.set(None);
+    assert_eq!(crate::host::pool_balance(), before);
+}
+
+#[test]
+fn a_pass_skips_a_channel_that_gets_no_reply_and_asks_the_others() {
+    let before = crate::host::pool_balance();
+    HUNG_RELEASE.set(Some(Hung::SkippedSilent));
     gr_token_failure(3, None);
     HUNG_RELEASE.set(None);
     assert_eq!(crate::host::pool_balance(), before);

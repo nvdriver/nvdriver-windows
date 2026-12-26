@@ -4,6 +4,16 @@ Running engineering log for `nvdriver-windows` (latest status at the top). Updat
 
 ---
 
+## 2026-12-25 · 277 · Quarantined channels are tried again from the completion thread (trial build 20.0.16.2607, pre-flight)
+
+Issue #277, PR #286, after the hardware run of `a5de758` (job hx, build 2607 / 2610). `main` `5daa788` (#288) merged. Offline only; nothing here ran in the VM or on the card.
+
+- MEASURED (job hx, RTX 5090, 2607/2610): 10 `nowait` rounds, 9 hangs, 0 bugchecks, `RstTmoRet 0` in all. The immediate stop got no reply within 500 ms in 8 of 8 quarantined rounds; three late replies (function 0x4c, result 0) arrive about 0.75 s after `RstTmoRet`, right after the firmware's recovery event (`GspRc` exception 0x2d). Quarantined slots were retried only at the next reset or device stop, and the pass stopped at the first slot without a reply: with hangs under about 30 s apart they accumulated, two slots per round (`TdrStuck 2/0, 3/0, 4/0`).
+- Change `[V]`: `recover_stuck` skips a channel whose request gets no reply and asks the others; a pass ends after `STUCK_PASS_SILENT_MAX` (2) requests without a reply or `STUCK_PASS_BOUND_US` (1.5 s).
+- Change `[V]`: the completion thread tries the release again (`stuck_retry_tick`, klog `StuckTry`: quarantined before, released now, tries left, 1 = after an event): `STUCK_RETRY_AFTER_EVENT_US` (100 ms) after a recovery event (the session counts `RC_TRIGGERED`; the event queue is looked at every 100 ms while a try is scheduled and the device guard is free), else `STUCK_RETRY_FALLBACK_US` (2 s) after the quarantine; at most `STUCK_RETRIES` (5) per quarantine, under the dispatch mutex and the device guard (try-acquire; a held guard postpones).
+- INFERRED: the recovery event of any channel moves the try up (the event's channel field is not matched against the quarantined slot); a try on a firmware that is still silent holds the dispatch mutex for up to two 500 ms waits.
+- Guest re-check: `nowait` rounds 20 s apart: `StuckTry` records, slots released without a reset (`HwUnstuck` result 0, `HwOrphanEnd`), slot count back to its start between rounds; no bugcheck; completion latency during a try (cp once after a round).
+
 ## 2026-12-25 · 277 · Quarantine re-ported onto the shared-group release (trial build 20.0.16.2607, pre-flight)
 
 Issue #277, PR #286. `main` `abe030c` (#198) merged into `fix/reset-with-hung-engine`; the release path was re-ported, not merged by hand line for line. Offline only; nothing here ran in the VM or on the card.

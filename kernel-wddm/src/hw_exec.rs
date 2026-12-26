@@ -1007,7 +1007,35 @@ pub struct HwExecManager {
     /// Bitmask of channels with a live `sem_cpu_va` so `scan_channel_fences`
     /// only touches active channel cache lines instead of streaming every slot.
     pub active_channel_mask: [AtomicU64; CHANNEL_MASK_WORDS],
+    /// When the completion thread next tries to release the quarantined
+    /// channels (microseconds of interrupt time; 0 = nothing scheduled).
+    pub stuck_retry_at_us: AtomicU64,
+    /// Scheduled tries left. `DxgkDdiResetFromTimeout` and teardown try
+    /// regardless of it.
+    pub stuck_retry_left: AtomicU32,
+    /// The session's count of recovery events at the last quarantine or try.
+    pub stuck_rc_mark: AtomicU32,
+    /// When the completion thread next looks for a recovery event.
+    pub stuck_peek_at_us: AtomicU64,
+    /// Nonzero when the scheduled try follows a recovery event.
+    pub stuck_event_seen: AtomicU32,
 }
+
+/// A quarantined channel is tried again this long after its quarantine when
+/// no recovery event was seen: the stop of a hung channel was answered 1.2 to
+/// 1.7 s after it was sent (RTX 5090, 20.0.16.2610).
+pub const STUCK_RETRY_FALLBACK_US: u64 = 2_000_000;
+/// ... and this long after the firmware's recovery event (`GspRc`), which
+/// preceded the late replies by about 0.75 s at most.
+pub const STUCK_RETRY_AFTER_EVENT_US: u64 = 100_000;
+/// Scheduled tries per quarantine; the next reset or stop tries after them.
+pub const STUCK_RETRIES: u32 = 5;
+/// How often the completion thread looks for the recovery event.
+pub const STUCK_PEEK_US: u64 = 100_000;
+/// One pass over the quarantined channels ends after this many requests
+/// without a reply (each costs one 500 ms wait) or after this long.
+pub const STUCK_PASS_SILENT_MAX: u32 = 2;
+pub const STUCK_PASS_BOUND_US: u64 = 1_500_000;
 
 #[inline(never)]
 fn fill_invalid_pdes_4k(dma: &mut DmaAllocation, dual: bool) {
@@ -4317,6 +4345,45 @@ impl HwExecManager {
             u64::from(ch.chan_handle),
             u64::from(ch.node_ordinal),
         );
+        self.schedule_stuck_retry(now_us().saturating_add(STUCK_RETRY_FALLBACK_US), true);
+    }
+
+    /// Schedules the completion thread's next try. `fresh` gives a new
+    /// quarantine its full number of tries; an earlier time already
+    /// scheduled is kept.
+    pub fn schedule_stuck_retry(&self, at_us: u64, fresh: bool) {
+        if fresh {
+            self.stuck_retry_left
+                .store(STUCK_RETRIES, Ordering::Release);
+        }
+        let at = at_us.max(1);
+        let cur = self.stuck_retry_at_us.load(Ordering::Acquire);
+        if cur == 0 || at < cur {
+            self.stuck_retry_at_us.store(at, Ordering::Release);
+        }
+    }
+
+    /// After a scheduled try: another one if channels are still quarantined
+    /// and tries are left. Returns whether one is scheduled.
+    pub fn settle_stuck_retry(&self, now: u64) -> bool {
+        self.stuck_retry_at_us.store(0, Ordering::Release);
+        if self.stuck_channels() == 0 {
+            self.stuck_retry_left.store(0, Ordering::Release);
+            return false;
+        }
+        let left = self.stuck_retry_left.load(Ordering::Acquire);
+        if left == 0 {
+            return false;
+        }
+        self.stuck_retry_left.store(left - 1, Ordering::Release);
+        if left == 1 {
+            return false;
+        }
+        self.stuck_retry_at_us.store(
+            now.saturating_add(STUCK_RETRY_FALLBACK_US).max(1),
+            Ordering::Release,
+        );
+        true
     }
 
     /// Test fixture: slot `slot` is a channel of another context in the
@@ -4345,8 +4412,12 @@ impl HwExecManager {
     }
 
     /// Tries again to release every quarantined channel, with an immediate
-    /// stop. Stops at the first request without a reply, so a firmware that
-    /// is still busy costs one timeout, not one per channel. Returns
+    /// stop. A channel whose request gets no reply is skipped and the others
+    /// are still asked: the firmware answers for a channel once its own
+    /// recovery of that channel is done, so an old one may answer while the
+    /// newest does not (and the reverse). The pass ends after
+    /// `STUCK_PASS_SILENT_MAX` requests without a reply or
+    /// `STUCK_PASS_BOUND_US`, whichever comes first. Returns
     /// (quarantined before, released now). klog `HwUnstuck` (slot, result:
     /// 0 released, 1 kept, 2 no reply).
     ///
@@ -4360,7 +4431,8 @@ impl HwExecManager {
         retained: u64,
     ) -> (u32, u32) {
         let (mut found, mut released) = (0u32, 0u32);
-        let mut silent = false;
+        let mut silent = 0u32;
+        let deadline = now_us().saturating_add(STUCK_PASS_BOUND_US);
         let mut asked = [0u64; MAX_HW_CHANNELS / 64];
         // The channels that joined a group before the group's owner: a
         // group is freed after its last member.
@@ -4378,7 +4450,7 @@ impl HwExecManager {
             }
             found += 1;
             // A holder whose group still has a member is not asked about.
-            if silent || self.has_guests(i) {
+            if silent >= STUCK_PASS_SILENT_MAX || now_us() >= deadline || self.has_guests(i) {
                 continue;
             }
             let vi = self.channels[i].vaspace_idx;
@@ -4411,11 +4483,11 @@ impl HwExecManager {
                         && self.channels[h].stuck
                     {
                         asked[h / 64] |= 1u64 << (h % 64);
-                        silent |= self.channels[h].release_silent;
+                        silent += u32::from(self.channels[h].release_silent);
                     }
                 }
                 release::Retry::Kept => {}
-                release::Retry::Silent => silent = true,
+                release::Retry::Silent => silent += 1,
             }
         }
         (found, released)
