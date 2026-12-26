@@ -9,11 +9,11 @@
 //! is what makes Dxgkrnl create hardware queues. It is IGNORED while
 //! [`SUBMIT_READY`] is false.
 //!
-//! BOUNDARY (not derived from stock yet, so not written): which channel a
-//! queue submits on, how the queue's progress fence gets its value, and the
-//! node list without the two software roles. Until then no queue is bound
-//! and a submission to a tracked queue is refused before any register is
-//! written.
+//! Each queue has a channel of its own and its submissions go through
+//! [`run::Run`]. [`SUBMIT_READY`] still keeps the node unadvertised.
+#[path = "hwq/run.rs"]
+pub(crate) mod run;
+
 use super::intr;
 use core::sync::atomic::{AtomicU32, Ordering};
 use nv_win_core::scheduler::hw_queue::{Progress, Table};

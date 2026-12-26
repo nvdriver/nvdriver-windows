@@ -432,6 +432,11 @@ impl Table {
 /// (`d3dkmddi.h`, WDDM 2.4): the node takes hardware queues.
 pub const NODE_CONTEXT_SCHEDULING: u32 = 1;
 
+/// `MaxInFlightHwQueueBuffers` (bits 16..31): how many buffers of a queue
+/// Dxgkrnl hands the driver before the progress fence moves. Ours, well below
+/// [`DEPTH`]; stock takes its value from adapter settings.
+pub const NODE_MAX_IN_FLIGHT: u32 = 8 << 16;
+
 #[cfg(test)]
 mod tests {
     use super::*;
