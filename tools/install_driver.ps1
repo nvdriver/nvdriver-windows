@@ -20,6 +20,10 @@ param(
     [switch]$BuildFromSource,
     [switch]$EnableTestSigning,
     [switch]$SkipTestSigningCheck,
+    # Accept that no GPU listed in the INF is present (for example an eGPU enclosure that is
+    # switched off): stage the package without changing display class keys. A present GPU
+    # still goes through the normal bind and startup checks.
+    [switch]$AllowAbsentGpu,
     [string]$PackageDir = ""
 )
 
@@ -199,7 +203,8 @@ function Get-NvStagedPackages {
 $stagedBefore = Get-NvStagedPackages
 $stagedBeforeKnown = ($null -ne $stagedBefore)
 $stagedBefore = @($stagedBefore | Where-Object { $_ })
-$packageVersion = Get-NvInfDriverVersion -InfText (Get-Content -Raw -LiteralPath $InfPath)
+$infText = Get-Content -Raw -LiteralPath $InfPath
+$packageVersion = Get-NvInfDriverVersion -InfText $infText
 
 Write-Host "==> Installing $InfPath via pnputil..." -ForegroundColor Cyan
 $pnpOut = pnputil /add-driver $InfPath /install | Out-String
@@ -265,6 +270,22 @@ $probeBoundDevices = {
         }
     }
     return $found
+}
+
+# -AllowAbsentGpu: when no device the INF binds is present at all, there is nothing to wait for.
+if ($AllowAbsentGpu) {
+    $presentIds = if (Get-Command Get-PnpDevice -ErrorAction SilentlyContinue) {
+        Get-PnpDevice -PresentOnly -ErrorAction Stop | ForEach-Object { $_.InstanceId }
+    } else {
+        Get-CimInstance -ClassName Win32_PnPEntity -Filter "Present=TRUE" -ErrorAction Stop | ForEach-Object { $_.PNPDeviceID }
+    }
+    $infIds = Get-NvInfDeviceIds -InfText $infText
+    if (@(Find-NvPresentInfDevices -PresentInstanceIds $presentIds -InfDeviceIds $infIds).Count -eq 0) {
+        # No bound adapter to verify or wire. Keep the staged package for hot-plug.
+        Flush-SystemDrive
+        Write-Warning "Installation staged; no listed GPU is present (pnputil exit $pnpExit). UMD registry paths were left unchanged. Connect the GPU and verify binding and startup."
+        exit 0
+    }
 }
 
 $installState = Wait-NvDriverBindState -Probe $probeBoundDevices -PnpExit $pnpExit -MaxAttempts 5 -DelaySeconds 1
