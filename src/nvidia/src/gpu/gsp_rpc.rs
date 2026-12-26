@@ -674,18 +674,7 @@ impl RpcHeader {
         if bytes.len() < RPC_HEADER_BYTES {
             return Err(Error::BufferTooSmall);
         }
-        let rd =
-            |o: usize| u32::from_le_bytes([bytes[o], bytes[o + 1], bytes[o + 2], bytes[o + 3]]);
-        let hdr = Self {
-            header_version: rd(0),
-            signature: rd(4),
-            length: rd(8),
-            function: rd(12),
-            rpc_result: rd(16),
-            rpc_result_private: rd(20),
-            sequence: rd(24),
-            cpu_rm_gfid: rd(28),
-        };
+        let hdr = Self::read(bytes);
         if hdr.header_version != RPC_HEADER_VERSION {
             return Err(Error::BadVersion);
         }
@@ -696,6 +685,25 @@ impl RpcHeader {
             return Err(Error::BadLength);
         }
         Ok(hdr)
+    }
+
+    /// Reads the raw 32-byte RPC header without checking `header_version` or `signature`.
+    ///
+    /// Stock `GspMsgQueueReceiveStatus` (`_nv000342rm`) and `_kgspRpcDrainOneEvent` do not check
+    /// `header_version` or `signature` on received status elements. Panics if `bytes.len() < 32`.
+    pub fn read(bytes: &[u8]) -> Self {
+        let rd =
+            |o: usize| u32::from_le_bytes([bytes[o], bytes[o + 1], bytes[o + 2], bytes[o + 3]]);
+        Self {
+            header_version: rd(0),
+            signature: rd(4),
+            length: rd(8),
+            function: rd(12),
+            rpc_result: rd(16),
+            rpc_result_private: rd(20),
+            sequence: rd(24),
+            cpu_rm_gfid: rd(28),
+        }
     }
 
     pub const fn status(&self) -> NvStatus {
@@ -783,6 +791,74 @@ pub fn message_checksum(bytes: &[u8]) -> u32 {
         acc ^= tail;
     }
     (acc as u32) ^ ((acc >> 32) as u32)
+}
+
+/// Packs an R580 `GSP_MSG_QUEUE_ELEMENT` (`0x30`-byte header + `0x20`-byte `RpcHeader` + payload)
+/// into `frame`, returning `(total_bytes, elem_count)`.
+///
+/// Exact layout (`+0x20` checksum, `+0x24` seqNum, `+0x28` elemCount) and 64-bit XOR-fold
+/// checksum match stock `GspMsgQueueSendCommand` (`_nv000343rm`).
+pub fn pack_message(
+    frame: &mut [u8],
+    seq_num: u32,
+    rpc: &RpcHeader,
+    payload: &[u8],
+) -> Result<(usize, u32), Error> {
+    let rpc_len = rpc.length as usize;
+    if !(RPC_HEADER_BYTES..=RPC_MAX_LENGTH).contains(&rpc_len) {
+        return Err(Error::BadLength);
+    }
+    let total = MSG_ELEM_HEADER_BYTES
+        .checked_add(RPC_HEADER_BYTES)
+        .and_then(|n| n.checked_add(payload.len()))
+        .ok_or(Error::BadLength)?;
+    if frame.len() < total || rpc_len != RPC_HEADER_BYTES + payload.len() {
+        return Err(Error::BufferTooSmall);
+    }
+    zero_slice(&mut frame[..MSG_ELEM_HEADER_BYTES]);
+    let elem_count = total.div_ceil(MSG_PAGE_BYTES) as u32;
+    frame[0x24..0x28].copy_from_slice(&seq_num.to_le_bytes());
+    frame[0x28..0x2c].copy_from_slice(&elem_count.to_le_bytes());
+    rpc.encode(&mut frame[MSG_ELEM_HEADER_BYTES..MSG_ELEM_HEADER_BYTES + RPC_HEADER_BYTES])?;
+    copy_slice(
+        &mut frame[MSG_ELEM_HEADER_BYTES + RPC_HEADER_BYTES..total],
+        payload,
+    );
+    let aligned_total = (total + 7) & !7;
+    if frame.len() >= aligned_total {
+        zero_slice(&mut frame[total..aligned_total]);
+    }
+    let csum = message_checksum(&frame[0..total]);
+    frame[0x20..0x24].copy_from_slice(&csum.to_le_bytes());
+    Ok((total, elem_count))
+}
+
+/// Verifies checksum and decodes an R580 `GSP_MSG_QUEUE_ELEMENT` frame into
+/// `(seq_num, RpcHeader, payload)`.
+pub fn unpack_message(frame: &[u8]) -> Result<(u32, RpcHeader, &[u8]), Error> {
+    if frame.len() < MSG_ELEM_HEADER_BYTES + RPC_HEADER_BYTES {
+        return Err(Error::BufferTooSmall);
+    }
+    let rpc = RpcHeader::decode(&frame[MSG_ELEM_HEADER_BYTES..])?;
+    let rpc_len = rpc.length as usize;
+    if !(RPC_HEADER_BYTES..=RPC_MAX_LENGTH).contains(&rpc_len) {
+        return Err(Error::BadLength);
+    }
+    let total = MSG_ELEM_HEADER_BYTES
+        .checked_add(rpc_len)
+        .ok_or(Error::BadLength)?;
+    if total > frame.len() {
+        return Err(Error::BadLength);
+    }
+    if message_checksum(&frame[0..total]) != 0 {
+        return Err(Error::BadChecksum);
+    }
+    let seq_num = u32::from_le_bytes([frame[0x24], frame[0x25], frame[0x26], frame[0x27]]);
+    Ok((
+        seq_num,
+        rpc,
+        &frame[MSG_ELEM_HEADER_BYTES + RPC_HEADER_BYTES..total],
+    ))
 }
 
 /// Packs an R620 MCTP+NVDM `GSP_MSG_QUEUE_ELEMENT` frame carrying a vGPU RPC.
@@ -1756,6 +1832,7 @@ pub struct ContinuationAssembler {
     primary_status: u32,
     last_status: u32,
     fragmented: bool,
+    has_gap: bool,
 }
 
 impl ContinuationAssembler {
@@ -1769,11 +1846,12 @@ impl ContinuationAssembler {
             primary_status: RPC_RESULT_SENTINEL,
             last_status: RPC_RESULT_SENTINEL,
             fragmented: false,
+            has_gap: false,
         }
     }
 
     pub const fn is_complete(&self) -> bool {
-        self.received_primary && self.received_bytes >= self.expected_payload_len
+        self.received_primary && !self.has_gap && self.received_bytes >= self.expected_payload_len
     }
 
     pub const fn received_bytes(&self) -> usize {
@@ -1801,9 +1879,11 @@ impl ContinuationAssembler {
     }
 
     pub fn push(&mut self, hdr: &RpcHeader, payload: &[u8], out: &mut [u8]) -> Result<bool, Error> {
+        let declared_span = hdr.length.saturating_sub(RPC_HEADER_BYTES as u32) as usize;
         if hdr.sequence != self.expected_seq {
             return Err(Error::BadLength);
         }
+        let had_gap = self.has_gap;
         if !self.received_primary {
             if hdr.function != self.expected_func {
                 return Err(Error::BadSignature);
@@ -1816,7 +1896,7 @@ impl ContinuationAssembler {
         let rem = self
             .expected_payload_len
             .saturating_sub(self.received_bytes);
-        let take = payload.len().min(rem);
+        let take = if had_gap { 0 } else { payload.len().min(rem) };
         if self.received_bytes + take > out.len() {
             return Err(Error::BufferTooSmall);
         }
@@ -1827,6 +1907,7 @@ impl ContinuationAssembler {
         self.last_status = hdr.rpc_result;
         self.fragmented |= hdr.function == func::CONTINUATION_RECORD;
         self.received_bytes += take;
+        self.has_gap = had_gap || payload.len() < declared_span;
         self.expected_seq = self.expected_seq.wrapping_add(1);
         Ok(self.is_complete())
     }
@@ -2310,5 +2391,69 @@ mod tests {
         assert_eq!(s.console_mem_size, 0);
         s.set_r580_console_mem_size(false, true, 0x30_0000, true, false);
         assert_eq!(s.console_mem_size, 0);
+    }
+
+    #[test]
+    fn r580_pack_and_unpack_message_roundtrip_and_checksum() {
+        let payload = [0x11u8, 0x22, 0x33, 0x44, 0x55];
+        let rpc = RpcHeader::request(func::GSP_RM_CONTROL, payload.len() as u32, 7, 0);
+        let mut frame = [0xa5u8; MSG_PAGE_BYTES];
+        let (total, elem_count) = pack_message(&mut frame, 42, &rpc, &payload).unwrap();
+        assert_eq!(
+            total,
+            MSG_ELEM_HEADER_BYTES + RPC_HEADER_BYTES + payload.len()
+        );
+        assert_eq!(elem_count, 1);
+        assert_eq!(message_checksum(&frame[..total]), 0);
+
+        let (seq, decoded, body) = unpack_message(&frame[..total]).unwrap();
+        assert_eq!(seq, 42);
+        assert_eq!(decoded, rpc);
+        assert_eq!(body, &payload);
+
+        // Corrupt a payload byte -> BadChecksum.
+        frame[MSG_ELEM_HEADER_BYTES + RPC_HEADER_BYTES] ^= 1;
+        assert_eq!(unpack_message(&frame[..total]), Err(Error::BadChecksum));
+        // Short buffer -> BufferTooSmall.
+        assert_eq!(unpack_message(&frame[..16]), Err(Error::BufferTooSmall));
+    }
+
+    #[test]
+    fn continuation_assembler_preserves_short_declared_span_gaps() {
+        // Primary frame declares 4 bytes but only delivers 2 -> later continuation must not shift.
+        let mut asm = ContinuationAssembler::new(0x1234, 7, 4);
+        let mut out = [0u8; 4];
+        let primary = RpcHeader::request(0x1234, 4, 7, 0);
+        assert!(!asm.push(&primary, b"AB", &mut out).unwrap());
+        let cont = RpcHeader::request(func::CONTINUATION_RECORD, 2, 8, 0);
+        assert!(!asm.push(&cont, b"CD", &mut out).unwrap());
+        assert!(!asm.is_complete());
+        assert_eq!(asm.received_bytes(), 2);
+        assert_eq!(&out[..2], b"AB");
+
+        // Short continuation keeps gap against later continuation.
+        let mut asm = ContinuationAssembler::new(0x1234, 20, 6);
+        let mut out = [0xee; 6];
+        let primary = RpcHeader::request(0x1234, 2, 20, 0);
+        assert!(!asm.push(&primary, b"AB", &mut out).unwrap());
+        let short_cont = RpcHeader::request(func::CONTINUATION_RECORD, 4, 21, 0);
+        assert!(!asm.push(&short_cont, b"CD", &mut out).unwrap());
+        let later_cont = RpcHeader::request(func::CONTINUATION_RECORD, 2, 22, 0);
+        assert!(!asm.push(&later_cont, b"EF", &mut out).unwrap());
+        assert!(!asm.is_complete());
+        assert_eq!(asm.received_bytes(), 4);
+        assert_eq!(&out, b"ABCD\xee\xee");
+
+        // Over-declared primary bytes remain incomplete even when out is already filled.
+        let mut asm = ContinuationAssembler::new(0x1234, 30, 4);
+        let mut out = [0u8; 4];
+        let primary = RpcHeader::request(0x1234, 6, 30, 0);
+        assert!(!asm.push(&primary, b"ABCD", &mut out).unwrap());
+        assert!(!asm.is_complete());
+        let cont = RpcHeader::request(func::CONTINUATION_RECORD, 2, 31, 0);
+        assert!(!asm.push(&cont, b"EF", &mut out).unwrap());
+        assert!(!asm.is_complete());
+        assert_eq!(asm.received_bytes(), 4);
+        assert_eq!(&out, b"ABCD");
     }
 }
