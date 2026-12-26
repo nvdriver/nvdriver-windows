@@ -79,6 +79,15 @@ class SuitePair(unittest.TestCase):
             self.assertFalse(report["passed"])
             self.assertEqual(report["metrics"][name + ".rate"]["percent_of_stock"], 50)
 
+    def test_matching_wukong_scorecards(self):
+        for doc in (self.stock, self.port):
+            add_cuda(doc)
+        runs = self.port["wk"]["runs"]
+        runs[2] = dict(runs[0])
+        report = compare(self.stock, self.port)
+        self.assertEqual(report["scope"], "six_workloads")
+        self.assertAlmostEqual(report["metrics"]["wk.avg"]["percent_of_stock"], 10900 / 122)
+
     def test_invalid_six(self):
         add_cuda(self.stock)
         with self.assertRaises(ValueError):
@@ -103,7 +112,7 @@ class SuitePair(unittest.TestCase):
             lambda d: d["dtoh"].update(higher_is_better=False),
             lambda d: d["fill"].update(unit="GB/s"),
             lambda d: d["fill"]["runs"].pop(),
-            lambda d: d["wk"]["runs"].__setitem__(1, d["wk"]["runs"][0]),
+            lambda d: d["wk"]["runs"][1].update(tag="r1"),
             lambda d: d["fill"]["runs"][0].update(tag="warm"),
             lambda d: d["fill"]["runs"][0].update(tag="r2"),
             lambda d: d["fill"]["runs"][0].update(ns=d["fill"]["runs"][1]["ns"]),

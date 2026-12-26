@@ -167,10 +167,11 @@ def validate(doc, driver, cuda_records):
                 require(type(r["score"]) is int and r["kind"] == KINDS[name],
                         f"{name}: invalid 3DMark result or wrong API")
                 config = text(r, "app")
-            fields = ("avg", "low5", "min", "max") if name == "wk" else (*METRICS[name], "frames")
-            sample = tuple(r[k] for k in fields)
-            require(sample not in seen, f"{name}: duplicate sample")
-            seen.add(sample)
+            # Independent Wukong scorecards can agree on all four whole-FPS readings.
+            if name != "wk":
+                sample = tuple(r[k] for k in (*METRICS[name], "frames"))
+                require(sample not in seen, f"{name}: duplicate sample")
+                seen.add(sample)
             require(settings.setdefault(name, config) == config, f"{name}: settings changed")
         for key in METRICS[name]:
             stats[f"{name}.{key}"] = checked_stats(block, name, key)
