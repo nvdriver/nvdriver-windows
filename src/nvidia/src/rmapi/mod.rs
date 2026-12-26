@@ -118,6 +118,7 @@ struct RmObjectEntry {
     va: Option<va::Reference>,
     memory: Option<memory::objects::Reference>,
     memory_duped: bool,
+    cuda_limit: crate::gpu::cuda_limit::DeviceCudaLimit,
 }
 
 impl RmObjectEntry {
@@ -137,8 +138,24 @@ impl RmObjectEntry {
             va: None,
             memory: None,
             memory_duped: false,
+            cuda_limit: crate::gpu::cuda_limit::DeviceCudaLimit::EMPTY,
         }
     }
+}
+
+/// Caller-scoped plan produced by [`RmServer::cuda_limit_plan`] for `0x0080_1909`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CudaLimitPlan {
+    /// Completed locally on the host without a GSP-RM RPC.
+    CompleteLocally(NvStatus),
+    /// Must forward `wire_cmd` (`0x0080_2009`) to GSP-RM and settle via
+    /// [`RmServer::cuda_limit_reconcile`].
+    Forward {
+        object_index: usize,
+        wire_cmd: u32,
+        rollback: Option<u32>,
+        was_confirmed_active: bool,
+    },
 }
 
 /// Snapshot of Windows `RTL_OSVERSIONINFOEXW` (`0x11c` bytes) captured via
@@ -239,6 +256,10 @@ pub struct RmServer {
     pid_vram_source: Option<pid_info::PidVramSource>,
     /// Current `NV2080_CTRL_GPU_RECOVERY_ACTION_*` derived from GSP-RM `RECOVERY_ACTION` events.
     recovery_action: u32,
+    /// Number of live caller `0x0080` devices with a confirmed active CUDA Force-P2 limit (`#253`).
+    cuda_limit_active_devices: u32,
+    /// Queued `0x0080_2004` (`INTERNAL_PERF_CUDA_LIMIT_DISABLE`) obligations from freed devices (`#253`).
+    cuda_limit_pending_disables: crate::gpu::cuda_limit::PendingCudaLimitDisables,
     clocks: Option<ClockTelemetry>,
     wide_memory: Option<WideMemoryFields>,
     base_private: Option<BasePrivateFields>,
@@ -286,6 +307,8 @@ impl RmServer {
             pid_vram_ctx: 0,
             pid_vram_source: None,
             recovery_action: 0,
+            cuda_limit_active_devices: 0,
+            cuda_limit_pending_disables: crate::gpu::cuda_limit::PendingCudaLimitDisables::new(),
             clocks: None,
             wide_memory: None,
             base_private: None,
@@ -323,6 +346,8 @@ impl RmServer {
         self.pid_vram_ctx = 0;
         self.pid_vram_source = None;
         self.recovery_action = 0;
+        self.cuda_limit_active_devices = 0;
+        self.cuda_limit_pending_disables = crate::gpu::cuda_limit::PendingCudaLimitDisables::new();
         self.registration = identity::Registration::EMPTY;
         self.clocks = None;
         self.wide_memory = None;
@@ -841,7 +866,170 @@ impl RmServer {
             // Device +1A8 remains populated through release (1408491B0).
             self.spaces.release(r);
         }
+        let lim = &mut self.objects[index].cuda_limit;
+        let was_confirmed = lim.refcnt > 0 && !lim.desynced;
+        let needed = lim.needs_disable();
+        if was_confirmed {
+            self.cuda_limit_active_devices = self.cuda_limit_active_devices.saturating_sub(1);
+        }
+        if needed && self.cuda_limit_active_devices == 0 {
+            self.cuda_limit_pending_disables.stash_from_device(lim);
+        } else {
+            lim.clear();
+        }
         self.objects[index] = RmObjectEntry::empty();
+    }
+
+    /// Plans a caller-scoped `NV0080_CTRL_CMD_PERF_CUDA_LIMIT_SET_CONTROL` (`0x0080_1909`, 1 B)
+    /// request against the caller's own `NV01_DEVICE_0` (`0x0080`) object (`#253`).
+    ///
+    /// - Keeps separate per-device refcounts so one caller cannot underflow or clear another
+    ///   caller's active limit, and exiting/freeing a caller device cleans up only its own count.
+    /// - Suppresses redundant `0x0080_2009` RPCs on the shared internal GSP device whenever
+    ///   another live caller already holds a confirmed active limit (`active_devices > 0`).
+    pub fn cuda_limit_plan(
+        &mut self,
+        h_client: u32,
+        h_object: u32,
+        params: &[u8],
+    ) -> Result<CudaLimitPlan, NvStatus> {
+        use crate::gpu::cuda_limit::SetControlPlan;
+        if h_client == 0 || !self.has_client(h_client) {
+            return Err(NvStatus::INVALID_CLIENT);
+        }
+        let index = self
+            .object_index(h_client, h_object)
+            .map_err(|_| NvStatus::OBJECT_NOT_FOUND)?;
+        if self.objects[index].class_id != rm_class::NV01_DEVICE_0 {
+            return Err(NvStatus::NOT_SUPPORTED);
+        }
+        let was_confirmed_active =
+            self.objects[index].cuda_limit.refcnt > 0 && !self.objects[index].cuda_limit.desynced;
+        match self.objects[index]
+            .cuda_limit
+            .plan_set_control(params, false)
+        {
+            SetControlPlan::CompleteLocally(st) => Ok(CudaLimitPlan::CompleteLocally(st)),
+            SetControlPlan::Forward { wire_cmd, rollback } => {
+                // Becoming active while another caller already holds a confirmed firmware limit:
+                // record this caller's active count locally without a duplicate 0x0080_2009 [1].
+                if rollback == Some(0) && self.cuda_limit_active_devices > 0 {
+                    self.objects[index]
+                        .cuda_limit
+                        .reconcile_set_control(rollback, Ok(NvStatus::OK));
+                    self.cuda_limit_active_devices =
+                        self.cuda_limit_active_devices.saturating_add(1);
+                    return Ok(CudaLimitPlan::CompleteLocally(NvStatus::OK));
+                }
+                // Becoming inactive while another caller still holds a confirmed firmware limit:
+                // keep the firmware limit on for the remaining caller(s).
+                if rollback == Some(1) && self.cuda_limit_active_devices > 1 {
+                    self.objects[index]
+                        .cuda_limit
+                        .reconcile_set_control(rollback, Ok(NvStatus::OK));
+                    self.cuda_limit_active_devices =
+                        self.cuda_limit_active_devices.saturating_sub(1);
+                    return Ok(CudaLimitPlan::CompleteLocally(NvStatus::OK));
+                }
+                Ok(CudaLimitPlan::Forward {
+                    object_index: index,
+                    wire_cmd,
+                    rollback,
+                    was_confirmed_active,
+                })
+            }
+        }
+    }
+
+    /// Reconciles per-device and active-device CUDA Force-P2 state after a forwarded
+    /// `0x0080_2009` RPC settles (`#253`).
+    pub fn cuda_limit_reconcile(
+        &mut self,
+        object_index: usize,
+        rollback: Option<u32>,
+        was_confirmed_active: bool,
+        result: Result<NvStatus, crate::gpu::cuda_limit::TransportFailure>,
+    ) {
+        let Some(entry) = self.objects.get_mut(object_index) else {
+            return;
+        };
+        if !entry.in_use {
+            return;
+        }
+        entry.cuda_limit.reconcile_set_control(rollback, result);
+        let now_confirmed_active = entry.cuda_limit.refcnt > 0 && !entry.cuda_limit.desynced;
+        match (was_confirmed_active, now_confirmed_active) {
+            (false, true) => {
+                self.cuda_limit_active_devices = self.cuda_limit_active_devices.saturating_add(1);
+            }
+            (true, false) => {
+                self.cuda_limit_active_devices = self.cuda_limit_active_devices.saturating_sub(1);
+            }
+            _ => {}
+        }
+    }
+
+    /// Returns `true` when freed/exited devices owe a `0x0080_2004` firmware disable RPC.
+    #[inline]
+    pub const fn has_pending_cuda_limit_disables(&self) -> bool {
+        self.cuda_limit_pending_disables.count() > 0
+    }
+
+    /// Returns `true` when any live device or queued teardown owes a CUDA Force-P2 disable.
+    pub fn has_active_cuda_limit(&self) -> bool {
+        self.cuda_limit_active_devices > 0
+            || self.cuda_limit_pending_disables.count() > 0
+            || self
+                .objects
+                .iter()
+                .any(|o| o.in_use && o.cuda_limit.needs_disable())
+    }
+
+    /// Drains queued `0x0080_2004` (`INTERNAL_PERF_CUDA_LIMIT_DISABLE`) obligations.
+    pub fn drain_cuda_limit_disables(
+        &mut self,
+        internal_client: u32,
+        internal_device: u32,
+        send_disable: impl FnMut(u32, u32) -> Result<NvStatus, crate::gpu::cuda_limit::TransportFailure>,
+    ) {
+        self.cuda_limit_pending_disables
+            .drain(internal_client, internal_device, send_disable);
+    }
+
+    /// Consolidates all remaining live/desynced caller devices into at most one firmware
+    /// `0x0080_2004` disable obligation prior to `GSP_UNLOAD`.
+    pub fn prepare_all_cuda_limit_disable(&mut self) {
+        let mut any_live = self.cuda_limit_active_devices > 0;
+        for obj in &mut self.objects {
+            if obj.in_use && obj.cuda_limit.needs_disable() {
+                any_live = true;
+                if self.cuda_limit_pending_disables.count() == 0 {
+                    self.cuda_limit_pending_disables
+                        .stash_from_device(&mut obj.cuda_limit);
+                } else {
+                    obj.cuda_limit.clear();
+                }
+            }
+        }
+        self.cuda_limit_active_devices = 0;
+        if any_live && self.cuda_limit_pending_disables.count() == 0 {
+            let mut synthetic = crate::gpu::cuda_limit::DeviceCudaLimit {
+                refcnt: 1,
+                desynced: false,
+                in_flight: false,
+            };
+            self.cuda_limit_pending_disables
+                .stash_from_device(&mut synthetic);
+        }
+    }
+
+    /// Clears all host-side CUDA Force-P2 tracking once the firmware session has stopped.
+    pub fn reset_cuda_limits(&mut self) {
+        for obj in &mut self.objects {
+            obj.cuda_limit.clear();
+        }
+        self.cuda_limit_active_devices = 0;
+        self.cuda_limit_pending_disables = crate::gpu::cuda_limit::PendingCudaLimitDisables::new();
     }
 
     #[inline(never)]

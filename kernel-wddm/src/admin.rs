@@ -978,6 +978,18 @@ pub(crate) unsafe fn handle_admin_rm_control_nvos54(
                     };
                     if let Some(st) = host_done {
                         st
+                    } else if req.cmd
+                        == nv_win_core::gpu::cuda_limit::CMD_PERF_CUDA_LIMIT_SET_CONTROL
+                    {
+                        match gsp.set_cuda_limit_for_caller(
+                            &mut bar0,
+                            rm_server,
+                            req.h_client,
+                            req.h_object,
+                            params_slice,
+                        ) {
+                            Ok(st) | Err(st) => st,
+                        }
                     } else {
                         nv_win_core::rmapi::stock_local::prepare_forward(req.cmd, params_slice);
                         // The host range check applies to administrators as well (#204).
@@ -1370,9 +1382,19 @@ unsafe fn handle_admin_device_control(irp: *mut Irp) -> NtStatusRaw {
         if ioctl == IOCTL_NV_ADMIN_ENUM_ADAPTERS {
             rm_server.dispatch_admin_enum_adapters(buf)
         } else {
-            rm_server.with_caller_priv(process_exit::current_process(), caller_admin, |server| {
-                server.dispatch_admin_mode(identity, buf, mode)
-            })
+            let r = rm_server.with_caller_priv(
+                process_exit::current_process(),
+                caller_admin,
+                |server| server.dispatch_admin_mode(identity, buf, mode),
+            );
+            if rm_server.has_pending_cuda_limit_disables() {
+                unsafe {
+                    (*ctx_ptr)
+                        .cuda_limit_disable_pending
+                        .store(true, Ordering::Release);
+                }
+            }
+            r
         }
     } else {
         let srv_ptr = ADMIN_RM_SERVER.load(Ordering::Acquire);

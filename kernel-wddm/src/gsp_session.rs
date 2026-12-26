@@ -435,10 +435,6 @@ pub struct GspRuntimeSession {
     /// Set when `NV04_DISPLAY_COMMON` allocation went unresolved so the single-instance class
     /// is not allocated a second time on the same firmware session.
     disp_common_unresolved: bool,
-    /// Host-refcounted CUDA Force-P2 memory clock limit state for the internal GSP device (`#253`).
-    pub cuda_limit: nv_win_core::gpu::cuda_limit::DeviceCudaLimit,
-    /// Pending `0x0080_2004` (`INTERNAL_PERF_CUDA_LIMIT_DISABLE`) teardown obligations (`#253`).
-    pub pending_cuda_disables: nv_win_core::gpu::cuda_limit::PendingCudaLimitDisables,
     /// Recovery events (`RC_TRIGGERED`) received since the session was
     /// allocated, wrapping. The firmware answers the requests it left
     /// unanswered for a hung channel after this event.
@@ -574,9 +570,6 @@ impl GspRuntimeSession {
             (*ptr).last_hotplug_data = 0;
             (*ptr).internal_disp_common = 0;
             (*ptr).disp_common_unresolved = false;
-            (*ptr).cuda_limit = nv_win_core::gpu::cuda_limit::DeviceCudaLimit::default();
-            (*ptr).pending_cuda_disables =
-                nv_win_core::gpu::cuda_limit::PendingCudaLimitDisables::new();
             (*ptr).power_range = None;
             (*ptr).power_default_mw = None;
             (*ptr).power_set_seen = false;
@@ -1191,13 +1184,6 @@ impl GspRuntimeSession {
             klog::record(b"GspUnlSkip", u64::from(status.0), 0, 0, 0);
             self.ready = false;
         }
-        if refused.is_none()
-            && self.ready
-            && (self.cuda_limit.needs_disable() || self.pending_cuda_disables.count() > 0)
-        {
-            self.disable_cuda_limit_live(bar0);
-        }
-        let refused = self.refusal();
         if refused.is_none()
             && (self.ready || (self.fsp_sent && self.shm_dma.is_some() && gsp_active))
         {
@@ -2590,7 +2576,9 @@ impl GspRuntimeSession {
             return self.query_ce_caps_v2(bar0, params);
         }
         if cmd == nv_win_core::gpu::cuda_limit::CMD_PERF_CUDA_LIMIT_SET_CONTROL {
-            return self.set_cuda_limit_live(bar0, params);
+            // Caller-owned 0x0080 refcounting requires `(h_client, h_object)` via
+            // `set_cuda_limit_for_caller`; never forward untranslated 0x0080_1909 flat.
+            return Err(NvStatus::NOT_SUPPORTED);
         }
         let target_obj = match cmd >> 16 {
             0x0073 => {
@@ -2692,27 +2680,56 @@ impl GspRuntimeSession {
     }
 
     /// `NV0080_CTRL_CMD_PERF_CUDA_LIMIT_SET_CONTROL` (`0x0080_1909`, 1 B):
-    /// host-refcounts `bCudaLimit` and translates `0 <-> 1` transitions into
+    /// host-refcounts `bCudaLimit` on the caller's own `NV01_DEVICE_0` (`0x0080`) object in
+    /// `rm_server`, checks `refusal()` before local completion, drains any queued teardown
+    /// disables, and translates `0 <-> 1` GPU-wide transitions into
     /// `NV0080_CTRL_CMD_INTERNAL_PERF_CUDA_LIMIT_SET_CONTROL` (`0x0080_2009`) on
     /// `(internal_client, internal_device)` (`kern_cuda_limit.c`, `#253`).
     #[inline(never)]
-    fn set_cuda_limit_live(
+    pub fn set_cuda_limit_for_caller(
         &mut self,
         bar0: &mut MappedBar0,
+        rm_server: &mut RmServer,
+        h_client: u32,
+        h_object: u32,
         params: &[u8],
     ) -> Result<NvStatus, NvStatus> {
-        use nv_win_core::gpu::cuda_limit::{SetControlPlan, TransportFailure};
+        use nv_win_core::gpu::cuda_limit::TransportFailure;
+        use nv_win_core::rmapi::CudaLimitPlan;
         let client = self.static_info.internal_client;
         let device = self.static_info.internal_device;
         if !self.ready || client == 0 || device == 0 {
             return Err(NvStatus::NOT_SUPPORTED);
         }
-        match self.cuda_limit.plan_set_control(params, false) {
-            SetControlPlan::CompleteLocally(st) => Ok(st),
-            SetControlPlan::Forward { wire_cmd, rollback } => {
+        if let Some(status) = self.refusal() {
+            return Err(status);
+        }
+        if rm_server.has_pending_cuda_limit_disables() {
+            self.drain_cuda_limit_disables_live(bar0, rm_server);
+            if let Some(status) = self.refusal() {
+                return Err(status);
+            }
+        }
+        let plan = match rm_server.cuda_limit_plan(h_client, h_object, params) {
+            Ok(plan) => plan,
+            Err(st) => return Ok(st),
+        };
+        match plan {
+            CudaLimitPlan::CompleteLocally(st) => Ok(st),
+            CudaLimitPlan::Forward {
+                object_index,
+                wire_cmd,
+                rollback,
+                was_confirmed_active,
+            } => {
                 let staged =
                     self.forward_input_only_control_staged(bar0, client, device, wire_cmd, params);
-                self.cuda_limit.reconcile_set_control(rollback, staged);
+                rm_server.cuda_limit_reconcile(
+                    object_index,
+                    rollback,
+                    was_confirmed_active,
+                    staged,
+                );
                 staged.map_err(|err| match err {
                     TransportFailure::NotPublished(st) | TransportFailure::Published(st) => st,
                 })
@@ -2720,19 +2737,26 @@ impl GspRuntimeSession {
         }
     }
 
-    /// Drains any active or desynced CUDA Force-P2 limit on `(internal_client, internal_device)`
-    /// by issuing `NV0080_CTRL_CMD_INTERNAL_PERF_CUDA_LIMIT_DISABLE` (`0x0080_2004`, 0 B) (`#253`).
+    /// Drains any queued `0x0080_2004` (`INTERNAL_PERF_CUDA_LIMIT_DISABLE`, 0 B) obligations
+    /// left by freed or exited caller `0x0080` devices (`#253`).
     #[inline(never)]
-    pub fn disable_cuda_limit_live(&mut self, bar0: &mut MappedBar0) {
+    pub fn drain_cuda_limit_disables_live(
+        &mut self,
+        bar0: &mut MappedBar0,
+        rm_server: &mut RmServer,
+    ) {
         use nv_win_core::gpu::cuda_limit::CMD_INTERNAL_PERF_CUDA_LIMIT_DISABLE;
         let client = self.static_info.internal_client;
         let device = self.static_info.internal_device;
-        if !self.ready || client == 0 || device == 0 {
+        if !self.ready
+            || client == 0
+            || device == 0
+            || self.refusal().is_some()
+            || !rm_server.has_pending_cuda_limit_disables()
+        {
             return;
         }
-        let mut dev = self.cuda_limit;
-        let mut pending = self.pending_cuda_disables;
-        pending.teardown_device(&mut dev, client, device, |c, d| {
+        rm_server.drain_cuda_limit_disables(client, device, |c, d| {
             self.forward_input_only_control_staged(
                 bar0,
                 c,
@@ -2741,8 +2765,6 @@ impl GspRuntimeSession {
                 &[],
             )
         });
-        self.cuda_limit = dev;
-        self.pending_cuda_disables = pending;
     }
 
     /// `NV2080_CTRL_CMD_CE_GET_CAPS_V2` (`0x2080_2a03`, 8 B):
@@ -3218,8 +3240,6 @@ impl GspRuntimeSession {
         self.last_hotplug_data = 0;
         self.internal_disp_common = 0;
         self.disp_common_unresolved = false;
-        self.cuda_limit = nv_win_core::gpu::cuda_limit::DeviceCudaLimit::default();
-        self.pending_cuda_disables = nv_win_core::gpu::cuda_limit::PendingCudaLimitDisables::new();
         self.power_range = None;
         self.power_default_mw = None;
         self.power_set_seen = false;
@@ -3690,11 +3710,25 @@ impl GspRuntimeSession {
                             && !nv_win_core::rmapi::stock_local::keeps_local_for(identity, ch.cmd)
                         {
                             let params = &mut payload[RmControlInlineHeader::SIZE..need];
-                            nv_win_core::rmapi::stock_local::prepare_forward(ch.cmd, params);
-                            let vetted = self.vet_set_control(bar0, ch.cmd, params);
-                            let sent = vetted
-                                .and_then(|()| self.forward_rm_control_live(bar0, ch.cmd, params));
-                            self.note_set_result(ch.cmd, &sent);
+                            let sent = if ch.cmd
+                                == nv_win_core::gpu::cuda_limit::CMD_PERF_CUDA_LIMIT_SET_CONTROL
+                            {
+                                self.set_cuda_limit_for_caller(
+                                    bar0,
+                                    rm_server,
+                                    ch.h_client,
+                                    ch.h_object,
+                                    params,
+                                )
+                            } else {
+                                nv_win_core::rmapi::stock_local::prepare_forward(ch.cmd, params);
+                                let vetted = self.vet_set_control(bar0, ch.cmd, params);
+                                let sent = vetted.and_then(|()| {
+                                    self.forward_rm_control_live(bar0, ch.cmd, params)
+                                });
+                                self.note_set_result(ch.cmd, &sent);
+                                sent
+                            };
                             match sent {
                                 Ok(st) => {
                                     let st = if ch.cmd == 0x2080_1823 {
@@ -3727,7 +3761,11 @@ impl GspRuntimeSession {
             }
         }
         rm_server.set_recovery_action(self.recovery.action());
-        dispatch_escape_with_gsp(rm_server, identity, None, buf)
+        let res = dispatch_escape_with_gsp(rm_server, identity, None, buf);
+        if self.ready && rm_server.has_pending_cuda_limit_disables() {
+            self.drain_cuda_limit_disables_live(bar0, rm_server);
+        }
+        res
     }
 }
 

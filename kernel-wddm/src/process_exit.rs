@@ -95,7 +95,13 @@ fn release_adapter_client(slot: &AtomicPtr<WddmAdapterContext>, pid: u64) -> boo
             return false;
         }
         let _state = (*ctx).state_lock.lock_at_dpc();
-        (*ctx).rm_server.release_process_client(pid)
+        let released = (*ctx).rm_server.release_process_client(pid);
+        if (*ctx).rm_server.has_pending_cuda_limit_disables() {
+            (*ctx)
+                .cuda_limit_disable_pending
+                .store(true, Ordering::Release);
+        }
+        released
     }
 }
 

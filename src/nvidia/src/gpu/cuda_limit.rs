@@ -132,6 +132,13 @@ pub struct DeviceCudaLimit {
 }
 
 impl DeviceCudaLimit {
+    /// Zero-initialized idle device CUDA-limit state.
+    pub const EMPTY: Self = Self {
+        refcnt: 0,
+        desynced: false,
+        in_flight: false,
+    };
+
     /// Returns `true` when this `Device` owes one `0x0080_2004` firmware decrement on teardown.
     #[inline]
     pub const fn needs_disable(&self) -> bool {

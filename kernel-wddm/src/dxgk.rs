@@ -552,6 +552,9 @@ pub struct WddmAdapterContext {
     /// start at PASSIVE_LEVEL. State 0 is not read, 1 valid, 2 refused.
     memsys_state: AtomicU32,
     memsys: [u8; 0x28],
+    /// Set when a freed or exited caller `0x0080` device queued a `0x0080_2004`
+    /// CUDA Force-P2 disable for the PASSIVE_LEVEL poller to drain (`#253`).
+    pub(crate) cuda_limit_disable_pending: AtomicBool,
 }
 
 /// NonPagedPool wrapper handed back to `dxgkrnl` as `hDevice` from `DxgkDdiCreateDevice`.
@@ -3241,8 +3244,16 @@ unsafe fn stop_runtime_for(ctx_ptr: *mut WddmAdapterContext, kind: StopKind) -> 
         ctx.bar1.stop(&mut ctx.bar0_map);
     }
     if !ctx.gsp_session.is_null() {
-        unsafe { (*ctx.gsp_session).stop_live(&mut ctx.bar0_map) };
+        let gsp = unsafe { &mut *ctx.gsp_session };
+        if ctx.rm_server.has_active_cuda_limit() {
+            ctx.rm_server.prepare_all_cuda_limit_disable();
+            gsp.drain_cuda_limit_disables_live(&mut ctx.bar0_map, &mut ctx.rm_server);
+        }
+        unsafe { gsp.stop_live(&mut ctx.bar0_map) };
     }
+    ctx.rm_server.reset_cuda_limits();
+    ctx.cuda_limit_disable_pending
+        .store(false, Ordering::Release);
     ctx.rm_server.recovery.clear();
     ctx.rm_server.engines = nv_win_core::rmapi::engines::EngineInventory::EMPTY;
     ctx.adapter.stop();
@@ -5402,6 +5413,18 @@ unsafe fn scan_channel_fences_ex(ptr: *mut WddmAdapterContext) -> (bool, bool) {
     let manager = unsafe { (*ptr).hw_exec };
     let session = unsafe { (*ptr).gsp_session };
     let bar = unsafe { &mut (*ptr).bar0_map };
+    if !session.is_null() && unsafe { (*ptr).cuda_limit_disable_pending.load(Ordering::Acquire) } {
+        let _state = unsafe { (*ptr).state_lock.lock_raise_to_dpc() };
+        let rm_server = unsafe { &mut (*ptr).rm_server };
+        unsafe { (*session).drain_cuda_limit_disables_live(bar, rm_server) };
+        if !rm_server.has_pending_cuda_limit_disables() {
+            unsafe {
+                (*ptr)
+                    .cuda_limit_disable_pending
+                    .store(false, Ordering::Release);
+            }
+        }
+    }
     let mut any_pending = false;
     let mut any_advanced = false;
     if !manager.is_null() {
