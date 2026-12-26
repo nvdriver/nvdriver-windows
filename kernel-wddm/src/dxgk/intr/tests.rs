@@ -1,4 +1,5 @@
 use super::*;
+use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::vec::Vec;
 
@@ -52,6 +53,11 @@ impl MmioAccess for Tree {
             self.words.insert(TOP, 0);
         }
     }
+}
+
+/// No node has hardware queues: nothing may be announced.
+fn quiet(node: u32) {
+    panic!("node {node} was announced");
 }
 
 #[test]
@@ -112,7 +118,7 @@ fn the_routine_acknowledges_then_rearms_and_asks_for_the_deferred_call() {
     state.enable(&mut tree);
     tree.writes.clear();
     tree.raise(10);
-    assert!(state.service(&mut tree));
+    assert!(state.service(&mut tree, quiet));
     assert_eq!(
         tree.writes,
         [
@@ -124,7 +130,7 @@ fn the_routine_acknowledges_then_rearms_and_asks_for_the_deferred_call() {
     assert_eq!(state.fired.load(Ordering::Relaxed), 1);
     // Nothing pending: not this adapter's interrupt.
     tree.writes.clear();
-    assert!(!state.service(&mut tree));
+    assert!(!state.service(&mut tree, quiet));
     assert!(tree.writes.is_empty());
 }
 
@@ -138,7 +144,7 @@ fn a_mask_after_the_routine_leaves_the_tree_masked() {
     state.arm();
     state.enable(&mut tree);
     tree.raise(0);
-    assert!(state.service(&mut tree));
+    assert!(state.service(&mut tree, quiet));
     assert!(tree.enabled());
     assert!(state.close());
     state.mask(&mut tree);
@@ -148,7 +154,7 @@ fn a_mask_after_the_routine_leaves_the_tree_masked() {
     assert_eq!(tree.word(LEAF_EN_SET), 0);
     tree.raise(1);
     tree.writes.clear();
-    assert!(!state.service(&mut tree));
+    assert!(!state.service(&mut tree, quiet));
     assert!(tree.writes.is_empty());
     assert!(!tree.enabled());
 }
@@ -210,7 +216,7 @@ fn one_adapters_stop_leaves_the_other_adapters_interrupt_serviced() {
     a.mask(&mut tree_a);
     assert!(!a.live() && b.live());
     tree_b.raise(3);
-    assert!(b.service(&mut tree_b));
+    assert!(b.service(&mut tree_b, quiet));
     assert_eq!(tree_b.word(LEAF), 0, "acknowledged");
     assert!(tree_b.enabled());
     // The request for the deferred call and for a poll stay with B.
@@ -296,4 +302,127 @@ fn an_idle_flag_before_open_wakes_nothing() {
     // No event exists yet; the wake must not touch the storage.
     drop(WakeAtExit(&raw const state));
     assert!(!state.wake_ready.load(Ordering::Relaxed));
+}
+
+/// Node 0 and 3 behind vector 0, node 1 behind vector 4, node 2 behind 5.
+fn mapped() -> State {
+    let state = State::new();
+    let mut nodes = [0; VECTORS];
+    nodes[0] = 1 << 0 | 1 << 3;
+    nodes[4] = 1 << 1;
+    nodes[5] = 1 << 2;
+    state.map_vectors(&nodes);
+    state
+}
+
+#[test]
+fn a_mapped_vector_is_not_announced_before_a_node_has_hardware_queues() {
+    let state = mapped();
+    let mut tree = Tree::default();
+    state.enable(&mut tree);
+    tree.raise(0);
+    assert!(state.service(&mut tree, quiet));
+}
+
+#[test]
+fn only_the_nodes_with_hardware_queues_are_announced_once_each() {
+    let state = mapped();
+    let mut tree = Tree::default();
+    state.enable(&mut tree);
+    assert!(state.set_hw_nodes(1 << 0 | 1 << 1));
+    // Vector 0 also stands for node 3 and vector 5 for node 2: neither has
+    // hardware queues. Vector 9 stands for nothing.
+    for vector in [0, 4, 5, 9] {
+        tree.raise(vector);
+    }
+    let mut seen = Vec::new();
+    assert!(state.service(&mut tree, |node| seen.push(node)));
+    assert_eq!(seen, [0, 1]);
+    // The thread still looks after the other nodes.
+    assert_eq!(state.fired.load(Ordering::Relaxed), 1);
+    // Acknowledged: a second call has nothing to announce.
+    assert!(!state.service(&mut tree, quiet));
+    // A vector that is pending but not enabled is not this driver's.
+    tree.raise(20);
+    assert!(!state.service(&mut tree, quiet));
+}
+
+/// A tree the notification can look at while the routine runs.
+struct Shared<'a>(&'a RefCell<Tree>);
+
+impl MmioAccess for Shared<'_> {
+    fn read32(&self, offset: u32) -> u32 {
+        self.0.borrow().read32(offset)
+    }
+
+    fn write32(&mut self, offset: u32, value: u32) {
+        self.0.borrow_mut().write32(offset, value);
+    }
+}
+
+#[test]
+fn a_node_is_announced_after_the_acknowledge_and_before_the_rearm() {
+    let state = mapped();
+    let tree = RefCell::new(Tree::default());
+    state.enable(&mut Shared(&tree));
+    assert!(state.set_hw_nodes(1 << 1));
+    tree.borrow_mut().writes.clear();
+    tree.borrow_mut().raise(4);
+    let mut calls = 0;
+    assert!(state.service(&mut Shared(&tree), |node| {
+        calls += 1;
+        assert_eq!(node, 1);
+        assert_eq!(tree.borrow().writes, [(LEAF, 1 << 4)]);
+        // Work that ends during the notification raises the vector again.
+        tree.borrow_mut().raise(4);
+    }));
+    assert_eq!(calls, 1);
+    assert_eq!(
+        tree.borrow().writes[1..],
+        [
+            (TOP_EN_CLEAR, NONSTALL_SUBTREE),
+            (TOP_EN_SET, NONSTALL_SUBTREE)
+        ]
+    );
+    // It is still pending for the next interrupt.
+    assert!(state.service(&mut Shared(&tree), |_| calls += 1));
+    assert_eq!(calls, 2);
+}
+
+#[test]
+fn a_node_without_an_enabled_vector_cannot_get_hardware_queues() {
+    let state = mapped();
+    let mut tree = Tree::default();
+    state.enable(&mut tree);
+    // Node 4 has no vector. The request is refused as a whole.
+    assert!(!state.set_hw_nodes(1 << 0 | 1 << 4));
+    tree.raise(0);
+    assert!(state.service(&mut tree, quiet));
+    // Without a table there is no such node at all.
+    assert!(!State::new().set_hw_nodes(1));
+    assert!(State::new().set_hw_nodes(0));
+}
+
+#[test]
+fn nothing_is_announced_once_the_tree_is_masked() {
+    let state = mapped();
+    let mut tree = Tree::default();
+    state.arm();
+    state.enable(&mut tree);
+    assert!(state.set_hw_nodes(1));
+    assert!(state.close());
+    state.mask(&mut tree);
+    tree.raise(0);
+    assert!(!state.service(&mut tree, quiet));
+}
+
+#[test]
+fn the_notification_names_the_node_where_the_wdk_puts_it() {
+    let packet = super::super::monitored_fence_packet(5);
+    // SAFETY: 50h bytes without padding (every gap is a named field).
+    let words: [u32; 20] = unsafe { core::mem::transmute(packet) };
+    let mut want = [0; 20];
+    // InterruptType, MonitoredFenceSignaled.NodeOrdinal.
+    (want[0], want[2]) = (11, 5);
+    assert_eq!(words, want);
 }
