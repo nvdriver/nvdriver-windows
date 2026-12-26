@@ -81,7 +81,7 @@ fn main() {
             "25" if value < SCHEDULER_NODES => {
                 data = vec![0u8; 0x4e];
                 data[..4].copy_from_slice(&value.to_le_bytes());
-                fill_node_metadata(value, &mut data[4..]).unwrap();
+                fill_node_metadata(value, false, &mut data[4..]).unwrap();
             }
             _ => panic!("unmodeled adapter query"),
         }

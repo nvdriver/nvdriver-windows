@@ -1,0 +1,255 @@
+//! `Trial\HwQueues`: the queue DDIs on a fixture without a GPU.
+use super::*;
+use crate::dxgk::{
+    dxgk_ddi_create_hw_queue, dxgk_ddi_destroy_hw_queue, dxgk_ddi_get_node_metadata,
+    dxgk_ddi_submit_command_to_hw_queue, DxgkArgCreateHwQueue, DxgkArgSubmitCommandToHwQueue,
+    WddmAdapterContext, WddmContextWrapper, WddmHwQueueWrapper,
+};
+use core::ptr::from_mut;
+use nv_win_core::scheduler::hw_queue::State;
+use std::boxed::Box;
+use std::sync::Mutex;
+
+/// `MODE` is one value for the process: the tests that set it take turns.
+static SERIAL: Mutex<()> = Mutex::new(());
+
+const NOT_SUPPORTED: i32 = 0xC000_00BBu32 as i32;
+
+fn with_adapter(mode: Option<u32>, f: impl FnOnce(&mut WddmAdapterContext)) {
+    use crate::dxgk::{
+        rm_pool, DisplayEngine, DxgkInterface, GpuAdapter, MappedBar0, RmServer, SpinLock,
+        WddmState,
+    };
+    let _turn = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let mut storage = Box::<WddmAdapterContext>::new_zeroed();
+    let p = storage.as_mut_ptr();
+    // SAFETY: the typed objects are written before a reference is made, as in AddDevice
+    // and in the fixture of `contracts.rs`; the rest is zero-valid.
+    let mut ctx = unsafe {
+        (&raw mut (*p).dxgk_interface).write(DxgkInterface::empty());
+        (&raw mut (*p).state_lock).write(SpinLock::uninit());
+        (&raw mut (*p).bar0_map).write(MappedBar0::unmapped());
+        (&raw mut (*p).adapter).write(GpuAdapter::new_added());
+        (&raw mut (*p).rm_server).write(RmServer::new());
+        (&raw mut (*p).device_group).write(rm_pool::DeviceGroup::default());
+        (&raw mut (*p).wddm_state).write(WddmState::new());
+        (&raw mut (*p).display).write(DisplayEngine::new());
+        storage.assume_init()
+    };
+    unsafe { ctx.dispatch_mutex.init() };
+    configure(mode);
+    f(&mut ctx);
+    configure(None);
+}
+
+fn context(ctx: &mut WddmAdapterContext, handle: u32, node: u32) -> Box<WddmContextWrapper> {
+    let mut c: Box<WddmContextWrapper> = unsafe { Box::new(core::mem::zeroed()) };
+    c.adapter = from_mut(ctx);
+    c.handle = handle;
+    c.node_ordinal = node;
+    c
+}
+
+fn create(c: &mut WddmContextWrapper) -> *mut WddmHwQueueWrapper {
+    let mut a: DxgkArgCreateHwQueue = unsafe { core::mem::zeroed() };
+    a.hw_queue_progress_fence_gpu_va = 0x20000;
+    assert_eq!(
+        unsafe { dxgk_ddi_create_hw_queue(from_mut(c).cast(), &mut a) },
+        0
+    );
+    assert!(!a.h_hw_queue.is_null());
+    a.h_hw_queue.cast()
+}
+
+fn submit(ctx: &mut WddmAdapterContext, queue: *mut WddmHwQueueWrapper, progress: u64) -> i32 {
+    let mut private = [0u64; 0x80];
+    let mut a: DxgkArgSubmitCommandToHwQueue = unsafe { core::mem::zeroed() };
+    a.h_hw_queue = queue.cast();
+    a.hw_queue_progress_fence_id = progress;
+    a.dma_buffer_virtual_address = 0x10_0000;
+    a.dma_buffer_size = 0x100;
+    a.dma_buffer_private_data = from_mut(&mut private).cast();
+    a.dma_buffer_private_data_size = 0x400;
+    unsafe { dxgk_ddi_submit_command_to_hw_queue(from_mut(ctx).cast(), &a) }
+}
+
+#[test]
+fn mode_keeps_only_its_bits_and_never_advertises_before_submission_exists() {
+    let _turn = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    assert_eq!(configure(None), 0);
+    assert!(!tracking());
+    assert_eq!(configure(Some(0xffff_fff0)), 0);
+    assert_eq!(configure(Some(0xffff_ffff)), TRACK | ADVERTISE);
+    assert!(tracking());
+    // The registry cannot make a node take queues the driver cannot serve.
+    for node in 0..8 {
+        assert_eq!(advertised(node), SUBMIT_READY && node == NODE);
+    }
+    configure(None);
+    // The rule itself, for the day SUBMIT_READY is set.
+    assert!(advertised_in(TRACK | ADVERTISE, true, NODE));
+    assert!(!advertised_in(ADVERTISE, true, NODE));
+    assert!(!advertised_in(TRACK, true, NODE));
+    assert!(!advertised_in(TRACK | ADVERTISE, true, NODE + 1));
+    assert!(!advertised_in(TRACK | ADVERTISE, false, NODE));
+}
+
+#[test]
+fn switch_off_uses_the_old_model_and_leaves_the_table_empty() {
+    with_adapter(None, |ctx| {
+        let mut c = context(ctx, 0xc000_0001, 0);
+        let q = create(&mut c);
+        assert!(!unsafe { &*q }.tracked);
+        assert_eq!(ctx.wddm_state.hwq.in_use(), 0);
+        assert_eq!(ctx.wddm_state.hwq.created, 0);
+        assert_eq!(unsafe { dxgk_ddi_destroy_hw_queue(q.cast()) }, 0);
+        assert_eq!(ctx.wddm_state.hwq.in_use(), 0);
+    });
+}
+
+#[test]
+fn node_metadata_is_unchanged_in_every_mode_while_submission_is_missing() {
+    let mut off = [0u8; 0x4a];
+    with_adapter(None, |ctx| {
+        assert_eq!(
+            unsafe { dxgk_ddi_get_node_metadata(from_mut(ctx).cast(), 0, off.as_mut_ptr().cast()) },
+            0
+        );
+    });
+    assert_eq!(off[0x44..0x48], [0; 4]);
+    for mode in [TRACK, ADVERTISE, TRACK | ADVERTISE] {
+        let mut on = [0xffu8; 0x4a];
+        with_adapter(Some(mode), |ctx| {
+            assert_eq!(
+                unsafe {
+                    dxgk_ddi_get_node_metadata(from_mut(ctx).cast(), 0, on.as_mut_ptr().cast())
+                },
+                0
+            );
+        });
+        assert_eq!(on[..], off[..], "mode {mode:#x}");
+    }
+}
+
+#[test]
+fn tracked_queue_is_created_on_its_context_node_and_destroyed() {
+    with_adapter(Some(TRACK), |ctx| {
+        let mut c = context(ctx, 0xc000_0001, 3);
+        let a = create(&mut c);
+        let b = create(&mut c);
+        let (ha, hb) = unsafe { ((*a).handle, (*b).handle) };
+        assert!(unsafe { (*a).tracked && (*b).tracked });
+        assert_ne!(ha, hb);
+        assert_eq!(ctx.wddm_state.hwq.state(ha), State::Live);
+        assert_eq!(ctx.wddm_state.hwq.nodes(), 1 << 3);
+        assert_eq!(ctx.wddm_state.hwq.in_use(), 2);
+        assert_eq!(unsafe { dxgk_ddi_destroy_hw_queue(a.cast()) }, 0);
+        assert_eq!(ctx.wddm_state.hwq.state(ha), State::Free);
+        assert_eq!(ctx.wddm_state.hwq.state(hb), State::Live);
+        assert_eq!(unsafe { dxgk_ddi_destroy_hw_queue(b.cast()) }, 0);
+        assert_eq!(ctx.wddm_state.hwq.in_use(), 0);
+    });
+}
+
+#[test]
+fn submission_to_an_unbound_queue_is_refused_and_claims_nothing() {
+    with_adapter(Some(TRACK), |ctx| {
+        let mut c = context(ctx, 0xc000_0001, 0);
+        let q = create(&mut c);
+        let h = unsafe { (*q).handle };
+        // The fixture's BAR is unmapped: a register write would fault here.
+        assert_eq!(submit(ctx, q, 1), NOT_SUPPORTED);
+        assert_eq!(ctx.wddm_state.hwq.submitted(h), 0);
+        assert_eq!(ctx.wddm_state.hwq.in_flight(h), 0);
+        assert_eq!(ctx.wddm_state.hwq.submissions, 0);
+        assert_eq!(ctx.wddm_state.hw_queue_submissions, 0);
+        assert_eq!(unsafe { dxgk_ddi_destroy_hw_queue(q.cast()) }, 0);
+    });
+}
+
+#[test]
+fn a_bound_queue_still_starts_no_work_at_the_boundary() {
+    with_adapter(Some(TRACK), |ctx| {
+        let mut c = context(ctx, 0xc000_0001, 0);
+        let q = create(&mut c);
+        let h = unsafe { (*q).handle };
+        // A binding without the submission code behind it: the accepted
+        // value is taken back, in order, so a later value is still valid.
+        ctx.wddm_state.hwq.bind(h, 0x55);
+        assert_eq!(submit(ctx, q, 7), NOT_SUPPORTED);
+        assert_eq!(ctx.wddm_state.hwq.submitted(h), 0);
+        assert_eq!(ctx.wddm_state.hwq.in_flight(h), 0);
+        // An older value than one really in flight is refused by the table.
+        assert_eq!(ctx.wddm_state.hwq.accept(h, 9), Ok(0x55));
+        assert_ne!(submit(ctx, q, 9), 0);
+        assert_eq!(ctx.wddm_state.hwq.submitted(h), 9);
+        assert_eq!(ctx.wddm_state.hwq.in_flight(h), 1);
+        assert_eq!(unsafe { dxgk_ddi_destroy_hw_queue(q.cast()) }, 0);
+        assert_eq!(ctx.wddm_state.hwq.in_use(), 0);
+    });
+}
+
+#[test]
+fn a_held_queue_refuses_work_and_survives_its_destroy_until_the_release() {
+    with_adapter(Some(TRACK), |ctx| {
+        let mut c = context(ctx, 0xc000_0001, 4);
+        let q = create(&mut c);
+        let h = unsafe { (*q).handle };
+        ctx.wddm_state.hwq.bind(h, 0x21);
+        ctx.wddm_state.hwq.accept(h, 1).unwrap();
+        // What the timeout path does with a channel it cannot release (#286).
+        assert!(ctx.wddm_state.hwq.hold(0x21));
+        assert_ne!(submit(ctx, q, 2), 0);
+        assert_eq!(ctx.wddm_state.hwq.submitted(h), 1);
+        assert_eq!(unsafe { dxgk_ddi_destroy_hw_queue(q.cast()) }, 0);
+        assert_eq!(ctx.wddm_state.hwq.in_use(), 1);
+        assert!(ctx.wddm_state.hwq.release_held(0x21));
+        assert_eq!(ctx.wddm_state.hwq.in_use(), 0);
+    });
+}
+
+#[test]
+fn engine_reset_reports_the_lost_work_of_that_node_once() {
+    use nv_win_core::scheduler::hw_queue::Progress;
+    with_adapter(Some(TRACK), |ctx| {
+        let mut c3 = context(ctx, 0xc000_0001, 3);
+        let mut c4 = context(ctx, 0xc000_0002, 4);
+        let (a, b) = (create(&mut c3), create(&mut c4));
+        let (ha, hb) = unsafe { ((*a).handle, (*b).handle) };
+        let t = &mut ctx.wddm_state.hwq;
+        t.bind(ha, 1);
+        t.bind(hb, 2);
+        t.accept(ha, 5).unwrap();
+        t.accept(hb, 6).unwrap();
+        let mut out = [Progress {
+            handle: 0,
+            node: 0,
+            value: 0,
+        }; 2];
+        assert_eq!(t.engine_reset(3, &mut out), 1);
+        assert_eq!((out[0].handle, out[0].value), (ha, 5));
+        assert_eq!(t.engine_reset(3, &mut out), 0);
+        assert_eq!(t.in_flight(hb), 1);
+        for q in [a, b] {
+            assert_eq!(unsafe { dxgk_ddi_destroy_hw_queue(q.cast()) }, 0);
+        }
+    });
+}
+
+#[test]
+fn destroying_a_context_drops_the_queues_dxgkrnl_left() {
+    with_adapter(Some(TRACK), |ctx| {
+        let mut c = context(ctx, 0xc000_0001, 0);
+        let mut other = context(ctx, 0xc000_0002, 0);
+        let q = create(&mut c);
+        let keep = create(&mut other);
+        assert_eq!(ctx.wddm_state.hwq.in_use(), 2);
+        // What `DxgkDdiDestroyContext` does for the context's handle.
+        ctx.wddm_state.hwq.drop_context(0xc000_0001, |_, _| {});
+        assert_eq!(ctx.wddm_state.hwq.in_use(), 1);
+        // The stale queue handle is destroyed without touching the other.
+        assert_eq!(unsafe { dxgk_ddi_destroy_hw_queue(q.cast()) }, 0);
+        assert_eq!(ctx.wddm_state.hwq.in_use(), 1);
+        assert_eq!(unsafe { dxgk_ddi_destroy_hw_queue(keep.cast()) }, 0);
+    });
+}

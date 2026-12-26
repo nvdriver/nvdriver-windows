@@ -7,6 +7,8 @@
 mod allocation;
 #[path = "dxgk/clock.rs"]
 mod clock;
+#[path = "dxgk/hwq.rs"]
+pub(crate) mod hwq;
 #[path = "dxgk/intr.rs"]
 pub(crate) mod intr;
 #[path = "dxgk/oc.rs"]
@@ -611,6 +613,9 @@ struct WddmHwQueueWrapper {
     owner: usize,
     fence_cpu_va: AtomicU64,
     fence_gpu_va: AtomicU64,
+    /// `handle` is a handle of `WddmState::hwq` (`Trial\HwQueues`), not of
+    /// the old queue model. Fixed at creation.
+    tracked: bool,
 }
 
 /// Subset of WDDM `DXGK_START_INFO` handed to `DxgkDdiStartDevice`.
@@ -2589,6 +2594,15 @@ unsafe extern "system" fn dxgk_ddi_start_device(
     let intr_mode = unsafe { driver_settings::trial_dword("IntrCompletion") }.unwrap_or(0);
     intr::MODE.store(intr_mode, Ordering::Relaxed);
     klog::record(b"TrialIntr", u64::from(intr_mode), 0, 0, 0);
+    // Hardware queues (issue #153); absent on an installed system.
+    let hwq_mode = hwq::configure(unsafe { driver_settings::trial_dword("HwQueues") });
+    klog::record(
+        b"TrialHwQ",
+        u64::from(hwq_mode),
+        u64::from(hwq::advertised(hwq::NODE)),
+        0,
+        0,
+    );
     let initialized = unsafe { start_runtime(&mut *ptr, dxgk_interface) };
     unsafe {
         finish_start(
@@ -6215,14 +6229,30 @@ unsafe extern "system" fn dxgk_ddi_create_hw_queue(
     // The runtime handle is an input, never a valid output on failure.
     // 621.01 1419093DF-3F9 writes the constructor result even when null.
     arg.h_hw_queue = core::ptr::null_mut();
+    let tracked = hwq::tracking();
     let handle = {
         let _guard = unsafe { (&*(&raw const (*ctx).state_lock)).lock_raise_to_dpc() };
         let wddm_state = unsafe { &mut *(&raw mut (*ctx).wddm_state) };
-        match wddm_state.create_hw_queue(cw.handle, arg.hw_queue_progress_fence_gpu_va) {
+        let created = if tracked {
+            wddm_state.hwq.create(cw.handle, cw.node_ordinal)
+        } else {
+            wddm_state.create_hw_queue(cw.handle, arg.hw_queue_progress_fence_gpu_va)
+        };
+        match created {
             Ok(h) => h,
             Err(e) => return NtStatus::from_nv_status(e).raw(),
         }
     };
+    if tracked {
+        // What Dxgkrnl passes for a queue, for the comparison with stock.
+        klog::record(
+            b"HwQNew",
+            u64::from(handle) | u64::from(cw.node_ordinal) << 32,
+            u64::from(arg.flags) | u64::from(arg.private_driver_data_size) << 32,
+            arg.hw_queue_progress_fence_gpu_va,
+            arg.hw_queue_progress_fence_cpu_va as u64,
+        );
+    }
     let raw = unsafe {
         ExAllocatePool2(
             POOL_FLAG_NON_PAGED,
@@ -6233,7 +6263,11 @@ unsafe extern "system" fn dxgk_ddi_create_hw_queue(
     if raw.is_null() {
         let _guard = unsafe { (&*(&raw const (*ctx).state_lock)).lock_raise_to_dpc() };
         let wddm_state = unsafe { &mut *(&raw mut (*ctx).wddm_state) };
-        let _ = wddm_state.destroy_hw_queue(handle);
+        let _ = if tracked {
+            wddm_state.hwq.destroy(handle).err()
+        } else {
+            Some(wddm_state.destroy_hw_queue(handle))
+        };
         return NtStatus::INSUFFICIENT_RESOURCES.raw();
     }
     unsafe {
@@ -6244,6 +6278,7 @@ unsafe extern "system" fn dxgk_ddi_create_hw_queue(
         (*w).owner = h_context as usize;
         (*w).fence_cpu_va = AtomicU64::new(0);
         (*w).fence_gpu_va = AtomicU64::new(0);
+        (*w).tracked = tracked;
         arg.h_hw_queue = raw;
     }
     NtStatus::SUCCESS.raw()
@@ -6258,7 +6293,26 @@ unsafe extern "system" fn dxgk_ddi_destroy_hw_queue(h_hw_queue: Pvoid) -> NtStat
         let ctx = w.adapter;
         let _guard = unsafe { (&*(&raw const (*ctx).state_lock)).lock_raise_to_dpc() };
         let wddm_state = unsafe { &mut *(&raw mut (*ctx).wddm_state) };
-        let _ = wddm_state.destroy_hw_queue(w.handle);
+        if w.tracked {
+            use nv_win_core::scheduler::hw_queue::Destroyed;
+            // No queue is bound to a channel yet (see `hwq`), so there is
+            // nothing to stop or release here; the result is logged.
+            let (code, unfinished) = match wddm_state.hwq.destroy(w.handle) {
+                Ok(Destroyed::Idle { .. }) => (0, 0),
+                Ok(Destroyed::Pending { unfinished, .. }) => (1, unfinished),
+                Ok(Destroyed::Kept) => (2, 0),
+                Err(_) => (3, 0),
+            };
+            klog::record(
+                b"HwQDel",
+                u64::from(w.handle),
+                code,
+                u64::from(unfinished),
+                wddm_state.hwq.in_use() as u64,
+            );
+        } else {
+            let _ = wddm_state.destroy_hw_queue(w.handle);
+        }
     }
     unsafe { ExFreePoolWithTag(h_hw_queue, NVWIN_POOL_TAG) };
     NtStatus::SUCCESS.raw()
@@ -6287,6 +6341,9 @@ unsafe extern "system" fn dxgk_ddi_submit_command_to_hw_queue(
         return NtStatus::INVALID_PARAMETER.raw();
     }
     let hwq_h = hwq.handle;
+    if hwq.tracked {
+        return unsafe { submit_to_tracked_queue(ctx, hwq_h, arg) };
+    }
     let family = unsafe { (&raw const (*ctx).adapter.identity).read() }
         .map_or(ArchFamily::Blackwell2, |id| id.arch_family);
     let _guard = unsafe { (&*(&raw const (*ctx).state_lock)).lock_raise_to_dpc() };
@@ -6307,6 +6364,46 @@ unsafe extern "system" fn dxgk_ddi_submit_command_to_hw_queue(
         Ok(_) => NtStatus::SUCCESS.raw(),
         Err(e) => NtStatus::from_nv_status(e).raw(),
     }
+}
+
+/// `DxgkDdiSubmitCommandToHwQueue` for a queue of `WddmState::hwq`
+/// (`Trial\HwQueues`). The table checks the queue and the order of the
+/// progress values. Nothing is written to the GPU here.
+///
+/// BOUNDARY: no queue is bound to a channel, because the RM objects of a
+/// stock hardware queue and the way its progress fence is written are not
+/// read yet. `accept` therefore refuses with "not supported". Should a
+/// binding ever be present without the submission code, the accepted value
+/// is taken back, so the table never claims work that did not start.
+unsafe fn submit_to_tracked_queue(
+    ctx: *mut WddmAdapterContext,
+    handle: u32,
+    arg: &DxgkArgSubmitCommandToHwQueue,
+) -> NtStatusRaw {
+    static LOGGED: AtomicU32 = AtomicU32::new(0);
+    let progress = arg.hw_queue_progress_fence_id;
+    let status = {
+        let _guard = unsafe { (&*(&raw const (*ctx).state_lock)).lock_raise_to_dpc() };
+        let table = unsafe { &mut (*(&raw mut (*ctx).wddm_state)).hwq };
+        let previous = table.submitted(handle);
+        match table.accept(handle, progress) {
+            Ok(_binding) => {
+                table.retract(handle, progress, previous);
+                nv_win_abi::NvStatus::NOT_SUPPORTED
+            }
+            Err(e) => e,
+        }
+    };
+    if LOGGED.fetch_add(1, Ordering::Relaxed) < 16 {
+        klog::record(
+            b"HwQSub",
+            u64::from(handle) | u64::from(status.0) << 32,
+            progress,
+            u64::from(arg.dma_buffer_size) | u64::from(arg.dma_buffer_private_data_size) << 32,
+            arg.hw_queue_progress_fence_gpu_va,
+        );
+    }
+    NtStatus::from_nv_status(status).raw()
 }
 
 // 14190dce9..dda1. Type 0 enters the paging manager directly, without
@@ -6743,6 +6840,14 @@ unsafe extern "system" fn dxgk_ddi_destroy_context(h_context: Pvoid) -> NtStatus
                 u64::from(ctx.lanes[lane].submitted.load(Ordering::Acquire)),
                 u64::from(ctx.lanes[lane].completed.load(Ordering::Acquire)),
             );
+        }
+        if hwq::tracking() {
+            // Dxgkrnl destroys a context's queues first. Whatever is left
+            // (none is bound to a channel yet) goes with the context.
+            let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
+            ctx.wddm_state.hwq.drop_context(w.handle, |queue, _| {
+                klog::record(b"HwQDrop", u64::from(queue), u64::from(w.handle), 0, 0);
+            });
         }
         if !ctx.hw_exec.is_null() {
             let _gsp_guard = GspLockGuard::acquire(&ctx.gsp_lock);
@@ -10093,7 +10198,7 @@ unsafe extern "system" fn dxgk_ddi_get_node_metadata(
     // Exact x64 WDK `sizeof(DXGK_NODEMETADATA) == 0x4a`.
     let out = unsafe { core::slice::from_raw_parts_mut(node_metadata.cast::<u8>(), 0x4a) };
     let node_ordinal = node_ordinal_and_adapter_index & 0xffff;
-    let st = match fill_node_metadata(node_ordinal, out) {
+    let st = match fill_node_metadata(node_ordinal, hwq::advertised(node_ordinal), out) {
         Ok(()) => NtStatus::SUCCESS.raw(),
         Err(nv_err) => NtStatus::from_nv_status(nv_err).raw(),
     };
