@@ -131,6 +131,50 @@ impl ArchFamily {
             Self::Hopper | Self::Blackwell1 | Self::Blackwell2 | Self::Rubin
         )
     }
+
+    /// Returns `true` for families that boot via GSP-RM (`Turing` through `Rubin`).
+    pub const fn uses_gsp_rm(self) -> bool {
+        !self.is_pre_gsp()
+    }
+}
+
+/// Primary RM engine class IDs for a GPU family and implementation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PrimaryClasses {
+    pub compute: u16,
+    pub graphics: u16,
+    pub channel: u16,
+    pub copy: u16,
+}
+
+impl PrimaryClasses {
+    pub const fn new(compute: u16, graphics: u16, channel: u16, copy: u16) -> Self {
+        Self {
+            compute,
+            graphics,
+            channel,
+            copy,
+        }
+    }
+}
+
+/// Primary engine class IDs by architecture family and `PMC_BOOT_42` implementation ID.
+pub const fn primary_classes(family: ArchFamily, boot42_impl: u32) -> PrimaryClasses {
+    match (family, boot42_impl) {
+        (ArchFamily::Maxwell1, _) => PrimaryClasses::new(0xb0c0, 0xb097, 0xb06f, 0xb0b5),
+        (ArchFamily::Maxwell2, _) => PrimaryClasses::new(0xb1c0, 0xb197, 0xb06f, 0xb0b5),
+        (ArchFamily::Pascal, 0) => PrimaryClasses::new(0xc0c0, 0xc097, 0xc06f, 0xc0b5),
+        (ArchFamily::Pascal, _) => PrimaryClasses::new(0xc1c0, 0xc197, 0xc06f, 0xc1b5),
+        (ArchFamily::Volta, _) => PrimaryClasses::new(0xc3c0, 0xc397, 0xc36f, 0xc3b5),
+        (ArchFamily::Turing, _) => PrimaryClasses::new(0xc5c0, 0xc597, 0xc46f, 0xc5b5),
+        (ArchFamily::Ampere, 0) => PrimaryClasses::new(0xc6c0, 0xc697, 0xc56f, 0xc6b5),
+        (ArchFamily::Ampere, _) => PrimaryClasses::new(0xc7c0, 0xc797, 0xc56f, 0xc7b5),
+        (ArchFamily::Ada, _) => PrimaryClasses::new(0xc9c0, 0xc997, 0xc56f, 0xc7b5),
+        (ArchFamily::Hopper, _) => PrimaryClasses::new(0xcbc0, 0xcb97, 0xc86f, 0xc8b5),
+        (ArchFamily::Blackwell1, _) => PrimaryClasses::new(0xcdc0, 0xcd97, 0xc96f, 0xc9b5),
+        (ArchFamily::Blackwell2, _) => PrimaryClasses::new(0xcec0, 0xce97, 0xca6f, 0xcab5),
+        (ArchFamily::Rubin, _) => PrimaryClasses::new(0xcfc0, 0xcf97, 0xcb6f, 0xcbb5),
+    }
 }
 
 /// Pre-GSP discrete chip identifiers (`nvdriver` `legacy_hal::chip::ChipId`).
