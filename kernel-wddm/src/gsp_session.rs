@@ -1126,7 +1126,8 @@ impl GspRuntimeSession {
             self.release_dma();
             return;
         }
-        let gsp_active = (bar0.read32(NV_PGSP_RISCV_CPUCTL) & RISCV_CPUCTL_ACTIVE) != 0;
+        let cpuctl = bar0.read32(NV_PGSP_RISCV_CPUCTL);
+        let gsp_active = cpuctl != u32::MAX && (cpuctl & RISCV_CPUCTL_ACTIVE) != 0;
         let refused = self.refusal();
         if let Some(status) = refused {
             // Nothing is sent to a GSP-RM marked fatal or to a GPU that
@@ -1240,13 +1241,13 @@ impl GspRuntimeSession {
                 done = 3;
                 break;
             }
-            if cpuctl & RISCV_CPUCTL_HALTED != 0 {
+            if cpuctl != u32::MAX && cpuctl & RISCV_CPUCTL_HALTED != 0 {
                 done = 2;
                 break;
             }
             // A value that was already set before the request proves
             // nothing about this unload.
-            if mailbox & SUSPENDED != 0 && before & SUSPENDED == 0 {
+            if mailbox != u32::MAX && mailbox & SUSPENDED != 0 && before & SUSPENDED == 0 {
                 done = 1;
                 break;
             }
@@ -2190,7 +2191,7 @@ impl GspRuntimeSession {
             u64::from(bar0.read32(NV_PFB_PRI_MMU_WPR2_ADDR_HI)),
             u64::from(bar0.read32(NV_PGSP_FALCON_HWCFG2)),
         );
-        if (cpuctl & RISCV_CPUCTL_ACTIVE) == 0 {
+        if cpuctl == u32::MAX || (cpuctl & RISCV_CPUCTL_ACTIVE) == 0 {
             return Err(NvStatus::INVALID_DATA);
         }
 
