@@ -44,6 +44,51 @@ pub const fn spin_until(now_us: u64, spin_us: u32) -> u64 {
     now_us.saturating_add(spin_us as u64)
 }
 
+/// How long after GPU work was last seen a reply wait still counts as
+/// taken during rendering. The completion thread's own "recently active"
+/// window.
+pub const BUSY_WINDOW_US: u64 = 250_000;
+/// Polls between two reads of the polling clock. The performance counter
+/// can be an emulated timer in a guest, where each read leaves the
+/// processor; the queue check itself does not.
+pub const SPIN_CLOCK_EVERY: u32 = 8;
+
+/// How one wait for a reply spends its time.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mode {
+    /// As before issue #279: 2 ms of short stalls, then 1 ms sleeps.
+    Legacy,
+    /// Poll as stock does for the polling time, then sleep.
+    Poll,
+}
+
+/// The mode of a wait that starts at `now_us`.
+///
+/// Measured on the RTX 5090 (20.0.16.2608): polling for 6 ms in every
+/// wait made Cyberpunk 3 to 5 % slower with frame hitches (p99.9 30 to
+/// 47 ms against 18 to 19 ms), while a queue created on an idle system
+/// gained 8 to 14 ms. So a wait polls only while no GPU work was seen for
+/// `BUSY_WINDOW_US`: creation at idle keeps the gain, and a request sent
+/// while frames are rendered waits as it did before.
+/// `legacy`: the switch for the old waits everywhere. `poll_when_busy`:
+/// the switch that polls during rendering too, for a paired measurement.
+pub const fn mode(now_us: u64, last_work_us: u64, legacy: bool, poll_when_busy: bool) -> Mode {
+    if legacy {
+        return Mode::Legacy;
+    }
+    let busy = last_work_us != 0 && now_us.saturating_sub(last_work_us) < BUSY_WINDOW_US;
+    if busy && !poll_when_busy {
+        Mode::Legacy
+    } else {
+        Mode::Poll
+    }
+}
+
+/// Whether poll number `polls` (from 0) reads the polling clock.
+pub const fn reads_spin_clock(polls: u32) -> bool {
+    polls.is_multiple_of(SPIN_CLOCK_EVERY)
+}
+
 /// What the waiter does before it looks at the queue again.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Step {
@@ -139,6 +184,41 @@ mod tests {
         let w = ReplyWait::new(0, 1_000, REPLY_SPIN_US);
         assert_eq!(w.step(999), Step::Spin);
         assert_eq!(w.step(1_000), Step::Expired);
+    }
+
+    #[test]
+    fn a_wait_during_rendering_does_not_poll() {
+        let now = 10_000_000;
+        // Idle: nothing seen yet, or long ago.
+        assert_eq!(mode(now, 0, false, false), Mode::Poll);
+        assert_eq!(mode(now, now - BUSY_WINDOW_US, false, false), Mode::Poll);
+        // Work seen inside the window: the old wait.
+        assert_eq!(
+            mode(now, now - BUSY_WINDOW_US + 1, false, false),
+            Mode::Legacy
+        );
+        assert_eq!(mode(now, now, false, false), Mode::Legacy);
+        // A stamp ahead of the reader's clock still counts as busy.
+        assert_eq!(mode(now, now + 5, false, false), Mode::Legacy);
+    }
+
+    #[test]
+    fn each_switch_selects_its_mode() {
+        let now = 10_000_000;
+        // Old waits everywhere, whatever else is set.
+        assert_eq!(mode(now, 0, true, false), Mode::Legacy);
+        assert_eq!(mode(now, 0, true, true), Mode::Legacy);
+        assert_eq!(mode(now, now, true, true), Mode::Legacy);
+        // Polling during rendering only with its own switch.
+        assert_eq!(mode(now, now, false, true), Mode::Poll);
+        assert_eq!(mode(now, 0, false, true), Mode::Poll);
+    }
+
+    #[test]
+    fn the_polling_clock_is_read_on_the_first_poll_and_every_eighth() {
+        assert!(reads_spin_clock(0));
+        assert!((1..SPIN_CLOCK_EVERY).all(|n| !reads_spin_clock(n)));
+        assert!(reads_spin_clock(SPIN_CLOCK_EVERY));
     }
 
     #[test]

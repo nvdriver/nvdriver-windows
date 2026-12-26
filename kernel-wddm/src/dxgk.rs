@@ -5289,6 +5289,7 @@ unsafe extern "system" fn hw_completion_poller(start_ctx: Pvoid) {
         // yield cleanly via KeDelayExecutionThread when genuinely idle.
         if any_pending {
             last_active_us = cur_us;
+            crate::gsp_session::note_gpu_work();
         }
         let recently_active = any_pending || cur_us.saturating_sub(last_active_us) < 250_000;
         if enabled && !ctx.poller.stopping() {
@@ -5342,7 +5343,7 @@ unsafe extern "system" fn hw_completion_poller(start_ctx: Pvoid) {
             {
                 core::hint::spin_loop();
             }
-        } else if crate::hw_exec::exp(crate::hw_exec::EXP_NO_REPLY_SPIN) {
+        } else if crate::hw_exec::exp(crate::hw_exec::EXP_NO_IDLE_WAKE) {
             let interval: i64 = -10_000;
             unsafe { KeDelayExecutionThread(0, 0, &interval) };
         } else {

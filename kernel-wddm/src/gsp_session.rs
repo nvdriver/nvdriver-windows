@@ -14,7 +14,7 @@ use crate::nt::{
 use crate::pci::MappedBar0;
 use core::mem::size_of;
 use core::ptr;
-use core::sync::atomic::{AtomicU32, Ordering};
+use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use nv_win_abi::wddm::PciResourceBar;
 use nv_win_abi::NvStatus;
 use nv_win_core::gpu::chip_arch::ArchFamily;
@@ -45,7 +45,7 @@ use nv_win_core::gpu::gsp_rpc::{
     NV_PGSP_CMDQ_TAIL_0, NV_PGSP_MSGQ_TAIL_0, NV_PGSP_QUEUE_HEAD_0, NV_PGSP_QUEUE_TAIL_0,
     RPC_HEADER_BYTES,
 };
-use nv_win_core::gpu::reply_wait::{ReplyWait, Step as ReplyStep, REPLY_PAUSES};
+use nv_win_core::gpu::reply_wait::{Mode as ReplyMode, ReplyWait, Step as ReplyStep, REPLY_PAUSES};
 use nv_win_core::gpu::{MmioAccess, ProbedIdentity};
 use nv_win_core::rmapi::{dispatch_escape_with_gsp, RmServer};
 
@@ -85,6 +85,18 @@ fn sleep_us(us: u64) {
     unsafe {
         let _ = KeDelayExecutionThread(0, 0, &ticks_100ns);
     }
+}
+
+/// When GPU work was last seen, in the microseconds of `now_us`; 0 before
+/// the first. Written by the completion thread while a fence is pending
+/// and by every returning submission routine; read by a reply wait to
+/// decide whether it may poll (`reply_wait::mode`).
+pub static GPU_WORK_SEEN_US: AtomicU64 = AtomicU64::new(0);
+
+/// GPU work is pending or was just submitted.
+#[inline]
+pub fn note_gpu_work() {
+    GPU_WORK_SEEN_US.store(now_us().max(1), Ordering::Relaxed);
 }
 
 /// Returns current kernel interrupt time in microseconds (`ntoskrnl.exe!KeQueryUnbiasedInterruptTime`).
@@ -716,7 +728,16 @@ impl GspRuntimeSession {
         let start = now_us();
         let deadline = start.saturating_add(timeout_us);
         let mut spun_us = 0u32;
-        let legacy = crate::hw_exec::exp(crate::hw_exec::EXP_NO_REPLY_SPIN);
+        // Decided once per wait: a request sent while frames are rendered
+        // waits as it did before the polling was added.
+        let legacy = nv_win_core::gpu::reply_wait::mode(
+            start,
+            GPU_WORK_SEEN_US.load(Ordering::Relaxed),
+            crate::hw_exec::exp(crate::hw_exec::EXP_NO_REPLY_SPIN),
+            crate::hw_exec::exp(crate::hw_exec::EXP_REPLY_SPIN_BUSY),
+        ) == ReplyMode::Legacy;
+        let mut polls = 0u32;
+        let mut spin_clock = 0u64;
         // The polling time belongs to the request, not to this slice of
         // its wait: callers wait in slices of at most 25 ms.
         let wait = ReplyWait::slice(start, timeout_us, self.reply_spin_until_us);
@@ -750,8 +771,8 @@ impl GspRuntimeSession {
                 Err(status) => return Err(status),
             }
             if legacy {
-                // `EXP_NO_REPLY_SPIN`: the wait as it was, for a paired
-                // measurement (2 ms of 5 us stalls, then 1 ms sleeps).
+                // The wait as it was (2 ms of 5 us stalls, then 1 ms
+                // sleeps): `EXP_NO_REPLY_SPIN`, or GPU work was just seen.
                 if now_us() >= deadline {
                     return Ok(None);
                 }
@@ -763,7 +784,11 @@ impl GspRuntimeSession {
                 }
                 continue;
             }
-            match wait.step_at(now_us(), spin_clock_us()) {
+            if nv_win_core::gpu::reply_wait::reads_spin_clock(polls) {
+                spin_clock = spin_clock_us();
+            }
+            polls = polls.wrapping_add(1);
+            match wait.step_at(now_us(), spin_clock) {
                 ReplyStep::Expired => return Ok(None),
                 ReplyStep::Spin => {
                     // 1401b9f40: poll, the pause thunk, timeout check.

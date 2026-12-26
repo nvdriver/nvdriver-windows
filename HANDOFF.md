@@ -4,6 +4,23 @@ Running engineering log for `nvdriver-windows` (latest status at the top). Updat
 
 ---
 
+## 2026-12-26 · Reply wait: no polling during rendering; separate switches for the reply wait and the idle wake (trial build 20.0.16.2627, host work only)
+
+Branch `perf/reply-spin-and-poller-wake` (PR #285), merged with main `4900e01`. Hardware run of head `e6bcaa0`: `report_hx.md` part 2 (RTX 5090, VFIO guest, build 20.0.16.2608).
+
+- MEASURED (that run): with the 6 ms polling in every reply wait Cyberpunk was 3 to 5 % slower in every same-boot pair (mean 67.6 against 69.8 fps) with hitches (p99.9 30 to 47 ms against 18 to 19 ms); a 2 ms bound removed the cost and raised queue create to 125 ms; queue create at idle 46 ms against 54 to 60 ms with the old waits; idle CPU and power unchanged. One bit gated the reply wait and the idle wake, so the two were not separated.
+- READ: the polling runs on the thread that sent the request (a DDI or escape thread, or the completion thread), at its IRQL, with the device guard `gsp_lock` held by the caller. Other takers of that guard wait in 5 us stalls (`GspLockGuard::acquire`), and the completion thread's fence scan skips its pass while the guard is held. Each poll read the performance counter. The driver handles no interrupt for a firmware reply: only the non-stall vectors 0 to 15 of the engine table are enabled (`dxgk/intr.rs`), so there is no event to wait on, and which vector GSP-RM raises for its message queue on GB202 has not been read.
+- Change: a reply wait polls only when no GPU work was seen for 250 ms (`reply_wait::mode`, stamp `gsp_session::GPU_WORK_SEEN_US`, written by the completion thread while a fence is pending and by every returning submission routine). During rendering it waits as before the PR. The polling clock is read on every eighth poll.
+- Switches (`Trial\Exp`, read live): `0x8000000` old reply waits everywhere; `0x20000000` old idle wait of the completion thread (1 ms sleep, no wake by a submission); `0x40000000` poll during rendering too (the first form, the one measured slower). All bits in use are listed at `hw_exec::EXP_NO_REPLY_SPIN`.
+- INFERRED: that the cost was the processor time of the polling thread and of the guard's waiters, or the counter reads, and not the idle wake. The pairs below separate them.
+- [V] offline: `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`, miniport tests (`--release`); counts in the PR. Not run: `tools/build_sys.ps1`, the PE gate.
+- Plan for the VM job, same boot, bits switched live (elevated), Cyberpunk with frame-time percentiles, order A B A B A B per pair:
+  1. default (mask 0) against `0x8000000 | 0x20000000` (everything old): the PR as a whole. Pass: no cp difference beyond run to run, no p99.9 above the old side's.
+  2. `0x40000000` against 0: polling during rendering, alone. Expect the measured 3 to 5 % back; if not, the cost was elsewhere.
+  3. `0x20000000` against 0: the idle wake, alone.
+  4. `lxf/qtime.py` (20 rounds, 50 ms and 0.5 s pauses) under masks 0, `0x8000000`, `0x20000000`, `0x8000000 | 0x20000000`: which part gives the create gain at idle.
+  5. klog and counters: no fault records; forced hangs node 3 and node 0; 1,000 queue rounds; Steel Nomad, Solar Bay Extreme, Wukong once per side of pair 1.
+
 ## 2026-12-25 · Overclock watchdog: fixes after the first hardware run (build number stays 20.0.16.2605, host work only)
 
 Branch `feat/oc-watchdog`, merged with main `068c667`. Hardware run of head `a8313f7`: `docs/OVERCLOCK_DESIGN.md` 4.1.2.

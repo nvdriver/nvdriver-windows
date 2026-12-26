@@ -296,6 +296,23 @@ fn a_direct_submission_between_the_scan_and_the_wait_is_not_slept_through() {
 }
 
 #[test]
+fn a_returning_submission_stamps_gpu_work_for_the_reply_wait() {
+    use crate::gsp_session::GPU_WORK_SEEN_US;
+    use nv_win_core::gpu::reply_wait::{mode, Mode};
+    let state = State::new();
+    unsafe { state.open() };
+    // A null adapter context stamps nothing of its own; a real one does,
+    // whether or not the thread has to be woken.
+    drop(WakeAtExit(&raw const state));
+    let seen = GPU_WORK_SEEN_US.load(Ordering::Relaxed);
+    assert_ne!(seen, 0);
+    // A reply wait that starts right after it waits as before the
+    // polling was added; one 250 ms later polls again.
+    assert_eq!(mode(seen, seen, false, false), Mode::Legacy);
+    assert_eq!(mode(seen + 250_000, seen, false, false), Mode::Poll);
+}
+
+#[test]
 fn an_idle_flag_before_open_wakes_nothing() {
     let state = State::new();
     state.idle_enter();

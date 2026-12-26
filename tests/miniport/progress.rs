@@ -551,6 +551,37 @@ fn a_lost_preemption_bind_reply_is_not_a_refusal() {
     );
 }
 
+/// The reply wait and the idle wake have a switch each, and no two
+/// switches of `Trial\Exp` share a bit.
+#[test]
+fn the_reply_wait_and_the_idle_wake_have_separate_switches() {
+    use super::{
+        EXP_EAGER_SIBLINGS, EXP_NO_IDLE_WAKE, EXP_NO_REPLY_SPIN, EXP_NO_SHUTDOWN_UNLOAD,
+        EXP_OC_WATCHDOG_TEST, EXP_REFUSE_OBJECT, EXP_REFUSE_SIBLING, EXP_REPLY_SPIN_BUSY,
+    };
+    use nv_win_core::wddm_state::EXP_OLD_LAYOUT;
+    let bits = [
+        EXP_REFUSE_SIBLING,
+        EXP_REFUSE_OBJECT,
+        EXP_OLD_LAYOUT,
+        EXP_NO_SHUTDOWN_UNLOAD,
+        EXP_OC_WATCHDOG_TEST,
+        EXP_NO_REPLY_SPIN,
+        EXP_EAGER_SIBLINGS,
+        EXP_NO_IDLE_WAKE,
+        EXP_REPLY_SPIN_BUSY,
+    ];
+    let mut seen = 0xffffu32; // the layout and submission experiments
+    for bit in bits {
+        assert_eq!(bit.count_ones(), 1);
+        assert_eq!(seen & bit, 0, "bit {bit:#x} is used twice");
+        seen |= bit;
+    }
+    assert_eq!(EXP_NO_REPLY_SPIN, 0x800_0000);
+    assert_eq!(EXP_NO_IDLE_WAKE, 0x2000_0000);
+    assert_eq!(EXP_REPLY_SPIN_BUSY, 0x4000_0000);
+}
+
 /// Which sibling channels wait for their first use (issue #279): all of a
 /// context without the indexed producer, none of a context with it, and
 /// none under the eager bit or while the release test refuses the first

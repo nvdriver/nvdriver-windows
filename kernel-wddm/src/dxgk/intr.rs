@@ -645,6 +645,8 @@ impl Drop for WakeAtExit {
         // Dxgkrnl keeps the adapter for the duration of the call.
         let state = unsafe { &*self.0 };
         let idle = state.submit_returned();
+        // A reply wait that starts now is taken during rendering.
+        crate::gsp_session::note_gpu_work();
         if on() {
             ask(&state.asked_submit);
             state.wake();

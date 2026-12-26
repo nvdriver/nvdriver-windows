@@ -415,10 +415,27 @@ pub fn exp_mask() -> u32 {
 /// from its default, with the thresholds of `Trial\OcBackOffC` and `Trial\OcStopC`.
 pub const EXP_OC_WATCHDOG_TEST: u32 = 0x400_0000;
 
-/// The firmware reply wait and the idle wait of the completion thread as
-/// they were before issue #279 (2 ms of stalls then 1 ms sleeps; a 1 ms
-/// sleep when idle, not ended by a submission). For paired measurement.
+/// The firmware reply wait as it was before issue #279 (2 ms of stalls,
+/// then 1 ms sleeps), in every wait. For paired measurement.
+///
+/// All bits of `Trial\Exp` in use, so that a new one is picked free:
+/// 1, 2, 4, 0x10, 0x20, 0x40, 0x80, 0x100, 0x200, 0x400, 0x1000, 0x4000
+/// (channel layout and submission experiments above), 0x4_0000 and
+/// 0x8_0000 (release tests), 0x10_0000 (`wddm_state::EXP_OLD_LAYOUT`),
+/// 0x100_0000 (`EXP_NO_SHUTDOWN_UNLOAD`), 0x400_0000
+/// (`EXP_OC_WATCHDOG_TEST`), 0x800_0000 (this), 0x1000_0000
+/// (`EXP_EAGER_SIBLINGS`), 0x2000_0000 (`EXP_NO_IDLE_WAKE`), 0x4000_0000
+/// (`EXP_REPLY_SPIN_BUSY`). Free: 8, 0x800, 0x2000, 0x8000, 0x1_0000,
+/// 0x2_0000, 0x20_0000, 0x40_0000, 0x80_0000, 0x200_0000, 0x8000_0000.
 pub const EXP_NO_REPLY_SPIN: u32 = 0x800_0000;
+/// The idle wait of the completion thread as it was before issue #279: a
+/// 1 ms sleep that a submission does not end. For paired measurement,
+/// apart from the reply wait.
+pub const EXP_NO_IDLE_WAKE: u32 = 0x2000_0000;
+/// A reply wait polls during rendering too (`reply_wait::mode`), as the
+/// first form of the change did on every wait: measured 3 to 5 % slower in
+/// Cyberpunk on the RTX 5090. For paired measurement.
+pub const EXP_REPLY_SPIN_BUSY: u32 = 0x4000_0000;
 /// `DxgkDdiSetPowerState` to D3 for a shutdown or restart only records the
 /// state, as before, and leaves GSP-RM running. Without the bit GSP-RM is
 /// unloaded there, as stock does. For a paired restart series.
