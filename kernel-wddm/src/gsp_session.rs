@@ -17,6 +17,7 @@ use core::ptr;
 use nv_win_abi::wddm::PciResourceBar;
 use nv_win_abi::NvStatus;
 use nv_win_core::gpu::chip_arch::ArchFamily;
+use nv_win_core::gpu::fault_notice;
 use nv_win_core::gpu::fsp::{self, COT_PACKET_BYTES, FRTS_BYTES};
 use nv_win_core::gpu::ga10x_gsp::{
     align_up, parse_riscv_bootloader, write_libos3_rmargs_r620_full, LibosR620InitArgs, Queues,
@@ -527,7 +528,8 @@ impl GspRuntimeSession {
                             0,
                         ),
                         Ok(None) if rpc.function == event::MMU_FAULT_QUEUED => {
-                            klog::record(b"GspMmu", u64::from(rpc.sequence), plen as u64, 0, 0)
+                            klog::record(b"GspMmu", u64::from(rpc.sequence), plen as u64, 0, 0);
+                            log_fault_registers(bar0);
                         }
                         Ok(None) => {}
                     }
@@ -542,6 +544,32 @@ impl GspRuntimeSession {
                 Ok(hdr) => {
                     let plen =
                         (hdr.size as usize).min(body.len().saturating_sub(GMCAPI_HEADER_BYTES));
+                    // Diagnostic only (issue 277): what the fault notice
+                    // carried and what the fault registers hold. Nothing
+                    // is written and no consumer changes its course.
+                    if let Some(notice) = fault_notice::decode(
+                        hdr.command_id(),
+                        hdr.is_response(),
+                        hdr.size,
+                        &body[GMCAPI_HEADER_BYTES..GMCAPI_HEADER_BYTES + plen],
+                    ) {
+                        let w = notice.words;
+                        klog::record(
+                            b"GspMmuQ",
+                            u64::from(notice.size),
+                            u64::from(w[0]),
+                            u64::from(w[1]),
+                            u64::from(w[2]),
+                        );
+                        klog::record(
+                            b"GspMmuQ2",
+                            u64::from(w[3]),
+                            u64::from(w[4]),
+                            u64::from(w[5]),
+                            u64::from(w[6]),
+                        );
+                        log_fault_registers(bar0);
+                    }
                     Msg620::GmcApi(hdr, plen)
                 }
                 Err(_) => {
@@ -2484,6 +2512,28 @@ impl GspRuntimeSession {
         }
         dispatch_escape_with_gsp(rm_server, identity, None, buf)
     }
+}
+
+/// The non-replayable fault buffer's pointers and the fault snapshot, as two
+/// records. Reads only: none of these registers clears on read. `GspMmuR`
+/// is GET, PUT, status, info; `GspMmuA` is the address and the instance.
+#[inline(never)]
+fn log_fault_registers(bar0: &MappedBar0) {
+    let r = fault_notice::Registers::vf_window();
+    klog::record(
+        b"GspMmuR",
+        u64::from(bar0.read32(r.get)),
+        u64::from(bar0.read32(r.put)),
+        u64::from(bar0.read32(r.status)),
+        u64::from(bar0.read32(r.info)),
+    );
+    klog::record(
+        b"GspMmuA",
+        u64::from(bar0.read32(r.addr_lo)),
+        u64::from(bar0.read32(r.addr_hi)),
+        u64::from(bar0.read32(r.inst_lo)),
+        u64::from(bar0.read32(r.inst_hi)),
+    );
 }
 
 #[cfg(test)]

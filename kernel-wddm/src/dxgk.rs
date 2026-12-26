@@ -455,6 +455,7 @@ pub struct PendingD3dSub {
     preempt_ticket: u64,
     // Original device identity before any effective context redirect.
     original_device: usize,
+    submitter: u32,
     preempt_flags: u32,
     ticket: u32,
     pub sequence: u32,
@@ -6828,6 +6829,10 @@ unsafe extern "system" fn dxgk_ddi_submit_command(
     let ticket;
     {
         let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
+        // 140de23a0 suppresses the refusal; reserve no ticket for a failed context.
+        if ctx.wddm_state.context_failed(ch) {
+            return NtStatus::SUCCESS.raw();
+        }
         let head = ctx.d3d_q_head.load(Ordering::Acquire);
         let tail = ctx.d3d_q_tail.load(Ordering::Acquire);
         let defer = head != tail || owner.is_none() || wait_for_ring;
@@ -6849,6 +6854,7 @@ unsafe extern "system" fn dxgk_ddi_submit_command(
             slot.ticket = ticket;
             slot.kind = scheduler::SUBMIT;
             slot.legacy = true;
+            slot.submitter = ch;
             slot.sequence = seq;
             slot.lane = lane as u8;
             slot.indexed = false;
@@ -7234,7 +7240,7 @@ unsafe extern "system" fn dxgk_ddi_submit_command_virtual(
         // ends with STATUS_INVALID_PARAMETER, for which Windows puts the
         // device in error. Both the submitting context and the one the
         // private data redirects to are tested.
-        if ctx.wddm_state.context_failed(ch) || ctx.wddm_state.context_failed(submitter) {
+        if ctx.wddm_state.submission_failed(ch, submitter) {
             static REFUSED: AtomicU32 = AtomicU32::new(0);
             if REFUSED.fetch_add(1, Ordering::Relaxed) < 64 {
                 klog::record(
@@ -7307,6 +7313,7 @@ unsafe extern "system" fn dxgk_ddi_submit_command_virtual(
             let sequence = reserve_gp_sequence(&mut ctx.gp_sequences, lane).unwrap();
             slot.kind = scheduler::SUBMIT;
             slot.legacy = false;
+            slot.submitter = submitter;
             slot.ticket = source.queue(
                 &ctx.lanes[queue_index],
                 records,
@@ -7766,7 +7773,7 @@ unsafe fn service_deferred_submissions_ex(
                         break;
                     };
                     let hw = unsafe { &mut *ctx.hw_exec };
-                    let (withdrawn, paging_work, primary) = {
+                    let (withdrawn, paging_work, primary, failed) = {
                         let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
                         let Some(r) = ctx.tracking[i].record(item.ticket) else {
                             dec_queued(lane);
@@ -7782,18 +7789,21 @@ unsafe fn service_deferred_submissions_ex(
                                 && r.context == item.ch
                                 && r.fence == item.fence_id
                                 && r.sequence == item.sequence,
+                            ctx.wddm_state.submission_failed(item.ch, item.submitter),
                         )
                     };
                     let counts = &item.sub_counts[..item.sub_n as usize];
                     let inline = &item.pre_gp[..item.pre_n as usize];
                     let need_channel =
                         nv_win_core::wddm_state::needs_channel(item.gp_count, inline.len(), counts);
-                    let selected = if need_channel && !withdrawn {
+                    // A previous dispatch can mark a context after the DDI has returned.
+                    // Its channel must remain visible for fences already issued.
+                    let selected = if need_channel && !withdrawn && !failed {
                         hw.find_channel(item.ch)
                     } else {
                         None
                     };
-                    let done = if !need_channel {
+                    let done = if !need_channel && !failed {
                         issue_record(&ctx.state_lock, &mut ctx.tracking[i], item.ticket, 0)
                             .then_some(true)
                     } else if let Some(ch_idx) = selected {
@@ -8001,7 +8011,10 @@ unsafe fn service_deferred_submissions_ex(
                             None
                         } else {
                             let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
-                            ctx.wddm_state.fail_context(item.ch);
+                            // A failed submitter must not poison a healthy redirect target.
+                            if !failed {
+                                ctx.wddm_state.fail_context(item.ch);
+                            }
                             ctx.tracking[i]
                                 .fault(item.ticket, scheduler_ticks())
                                 .then_some(true)

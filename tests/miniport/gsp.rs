@@ -3775,3 +3775,80 @@ fn private_slot_returns_after_a_completed_invalidate() {
     }
     assert_eq!(crate::host::pool_balance(), before);
 }
+
+fn klog_text() -> std::string::String {
+    let mut out = std::vec![0u8; 1 << 20];
+    let n = crate::klog::read_into(&mut out);
+    std::string::String::from_utf8_lossy(&out[..n]).into_owned()
+}
+
+/// Issue 277: the fault notice is recorded with its payload and the fault
+/// registers, the message is delivered as before, and nothing is written to
+/// a fault register.
+///
+/// The log is one ring shared by every test of this binary, so records of
+/// other tests can push these four out between the receive and the read.
+/// The round is repeated until one read holds all four.
+#[test]
+fn the_fault_notice_is_recorded_and_changes_nothing() {
+    use nv_win_core::gpu::fault_notice::{Registers, GMC_MMU_FAULT_QUEUED};
+    let r = Registers::vf_window();
+    let seeds = [
+        (r.get, 0x7711_0001u32),
+        (r.put, 0x7711_0002),
+        (r.status, 0x7711_0003),
+        (r.info, 0x7711_0004),
+        (r.addr_lo, 0x7711_0005),
+        (r.addr_hi, 0x7711_0006),
+        (r.inst_lo, 0x7711_0007),
+        (r.inst_hi, 0x7711_0008),
+    ];
+    let mut payload = [0u8; 28];
+    for (i, word) in payload.chunks_exact_mut(4).enumerate() {
+        word.copy_from_slice(&(0x6600_0000u32 + i as u32).to_le_bytes());
+    }
+    let expected = [
+        "GspMmuQ a=0x0000001c b=0x66000000 c=0x66000001 d=0x66000002",
+        "GspMmuQ2 a=0x66000003 b=0x66000004 c=0x66000005 d=0x66000006",
+        "GspMmuR a=0x77110001 b=0x77110002 c=0x77110003 d=0x77110004",
+        "GspMmuA a=0x77110005 b=0x77110006 c=0x77110007 d=0x77110008",
+    ];
+    let mut seen = false;
+    for _ in 0..200 {
+        let mut f = Fixture::with_bar(0x00c0_0000);
+        for (reg, value) in seeds {
+            f.bar.write32(reg, value);
+        }
+        let hdr = GmcApiHeader::request(GMC_MMU_FAULT_QUEUED, payload.len() as u32, 0, 0);
+        pack_gmcapi_620(f.page(0), &hdr, &payload).unwrap();
+        f.bar.write32(NV_PGSP_QUEUE_TAIL_0, 1);
+        match f.receive() {
+            Ok(Some(Msg620::GmcApi(h, plen))) => {
+                assert_eq!(h.command_id(), GMC_MMU_FAULT_QUEUED);
+                assert_eq!(plen, payload.len());
+            }
+            _ => panic!("the notice was not delivered"),
+        }
+        let log = klog_text();
+        for (reg, value) in seeds {
+            assert_eq!(f.bar.read32(reg), value);
+        }
+        if expected.iter().all(|line| log.contains(line)) {
+            seen = true;
+            break;
+        }
+        std::thread::yield_now();
+    }
+    assert!(seen, "the four fault records never appeared together");
+}
+
+/// Any other GMCAPI event leaves no fault record.
+#[test]
+fn another_gmc_event_leaves_no_fault_record() {
+    let mut f = Fixture::new();
+    let hdr = GmcApiHeader::request(0x0004_0002, 4, 0, 0);
+    pack_gmcapi_620(f.page(0), &hdr, &0x5a5a_1234u32.to_le_bytes()).unwrap();
+    f.bar.write32(NV_PGSP_QUEUE_TAIL_0, 1);
+    assert!(matches!(f.receive(), Ok(Some(Msg620::GmcApi(_, 4)))));
+    assert!(!klog_text().contains("b=0x5a5a1234"));
+}
