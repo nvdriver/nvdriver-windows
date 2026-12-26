@@ -16,6 +16,7 @@
 //! written.
 use super::intr;
 use core::sync::atomic::{AtomicU32, Ordering};
+use nv_win_core::scheduler::hw_queue::{Progress, Table};
 
 /// `Trial\HwQueues`, read at device start.
 static MODE: AtomicU32 = AtomicU32::new(0);
@@ -69,6 +70,27 @@ pub(crate) fn opt_in(advertised: bool, state: &intr::State) -> bool {
 /// that never comes.
 pub(crate) fn reported(advertised: bool, state: &intr::State, node: u32) -> bool {
     advertised && state.has_hw_node(node)
+}
+
+/// The engine of `node` was reset: the work in flight on its queues is gone.
+/// Returns how many queues lost work.
+///
+/// BOUNDARY: nothing is written to their progress fences and Dxgkrnl is not
+/// told which values were lost; what stock does here is not read.
+pub(crate) fn engine_lost(table: &mut Table, node: u32) -> usize {
+    let mut out = [Progress {
+        handle: 0,
+        node: 0,
+        value: 0,
+    }; 8];
+    let mut lost = 0;
+    loop {
+        let n = table.engine_reset(node, &mut out);
+        lost += n;
+        if n < out.len() {
+            return lost;
+        }
+    }
 }
 
 #[cfg(test)]

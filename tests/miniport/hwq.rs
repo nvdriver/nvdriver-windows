@@ -5,6 +5,7 @@ use crate::dxgk::{
     dxgk_ddi_submit_command_to_hw_queue, DxgkArgCreateHwQueue, DxgkArgSubmitCommandToHwQueue,
     WddmAdapterContext, WddmContextWrapper, WddmHwQueueWrapper,
 };
+use crate::dxgk::{dxgk_ddi_reset_engine, dxgk_ddi_reset_from_timeout, Pvoid};
 use core::ptr::from_mut;
 use nv_win_core::scheduler::hw_queue::State;
 use std::boxed::Box;
@@ -279,5 +280,49 @@ fn a_node_takes_hardware_queues_only_with_a_vector() {
         assert!(!reported(asked, state, NODE + 1));
         assert!(!reported(asked, state, u32::MAX));
         assert!(!reported(false, state, NODE));
+    });
+}
+
+unsafe extern "system" fn run_at_once(
+    _device: Pvoid,
+    routine: unsafe extern "system" fn(Pvoid) -> u8,
+    context: Pvoid,
+    _message: u32,
+    returned: *mut u8,
+) -> i32 {
+    unsafe { *returned = routine(context) };
+    0
+}
+
+/// A queue on `node` with one submission in flight.
+fn busy_queue(ctx: &mut WddmAdapterContext, node: u32) -> u32 {
+    let handle = ctx.wddm_state.hwq.create(7, node).unwrap();
+    ctx.wddm_state.hwq.bind(handle, handle);
+    ctx.wddm_state.hwq.accept(handle, 1).unwrap();
+    handle
+}
+
+/// An engine reset takes the work of that node's queues, a timeout reset
+/// that of all of them.
+#[test]
+fn resets_drop_the_work_in_flight() {
+    with_adapter(Some(TRACK), |ctx| {
+        ctx.adapter.lifecycle = nv_win_core::gpu::AdapterLifecycle::Started;
+        ctx.access.bind();
+        ctx.dxgk_interface.dxgk_cb_synchronize_execution = Some(run_at_once);
+        let (a, b) = (busy_queue(ctx, NODE), busy_queue(ctx, 1));
+        let mut arg = [NODE, 0, 0];
+        let status =
+            unsafe { dxgk_ddi_reset_engine(from_mut(ctx).cast(), arg.as_mut_ptr().cast()) };
+        assert_eq!(status, 0);
+        assert_eq!(ctx.wddm_state.hwq.in_flight(a), 0);
+        assert_eq!(ctx.wddm_state.hwq.in_flight(b), 1);
+        let a = busy_queue(ctx, NODE);
+        assert_eq!(
+            unsafe { dxgk_ddi_reset_from_timeout(from_mut(ctx).cast()) },
+            0
+        );
+        assert_eq!(ctx.wddm_state.hwq.in_flight(a), 0);
+        assert_eq!(ctx.wddm_state.hwq.in_flight(b), 0);
     });
 }
