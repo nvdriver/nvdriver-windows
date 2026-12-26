@@ -83,10 +83,119 @@ pub const fn passes_restricted_620(function: u32) -> bool {
     )
 }
 
+/// `NV01_EVENT_KERNEL_CALLBACK_EX` class ID (`cl0005.h`).
+pub const NV01_EVENT_KERNEL_CALLBACK_EX: u32 = 0x007e;
+/// Wire size of `NV0005_ALLOC_PARAMETERS` (`cl0005.h:40-47`).
+pub const NV0005_ALLOC_PARAMETERS_BYTES: usize = 24;
+/// `NV2080_NOTIFIERS_HOTPLUG` (`cl2080_notification.h:37`).
+pub const NV2080_NOTIFIERS_HOTPLUG: u32 = 1;
+/// `NV2080_NOTIFIERS_RC_ERROR` (`cl2080_notification.h:74`).
+pub const NV2080_NOTIFIERS_RC_ERROR: u32 = 37;
+/// `NV2080_NOTIFIERS_HOTPLUG_PROCESSING_COMPLETE` (`cl2080_notification.h:158`).
+pub const NV2080_NOTIFIERS_HOTPLUG_PROCESSING_COMPLETE: u32 = 120;
+/// `NV2080_CTRL_CMD_EVENT_SET_NOTIFICATION` (`ctrl2080event.h:79`).
+pub const NV2080_CTRL_CMD_EVENT_SET_NOTIFICATION: u32 = 0x2080_0301;
+/// Wire size of `NV2080_CTRL_EVENT_SET_NOTIFICATION_PARAMS` (`ctrl2080event.h:83-89`).
+pub const NV2080_CTRL_EVENT_SET_NOTIFICATION_BYTES: usize = 20;
+/// `NV2080_CTRL_EVENT_SET_NOTIFICATION_ACTION_DISABLE`.
+pub const EVENT_ACTION_DISABLE: u32 = 0;
+/// `NV2080_CTRL_EVENT_SET_NOTIFICATION_ACTION_SINGLE`.
+pub const EVENT_ACTION_SINGLE: u32 = 1;
+/// `NV2080_CTRL_EVENT_SET_NOTIFICATION_ACTION_REPEAT`.
+pub const EVENT_ACTION_REPEAT: u32 = 2;
+/// Fixed prefix of `rpc_post_event_v17_00` before `eventData[]` (offset 29; `sizeof` with
+/// trailing C struct padding is 32).
+pub const POST_EVENT_MIN_BYTES: usize = 29;
+
+/// Encodes `NV0005_ALLOC_PARAMETERS` (24 B: `hParentClient`, `hSrcResource`, `hClass`,
+/// `notifyIndex`, aligned `u64 data`; `cl0005.h:40-47`).
+pub const fn encode_event_alloc_params(
+    parent_client: u32,
+    src_resource: u32,
+    class: u32,
+    notify_index: u32,
+    data: u64,
+) -> [u8; NV0005_ALLOC_PARAMETERS_BYTES] {
+    let mut out = [0u8; NV0005_ALLOC_PARAMETERS_BYTES];
+    let c = parent_client.to_le_bytes();
+    let s = src_resource.to_le_bytes();
+    let k = class.to_le_bytes();
+    let n = notify_index.to_le_bytes();
+    let d = data.to_le_bytes();
+    out[0] = c[0];
+    out[1] = c[1];
+    out[2] = c[2];
+    out[3] = c[3];
+    out[4] = s[0];
+    out[5] = s[1];
+    out[6] = s[2];
+    out[7] = s[3];
+    out[8] = k[0];
+    out[9] = k[1];
+    out[10] = k[2];
+    out[11] = k[3];
+    out[12] = n[0];
+    out[13] = n[1];
+    out[14] = n[2];
+    out[15] = n[3];
+    out[16] = d[0];
+    out[17] = d[1];
+    out[18] = d[2];
+    out[19] = d[3];
+    out[20] = d[4];
+    out[21] = d[5];
+    out[22] = d[6];
+    out[23] = d[7];
+    out
+}
+
+/// Encodes `NV2080_CTRL_EVENT_SET_NOTIFICATION_PARAMS` (20 B: `+0x00 event`, `+0x04 action`,
+/// `+0x08 bNotifyState`, `+0x0c info32`, `+0x10 info16`; `ctrl2080event.h:83-89`).
+pub const fn encode_event_set_notification(
+    event: u32,
+    action: u32,
+    notify_state: bool,
+    info32: u32,
+    info16: u16,
+) -> [u8; NV2080_CTRL_EVENT_SET_NOTIFICATION_BYTES] {
+    let mut out = [0u8; NV2080_CTRL_EVENT_SET_NOTIFICATION_BYTES];
+    let e = event.to_le_bytes();
+    let a = action.to_le_bytes();
+    let i32_b = info32.to_le_bytes();
+    let i16_b = info16.to_le_bytes();
+    out[0] = e[0];
+    out[1] = e[1];
+    out[2] = e[2];
+    out[3] = e[3];
+    out[4] = a[0];
+    out[5] = a[1];
+    out[6] = a[2];
+    out[7] = a[3];
+    out[8] = notify_state as u8;
+    out[12] = i32_b[0];
+    out[13] = i32_b[1];
+    out[14] = i32_b[2];
+    out[15] = i32_b[3];
+    out[16] = i16_b[0];
+    out[17] = i16_b[1];
+    out
+}
+
 /// The part of an event the host keeps or reports. Events with their own
 /// decoder (RC_TRIGGERED) or without a payload the host reads are `Other`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Event620<'a> {
+    /// `1003h` (`rpc_post_event_v17_00`): event posted by GSP-RM to a registered RM event object.
+    PostEvent {
+        client: u32,
+        event: u32,
+        notify_index: u32,
+        data: u32,
+        info16: u16,
+        status: u32,
+        notify_list: bool,
+        event_data: &'a [u8],
+    },
     /// 1006h. `words` are the two dwords after the two leading ones (the
     /// channel and its runlist, FFFFFFFFh for none); `text` ends at the
     /// first NUL.
@@ -127,6 +236,23 @@ fn dword(p: &[u8], at: usize) -> Option<u32> {
 /// `payload` is what follows the 32-byte RPC header.
 pub fn decode_620(function: u32, payload: &[u8]) -> Event620<'_> {
     let decoded = match function {
+        event::POST_EVENT => (|| {
+            let data_size = dword(payload, 24)? as usize;
+            let notify_list = *payload.get(28)? != 0;
+            let end = POST_EVENT_MIN_BYTES.checked_add(data_size)?;
+            let event_data = payload.get(POST_EVENT_MIN_BYTES..end)?;
+            let info16_bytes = payload.get(16..18)?;
+            Some(Event620::PostEvent {
+                client: dword(payload, 0)?,
+                event: dword(payload, 4)?,
+                notify_index: dword(payload, 8)?,
+                data: dword(payload, 12)?,
+                info16: u16::from_le_bytes([info16_bytes[0], info16_bytes[1]]),
+                status: dword(payload, 20)?,
+                notify_list,
+                event_data,
+            })
+        })(),
         event::OS_ERROR_LOG => (|| {
             let text = payload.get(16..)?;
             let end = text.iter().position(|&b| b == 0).unwrap_or(text.len());
@@ -329,5 +455,93 @@ mod tests {
         assert_eq!(f.action(), 3);
         assert!(!f.apply(5, true));
         assert_eq!(f.action(), 3);
+    }
+
+    #[test]
+    fn post_event_decode_and_truncation() {
+        let mut p = [0u8; 33];
+        p[0..4].copy_from_slice(&0xc1d0_0001u32.to_le_bytes());
+        p[4..8].copy_from_slice(&0x007e_0001u32.to_le_bytes());
+        p[8..12].copy_from_slice(&NV2080_NOTIFIERS_HOTPLUG.to_le_bytes());
+        p[12..16].copy_from_slice(&0x0000_0004u32.to_le_bytes());
+        p[16..18].copy_from_slice(&0x1234u16.to_le_bytes());
+        p[20..24].copy_from_slice(&0x0000_0000u32.to_le_bytes());
+        p[24..28].copy_from_slice(&4u32.to_le_bytes());
+        p[28] = 1;
+        p[29..33].copy_from_slice(&[0xde, 0xad, 0xbe, 0xef]);
+
+        assert_eq!(
+            decode_620(event::POST_EVENT, &p),
+            Event620::PostEvent {
+                client: 0xc1d0_0001,
+                event: 0x007e_0001,
+                notify_index: NV2080_NOTIFIERS_HOTPLUG,
+                data: 4,
+                info16: 0x1234,
+                status: 0,
+                notify_list: true,
+                event_data: &[0xde, 0xad, 0xbe, 0xef],
+            }
+        );
+
+        // Zero-length eventData with 32-byte padded struct succeeds.
+        p[24..28].copy_from_slice(&0u32.to_le_bytes());
+        p[28] = 0;
+        assert_eq!(
+            decode_620(event::POST_EVENT, &p[..32]),
+            Event620::PostEvent {
+                client: 0xc1d0_0001,
+                event: 0x007e_0001,
+                notify_index: NV2080_NOTIFIERS_HOTPLUG,
+                data: 4,
+                info16: 0x1234,
+                status: 0,
+                notify_list: false,
+                event_data: &[],
+            }
+        );
+
+        // Header shorter than 29 bytes or eventDataSize exceeding payload -> Truncated.
+        assert_eq!(decode_620(event::POST_EVENT, &p[..28]), Event620::Truncated);
+        p[24..28].copy_from_slice(&5u32.to_le_bytes());
+        assert_eq!(decode_620(event::POST_EVENT, &p), Event620::Truncated);
+        p[24..28].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert_eq!(decode_620(event::POST_EVENT, &p), Event620::Truncated);
+    }
+
+    #[test]
+    fn hotplug_event_encoders_match_sdk_layouts() {
+        let alloc = encode_event_alloc_params(
+            0xc1d0_0007,
+            0,
+            NV01_EVENT_KERNEL_CALLBACK_EX,
+            NV2080_NOTIFIERS_HOTPLUG,
+            0x1122_3344_5566_7788,
+        );
+        assert_eq!(alloc.len(), 24);
+        assert_eq!(dword(&alloc, 0), Some(0xc1d0_0007));
+        assert_eq!(dword(&alloc, 4), Some(0));
+        assert_eq!(dword(&alloc, 8), Some(0x007e));
+        assert_eq!(dword(&alloc, 12), Some(1));
+        assert_eq!(
+            u64::from_le_bytes(alloc[16..24].try_into().unwrap()),
+            0x1122_3344_5566_7788
+        );
+
+        let notify = encode_event_set_notification(
+            NV2080_NOTIFIERS_HOTPLUG,
+            EVENT_ACTION_REPEAT,
+            true,
+            0xabcd_ef01,
+            0x5678,
+        );
+        assert_eq!(notify.len(), 20);
+        assert_eq!(dword(&notify, 0), Some(1));
+        assert_eq!(dword(&notify, 4), Some(2));
+        assert_eq!(notify[8], 1);
+        assert_eq!(&notify[9..12], &[0, 0, 0]);
+        assert_eq!(dword(&notify, 12), Some(0xabcd_ef01));
+        assert_eq!(u16::from_le_bytes([notify[16], notify[17]]), 0x5678);
+        assert_eq!(&notify[18..20], &[0, 0]);
     }
 }

@@ -5644,3 +5644,254 @@ fn ce_get_caps_v2_translates_to_physical_caps_and_preserves_caller_engine() {
     );
     assert_eq!(&stub[4..6], &[0, 0]);
 }
+
+#[test]
+fn register_hotplug_event_live_allocates_enables_and_tracks_post_event() {
+    use nv_win_core::gpu::gsp_event::{
+        EVENT_ACTION_REPEAT, NV0005_ALLOC_PARAMETERS_BYTES, NV01_EVENT_KERNEL_CALLBACK_EX,
+        NV2080_CTRL_CMD_EVENT_SET_NOTIFICATION, NV2080_CTRL_EVENT_SET_NOTIFICATION_BYTES,
+        NV2080_NOTIFIERS_HOTPLUG, NV2080_NOTIFIERS_RC_ERROR,
+    };
+    use nv_win_core::gpu::gsp_rpc::{
+        event, unpack_message_620, RmAllocHeader, RM_ALLOC_HEADER_BYTES, RM_CONTROL_HEADER_BYTES,
+    };
+
+    let push_alloc_reply = |f: &mut Fixture,
+                            slot: u32,
+                            seq: u32,
+                            client: u32,
+                            parent: u32,
+                            object: u32,
+                            status: u32| {
+        let mut body = [0u8; RM_ALLOC_HEADER_BYTES + NV0005_ALLOC_PARAMETERS_BYTES];
+        let hdr = RmAllocHeader {
+            client,
+            parent,
+            object,
+            class: NV01_EVENT_KERNEL_CALLBACK_EX,
+            status,
+            params_size: NV0005_ALLOC_PARAMETERS_BYTES as u32,
+        };
+        hdr.encode(&[0u8; NV0005_ALLOC_PARAMETERS_BYTES], &mut body)
+            .unwrap();
+        let mut rpc = RpcHeader::request(func::GSP_RM_ALLOC, body.len() as u32, seq, 0);
+        rpc.rpc_result = 0;
+        let mut page = [0u8; MSG_PAGE_BYTES];
+        pack_message_620(&mut page, NVDM_TYPE_RM_RPC, &rpc, &body, false, None).unwrap();
+        f.page(slot).copy_from_slice(&page);
+    };
+
+    let push_notify_reply =
+        |f: &mut Fixture, slot: u32, seq: u32, client: u32, subdevice: u32, status: u32| {
+            let total = RM_CONTROL_HEADER_BYTES + NV2080_CTRL_EVENT_SET_NOTIFICATION_BYTES;
+            let mut body = std::vec![0u8; total];
+            for (i, v) in [
+                client,
+                subdevice,
+                NV2080_CTRL_CMD_EVENT_SET_NOTIFICATION,
+                status,
+                NV2080_CTRL_EVENT_SET_NOTIFICATION_BYTES as u32,
+                0,
+                0,
+                0,
+                0,
+                0,
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                body[4 * i..4 * i + 4].copy_from_slice(&v.to_le_bytes());
+            }
+            let mut rpc = RpcHeader::request(func::GSP_RM_CONTROL, total as u32, seq, 0);
+            rpc.rpc_result = 0;
+            let mut page = [0u8; MSG_PAGE_BYTES];
+            pack_message_620(&mut page, NVDM_TYPE_RM_RPC, &rpc, &body, false, None).unwrap();
+            f.page(slot).copy_from_slice(&page);
+        };
+
+    // 1. Happy path: allocates NV01_EVENT_KERNEL_CALLBACK_EX (0x007e) with 24-byte
+    //    NV0005_ALLOC_PARAMETERS (notifyIndex=1), enables ACTION_REPEAT (2) via 0x2080_0301,
+    //    is idempotent on repeat calls, and tracks incoming POST_EVENT hotplug notices.
+    {
+        let mut f = Fixture::new();
+        let s = unsafe { &mut *f.session };
+        s.ready = true;
+        s.static_info.internal_client = 0xc1d0_0001;
+        s.internal_subdevice = 0x2080_0001;
+
+        push_alloc_reply(
+            &mut f,
+            0,
+            0,
+            0xc1d0_0001,
+            0x2080_0001,
+            GspRuntimeSession::INTERNAL_HOTPLUG_EVENT_HANDLE,
+            0,
+        );
+        push_notify_reply(&mut f, 1, 1, 0xc1d0_0001, 0x2080_0001, 0);
+        f.bar.write32(NV_PGSP_QUEUE_TAIL_0, 2);
+
+        assert_eq!(s.register_hotplug_event_live(&mut f.bar), Ok(NvStatus::OK));
+        assert!(s.hotplug_registered);
+        assert_eq!(
+            s.hotplug_event_handle,
+            GspRuntimeSession::INTERNAL_HOTPLUG_EVENT_HANDLE
+        );
+        assert_eq!(s.rpc_seq, 2);
+
+        // Idempotent second call sends zero RPCs.
+        assert_eq!(s.register_hotplug_event_live(&mut f.bar), Ok(NvStatus::OK));
+        assert_eq!(s.rpc_seq, 2);
+
+        // Verify exact wire contents of both emitted RPCs.
+        let mem = unsafe { s.shm_dma.as_ref().unwrap().as_bytes() };
+        let off0 = s.queues.cmdq_entry(0) as usize;
+        let (_, rpc0, body0) =
+            unpack_message_620(&mem[off0..off0 + MSG_PAGE_BYTES], false).unwrap();
+        assert_eq!(rpc0.function, func::GSP_RM_ALLOC);
+        let (alloc_req, alloc_params) = RmAllocHeader::decode(body0).unwrap();
+        assert_eq!(alloc_req.client, 0xc1d0_0001);
+        assert_eq!(alloc_req.parent, 0x2080_0001);
+        assert_eq!(
+            alloc_req.object,
+            GspRuntimeSession::INTERNAL_HOTPLUG_EVENT_HANDLE
+        );
+        assert_eq!(alloc_req.class, NV01_EVENT_KERNEL_CALLBACK_EX);
+        assert_eq!(alloc_params.len(), NV0005_ALLOC_PARAMETERS_BYTES);
+        assert_eq!(
+            u32::from_le_bytes(alloc_params[0..4].try_into().unwrap()),
+            0xc1d0_0001
+        );
+        assert_eq!(
+            u32::from_le_bytes(alloc_params[4..8].try_into().unwrap()),
+            0
+        );
+        assert_eq!(
+            u32::from_le_bytes(alloc_params[8..12].try_into().unwrap()),
+            NV01_EVENT_KERNEL_CALLBACK_EX
+        );
+        assert_eq!(
+            u32::from_le_bytes(alloc_params[12..16].try_into().unwrap()),
+            NV2080_NOTIFIERS_HOTPLUG
+        );
+
+        let off1 = s.queues.cmdq_entry(1) as usize;
+        let (_, rpc1, body1) =
+            unpack_message_620(&mem[off1..off1 + MSG_PAGE_BYTES], false).unwrap();
+        assert_eq!(rpc1.function, func::GSP_RM_CONTROL);
+        assert_eq!(
+            u32::from_le_bytes(body1[8..12].try_into().unwrap()),
+            NV2080_CTRL_CMD_EVENT_SET_NOTIFICATION
+        );
+        let ctrl_params = &body1[RM_CONTROL_HEADER_BYTES..];
+        assert_eq!(ctrl_params.len(), NV2080_CTRL_EVENT_SET_NOTIFICATION_BYTES);
+        assert_eq!(
+            u32::from_le_bytes(ctrl_params[0..4].try_into().unwrap()),
+            NV2080_NOTIFIERS_HOTPLUG
+        );
+        assert_eq!(
+            u32::from_le_bytes(ctrl_params[4..8].try_into().unwrap()),
+            EVENT_ACTION_REPEAT
+        );
+
+        // Inject one hotplug POST_EVENT and one unrelated RC_ERROR POST_EVENT.
+        let mut post_hp = [0u8; 32];
+        post_hp[0..4].copy_from_slice(&0xc1d0_0001u32.to_le_bytes());
+        post_hp[4..8]
+            .copy_from_slice(&GspRuntimeSession::INTERNAL_HOTPLUG_EVENT_HANDLE.to_le_bytes());
+        post_hp[8..12].copy_from_slice(&NV2080_NOTIFIERS_HOTPLUG.to_le_bytes());
+        post_hp[12..16].copy_from_slice(&0x0000_0008u32.to_le_bytes());
+        let rpc_hp = RpcHeader::request(event::POST_EVENT, post_hp.len() as u32, 0, 0);
+        pack_message_620(f.page(2), NVDM_TYPE_RM_RPC, &rpc_hp, &post_hp, false, None).unwrap();
+
+        let mut post_rc = post_hp;
+        post_rc[8..12].copy_from_slice(&NV2080_NOTIFIERS_RC_ERROR.to_le_bytes());
+        post_rc[12..16].copy_from_slice(&0x0000_0099u32.to_le_bytes());
+        let rpc_rc = RpcHeader::request(event::POST_EVENT, post_rc.len() as u32, 0, 0);
+        pack_message_620(f.page(3), NVDM_TYPE_RM_RPC, &rpc_rc, &post_rc, false, None).unwrap();
+        f.bar.write32(NV_PGSP_QUEUE_TAIL_0, 4);
+
+        assert!(f.receive().unwrap().is_some());
+        assert_eq!(s.hotplug_events, 1);
+        assert_eq!(s.last_hotplug_data, 0x0000_0008);
+        assert!(f.receive().unwrap().is_some());
+        assert_eq!(
+            s.hotplug_events, 1,
+            "non-hotplug POST_EVENT must not increment hotplug_events"
+        );
+        assert_eq!(s.last_hotplug_data, 0x0000_0008);
+    }
+
+    // 2. Refused event alloc returns status directly and sends zero SET_NOTIFICATION RPCs.
+    {
+        let mut f = Fixture::new();
+        let s = unsafe { &mut *f.session };
+        s.ready = true;
+        s.static_info.internal_client = 0xc1d0_0001;
+        s.internal_subdevice = 0x2080_0001;
+
+        push_alloc_reply(
+            &mut f,
+            0,
+            0,
+            0xc1d0_0001,
+            0x2080_0001,
+            GspRuntimeSession::INTERNAL_HOTPLUG_EVENT_HANDLE,
+            0x51,
+        );
+        f.bar.write32(NV_PGSP_QUEUE_TAIL_0, 1);
+
+        assert_eq!(
+            s.register_hotplug_event_live(&mut f.bar),
+            Ok(NvStatus(0x51))
+        );
+        assert!(!s.hotplug_registered);
+        assert_eq!(s.hotplug_event_handle, 0);
+        assert_eq!(s.rpc_seq, 1);
+    }
+
+    // 3. Accepted alloc followed by refused SET_NOTIFICATION caches the event handle so a retry
+    //    only sends SET_NOTIFICATION without re-allocating 0x007e.
+    {
+        let mut f = Fixture::new();
+        let s = unsafe { &mut *f.session };
+        s.ready = true;
+        s.static_info.internal_client = 0xc1d0_0001;
+        s.internal_subdevice = 0x2080_0001;
+
+        push_alloc_reply(
+            &mut f,
+            0,
+            0,
+            0xc1d0_0001,
+            0x2080_0001,
+            GspRuntimeSession::INTERNAL_HOTPLUG_EVENT_HANDLE,
+            0,
+        );
+        push_notify_reply(
+            &mut f,
+            1,
+            1,
+            0xc1d0_0001,
+            0x2080_0001,
+            NvStatus::NOT_SUPPORTED.0,
+        );
+        push_notify_reply(&mut f, 2, 2, 0xc1d0_0001, 0x2080_0001, 0);
+        f.bar.write32(NV_PGSP_QUEUE_TAIL_0, 3);
+
+        assert_eq!(
+            s.register_hotplug_event_live(&mut f.bar),
+            Ok(NvStatus::NOT_SUPPORTED)
+        );
+        assert!(!s.hotplug_registered);
+        assert_eq!(
+            s.hotplug_event_handle,
+            GspRuntimeSession::INTERNAL_HOTPLUG_EVENT_HANDLE
+        );
+        assert_eq!(s.rpc_seq, 2);
+
+        assert_eq!(s.register_hotplug_event_live(&mut f.bar), Ok(NvStatus::OK));
+        assert!(s.hotplug_registered);
+        assert_eq!(s.rpc_seq, 3);
+    }
+}

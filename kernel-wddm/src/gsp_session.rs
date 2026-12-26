@@ -286,6 +286,7 @@ enum Kept {
     Nothing,
     Lockdown(bool),
     Recovery(u32, bool),
+    Hotplug { data: u32 },
 }
 
 /// Records an event the way the 621.47 dispatcher (1401b1e70) treats it,
@@ -297,9 +298,31 @@ enum Kept {
 /// stock's handlers (1400e84e0, work item 1401b3660) do was not read.
 #[inline(never)]
 fn note_event(rpc: &RpcHeader, payload: &[u8]) -> Kept {
-    use nv_win_core::gpu::gsp_event::{decode_620, Event620};
+    use nv_win_core::gpu::gsp_event::{decode_620, Event620, NV2080_NOTIFIERS_HOTPLUG};
     let function = u64::from(rpc.function);
     match decode_620(rpc.function, payload) {
+        Event620::PostEvent {
+            client,
+            event,
+            notify_index,
+            data,
+            info16,
+            status,
+            ..
+        } => {
+            klog::record(
+                b"GspPost",
+                u64::from(client) | (u64::from(event) << 32),
+                u64::from(notify_index),
+                u64::from(data) | (u64::from(info16) << 32),
+                u64::from(status),
+            );
+            if notify_index == NV2080_NOTIFIERS_HOTPLUG {
+                Kept::Hotplug { data }
+            } else {
+                Kept::Nothing
+            }
+        }
         Event620::OsErrorLog {
             exception,
             previous,
@@ -397,6 +420,16 @@ pub struct GspRuntimeSession {
     /// Startup snapshot for GR discovery on this internal subdevice.
     pub r620_engines: Option<nv_win_core::rmapi::engines::EngineInventory>,
     pub internal_subdevice: u32,
+    /// `NV01_EVENT_KERNEL_CALLBACK_EX` (`0x007e`) handle allocated under
+    /// `(internal_client, internal_subdevice)` for `NV2080_NOTIFIERS_HOTPLUG` (`#250`).
+    pub hotplug_event_handle: u32,
+    hotplug_event_unresolved: bool,
+    /// True once `NV2080_CTRL_CMD_EVENT_SET_NOTIFICATION` (`ACTION_REPEAT`) succeeded for hotplug.
+    pub hotplug_registered: bool,
+    /// Display hotplug `POST_EVENT` (`NV2080_NOTIFIERS_HOTPLUG`) notices received, wrapping.
+    pub hotplug_events: u32,
+    /// `data` (`info32`) word carried by the most recent hotplug `POST_EVENT`.
+    pub last_hotplug_data: u32,
     /// Recovery events (`RC_TRIGGERED`) received since the session was
     /// allocated, wrapping. The firmware answers the requests it left
     /// unanswered for a hung channel after this event.
@@ -525,6 +558,11 @@ impl GspRuntimeSession {
             ptr::write_bytes(ptr, 0, 1);
             (*ptr).phase = BootPhase::Reset;
             (*ptr).r620_engines = None;
+            (*ptr).hotplug_event_handle = 0;
+            (*ptr).hotplug_event_unresolved = false;
+            (*ptr).hotplug_registered = false;
+            (*ptr).hotplug_events = 0;
+            (*ptr).last_hotplug_data = 0;
             (*ptr).power_range = None;
             (*ptr).power_default_mw = None;
             (*ptr).power_set_seen = false;
@@ -852,6 +890,10 @@ impl GspRuntimeSession {
                                 u64::from(self.recovery.action()),
                                 u64::from(known),
                             );
+                        }
+                        Kept::Hotplug { data } => {
+                            self.hotplug_events = self.hotplug_events.wrapping_add(1);
+                            self.last_hotplug_data = data;
                         }
                         Kept::Nothing => {}
                     }
@@ -1297,6 +1339,11 @@ impl GspRuntimeSession {
         self.phase = BootPhase::Reset;
         self.static_info = GspStaticConfigInfo::default();
         self.internal_subdevice = 0;
+        self.hotplug_event_handle = 0;
+        self.hotplug_event_unresolved = false;
+        self.hotplug_registered = false;
+        self.hotplug_events = 0;
+        self.last_hotplug_data = 0;
         self.r620_engines = None;
         self.config.clear();
         self.commands = CommandQueue::new(0);
@@ -2567,6 +2614,90 @@ impl GspRuntimeSession {
         Ok(st)
     }
 
+    /// Dedicated internal handle for `NV01_EVENT_KERNEL_CALLBACK_EX` (`0x007e`) under
+    /// `(internal_client, internal_subdevice)` for display hotplug notifications (`#250`),
+    /// disjoint from `hw_exec`'s `0x7700_0001..` dynamic handle range.
+    pub const INTERNAL_HOTPLUG_EVENT_HANDLE: u32 = 0x007e_0001;
+
+    /// Registers `NV2080_NOTIFIERS_HOTPLUG` (1) on GSP-RM by allocating
+    /// `NV01_EVENT_KERNEL_CALLBACK_EX` (`0x007e`) below `internal_subdevice` and enabling
+    /// `NV2080_CTRL_CMD_EVENT_SET_NOTIFICATION` (`0x2080_0301`) with `ACTION_REPEAT` (2),
+    /// matching `nvkms-rm.c` / `nvdriver/nvdriver@27e8a7b7` (`#250`).
+    #[inline(never)]
+    pub fn register_hotplug_event_live(
+        &mut self,
+        bar0: &mut MappedBar0,
+    ) -> Result<NvStatus, NvStatus> {
+        use nv_win_core::gpu::gsp_event::{
+            encode_event_alloc_params, encode_event_set_notification, EVENT_ACTION_REPEAT,
+            NV01_EVENT_KERNEL_CALLBACK_EX, NV2080_CTRL_CMD_EVENT_SET_NOTIFICATION,
+            NV2080_NOTIFIERS_HOTPLUG,
+        };
+        if self.hotplug_registered {
+            return Ok(NvStatus::OK);
+        }
+        let client = self.static_info.internal_client;
+        let subdevice = self.internal_subdevice;
+        if !self.ready || client == 0 || subdevice == 0 {
+            return Err(NvStatus::NOT_SUPPORTED);
+        }
+        if let Some(status) = self.refusal() {
+            return Err(status);
+        }
+        if self.hotplug_event_handle == 0 {
+            if self.hotplug_event_unresolved {
+                return Err(NvStatus(0x40));
+            }
+            let mut alloc_params = encode_event_alloc_params(
+                client,
+                0,
+                NV01_EVENT_KERNEL_CALLBACK_EX,
+                NV2080_NOTIFIERS_HOTPLUG,
+                0,
+            );
+            match self.forward_rm_alloc_live(
+                bar0,
+                client,
+                subdevice,
+                Self::INTERNAL_HOTPLUG_EVENT_HANDLE,
+                NV01_EVENT_KERNEL_CALLBACK_EX,
+                &mut alloc_params,
+            ) {
+                AllocReceipt::Accepted => {
+                    self.hotplug_event_handle = Self::INTERNAL_HOTPLUG_EVENT_HANDLE;
+                }
+                AllocReceipt::Absent(st) => {
+                    if let Some(refusal) = self.refusal() {
+                        return Err(refusal);
+                    }
+                    return Ok(st);
+                }
+                AllocReceipt::Unresolved(e) => {
+                    self.hotplug_event_unresolved = true;
+                    return Err(e);
+                }
+            }
+        }
+        let mut notify_params = encode_event_set_notification(
+            NV2080_NOTIFIERS_HOTPLUG,
+            EVENT_ACTION_REPEAT,
+            false,
+            0,
+            0,
+        );
+        let st = self.forward_rm_control_obj_live(
+            bar0,
+            client,
+            subdevice,
+            NV2080_CTRL_CMD_EVENT_SET_NOTIFICATION,
+            &mut notify_params,
+        )?;
+        if st == NvStatus::OK {
+            self.hotplug_registered = true;
+        }
+        Ok(st)
+    }
+
     /// `NV2080_CTRL_CMD_GR_GET_SM_ISSUE_THROTTLE_CTRL` (`0x2080_123d`, 2,044 B):
     /// CPU-RM answers from the GR0 static list returned by internal GSP-RM control
     /// `0x2080_0b05` (`kgraphicsLoadStaticInfo_KERNEL`, #209 / `nvdriver/nvdriver#2836`).
@@ -2857,6 +2988,11 @@ impl GspRuntimeSession {
     /// What is known only for one start of the firmware: the power limit range and default,
     /// and the thermal channel map.
     fn forget_session_facts(&mut self) {
+        self.hotplug_event_handle = 0;
+        self.hotplug_event_unresolved = false;
+        self.hotplug_registered = false;
+        self.hotplug_events = 0;
+        self.last_hotplug_data = 0;
         self.power_range = None;
         self.power_default_mw = None;
         self.power_set_seen = false;
