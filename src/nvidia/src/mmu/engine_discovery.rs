@@ -380,7 +380,10 @@ impl EngineRecord {
         words: [0; 21],
         name: [0; 16],
     };
-    pub fn from_hardware(engine: HardwareEngine) -> Self {
+    pub fn from_hardware(engine: HardwareEngine) -> Result<Self, Error> {
+        if engine.pbdmas.count > 2 {
+            return Err(Error::PbdmaCount);
+        }
         let mut row = Self::EMPTY;
         row.words[0] = engine.descriptor;
         row.words[1] = u32::from(engine.fifo_tag);
@@ -400,7 +403,7 @@ impl EngineRecord {
         row.words[19] = engine.pbdmas.fault_ids[1];
         row.words[20] = u32::from(engine.pbdmas.count);
         row.name = engine.name;
-        row
+        Ok(row)
     }
     pub fn software_from(source: &Self, staged: Option<SkippedDevice>) -> Self {
         let mut row = Self::EMPTY;
@@ -617,26 +620,39 @@ pub fn observe_runlist_references<B: RegisterIo>(
         return Err(Error::MalformedChain);
     }
     let hardware_count = hardware_engine_count(records).map_err(Error::Backend)?;
-    let pbdmas = engine_pbdmas(
-        records,
-        Selector::Column(Column::RUNLIST, u32::from(runlist)),
-    )
-    .map_err(Error::Backend)?;
-    if pbdmas.iter().any(|&id| id >= 16)
-        || records[..hardware_count]
-            .iter()
-            .any(|r| r.words[3] == u32::from(runlist) && r.words[1] >= 16)
-    {
-        return Err(Error::MalformedChain);
+    let runlist_u32 = u32::from(runlist);
+    let mut matched = false;
+    let mut pbdma_ids = [0u32; 16];
+    let mut pbdma_len = 0usize;
+    let mut seen_pbdma = 0u16;
+    for row in &records[..hardware_count] {
+        if row.words[3] != runlist_u32 {
+            continue;
+        }
+        matched = true;
+        if row.words[1] >= 16 || row.pbdmas().iter().any(|&id| id >= 16) {
+            return Err(Error::MalformedChain);
+        }
+        for &id in row.pbdmas() {
+            let bit = 1u16 << id;
+            if (seen_pbdma & bit) == 0 {
+                seen_pbdma |= bit;
+                pbdma_ids[pbdma_len] = id;
+                pbdma_len += 1;
+            }
+        }
     }
-    for &id in pbdmas {
+    if !matched {
+        return Err(Error::Backend(NvStatus::INVALID_ARGUMENT));
+    }
+    for &id in &pbdma_ids[..pbdma_len] {
         let raw = io.read32(0x3080 + id * 4).map_err(Error::Backend)?;
         if super::gv100_channel::pbdma_references_tsg(raw, tsg) {
             return Ok(ReferenceObservation::BusyPbdma(id));
         }
     }
     for row in &records[..hardware_count] {
-        if row.words[3] == u32::from(runlist) {
+        if row.words[3] == runlist_u32 {
             let tag = row.words[1];
             let raw = io.read32(0x2640 + tag * 8).map_err(Error::Backend)?;
             if super::gv100_channel::engine_references_channel_or_tsg(raw, channel, tsg) {
@@ -1000,5 +1016,123 @@ mod tests {
         assert_eq!(EngineRecord::from_bytes(&record[..99]), Err(Error::Length));
         let rows = records();
         assert_eq!(hardware_engine_count(&rows[..2]), Err(NvStatus(0x40)));
+    }
+
+    #[test]
+    fn observe_runlist_references_checks_every_distinct_pbdma_across_shared_runlist_engines() {
+        let mut ce0 = EngineRecord::from_hardware(HardwareEngine {
+            descriptor: 0x793c_eb00,
+            rm_type: 0,
+            rc_mask: 0,
+            mc_index: 0,
+            name: *b"CE0\0\0\0\0\0\0\0\0\0\0\0\0\0",
+            fifo_tag: 1,
+            runlist: 3,
+            reset_bit: 0,
+            interrupt_bit: 0,
+            device_type: 0,
+            instance: 0,
+            mmu_fault_id: 0,
+            pbdmas: Pbdmas {
+                ids: [0, 1],
+                fault_ids: [0, 1],
+                count: 2,
+            },
+        })
+        .unwrap();
+        let ce1 = EngineRecord::from_hardware(HardwareEngine {
+            descriptor: 0x793c_eb01,
+            rm_type: 0,
+            rc_mask: 0,
+            mc_index: 0,
+            name: *b"CE1\0\0\0\0\0\0\0\0\0\0\0\0\0",
+            fifo_tag: 2,
+            runlist: 3,
+            reset_bit: 0,
+            interrupt_bit: 0,
+            device_type: 0,
+            instance: 1,
+            mmu_fault_id: 1,
+            pbdmas: Pbdmas {
+                ids: [0, 1],
+                fault_ids: [0, 1],
+                count: 2,
+            },
+        })
+        .unwrap();
+        let sw = EngineRecord::software_from(&ce0, None);
+        let mut rows = vec![ce0, ce1, sw];
+        normalize_copy_pbdmas(&mut rows).unwrap();
+        assert_eq!(rows[0].pbdmas(), &[0]);
+        assert_eq!(rows[1].pbdmas(), &[1]);
+        ce0 = rows[0];
+        assert_eq!(ce0.pbdmas(), &[0]);
+
+        struct SharedPbdmaIo {
+            reads: Vec<u32>,
+            pbdma1: u32,
+        }
+        impl RegisterIo for SharedPbdmaIo {
+            fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+                self.reads.push(offset);
+                Ok(if offset == 0x3084 { self.pbdma1 } else { 0 })
+            }
+            fn write32(&mut self, _: u32, _: u32) -> Result<(), NvStatus> {
+                panic!("observation never writes");
+            }
+        }
+        let channel = super::super::gv100_channel::Id::new(7).unwrap();
+        let tsg = super::super::gv100_channel::Id::new(42).unwrap();
+        let mut io = SharedPbdmaIo {
+            reads: Vec::new(),
+            pbdma1: 0x3000 | 42,
+        };
+        assert_eq!(
+            observe_runlist_references(
+                &mut io,
+                RuntimeVariant::PfMonolithic,
+                &rows,
+                3,
+                channel,
+                tsg
+            ),
+            Ok(ReferenceObservation::BusyPbdma(1))
+        );
+        assert_eq!(io.reads, vec![0x3080, 0x3084]);
+    }
+
+    #[test]
+    fn from_hardware_rejects_pbdma_count_above_two() {
+        let base = HardwareEngine {
+            descriptor: 0x793c_eb00,
+            rm_type: 0,
+            rc_mask: 0,
+            mc_index: 0,
+            name: [0; 16],
+            fifo_tag: 0,
+            runlist: 0,
+            reset_bit: 0,
+            interrupt_bit: 0,
+            device_type: 0,
+            instance: 0,
+            mmu_fault_id: 0,
+            pbdmas: Pbdmas {
+                ids: [0, 1],
+                fault_ids: [2, 3],
+                count: 2,
+            },
+        };
+        for count in 0..=2u8 {
+            let mut eng = base;
+            eng.pbdmas.count = count;
+            let rec = EngineRecord::from_hardware(eng).unwrap();
+            assert_eq!(rec.pbdmas().len(), usize::from(count));
+            assert_eq!(rec.fault_ids().len(), usize::from(count));
+        }
+        for bad_count in [3u8, 6, u8::MAX] {
+            let mut eng = base;
+            eng.pbdmas.count = bad_count;
+            assert_eq!(EngineRecord::from_hardware(eng), Err(Error::PbdmaCount));
+        }
     }
 }
