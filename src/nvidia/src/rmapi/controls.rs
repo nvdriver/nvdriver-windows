@@ -1861,6 +1861,45 @@ mod tests {
         assert!(!list_gm107.contains(&0xc361));
         assert!(!list_gm107.contains(&0xc461));
 
+        // Non-GB202 Blackwell2 chips split media classes at implementation < 0xb.
+        let gb206 = identity(
+            ArchFamily::Blackwell2,
+            0x1b6 << 20,
+            0x2f04,
+            Some("gsp_ga10x.bin"),
+        );
+        let n = query(Some(gb206), &mut scratch);
+        let list_gb206 = &scratch[..n];
+        for expected in [
+            0xca6f, 0xce97, 0xcab5, 0xcec0, 0xc761, 0xcfb0, 0xcfb7, 0xcfd1, 0xcffa,
+        ] {
+            assert!(
+                list_gb206.contains(&expected),
+                "GB206 missing {expected:#x}"
+            );
+        }
+        assert!(!list_gb206.contains(&0xd1b0));
+        assert!(!list_gb206.contains(&0xd1b7));
+
+        let gb20b = identity(
+            ArchFamily::Blackwell2,
+            0x1bb << 20,
+            0x2f80,
+            Some("gsp_ga10x.bin"),
+        );
+        let n = query(Some(gb20b), &mut scratch);
+        let list_gb20b = &scratch[..n];
+        for expected in [
+            0xca6f, 0xce97, 0xcab5, 0xcec0, 0xc761, 0xd1b0, 0xd1b7, 0xced0, 0xd1fa,
+        ] {
+            assert!(
+                list_gb20b.contains(&expected),
+                "GB20B missing {expected:#x}"
+            );
+        }
+        assert!(!list_gb20b.contains(&0xcfb0));
+        assert!(!list_gb20b.contains(&0xcfb7));
+
         // GB202 on R620 stays on the captured classes::GB202 list unchanged.
         let mut gb202 = identity(
             ArchFamily::Blackwell2,
@@ -1871,5 +1910,57 @@ mod tests {
         gb202.gsp_abi = GspAbiVersion::R620;
         let n = query(Some(gb202), &mut scratch);
         assert_eq!(&scratch[..n], super::super::classes::GB202);
+
+        // Every class advertised by 0x0080_0292 across all families must be registered in
+        // allocation::lookup and allocatable under its expected RM parent (never INVALID_CLASS).
+        for (fam, chip_id, dev) in [
+            (ArchFamily::Maxwell1, 0x117, 0x1380),
+            (ArchFamily::Maxwell1, 0x118, 0x1341),
+            (ArchFamily::Maxwell2, 0x124, 0x13c0),
+            (ArchFamily::Pascal, 0x130, 0x15f8),
+            (ArchFamily::Pascal, 0x132, 0x1b06),
+            (ArchFamily::Volta, 0x140, 0x1d81),
+            (ArchFamily::Turing, 0x162, 0x1e04),
+            (ArchFamily::Turing, 0x167, 0x1f91),
+            (ArchFamily::Ampere, 0x170, 0x20b0),
+            (ArchFamily::Ampere, 0x172, 0x2204),
+            (ArchFamily::Ada, 0x192, 0x2684),
+            (ArchFamily::Hopper, 0x180, 0x2330),
+            (ArchFamily::Blackwell1, 0x1a0, 0x2900),
+            (ArchFamily::Blackwell2, 0x1b6, 0x2f04),
+            (ArchFamily::Blackwell2, 0x1bb, 0x2f80),
+            (ArchFamily::Rubin, 0x1c0, 0x3000),
+        ] {
+            let id = identity(fam, chip_id << 20, dev, None);
+            let n = query(Some(id), &mut scratch);
+            assert!(n >= 11, "chip {chip_id:#x} returned too few classes: {n}");
+            let mut srv = super::super::RmServer::new();
+            let c = srv.alloc_root(0).unwrap();
+            let h_dev = srv.alloc_object(c, c, 0x100, 0x0080).unwrap();
+            let h_sub = srv.alloc_object(c, h_dev, 0x101, 0x2080).unwrap();
+            let channel_class = scratch[6];
+            let h_chan = srv.alloc_object(c, h_dev, 0x102, channel_class).unwrap();
+            for (idx, &cls) in scratch[..n].iter().enumerate() {
+                assert!(
+                    super::super::allocation::lookup(cls).is_some(),
+                    "chip {chip_id:#x} advertised unregistered class {cls:#x}"
+                );
+                if matches!(cls, 0x0080 | 0x2080) || idx == 6 {
+                    continue;
+                }
+                let parent = match cls {
+                    0x503b => c,
+                    0x90f1 => h_dev,
+                    0xa0bc | 0xb2cc | 0xc361 | 0xc461 | 0xc661 | 0xc761 => h_sub,
+                    _ => h_chan,
+                };
+                let handle = 0x200 + idx as u32;
+                assert_eq!(
+                    srv.alloc_object(c, parent, handle, cls),
+                    Ok(handle),
+                    "chip {chip_id:#x} failed to allocate advertised class {cls:#x}"
+                );
+            }
+        }
     }
 }
