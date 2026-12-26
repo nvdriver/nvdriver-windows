@@ -137,8 +137,10 @@ request's number) are covered by host tests only. The watchdog runs only with th
   -40..150 °C is treated as missing.
 - **Restore defaults**: the power limit is set back to the default the firmware reports in its policy table
   (MEASURED: the table's middle value is the default and does not follow a set), through the same range check
-  as any other set, and only if a set ABOVE that default was forwarded since the firmware started or since the
-  last restore. A limit at or below the default is left alone: restoring it would raise it. Clock, voltage and fan
+  as any other set, and only if the limit may be above that default: the last set the firmware accepted was
+  above it, or a set above it went unanswered. A limit at or below the default is left alone, also when it was
+  raised before and lowered again: restoring it would raise it. A stop that reaches step 5 without having come
+  through a restore (it began at the stop threshold, or its steps failed) restores the defaults there. Clock, voltage and fan
   restores are stubs that report "nothing to restore", because the driver cannot move those controls; they are
   called in the order clocks, voltage, power limit, fan.
 - **Stop load, as implemented on the completion thread** (`kernel-wddm/src/dxgk/oc.rs`):

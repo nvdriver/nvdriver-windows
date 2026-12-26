@@ -3869,12 +3869,15 @@ fn a_power_limit_at_or_below_the_default_is_not_restored() {
         let mem = unsafe { s.shm_dma.as_mut().unwrap().as_bytes_mut() };
         mem[start..start + 0x80].iter().any(|&b| b != 0)
     };
-    for mw in [500_000, 575_000] {
+    // A set as the dispatchers make it: the range check, then the outcome of the forward.
+    let set = |s: &mut GspRuntimeSession, bar: &mut MappedBar0, mw, sent| {
         let request = set_gate::power_limit_request(mw);
-        assert_eq!(
-            s.vet_set_control(&mut f.bar, set_gate::POWER_LIMIT_SET, &request),
-            Ok(())
-        );
+        let vetted = s.vet_set_control(bar, set_gate::POWER_LIMIT_SET, &request);
+        s.note_set_result(set_gate::POWER_LIMIT_SET, &vetted.and(sent));
+        vetted
+    };
+    for mw in [500_000, 575_000] {
+        assert_eq!(set(s, &mut f.bar, mw, Ok(NvStatus::OK)), Ok(()));
         assert_eq!(s.power_default(), (Some(575_000), true, false), "{mw}");
         assert_eq!(
             s.restore_power_default(&mut f.bar),
@@ -3882,20 +3885,31 @@ fn a_power_limit_at_or_below_the_default_is_not_restored() {
         );
         assert!(!sent(s), "{mw}: nothing goes to the firmware");
     }
-    // A refused set (above the maximum) raises nothing either.
-    let request = set_gate::power_limit_request(650_000);
-    assert!(s
-        .vet_set_control(&mut f.bar, set_gate::POWER_LIMIT_SET, &request)
-        .is_err());
+    // A set the range check refuses (above the maximum) raises nothing either.
+    assert!(set(s, &mut f.bar, 650_000, Ok(NvStatus::OK)).is_err());
     assert_eq!(s.power_default(), (Some(575_000), true, false));
+    // Raised and then lowered again: the firmware accepted 500 W, so nothing is owed.
+    assert_eq!(set(s, &mut f.bar, 600_000, Ok(NvStatus::OK)), Ok(()));
+    assert_eq!(s.power_default(), (Some(575_000), true, true));
+    assert_eq!(set(s, &mut f.bar, 500_000, Ok(NvStatus::OK)), Ok(()));
+    assert_eq!(s.power_default(), (Some(575_000), true, false));
+    assert_eq!(
+        s.restore_power_default(&mut f.bar),
+        Restored::NothingToRestore
+    );
+    assert!(!sent(s));
+    // A lowering the firmware did not accept leaves the raise in place.
+    assert_eq!(set(s, &mut f.bar, 600_000, Ok(NvStatus::OK)), Ok(()));
+    for refused in [Ok(NvStatus::INVALID_ARGUMENT), Err(NvStatus::TIMEOUT)] {
+        assert_eq!(set(s, &mut f.bar, 500_000, refused), Ok(()));
+        assert_eq!(s.power_default(), (Some(575_000), true, true));
+    }
+    // A raise that went unanswered may have taken effect.
+    s.power_raised = false;
+    assert_eq!(set(s, &mut f.bar, 600_000, Err(NvStatus::TIMEOUT)), Ok(()));
+    assert_eq!(s.power_default(), (Some(575_000), true, true));
     // A set above the default is taken back; with a silent firmware the restore fails
     // and stays owed.
-    let request = set_gate::power_limit_request(600_000);
-    assert_eq!(
-        s.vet_set_control(&mut f.bar, set_gate::POWER_LIMIT_SET, &request),
-        Ok(())
-    );
-    assert_eq!(s.power_default(), (Some(575_000), true, true));
     s.control_deadline_us = now_us() + 20_000;
     assert_eq!(s.restore_power_default(&mut f.bar), Restored::Failed);
     s.control_deadline_us = 0;

@@ -283,8 +283,14 @@ impl Runtime {
         });
         let mut result = StepResult::Done;
         if action != Action::None {
+            // SAFETY: callable at any IRQL.
+            let before_us = unsafe { KeQueryUnbiasedInterruptTime() / 10 };
             result = unsafe { self.perform(ctx, action, arming.force) };
-            self.watchdog.result(action, result, now_ms);
+            // The step's completion time, not the tick's start: a channel shutdown can
+            // take a second, and the cool-down and the minimum stop count from its end.
+            let spent_us = unsafe { KeQueryUnbiasedInterruptTime() / 10 }.saturating_sub(before_us);
+            self.watchdog
+                .result(action, result, now_ms.saturating_add(spent_us / 1000));
             self.last_action = action as u32 | (result_code(result) << 8);
         }
         let after = self.watchdog.state();

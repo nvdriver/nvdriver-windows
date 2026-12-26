@@ -300,9 +300,13 @@ pub struct GspRuntimeSession {
     power_default_mw: Option<u32>,
     /// A power limit set passed the range check since the start of the firmware.
     power_set_seen: bool,
-    /// A power limit set above the default passed the range check since the last restore.
-    /// Only then does a back off send the default: it never raises a limit.
+    /// The power limit may be above the default: the last set the firmware accepted was,
+    /// or a set above it went unanswered since. Only then does a back off send the
+    /// default: it never raises a limit.
     power_raised: bool,
+    /// Whether the power limit set that passed the range check last, and whose outcome has
+    /// not been noted yet, asks for more than the default.
+    power_pending_raises: Option<bool>,
     /// Longest time one thermal poll took in this firmware session, in microseconds.
     thermal_poll_max_us: u32,
     /// Where the temperatures of this firmware session come from.
@@ -374,6 +378,7 @@ impl GspRuntimeSession {
             (*ptr).power_default_mw = None;
             (*ptr).power_set_seen = false;
             (*ptr).power_raised = false;
+            (*ptr).power_pending_raises = None;
             (*ptr).thermal_poll_max_us = 0;
             (*ptr).thermal = ThermalSource::Unprobed;
             (*ptr).thermal_misses = 0;
@@ -2330,13 +2335,14 @@ impl GspRuntimeSession {
         self.power_default_mw = None;
         self.power_set_seen = false;
         self.power_raised = false;
+        self.power_pending_raises = None;
         self.thermal_poll_max_us = 0;
         self.thermal = ThermalSource::Unprobed;
         self.thermal_misses = 0;
     }
 
     /// The default power limit, whether a set was forwarded since the start of the
-    /// firmware, and whether one above the default was since the last restore.
+    /// firmware, and whether the limit may be above the default now.
     pub fn power_default(&self) -> (Option<u32>, bool, bool) {
         (
             self.power_default_mw,
@@ -2520,9 +2526,8 @@ impl GspRuntimeSession {
     }
 
     /// Restores the power limit to the default of this firmware session through the same
-    /// range check as any other set. Nothing is sent unless a set ABOVE the default was
-    /// forwarded since the start of the firmware or the last restore: a limit the user
-    /// lowered stays where it is, because a back off must never raise a limit (measured on
+    /// range check as any other set. Nothing is sent unless the limit may be ABOVE the
+    /// default ([`Self::note_set_result`]): a limit the user lowered stays where it is, because a back off must never raise a limit (measured on
     /// the RTX 5090: 500 W restored to 575 W heated the card into a stop).
     /// klog `OcPwrDef`: milliwatts, status.
     /// PASSIVE_LEVEL, GSP owner held.
@@ -2542,12 +2547,13 @@ impl GspRuntimeSession {
             .and_then(|()| {
                 self.forward_rm_control_live(bar0, set_gate::POWER_LIMIT_SET, &mut request)
             });
+        // The request is the default, so an accepted one clears `power_raised`.
+        self.note_set_result(set_gate::POWER_LIMIT_SET, &sent);
         let status = match sent {
             Ok(st) | Err(st) => st,
         };
         klog::record(b"OcPwrDef", u64::from(mw), u64::from(status.0), 0, 0);
         if sent == Ok(NvStatus::OK) {
-            self.power_raised = false;
             Restored::Done
         } else {
             Restored::Failed
@@ -2635,6 +2641,27 @@ impl GspRuntimeSession {
         }
     }
 
+    /// The outcome of forwarding a set that [`Self::vet_set_control`] admitted; call it after
+    /// every such forward. Tracks whether the power limit may be above its default:
+    ///
+    /// - accepted by the firmware: the limit is what was asked for, so a lower request after
+    ///   a raised one leaves nothing to take back;
+    /// - refused or unanswered: a request above the default may have taken effect, a request
+    ///   at or below it changes nothing that is known.
+    pub fn note_set_result(&mut self, cmd: u32, sent: &Result<NvStatus, NvStatus>) {
+        if cmd != nv_win_core::rmapi::set_gate::POWER_LIMIT_SET {
+            return;
+        }
+        let Some(raises) = self.power_pending_raises.take() else {
+            return;
+        };
+        if *sent == Ok(NvStatus::OK) {
+            self.power_raised = raises;
+        } else {
+            self.power_raised |= raises;
+        }
+    }
+
     /// Host check of a set control before it is forwarded (issue #204). Only the power limit
     /// set has one: its value must lie inside the range the firmware reports in the power
     /// policy table. The table is read once per start of the firmware. IRQL <= `DISPATCH_LEVEL`.
@@ -2668,9 +2695,10 @@ impl GspRuntimeSession {
         }
         let vetted = set_gate::check_power_limit(params, self.power_range);
         self.power_set_seen |= vetted.is_ok();
-        // The restore's own request is the default and so never sets this.
-        self.power_raised |=
-            vetted.is_ok() && set_gate::power_limit_raises(params, self.power_default_mw);
+        // Judged here, before the request is sent: the reply may overwrite the block.
+        self.power_pending_raises = vetted
+            .is_ok()
+            .then(|| set_gate::power_limit_raises(params, self.power_default_mw));
         if let Err(st) = vetted {
             let mw = params
                 .get(4..8)
@@ -2754,9 +2782,10 @@ impl GspRuntimeSession {
                         {
                             let params = &mut payload[RmControlInlineHeader::SIZE..need];
                             let vetted = self.vet_set_control(bar0, ch.cmd, params);
-                            match vetted
-                                .and_then(|()| self.forward_rm_control_live(bar0, ch.cmd, params))
-                            {
+                            let sent = vetted
+                                .and_then(|()| self.forward_rm_control_live(bar0, ch.cmd, params));
+                            self.note_set_result(ch.cmd, &sent);
+                            match sent {
                                 Ok(st) => {
                                     let st = if ch.cmd == 0x2080_1823 {
                                         nv_win_core::rmapi::controls::finish_bus_info(

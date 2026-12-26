@@ -8,6 +8,7 @@
 //! - **Back off**: restore every control to its default; the workload continues.
 //! - **Stop load**: steps 1 to 5 of the design, in order, each bounded.
 //! - A reading that is missing for [`SENSOR_LOST_MS`] counts as too hot.
+//! - A stop that ends in step 5 without having restored the defaults restores them there.
 //! - A back off ends, and a stop resumes, only [`HYSTERESIS_MC`] below the back off
 //!   threshold, on a tick that has a reading, and with no fault, power or fan condition
 //!   standing. A stop lasts at least [`MIN_STOP_MS`]. Nothing resumes after step 5.
@@ -263,6 +264,7 @@ impl Watchdog {
         self.reason = reason;
         self.deepest_step = 5;
         self.declared = false;
+        self.step_since = None;
     }
 
     fn watch(&mut self, armed: bool) {
@@ -418,11 +420,17 @@ impl Watchdog {
                 Action::None
             }
             State::Unknown => {
-                if self.declared {
-                    Action::None
-                } else {
+                if !self.declared {
                     self.declared = true;
                     Action::DeclareUnknown
+                } else if !self.restored {
+                    // A stop that began at the stop threshold, or whose steps failed,
+                    // never came through `Stopped`: the raised settings are still in
+                    // place while the load cannot be confirmed gone. Take them back.
+                    self.step_since.get_or_insert(now);
+                    Action::RestoreDefaults
+                } else {
+                    Action::None
                 }
             }
         }
@@ -468,6 +476,18 @@ impl Watchdog {
             (State::BusReset, Action::BusReset) => match result {
                 StepResult::Done => self.enter_stopped(now_ms),
                 _ => self.enter_unknown(Reason::ResetFailed),
+            },
+            (State::Unknown, Action::RestoreDefaults) => match result {
+                StepResult::Done | StepResult::NotAvailable => {
+                    self.restored = true;
+                    self.step_since = None;
+                }
+                StepResult::Pending if !overdue => {}
+                StepResult::Pending | StepResult::Failed => {
+                    self.restored = true;
+                    self.restore_failed = true;
+                    self.step_since = None;
+                }
             },
             (State::Stopped, Action::RestoreDefaults) => match result {
                 StepResult::Done | StepResult::NotAvailable => {
@@ -1114,7 +1134,46 @@ mod tests {
         w.result(Action::BusReset, StepResult::NotAvailable, 400);
         assert_eq!(w.state(), State::Unknown);
         assert_eq!(w.tick(&at(500, 30)), Action::DeclareUnknown);
-        assert_eq!(w.tick(&at(600, 30)), Action::None);
+        // This stop began at the stop threshold and never restored the defaults: step 5
+        // takes them back, once, and stays final.
+        assert_eq!(w.tick(&at(600, 30)), Action::RestoreDefaults);
+        w.result(Action::RestoreDefaults, StepResult::Done, 600);
+        assert_eq!(w.tick(&at(700, 30)), Action::None);
+        assert_eq!(w.state(), State::Unknown);
+        assert!(!w.restore_failed());
+    }
+
+    #[test]
+    fn step_five_keeps_asking_for_the_restore_inside_its_bound_and_records_a_failure() {
+        let mut w = watching();
+        w.tick(&at(100, 90));
+        w.result(Action::BlockSubmissions, StepResult::Done, 100);
+        w.tick(&at(200, 90));
+        w.result(Action::PreemptChannels, StepResult::Failed, 200);
+        w.tick(&at(300, 90));
+        w.result(Action::AdapterReset, StepResult::NotAvailable, 300);
+        w.tick(&at(400, 90));
+        w.result(Action::BusReset, StepResult::NotAvailable, 400);
+        assert_eq!(w.tick(&at(500, 90)), Action::DeclareUnknown);
+        let mut t = 600;
+        while t < 600 + STEP_BOUND_MS {
+            assert_eq!(w.tick(&at(t, 90)), Action::RestoreDefaults, "at {t} ms");
+            w.result(Action::RestoreDefaults, StepResult::Pending, t);
+            t += PERIOD_MS;
+        }
+        assert_eq!(w.tick(&at(t, 90)), Action::RestoreDefaults);
+        w.result(Action::RestoreDefaults, StepResult::Pending, t);
+        assert!(w.restore_failed());
+        assert_eq!(w.tick(&at(t + 100, 90)), Action::None);
+        assert_eq!(w.state(), State::Unknown);
+    }
+
+    #[test]
+    fn step_five_after_a_restore_does_not_restore_again() {
+        // Through `Stopped`, where the defaults were restored: nothing more to take back.
+        let mut w = stopped();
+        assert_eq!(w.tick(&at(5300, 88)), Action::DeclareUnknown);
+        assert_eq!(w.tick(&at(5400, 88)), Action::None);
     }
 
     #[test]
