@@ -8836,7 +8836,19 @@ fn admin_caps_v1_translates_live_gsp_and_dxgk_escapes() {
             0,
             &nvenc_v2,
         );
-        ctx.bar0_map.write32(NV_PGSP_QUEUE_TAIL_0, 4);
+        // Slot 4: NVENC_GET_CAPS_V2 for valid inline dxgk_ddi_escape (0x0500_002b).
+        push_reply(
+            gsp,
+            4,
+            4,
+            0x0080_0001,
+            caps_cmd::NV0080_CTRL_CMD_NVENC_GET_CAPS_V2,
+            0,
+            &nvenc_v2,
+        );
+        // Slot 5: CE_GET_PHYSICAL_CAPS for valid out-of-line dxgk_ddi_escape (0x0500_0024).
+        push_reply(gsp, 5, 5, 0x2080_0001, 0x2080_2a07, 0, &ce_phys);
+        ctx.bar0_map.write32(NV_PGSP_QUEUE_TAIL_0, 6);
 
         let ctx_ptr = core::ptr::from_mut(ctx);
 
@@ -9046,8 +9058,120 @@ fn admin_caps_v1_translates_live_gsp_and_dxgk_escapes() {
         assert_eq!(*caps_dst, [0x11, 0x22, 0x33, 0x44, 0x55, 0x66]);
         assert_eq!(unsafe { (*ctx.gsp_session).rpc_seq }, 4);
 
-        // 6. Fatal GSP refusal returns RESET_REQUIRED rather than silently masking via fallback.
-        unsafe { (*ctx.gsp_session).health.set_fatal() };
+        // 6. Valid inline WDDM escape (0x0500_002b) through dxgk_ddi_escape copies 6 bytes.
+        let mut inline_dst = std::boxed::Box::new([0u8; 6]);
+        assert!((inline_dst.as_ptr() as u64) < 0x0000_7fff_ffff_0000);
+        let mut inline_pkt = [0u8; NVL_ESC_HEADER_BYTES + RmControlInlineHeader::SIZE + 16];
+        NvlEscapeHeader {
+            signature: NVL_ESC_SIGNATURE,
+            version: NVL_ESC_VERSION_1_2,
+            size: inline_pkt.len() as u32,
+            client_signature: NVL_ESC_CLIENT_SIGNATURE,
+            escape_id: esc_id::RM_CONTROL_INLINE,
+            reserved0: [0; 3],
+            context_id: 0,
+            reserved1: [0; 3],
+        }
+        .encode(&mut inline_pkt[..NVL_ESC_HEADER_BYTES])
+        .unwrap();
+        RmControlInlineHeader {
+            h_client: client_a,
+            h_object: dev_a,
+            cmd: caps_cmd::NV0080_CTRL_CMD_NVENC_GET_CAPS,
+            params_size: 16,
+            status: 0xdead_beef,
+        }
+        .encode(
+            &mut inline_pkt
+                [NVL_ESC_HEADER_BYTES..NVL_ESC_HEADER_BYTES + RmControlInlineHeader::SIZE],
+        )
+        .unwrap();
+        inline_pkt[0x44..0x48].copy_from_slice(&6u32.to_le_bytes());
+        inline_pkt[0x4c..0x54].copy_from_slice(&(inline_dst.as_mut_ptr() as u64).to_le_bytes());
+        let mut esc_inline: DxgkArgEscape = unsafe { core::mem::zeroed() };
+        esc_inline.private_driver_data = inline_pkt.as_mut_ptr().cast();
+        esc_inline.private_driver_data_size = inline_pkt.len() as u32;
+        assert_eq!(
+            unsafe { dxgk_ddi_escape(ctx_ptr.cast(), &esc_inline) },
+            nv_win_abi::NtStatus::SUCCESS.raw()
+        );
+        let inline_out = RmControlInlineHeader::decode(
+            &inline_pkt[NVL_ESC_HEADER_BYTES..NVL_ESC_HEADER_BYTES + RmControlInlineHeader::SIZE],
+        )
+        .unwrap();
+        assert_eq!(inline_out.status, NvStatus::OK.0);
+        assert_eq!(*inline_dst, [0x11, 0x22, 0x33, 0x44, 0x55, 0x66]);
+        assert_eq!(unsafe { (*ctx.gsp_session).rpc_seq }, 5);
+
+        // 7. Valid out-of-line WDDM escape (0x0500_0024) through dxgk_ddi_escape copies CE caps.
+        let mut ool_dst = std::boxed::Box::new([0u8; 2]);
+        assert!((ool_dst.as_ptr() as u64) < 0x0000_7fff_ffff_0000);
+        let mut ool_params = std::boxed::Box::new([0u8; 16]);
+        ool_params[0..4].copy_from_slice(&0x10u32.to_le_bytes());
+        ool_params[4..8].copy_from_slice(&2u32.to_le_bytes());
+        ool_params[8..16].copy_from_slice(&(ool_dst.as_mut_ptr() as u64).to_le_bytes());
+        let mut ool_pkt = [0u8; NVL_ESC_HEADER_BYTES + RmControl::SIZE];
+        NvlEscapeHeader {
+            signature: NVL_ESC_SIGNATURE,
+            version: NVL_ESC_VERSION_1_2,
+            size: ool_pkt.len() as u32,
+            client_signature: NVL_ESC_CLIENT_SIGNATURE,
+            escape_id: esc_id::RM_CONTROL,
+            reserved0: [0; 3],
+            context_id: 0,
+            reserved1: [0; 3],
+        }
+        .encode(&mut ool_pkt[..NVL_ESC_HEADER_BYTES])
+        .unwrap();
+        RmControl {
+            h_client: client_a,
+            h_object: sub_a,
+            cmd: caps_cmd::NV2080_CTRL_CMD_CE_GET_CAPS,
+            flags: 0,
+            params: ool_params.as_mut_ptr() as u64,
+            params_size: 16,
+            status: 0xdead_beef,
+        }
+        .encode(&mut ool_pkt[NVL_ESC_HEADER_BYTES..])
+        .unwrap();
+        let mut esc_ool: DxgkArgEscape = unsafe { core::mem::zeroed() };
+        esc_ool.private_driver_data = ool_pkt.as_mut_ptr().cast();
+        esc_ool.private_driver_data_size = ool_pkt.len() as u32;
+        assert_eq!(
+            unsafe { dxgk_ddi_escape(ctx_ptr.cast(), &esc_ool) },
+            nv_win_abi::NtStatus::SUCCESS.raw()
+        );
+        let ool_out = RmControl::decode(&ool_pkt[NVL_ESC_HEADER_BYTES..]).unwrap();
+        assert_eq!(ool_out.status, NvStatus::OK.0);
+        assert_eq!(*ool_dst, [0x5a, 0xc3]);
+        assert_eq!(unsafe { (*ctx.gsp_session).rpc_seq }, 6);
+
+        // 8. A timeout that makes GSP-RM fatal (3rd unanswered request) must return TIMEOUT
+        //    rather than falling through to local RM (which would return OK with zero CE caps),
+        //    and subsequent calls return RESET_REQUIRED.
+        unsafe {
+            (*ctx.gsp_session).health.timed_out();
+            (*ctx.gsp_session).health.timed_out();
+        }
+        let mut copied_after_timeout = false;
+        assert_eq!(
+            unsafe {
+                crate::admin::admin_caps_v1(
+                    ctx_ptr,
+                    client_a,
+                    sub_a,
+                    caps_cmd::NV2080_CTRL_CMD_CE_GET_CAPS,
+                    &ce16,
+                    |_, _| {
+                        copied_after_timeout = true;
+                        true
+                    },
+                )
+            },
+            Some(NvStatus::TIMEOUT)
+        );
+        assert!(!copied_after_timeout);
+        assert!(unsafe { (*ctx.gsp_session).health.fatal() });
         assert_eq!(
             unsafe {
                 crate::admin::admin_caps_v1(

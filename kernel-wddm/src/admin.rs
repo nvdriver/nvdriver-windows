@@ -793,10 +793,7 @@ pub(crate) unsafe fn admin_caps_v1(
                         };
                         match gsp.forward_rm_control_live(&mut bar0, v2_cmd, v2_params) {
                             Ok(st) => return st,
-                            Err(st)
-                                if st == NvStatus::GPU_IS_LOST
-                                    || st == NvStatus::RESET_REQUIRED =>
-                            {
+                            Err(st) if gsp.refusal().is_some() || st != NvStatus::NOT_SUPPORTED => {
                                 return st;
                             }
                             Err(_) => {}
