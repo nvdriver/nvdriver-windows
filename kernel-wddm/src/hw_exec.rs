@@ -26,7 +26,7 @@ use crate::nt::{
 use crate::pci::MappedBar0;
 use core::mem::size_of;
 use core::ptr;
-use core::sync::atomic::{fence, AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{fence, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use nv_win_abi::NvStatus;
 use nv_win_core::channels::{GpEntry, HostFormat};
 use nv_win_core::fifo::{NV_VIRTUAL_FUNCTION_DOORBELL_BAR0, USERD_GP_GET, USERD_GP_PUT};
@@ -48,6 +48,7 @@ const _: () = assert!(MAX_HW_VASPACES <= u64::BITS as usize);
 /// table holds one. The slot index names the channel in the table only:
 /// the addresses of a channel follow its two other slots below.
 pub const MAX_HW_CHANNELS: usize = 256;
+const _: () = assert!(MAX_HW_CHANNELS == u8::MAX as usize + 1);
 const CHANNEL_MASK_WORDS: usize = MAX_HW_CHANNELS / 64;
 const _: () = assert!(MAX_HW_CHANNELS.is_multiple_of(64));
 /// Channels of one address space: the private window below has this many
@@ -1114,6 +1115,8 @@ pub struct HwExecManager {
     last_producer: [Cache; GP_LANES],
     pub gr_global: GrGlobalCtx,
     pub vaspaces: [HwVaSpace; MAX_HW_VASPACES],
+    /// Low context byte to candidate slot. The channel lifetime guard pins the channel.
+    channel_hint: [AtomicU8; MAX_HW_CHANNELS],
     pub channels: [HwChannel; MAX_HW_CHANNELS],
     /// Off-stack scratch buffer for GSP-RM alloc/control payloads (`0x700` B >= `0x680` KGR_GET_CTX_BUFS).
     pub rpc_buf: [u8; 0x700],
@@ -4019,16 +4022,25 @@ impl HwExecManager {
     }
 
     /// Finds the active `HwChannel` index for `context_handle`.
+    #[inline]
     pub fn find_channel(&self, context_handle: u32) -> Option<usize> {
-        for i in 0..MAX_HW_CHANNELS {
-            if self.channels[i].in_use
-                && self.channels[i].ready
-                && self.channels[i].context_handle == context_handle
-            {
-                return Some(i);
-            }
+        let matches = |ch: &HwChannel| ch.context_handle == context_handle && ch.in_use && ch.ready;
+        // Channels fill from the front. Avoid an indirect load for the first pair.
+        if matches(&self.channels[0]) {
+            return Some(0);
         }
-        None
+        if matches(&self.channels[1]) {
+            return Some(1);
+        }
+        // ensure_channel_live enforces uniqueness. Quarantined channels can share zero.
+        let hint = &self.channel_hint[context_handle as u8 as usize];
+        let index = usize::from(hint.load(Ordering::Relaxed));
+        if context_handle != 0 && matches(&self.channels[index]) {
+            return Some(index);
+        }
+        let index = 2 + self.channels[2..].iter().position(matches)?;
+        hint.store(index as u8, Ordering::Relaxed);
+        Some(index)
     }
 
     /// Enqueues pre-encoded 64-bit Blackwell GPFIFO entries onto channel `ch_idx`, appends a

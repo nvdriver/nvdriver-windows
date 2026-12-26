@@ -6392,6 +6392,86 @@ fn observed_command_cannot_borrow_another_channels_completion() {
 }
 
 #[test]
+fn channel_lookup_rechecks_collisions_quarantine_and_slot_reuse() {
+    let manager = unsafe { HwExecManager::alloc_uninit() };
+    assert!(!manager.is_null());
+    let hw = unsafe { &mut *manager };
+    for (i, context) in [(255, 7), (35, 0x107), (36, 0x100)] {
+        let ch = &mut hw.channels[i];
+        ch.in_use = true;
+        ch.ready = true;
+        ch.context_handle = context;
+        assert_eq!(hw.find_channel(context), Some(i));
+    }
+    assert_eq!(hw.find_channel(7), Some(255));
+    hw.channels[255].ready = false;
+    assert_eq!(hw.find_channel(7), None);
+    hw.channels[255].ready = true;
+    hw.channels[255].in_use = false;
+    assert_eq!(hw.find_channel(7), None);
+    hw.channels[255].in_use = true;
+    hw.channels[255].context_handle = 8;
+    assert_eq!(hw.find_channel(7), None);
+    assert_eq!(hw.find_channel(8), Some(255));
+    assert_eq!(hw.find_channel(0x107), Some(35));
+    for i in [36, 35] {
+        hw.channels[i].context_handle = 0;
+        assert_eq!(hw.find_channel(0), Some(i));
+    }
+    unsafe { ExFreePoolWithTag(manager.cast(), NVWIN_POOL_TAG) };
+}
+
+#[test]
+fn retirement_rechecks_each_record_and_refreshes_channels_between_passes() {
+    with_adapter(|ctx| {
+        ctx.hw_exec = unsafe { HwExecManager::alloc_uninit() };
+        assert!(!ctx.hw_exec.is_null());
+        let mut sem = 0u64;
+        for (slot, context, handle) in [(35, 7, 1), (36, 9, 2)] {
+            let ch = unsafe { &mut (*ctx.hw_exec).channels[slot] };
+            ch.in_use = true;
+            ch.ready = true;
+            ch.context_handle = context;
+            ch.chan_handle = handle;
+            ch.sem_cpu_va
+                .store(from_mut(&mut sem) as u64, Ordering::Release);
+            ch.notified_fence.store(0, Ordering::Release);
+        }
+        let records = &mut ctx.tracking[0];
+        for (i, (context, handle, fence)) in [
+            (7, 1, u32::MAX),
+            (7, 2, 0),
+            (8, 1, 0),
+            (8, 1, 0),
+            (9, 2, 0),
+            (7, 1, 0),
+            (9, 2, 1),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let t = accept_submission(&ctx.lanes[0], records, i as u32 + 1, fence, context, true);
+            assert!(records.begin_issue(t, handle, 10));
+            assert!(records.end_issue(t, false));
+        }
+        // No synchronization callback: examine the observations before publication.
+        run_completion(ctx, 0);
+        let finished = |ctx: &mut WddmAdapterContext| {
+            core::array::from_fn(|i| ctx.tracking[0].record(i as u32).unwrap().finished)
+        };
+        assert_eq!(
+            finished(ctx),
+            [true, false, false, false, true, true, false]
+        );
+        unsafe { (*ctx.hw_exec).channels[35].context_handle = 8 };
+        run_completion(ctx, 0);
+        assert_eq!(finished(ctx), [true, false, true, true, true, true, false]);
+        unsafe { ExFreePoolWithTag(ctx.hw_exec.cast(), NVWIN_POOL_TAG) };
+        ctx.hw_exec = null_mut();
+    });
+}
+
+#[test]
 fn completion_window_bounds_sync_work_and_does_not_skip_records() {
     with_adapter(|ctx| {
         let mut trace = InterruptTrace::default();
