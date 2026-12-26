@@ -265,18 +265,83 @@ pub trait Scheduling {
     fn disable_and_wait(&mut self, io: &mut impl RegisterIo) -> Result<(), NvStatus>;
     fn enable(&mut self, io: &mut impl RegisterIo) -> Result<(), NvStatus>;
 }
+/// Failure returned by [`set_timeslice`]. When `scheduling_stopped` is `true`,
+/// `Scheduling::disable_and_wait` succeeded and `Scheduling::enable` did not,
+/// so the caller must retry [`Self::retry_enable`] before leaving the runlists stopped.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TimesliceError {
+    pub status: NvStatus,
+    pub scheduling_stopped: bool,
+    pub reenable_error: Option<NvStatus>,
+}
+
+impl TimesliceError {
+    /// Retries `Scheduling::enable` when a previous failure left scheduling stopped.
+    pub fn retry_enable(
+        &mut self,
+        io: &mut impl RegisterIo,
+        scheduling: &mut impl Scheduling,
+    ) -> Result<(), NvStatus> {
+        if !self.scheduling_stopped {
+            return Ok(());
+        }
+        match scheduling.enable(io) {
+            Ok(()) => {
+                self.scheduling_stopped = false;
+                self.reenable_error = None;
+                Ok(())
+            }
+            Err(err) => {
+                self.reenable_error = Some(err);
+                Err(err)
+            }
+        }
+    }
+}
+
 pub fn set_timeslice(
     io: &mut impl RegisterIo,
     scheduling: &mut impl Scheduling,
     enabled: bool,
     count: u32,
-) -> Result<(), NvStatus> {
+) -> Result<(), TimesliceError> {
     if count & 0x8000_0000 != 0 || (enabled && count == 0) {
-        return Err(NvStatus(0x1f));
+        return Err(TimesliceError {
+            status: NvStatus(0x1f),
+            scheduling_stopped: false,
+            reenable_error: None,
+        });
     }
-    scheduling.disable_and_wait(io)?;
-    io.write32(0x2a0c, count | if enabled { 0x8000_0000 } else { 0 })?;
-    scheduling.enable(io)
+    if let Err(status) = scheduling.disable_and_wait(io) {
+        return Err(TimesliceError {
+            status,
+            scheduling_stopped: false,
+            reenable_error: None,
+        });
+    }
+    let value = count | if enabled { 0x8000_0000 } else { 0 };
+    if let Err(write_err) = io.write32(0x2a0c, value) {
+        return match scheduling.enable(io) {
+            Ok(()) => Err(TimesliceError {
+                status: write_err,
+                scheduling_stopped: false,
+                reenable_error: None,
+            }),
+            Err(enable_err) => Err(TimesliceError {
+                status: write_err,
+                scheduling_stopped: true,
+                reenable_error: Some(enable_err),
+            }),
+        };
+    }
+    if let Err(enable_err) = scheduling.enable(io) {
+        return Err(TimesliceError {
+            status: enable_err,
+            scheduling_stopped: true,
+            reenable_error: Some(enable_err),
+        });
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -401,7 +466,8 @@ mod tests {
                     },
                     a[0] != 0,
                     a[1],
-                ),
+                )
+                .map_err(|e| e.status),
                 5 => initialize_bif_fifo(
                     &mut io,
                     &mut Config {
@@ -683,5 +749,77 @@ mod tests {
     fn kepler_fifo_mmu_intr_registers_match_fifo_load_constants() {
         use crate::fifo::load::{INTERRUPT, INTERRUPT_ENABLE};
         assert_eq!((INTERRUPT, INTERRUPT_ENABLE), (0x2100, 0x2140));
+    }
+
+    #[test]
+    fn set_timeslice_reenables_on_write_error_and_preserves_retry_state_if_enable_fails() {
+        // 1) Write to 0x2a0c fails after disable_and_wait: enable is attempted and succeeds.
+        let events = Rc::new(RefCell::new(Vec::new()));
+        let mut io = Io {
+            raw: 0,
+            high: None,
+            events: events.clone(),
+            fail: Some(1),
+        };
+        let mut sched = S {
+            events: events.clone(),
+            pre: 0,
+            post: 0,
+        };
+        let err = set_timeslice(&mut io, &mut sched, true, 16)
+            .expect_err("write32 failure must propagate");
+        assert_eq!(err.status, NvStatus(0x65));
+        assert!(!err.scheduling_stopped);
+        assert_eq!(err.reenable_error, None);
+        assert_eq!(&*events.borrow(), &[(2, 0, 0), (3, 0, 0)]);
+
+        // 2) Write fails AND re-enable fails: retry state is preserved until retry_enable succeeds.
+        let events = Rc::new(RefCell::new(Vec::new()));
+        let mut io = Io {
+            raw: 0,
+            high: None,
+            events: events.clone(),
+            fail: Some(1),
+        };
+        let mut sched = S {
+            events: events.clone(),
+            pre: 0,
+            post: 0x0f,
+        };
+        let mut err = set_timeslice(&mut io, &mut sched, true, 16)
+            .expect_err("write32 failure must propagate");
+        assert_eq!(err.status, NvStatus(0x65));
+        assert!(err.scheduling_stopped);
+        assert_eq!(err.reenable_error, Some(NvStatus(0x0f)));
+        assert_eq!(&*events.borrow(), &[(2, 0, 0), (3, 0, 0x0f)]);
+
+        // Subsequent retry_enable clears stopped state once enable succeeds.
+        sched.post = 0;
+        assert_eq!(err.retry_enable(&mut io, &mut sched), Ok(()));
+        assert!(!err.scheduling_stopped);
+        assert_eq!(err.reenable_error, None);
+        assert_eq!(&*events.borrow(), &[(2, 0, 0), (3, 0, 0x0f), (3, 0, 0)]);
+
+        // 3) Write succeeds, enable fails: scheduling_stopped is true until retry_enable succeeds.
+        let events = Rc::new(RefCell::new(Vec::new()));
+        let mut io = Io {
+            raw: 0,
+            high: None,
+            events: events.clone(),
+            fail: None,
+        };
+        let mut sched = S {
+            events: events.clone(),
+            pre: 0,
+            post: 0x65,
+        };
+        let mut err = set_timeslice(&mut io, &mut sched, true, 16)
+            .expect_err("enable failure must propagate");
+        assert_eq!(err.status, NvStatus(0x65));
+        assert!(err.scheduling_stopped);
+        assert_eq!(err.reenable_error, Some(NvStatus(0x65)));
+        sched.post = 0;
+        assert_eq!(err.retry_enable(&mut io, &mut sched), Ok(()));
+        assert!(!err.scheduling_stopped);
     }
 }
