@@ -873,6 +873,16 @@ mod tests {
     use super::*;
 
     #[test]
+    fn admits_gtx_1660_gaming_oc_6gb() {
+        let gtx1660 = admit_pci_device(0x10de, 0x2184).expect("GTX 1660 TU116 must be admitted");
+        assert_eq!(gtx1660.name, "NVIDIA GeForce GTX 1660");
+        assert_eq!(gtx1660.family, ArchFamily::Turing);
+        assert_eq!(gtx1660.route, Route::BothGsp);
+        assert!(pci_admitted(0x03, 0x00, 0x10de, 0x2184));
+        assert!(pci_admitted(0x03, 0x02, 0x10de, 0x2184));
+    }
+
+    #[test]
     fn admits_rtx_5090_and_rejects_non_nvidia() {
         let rtx5090 = admit_pci_device(0x10de, 0x2b85).expect("RTX 5090 must be admitted");
         assert_eq!(rtx5090.name, "NVIDIA GeForce RTX 5090");
