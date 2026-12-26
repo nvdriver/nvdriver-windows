@@ -19,10 +19,11 @@
 //!
 //! Not as stock: stock clears one vector per write and calls the Dxgkrnl
 //! notification from the interrupt routine with a node and an engine (its
-//! hardware queues). This driver reports a fence per submission, so the
-//! interrupt wakes the completion thread, which reads the channel
-//! semaphores as before. Stall subtrees and leaves 2..15 stay disabled:
-//! nothing here services them.
+//! hardware queues). This driver does the same for the nodes in `hw_nodes`,
+//! which is empty until a node has hardware queues. For every other node it
+//! reports a fence per submission, so the interrupt wakes the completion
+//! thread, which reads the channel semaphores as before. Stall subtrees and
+//! leaves 2..15 stay disabled: nothing here services them.
 //!
 //! The switch (`MODE`) and the diagnostic counters belong to the driver:
 //! one registry value, one report. Everything an interrupt, a wake or a
@@ -48,6 +49,7 @@ use crate::nt::{
 };
 use core::cell::UnsafeCell;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use nv_win_core::gpu::intr_table::{VectorNodes, VECTORS};
 use nv_win_core::gpu::MmioAccess;
 
 const LEAF: u32 = 0x00b8_1000;
@@ -59,7 +61,7 @@ const TOP_EN_CLEAR: u32 = 0x00b8_1610;
 /// 14001bb20 (interrupt object slot +1F0h): the tree has 10h leaves on this chip.
 const LEAVES: u32 = 16;
 /// Stock's measured enable of leaf 0: non-stall vectors 0..15.
-const NONSTALL_VECTORS: u32 = 0x0000_ffff;
+const NONSTALL_VECTORS: u32 = (1 << VECTORS) - 1;
 const NONSTALL_SUBTREE: u32 = 1;
 
 /// `Trial\IntrCompletion` at device start. Bit 0: the completion thread
@@ -216,6 +218,12 @@ pub(crate) struct State {
     waited: AtomicU32,
     asked_dpc: AtomicU64,
     asked_submit: AtomicU64,
+    /// The nodes behind each enabled vector, from GSP-RM's table. Written
+    /// at device start, before the enables.
+    vector_nodes: [AtomicU32; VECTORS],
+    /// Nodes with hardware queues: their completions are announced from
+    /// the interrupt routine.
+    hw_nodes: AtomicU32,
 }
 
 // SAFETY: atomics, and a dispatcher object whose users the kernel
@@ -237,6 +245,8 @@ impl State {
             waited: AtomicU32::new(0),
             asked_dpc: AtomicU64::new(0),
             asked_submit: AtomicU64::new(0),
+            vector_nodes: [const { AtomicU32::new(0) }; VECTORS],
+            hw_nodes: AtomicU32::new(0),
         }
     }
 
@@ -255,8 +265,53 @@ impl State {
         self.fired.store(0, Ordering::Relaxed);
         self.poll.store(false, Ordering::Relaxed);
         self.guard_wanted.store(false, Ordering::Relaxed);
+        // The table and the queues belong to one start of GSP-RM.
+        self.hw_nodes.store(0, Ordering::Release);
+        self.map_vectors(&[0; VECTORS]);
         self.armed.store(false, Ordering::SeqCst);
         self.closed.store(false, Ordering::SeqCst);
+    }
+
+    /// Device start, after `open` and before the completion thread exists.
+    pub(crate) fn map_vectors(&self, nodes: &VectorNodes) {
+        for (slot, &mask) in self.vector_nodes.iter().zip(nodes) {
+            slot.store(mask, Ordering::Release);
+        }
+    }
+
+    /// The nodes in `nodes` have hardware queues from here on, the others
+    /// have none. Refused as a whole when one of them has no enabled vector:
+    /// Dxgkrnl would wait for a notification that cannot come.
+    /// Before opting in, verify job completion actually raises the vector on
+    /// this GPU. The table alone cannot rule out a silent engine.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "no node has hardware queues yet (issue #153)")
+    )]
+    pub(crate) fn set_hw_nodes(&self, nodes: u32) -> bool {
+        let reachable = self
+            .vector_nodes
+            .iter()
+            .fold(0, |all, slot| all | slot.load(Ordering::Acquire));
+        if nodes & !reachable != 0 {
+            return false;
+        }
+        self.hw_nodes.store(nodes, Ordering::Release);
+        true
+    }
+
+    /// The nodes to announce for the pending vectors.
+    fn announced(&self, pending: u32) -> u32 {
+        let hw = self.hw_nodes.load(Ordering::Acquire);
+        if hw == 0 {
+            return 0;
+        }
+        self.vector_nodes
+            .iter()
+            .enumerate()
+            .filter(|&(vector, _)| pending & (1 << vector) != 0)
+            .fold(0, |all, (_, slot)| all | slot.load(Ordering::Acquire))
+            & hw
     }
 
     /// The completion thread is about to ask for the enables. Published
@@ -330,8 +385,11 @@ impl State {
     }
 
     /// The interrupt routine's part. DIRQL: registers and atomics only.
+    /// Runs `notify` once for each node with hardware queues behind a pending
+    /// vector: after the acknowledge, so that work which ends during the
+    /// notification raises the vector again, and before the re-arm, as stock.
     /// Returns whether a deferred call is wanted.
-    pub(crate) fn service(&self, bar: &mut impl MmioAccess) -> bool {
+    pub(crate) fn service(&self, bar: &mut impl MmioAccess, mut notify: impl FnMut(u32)) -> bool {
         if !self.live() {
             return false;
         }
@@ -344,6 +402,11 @@ impl State {
             bar.write32(LEAF, pending);
             count(C_ISR);
             self.fired.store(1, Ordering::Release);
+            let mut nodes = self.announced(pending);
+            while nodes != 0 {
+                notify(nodes.trailing_zeros());
+                nodes &= nodes - 1;
+            }
         } else {
             count(C_EMPTY);
         }
