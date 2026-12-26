@@ -8,7 +8,7 @@ use crate::{
     scheduler::{dependency, SubmissionRecord},
 };
 
-pub const INVALID_HANDLE: u32 = 0xc000_0008;
+pub const INVALID_HANDLE: u32 = nv_win_abi::NtStatus::INVALID_HANDLE.raw() as u32;
 pub const UNSUPPORTED: u32 = 0xc000_00bb;
 pub const INSUFFICIENT_RESOURCES: u32 = 0xc000_009a;
 

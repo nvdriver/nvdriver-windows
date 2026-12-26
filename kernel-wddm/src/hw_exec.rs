@@ -186,6 +186,7 @@ const fn sibling_capacity(index: usize) -> u32 {
 const KMD_GR_PD0_START: usize = 0;
 const KMD_GR_PT_SLOTS: usize = 256;
 pub(crate) const KMD_PD2_INDEX: usize = (KMD_GR_VA_BASE >> 38) as usize;
+const _: () = assert!(KMD_PD2_INDEX as u64 == nv_win_core::mmu::DRIVER_WINDOW.start >> 38);
 const KMD_PD1_INDEX: usize = 511;
 
 /// `NV_LITTER_NUM_SUBCTX` on Blackwell `GB202`: 64 x 4 KiB per-VEID subcontext headers appended to `MAIN`.

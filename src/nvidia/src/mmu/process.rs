@@ -20,6 +20,23 @@ pub struct Reservation {
     pub trailing: u32,
 }
 
+impl Reservation {
+    /// The addresses of the driver's own mappings. The stock driver has those elsewhere and makes no such request.
+    pub const fn driver_window(process: u64) -> Self {
+        let window = super::DRIVER_WINDOW;
+        Self {
+            process,
+            size: window.end - window.start,
+            alignment: ALIGNMENT,
+            padding: 0,
+            start: 0,
+            base: window.start,
+            flags: 0,
+            trailing: 0,
+        }
+    }
+}
+
 const _: () = {
     use core::mem::{offset_of, size_of};
     assert!(size_of::<Reservation>() == 0x30);

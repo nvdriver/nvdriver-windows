@@ -317,6 +317,20 @@ impl Metadata {
         }
     }
 
+    /// How the surface is in memory, for the copies of `DxgkDdiPresent`.
+    pub fn shape(&self, input: &AllocationInput) -> crate::present::Shape {
+        let w = &self.surface.words;
+        crate::present::Shape {
+            format: w[2],
+            width: w[4],
+            height: w[5],
+            samples: w[14],
+            tiled: self.packing[0] & (1 << 17) != 0,
+            pitch: input.pitch,
+            block: [self.layout[1], self.layout[2]],
+        }
+    }
+
     /// B+1c8 spans two of the 16-byte blocks copied by 1418ca284..299.
     /// It belongs to the allocation and survives eviction.
     pub fn initial_residency(&self) -> crate::paging::residency::Resident {

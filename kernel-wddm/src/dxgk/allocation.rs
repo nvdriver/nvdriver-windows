@@ -589,7 +589,7 @@ pub(super) unsafe fn describe(ctx: *mut WddmAdapterContext, arg: &mut DxgkArgDes
     // (private attributes, flags, rotation) is caller-owned.
     let d = unsafe {
         let a = pin.0;
-        let alternate = ((*a).input.flags & ((1 << 26) | (1 << 52)) != 0).then_some((*a).rows);
+        let alternate = paired(a).then_some((*a).rows);
         (*a).metadata
             .surface
             .describe(alternate, (*ctx).model.provider())
@@ -599,6 +599,24 @@ pub(super) unsafe fn describe(ctx: *mut WddmAdapterContext, arg: &mut DxgkArgDes
     arg.format = d.format;
     arg.multisample_method = d.multisample;
     arg.refresh_rate = d.refresh;
+}
+
+/// `a` must be pinned by lookup or by a live opening.
+pub(super) unsafe fn paired(a: *const Backing) -> bool {
+    unsafe { (*a).input.paired() }
+}
+
+/// How the surface behind an `hDeviceSpecificAllocation` is in memory.
+///
+/// # Safety
+/// `h` is null or an open allocation, as in the calls of `dxgkrnl`.
+pub(super) unsafe fn shape(h: Pvoid) -> Option<nv_win_core::present::Shape> {
+    let h = h.cast::<Opening>();
+    if h.is_null() || unsafe { (*h).backing }.is_null() {
+        return None;
+    }
+    let a = unsafe { &*(*h).backing };
+    Some(a.metadata.shape(&a.input))
 }
 
 // The registry alone uses the adapter lock. Per-device membership

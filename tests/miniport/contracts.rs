@@ -4,6 +4,38 @@ use super::*;
 use core::ptr::{from_mut, null_mut};
 use std::boxed::Box;
 
+#[test]
+fn contextless_blt_and_color_fill_fail_before_dma_setup() {
+    let invalid_handle = 0xc000_0008u32 as i32;
+    let mut dma = [0xfeed_faceu32; 128];
+    for flags in [1u64, 2, 3, 0x41] {
+        for size in [512, 0] {
+            // DXGKARG_PRESENT through Flags (+0x6c), with a nonzero multipass offset.
+            let mut args = [0u64; 14];
+            args[0] = dma.as_mut_ptr() as u64;
+            args[1] = size;
+            args[6] = 4 << 32;
+            args[13] = flags << 32;
+            let before = args;
+            let status = unsafe { dxgk_ddi_present(null_mut(), args.as_mut_ptr().cast()) };
+            assert_eq!(status, invalid_handle, "flags={flags:#x}, size={size}");
+            assert_eq!(args, before);
+            assert_eq!(dma, [0xfeed_face; 128]);
+        }
+    }
+    assert_eq!(
+        unsafe { dxgk_ddi_present(null_mut(), null_mut()) },
+        invalid_handle
+    );
+    // A contextless flip still reaches the existing buffer-size check.
+    let mut flip = [0u64; 14];
+    flip[13] = 4 << 32;
+    assert_eq!(
+        unsafe { dxgk_ddi_present(null_mut(), flip.as_mut_ptr().cast()) },
+        0xc01e_0001u32 as i32
+    );
+}
+
 // Keep the large per-adapter tables out of the ordinary test stack. The
 // fixture has no physical device, hardware executor or GSP connection.
 fn with_adapter(f: impl FnOnce(&mut WddmAdapterContext) + Send) {
@@ -238,6 +270,8 @@ fn hardware_submit_rejects_missing_inputs_before_publication() {
             handle: ctx.wddm_state.create_hw_queue(0xc0000001, 0x20000).unwrap(),
             fence_mode: nv_win_core::scheduler::monitored_fence::Mode::Graphics3D,
             owner: 0,
+            device: 0,
+            node: 0,
             fence_cpu_va: AtomicU64::new(0),
             fence_gpu_va: AtomicU64::new(0),
             tracked: false,
@@ -3889,6 +3923,9 @@ fn publication_null_allocation_teardown() {
 #[derive(Default)]
 struct RangeProbe {
     requests: std::vec::Vec<Reservation>,
+    /// The processes that keep the driver's own addresses free, and the answer to that.
+    windows: std::vec::Vec<u64>,
+    window_status: i32,
     statuses: std::vec::Vec<i32>,
     nested_release: Option<(*mut WddmAdapterContext, Pvoid)>,
     released: Option<i32>,
@@ -3897,6 +3934,10 @@ struct RangeProbe {
 unsafe extern "system" fn reserve_probe(device: Handle, request: *mut Reservation) -> i32 {
     let probe = unsafe { &mut *device.cast::<RangeProbe>() };
     let r = unsafe { &mut *request };
+    if *r == Reservation::driver_window(r.process) {
+        probe.windows.push(r.process);
+        return probe.window_status;
+    }
     let status = probe
         .statuses
         .get(probe.requests.len())
@@ -3996,6 +4037,7 @@ fn publication_reservations_and_failures_preserve_the_ddi_contract() {
             (42, 0x120000000, 0x100000000, 0x400)
         );
         assert!(r.iter().all(|x| x.alignment == 0x20000000 && x.start == 0));
+        assert_eq!(probe.windows, [42]);
         let handle = ctx.wddm_state.process_owner(p as usize).unwrap();
         let ranges = ctx.wddm_state.process_ranges(handle).unwrap();
         assert_eq!(
@@ -4016,6 +4058,13 @@ fn publication_reservations_and_failures_preserve_the_ddi_contract() {
                 assert_eq!(probe.requests.len(), probe.statuses.len());
             }
         }
+        // Only a process that comes into being has that, and it can do without.
+        assert_eq!(probe.windows, [42]);
+        probe.statuses.clear();
+        probe.window_status = NtStatus::INVALID_PARAMETER.raw();
+        let p = create_owner(a, 43, 0).unwrap();
+        assert_eq!(probe.windows, [42, 43]);
+        assert_eq!(unsafe { dxgk_ddi_destroy_process(a, p) }, 0);
         ctx.reserve_range = None;
         assert_eq!(create_owner(a, 7, 0), Err(NtStatus::NO_MEMORY.raw()));
         let worker = create_owner(a, 7, 8).unwrap();
@@ -4385,6 +4434,384 @@ fn try_close(device: Pvoid, items: &[Pvoid]) {
         unsafe { dxgk_ddi_close_allocation(device, from_mut(&mut args).cast()) },
         0
     );
+}
+
+/// The arguments, buffers and surfaces of a `DxgkDdiPresentToHwQueue` call.
+#[repr(C, align(4096))]
+struct QueuePresentCall {
+    dma: [u32; 2048],
+    private: [u8; 0x600],
+    /// DXGKARG_PRESENT, x64.
+    args: [u64; 0xa8 / 8],
+    /// DXGK_PRESENTALLOCATIONINFO: nothing, source, target.
+    places: [u64; 12],
+    parts: [[i32; 4]; 16],
+}
+
+const QUEUE_BLT_FROM: u64 = 0x12_3456_0000;
+const QUEUE_BLT_TO: u64 = 0x12_4000_0000;
+const QUEUE_DMA_VA: u64 = 0x55_0000_1000;
+
+impl QueuePresentCall {
+    fn new(surfaces: [Pvoid; 2], parts: usize) -> Box<Self> {
+        let mut c: Box<Self> = unsafe { Box::new_zeroed().assume_init() };
+        c.dma.fill(0xcdcd_cdcd);
+        c.private.fill(0xcd);
+        for i in 0..parts {
+            let x = 8 + i as i32 * 3;
+            c.parts[i] = [x, 8, x + 2, 12];
+        }
+        c.places[4] = surfaces[0] as u64;
+        c.places[5] = QUEUE_BLT_FROM;
+        c.places[8] = surfaces[1] as u64;
+        c.places[9] = QUEUE_BLT_TO;
+        c.args[0] = c.dma.as_mut_ptr() as u64;
+        c.args[1] = 1024 * 4;
+        c.args[2] = c.private.as_mut_ptr() as u64;
+        c.args[3] = 0x590;
+        c.args[4] = c.places.as_ptr() as u64;
+        for (i, n) in [8, 8, 60, 60, 0, 0, 52, 52].into_iter().enumerate() {
+            c.set(0x3c + i * 4, n);
+        }
+        c.set(0x5c, parts as u32);
+        c.args[0x60 / 8] = c.parts.as_ptr() as u64;
+        c.set(0x6c, 1); // Blt
+        c.args[0x88 / 8] = QUEUE_DMA_VA;
+        c
+    }
+    fn set(&mut self, at: usize, value: u32) {
+        let (word, shift) = (&mut self.args[at / 8], at % 8 * 8);
+        *word = *word & !(0xffff_ffff << shift) | u64::from(value) << shift;
+    }
+    fn arg(&self, at: usize) -> u32 {
+        (self.args[at / 8] >> (at % 8 * 8)) as u32
+    }
+    fn record(&self, at: usize) -> u64 {
+        u64::from_le_bytes(self.private[at..at + 8].try_into().unwrap())
+    }
+    fn call(&mut self, queue: Pvoid) -> i32 {
+        unsafe { dxgk_ddi_present_to_hw_queue(queue, self.args.as_mut_ptr().cast()) }
+    }
+    /// The words for parts `first..` in a buffer of `room` words.
+    fn expected(&self, count: usize, first: u32, room: usize) -> std::vec::Vec<u32> {
+        use nv_win_core::present::{Copy, Picture, Rect, Shape};
+        let rect = |r: [i32; 4]| Rect {
+            left: r[0],
+            top: r[1],
+            right: r[2],
+            bottom: r[3],
+        };
+        let picture = Picture::new(&Shape {
+            format: 7,
+            width: 64,
+            height: 64,
+            samples: 1,
+            tiled: false,
+            pitch: 256,
+            block: [0, 0],
+        })
+        .unwrap();
+        let copy = Copy {
+            from: picture,
+            from_address: QUEUE_BLT_FROM,
+            from_rect: rect([0, 0, 52, 52]),
+            to: picture,
+            to_address: QUEUE_BLT_TO,
+            to_rect: rect([8, 8, 60, 60]),
+            to_srgb: false,
+        };
+        let parts: std::vec::Vec<_> = self.parts[..count].iter().map(|&r| rect(r)).collect();
+        let (mut words, mut index) = (std::vec![0; room], first);
+        let (used, _) = copy
+            .write_queue_blt(&parts, &mut index, &mut words)
+            .unwrap();
+        words.truncate(used);
+        words
+    }
+}
+
+/// Two linear 64x64 A8R8G8B8 openings and a queue of node `node`.
+fn with_queue_surfaces(node: u32, f: impl FnOnce(&mut WddmHwQueueWrapper, [Pvoid; 2]) + Send) {
+    with_target_flags(node, 0, f);
+}
+
+fn with_target_flags(
+    node: u32,
+    flags: u64,
+    f: impl FnOnce(&mut WddmHwQueueWrapper, [Pvoid; 2]) + Send,
+) {
+    with_adapter(move |ctx| {
+        ctx.access.bind();
+        let d = create_owner_device(from_mut(ctx).cast(), null_mut(), 0).unwrap();
+        let mut h = [null_mut(); 2];
+        for (h, attrs) in h.iter_mut().zip([0, flags]) {
+            let mut p = private_allocation([1; 3]);
+            p[0x10..0x18].copy_from_slice(&attrs.to_le_bytes());
+            for (at, n) in [
+                (0x28, 7u32),
+                (0x30, 64),
+                (0x34, 64),
+                (0x58, 1),
+                (0x6a, 64),
+                (0x10e, 256),
+                (0x112, 0x4000),
+            ] {
+                p[at..at + 4].copy_from_slice(&n.to_le_bytes());
+            }
+            let a = registered_surface(ctx, &mut p);
+            resolve_to(ctx, a, 0);
+            let mut opened = [[0; 0x24a]];
+            let mut items = open_items(&mut opened);
+            assert_eq!(try_open(d, &mut items, 0, 0), 0);
+            *h = items[0].h_device_specific_allocation;
+            unsafe { release_allocation_record(ctx, a) };
+        }
+        let mut queue = WddmHwQueueWrapper {
+            adapter: from_mut(ctx),
+            handle: 1,
+            fence_mode: nv_win_core::rmapi::monitored_fence_mode(node),
+            owner: 0x5000,
+            device: 0x1234_5678,
+            node,
+            fence_cpu_va: AtomicU64::new(0),
+            fence_gpu_va: AtomicU64::new(0),
+            tracked: true,
+        };
+        f(&mut queue, h);
+        try_close(d, &h);
+        assert_eq!(unsafe { dxgk_ddi_destroy_device(d) }, 0);
+        assert_eq!(crate::host::pool_balance(), 0);
+    });
+}
+
+#[test]
+fn queue_present_refuses_a_second_outer_pass_before_writing() {
+    for flags in [1 << 26, 1 << 52, (1 << 26) | (1 << 52)] {
+        with_target_flags(0, flags, |queue, h| {
+            let mut c = QueuePresentCall::new(h, 1);
+            let args = c.args;
+            assert_eq!(
+                c.call(from_mut(queue).cast()),
+                NtStatus::NOT_SUPPORTED.raw()
+            );
+            assert_eq!(c.args, args);
+            assert!(c.dma.iter().all(|&w| w == 0xcdcd_cdcd));
+            assert!(c.private.iter().all(|&b| b == 0xcd));
+        });
+    }
+}
+
+#[test]
+fn queue_present_writes_the_blt_its_record_and_the_final_offset() {
+    with_queue_surfaces(0, |queue, h| {
+        for parts in [1, 16] {
+            let mut c = QueuePresentCall::new(h, parts);
+            let start = c.args[0];
+            let want = c.expected(parts, 0, 1024);
+            assert_eq!(want.len(), 47 + parts * 10);
+            assert_eq!(c.call(from_mut(queue).cast()), 0);
+            assert_eq!(c.dma[..want.len()], want);
+            assert!(c.dma[want.len()..].iter().all(|&w| w == 0xcdcd_cdcd));
+            let bytes = want.len() as u64 * 4;
+            assert_eq!(c.args[0], start + bytes);
+            assert_eq!(u64::from(c.arg(8)), 0x1000 - bytes);
+            assert_eq!(c.arg(0x34), 0x0400_0000);
+            // Type 2 with the bytes in use, and nothing but the known fields.
+            let known = [
+                (0, 2 | bytes << 32),
+                (8, start),
+                (0x28, 3 << 32),
+                (0x30, c.args[4]),
+                (0x38, QUEUE_DMA_VA),
+                (0x140, queue.adapter as u64),
+                (0x148, 0x1234_5678),
+            ];
+            for at in (0..0x590).step_by(8) {
+                let want = known.iter().find(|k| k.0 == at).map_or(0, |k| k.1);
+                assert_eq!(c.record(at), want, "record +{at:#x}");
+            }
+            assert!(c.private[0x590..].iter().all(|&b| b == 0xcd));
+            assert!(hwq::run::admits_kernel(&c.private));
+        }
+    });
+}
+
+#[test]
+fn queue_present_goes_on_at_the_next_part_in_a_new_buffer() {
+    with_queue_surfaces(0, |queue, h| {
+        let more = 0xc01e_0001u32 as i32;
+        // 61 words hold one part: exactly ten free words still go to the next buffer.
+        for (room, first) in [(0, 0), (60, 0), (61, 1), (67, 1), (68, 2)] {
+            let mut c = QueuePresentCall::new(h, 3);
+            let start = c.args[0];
+            c.set(8, room * 4 + 3);
+            assert_eq!(c.call(from_mut(queue).cast()), more, "room {room}");
+            assert_eq!(c.arg(0x34), first, "room {room}");
+            let used = if first == 0 { 0 } else { 47 + first * 10 };
+            assert_eq!(c.args[0], start + u64::from(used) * 4);
+            assert_eq!(c.arg(8), (room - used) * 4 + 3);
+            assert_eq!(c.record(0), 2 | u64::from(used) << 34);
+            assert!(c.dma[used as usize..].iter().all(|&w| w == 0xcdcd_cdcd));
+            // Dxgkrnl comes back with an empty buffer.
+            c.args[0] = start + 0x1000;
+            c.args[1] = 0x1000;
+            let want = c.expected(3, first, 1024);
+            assert_eq!(c.call(from_mut(queue).cast()), 0);
+            assert_eq!(c.dma[1024..][..want.len()], want);
+            assert_eq!(c.arg(0x34), 0x0400_0000);
+            assert_eq!(c.record(8), start + 0x1000);
+        }
+    });
+}
+
+#[test]
+fn queue_present_appends_to_the_record_of_the_command_before() {
+    with_queue_surfaces(0, |queue, h| {
+        let mut c = QueuePresentCall::new(h, 1);
+        c.args[0] += 0x40;
+        c.args[1] = 0xfc0;
+        c.args[3] = 8;
+        c.private[..8].copy_from_slice(&[5, 0, 0, 0, 0x40, 0, 0, 0]);
+        assert_eq!(c.call(from_mut(queue).cast()), 0);
+        assert_eq!(c.record(0), 5 | (0x40 + 57 * 4) << 32);
+        assert!(c.private[8..].iter().all(|&b| b == 0xcd));
+        // Stock takes a call without a record.
+        let mut c = QueuePresentCall::new(h, 1);
+        c.args[2] = 0;
+        c.args[3] = 0;
+        assert_eq!(c.call(from_mut(queue).cast()), 0);
+        assert!(c.private.iter().all(|&b| b == 0xcd));
+    });
+}
+
+#[test]
+fn queue_present_refuses_what_it_cannot_copy_without_a_trace() {
+    const INVALID: i32 = 0xc000_000du32 as i32;
+    const UNSUPPORTED: i32 = 0xc000_00bbu32 as i32;
+    let refused = |queue: &mut WddmHwQueueWrapper,
+                   h: [Pvoid; 2],
+                   name: &str,
+                   status: i32,
+                   edit: &dyn Fn(&mut QueuePresentCall)| {
+        let mut c = QueuePresentCall::new(h, 2);
+        edit(&mut c);
+        let (args, places) = (c.args, c.places);
+        assert_eq!(c.call(from_mut(queue).cast()), status, "{name}");
+        assert_eq!((c.args, c.places), (args, places), "{name}");
+        assert!(c.dma.iter().all(|&w| w == 0xcdcd_cdcd), "{name}");
+        assert!(c.private.iter().all(|&b| b == 0xcd), "{name}");
+    };
+    // 0xc7 bytes of library data with a good header.
+    let mut library = [0u8; 0xc7];
+    for (i, n) in [0x4e56_4441u32, 0x0001_0000, 0xc7, 1]
+        .into_iter()
+        .enumerate()
+    {
+        library[i * 4..i * 4 + 4].copy_from_slice(&n.to_le_bytes());
+    }
+    let library = library.as_ptr() as u64;
+    with_queue_surfaces(0, |queue, h| {
+        for flags in [0, 2, 3, 4, 0x11, 0x21, 0x41, 0x81, 0x2001] {
+            refused(queue, h, "flags", UNSUPPORTED, &|c| c.set(0x6c, flags));
+        }
+        refused(queue, h, "library data", UNSUPPORTED, &|c| {
+            c.set(0x98, 0xc7);
+            c.args[0xa0 / 8] = library;
+        });
+        refused(queue, h, "no allocations", UNSUPPORTED, &|c| c.args[4] = 0);
+        refused(queue, h, "no source", UNSUPPORTED, &|c| c.places[4] = 0);
+        refused(queue, h, "same surface", UNSUPPORTED, &|c| {
+            c.places[8] = c.places[4]
+        });
+        refused(queue, h, "same address", UNSUPPORTED, &|c| {
+            c.places[9] = c.places[5]
+        });
+        refused(queue, h, "overlapping ranges", UNSUPPORTED, &|c| {
+            c.places[9] = c.places[5] + 0x1000
+        });
+        refused(queue, h, "overflowing range", UNSUPPORTED, &|c| {
+            c.places[9] = u64::MAX - 0xfff
+        });
+        refused(queue, h, "empty copy", UNSUPPORTED, &|c| c.set(0x5c, 0));
+        refused(queue, h, "unknown multipass flags", UNSUPPORTED, &|c| {
+            c.set(0x34, 0x1240_0000)
+        });
+        refused(queue, h, "completed multipass index", UNSUPPORTED, &|c| {
+            c.set(0x34, 2)
+        });
+        refused(queue, h, "part outside", UNSUPPORTED, &|c| {
+            c.parts[1] = [0, 8, 9, 12]
+        });
+        refused(queue, h, "index past the end", UNSUPPORTED, &|c| {
+            c.set(0x34, 3)
+        });
+        refused(queue, h, "no buffer", INVALID, &|c| c.args[0] = 0);
+        refused(queue, h, "odd buffer", INVALID, &|c| c.args[0] += 2);
+        refused(queue, h, "no parts", INVALID, &|c| c.args[0x60 / 8] = 0);
+        refused(queue, h, "short record", INVALID, &|c| c.args[3] = 0x58f);
+        refused(queue, h, "short count", INVALID, &|c| {
+            c.args[0] += 4;
+            c.args[3] = 7;
+        });
+        queue.tracked = false;
+        refused(queue, h, "old queue model", UNSUPPORTED, &|_| {});
+    });
+    // The 2D engine is a part of the graphics engine.
+    with_queue_surfaces(1, |queue, h| {
+        refused(queue, h, "node", UNSUPPORTED, &|_| {});
+    });
+}
+
+#[test]
+fn queue_present_refuses_distinct_openings_of_one_backing() {
+    with_adapter(|ctx| {
+        ctx.access.bind();
+        let d = create_owner_device(from_mut(ctx).cast(), null_mut(), 0).unwrap();
+        let mut p = private_allocation([1; 3]);
+        for (at, n) in [
+            (0x28, 7u32),
+            (0x30, 64),
+            (0x34, 64),
+            (0x58, 1),
+            (0x6a, 64),
+            (0x10e, 256),
+            (0x112, 0x4000),
+        ] {
+            p[at..at + 4].copy_from_slice(&n.to_le_bytes());
+        }
+        let a = registered_surface(ctx, &mut p);
+        resolve_to(ctx, a, 0);
+        let mut data = [[0; 0x24a]; 2];
+        let mut items = open_items(&mut data);
+        assert_eq!(try_open(d, &mut items, 0, 0), 0);
+        unsafe { release_allocation_record(ctx, a) };
+        let h = items.map(|i| i.h_device_specific_allocation);
+        assert_ne!(h[0], h[1]);
+        assert_eq!(
+            unsafe { (*h[0].cast::<allocation::Opening>()).backing },
+            unsafe { (*h[1].cast::<allocation::Opening>()).backing }
+        );
+        let mut queue = WddmHwQueueWrapper {
+            adapter: from_mut(ctx),
+            handle: 1,
+            fence_mode: nv_win_core::rmapi::monitored_fence_mode(0),
+            owner: 0x5000,
+            device: 0x1234_5678,
+            node: 0,
+            fence_cpu_va: AtomicU64::new(0),
+            fence_gpu_va: AtomicU64::new(0),
+            tracked: true,
+        };
+        let mut c = QueuePresentCall::new(h, 1);
+        let args = c.args;
+        assert_eq!(c.call(from_mut(&mut queue).cast()), 0xc000_00bbu32 as i32);
+        assert_eq!(c.args, args);
+        assert!(c.dma.iter().all(|&w| w == 0xcdcd_cdcd));
+        assert!(c.private.iter().all(|&b| b == 0xcd));
+        try_close(d, &h);
+        assert_eq!(unsafe { dxgk_ddi_destroy_device(d) }, 0);
+        assert_eq!(crate::host::pool_balance(), 0);
+    });
 }
 
 #[test]

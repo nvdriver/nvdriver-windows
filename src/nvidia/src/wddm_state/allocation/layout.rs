@@ -165,7 +165,7 @@ impl Metadata {
         desc: &mut Descriptor,
     ) -> Result<(), NtStatus> {
         self.providers.extended_mask = options.extended_mask;
-        let paired = input.flags & ((1 << 26) | (1 << 52)) != 0;
+        let paired = input.paired();
         if paired {
             let n = match options.granularity {
                 0 => 4096,

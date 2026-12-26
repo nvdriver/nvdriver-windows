@@ -46,6 +46,25 @@ pub fn initialize_private(
     // ordinary context. No nonzero producer has been verified yet.
 }
 
+/// Fresh Present private data at 621.47 141917d63..da7. Unlike a signal it
+/// has no pointer at +100. The context values stock keeps at +228, +350, +358,
+/// +388 and +3a8 are not modelled and stay zero.
+#[inline(never)]
+pub fn initialize_present_private(
+    data: &mut [u8; PRIVATE_BYTES],
+    cursor: usize,
+    allocations: usize,
+    dma_va: u64,
+    adapter: usize,
+    device: usize,
+) {
+    initialize_private(data, cursor, dma_va, adapter, device);
+    data[0x100..0x108].fill(0);
+    data[..4].copy_from_slice(&2u32.to_le_bytes());
+    data[0x2c..0x30].copy_from_slice(&3u32.to_le_bytes());
+    data[0x30..0x38].copy_from_slice(&allocations.to_le_bytes());
+}
+
 /// Returns `true` iff `dma_size` satisfies `14190de6a..de84` (`floor(dma_size / 4) > 10`).
 #[inline]
 pub const fn has_sufficient_dma(dma_size: u32) -> bool {

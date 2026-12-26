@@ -462,7 +462,7 @@ fn a_reset_takes_the_channel_and_the_queue_refuses_work_after_it() {
 }
 
 #[test]
-fn present_refuses_an_unimplemented_copy_in_both_queue_models() {
+fn present_refuses_a_call_without_a_copy_in_both_queue_models() {
     for mode in [None, Some(TRACK)] {
         with_adapter(mode, |ctx| {
             let mut c = context(ctx, 1, 0);
@@ -513,6 +513,7 @@ fn queue_present_checks_the_optional_driver_header_before_dma() {
         let check = |size: u32, data: *const u8, expected| {
             let mut args = [0u64; 0xa8 / 8];
             args[0x68 / 8] = 1 << 32; // Blt
+            args[0] = 0x1000; // Without allocations nothing is written there.
             args[0x98 / 8] = u64::from(size);
             args[0xa0 / 8] = data as u64;
             let before = args;

@@ -750,6 +750,12 @@ pub struct AllocationInput {
 impl AllocationInput {
     pub const PRIVATE_BYTES: usize = 0x24a;
 
+    /// 621.47 1419cc479..4b9: slot +68 (1400a6850) tests bit 26,
+    /// then the dispatcher tests bit 52 of the same backing attributes.
+    pub fn paired(&self) -> bool {
+        self.flags & ((1 << 26) | (1 << 52)) != 0
+    }
+
     /// B+60. This need not match the allocated or aligned size at B+68.
     pub fn extent(&self) -> u64 {
         self.extent
