@@ -2411,21 +2411,47 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
         }
         // A kept tree may still be walked: its mappings keep their memory.
         // The tree is destroyed below (or kept whole), which retires every remaining PTE, so
-        // neither a pre-unmap split failure nor an unconfirmed invalidate stops teardown.
-        // When `!keep` and per-mapping unmap aborted (`PreUnmapFailed`), hand the remaining pins
-        // to the GPU VA space so they stay held until tree destruction confirms retirement.
-        match self.unmap_maps_within(backend, gpu, (!keep).then_some(token), !keep, 0, u64::MAX) {
-            Ok(UnmapOutcome::PreUnmapFailed(_)) => {
-                let (first, last) = self.maps_within(gpu, 0, u64::MAX);
-                if !keep {
-                    for map in &self.maps[first..last] {
-                        note(backend.defer_external_pin_on_va_space_destroy(token, map.pin));
+        // neither a pre-unmap split failure, an unconfirmed invalidate, nor a backend
+        // `Unavailable` on `unmap_external` drops external pins: hand remaining pins to the
+        // GPU VA space so they stay held until tree destruction confirms retirement.
+        let defer_remaining = match self.unmap_maps_within(
+            backend,
+            gpu,
+            (!keep).then_some(token),
+            !keep,
+            0,
+            u64::MAX,
+        ) {
+            Ok(UnmapOutcome::PreUnmapFailed(_)) => true,
+            Ok(_) => false,
+            Err(error) => {
+                note(Err(error));
+                true
+            }
+        };
+        if defer_remaining {
+            let (first, last) = self.maps_within(gpu, 0, u64::MAX);
+            if keep {
+                self.remove_maps(first, last);
+            } else {
+                // Remove only maps whose pin was handed to the GPU VA space so a failed
+                // defer keeps the record for retry without double-deferring succeeded pins.
+                let mut idx = first;
+                let mut end = last;
+                while idx < end {
+                    let pin = self.maps[idx].pin;
+                    match backend.defer_external_pin_on_va_space_destroy(token, pin) {
+                        Ok(()) => {
+                            self.remove_maps(idx, idx + 1);
+                            end -= 1;
+                        }
+                        Err(error) => {
+                            note(Err(error));
+                            idx += 1;
+                        }
                     }
                 }
-                self.remove_maps(first, last);
             }
-            Ok(_) => {}
-            Err(error) => note(Err(error)),
         }
         for range in self.ranges[..self.range_count].iter_mut().flatten() {
             let length = range.end - range.start + 1;
@@ -2445,9 +2471,11 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
             }
         }
         let backing_safe = if keep {
-            self.unstopped_gpus &= !(1 << gpu);
             let kept = backend.keep_gpu_va_space(token);
             let safe = hold_ok && kept.is_ok();
+            if safe {
+                self.unstopped_gpus &= !(1 << gpu);
+            }
             note(kept);
             safe
         } else {
@@ -2456,7 +2484,7 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
             note(destroyed);
             safe
         };
-        if let Some(entry) = &mut self.gpus[usize::from(gpu)] {
+        if backing_safe && let Some(entry) = &mut self.gpus[usize::from(gpu)] {
             entry.va_space = None;
         }
         (first_err, backing_safe)

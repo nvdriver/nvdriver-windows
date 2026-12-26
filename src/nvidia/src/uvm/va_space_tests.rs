@@ -311,6 +311,9 @@ impl Backend for Mock {
     }
     fn destroy_gpu_va_space(&mut self, token: u64) -> Result<(), Unavailable> {
         self.log.push(format!("destroy_gpu_va_space {token:x}"));
+        if self.unavailable == Some("destroy_gpu_va_space") {
+            return Err(Unavailable("destroy_gpu_va_space"));
+        }
         if !self.defer_destroy {
             self.complete_deferred_destroy(token);
         }
@@ -6456,6 +6459,101 @@ fn release_preserves_live_backing_when_stop_channel_returns_unavailable() {
     );
     assert!(matches!(file, File::Uninitialized { .. }));
     assert_eq!(mock.tables, 0);
+}
+
+#[test]
+fn failed_unregister_destroy_retains_token_and_prevents_premature_backing_free() {
+    let (mut file, mut mock) = ready();
+    assert_eq!(pool(&mut file, &mut mock, 0x20_0000, 0x1000, &[], 0), 0);
+    let vma = Vma {
+        start: 0x4000_0000,
+        end: 0x4002_0000,
+        offset: 0x4000_0000,
+        shared_rw: true,
+        same_mm: true,
+    };
+    assert_eq!(file.mmap(&ENV, &mut mock, &vma), Ok(0));
+    mock.taken();
+
+    // UVM_UNREGISTER_GPU_VASPACE hits Unavailable on destroy_gpu_va_space: token must stay
+    // live so a subsequent release still retries destroy and refuses to free live backing if
+    // destruction still fails.
+    mock.unavailable = Some("destroy_gpu_va_space");
+    let mut unreg = [0u8; 0x14];
+    unreg[..16].copy_from_slice(&UUID_A);
+    assert_eq!(
+        file.ioctl(
+            &ENV,
+            &mut mock,
+            ioctl::UVM_UNREGISTER_GPU_VASPACE,
+            &mut unreg,
+            MmTarget::NotUvm,
+        ),
+        Err(Unavailable("destroy_gpu_va_space"))
+    );
+    mock.taken();
+
+    assert_eq!(
+        file.release(&mut mock),
+        Err(Unavailable("destroy_gpu_va_space"))
+    );
+    let log = mock.taken();
+    assert!(
+        log.iter().any(|l| l == "destroy_gpu_va_space 101"),
+        "release must retry destroy_gpu_va_space for retained token: {log:?}"
+    );
+    assert!(
+        !log.iter().any(|l| l.starts_with("pool_free")),
+        "release must not free live semaphore pool when destroy_gpu_va_space failed: {log:?}"
+    );
+    assert!(
+        mock.managed_unmap_bases.is_empty(),
+        "release must not free live managed backing when destroy_gpu_va_space failed"
+    );
+}
+
+#[test]
+fn failed_unmap_external_during_unregister_defers_pins_to_va_space_destroy() {
+    let (mut file, mut mock) = ready();
+    let base = 0x20_0000u64;
+    let len = 0x2_0000u64;
+    assert_eq!(
+        range(
+            &mut file,
+            &mut mock,
+            ioctl::UVM_CREATE_EXTERNAL_RANGE,
+            base,
+            len
+        ),
+        0
+    );
+    let attrs = [attributes(&UUID_A, [0; 5])];
+    assert_eq!(map(&mut file, &mut mock, base, len, &attrs, 1), 0);
+    assert_eq!(mock.pins.len(), 1);
+    mock.taken();
+
+    mock.unavailable = Some("unmap_external");
+    let mut unreg = [0u8; 0x14];
+    unreg[..16].copy_from_slice(&UUID_A);
+    assert_eq!(
+        file.ioctl(
+            &ENV,
+            &mut mock,
+            ioctl::UVM_UNREGISTER_GPU_VASPACE,
+            &mut unreg,
+            MmTarget::NotUvm,
+        ),
+        Err(Unavailable("unmap_external"))
+    );
+    // Deferring the pin to the destroyed GPU VA space ensures destroy_gpu_va_space releases
+    // it cleanly instead of leaking the pin after close.
+    assert!(
+        mock.pins.is_empty(),
+        "remaining external pin must be deferred and released on tree destruction"
+    );
+    mock.unavailable = None;
+    assert_eq!(file.release(&mut mock), Ok(()));
+    assert!(mock.pins.is_empty());
 }
 
 #[test]
