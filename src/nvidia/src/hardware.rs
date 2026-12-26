@@ -723,6 +723,13 @@ pub const PRODUCTS: &[Product] = &[
         ArchFamily::Blackwell2,
         Route::FirmwarePolicy,
     ),
+    // R620 GB205 RTX 5060 (`arch 0x1b, impl 0x0a`, ports nvdriver/nvdriver 0d12f7f1, #273).
+    p(
+        0x2f06,
+        "NVIDIA GeForce RTX 5060",
+        ArchFamily::Blackwell2,
+        Route::FirmwarePolicy,
+    ),
     p(
         0x2d04,
         "NVIDIA GeForce RTX 5060 Ti",
@@ -895,6 +902,7 @@ mod tests {
             (0x2705, "NVIDIA GeForce RTX 4070 Ti SUPER", ArchFamily::Ada),
             (0x2783, "NVIDIA GeForce RTX 4070 SUPER", ArchFamily::Ada),
             (0x2d05, "NVIDIA GeForce RTX 5060", ArchFamily::Blackwell2),
+            (0x2f06, "NVIDIA GeForce RTX 5060", ArchFamily::Blackwell2),
             (0x1f06, "NVIDIA GeForce RTX 2060 SUPER", ArchFamily::Turing),
         ] {
             let prod = admit_pci_device(0x10de, dev).expect("GPU must be admitted");
@@ -917,6 +925,7 @@ mod tests {
             (0x2187, ArchFamily::Turing, Route::BothGsp),
             (0x2b85, ArchFamily::Blackwell2, Route::FirmwarePolicy),
             (0x2f04, ArchFamily::Blackwell2, Route::FirmwarePolicy),
+            (0x2f06, ArchFamily::Blackwell2, Route::FirmwarePolicy),
             (0x3000, ArchFamily::Rubin, Route::GspOnly),
             (0x1db8, ArchFamily::Volta, Route::PreGsp), // CMP 100-210 unlocked
             (0x20b9, ArchFamily::Ampere, Route::BothGsp), // CMP 170HX unlocked
