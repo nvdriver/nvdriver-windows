@@ -12,6 +12,7 @@ pub mod fb_heap_gmc;
 pub mod firmware_pack;
 pub mod fsp;
 pub mod ga10x_gsp;
+pub mod gp102_nonstall;
 pub mod gsp_boot;
 pub mod gsp_clk_offset;
 pub mod gsp_event;
