@@ -24,6 +24,20 @@ pub const DXGKDDI_INTERFACE_VERSION_WDDM3_2: u32 = 0x11007;
 
 /// Size of the 621.01 DRIVER_INITIALIZATION_DATA registration buffer.
 pub const DRIVER_INITIALIZATION_DATA_SIZE_WDDM3_2: usize = 0x608;
+/// Leading bytes of that structure which exist at interface 2.6 and 2.7
+/// (`dispmprt.h` 10.0.28000.0). 2.7 adds only `DxgkDdiControlInterrupt3`.
+pub const DRIVER_INITIALIZATION_DATA_SIZE_WDDM2_6: usize = 0x4c8;
+pub const DRIVER_INITIALIZATION_DATA_SIZE_WDDM2_7: usize = 0x4d0;
+
+/// Interface version to register, from the experiment value `Trial\Wddm`
+/// (a WDDM version such as `0x2700`). Anything but an implemented step
+/// keeps the default, 2.6.
+pub const fn registration_version(trial: Option<u32>) -> u32 {
+    match trial {
+        Some(0x2700) => DXGKDDI_INTERFACE_VERSION_WDDM2_7,
+        _ => DXGKDDI_INTERFACE_VERSION_WDDM2_6,
+    }
+}
 
 /// Internal IOCTLs sent to `\Device\DxgKrnl` by `displib!DxgkInitialize` (`0x1400e285c`/`0x1400e2c5e`)
 /// to retrieve the 8-byte `pfnDxgkInitialize` kernel function pointer.
@@ -1522,6 +1536,28 @@ mod tests {
         for v in [0xb001, 0xc003, 0x10003, 0x11006] {
             assert!(!is_supported_dxgk_interface_version(v));
         }
+    }
+
+    #[test]
+    fn only_an_exact_trial_value_raises_the_registration() {
+        for trial in [
+            None,
+            Some(0),
+            Some(1),
+            Some(0x2600),
+            Some(0x2701),
+            Some(0x3200),
+            Some(0xc004),
+        ] {
+            assert_eq!(
+                registration_version(trial),
+                DXGKDDI_INTERFACE_VERSION_WDDM2_6
+            );
+        }
+        assert_eq!(
+            registration_version(Some(0x2700)),
+            DXGKDDI_INTERFACE_VERSION_WDDM2_7
+        );
     }
 
     #[test]
