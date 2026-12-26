@@ -9,6 +9,7 @@ pub mod gpu;
 pub mod hardware;
 pub mod le;
 pub mod mmu;
+pub mod nvkms;
 pub mod paging;
 pub mod rmapi;
 pub mod scheduler;
