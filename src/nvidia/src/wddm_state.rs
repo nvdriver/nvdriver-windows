@@ -2036,6 +2036,8 @@ pub struct WddmState {
     devices: [WddmDeviceEntry; MAX_WDDM_DEVICES],
     // Under the adapter state lock, avoid searching the whole table on every healthy submit.
     failed_contexts: u32,
+    // Keep both slots when two submitters alternate, even if their handles share low bits.
+    submit_slots: [u16; 2],
     contexts: [WddmContextEntry; MAX_WDDM_CONTEXTS],
     processes: [VaSpace; MAX_WDDM_PROCESSES],
     hw_queues: [WddmHwQueueEntry; MAX_WDDM_HW_QUEUES],
@@ -2073,6 +2075,7 @@ impl WddmState {
             sync_timeline: SyncTimeline::new(),
             devices: [WddmDeviceEntry::empty(); MAX_WDDM_DEVICES],
             failed_contexts: 0,
+            submit_slots: [0; 2],
             contexts: [WddmContextEntry::empty(); MAX_WDDM_CONTEXTS],
             processes: [VaSpace::empty(); MAX_WDDM_PROCESSES],
             hw_queues: [WddmHwQueueEntry::empty(); MAX_WDDM_HW_QUEUES],
@@ -2222,6 +2225,8 @@ impl WddmState {
             .ok_or(NvStatus::INSUFFICIENT_RESOURCES)?;
         let handle = self.next_context_handle;
         self.next_context_handle = self.next_context_handle.wrapping_add(1);
+        // After wrap, a new earlier slot can shadow a still-live match.
+        self.submit_slots = [0; 2];
         *slot = WddmContextEntry {
             policy: context::Policy::default(),
             system: false,
@@ -2569,12 +2574,19 @@ impl WddmState {
         fence_id: u32,
         is_virtual: bool,
     ) -> NvStatus {
-        if let Some(ctx) = self
-            .contexts
-            .iter_mut()
-            .find(|c| c.in_use && c.handle == context_handle)
-        {
-            ctx.last_fence_id = fence_id;
+        let matches = |c: &WddmContextEntry| c.in_use && c.handle == context_handle;
+        let slot = self
+            .submit_slots
+            .into_iter()
+            .map(usize::from)
+            .find(|&i| matches(&self.contexts[i]))
+            .or_else(|| {
+                let i = self.contexts.iter().position(matches)?;
+                self.submit_slots = [i as u16, self.submit_slots[0]];
+                Some(i)
+            });
+        if let Some(i) = slot {
+            self.contexts[i].last_fence_id = fence_id;
         }
         if is_virtual {
             self.virtual_commands_submitted = self.virtual_commands_submitted.saturating_add(1);
@@ -3650,6 +3662,38 @@ mod tests {
         assert_eq!(scheduler_node(0, 1), None);
         assert_eq!(scheduler_node(SCHEDULER_NODES, 0), None);
         assert_eq!(scheduler_node(u32::MAX, 0), None);
+    }
+
+    #[test]
+    fn submit_fence_follows_first_live_match_after_handle_wrap() {
+        let mut st = WddmState::new();
+        let a = st.create_device(0).unwrap();
+        let b = st.create_device(0).unwrap();
+        st.next_context_handle = u32::MAX;
+        let first = st.create_context(a, 0, 1).unwrap();
+        let zero = st.create_context(b, 0, 1).unwrap();
+        assert_eq!(zero, 0);
+        assert_eq!(st.submit_command(zero, 1, true), NvStatus::OK);
+        assert_eq!(st.submit_command(zero, 2, false), NvStatus::OK);
+        assert_eq!(st.submit_command(2, 3, true), NvStatus::OK);
+        assert_eq!(st.contexts[1].last_fence_id, 2);
+
+        assert_eq!(st.destroy_context(first), NvStatus::OK);
+        // Simulate another wrap into the hole before the previous match.
+        st.next_context_handle = zero;
+        assert_eq!(st.create_context(a, 0, 1), Ok(zero));
+        assert_eq!(st.submit_command(zero, 4, true), NvStatus::OK);
+        assert_eq!(st.contexts[0].last_fence_id, 4);
+        assert_eq!(st.contexts[1].last_fence_id, 2);
+        assert_eq!(st.destroy_device(a), NvStatus::OK);
+        assert_eq!(st.submit_command(zero, 5, false), NvStatus::OK);
+        assert_eq!(st.contexts[1].last_fence_id, 5);
+        assert_eq!(st.destroy_context(zero), NvStatus::OK);
+        assert_eq!(st.submit_command(zero, 6, true), NvStatus::OK);
+        assert_eq!(st.contexts[0].last_fence_id, 0);
+        assert_eq!(st.contexts[1].last_fence_id, 0);
+        assert_eq!(st.commands_submitted, 2);
+        assert_eq!(st.virtual_commands_submitted, 4);
     }
 
     #[test]
