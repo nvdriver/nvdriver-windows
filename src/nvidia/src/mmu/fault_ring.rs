@@ -182,6 +182,11 @@ impl<B: Backing, const N: usize> Ring<B, N> {
     pub fn pending(&self) -> bool {
         self.pending.load(Ordering::Acquire)
     }
+    /// Atomically claims and clears the local pending-work flag so an enclosing IRQ state
+    /// machine can schedule deferred work once per non-empty transfer.
+    pub fn take_pending(&self) -> bool {
+        self.pending.swap(false, Ordering::AcqRel)
+    }
     pub fn queued(&self) -> usize {
         self.count
     }
@@ -298,8 +303,9 @@ impl<B: Backing, const N: usize> Ring<B, N> {
             .notify(self.notified_work)
             .map_err(Error::Backend)?;
         self.notified_work = false;
-        // This local flag is not an acknowledgement of real interrupt/fault
-        // service completion; the enclosing IRQ state machine owns that step.
+        // Clear the local deferred-work flag once all transferred packets have been handled
+        // and notified; the enclosing IRQ state machine still owns hardware fault acknowledgement.
+        self.pending.store(false, Ordering::Release);
         Ok(())
     }
 }

@@ -238,3 +238,49 @@ fn original_deferred_status_remaining_queue_and_notification_vectors() {
         assert_eq!(r.failed_packet().is_some(), fail_at != 0);
     }
 }
+
+#[test]
+fn pending_clears_after_successful_process_and_take_pending() {
+    struct NotifyErr;
+    impl Deferred for NotifyErr {
+        fn handle(&mut self, _: &Packet) -> Result<(), NvStatus> {
+            Ok(())
+        }
+        fn notify(&mut self, _: bool) -> Result<(), NvStatus> {
+            Err(NvStatus(0x40))
+        }
+    }
+
+    let mut memory = Memory::new();
+    memory.packets[1] = Packet::default();
+    memory.packets[2] = Packet::default();
+    let mut r = ring::<4>(memory, 0);
+
+    // First non-empty transfer sets pending.
+    assert_eq!(r.copy_nonpolling(), Ok(1));
+    assert!(r.pending());
+
+    // A notify error preserves pending so deferred work can be retried.
+    assert_eq!(
+        r.process(&mut NotifyErr),
+        Err(Error::Backend(NvStatus(0x40)))
+    );
+    assert!(r.pending());
+
+    // Once process() succeeds completely, pending clears and an empty transfer keeps it clear.
+    let mut ok_handler = Handler::new();
+    assert_eq!(r.process(&mut ok_handler), Ok(()));
+    assert!(!r.pending());
+    assert_eq!(r.copy_nonpolling(), Ok(0));
+    assert!(!r.pending());
+
+    // A subsequent transfer sets pending again, and take_pending() claims and clears it once.
+    r.backing.packets[1] = Packet([7, 0, 0, 0, 0, 0, 0, 0x8000_0000]);
+    assert_eq!(r.copy_nonpolling(), Ok(1));
+    assert!(r.pending());
+    assert!(r.take_pending());
+    assert!(!r.pending());
+    assert!(!r.take_pending());
+    assert_eq!(r.process(&mut ok_handler), Ok(()));
+    assert!(!r.pending());
+}
