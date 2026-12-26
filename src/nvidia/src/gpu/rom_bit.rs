@@ -1803,4 +1803,103 @@ mod tests {
         assert_eq!(p.thermal_table_ptr, 0x5000);
         assert_eq!(p.voltage_table_ptr, 0x4000);
     }
+
+    #[test]
+    fn bit_dir_header_token_selection_duplicates_ranges_and_pointer_widths() {
+        // 16-bit pointer entries (token_size = 6):
+        // - Entry 0: Perf v1, valid (ptr=0x80, size=16)
+        // - Entry 1: Perf v2, valid (ptr=0xa0, size=24)
+        // - Entry 2: Perf v2, valid duplicate (ptr=0xc0, size=32) -> last valid v2
+        // - Entry 3: Perf v2, invalid trailing match (ptr=0x01f0, size=32 exceeds rom_len=0x200)
+        // - Entry 4: Clock v1, null pointer (ptr=0, size=14)
+        let mut rom16 = [0u8; 0x200];
+        let bit = 0x10usize;
+        rom16[bit..bit + 6].copy_from_slice(b"\xff\xb8BIT\0");
+        crate::le::idx::put_u16(&mut rom16, bit + 6, 0x0100);
+        rom16[bit + 8] = 12;
+        rom16[bit + 9] = 6;
+        rom16[bit + 10] = 5;
+        let put6 = |buf: &mut [u8], idx: usize, id: BitTokenId, ver: u8, sz: u16, ptr: u16| {
+            let off = bit + 12 + idx * 6;
+            buf[off] = id as u8;
+            buf[off + 1] = ver;
+            crate::le::idx::put_u16(buf, off + 2, sz);
+            crate::le::idx::put_u16(buf, off + 4, ptr);
+        };
+        put6(&mut rom16, 0, BitTokenId::Perf, 1, 16, 0x0080);
+        put6(&mut rom16, 1, BitTokenId::Perf, 2, 24, 0x00a0);
+        put6(&mut rom16, 2, BitTokenId::Perf, 2, 32, 0x00c0);
+        put6(&mut rom16, 3, BitTokenId::Perf, 2, 32, 0x01f0);
+        put6(&mut rom16, 4, BitTokenId::Clock, 1, 14, 0x0000);
+
+        let mut rd16 = |at: usize| rom16.get(at).copied();
+        let hdr = BitDirHeader::read_with(&mut rd16, bit, rom16.len()).unwrap();
+        // find_token skips the invalid trailing duplicate and returns the last valid v2 entry.
+        assert_eq!(
+            hdr.find_token(&mut rd16, rom16.len(), (BitTokenId::Perf, 2), 20),
+            Some((0x00c0, 32))
+        );
+        // find_last_token stops at the trailing Perf v2 match and rejects it because its payload overflows.
+        assert_eq!(
+            hdr.find_last_token(&mut rd16, rom16.len(), (BitTokenId::Perf, 2)),
+            None
+        );
+        // find_last_token succeeds when the last entry of that (id, version) is valid (Perf v1).
+        assert_eq!(
+            hdr.find_last_token(&mut rd16, rom16.len(), (BitTokenId::Perf, 1)),
+            Some((0x0080, 16))
+        );
+        // find_token_of over a version range picks the latest valid match and enforces min_size.
+        assert_eq!(
+            hdr.find_token_of(&mut rd16, rom16.len(), (BitTokenId::Perf, 1..=2), 28),
+            Some((2, 0x00c0, 32))
+        );
+        assert_eq!(
+            hdr.find_token_of(&mut rd16, rom16.len(), (BitTokenId::Perf, 1..=2), 40),
+            None
+        );
+        // Null data pointer is rejected (SD-87).
+        assert_eq!(
+            hdr.find_token(&mut rd16, rom16.len(), (BitTokenId::Clock, 1), 0),
+            None
+        );
+
+        // 32-bit pointer entries (token_size = 8) above 64 KiB (ptr = 0x1_0040 in a 0x1_0200 ROM).
+        let mut dir32 = [0u8; 64];
+        dir32[0..6].copy_from_slice(b"\xff\xb8BIT\0");
+        crate::le::idx::put_u16(&mut dir32, 6, 0x0100);
+        dir32[8] = 12;
+        dir32[9] = 8;
+        dir32[10] = 2;
+        // Entry 0: BiosData v2 @ 0x0001_0020 (size 21)
+        dir32[12] = BitTokenId::BiosData as u8;
+        dir32[13] = 2;
+        crate::le::idx::put_u16(&mut dir32, 14, 21);
+        crate::le::idx::put_u32(&mut dir32, 16, 0x0001_0020);
+        // Entry 1: BiosData v2 @ 0x0001_0040 (size 37)
+        dir32[20] = BitTokenId::BiosData as u8;
+        dir32[21] = 2;
+        crate::le::idx::put_u16(&mut dir32, 22, 37);
+        crate::le::idx::put_u32(&mut dir32, 24, 0x0001_0040);
+
+        let rom32_len = 0x0001_0200usize;
+        let mut rd32 = |at: usize| {
+            if at < dir32.len() {
+                Some(dir32[at])
+            } else if at < rom32_len {
+                Some(0)
+            } else {
+                None
+            }
+        };
+        let hdr32 = BitDirHeader::read_with(&mut rd32, 0, rom32_len).unwrap();
+        assert_eq!(
+            hdr32.find_token(&mut rd32, rom32_len, (BitTokenId::BiosData, 2), 21),
+            Some((0x0001_0040, 37))
+        );
+        assert_eq!(
+            hdr32.find_last_token(&mut rd32, rom32_len, (BitTokenId::BiosData, 2)),
+            Some((0x0001_0040, 37))
+        );
+    }
 }
