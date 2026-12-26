@@ -455,6 +455,7 @@ pub struct PendingD3dSub {
     preempt_ticket: u64,
     // Original device identity before any effective context redirect.
     original_device: usize,
+    submitter: u32,
     preempt_flags: u32,
     ticket: u32,
     pub sequence: u32,
@@ -2887,6 +2888,25 @@ unsafe fn start_runtime(
                     gsp.forward_rm_control_live(&mut ctx.bar0_map, cmd, p)
                 });
             }
+            // GB202's ZCULL slot in the private reply is the stock capture. Any
+            // other chip has none: ask its firmware, as stock does for the slot
+            // (NV2080_CTRL_CMD_GR_GET_ZCULL_INFO, ten dwords). A refusal leaves
+            // the placeholder in place and is logged.
+            if identity.boot_id.chip_id != 0x1b2 {
+                let mut reply = [0u8; 40];
+                match gsp.forward_rm_control_live(&mut ctx.bar0_map, 0x2080_1206, &mut reply) {
+                    Ok(nv_win_abi::NvStatus::OK) => {
+                        let mut words = [0u32; 10];
+                        for (word, bytes) in words.iter_mut().zip(reply.chunks_exact(4)) {
+                            *word = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+                        }
+                        ctx.rm_server.set_zcull_info(Some(words));
+                    }
+                    Ok(refused) | Err(refused) => {
+                        klog::record(b"ZcullQry", u64::from(refused.0), 0, 0, 0);
+                    }
+                }
+            }
             gsp.r620_engines = Some(ctx.rm_server.engines);
             if intr::on() {
                 unsafe { map_intr_vectors(gsp, &mut ctx.bar0_map, &ctx.gsp_lock.intr) };
@@ -3072,6 +3092,45 @@ unsafe extern "system" fn dxgk_ddi_stop_device(miniport_device_context: Pvoid) -
 /// the lifetime gate for every adapter field accessed by the worker.
 #[inline(never)]
 unsafe fn stop_runtime(ctx_ptr: *mut WddmAdapterContext) -> NtStatusRaw {
+    unsafe { stop_runtime_for(ctx_ptr, StopKind::Stop) }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StopKind {
+    /// StopDevice, RemoveDevice and the failed-start unwind.
+    Stop,
+    /// D3 for a shutdown or restart: the same order up to and including the
+    /// GSP-RM unload, which is sent with the shutdown flag and not waited
+    /// on for a reply. What a later StopDevice still releases (adapter
+    /// state, device information, the registered GPU) is left alone, and
+    /// every step before it is safe to run a second time. No log file is
+    /// written: the file systems may already be down.
+    Shutdown,
+}
+
+/// What a stop does with the channel manager.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum StopTeardown {
+    /// Every channel and directory was released and the manager freed.
+    Freed,
+    /// A release was refused by a working GSP-RM: the stop fails and can
+    /// be tried again.
+    Held,
+    /// A release could not be asked for because GSP-RM is fatal or the GPU
+    /// is gone. The stop goes on; the manager stays allocated, unused.
+    Abandoned,
+}
+
+pub(crate) const fn stop_teardown(freed: bool, session_refuses: bool) -> StopTeardown {
+    match (freed, session_refuses) {
+        (true, _) => StopTeardown::Freed,
+        (false, true) => StopTeardown::Abandoned,
+        (false, false) => StopTeardown::Held,
+    }
+}
+
+#[inline(never)]
+unsafe fn stop_runtime_for(ctx_ptr: *mut WddmAdapterContext, kind: StopKind) -> NtStatusRaw {
     unsafe { (*ctx_ptr).access.unbind() };
     clear_active_adapter_ctx(ctx_ptr);
     // Requests of the control device that read the context before it was
@@ -3107,11 +3166,48 @@ unsafe fn stop_runtime(ctx_ptr: *mut WddmAdapterContext) -> NtStatusRaw {
         } else {
             Some(unsafe { &mut *ctx.gsp_session })
         };
-        if !unsafe { HwExecManager::teardown_and_free(ctx.hw_exec, gsp_opt, &mut ctx.bar0_map) } {
-            klog::record(b"StopHeld", 0, 0, 0, 0);
-            return NtStatus::UNSUCCESSFUL.raw();
+        let freed =
+            unsafe { HwExecManager::teardown_and_free(ctx.hw_exec, gsp_opt, &mut ctx.bar0_map) };
+        let refusal = unsafe { ctx.gsp_session.as_ref() }.and_then(GspRuntimeSession::refusal);
+        match stop_teardown(freed, refusal.is_some()) {
+            StopTeardown::Freed => {}
+            StopTeardown::Held => {
+                let shutdown = kind == StopKind::Shutdown;
+                klog::record(b"StopHeld", u64::from(shutdown), 0, 0, 0);
+                if !shutdown {
+                    return NtStatus::UNSUCCESSFUL.raw();
+                }
+                // A shutdown has no later attempt, and stock unloads
+                // GSP-RM whatever came before. The manager is withdrawn
+                // and its memory kept, as for an abandoned stop, and the
+                // unload below is still sent.
+            }
+            StopTeardown::Abandoned => {
+                // GSP-RM is fatal or the GPU is gone: no request can
+                // release the channels, now or on a later attempt, and the
+                // stop must still finish (`stop_live` below sends nothing
+                // to such a firmware and clears the state for the next
+                // start). The manager is withdrawn and neither it nor the
+                // DMA of its channels is freed: nothing proves the GPU has
+                // stopped using that memory. Same rule as `GspLeakDm`.
+                klog::record(
+                    b"StopLeak",
+                    u64::from(refusal.map_or(0, |status| status.0)),
+                    0,
+                    0,
+                    0,
+                );
+            }
         }
         ctx.hw_exec = core::ptr::null_mut();
+    }
+    if kind == StopKind::Shutdown {
+        // BAR1 keeps its binding for the later StopDevice; nothing uses
+        // it once the channels are gone.
+        if !ctx.gsp_session.is_null() {
+            unsafe { (*ctx.gsp_session).shutdown_unload(&mut ctx.bar0_map) };
+        }
+        return NtStatus::SUCCESS.raw();
     }
     {
         // The device stops either way. Every other user of BAR1 is gone
@@ -3447,22 +3543,35 @@ unsafe extern "system" fn dxgk_ddi_control_interrupt3(
 
 unsafe extern "system" fn dxgk_ddi_set_power_state(
     miniport_device_context: Pvoid,
-    _hardware_uid: u32,
+    hardware_uid: u32,
     device_power_state: u32,
-    _action_type: u32,
+    action_type: u32,
 ) -> NtStatusRaw {
     klog::record(
         b"SetPwr",
-        u64::from(_hardware_uid),
+        u64::from(hardware_uid),
         u64::from(device_power_state),
-        u64::from(_action_type),
+        u64::from(action_type),
         0,
     );
     if miniport_device_context.is_null() {
         return NtStatus::INVALID_PARAMETER.raw();
     }
     let ctx = unsafe { &mut *miniport_device_context.cast::<WddmAdapterContext>() };
-    NtStatus::from_nv_status(ctx.wddm_state.set_power_state(device_power_state)).raw()
+    let status = NtStatus::from_nv_status(ctx.wddm_state.set_power_state(device_power_state)).raw();
+    // 621.47 141959a0b: D3 with a shutdown, restart or power-off action
+    // unloads GSP-RM. The DDI never fails because of it (1419592c0
+    // returns 0 whatever RM reports).
+    if status == 0
+        && nv_win_core::gpu::gsp_rpc::power_step(hardware_uid, device_power_state, action_type)
+            == nv_win_core::gpu::gsp_rpc::PowerStep::ShutdownUnload
+        && !crate::hw_exec::exp(crate::hw_exec::EXP_NO_SHUTDOWN_UNLOAD)
+    {
+        let stopped =
+            unsafe { stop_runtime_for(miniport_device_context.cast(), StopKind::Shutdown) };
+        klog::record(b"PwrShut", u64::from(stopped as u32), 0, 0, 0);
+    }
+    status
 }
 
 unsafe extern "system" fn dxgk_ddi_reset_device(_miniport_device_context: Pvoid) {}
@@ -6810,6 +6919,10 @@ unsafe extern "system" fn dxgk_ddi_submit_command(
     let ticket;
     {
         let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
+        // 140de23a0 suppresses the refusal; reserve no ticket for a failed context.
+        if ctx.wddm_state.context_failed(ch) {
+            return NtStatus::SUCCESS.raw();
+        }
         let head = ctx.d3d_q_head.load(Ordering::Acquire);
         let tail = ctx.d3d_q_tail.load(Ordering::Acquire);
         let defer = head != tail || owner.is_none() || wait_for_ring;
@@ -6831,6 +6944,7 @@ unsafe extern "system" fn dxgk_ddi_submit_command(
             slot.ticket = ticket;
             slot.kind = scheduler::SUBMIT;
             slot.legacy = true;
+            slot.submitter = ch;
             slot.sequence = seq;
             slot.lane = lane as u8;
             slot.indexed = false;
@@ -7216,7 +7330,7 @@ unsafe extern "system" fn dxgk_ddi_submit_command_virtual(
         // ends with STATUS_INVALID_PARAMETER, for which Windows puts the
         // device in error. Both the submitting context and the one the
         // private data redirects to are tested.
-        if ctx.wddm_state.context_failed(ch) || ctx.wddm_state.context_failed(submitter) {
+        if ctx.wddm_state.submission_failed(ch, submitter) {
             static REFUSED: AtomicU32 = AtomicU32::new(0);
             if REFUSED.fetch_add(1, Ordering::Relaxed) < 64 {
                 klog::record(
@@ -7289,6 +7403,7 @@ unsafe extern "system" fn dxgk_ddi_submit_command_virtual(
             let sequence = reserve_gp_sequence(&mut ctx.gp_sequences, lane).unwrap();
             slot.kind = scheduler::SUBMIT;
             slot.legacy = false;
+            slot.submitter = submitter;
             slot.ticket = source.queue(
                 &ctx.lanes[queue_index],
                 records,
@@ -7748,7 +7863,7 @@ unsafe fn service_deferred_submissions_ex(
                         break;
                     };
                     let hw = unsafe { &mut *ctx.hw_exec };
-                    let (withdrawn, paging_work, primary) = {
+                    let (withdrawn, paging_work, primary, failed) = {
                         let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
                         let Some(r) = ctx.tracking[i].record(item.ticket) else {
                             dec_queued(lane);
@@ -7764,18 +7879,21 @@ unsafe fn service_deferred_submissions_ex(
                                 && r.context == item.ch
                                 && r.fence == item.fence_id
                                 && r.sequence == item.sequence,
+                            ctx.wddm_state.submission_failed(item.ch, item.submitter),
                         )
                     };
                     let counts = &item.sub_counts[..item.sub_n as usize];
                     let inline = &item.pre_gp[..item.pre_n as usize];
                     let need_channel =
                         nv_win_core::wddm_state::needs_channel(item.gp_count, inline.len(), counts);
-                    let selected = if need_channel && !withdrawn {
+                    // A previous dispatch can mark a context after the DDI has returned.
+                    // Its channel must remain visible for fences already issued.
+                    let selected = if need_channel && !withdrawn && !failed {
                         hw.find_channel(item.ch)
                     } else {
                         None
                     };
-                    let done = if !need_channel {
+                    let done = if !need_channel && !failed {
                         issue_record(&ctx.state_lock, &mut ctx.tracking[i], item.ticket, 0)
                             .then_some(true)
                     } else if let Some(ch_idx) = selected {
@@ -7983,7 +8101,10 @@ unsafe fn service_deferred_submissions_ex(
                             None
                         } else {
                             let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
-                            ctx.wddm_state.fail_context(item.ch);
+                            // A failed submitter must not poison a healthy redirect target.
+                            if !failed {
+                                ctx.wddm_state.fail_context(item.ch);
+                            }
                             ctx.tracking[i]
                                 .fault(item.ticket, scheduler_ticks())
                                 .then_some(true)
@@ -9293,6 +9414,15 @@ unsafe extern "system" fn dxgk_ddi_notify_surprise_removal(
     _removal_type: u32,
 ) -> NtStatusRaw {
     if !miniport_device_context.is_null() {
+        // No request is sent to a GPU that is gone, and a wait in progress
+        // ends on its next pass instead of at its deadline. The session
+        // lock is not taken: the waiter holds it.
+        let session =
+            unsafe { (*miniport_device_context.cast::<WddmAdapterContext>()).gsp_session };
+        if !session.is_null() {
+            unsafe { GspRuntimeSession::mark_gone(session) };
+            klog::record(b"GspGone", u64::from(_removal_type), 0, 0, 0);
+        }
         clear_active_adapter_ctx(miniport_device_context.cast::<WddmAdapterContext>());
     }
     NtStatus::SUCCESS.raw()

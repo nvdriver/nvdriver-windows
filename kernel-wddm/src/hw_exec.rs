@@ -382,6 +382,11 @@ pub fn exp_mask() -> u32 {
     nv_win_core::wddm_state::effective_exp(EXP.load(Ordering::Relaxed))
 }
 
+/// `DxgkDdiSetPowerState` to D3 for a shutdown or restart only records the
+/// state, as before, and leaves GSP-RM running. Without the bit GSP-RM is
+/// unloaded there, as stock does. For a paired restart series.
+pub const EXP_NO_SHUTDOWN_UNLOAD: u32 = 0x100_0000;
+
 #[inline]
 pub fn exp(bit: u32) -> bool {
     exp_mask() & bit != 0

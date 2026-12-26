@@ -1,9 +1,7 @@
-//! Blackwell2 cards other than the RTX 5090 (`10de:2b85`) keep the replies
-//! they had before the probed PCI ID was carried in the identity. Every
-//! Blackwell2 identity uses the one GB202 spec row, so the RTX 5090 D
-//! (`10de:2b87`) and a GB203 card must answer the per-row controls exactly as
-//! the RTX 5090 does. CPU tests only; the expected values are the ones the
-//! handlers returned for every Blackwell2 identity before the change.
+//! Blackwell2 rows. The captured GB202 row belongs to chip `0x1b2`, whatever
+//! its PCI device ID: the RTX 5090 D (`10de:2b87`) answers the per-row
+//! controls exactly as the RTX 5090 does. A GB203 card is a different die
+//! with no capture and gets none of those values (issue #203). CPU tests only.
 use nv_win_abi::wddm::UMDRIVERPRIVATE_SIZE_621;
 use nv_win_abi::NvStatus;
 use nv_win_core::gpu::chip_arch::{ArchFamily, BootId};
@@ -39,7 +37,7 @@ fn rd64(b: &[u8], offset: usize) -> u64 {
 
 #[test]
 fn bar0_clocks_and_power_do_not_depend_on_the_pci_device_id() {
-    for (chip_id, device) in [(GB202, 0x2b85), (GB202, 0x2b87), (GB203, 0x2c02)] {
+    for (chip_id, device) in [(GB202, 0x2b85), (GB202, 0x2b87)] {
         let identity = Some(blackwell2(chip_id, device));
 
         // NV2080_CTRL_CMD_BUS_GET_PCI_BAR_INFO: BAR0 is 64 MiB.
@@ -77,6 +75,28 @@ fn bar0_clocks_and_power_do_not_depend_on_the_pci_device_id() {
             assert_eq!(rd32(&power, 0x08), 575_000, "{device:#x} {command:#x}");
             assert_eq!(rd32(&power, 0x0c), 0, "{device:#x} {command:#x}");
         }
+    }
+}
+
+#[test]
+fn gb203_does_not_answer_with_the_gb202_clocks_and_power() {
+    let identity = Some(blackwell2(GB203, 0x2c02));
+    // BAR0 is 64 MiB on both measured Blackwell2 dies; kept for the family.
+    let mut bars = [0u8; 200];
+    assert_eq!(
+        dispatch_rm_control(identity, 0x2080_1803, &mut bars),
+        NvStatus::OK
+    );
+    assert_eq!(rd32(&bars, 0x0c), 64);
+    assert_eq!(rd64(&bars, 0x28), 0, "BAR1 size is not the 5090's 32 GiB");
+    for command in [0x2080_1002, 0x2080_1005, 0x2080_2604, 0x2080_2612] {
+        let mut reply = [0u8; 16];
+        assert_eq!(
+            dispatch_rm_control(identity, command, &mut reply),
+            NvStatus::OK
+        );
+        assert_eq!(rd32(&reply, 0x04), 0, "{command:#x}");
+        assert_eq!(rd32(&reply, 0x08), 0, "{command:#x}");
     }
 }
 

@@ -4352,3 +4352,470 @@ fn private_slot_returns_after_a_completed_invalidate() {
     }
     assert_eq!(crate::host::pool_balance(), before);
 }
+
+// The fatal state, the unanswered count, the ECC acknowledgement and the
+// shutdown unload, on the same fake ring.
+fn fake_now() -> u64 {
+    unsafe { crate::nt::KeQueryUnbiasedInterruptTime() }
+}
+
+fn sent_rpc(f: &mut Fixture, slot: u32) -> RpcHeader {
+    let s = unsafe { &mut *f.session };
+    let start = s.queues.cmdq_entry(slot) as usize + MSG_ELEM_HDR_620_NO_ENC;
+    let mem = unsafe { s.shm_dma.as_mut().unwrap().as_bytes_mut() };
+    RpcHeader::decode(&mem[start..start + RPC_HEADER_BYTES]).unwrap()
+}
+
+#[test]
+fn a_fatal_event_ends_the_wait_and_refuses_every_later_request() {
+    for id in [event::PMU_HALTED, event::FORCED_DRIVER_SHUTDOWN] {
+        let mut f = Fixture::new();
+        f.inject_legacy_event(0, id, 0);
+        f.bar.write32(NV_PGSP_QUEUE_TAIL_0, 1);
+        let s = unsafe { &mut *f.session };
+        s.ready = true;
+        let start = fake_now();
+        // The request is sent, the event arrives instead of the reply,
+        // and the wait is over long before its 500 ms.
+        assert_eq!(
+            s.forward_rm_free_live(&mut f.bar, 11, 22, 33),
+            Err(NvStatus::RESET_REQUIRED)
+        );
+        assert!(fake_now() - start < 1_000_000, "{id:#x}");
+        assert!(s.health.fatal());
+        assert_eq!(s.health.unanswered(), 0);
+        let (seq, head) = (s.rpc_seq, f.bar.read32(NV_PGSP_QUEUE_HEAD_0));
+        assert_eq!((seq, head), (1, 1));
+        // Nothing further is sent by any of the four request paths.
+        let mut arg = [0u8; 16];
+        assert_eq!(
+            s.forward_rm_free_live(&mut f.bar, 11, 22, 33),
+            Err(NvStatus::RESET_REQUIRED)
+        );
+        assert_eq!(
+            s.forward_rm_control_obj_live(&mut f.bar, 11, 22, METHOD, &mut arg),
+            Err(NvStatus::RESET_REQUIRED)
+        );
+        assert_eq!(
+            s.send_live_rpc(&mut f.bar, func::NOP, &mut arg, 1000),
+            Err(NvStatus::RESET_REQUIRED)
+        );
+        assert_eq!(
+            s.forward_rm_alloc_live(&mut f.bar, 11, 22, 33, 0x80, &mut arg),
+            AllocReceipt::Absent(NvStatus::RESET_REQUIRED)
+        );
+        assert_eq!((s.rpc_seq, f.bar.read32(NV_PGSP_QUEUE_HEAD_0)), (seq, head));
+        // A stop does not talk to it either. While the processor has not
+        // halted it is the same fatal firmware, and stays refused.
+        unsafe { s.stop_live(&mut f.bar) };
+        assert_eq!((s.rpc_seq, f.bar.read32(NV_PGSP_QUEUE_HEAD_0)), (seq, head));
+        assert!(!s.ready && s.health.fatal());
+        // Once it has halted, the stop ends the fatal state for the next
+        // start.
+        s.ready = true;
+        f.bar.write32(NV_PGSP_RISCV_CPUCTL, RISCV_CPUCTL_HALTED);
+        unsafe { s.stop_live(&mut f.bar) };
+        assert_eq!((s.rpc_seq, f.bar.read32(NV_PGSP_QUEUE_HEAD_0)), (seq, head));
+        assert!(!s.ready && !s.health.fatal());
+    }
+}
+
+#[test]
+fn the_third_unanswered_request_in_a_row_gives_gsp_rm_up() {
+    let mut f = Fixture::new();
+    let s = unsafe { &mut *f.session };
+    s.ready = true;
+    for n in 1..=2 {
+        assert_eq!(
+            s.forward_rm_free_live(&mut f.bar, 11, 22, 33),
+            Err(NvStatus::TIMEOUT)
+        );
+        assert_eq!((s.health.unanswered(), s.health.fatal()), (n, false));
+    }
+    // An answer starts the run again.
+    let mut reply = RpcHeader::request(func::FREE, 16, s.rpc_seq, 0);
+    reply.rpc_result = 0;
+    pack_message_620(f.page(0), NVDM_TYPE_RM_RPC, &reply, &[0; 16], false, None).unwrap();
+    f.bar.write32(NV_PGSP_QUEUE_TAIL_0, 1);
+    let s = unsafe { &mut *f.session };
+    assert_eq!(
+        s.forward_rm_free_live(&mut f.bar, 11, 22, 33),
+        Ok(NvStatus::OK)
+    );
+    assert_eq!(s.health.unanswered(), 0);
+    let mut arg = [0u8; 16];
+    assert_eq!(
+        s.forward_rm_control_obj_live(&mut f.bar, 11, 22, METHOD, &mut arg),
+        Err(NvStatus::TIMEOUT)
+    );
+    assert_eq!(
+        s.forward_rm_alloc_live(&mut f.bar, 11, 22, 33, 0x80, &mut arg),
+        AllocReceipt::Unresolved(NvStatus::TIMEOUT)
+    );
+    assert!(!s.health.fatal());
+    assert_eq!(
+        s.send_live_rpc(&mut f.bar, func::NOP, &mut arg, 1000),
+        Err(NvStatus::TIMEOUT)
+    );
+    assert!(s.health.fatal());
+    let seq = s.rpc_seq;
+    assert_eq!(
+        s.forward_rm_free_live(&mut f.bar, 11, 22, 33),
+        Err(NvStatus::RESET_REQUIRED)
+    );
+    assert_eq!(s.rpc_seq, seq);
+}
+
+#[test]
+fn an_ecc_fast_path_event_is_acknowledged_once_without_a_wait() {
+    let mut f = Fixture::new();
+    f.inject_legacy_event(0, event::ECC_POSSIBLE_ERR_FAST_PATH, 0);
+    f.bar.write32(NV_PGSP_QUEUE_TAIL_0, 1);
+    let start = fake_now();
+    assert!(matches!(
+        f.receive(),
+        Ok(Some(Msg620::Rpc(h, 0))) if h.function == event::ECC_POSSIBLE_ERR_FAST_PATH
+    ));
+    assert!(fake_now() - start < 10_000);
+    let ack = sent_rpc(&mut f, 0);
+    assert_eq!(
+        (ack.function, ack.length as usize, ack.sequence),
+        (func::ECC_NOTIFIER_WRITE_ACK, RPC_HEADER_BYTES, 0)
+    );
+    let s = unsafe { &mut *f.session };
+    assert_eq!((s.rpc_seq, f.bar.read32(NV_PGSP_QUEUE_HEAD_0)), (1, 1));
+    assert!(!s.health.fatal());
+    // No second acknowledgement without a second event.
+    assert!(matches!(f.receive(), Ok(None)));
+    let s = unsafe { &mut *f.session };
+    assert_eq!((s.rpc_seq, f.bar.read32(NV_PGSP_QUEUE_HEAD_0)), (1, 1));
+}
+
+#[test]
+fn no_ecc_acknowledgement_goes_to_a_fatal_firmware_or_a_gone_gpu() {
+    // The ECC event is queued behind the event that makes GSP-RM fatal.
+    let mut f = Fixture::new();
+    f.inject_legacy_event(0, event::PMU_HALTED, 0);
+    f.inject_legacy_event(1, event::ECC_POSSIBLE_ERR_FAST_PATH, 0);
+    f.bar.write32(NV_PGSP_QUEUE_TAIL_0, 2);
+    assert!(matches!(f.receive(), Ok(Some(Msg620::Rpc(h, _))) if h.function == event::PMU_HALTED));
+    assert!(matches!(
+        f.receive(),
+        Ok(Some(Msg620::Rpc(h, 0))) if h.function == event::ECC_POSSIBLE_ERR_FAST_PATH
+    ));
+    let s = unsafe { &mut *f.session };
+    assert!(s.health.fatal());
+    assert_eq!((s.rpc_seq, f.bar.read32(NV_PGSP_QUEUE_HEAD_0)), (0, 0));
+    assert_eq!(s.ecc_acks_owed, 0, "dropped, not kept for later");
+
+    // The same for a GPU that is gone.
+    let mut f = Fixture::new();
+    f.inject_legacy_event(0, event::ECC_POSSIBLE_ERR_FAST_PATH, 0);
+    f.bar.write32(NV_PGSP_QUEUE_TAIL_0, 1);
+    unsafe { GspRuntimeSession::mark_gone(f.session) };
+    assert!(matches!(f.receive(), Ok(Some(Msg620::Rpc(..)))));
+    let s = unsafe { &mut *f.session };
+    assert_eq!((s.rpc_seq, f.bar.read32(NV_PGSP_QUEUE_HEAD_0)), (0, 0));
+    assert_eq!(s.ecc_acks_owed, 0);
+}
+
+#[test]
+fn an_ecc_acknowledgement_never_waits_for_a_ring_slot() {
+    let mut f = Fixture::new();
+    // Fill the command ring: the firmware in this fixture reads nothing.
+    // The acknowledgement path itself is the nonblocking sender.
+    let s = unsafe { &mut *f.session };
+    s.ecc_acks_owed = u8::MAX;
+    let start = fake_now();
+    s.flush_ecc_acks(&mut f.bar);
+    assert!(
+        fake_now() - start < 100_000,
+        "filling the ring must not wait"
+    );
+    let owed = s.ecc_acks_owed;
+    assert!(owed > 0 && owed < u8::MAX, "the ring did not fill: {owed}");
+    let sent = u32::from(u8::MAX - owed);
+    assert_eq!(
+        s.rpc_seq, sent,
+        "a sequence number only for what was published"
+    );
+    let head = f.bar.read32(NV_PGSP_QUEUE_HEAD_0);
+
+    // An ECC event with the ring full: the zero-time receive returns the
+    // event at once, the acknowledgement stays owed and nothing is spent.
+    s.ecc_acks_owed = 0;
+    f.inject_legacy_event(0, event::ECC_POSSIBLE_ERR_FAST_PATH, 0);
+    f.bar.write32(NV_PGSP_QUEUE_TAIL_0, 1);
+    let start = fake_now();
+    assert!(matches!(
+        f.receive(),
+        Ok(Some(Msg620::Rpc(h, 0))) if h.function == event::ECC_POSSIBLE_ERR_FAST_PATH
+    ));
+    assert!(
+        fake_now() - start < 10_000,
+        "a full ring must not stall the receive"
+    );
+    let s = unsafe { &mut *f.session };
+    assert_eq!(s.ecc_acks_owed, 1);
+    assert_eq!(
+        (s.rpc_seq, f.bar.read32(NV_PGSP_QUEUE_HEAD_0)),
+        (sent, head)
+    );
+    // The next receive tries again, still without waiting, and still owes
+    // exactly one.
+    let start = fake_now();
+    assert!(matches!(f.receive(), Ok(None)));
+    assert!(fake_now() - start < 10_000);
+    let s = unsafe { &mut *f.session };
+    assert_eq!((s.ecc_acks_owed, s.rpc_seq), (1, sent));
+    // Once GSP-RM is fatal the debt is dropped instead of sent.
+    s.health.set_fatal();
+    let _ = f.receive();
+    let s = unsafe { &mut *f.session };
+    assert_eq!((s.ecc_acks_owed, s.rpc_seq), (0, sent));
+}
+
+#[test]
+fn a_gpu_that_is_gone_gets_no_request() {
+    let mut f = Fixture::new();
+    let s = unsafe { &mut *f.session };
+    s.ready = true;
+    unsafe { GspRuntimeSession::mark_gone(s) };
+    let mut arg = [0u8; 16];
+    assert_eq!(
+        s.forward_rm_free_live(&mut f.bar, 11, 22, 33),
+        Err(NvStatus::GPU_IS_LOST)
+    );
+    assert_eq!(
+        s.forward_rm_control_obj_live(&mut f.bar, 11, 22, METHOD, &mut arg),
+        Err(NvStatus::GPU_IS_LOST)
+    );
+    assert_eq!((s.rpc_seq, f.bar.read32(NV_PGSP_QUEUE_HEAD_0)), (0, 0));
+    unsafe { s.shutdown_unload(&mut f.bar) };
+    assert_eq!((s.rpc_seq, f.bar.read32(NV_PGSP_QUEUE_HEAD_0)), (0, 0));
+    assert!(!s.ready);
+}
+
+fn sent_unload(f: &mut Fixture, slot: u32) -> (u32, u64) {
+    let s = unsafe { &mut *f.session };
+    let start = s.queues.cmdq_entry(slot) as usize;
+    let mem = unsafe { s.shm_dma.as_mut().unwrap().as_bytes_mut() };
+    let (kind, body) = unpack_raw_620(&mem[start..start + MSG_PAGE_BYTES], false).unwrap();
+    assert_eq!(kind, NVDM_TYPE_GMCAPI);
+    let header = GmcApiHeader::decode(body).unwrap();
+    assert_eq!(header.size, 8);
+    let flags = u64::from_le_bytes(
+        body[GMCAPI_HEADER_BYTES..GMCAPI_HEADER_BYTES + 8]
+            .try_into()
+            .unwrap(),
+    );
+    (header.command_id(), flags)
+}
+
+#[test]
+fn shutdown_unload_sends_flags_8_and_waits_only_for_the_processor() {
+    // The processor reports suspended (mailbox 0 bit 31) or halted.
+    for (register, value) in [
+        (NV_PGSP_FALCON_MAILBOX0, 1u32 << 31),
+        (NV_PGSP_RISCV_CPUCTL, RISCV_CPUCTL_HALTED),
+    ] {
+        let mut f = Fixture::new();
+        let s = unsafe { &mut *f.session };
+        s.ready = true;
+        s.fsp_sent = true;
+        // The register changes only after the request: a bit that was
+        // set before it proves nothing about this unload.
+        let start = fake_now();
+        crate::host::script_register_after_send(register, value);
+        unsafe { s.shutdown_unload(&mut f.bar) };
+        assert!(fake_now() - start < 1_000_000);
+        assert_eq!(
+            sent_unload(&mut f, 0),
+            (gmcapi_cmd::GSP_UNLOAD, gmcapi_cmd::UNLOAD_SHUTDOWN)
+        );
+        let s = unsafe { &mut *f.session };
+        assert!(!s.ready && s.fsp_sent && s.shm_dma.is_some());
+        assert_eq!((s.rpc_seq, f.bar.read32(NV_PGSP_QUEUE_HEAD_0)), (1, 1));
+        // A later D0 or a second D3 sends nothing.
+        unsafe { s.shutdown_unload(&mut f.bar) };
+        assert_eq!(
+            s.forward_rm_free_live(&mut f.bar, 11, 22, 33),
+            Err(NvStatus::NOT_SUPPORTED)
+        );
+        assert_eq!((s.rpc_seq, f.bar.read32(NV_PGSP_QUEUE_HEAD_0)), (1, 1));
+    }
+}
+
+#[test]
+fn shutdown_unload_gives_up_after_its_bound_and_keeps_the_dma() {
+    let mut f = Fixture::new();
+    let s = unsafe { &mut *f.session };
+    s.ready = true;
+    s.fsp_sent = true;
+    let start = fake_now();
+    unsafe { s.shutdown_unload(&mut f.bar) };
+    let waited = (fake_now() - start) / 10;
+    assert!((3_000_000..3_200_000).contains(&waited), "{waited}");
+    assert!(!s.ready && s.shm_dma.is_some());
+    assert_eq!(sent_unload(&mut f, 0).1, 8);
+}
+
+// RECOVERY_ACTION and GSP_LOCKDOWN_NOTICE are kept by whichever receive
+// consumed them, and a restart of GSP-RM begins with none.
+#[test]
+fn recovery_and_lockdown_events_are_kept_until_the_next_start() {
+    let mut f = Fixture::new();
+    // The payload starts with the dwords 4 and 3: type 4 (bus reset)
+    // with a true flag, and a non-zero lockdown byte.
+    f.inject_legacy_event(0, event::RECOVERY_ACTION, 0);
+    f.inject_legacy_event(1, event::GSP_LOCKDOWN_NOTICE, 0);
+    f.inject_legacy_event(2, event::TRIGGER_BUGCHECK, 0);
+    f.bar.write32(NV_PGSP_QUEUE_TAIL_0, 3);
+    for id in [
+        event::RECOVERY_ACTION,
+        event::GSP_LOCKDOWN_NOTICE,
+        event::TRIGGER_BUGCHECK,
+    ] {
+        assert!(matches!(f.receive(), Ok(Some(Msg620::Rpc(h, _))) if h.function == id));
+    }
+    let s = unsafe { &mut *f.session };
+    assert!(s.recovery.bus_reset && s.lockdown);
+    assert_eq!(s.recovery.action(), 6);
+    // Neither is a fatal state: requests are still sent.
+    assert!(!s.health.fatal());
+    s.ready = true;
+    f.bar.write32(NV_PGSP_RISCV_CPUCTL, RISCV_CPUCTL_HALTED);
+    unsafe { s.stop_live(&mut f.bar) };
+    assert_eq!(s.recovery.action(), 0);
+    assert!(!s.lockdown);
+}
+
+impl Fixture {
+    fn inject_error_log(&mut self, slot: u32, text: &[u8]) {
+        let mut payload = std::vec![0u8; 272];
+        payload[0..4].copy_from_slice(&79u32.to_le_bytes());
+        payload[16..16 + text.len()].copy_from_slice(text);
+        let rpc = RpcHeader::request(event::OS_ERROR_LOG, payload.len() as u32, 38, 0);
+        pack_message_620(
+            self.page(slot),
+            NVDM_TYPE_RM_RPC,
+            &rpc,
+            &payload,
+            false,
+            None,
+        )
+        .unwrap();
+    }
+}
+
+fn klog_count(needle: &[u8]) -> usize {
+    let mut out = std::vec![0u8; 1 << 20];
+    let n = crate::klog::read_into(&mut out);
+    out[..n]
+        .windows(needle.len())
+        .filter(|w| *w == needle)
+        .count()
+}
+
+// The Xid text of an OS_ERROR_LOG is recorded by the receive that
+// consumed it: a reply wait (where it used to be lost) or the drain.
+#[test]
+fn error_log_text_is_recorded_once_from_a_reply_wait_and_from_the_drain() {
+    let mut f = Fixture::new();
+    f.inject_error_log(0, b"xid-in-reply-wait-7741");
+    // The wait ends on the fatal event behind it, with no reply.
+    f.inject_legacy_event(1, event::PMU_HALTED, 0);
+    f.bar.write32(NV_PGSP_QUEUE_TAIL_0, 2);
+    let s = unsafe { &mut *f.session };
+    s.ready = true;
+    assert_eq!(
+        s.forward_rm_free_live(&mut f.bar, 11, 22, 33),
+        Err(NvStatus::RESET_REQUIRED)
+    );
+    assert_eq!(klog_count(b"GspErr xid-in-reply-wait-7741"), 1);
+
+    let mut f = Fixture::new();
+    f.inject_error_log(0, b"xid-in-drain-7742");
+    f.bar.write32(NV_PGSP_QUEUE_TAIL_0, 1);
+    let s = unsafe { &mut *f.session };
+    s.ready = true;
+    s.drain_events_to_klog(&mut f.bar);
+    assert_eq!(klog_count(b"GspErr xid-in-drain-7742"), 1);
+}
+
+fn klog_text() -> std::string::String {
+    let mut out = std::vec![0u8; 1 << 20];
+    let n = crate::klog::read_into(&mut out);
+    std::string::String::from_utf8_lossy(&out[..n]).into_owned()
+}
+
+/// Issue 277: the fault notice is recorded with its payload and the fault
+/// registers, the message is delivered as before, and nothing is written to
+/// a fault register.
+///
+/// The log is one ring shared by every test of this binary, so records of
+/// other tests can push these four out between the receive and the read.
+/// The round is repeated until one read holds all four.
+#[test]
+fn the_fault_notice_is_recorded_and_changes_nothing() {
+    use nv_win_core::gpu::fault_notice::{Registers, GMC_MMU_FAULT_QUEUED};
+    let r = Registers::vf_window();
+    let seeds = [
+        (r.get, 0x7711_0001u32),
+        (r.put, 0x7711_0002),
+        (r.status, 0x7711_0003),
+        (r.info, 0x7711_0004),
+        (r.addr_lo, 0x7711_0005),
+        (r.addr_hi, 0x7711_0006),
+        (r.inst_lo, 0x7711_0007),
+        (r.inst_hi, 0x7711_0008),
+    ];
+    let mut payload = [0u8; 28];
+    for (i, word) in payload.chunks_exact_mut(4).enumerate() {
+        word.copy_from_slice(&(0x6600_0000u32 + i as u32).to_le_bytes());
+    }
+    let expected = [
+        "GspMmuQ a=0x0000001c b=0x66000000 c=0x66000001 d=0x66000002",
+        "GspMmuQ2 a=0x66000003 b=0x66000004 c=0x66000005 d=0x66000006",
+        "GspMmuR a=0x77110001 b=0x77110002 c=0x77110003 d=0x77110004",
+        "GspMmuA a=0x77110005 b=0x77110006 c=0x77110007 d=0x77110008",
+    ];
+    let mut seen = false;
+    for _ in 0..200 {
+        let mut f = Fixture::with_bar(0x00c0_0000);
+        for (reg, value) in seeds {
+            f.bar.write32(reg, value);
+        }
+        let hdr = GmcApiHeader::request(GMC_MMU_FAULT_QUEUED, payload.len() as u32, 0, 0);
+        pack_gmcapi_620(f.page(0), &hdr, &payload).unwrap();
+        f.bar.write32(NV_PGSP_QUEUE_TAIL_0, 1);
+        match f.receive() {
+            Ok(Some(Msg620::GmcApi(h, plen))) => {
+                assert_eq!(h.command_id(), GMC_MMU_FAULT_QUEUED);
+                assert_eq!(plen, payload.len());
+            }
+            _ => panic!("the notice was not delivered"),
+        }
+        let log = klog_text();
+        for (reg, value) in seeds {
+            assert_eq!(f.bar.read32(reg), value);
+        }
+        if expected.iter().all(|line| log.contains(line)) {
+            seen = true;
+            break;
+        }
+        std::thread::yield_now();
+    }
+    assert!(seen, "the four fault records never appeared together");
+}
+
+/// Any other GMCAPI event leaves no fault record.
+#[test]
+fn another_gmc_event_leaves_no_fault_record() {
+    let mut f = Fixture::new();
+    let hdr = GmcApiHeader::request(0x0004_0002, 4, 0, 0);
+    pack_gmcapi_620(f.page(0), &hdr, &0x5a5a_1234u32.to_le_bytes()).unwrap();
+    f.bar.write32(NV_PGSP_QUEUE_TAIL_0, 1);
+    assert!(matches!(f.receive(), Ok(Some(Msg620::GmcApi(_, 4)))));
+    assert!(!klog_text().contains("b=0x5a5a1234"));
+}

@@ -1642,6 +1642,14 @@ pub struct WddmContextEntry {
 }
 
 impl WddmContextEntry {
+    fn release(&mut self, system_context: &mut u32, failed_contexts: &mut u32) {
+        if self.system {
+            *system_context = 0;
+        }
+        *failed_contexts -= u32::from(self.failed);
+        *self = Self::empty();
+    }
+
     const fn empty() -> Self {
         Self {
             policy: context::Policy {
@@ -2026,6 +2034,8 @@ pub struct WddmState {
     pub watchdog: RcWatchdog,
     pub sync_timeline: SyncTimeline,
     devices: [WddmDeviceEntry; MAX_WDDM_DEVICES],
+    // Under the adapter state lock, avoid searching the whole table on every healthy submit.
+    failed_contexts: u32,
     contexts: [WddmContextEntry; MAX_WDDM_CONTEXTS],
     processes: [VaSpace; MAX_WDDM_PROCESSES],
     hw_queues: [WddmHwQueueEntry; MAX_WDDM_HW_QUEUES],
@@ -2062,6 +2072,7 @@ impl WddmState {
             watchdog: RcWatchdog::new(),
             sync_timeline: SyncTimeline::new(),
             devices: [WddmDeviceEntry::empty(); MAX_WDDM_DEVICES],
+            failed_contexts: 0,
             contexts: [WddmContextEntry::empty(); MAX_WDDM_CONTEXTS],
             processes: [VaSpace::empty(); MAX_WDDM_PROCESSES],
             hw_queues: [WddmHwQueueEntry::empty(); MAX_WDDM_HW_QUEUES],
@@ -2145,10 +2156,7 @@ impl WddmState {
         }
         for c in &mut self.contexts {
             if c.in_use && c.device_handle == device_handle {
-                if c.system {
-                    self.system_context = 0;
-                }
-                *c = WddmContextEntry::empty();
+                c.release(&mut self.system_context, &mut self.failed_contexts);
             }
         }
         NvStatus::OK
@@ -2516,7 +2524,10 @@ impl WddmState {
             c.root_pa = 0;
             c.directory = None;
             c.private_pde = 0;
-            c.failed = true;
+            if !c.failed {
+                self.failed_contexts += 1;
+                c.failed = true;
+            }
         }
     }
 
@@ -2524,19 +2535,22 @@ impl WddmState {
     /// (140e6239a, and 140e656c3 for a hardware queue): a set bit ends the
     /// call with `STATUS_INVALID_PARAMETER` (140e6210a).
     pub fn context_failed(&self, context: u32) -> bool {
-        self.contexts
-            .iter()
-            .any(|c| c.in_use && c.handle == context && c.failed)
+        self.failed_contexts != 0
+            && self
+                .contexts
+                .iter()
+                .any(|c| c.in_use && c.handle == context && c.failed)
+    }
+
+    pub fn submission_failed(&self, target: u32, submitter: u32) -> bool {
+        self.context_failed(target) || (submitter != target && self.context_failed(submitter))
     }
 
     #[inline(never)]
     pub fn destroy_context(&mut self, context_handle: u32) -> NvStatus {
         for c in &mut self.contexts {
             if c.in_use && c.handle == context_handle {
-                if c.system {
-                    self.system_context = 0;
-                }
-                *c = WddmContextEntry::empty();
+                c.release(&mut self.system_context, &mut self.failed_contexts);
                 return NvStatus::OK;
             }
         }
@@ -3636,6 +3650,32 @@ mod tests {
         assert_eq!(scheduler_node(0, 1), None);
         assert_eq!(scheduler_node(SCHEDULER_NODES, 0), None);
         assert_eq!(scheduler_node(u32::MAX, 0), None);
+    }
+
+    #[test]
+    fn failed_contexts_follow_both_teardown_paths() {
+        let mut st = WddmState::new();
+        let a = st.create_device(0).unwrap();
+        let b = st.create_device(0).unwrap();
+        let x = st.create_context(a, 0, 1).unwrap();
+        let y = st.create_context(a, 0, 1).unwrap();
+        let z = st.create_context(b, 0, 1).unwrap();
+        st.fail_context(x);
+        st.fail_context(x);
+        st.fail_context(z);
+        st.fail_context(0);
+        assert_eq!(st.failed_contexts, 2);
+        assert!(st.context_failed(x));
+        assert!(!st.context_failed(y));
+        assert_eq!(st.destroy_device(a), NvStatus::OK);
+        assert_eq!(st.failed_contexts, 1);
+        assert!(!st.context_failed(x));
+        assert!(st.context_failed(z));
+        let reused = st.create_context(b, 0, 1).unwrap();
+        assert!(!st.context_failed(reused));
+        assert_eq!(st.destroy_context(z), NvStatus::OK);
+        assert_eq!(st.failed_contexts, 0);
+        assert!(!st.context_failed(z));
     }
 
     #[test]
