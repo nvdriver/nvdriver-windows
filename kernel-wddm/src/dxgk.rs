@@ -6267,12 +6267,11 @@ impl hwq::run::Channels for QueueChannels<'_> {
         {
             return Sent::Busy;
         }
-        let node = self.hw.channels[i].node_ordinal;
         crate::hw_exec::flush_for_submit_gb202(self.bar0);
         // The result only says whether the work finished at once.
         unsafe {
             self.hw
-                .submit_async_ex(self.bar0, i, entries, fence, node, 0, None)
+                .submit_async_ex(self.bar0, i, entries, fence, 0, 0, None)
         };
         Sent::Yes
     }
