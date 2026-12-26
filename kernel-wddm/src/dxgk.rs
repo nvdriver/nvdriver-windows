@@ -6155,6 +6155,8 @@ unsafe fn bind_hw_queue(ctx: &mut WddmAdapterContext, handle: u32, context: u32,
     let Some(ch) = (unsafe { hw.ensure_channel_live(gsp, &mut ctx.bar0_map, key, node, va, 0) })
     else {
         klog::record(b"HwQBind", u64::from(handle), u64::from(node), 0, 0);
+        // A setup that stopped half way still owns a slot and memory.
+        unsafe { drop_queue_channel(ctx, key) };
         return;
     };
     hw.channels[ch].owner_pid = pid;
@@ -6169,6 +6171,23 @@ unsafe fn bind_hw_queue(ctx: &mut WddmAdapterContext, handle: u32, context: u32,
         1,
         u64::from(status.0),
     );
+    if status != nv_win_abi::NvStatus::OK {
+        unsafe { drop_queue_channel(ctx, key) };
+    }
+}
+
+/// Releases whatever channel `key` has, bound to a queue or not.
+///
+/// # Safety
+/// As [`bind_hw_queue`].
+unsafe fn drop_queue_channel(ctx: &mut WddmAdapterContext, key: u32) {
+    let retained = {
+        let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
+        retained_directories(&ctx.paging_batches, &ctx.tracking)
+    };
+    let hw = unsafe { &mut *ctx.hw_exec };
+    let gsp = unsafe { ctx.gsp_session.as_mut() };
+    unsafe { hw.destroy_channel(gsp, &mut ctx.bar0_map, retained, key) };
 }
 
 /// Binds every unbound queue of `context`.
@@ -6246,6 +6265,8 @@ unsafe fn release_queue_channels(ctx: &mut WddmAdapterContext, keys: &[u32]) {
 struct QueueChannels<'a> {
     hw: &'a mut crate::hw_exec::HwExecManager,
     bar0: &'a mut MappedBar0,
+    /// The overclock watchdog asked that no more client work be started.
+    stopped: bool,
 }
 
 impl hwq::run::Channels for QueueChannels<'_> {
@@ -6262,6 +6283,9 @@ impl hwq::run::Channels for QueueChannels<'_> {
         let Some(i) = self.hw.find_channel(key) else {
             return Sent::Gone;
         };
+        if self.stopped {
+            return Sent::Busy;
+        }
         if unsafe { self.hw.legacy_readiness(i, fence, entries) }
             != crate::hw_exec::Readiness::Ready
         {
@@ -6341,6 +6365,7 @@ fn drain_hw_queues(ctx: &mut WddmAdapterContext) -> bool {
     let mut channels = QueueChannels {
         hw: unsafe { &mut *ctx.hw_exec },
         bar0: &mut ctx.bar0_map,
+        stopped: ctx.oc.blocked(),
     };
     ctx.hwq_run.drain(&mut ctx.wddm_state.hwq, &mut channels) != 0
 }
