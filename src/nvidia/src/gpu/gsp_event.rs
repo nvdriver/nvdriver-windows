@@ -9,6 +9,140 @@
 
 use super::gsp_rpc::event;
 
+/// One member of a C structure (`offset`/`size` in bytes; `count` 0 for a flexible array).
+pub struct Field {
+    pub name: &'static str,
+    pub offset: u32,
+    pub size: u32,
+    pub count: u32,
+}
+
+/// A C structure of the release (`sizeof` is `bytes`).
+pub struct Struct {
+    pub name: &'static str,
+    pub bytes: u32,
+    pub fields: &'static [Field],
+}
+
+/// One `case` of `_kgspProcessRpcEvent`: the event, the handler it calls and the structure the
+/// handler reads (`""`: none; `handler` `""`: listed without a handler, e.g. `GSP_INIT_DONE`).
+pub struct Dispatch {
+    pub event: u32,
+    pub name: &'static str,
+    pub handler: &'static str,
+    pub structure: &'static str,
+}
+
+/// The GSP-RM RPC interface of one release (`tools/gsp_rpc_profile.py`).
+pub struct RpcAbi {
+    pub release: &'static str,
+    pub num_functions: u32,
+    pub num_events: u32,
+    /// `NV_VGPU_MSG_FUNCTION_*` (name without the prefix, number).
+    pub functions: &'static [(&'static str, u32)],
+    /// `NV_VGPU_MSG_EVENT_*`.
+    pub events: &'static [(&'static str, u32)],
+    pub dispatch: &'static [Dispatch],
+    /// The events `_kgspProcessRpcEvent` processes while polling at boot without the API lock.
+    pub bootup_unlocked: &'static [u32],
+    /// `OS_BUG_CHECK_BUGCODE_STR`: the text `osBugCheck` panics with, by bug code (`TRIGGER_BUGCHECK`).
+    pub bugcodes: &'static [&'static str],
+    /// `GPU_RECOVERY_EVENT_TYPE` (name without the prefix, value): numbered per release.
+    pub recovery_types: &'static [(&'static str, u32)],
+    /// What `kgspInitRm` sends once GSP-RM answers.
+    pub boot: Boot,
+    pub layouts: &'static [Struct],
+}
+
+/// What `kgspInitRm` sends once GSP-RM answers, with its default values (`tools/gsp_rpc_profile.py`).
+pub struct Boot {
+    /// `NV_RM_RPC_SET_GUEST_SYSTEM_INFO` before `GET_GSP_STATIC_INFO`.
+    pub guest_system_info: bool,
+    /// `VGX_MAJOR_VERSION_NUMBER`, `VGX_MINOR_VERSION_NUMBER` (`vgpu_version.h`).
+    pub vgx_version: (u32, u32),
+    /// `INIT_GSP_TRACE_CRASH_BUFFER`: records per RATS buffer; 0 when the release does not send it.
+    pub trace_records: u32,
+    /// `sizeof` one RATS record.
+    pub trace_record_bytes: u32,
+}
+
+/// `a == b` for names, through [`crate::le::idx::eq`] (avoids `memcmp` libcalls in kernel builds).
+pub fn name_eq(a: &str, b: &str) -> bool {
+    crate::le::idx::eq(a.as_bytes(), b.as_bytes())
+}
+
+/// `name` is `prefix` followed by `_v` and more ([`RpcAbi::request`]).
+fn versioned_of(name: &str, prefix: &str) -> bool {
+    let b = name.as_bytes();
+    let p = prefix.as_bytes();
+    let Some(end) = p.len().checked_add(2) else {
+        return false;
+    };
+    b.len() > end
+        && crate::le::idx::eq(&b[..p.len()], p)
+        && crate::le::idx::eq(&b[p.len()..end], b"_v")
+}
+
+impl Struct {
+    pub fn field(&self, name: &str) -> Option<&'static Field> {
+        self.fields.iter().find(|f| name_eq(f.name, name))
+    }
+}
+
+impl RpcAbi {
+    pub fn function(&self, name: &str) -> Option<u32> {
+        self.functions
+            .iter()
+            .find(|f| name_eq(f.0, name))
+            .map(|f| f.1)
+    }
+
+    pub fn event(&self, name: &str) -> Option<u32> {
+        self.events.iter().find(|e| name_eq(e.0, name)).map(|e| e.1)
+    }
+
+    /// The event's name (`NV_VGPU_MSG_EVENT_<name>`) in this release.
+    pub fn event_name(&self, id: u32) -> Option<&'static str> {
+        self.events.iter().find(|e| e.1 == id).map(|e| e.0)
+    }
+
+    /// The `_kgspProcessRpcEvent` case of event `id`.
+    pub fn dispatched(&self, id: u32) -> Option<&'static Dispatch> {
+        self.dispatch.iter().find(|d| d.event == id)
+    }
+
+    pub fn layout(&self, name: &str) -> Option<&'static Struct> {
+        self.layouts.iter().find(|s| name_eq(s.name, name))
+    }
+
+    /// The request structure `rpc_<prefix>_v*` of this release.
+    pub fn request(&self, prefix: &str) -> Option<&'static Struct> {
+        self.layouts.iter().find(|s| versioned_of(s.name, prefix))
+    }
+
+    /// The `GPU_RECOVERY_EVENT_TYPE` member `value` names in this release.
+    pub fn recovery_type(&self, value: u32) -> Option<&'static str> {
+        self.recovery_types
+            .iter()
+            .find(|r| r.1 == value)
+            .map(|r| r.0)
+    }
+
+    /// `osBugCheck`: a code past the table is `OS_BUG_CHECK_BUGCODE_UNKNOWN` (0).
+    pub fn bugcode(&self, code: u32) -> &'static str {
+        let i = if (code as usize) < self.bugcodes.len() {
+            code as usize
+        } else {
+            0
+        };
+        self.bugcodes.get(i).copied().unwrap_or("Unknown Error")
+    }
+
+    pub fn is_bootup_unlocked(&self, id: u32) -> bool {
+        self.bootup_unlocked.contains(&id)
+    }
+}
+
 /// Names of the events, from the 621.47 name table (141211fb0, indexed
 /// by `function - F16h`). `None` for an id the table does not hold.
 pub const fn name_620(function: u32) -> Option<&'static str> {

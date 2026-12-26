@@ -6,6 +6,8 @@ pub mod bar0_poll;
 pub mod bringup;
 pub mod bus_stage;
 pub mod chip_arch;
+pub mod class_db_580;
+pub mod class_list_gmc;
 pub mod clock;
 pub mod clock_gating;
 pub mod clock_gating_feature_tables;
