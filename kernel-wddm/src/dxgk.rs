@@ -3408,14 +3408,16 @@ unsafe extern "system" fn dxgk_ddi_set_vid_pn_source_address(
     if miniport_device_context.is_null() || args.is_null() {
         return NtStatus::INVALID_PARAMETER.raw();
     }
-    let ctx = unsafe { &mut *miniport_device_context.cast::<WddmAdapterContext>() };
+    let ctx = miniport_device_context.cast::<WddmAdapterContext>();
     let arg = unsafe { &*args };
-    NtStatus::from_nv_status(ctx.display.flip_primary(
+    let mut bar0 = unsafe { MappedBar0::registers(&raw const (*ctx).bar0_map) };
+    let display = unsafe { &mut *(&raw mut (*ctx).display) };
+    NtStatus::from_nv_status(display.flip_primary(
         arg.vid_pn_source_id,
         arg.primary_segment,
         arg.primary_address,
         1,
-        Some(&mut ctx.bar0_map),
+        Some(&mut bar0),
     ))
     .raw()
 }
@@ -3427,14 +3429,16 @@ unsafe extern "system" fn dxgk_ddi_set_vid_pn_source_address_mpo3(
     if miniport_device_context.is_null() || args.is_null() {
         return NtStatus::INVALID_PARAMETER.raw();
     }
-    let ctx = unsafe { &mut *miniport_device_context.cast::<WddmAdapterContext>() };
+    let ctx = miniport_device_context.cast::<WddmAdapterContext>();
     let arg = unsafe { &*args };
-    NtStatus::from_nv_status(ctx.display.flip_primary(
+    let mut bar0 = unsafe { MappedBar0::registers(&raw const (*ctx).bar0_map) };
+    let display = unsafe { &mut *(&raw mut (*ctx).display) };
+    NtStatus::from_nv_status(display.flip_primary(
         arg.vid_pn_source_id,
         2,
         0,
         arg.plane_count,
-        Some(&mut ctx.bar0_map),
+        Some(&mut bar0),
     ))
     .raw()
 }
@@ -3446,14 +3450,11 @@ unsafe extern "system" fn dxgk_ddi_set_vid_pn_source_visibility(
     if miniport_device_context.is_null() || args.is_null() {
         return NtStatus::INVALID_PARAMETER.raw();
     }
-    let ctx = unsafe { &mut *miniport_device_context.cast::<WddmAdapterContext>() };
+    let ctx = miniport_device_context.cast::<WddmAdapterContext>();
     let arg = unsafe { &*args };
-    let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
-    NtStatus::from_nv_status(
-        ctx.display
-            .set_visibility(arg.vid_pn_source_id, arg.visible != 0),
-    )
-    .raw()
+    let _guard = unsafe { (&*(&raw const (*ctx).state_lock)).lock_raise_to_dpc() };
+    let display = unsafe { &mut *(&raw mut (*ctx).display) };
+    NtStatus::from_nv_status(display.set_visibility(arg.vid_pn_source_id, arg.visible != 0)).raw()
 }
 
 unsafe extern "system" fn dxgk_ddi_commit_vid_pn(
@@ -3463,10 +3464,11 @@ unsafe extern "system" fn dxgk_ddi_commit_vid_pn(
     if miniport_device_context.is_null() || args.is_null() {
         return NtStatus::INVALID_PARAMETER.raw();
     }
-    let ctx = unsafe { &mut *miniport_device_context.cast::<WddmAdapterContext>() };
-    let _gsp_guard = GspLockGuard::acquire(&ctx.gsp_lock);
-    let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
-    NtStatus::from_nv_status(ctx.display.commit_mode(0, DisplayMode::UHD_4K_60)).raw()
+    let ctx = miniport_device_context.cast::<WddmAdapterContext>();
+    let _gsp_guard = GspLockGuard::acquire(unsafe { &*(&raw const (*ctx).gsp_lock) });
+    let _guard = unsafe { (&*(&raw const (*ctx).state_lock)).lock_raise_to_dpc() };
+    let display = unsafe { &mut *(&raw mut (*ctx).display) };
+    NtStatus::from_nv_status(display.commit_mode(0, DisplayMode::UHD_4K_60)).raw()
 }
 
 unsafe extern "system" fn dxgk_ddi_update_active_vid_pn_present_path(
@@ -3486,10 +3488,11 @@ unsafe extern "system" fn dxgk_ddi_get_scan_line(
     if miniport_device_context.is_null() || args.is_null() {
         return NtStatus::INVALID_PARAMETER.raw();
     }
-    let ctx = unsafe { &mut *miniport_device_context.cast::<WddmAdapterContext>() };
+    let ctx = miniport_device_context.cast::<WddmAdapterContext>();
     let arg = unsafe { &mut *args };
-    let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
-    match ctx.display.get_scanline(arg.vid_pn_target_id) {
+    let _guard = unsafe { (&*(&raw const (*ctx).state_lock)).lock_raise_to_dpc() };
+    let display = unsafe { &mut *(&raw mut (*ctx).display) };
+    match display.get_scanline(arg.vid_pn_target_id) {
         Ok((sl, vb)) => {
             arg.scan_line = sl;
             arg.in_vertical_blank = u8::from(vb);
@@ -3568,8 +3571,12 @@ unsafe extern "system" fn dxgk_ddi_set_power_state(
     if miniport_device_context.is_null() {
         return NtStatus::INVALID_PARAMETER.raw();
     }
-    let ctx = unsafe { &mut *miniport_device_context.cast::<WddmAdapterContext>() };
-    let status = NtStatus::from_nv_status(ctx.wddm_state.set_power_state(device_power_state)).raw();
+    let ctx = miniport_device_context.cast::<WddmAdapterContext>();
+    let status = {
+        let _guard = unsafe { (&*(&raw const (*ctx).state_lock)).lock_raise_to_dpc() };
+        let wddm_state = unsafe { &mut *(&raw mut (*ctx).wddm_state) };
+        NtStatus::from_nv_status(wddm_state.set_power_state(device_power_state)).raw()
+    };
     // 621.47 141959a0b: D3 with a shutdown, restart or power-off action
     // unloads GSP-RM. The DDI never fails because of it (1419592c0
     // returns 0 whatever RM reports).
@@ -3608,15 +3615,16 @@ unsafe extern "system" fn dxgk_ddi_query_engine_status(
         let Some(i) = gp_lane(node, engine) else {
             return NtStatus::SUCCESS.raw();
         };
-        let ctx = unsafe { &*miniport_device_context.cast::<WddmAdapterContext>() };
+        let ctx = miniport_device_context.cast::<WddmAdapterContext>();
         let mut hz = 0;
         // 1419a9cce. Neither video-only override applies to the
         // current inventory. Snapshot the first pending record and
         // its completion reference in the same scheduling epoch.
         let (p, now) = {
-            let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
+            let _guard = unsafe { (&*(&raw const (*ctx).state_lock)).lock_raise_to_dpc() };
             let now = unsafe { crate::nt::KeQueryPerformanceCounter(&mut hz) };
-            (ctx.tracking[i].progress(), now)
+            let tracking = unsafe { &*(&raw const (*ctx).tracking) };
+            (tracking[i].progress(), now)
         };
         unsafe { *w.add(2) = p.status(*w.add(2), now, hz) };
     }
@@ -4807,7 +4815,7 @@ unsafe extern "system" fn dxgk_ddi_destroy_allocation(
     if miniport_device_context.is_null() || args.is_null() {
         return NtStatus::SUCCESS.raw();
     }
-    let ctx = unsafe { &mut *miniport_device_context.cast::<WddmAdapterContext>() };
+    let ctx = miniport_device_context.cast::<WddmAdapterContext>();
     let arg = unsafe { &*args.cast::<DxgkArgDestroyAllocation>() };
     if arg.num_allocations > 0 && !arg.p_allocation_list.is_null() {
         let list = unsafe {
@@ -4889,29 +4897,32 @@ unsafe extern "system" fn dxgk_ddi_create_process(
         return NtStatus::INVALID_PARAMETER.raw();
     }
     let adapter = miniport_device_context.cast::<WddmAdapterContext>();
-    let version = unsafe { (*adapter).model.adapter() };
+    let version = unsafe { (&*(&raw const (*adapter).model)).adapter() };
     let arg = unsafe { &mut *args };
     arg.h_kmd_process = core::ptr::null_mut();
     let os = arg.h_dxgk_process as u64;
     let flags = arg.flags;
     let (cached, family, reserve, device, extra) = {
-        let ctx = unsafe { &mut *adapter };
-        if let Err(status) = ctx.access.process(version, flags, !arg.vm_worker.is_null()) {
+        let access = unsafe { &*(&raw const (*adapter).access) };
+        if let Err(status) = access.process(version, flags, !arg.vm_worker.is_null()) {
             return status.raw();
         }
-        let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
-        let cached = match ctx.wddm_state.cached_process(flags) {
+        let _guard = unsafe { (&*(&raw const (*adapter).state_lock)).lock_raise_to_dpc() };
+        let wddm_state = unsafe { &mut *(&raw mut (*adapter).wddm_state) };
+        let cached = match wddm_state.cached_process(flags) {
             Ok(cached) => cached,
             Err(status) => return status.raw(),
         };
+        let identity = unsafe { (&raw const (*adapter).adapter.identity).read() };
+        let reserve_range = unsafe { (&raw const (*adapter).reserve_range).read() };
+        let device_handle = unsafe { (&raw const (*adapter).dxgk_interface.device_handle).read() };
+        let reservation_extra = unsafe { (&raw const (*adapter).reservation_extra).read() };
         (
             cached,
-            ctx.adapter
-                .identity
-                .map_or(ArchFamily::Blackwell2, |id| id.arch_family),
-            ctx.reserve_range,
-            ctx.dxgk_interface.device_handle,
-            ctx.reservation_extra,
+            identity.map_or(ArchFamily::Blackwell2, |id| id.arch_family),
+            reserve_range,
+            device_handle,
+            reservation_extra,
         )
     };
     let mut pending = if let Some(pending) = cached {
@@ -4928,10 +4939,9 @@ unsafe extern "system" fn dxgk_ddi_create_process(
             return NtStatus::NO_MEMORY.raw();
         }
         let result = {
-            let ctx = unsafe { &mut *adapter };
-            let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
-            ctx.wddm_state
-                .prepare_process(family, raw as usize, os, flags)
+            let _guard = unsafe { (&*(&raw const (*adapter).state_lock)).lock_raise_to_dpc() };
+            let wddm_state = unsafe { &mut *(&raw mut (*adapter).wddm_state) };
+            wddm_state.prepare_process(family, raw as usize, os, flags)
         };
         match result {
             Ok(pending) => {
@@ -4958,10 +4968,9 @@ unsafe extern "system" fn dxgk_ddi_create_process(
     });
     let handle = pending.handle();
     let publication = {
-        let ctx = unsafe { &mut *adapter };
-        let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
-        ctx.wddm_state
-            .finish_process(pending, os, result == NtStatus::SUCCESS)
+        let _guard = unsafe { (&*(&raw const (*adapter).state_lock)).lock_raise_to_dpc() };
+        let wddm_state = unsafe { &mut *(&raw mut (*adapter).wddm_state) };
+        wddm_state.finish_process(pending, os, result == NtStatus::SUCCESS)
     };
     match publication {
         Publication::Published(token) => {
@@ -4988,9 +4997,10 @@ unsafe extern "system" fn dxgk_ddi_destroy_process(
         return NtStatus::INVALID_PARAMETER.raw();
     }
     let result = {
-        let ctx = unsafe { &mut *miniport_device_context.cast::<WddmAdapterContext>() };
-        let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
-        ctx.wddm_state.release_process(h_kmd_process as usize)
+        let ctx = miniport_device_context.cast::<WddmAdapterContext>();
+        let _guard = unsafe { (&*(&raw const (*ctx).state_lock)).lock_raise_to_dpc() };
+        let wddm_state = unsafe { &mut *(&raw mut (*ctx).wddm_state) };
+        wddm_state.release_process(h_kmd_process as usize)
     };
     match result {
         Ok(Publication::Release(token)) => unsafe {
@@ -5884,17 +5894,15 @@ unsafe extern "system" fn dxgk_ddi_create_hw_queue(
     if cw.adapter.is_null() {
         return NtStatus::INVALID_PARAMETER.raw();
     }
-    let ctx = unsafe { &mut *cw.adapter };
+    let ctx = cw.adapter;
     let arg = unsafe { &mut *args };
     // The runtime handle is an input, never a valid output on failure.
     // 621.01 1419093DF-3F9 writes the constructor result even when null.
     arg.h_hw_queue = core::ptr::null_mut();
     let handle = {
-        let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
-        match ctx
-            .wddm_state
-            .create_hw_queue(cw.handle, arg.hw_queue_progress_fence_gpu_va)
-        {
+        let _guard = unsafe { (&*(&raw const (*ctx).state_lock)).lock_raise_to_dpc() };
+        let wddm_state = unsafe { &mut *(&raw mut (*ctx).wddm_state) };
+        match wddm_state.create_hw_queue(cw.handle, arg.hw_queue_progress_fence_gpu_va) {
             Ok(h) => h,
             Err(e) => return NtStatus::from_nv_status(e).raw(),
         }
@@ -5907,8 +5915,9 @@ unsafe extern "system" fn dxgk_ddi_create_hw_queue(
         )
     };
     if raw.is_null() {
-        let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
-        let _ = ctx.wddm_state.destroy_hw_queue(handle);
+        let _guard = unsafe { (&*(&raw const (*ctx).state_lock)).lock_raise_to_dpc() };
+        let wddm_state = unsafe { &mut *(&raw mut (*ctx).wddm_state) };
+        let _ = wddm_state.destroy_hw_queue(handle);
         return NtStatus::INSUFFICIENT_RESOURCES.raw();
     }
     unsafe {
@@ -5930,9 +5939,10 @@ unsafe extern "system" fn dxgk_ddi_destroy_hw_queue(h_hw_queue: Pvoid) -> NtStat
     }
     let w = unsafe { &*h_hw_queue.cast::<WddmHwQueueWrapper>() };
     if !w.adapter.is_null() {
-        let ctx = unsafe { &mut *w.adapter };
-        let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
-        let _ = ctx.wddm_state.destroy_hw_queue(w.handle);
+        let ctx = w.adapter;
+        let _guard = unsafe { (&*(&raw const (*ctx).state_lock)).lock_raise_to_dpc() };
+        let wddm_state = unsafe { &mut *(&raw mut (*ctx).wddm_state) };
+        let _ = wddm_state.destroy_hw_queue(w.handle);
     }
     unsafe { ExFreePoolWithTag(h_hw_queue, NVWIN_POOL_TAG) };
     NtStatus::SUCCESS.raw()
@@ -5945,7 +5955,7 @@ unsafe extern "system" fn dxgk_ddi_submit_command_to_hw_queue(
     if miniport_device_context.is_null() || args.is_null() {
         return NtStatus::INVALID_PARAMETER.raw();
     }
-    let ctx = unsafe { &mut *miniport_device_context.cast::<WddmAdapterContext>() };
+    let ctx = miniport_device_context.cast::<WddmAdapterContext>();
     let arg = unsafe { &*args };
     // 621.01 140E3B6EB-71F. Reject before changing queue state,
     // ringing a doorbell or publishing progress.
@@ -5961,12 +5971,12 @@ unsafe extern "system" fn dxgk_ddi_submit_command_to_hw_queue(
         return NtStatus::INVALID_PARAMETER.raw();
     }
     let hwq_h = hwq.handle;
-    let family = ctx
-        .adapter
-        .identity
+    let family = unsafe { (&raw const (*ctx).adapter.identity).read() }
         .map_or(ArchFamily::Blackwell2, |id| id.arch_family);
-    let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
-    let res = ctx.wddm_state.submit_gpfifo_work(
+    let _guard = unsafe { (&*(&raw const (*ctx).state_lock)).lock_raise_to_dpc() };
+    let mut bar0 = unsafe { MappedBar0::registers(&raw const (*ctx).bar0_map) };
+    let wddm_state = unsafe { &mut *(&raw mut (*ctx).wddm_state) };
+    let res = wddm_state.submit_gpfifo_work(
         family,
         hwq_h,
         0,
@@ -5975,7 +5985,7 @@ unsafe extern "system" fn dxgk_ddi_submit_command_to_hw_queue(
         arg.hw_queue_progress_fence_id as u32,
         arg.hw_queue_progress_fence_id,
         true,
-        Some(&mut ctx.bar0_map),
+        Some(&mut bar0),
     );
     match res {
         Ok(_) => NtStatus::SUCCESS.raw(),
@@ -9379,9 +9389,10 @@ unsafe extern "system" fn dxgk_ddi_restart_from_timeout(
         // Suppressed at the outer DDI. No command, reset or callback.
         return NtStatus::SUCCESS.raw();
     }
-    let ctx = unsafe { &mut *miniport_device_context.cast::<WddmAdapterContext>() };
-    let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
-    NtStatus::from_nv_status(ctx.wddm_state.restart_from_timeout()).raw()
+    let ctx = miniport_device_context.cast::<WddmAdapterContext>();
+    let _guard = unsafe { (&*(&raw const (*ctx).state_lock)).lock_raise_to_dpc() };
+    let wddm_state = unsafe { &mut *(&raw mut (*ctx).wddm_state) };
+    NtStatus::from_nv_status(wddm_state.restart_from_timeout()).raw()
 }
 
 unsafe extern "system" fn dxgk_ddi_acquire_swizzling_range(
