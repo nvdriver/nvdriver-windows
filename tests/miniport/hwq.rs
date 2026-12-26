@@ -455,7 +455,6 @@ fn present_on_a_tracked_queue_is_refused() {
         assert_eq!(status, NOT_SUPPORTED);
         unsafe { dxgk_ddi_destroy_hw_queue(queue.cast()) };
     });
-    });
 }
 
 #[test]
