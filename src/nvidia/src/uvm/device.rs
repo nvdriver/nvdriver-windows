@@ -261,11 +261,15 @@ impl<A: RmApi, O: Objects> Work<'_, A, O> {
         if result != status::OK {
             return Ok(result);
         }
-        let gpu = match self.gpu(device)? {
-            Ok(gpu) => gpu,
-            Err(result) => {
+        let gpu = match self.gpu(device) {
+            Ok(Ok(gpu)) => gpu,
+            Ok(Err(result)) => {
                 self.api.free(client, device.handle)?;
                 return Ok(result);
+            }
+            Err(unavailable) => {
+                let _ = self.api.free(client, device.handle);
+                return Err(unavailable);
             }
         };
         self.devices.slots[index] = Some(RmDevice {
@@ -352,16 +356,20 @@ impl<A: RmApi, O: Objects> Work<'_, A, O> {
             0,
             USERMODE_REGION_SIZE,
             MAP_WRITE_ONLY,
-        )? {
-            Ok(mapping) => {
+        ) {
+            Ok(Ok(mapping)) => {
                 let subdevice = self.devices.subdevice(device.at)?;
                 subdevice.client_region = handle;
                 subdevice.client_region_mapping = Some(mapping);
                 Ok(status::OK)
             }
-            Err(result) => {
+            Ok(Err(result)) => {
                 self.api.free(client, handle)?;
                 Ok(result)
+            }
+            Err(unavailable) => {
+                let _ = self.api.free(client, handle);
+                Err(unavailable)
             }
         }
     }
@@ -478,6 +486,42 @@ impl<A: RmApi, O: Objects> Work<'_, A, O> {
         })
     }
 
+    /// Best-effort unwind for partially initialized ECC/NVLink notification state after a
+    /// provider `Unavailable` error before `initialized` becomes true.
+    fn cleanup_intr_state_partial(&mut self, device: &Device, ecc: bool) {
+        let Ok(state) = self.state(device, ecc).copied() else {
+            return;
+        };
+        let client = device.session.handle;
+        let map_handle = if state.master != 0 {
+            state.master
+        } else if !ecc {
+            self.state(device, true).map(|s| s.master).unwrap_or(0)
+        } else {
+            0
+        };
+        if let Some(mapping) = state.mapping {
+            if map_handle != 0 {
+                let _ = self.api.unmap_from_cpu(
+                    client,
+                    device.subhandle,
+                    map_handle,
+                    mapping,
+                    MAP_READ_ONLY,
+                );
+            }
+        }
+        if state.callback != 0 {
+            let _ = self.api.free(client, state.callback);
+        }
+        if state.master != 0 {
+            let _ = self.api.free(client, state.master);
+        }
+        if let Ok(slot) = self.state(device, ecc) {
+            *slot = IntrState::default();
+        }
+    }
+
     /// gpuDeviceRmSubDeviceInitEcc.
     fn init_ecc(
         &mut self,
@@ -494,7 +538,13 @@ impl<A: RmApi, O: Objects> Work<'_, A, O> {
             // caller has already been refused.
             return Ok(status::OK);
         }
-        let result = self.init_ecc_body(device, scratch)?;
+        let result = match self.init_ecc_body(device, scratch) {
+            Ok(result) => result,
+            Err(unavailable) => {
+                self.cleanup_intr_state_partial(device, true);
+                return Err(unavailable);
+            }
+        };
         if result == status::OK {
             self.state(device, true)?.initialized = true;
         } else {
@@ -580,7 +630,13 @@ impl<A: RmApi, O: Objects> Work<'_, A, O> {
             return Ok(result);
         }
         *self.state(device, false)? = IntrState::default();
-        let result = self.init_nvlink_body(device, scratch)?;
+        let result = match self.init_nvlink_body(device, scratch) {
+            Ok(result) => result,
+            Err(unavailable) => {
+                self.cleanup_intr_state_partial(device, false);
+                return Err(unavailable);
+            }
+        };
         if result == status::OK {
             self.state(device, false)?.initialized = true;
         }
@@ -720,6 +776,33 @@ impl<A: RmApi, O: Objects> Work<'_, A, O> {
         }
         Ok(())
     }
+
+    /// Best-effort teardown used when an earlier step already returned `Err(Unavailable)`
+    /// so `Devices` slots and RM handles are released even if an inner unmap/free is also
+    /// `Unavailable`.
+    fn destroy_best_effort(&mut self, device: &Device) {
+        let Ok(subdevice) = self.devices.subdevice(device.at) else {
+            return;
+        };
+        subdevice.ref_count -= 1;
+        if subdevice.ref_count == 0 {
+            let _ = self.destroy_usermode_region(device);
+            let _ = self.deinit_ecc(device);
+            let handle = self
+                .devices
+                .subdevice(device.at)
+                .map(|sub| sub.handle)
+                .unwrap_or(0);
+            if let Ok(rm_device) = self.devices.device(device.at.0) {
+                rm_device.sub_device_count -= 1;
+                rm_device.subdevices[device.at.1] = None;
+            }
+            if handle != 0 {
+                let _ = self.api.free(device.session.handle, handle);
+            }
+            let _ = self.rm_device_destroy(device);
+        }
+    }
 }
 
 /// `rm_gpu_ops_device_create` -> `_nv046795rm`.
@@ -771,14 +854,26 @@ pub fn device_create(
     if result != status::OK {
         return Ok(Err(result));
     }
-    let arch = work.devices.device(device.at.0)?.arch;
+    let arch = match work.devices.device(device.at.0) {
+        Ok(rm_device) => rm_device.arch,
+        Err(unavailable) => {
+            let _ = work.rm_device_destroy(&device);
+            return Err(unavailable);
+        }
+    };
     if !reproduced_arch(arch) {
-        work.rm_device_destroy(&device)?;
+        let _ = work.rm_device_destroy(&device);
         return Err(Unavailable(
             "nvGpuOpsDeviceCreate is reproduced for Volta (architecture 0x140/0x150) only",
         ));
     }
-    let result = work.rm_subdevice_create(&mut device)?;
+    let result = match work.rm_subdevice_create(&mut device) {
+        Ok(result) => result,
+        Err(unavailable) => {
+            let _ = work.rm_device_destroy(&device);
+            return Err(unavailable);
+        }
+    };
     if result != status::OK {
         work.rm_device_destroy(&device)?;
         return Ok(Err(result));
@@ -808,45 +903,44 @@ fn create_tail<A: RmApi, O: Objects>(
         Nvlink,
     }
     let mut stage = Stage::Subdevice;
-    let result = 'setup: {
+    let outcome: Result<NvStatus, Unavailable> = (|| {
         if device.is_mig_device {
             // nvGpuOpsRmSmcPartitionCreate.
             if !smc_enabled {
-                break 'setup status::INVALID_ARGUMENT;
+                return Ok(status::INVALID_ARGUMENT);
             }
             match work.gpu(device)? {
                 Ok(gpu) if gpu.mig_in_use => {
-                    work.destroy(device)?;
                     return Err(Unavailable(
                         "SMC partition of a GPU with MIG in use \
                          (nvGpuOpsRmSmcPartitionCreate) is not implemented",
                     ));
                 }
-                Ok(_) => break 'setup status::INVALID_STATE,
-                Err(result) => break 'setup result,
+                Ok(_) => return Ok(status::INVALID_STATE),
+                Err(result) => return Ok(result),
             }
         }
         // The usermode region is mapped for the device when SMC is disabled.
         if !smc_enabled {
             let result = work.map_usermode_region(device)?;
             if result != status::OK {
-                break 'setup result;
+                return Ok(result);
             }
         }
         stage = Stage::Usermode;
         let result = work.init_ecc(device, scratch)?;
         if result != status::OK {
-            break 'setup result;
+            return Ok(result);
         }
         stage = Stage::Ecc;
         let result = work.init_nvlink(device, scratch)?;
         if result != status::OK {
-            break 'setup result;
+            return Ok(result);
         }
         stage = Stage::Nvlink;
         let result = work.query_fb_info(device, scratch)?;
         if result != status::OK {
-            break 'setup result;
+            return Ok(result);
         }
         device.is_tcc_mode = false;
         device.is_wddm_mode = true;
@@ -858,24 +952,33 @@ fn create_tail<A: RmApi, O: Objects>(
             &mut scratch.classes,
         )?;
         if result != status::OK {
-            break 'setup result;
+            return Ok(result);
         }
         match work.gpu(device)? {
             Ok(gpu) => {
                 device.paging_channel_mutex = gpu.heavy_sriov;
-                return Ok(status::OK);
+                Ok(status::OK)
             }
-            Err(result) => result,
+            Err(result) => Ok(result),
         }
-    };
-    if stage >= Stage::Ecc {
-        work.deinit_ecc(device)?;
+    })();
+    match outcome {
+        Ok(result) if result == status::OK => Ok(status::OK),
+        Ok(result) => {
+            if stage >= Stage::Ecc {
+                work.deinit_ecc(device)?;
+            }
+            if stage >= Stage::Usermode {
+                work.destroy_usermode_region(device)?;
+            }
+            work.destroy(device)?;
+            Ok(result)
+        }
+        Err(unavailable) => {
+            work.destroy_best_effort(device);
+            Err(unavailable)
+        }
     }
-    if stage >= Stage::Usermode {
-        work.destroy_usermode_region(device)?;
-    }
-    work.destroy(device)?;
-    Ok(result)
 }
 
 /// `rm_gpu_ops_device_destroy` -> `_nv046796rm`. Always succeeds.
@@ -897,7 +1000,9 @@ pub fn device_destroy(
 
 #[cfg(test)]
 mod arch_tests {
+    extern crate std;
     use super::*;
+    use std::vec::Vec;
 
     #[test]
     fn device_create_reproduces_gv100_and_gv11b_only() {
@@ -907,5 +1012,151 @@ mod arch_tests {
         for arch in [0x110, 0x120, 0x130, 0x160, 0x170, 0x190, 0x1b0] {
             assert!(!reproduced_arch(arch), "arch {arch:#x}");
         }
+    }
+
+    struct TrackingApi {
+        next_handle: u32,
+        live_handles: Vec<u32>,
+    }
+
+    impl RmApi for TrackingApi {
+        fn alloc(
+            &mut self,
+            _client: u32,
+            _parent: u32,
+            object: &mut u32,
+            _class: u32,
+            _params: AllocParams<'_>,
+        ) -> Result<NvStatus, Unavailable> {
+            self.next_handle += 1;
+            *object = self.next_handle;
+            self.live_handles.push(*object);
+            Ok(status::OK)
+        }
+
+        fn control(
+            &mut self,
+            _client: u32,
+            _object: u32,
+            _command: u32,
+            _params: &mut [u8],
+        ) -> Result<NvStatus, Unavailable> {
+            Ok(status::OK)
+        }
+
+        fn class_list(
+            &mut self,
+            _client: u32,
+            _device: u32,
+            _count: &mut u32,
+            _classes: Option<&mut [u32]>,
+        ) -> Result<NvStatus, Unavailable> {
+            Ok(status::OK)
+        }
+
+        fn free(&mut self, _client: u32, object: u32) -> Result<NvStatus, Unavailable> {
+            let pos = self
+                .live_handles
+                .iter()
+                .position(|&h| h == object)
+                .expect("freed handle must be live");
+            self.live_handles.remove(pos);
+            Ok(status::OK)
+        }
+
+        fn share(
+            &mut self,
+            _client: u32,
+            _object: u32,
+            _policy: &[u8; 12],
+        ) -> Result<NvStatus, Unavailable> {
+            Ok(status::OK)
+        }
+        // Uses default RmApi::map_to_cpu which returns Err(Unavailable).
+    }
+
+    struct VoltaObjects;
+
+    impl Objects for VoltaObjects {
+        fn gpu_of_device(
+            &mut self,
+            _client: u32,
+            _device: u32,
+        ) -> Result<Result<GpuProps, NvStatus>, Unavailable> {
+            Ok(Ok(GpuProps {
+                arch: 0x140,
+                implementation: 0,
+                gpu_id: 1,
+                zero_fb: false,
+                mig_in_use: false,
+                virtual_without_sriov: false,
+                heavy_sriov: false,
+            }))
+        }
+
+        fn resource_ref(
+            &mut self,
+            _client: u32,
+            _object: u32,
+        ) -> Result<Result<super::super::objects::ResourceRef, NvStatus>, Unavailable> {
+            Err(Unavailable("unused"))
+        }
+
+        fn va_space(
+            &mut self,
+            _client: u32,
+            _device: u32,
+            _va_space: u32,
+        ) -> Result<Result<super::super::objects::VaSpaceView, NvStatus>, Unavailable> {
+            Err(Unavailable("unused"))
+        }
+
+        fn channels_of_va_space(
+            &mut self,
+            _client: u32,
+            _device: u32,
+            _va_space: u32,
+            _out: &mut [(u32, u32)],
+        ) -> Result<Result<usize, NvStatus>, Unavailable> {
+            Err(Unavailable("unused"))
+        }
+    }
+
+    #[test]
+    fn device_create_unwinds_usermode_subdevice_and_device_on_unavailable_map_to_cpu() {
+        let mut api = TrackingApi {
+            next_handle: 0x100,
+            live_handles: Vec::new(),
+        };
+        let mut objects = VoltaObjects;
+        let mut devices = std::boxed::Box::new(Devices::EMPTY);
+        let mut scratch = std::boxed::Box::new(Scratch::ZEROED);
+        let info = GpuInfo([0; super::super::gpu_ops::GPU_INFO_SIZE]);
+        let uuid = [0x11u8; 16];
+
+        let err = device_create(
+            &mut api,
+            &mut objects,
+            &mut devices,
+            Session {
+                handle: 0xc1d0_0001,
+            },
+            &info,
+            &uuid,
+            false,
+            Callbacks { ecc: 1, nvlink: 2 },
+            &mut scratch,
+        )
+        .expect_err("default RmApi::map_to_cpu returns Unavailable");
+        assert!(err.0.contains("MapToCpu"));
+        assert!(
+            api.live_handles.is_empty(),
+            "device, subdevice, and usermode handles must all be freed on Unavailable: {:?}",
+            api.live_handles
+        );
+        assert!(
+            devices.slots.iter().all(Option::is_none),
+            "Devices table must not retain partial device/subdevice entries on Unavailable"
+        );
     }
 }

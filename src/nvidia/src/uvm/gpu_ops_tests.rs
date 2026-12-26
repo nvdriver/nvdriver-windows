@@ -429,3 +429,158 @@ fn link_helpers_follow_the_original_tables() {
     assert_eq!(class_kind(0xc3c0), Some(ClassKind::Compute));
     assert_eq!(class_kind(0xc361), None);
 }
+
+#[test]
+fn create_session_and_get_gpu_info_unwind_handles_on_unavailable() {
+    struct FailAtApi {
+        fail_share: bool,
+        fail_control_cmd: Option<u32>,
+        fail_alloc_class: Option<u32>,
+        next_client: u32,
+        live: Vec<(u32, u32)>,
+    }
+
+    impl RmApi for FailAtApi {
+        fn alloc(
+            &mut self,
+            client: u32,
+            _parent: u32,
+            object: &mut u32,
+            class: u32,
+            _params: AllocParams<'_>,
+        ) -> Result<NvStatus, Unavailable> {
+            if self.fail_alloc_class == Some(class) {
+                return Err(Unavailable("alloc unavailable"));
+            }
+            if class == 0 {
+                self.next_client += 1;
+                *object = self.next_client;
+                self.live.push((*object, *object));
+            } else {
+                if *object == 0 {
+                    *object = 0x9000 + class;
+                }
+                self.live.push((client, *object));
+            }
+            Ok(status::OK)
+        }
+
+        fn share(
+            &mut self,
+            _client: u32,
+            _object: u32,
+            _policy: &[u8; 12],
+        ) -> Result<NvStatus, Unavailable> {
+            if self.fail_share {
+                return Err(Unavailable("share unavailable"));
+            }
+            Ok(status::OK)
+        }
+
+        fn control(
+            &mut self,
+            _client: u32,
+            _object: u32,
+            command: u32,
+            _params: &mut [u8],
+        ) -> Result<NvStatus, Unavailable> {
+            if self.fail_control_cmd == Some(command) {
+                return Err(Unavailable("control unavailable"));
+            }
+            Ok(status::OK)
+        }
+
+        fn class_list(
+            &mut self,
+            _client: u32,
+            _device: u32,
+            _count: &mut u32,
+            _classes: Option<&mut [u32]>,
+        ) -> Result<NvStatus, Unavailable> {
+            Ok(status::OK)
+        }
+
+        fn free(&mut self, client: u32, object: u32) -> Result<NvStatus, Unavailable> {
+            let pos = self
+                .live
+                .iter()
+                .position(|&entry| entry == (client, object))
+                .expect("freed handle must be live");
+            self.live.remove(pos);
+            Ok(status::OK)
+        }
+    }
+
+    struct SingleGpu;
+    impl GpuLookup for SingleGpu {
+        fn gpu_from_uuid(&mut self, _uuid: &[u8; 16]) -> Result<Option<GpuView>, Unavailable> {
+            Ok(Some(GpuView {
+                accessible: true,
+                gr_initialized: false,
+                gr_info: None,
+                gpc_mask: 0,
+                shader_pipe_sub_count: None,
+                mig_in_use: false,
+                memory_system: None,
+                ats_supported: false,
+                local_egm_base: 0,
+                nvlink: None,
+            }))
+        }
+    }
+
+    // 1) create_session frees allocated client when share() returns Unavailable.
+    let mut api = FailAtApi {
+        fail_share: true,
+        fail_control_cmd: None,
+        fail_alloc_class: None,
+        next_client: 0xc1d0_0000,
+        live: Vec::new(),
+    };
+    assert!(create_session(&mut api).is_err());
+    assert!(api.live.is_empty());
+
+    // 2) get_gpu_info unwinds client when 0x274 control returns Unavailable.
+    let mut out = GpuInfo([0; GPU_INFO_SIZE]);
+    let mut scratch = std::boxed::Box::new(Scratch::ZEROED);
+    let uuid = [0x42u8; 16];
+    api.fail_share = false;
+    api.fail_control_cmd = Some(0x274);
+    assert!(get_gpu_info(
+        &mut api,
+        &mut SingleGpu,
+        &uuid,
+        (0, 0),
+        &mut out,
+        &mut scratch
+    )
+    .is_err());
+    assert!(api.live.is_empty());
+
+    // 3) get_gpu_info unwinds client when device alloc (0x80) returns Unavailable.
+    api.fail_control_cmd = None;
+    api.fail_alloc_class = Some(0x80);
+    assert!(get_gpu_info(
+        &mut api,
+        &mut SingleGpu,
+        &uuid,
+        (0, 0),
+        &mut out,
+        &mut scratch
+    )
+    .is_err());
+    assert!(api.live.is_empty());
+
+    // 4) get_gpu_info unwinds device + client when subdevice alloc (0x2080) returns Unavailable.
+    api.fail_alloc_class = Some(0x2080);
+    assert!(get_gpu_info(
+        &mut api,
+        &mut SingleGpu,
+        &uuid,
+        (0, 0),
+        &mut out,
+        &mut scratch
+    )
+    .is_err());
+    assert!(api.live.is_empty());
+}

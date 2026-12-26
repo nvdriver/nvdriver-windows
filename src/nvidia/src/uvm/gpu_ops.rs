@@ -159,7 +159,13 @@ fn create_client(api: &mut impl RmApi) -> Result<Result<u32, NvStatus>, Unavaila
     if result != status::OK {
         return Ok(Err(result));
     }
-    let result = api.share(client, client, &REVOKE_DUP_FROM_ALL)?;
+    let result = match api.share(client, client, &REVOKE_DUP_FROM_ALL) {
+        Ok(result) => result,
+        Err(unavailable) => {
+            let _ = api.free(client, client);
+            return Err(unavailable);
+        }
+    };
     if result != status::OK {
         api.free(client, client)?;
         return Ok(Err(result));
@@ -602,37 +608,56 @@ pub fn get_gpu_info(
     let mut uuid_info = [0u8; 0x110];
     crate::le::idx::copy(&mut uuid_info[..16], uuid);
     uuid_info[0x100] = 2;
-    let mut result = api.control(client, client, 0x274, &mut uuid_info)?;
+    let mut result = match api.control(client, client, 0x274, &mut uuid_info) {
+        Ok(result) => result,
+        Err(unavailable) => {
+            let _ = api.free(client, client);
+            return Err(unavailable);
+        }
+    };
     if result == status::OK {
         let mut device = DEVICE;
         let mut device_params = [0u8; 0x38];
         crate::le::idx::copy(&mut device_params[..4], &uuid_info[0x108..0x10c]);
-        result = api.alloc(
+        result = match api.alloc(
             client,
             client,
             &mut device,
             0x80,
             AllocParams::Bytes(&mut device_params),
-        )?;
+        ) {
+            Ok(result) => result,
+            Err(unavailable) => {
+                let _ = api.free(client, client);
+                return Err(unavailable);
+            }
+        };
         if result == status::OK {
             let mut subdevice = SUBDEVICE;
             let mut subdevice_params = [0u8; 4];
             crate::le::idx::copy(&mut subdevice_params, &uuid_info[0x10c..0x110]);
-            result = api.alloc(
+            result = match api.alloc(
                 client,
                 DEVICE,
                 &mut subdevice,
                 0x2080,
                 AllocParams::Bytes(&mut subdevice_params),
-            )?;
+            ) {
+                Ok(result) => result,
+                Err(unavailable) => {
+                    let _ = api.free(client, DEVICE);
+                    let _ = api.free(client, client);
+                    return Err(unavailable);
+                }
+            };
             if result == status::OK {
                 result = match gpu_info_body(api, &gpu, uuid, client, out, scratch) {
                     Ok(result) => result,
                     Err(unavailable) => {
                         // Keep the RM state balanced before giving up.
-                        api.free(client, SUBDEVICE)?;
-                        api.free(client, DEVICE)?;
-                        api.free(client, client)?;
+                        let _ = api.free(client, SUBDEVICE);
+                        let _ = api.free(client, DEVICE);
+                        let _ = api.free(client, client);
                         return Err(unavailable);
                     }
                 };
@@ -692,7 +717,13 @@ fn gpu_info_body(
             return Ok(result);
         }
         let mut config = [0u8; 0x48];
-        let result = api.control(client, vgpu, 0xa080_0301, &mut config)?;
+        let result = match api.control(client, vgpu, 0xa080_0301, &mut config) {
+            Ok(result) => result,
+            Err(unavailable) => {
+                let _ = api.free(client, vgpu);
+                return Err(unavailable);
+            }
+        };
         if result == status::OK {
             let capabilities = word(&config, 0x34);
             out.put32(

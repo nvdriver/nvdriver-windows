@@ -444,6 +444,7 @@ pub fn dup_memory(
         }
         // The duplicate made below is shallow: system memory gets its IOMMU mapping for
         // this GPU here, and loses it in free_duped_handle.
+        let mut iommu_mapped = false;
         if view.space == MemorySpace::System && !view.map_syscoh_over_bar1 && !view.egm {
             if view.gpu_id.is_none() {
                 return Ok(Err(status::INVALID_STATE));
@@ -452,37 +453,44 @@ pub fn dup_memory(
             if result != status::OK {
                 return Ok(Err(result));
             }
+            iommu_mapped = true;
         }
-        if let Some(out) = out.as_deref_mut() {
-            let result = fill_memory_info(memory, &view, out)?;
-            if result != status::OK {
-                return Ok(Err(result));
+        let outcome = (|| -> Result<Result<u32, NvStatus>, Unavailable> {
+            if let Some(out) = out.as_deref_mut() {
+                let result = fill_memory_info(memory, &view, out)?;
+                if result != status::OK {
+                    return Ok(Err(result));
+                }
             }
+            let parent = match view.parent {
+                ResourceKind::Subdevice => device.subhandle,
+                ResourceKind::Device => device.handle,
+                _ => {
+                    return Err(Unavailable(
+                        "memory object whose parent is neither a device nor a subdevice",
+                    ))
+                }
+            };
+            let mut duplicate = 0;
+            let result = api.dup_object(
+                client,
+                parent,
+                &mut duplicate,
+                user_client,
+                user_memory,
+                DUP_REJECT_KERNEL_PRIVILEGE,
+            )?;
+            // _enablePeerAccess does nothing before Hopper.
+            Ok(if result == status::OK {
+                Ok(duplicate)
+            } else {
+                Err(result)
+            })
+        })();
+        if iommu_mapped && !matches!(outcome, Ok(Ok(_))) {
+            let _ = memory.unmap_iommu(view.descriptor);
         }
-        let parent = match view.parent {
-            ResourceKind::Subdevice => device.subhandle,
-            ResourceKind::Device => device.handle,
-            _ => {
-                return Err(Unavailable(
-                    "memory object whose parent is neither a device nor a subdevice",
-                ))
-            }
-        };
-        let mut duplicate = 0;
-        let result = api.dup_object(
-            client,
-            parent,
-            &mut duplicate,
-            user_client,
-            user_memory,
-            DUP_REJECT_KERNEL_PRIVILEGE,
-        )?;
-        // _enablePeerAccess does nothing before Hopper.
-        Ok(if result == status::OK {
-            Ok(duplicate)
-        } else {
-            Err(result)
-        })
+        outcome
     };
     let result = body();
     locks.release()?;
@@ -607,5 +615,318 @@ mod tests {
         )
         .unwrap();
         assert_eq!(res, Err(status::INVALID_LIMIT));
+    }
+
+    struct StubLocks;
+    impl Locks for StubLocks {
+        fn acquire(&mut self, _set: LockSet, _client: u32) -> Result<NvStatus, Unavailable> {
+            Ok(status::OK)
+        }
+        fn release(&mut self) -> Result<(), Unavailable> {
+            Ok(())
+        }
+    }
+
+    struct StubObjects;
+    impl Objects for StubObjects {
+        fn gpu_of_device(
+            &mut self,
+            _client: u32,
+            _device: u32,
+        ) -> Result<Result<super::super::objects::GpuProps, NvStatus>, Unavailable> {
+            Ok(Ok(super::super::objects::GpuProps {
+                arch: 0x140,
+                implementation: 0,
+                gpu_id: 0xb300,
+                zero_fb: false,
+                mig_in_use: false,
+                virtual_without_sriov: false,
+                heavy_sriov: false,
+            }))
+        }
+
+        fn resource_ref(
+            &mut self,
+            _client: u32,
+            _object: u32,
+        ) -> Result<Result<super::super::objects::ResourceRef, NvStatus>, Unavailable> {
+            Err(Unavailable("unused"))
+        }
+
+        fn va_space(
+            &mut self,
+            _client: u32,
+            _device: u32,
+            _va_space: u32,
+        ) -> Result<Result<super::super::objects::VaSpaceView, NvStatus>, Unavailable> {
+            Err(Unavailable("unused"))
+        }
+
+        fn channels_of_va_space(
+            &mut self,
+            _client: u32,
+            _device: u32,
+            _va_space: u32,
+            _out: &mut [(u32, u32)],
+        ) -> Result<Result<usize, NvStatus>, Unavailable> {
+            Err(Unavailable("unused"))
+        }
+    }
+
+    struct StubApi {
+        dup_result: Result<NvStatus, Unavailable>,
+    }
+    impl RmApi for StubApi {
+        fn alloc(
+            &mut self,
+            _client: u32,
+            _parent: u32,
+            _object: &mut u32,
+            _class: u32,
+            _params: super::super::gpu_ops::AllocParams<'_>,
+        ) -> Result<NvStatus, Unavailable> {
+            Ok(status::OK)
+        }
+        fn control(
+            &mut self,
+            _client: u32,
+            _object: u32,
+            _command: u32,
+            _params: &mut [u8],
+        ) -> Result<NvStatus, Unavailable> {
+            Ok(status::OK)
+        }
+        fn class_list(
+            &mut self,
+            _client: u32,
+            _device: u32,
+            _count: &mut u32,
+            _classes: Option<&mut [u32]>,
+        ) -> Result<NvStatus, Unavailable> {
+            Ok(status::OK)
+        }
+        fn free(&mut self, _client: u32, _object: u32) -> Result<NvStatus, Unavailable> {
+            Ok(status::OK)
+        }
+        fn share(
+            &mut self,
+            _client: u32,
+            _object: u32,
+            _policy: &[u8; 12],
+        ) -> Result<NvStatus, Unavailable> {
+            Ok(status::OK)
+        }
+        fn interface(&mut self, _interface: Interface) -> Result<(), Unavailable> {
+            Ok(())
+        }
+        fn dup_object(
+            &mut self,
+            _client: u32,
+            _parent: u32,
+            object: &mut u32,
+            _source_client: u32,
+            _source_object: u32,
+            _flags: u32,
+        ) -> Result<NvStatus, Unavailable> {
+            *object = 0x5555;
+            self.dup_result
+        }
+    }
+
+    struct TrackingMemory {
+        view: MemoryView,
+        uuid_result: Result<Result<[u8; 16], NvStatus>, Unavailable>,
+        iommu_count: i32,
+    }
+    impl Memory for TrackingMemory {
+        fn memory(
+            &mut self,
+            _client: u32,
+            _handle: u32,
+        ) -> Result<Result<MemoryView, NvStatus>, Unavailable> {
+            Ok(Ok(self.view))
+        }
+        fn descriptor(&mut self, _descriptor: u64) -> Result<MemoryView, Unavailable> {
+            Ok(self.view)
+        }
+        fn release_descriptor(&mut self, _descriptor: u64) -> Result<(), Unavailable> {
+            Ok(())
+        }
+        fn page_addresses(
+            &mut self,
+            _descriptor: u64,
+            _offset: u64,
+            _page_size: u64,
+            out: &mut [u64],
+        ) -> Result<(), Unavailable> {
+            out.fill(0x2000);
+            Ok(())
+        }
+        fn map_iommu(&mut self, _descriptor: u64) -> Result<NvStatus, Unavailable> {
+            self.iommu_count += 1;
+            Ok(status::OK)
+        }
+        fn unmap_iommu(&mut self, _descriptor: u64) -> Result<(), Unavailable> {
+            self.iommu_count -= 1;
+            Ok(())
+        }
+        fn gpu_uuid(
+            &mut self,
+            _descriptor: u64,
+        ) -> Result<Result<[u8; 16], NvStatus>, Unavailable> {
+            self.uuid_result
+        }
+        fn evict_l2_system_memory(&mut self) -> Result<(), Unavailable> {
+            Ok(())
+        }
+    }
+
+    fn test_device() -> Device {
+        Device {
+            at: (0, 0),
+            session: super::super::gpu_ops::Session {
+                handle: 0xc1d0_0001,
+            },
+            handle: 0x10,
+            subhandle: 0x20,
+            device_instance: 0,
+            subdevice_instance: 0,
+            gpu_id: 0xb300,
+            classes: super::super::gpu_ops::DeviceClasses::default(),
+            is_tcc_mode: false,
+            is_wddm_mode: true,
+            is_mig_device: false,
+            fb: super::super::device::FbInfo::default(),
+            info: super::super::gpu_ops::GpuInfo([0; super::super::gpu_ops::GPU_INFO_SIZE]),
+            paging_channel_mutex: false,
+        }
+    }
+
+    fn sysmem_view(parent: ResourceKind) -> MemoryView {
+        MemoryView {
+            descriptor: 7,
+            space: MemorySpace::System,
+            gpu_id: Some(0xb300),
+            parent,
+            page_size: 0x1000,
+            size: 0x4000,
+            actual_size: 0x4000,
+            contiguous: true,
+            pte_kind: 0,
+            mapping_kind: 0,
+            compressible: false,
+            gpu_uncached: false,
+            device_read_only: false,
+            encrypted: false,
+            privileged: false,
+            map_syscoh_over_bar1: false,
+            egm: false,
+            device_descendant: true,
+        }
+    }
+
+    #[test]
+    fn dup_memory_unmaps_iommu_on_every_failure_after_map() {
+        let device = test_device();
+
+        // 1) fill_memory_info returns an RM NvStatus error.
+        let mut api = StubApi {
+            dup_result: Ok(status::OK),
+        };
+        let mut mem = TrackingMemory {
+            view: sysmem_view(ResourceKind::Device),
+            uuid_result: Ok(Err(status::INVALID_STATE)),
+            iommu_count: 0,
+        };
+        let mut out = MemoryInfo([0; MEMORY_INFO_SIZE]);
+        let res = dup_memory(
+            &mut api,
+            &mut StubObjects,
+            &mut mem,
+            &mut StubLocks,
+            &device,
+            0x1,
+            0x2,
+            Some(&mut out),
+        );
+        assert_eq!(res, Ok(Err(status::INVALID_STATE)));
+        assert_eq!(mem.iommu_count, 0);
+
+        // 2) fill_memory_info returns Err(Unavailable).
+        mem.uuid_result = Err(Unavailable("uuid unavailable"));
+        let res = dup_memory(
+            &mut api,
+            &mut StubObjects,
+            &mut mem,
+            &mut StubLocks,
+            &device,
+            0x1,
+            0x2,
+            Some(&mut out),
+        );
+        assert!(res.is_err());
+        assert_eq!(mem.iommu_count, 0);
+
+        // 3) Unsupported parent kind returns Err(Unavailable).
+        mem.uuid_result = Ok(Ok([0x33; 16]));
+        mem.view = sysmem_view(ResourceKind::Client);
+        let res = dup_memory(
+            &mut api,
+            &mut StubObjects,
+            &mut mem,
+            &mut StubLocks,
+            &device,
+            0x1,
+            0x2,
+            Some(&mut out),
+        );
+        assert!(res.is_err());
+        assert_eq!(mem.iommu_count, 0);
+
+        // 4) dup_object returns an RM NvStatus error.
+        mem.view = sysmem_view(ResourceKind::Device);
+        api.dup_result = Ok(status::INVALID_OBJECT_HANDLE);
+        let res = dup_memory(
+            &mut api,
+            &mut StubObjects,
+            &mut mem,
+            &mut StubLocks,
+            &device,
+            0x1,
+            0x2,
+            Some(&mut out),
+        );
+        assert_eq!(res, Ok(Err(status::INVALID_OBJECT_HANDLE)));
+        assert_eq!(mem.iommu_count, 0);
+
+        // 5) dup_object returns Err(Unavailable).
+        api.dup_result = Err(Unavailable("dup unavailable"));
+        let res = dup_memory(
+            &mut api,
+            &mut StubObjects,
+            &mut mem,
+            &mut StubLocks,
+            &device,
+            0x1,
+            0x2,
+            Some(&mut out),
+        );
+        assert!(res.is_err());
+        assert_eq!(mem.iommu_count, 0);
+
+        // 6) Success retains the mapping count of 1.
+        api.dup_result = Ok(status::OK);
+        let res = dup_memory(
+            &mut api,
+            &mut StubObjects,
+            &mut mem,
+            &mut StubLocks,
+            &device,
+            0x1,
+            0x2,
+            Some(&mut out),
+        );
+        assert_eq!(res, Ok(Ok(0x5555)));
+        assert_eq!(mem.iommu_count, 1);
     }
 }
