@@ -29,6 +29,7 @@ pub mod ofa_nvjpg;
 pub mod pci_cfg;
 pub mod pci_inventory;
 pub mod pre_gsp;
+pub mod prom_vbios;
 pub mod rc_watchdog;
 pub mod registers;
 pub mod reply_wait;
@@ -132,6 +133,7 @@ pub struct GpuAdapter {
     pub pci_device_id: u16,
     pub boot_probe: Option<BootProbe>,
     pub identity: Option<ProbedIdentity>,
+    pub vbios_version: Option<prom_vbios::VbiosVersion>,
 }
 
 impl GpuAdapter {
@@ -159,7 +161,18 @@ impl GpuAdapter {
             pci_device_id: 0,
             boot_probe: None,
             identity: None,
+            vbios_version: None,
         }
+    }
+
+    /// Reads the live VBIOS version from BAR0 PROM (`0x0030_0000`) when BAR0 covers the PROM
+    /// window (`#236`). Reads only; leaves `vbios_version` as `None` if PROM is unavailable.
+    pub fn probe_vbios_version(&mut self, mmio: &impl MmioAccess) {
+        self.vbios_version = if self.bar0.size >= prom_vbios::PROM_MIN_BAR0_BYTES {
+            prom_vbios::VbiosVersion::read_from_mmio(mmio)
+        } else {
+            None
+        };
     }
 
     /// For callers without a PCI snapshot. Leave the device ID unknown.
@@ -232,6 +245,7 @@ impl GpuAdapter {
         self.pci_device_id = pci_dev_id;
         self.boot_probe = Some(probe);
         self.identity = Some(identity);
+        self.vbios_version = None;
         self.lifecycle = AdapterLifecycle::Started;
         Ok(identity)
     }
@@ -250,6 +264,7 @@ impl GpuAdapter {
         if self.lifecycle == AdapterLifecycle::Started {
             self.lifecycle = AdapterLifecycle::Stopped;
         }
+        self.vbios_version = None;
     }
 
     pub fn remove(&mut self) {

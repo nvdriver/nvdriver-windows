@@ -8256,3 +8256,38 @@ fn admin_nvos54_gr_get_info_preserves_ioctl_header_and_encodes_status_at_payload
         assert_eq!(decoded_ok.status, NvStatus::OK.0);
     });
 }
+
+#[test]
+fn gpu_version_reports_live_prom_vbios_when_probed() {
+    use nv_win_abi::wddm::QueryAdapterInfoType;
+    use nv_win_core::gpu::prom_vbios::VbiosVersion;
+
+    with_adapter(|ctx| {
+        ctx.adapter.vbios_version = Some(VbiosVersion {
+            version: 0x9805_5f00,
+            oem_version: 0xc7,
+        });
+        let mut out = [0u8; 0x80];
+        let mut arg = DxgkArgQueryAdapterInfo {
+            r#type: QueryAdapterInfoType::GpuVersion as u32,
+            _pad0: 0,
+            input_data: core::ptr::null_mut(),
+            input_data_size: 0,
+            _pad1: 0,
+            output_data: out.as_mut_ptr().cast(),
+            output_data_size: out.len() as u32,
+            flags: 0,
+            h_kmd_process_handle: core::ptr::null_mut(),
+        };
+        let st =
+            unsafe { dxgk_ddi_query_adapter_info(core::ptr::from_mut(ctx).cast(), &raw mut arg) };
+        assert_eq!(st, 0);
+        let expected = b"98.05.5F.00.C7";
+        for (i, &b) in expected.iter().enumerate() {
+            assert_eq!(out[i * 2], b);
+            assert_eq!(out[i * 2 + 1], 0);
+        }
+        assert_eq!(out[expected.len() * 2], 0);
+        assert_eq!(out[expected.len() * 2 + 1], 0);
+    });
+}

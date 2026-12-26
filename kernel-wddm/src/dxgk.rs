@@ -2870,6 +2870,7 @@ unsafe fn start_runtime(
     ) {
         return status.raw();
     }
+    ctx.adapter.probe_vbios_version(&ctx.bar0_map);
 
     // The live session implementation supports Blackwell2. A terminal
     // error on this path cannot fall through to adapter publication.
@@ -4207,10 +4208,15 @@ unsafe extern "system" fn dxgk_ddi_query_adapter_info(
                 };
                 out.fill(0);
                 // DXGK_GPUVERSION: BiosVersion[32] (UTF-16LE @ +0x00), GpuArchitecture[32] (@ +0x40).
-                // Non-GB202 uses an unverified placeholder BIOS string until live VBIOS version readout lands.
-                let bios: &[u8] = match ctx.adapter.identity.map(|id| id.boot_id.chip_id) {
-                    Some(0x1b2) | None => b"98.02.2E.00.01",
-                    _ => b"00.00.00.00.00", // unverified placeholder
+                // Use the live PROM BIT BIOSDATA revision when probed (#236); fall back to the
+                // captured GB202 string or placeholder when PROM is unavailable.
+                let live_bios = ctx.adapter.vbios_version.map(|v| v.format_ascii());
+                let bios: &[u8] = match &live_bios {
+                    Some(buf) => buf.as_slice(),
+                    None => match ctx.adapter.identity.map(|id| id.boot_id.chip_id) {
+                        Some(0x1b2) | None => b"98.02.2E.00.01",
+                        _ => b"00.00.00.00.00",
+                    },
                 };
                 for (i, &b) in bios.iter().take(31).enumerate() {
                     out[i * 2] = b;
