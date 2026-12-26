@@ -16,7 +16,7 @@
 use nv_win_abi::NvStatus;
 
 /// `NV_ERR_INVALID_PARAM_STRUCT` (`0x3a`).
-const INVALID_PARAM_STRUCT: NvStatus = NvStatus(0x3a);
+pub const INVALID_PARAM_STRUCT: NvStatus = NvStatus(0x3a);
 
 /// Largest V2 parameter struct across all supported `*_GET_CAPS` commands
 /// (`sizeof(NV0080_CTRL_GR_GET_CAPS_V2_PARAMS) == 48`).

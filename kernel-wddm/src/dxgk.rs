@@ -8469,6 +8469,72 @@ unsafe extern "system" fn dxgk_ddi_control_interrupt(
     }
 }
 
+/// Dispatches the 7 pointer-bearing v1 `*_GET_CAPS` controls at `PASSIVE_LEVEL` for both
+/// `RM_CONTROL_INLINE` (`0x0500_002b`) and `RM_CONTROL` (`0x0500_0024`) escapes (#280).
+///
+/// Kept `#[inline(never)]` so `dxgk_ddi_escape`'s stack frame does not grow.
+#[inline(never)]
+unsafe fn dxgk_try_caps_v1(ctx_ptr: *mut WddmAdapterContext, buf: &mut [u8]) -> Option<i32> {
+    use nv_win_core::rmapi::caps_v1;
+    if buf.len() < 0x44 {
+        return None;
+    }
+    let eid = u32::from_le_bytes(buf[0x10..0x14].try_into().unwrap());
+    let cmd = u32::from_le_bytes(buf[0x38..0x3c].try_into().unwrap());
+    let spec = caps_v1::lookup_caps_v1(cmd)?;
+    let h_client = u32::from_le_bytes(buf[0x30..0x34].try_into().unwrap());
+    let h_object = u32::from_le_bytes(buf[0x34..0x38].try_into().unwrap());
+    if eid == 0x0500_002b {
+        let psize = u32::from_le_bytes(buf[0x3c..0x40].try_into().unwrap()) as usize;
+        let rm_st = if psize != spec.v1_size || 0x44usize.saturating_add(psize) > buf.len() {
+            caps_v1::INVALID_PARAM_STRUCT
+        } else {
+            unsafe {
+                crate::admin::admin_caps_v1(
+                    ctx_ptr,
+                    h_client,
+                    h_object,
+                    cmd,
+                    &buf[0x44..0x44 + psize],
+                    |va, src| crate::nt::copy_to_user(va, src),
+                )
+            }
+            .unwrap_or(nv_win_abi::NvStatus::NOT_SUPPORTED)
+        };
+        buf[0x40..0x44].copy_from_slice(&rm_st.0.to_le_bytes());
+        buf[0x2c..0x30].copy_from_slice(&0u32.to_le_bytes());
+        return Some(NtStatus::SUCCESS.raw());
+    }
+    if eid == 0x0500_0024 && buf.len() >= 0x50 {
+        let params_uptr = u64::from_le_bytes(buf[0x40..0x48].try_into().unwrap());
+        let psize = u32::from_le_bytes(buf[0x48..0x4c].try_into().unwrap()) as usize;
+        let rm_st = if psize != spec.v1_size || psize > 24 {
+            caps_v1::INVALID_PARAM_STRUCT
+        } else {
+            let mut pbuf = [0u8; 24];
+            if unsafe { crate::nt::copy_from_user(params_uptr, &mut pbuf[..psize]) } {
+                unsafe {
+                    crate::admin::admin_caps_v1(
+                        ctx_ptr,
+                        h_client,
+                        h_object,
+                        cmd,
+                        &pbuf[..psize],
+                        |va, src| crate::nt::copy_to_user(va, src),
+                    )
+                }
+                .unwrap_or(nv_win_abi::NvStatus::NOT_SUPPORTED)
+            } else {
+                nv_win_abi::NvStatus::INVALID_ARGUMENT
+            }
+        };
+        buf[0x4c..0x50].copy_from_slice(&rm_st.0.to_le_bytes());
+        buf[0x2c..0x30].copy_from_slice(&0u32.to_le_bytes());
+        return Some(NtStatus::SUCCESS.raw());
+    }
+    None
+}
+
 unsafe extern "system" fn dxgk_ddi_escape(
     miniport_device_context: Pvoid,
     escape: *const DxgkArgEscape,
@@ -8665,6 +8731,12 @@ unsafe extern "system" fn dxgk_ddi_escape(
                 }
             }
         }
+    }
+    // Handle the 7 pointer-bearing v1 `*_GET_CAPS` controls (including `0x0080_1b01` NVENC,
+    // `0x0080_1c01` NVDEC, and `0x2080_2a01` CE) at PASSIVE_LEVEL before raising to
+    // DISPATCH_LEVEL (both 0x0500_002b inline and 0x0500_0024 out-of-line, #280).
+    if let Some(nt) = unsafe { dxgk_try_caps_v1(ctx_ptr, buf) } {
+        return nt;
     }
     // Handle pointer-bearing `NV2080_CTRL_CMD_BUS_GET_INFO` (`0x2080_1802`) and
     // `NV2080_CTRL_CMD_CLK_GET_INFO` (`0x2080_1002`) at PASSIVE_LEVEL for D3DKMTEscape callers

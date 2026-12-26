@@ -8678,3 +8678,394 @@ fn admin_rm_control_forwards_flat_0073_and_blocks_pointer_0073() {
         }
     });
 }
+
+#[test]
+fn admin_caps_v1_translates_live_gsp_and_dxgk_escapes() {
+    use crate::dma::{DmaAllocation, DEFAULT_DMA_MAX_PHYS};
+    use crate::gsp_session::GspRuntimeSession;
+    use crate::pci::MappedBar0;
+    use nv_win_abi::wddm::{
+        esc_id, NvAdminIoctlHeader, NvlEscapeHeader, PciResourceBar, RmAlloc21,
+        RmControlInlineHeader, NVL_ESC_CLIENT_SIGNATURE, NVL_ESC_HEADER_BYTES, NVL_ESC_SIGNATURE,
+        NVL_ESC_STATUS_SUCCESS, NVL_ESC_VERSION_1_2,
+    };
+    use nv_win_abi::{NvStatus, RmControl, Wire};
+    use nv_win_core::gpu::gsp_rpc::{
+        func, pack_message_620, unpack_message_620, RmControlHeader, RpcHeader, MSG_PAGE_BYTES,
+        NVDM_TYPE_RM_RPC, NV_PGSP_QUEUE_TAIL_0, RM_CONTROL_HEADER_BYTES,
+    };
+    use nv_win_core::rmapi::caps_v1::{cmd as caps_cmd, INVALID_PARAM_STRUCT};
+    use nv_win_core::rmapi::{rm_class, RmServer};
+
+    let alloc = |rm: &mut RmServer, h_root: u32, h_parent: u32, h_new: u32, class: u32| -> u32 {
+        let mut buf = [0u8; NVL_ESC_HEADER_BYTES + RmAlloc21::SIZE];
+        NvlEscapeHeader {
+            signature: NVL_ESC_SIGNATURE,
+            version: NVL_ESC_VERSION_1_2,
+            size: buf.len() as u32,
+            client_signature: NVL_ESC_CLIENT_SIGNATURE,
+            escape_id: esc_id::RM_ALLOC_NVOS21,
+            reserved0: [0; 3],
+            context_id: 0,
+            reserved1: [0; 3],
+        }
+        .encode(&mut buf[..NVL_ESC_HEADER_BYTES])
+        .unwrap();
+        RmAlloc21 {
+            h_root,
+            h_parent,
+            h_new,
+            class,
+            params: 0,
+            status: 0,
+            _pad: 0,
+        }
+        .encode(&mut buf[NVL_ESC_HEADER_BYTES..])
+        .unwrap();
+        rm.dispatch_nvl_escape(None, &mut buf).unwrap();
+        let out = RmAlloc21::decode(&buf[NVL_ESC_HEADER_BYTES..]).unwrap();
+        assert_eq!(out.status, NvStatus::OK.0);
+        out.h_new
+    };
+
+    let push_reply = |gsp: &mut GspRuntimeSession,
+                      slot: u32,
+                      seq: u32,
+                      object: u32,
+                      cmd: u32,
+                      status: u32,
+                      params: &[u8]| {
+        let total = RM_CONTROL_HEADER_BYTES + params.len();
+        let mut body = std::vec![0u8; total];
+        RmControlHeader {
+            client: 0xc1d0_0001,
+            object,
+            cmd,
+            status,
+            params_size: params.len() as u32,
+            flags: 0,
+            metadata: [0, 0],
+        }
+        .encode(params, &mut body)
+        .unwrap();
+        let mut rpc = RpcHeader::request(func::GSP_RM_CONTROL, total as u32, seq, 0);
+        rpc.rpc_result = 0;
+        let mut page = [0u8; MSG_PAGE_BYTES];
+        pack_message_620(&mut page, NVDM_TYPE_RM_RPC, &rpc, &body, false, None).unwrap();
+        let off = gsp.queues.msgq_entry(slot) as usize;
+        let mem = unsafe { gsp.shm_dma.as_mut().unwrap().as_bytes_mut() };
+        mem[off..off + MSG_PAGE_BYTES].copy_from_slice(&page);
+    };
+
+    with_adapter(|ctx| {
+        ctx.bar0_map = unsafe {
+            MappedBar0::map(PciResourceBar {
+                bar_index: 0,
+                flags: 0,
+                physical_address: 0x1000,
+                size: 0x112000,
+            })
+        }
+        .unwrap();
+        ctx.gsp_session = unsafe { GspRuntimeSession::alloc_uninit() };
+        assert!(!ctx.gsp_session.is_null());
+        let gsp = unsafe { &mut *ctx.gsp_session };
+        gsp.shm_dma = unsafe {
+            DmaAllocation::alloc_coherent(gsp.queues.total_bytes() as usize, DEFAULT_DMA_MAX_PHYS)
+        };
+        assert!(gsp.shm_dma.is_some());
+        gsp.ready = true;
+        gsp.static_info.internal_client = 0xc1d0_0001;
+        gsp.static_info.internal_device = 0x0080_0001;
+        gsp.internal_subdevice = 0x2080_0001;
+
+        let client_a = alloc(&mut ctx.rm_server, 0, 0, 0, rm_class::NV01_ROOT_CLIENT);
+        let dev_a = alloc(
+            &mut ctx.rm_server,
+            client_a,
+            client_a,
+            0x0080_000a,
+            rm_class::NV01_DEVICE_0,
+        );
+        let sub_a = alloc(
+            &mut ctx.rm_server,
+            client_a,
+            dev_a,
+            0x2080_000a,
+            rm_class::NV20_SUBDEVICE_0,
+        );
+        let client_b = alloc(&mut ctx.rm_server, 0, 0, 0, rm_class::NV01_ROOT_CLIENT);
+
+        // Slot 0: 0x0080_1b02 (NVENC_GET_CAPS_V2, 12 B -> capsTbl[0..6])
+        let mut nvenc_v2 = [0u8; 12];
+        nvenc_v2[..6].copy_from_slice(&[0x11, 0x22, 0x33, 0x44, 0x55, 0x66]);
+        push_reply(
+            gsp,
+            0,
+            0,
+            0x0080_0001,
+            caps_cmd::NV0080_CTRL_CMD_NVENC_GET_CAPS_V2,
+            0,
+            &nvenc_v2,
+        );
+        // Slot 1: 0x0080_1c02 (NVDEC_GET_CAPS_V2, 12 B -> capsTbl[0..8], instanceId = 2)
+        let mut nvdec_v2 = [0u8; 12];
+        nvdec_v2[..8].copy_from_slice(&[0xa1, 0xa2, 0xa3, 0xa4, 0xa5, 0xa6, 0xa7, 0xa8]);
+        nvdec_v2[8..12].copy_from_slice(&2u32.to_le_bytes());
+        push_reply(
+            gsp,
+            1,
+            1,
+            0x0080_0001,
+            caps_cmd::NV0080_CTRL_CMD_NVDEC_GET_CAPS_V2,
+            0,
+            &nvdec_v2,
+        );
+        // Slot 2: 0x2080_2a07 (CE_GET_PHYSICAL_CAPS via CE_GET_CAPS_V2, 8 B -> capsTbl[4..6])
+        let mut ce_phys = [0u8; 8];
+        ce_phys[0..4].copy_from_slice(&0x10u32.to_le_bytes());
+        ce_phys[4..6].copy_from_slice(&[0x5a, 0xc3]);
+        push_reply(gsp, 2, 2, 0x2080_0001, 0x2080_2a07, 0, &ce_phys);
+        // Slot 3: NVENC_GET_CAPS_V2 again for handle_admin_rm_control_nvos54 end-to-end test.
+        push_reply(
+            gsp,
+            3,
+            3,
+            0x0080_0001,
+            caps_cmd::NV0080_CTRL_CMD_NVENC_GET_CAPS_V2,
+            0,
+            &nvenc_v2,
+        );
+        ctx.bar0_map.write32(NV_PGSP_QUEUE_TAIL_0, 4);
+
+        let ctx_ptr = core::ptr::from_mut(ctx);
+
+        // 1. NVENC_GET_CAPS (0x0080_1b01) translates to 0x0080_1b02 and copies 6 bytes out.
+        let mut p16 = [0u8; 16];
+        p16[0..4].copy_from_slice(&6u32.to_le_bytes());
+        p16[8..16].copy_from_slice(&0x30000u64.to_le_bytes());
+        let mut out6 = [0u8; 6];
+        assert_eq!(
+            unsafe {
+                crate::admin::admin_caps_v1(
+                    ctx_ptr,
+                    client_a,
+                    dev_a,
+                    caps_cmd::NV0080_CTRL_CMD_NVENC_GET_CAPS,
+                    &p16,
+                    |va, src| {
+                        assert_eq!(va, 0x30000);
+                        out6.copy_from_slice(src);
+                        true
+                    },
+                )
+            },
+            Some(NvStatus::OK)
+        );
+        assert_eq!(out6, [0x11, 0x22, 0x33, 0x44, 0x55, 0x66]);
+
+        // 2. NVDEC_GET_CAPS (0x0080_1c01, 24 B) forwards instanceId = 2 and copies 8 bytes out.
+        let mut p24 = [0u8; 24];
+        p24[0..4].copy_from_slice(&8u32.to_le_bytes());
+        p24[8..16].copy_from_slice(&0x40000u64.to_le_bytes());
+        p24[16..20].copy_from_slice(&2u32.to_le_bytes());
+        let mut out8 = [0u8; 8];
+        assert_eq!(
+            unsafe {
+                crate::admin::admin_caps_v1(
+                    ctx_ptr,
+                    client_a,
+                    dev_a,
+                    caps_cmd::NV0080_CTRL_CMD_NVDEC_GET_CAPS,
+                    &p24,
+                    |va, src| {
+                        assert_eq!(va, 0x40000);
+                        out8.copy_from_slice(src);
+                        true
+                    },
+                )
+            },
+            Some(NvStatus::OK)
+        );
+        assert_eq!(out8, [0xa1, 0xa2, 0xa3, 0xa4, 0xa5, 0xa6, 0xa7, 0xa8]);
+        // Verify transmitted GSP-RM cmdq slot 1 carried instanceId = 2 at V2 offset +8.
+        {
+            let gsp_ref = unsafe { &*ctx.gsp_session };
+            let mem = unsafe { gsp_ref.shm_dma.as_ref().unwrap().as_bytes() };
+            let off1 = gsp_ref.queues.cmdq_entry(1) as usize;
+            let (_, _, body1) =
+                unpack_message_620(&mem[off1..off1 + MSG_PAGE_BYTES], false).unwrap();
+            let (hdr1, req1) = RmControlHeader::decode(body1).unwrap();
+            assert_eq!(hdr1.cmd, caps_cmd::NV0080_CTRL_CMD_NVDEC_GET_CAPS_V2);
+            assert_eq!(u32::from_le_bytes(req1[8..12].try_into().unwrap()), 2);
+        }
+
+        // 3. CE_GET_CAPS (0x2080_2a01, 16 B) translates -> 0x2080_2a03 -> 0x2080_2a07.
+        let mut ce16 = [0u8; 16];
+        ce16[0..4].copy_from_slice(&0x10u32.to_le_bytes());
+        ce16[4..8].copy_from_slice(&2u32.to_le_bytes());
+        ce16[8..16].copy_from_slice(&0x50000u64.to_le_bytes());
+        let mut out2 = [0u8; 2];
+        assert_eq!(
+            unsafe {
+                crate::admin::admin_caps_v1(
+                    ctx_ptr,
+                    client_a,
+                    sub_a,
+                    caps_cmd::NV2080_CTRL_CMD_CE_GET_CAPS,
+                    &ce16,
+                    |va, src| {
+                        assert_eq!(va, 0x50000);
+                        out2.copy_from_slice(src);
+                        true
+                    },
+                )
+            },
+            Some(NvStatus::OK)
+        );
+        assert_eq!(out2, [0x5a, 0xc3]);
+
+        // 4. Validation & ownership errors: wrong size, null ptr, cross-client handle.
+        assert_eq!(
+            unsafe {
+                crate::admin::admin_caps_v1(
+                    ctx_ptr,
+                    client_a,
+                    dev_a,
+                    caps_cmd::NV0080_CTRL_CMD_NVENC_GET_CAPS,
+                    &[0u8; 8],
+                    |_, _| true,
+                )
+            },
+            Some(INVALID_PARAM_STRUCT)
+        );
+        assert_eq!(
+            unsafe {
+                crate::admin::admin_caps_v1(
+                    ctx_ptr,
+                    client_b,
+                    dev_a,
+                    caps_cmd::NV0080_CTRL_CMD_NVENC_GET_CAPS,
+                    &p16,
+                    |_, _| true,
+                )
+            },
+            Some(NvStatus::OBJECT_NOT_FOUND)
+        );
+        // Inline escape with wrong psize returns INVALID_PARAM_STRUCT without hitting GSP.
+        let mut bad_inline = [0u8; NVL_ESC_HEADER_BYTES + RmControlInlineHeader::SIZE + 8];
+        NvlEscapeHeader {
+            signature: NVL_ESC_SIGNATURE,
+            version: NVL_ESC_VERSION_1_2,
+            size: bad_inline.len() as u32,
+            client_signature: NVL_ESC_CLIENT_SIGNATURE,
+            escape_id: esc_id::RM_CONTROL_INLINE,
+            reserved0: [0; 3],
+            context_id: 0,
+            reserved1: [0; 3],
+        }
+        .encode(&mut bad_inline[..NVL_ESC_HEADER_BYTES])
+        .unwrap();
+        RmControlInlineHeader {
+            h_client: client_a,
+            h_object: dev_a,
+            cmd: caps_cmd::NV0080_CTRL_CMD_NVENC_GET_CAPS,
+            params_size: 8,
+            status: 0,
+        }
+        .encode(
+            &mut bad_inline
+                [NVL_ESC_HEADER_BYTES..NVL_ESC_HEADER_BYTES + RmControlInlineHeader::SIZE],
+        )
+        .unwrap();
+        assert_eq!(
+            unsafe { super::dxgk_try_caps_v1(ctx_ptr, &mut bad_inline) },
+            Some(nv_win_abi::NtStatus::SUCCESS.raw())
+        );
+        let bad_out = RmControlInlineHeader::decode(
+            &bad_inline[NVL_ESC_HEADER_BYTES..NVL_ESC_HEADER_BYTES + RmControlInlineHeader::SIZE],
+        )
+        .unwrap();
+        assert_eq!(bad_out.status, INVALID_PARAM_STRUCT.0);
+
+        // 5. End-to-end NvAdminDevice NVOS54 (0x0500_0024) path copies capsTbl into user memory.
+        const ESC_LEN: usize = NVL_ESC_HEADER_BYTES + RmControl::SIZE;
+        const PAYLOAD_OFF: usize = NvAdminIoctlHeader::SIZE + NVL_ESC_HEADER_BYTES;
+        const TOTAL: usize = NvAdminIoctlHeader::SIZE + ESC_LEN;
+        let mut caps_dst = std::boxed::Box::new([0u8; 6]);
+        assert!((caps_dst.as_ptr() as u64) < 0x0000_7fff_ffff_0000);
+        let mut v1_box = std::boxed::Box::new([0u8; 16]);
+        v1_box[0..4].copy_from_slice(&6u32.to_le_bytes());
+        v1_box[8..16].copy_from_slice(&(caps_dst.as_mut_ptr() as u64).to_le_bytes());
+        let mut admin_buf = [0u8; TOTAL];
+        NvAdminIoctlHeader {
+            adapter_id: 0,
+            flags: 0,
+            escape_size: ESC_LEN as u32,
+        }
+        .encode(&mut admin_buf[..NvAdminIoctlHeader::SIZE])
+        .unwrap();
+        NvlEscapeHeader {
+            signature: NVL_ESC_SIGNATURE,
+            version: NVL_ESC_VERSION_1_2,
+            size: ESC_LEN as u32,
+            client_signature: NVL_ESC_CLIENT_SIGNATURE,
+            escape_id: esc_id::RM_CONTROL,
+            reserved0: [0; 3],
+            context_id: 0,
+            reserved1: [0; 3],
+        }
+        .encode(&mut admin_buf[NvAdminIoctlHeader::SIZE..PAYLOAD_OFF])
+        .unwrap();
+        RmControl {
+            h_client: client_a,
+            h_object: dev_a,
+            cmd: caps_cmd::NV0080_CTRL_CMD_NVENC_GET_CAPS,
+            flags: 0,
+            params: v1_box.as_mut_ptr() as u64,
+            params_size: 16,
+            status: 0x1234_5678,
+        }
+        .encode(&mut admin_buf[PAYLOAD_OFF..PAYLOAD_OFF + RmControl::SIZE])
+        .unwrap();
+        assert_eq!(
+            unsafe { crate::admin::handle_admin_rm_control_nvos54(ctx_ptr, &mut admin_buf) },
+            Ok(TOTAL)
+        );
+        assert_eq!(
+            u32::from_le_bytes(
+                admin_buf[NvAdminIoctlHeader::SIZE + 0x2c..NvAdminIoctlHeader::SIZE + 0x30]
+                    .try_into()
+                    .unwrap()
+            ),
+            NVL_ESC_STATUS_SUCCESS
+        );
+        let admin_out =
+            RmControl::decode(&admin_buf[PAYLOAD_OFF..PAYLOAD_OFF + RmControl::SIZE]).unwrap();
+        assert_eq!(admin_out.status, NvStatus::OK.0);
+        assert_eq!(*caps_dst, [0x11, 0x22, 0x33, 0x44, 0x55, 0x66]);
+        assert_eq!(unsafe { (*ctx.gsp_session).rpc_seq }, 4);
+
+        // 6. Fatal GSP refusal returns RESET_REQUIRED rather than silently masking via fallback.
+        unsafe { (*ctx.gsp_session).health.set_fatal() };
+        assert_eq!(
+            unsafe {
+                crate::admin::admin_caps_v1(
+                    ctx_ptr,
+                    client_a,
+                    dev_a,
+                    caps_cmd::NV0080_CTRL_CMD_NVENC_GET_CAPS,
+                    &p16,
+                    |_, _| true,
+                )
+            },
+            Some(NvStatus::RESET_REQUIRED)
+        );
+
+        unsafe {
+            GspRuntimeSession::destroy(ctx.gsp_session);
+            ctx.gsp_session = core::ptr::null_mut();
+            ctx.bar0_map.unmap();
+        }
+    });
+}
