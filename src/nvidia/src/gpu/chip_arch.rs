@@ -133,6 +133,49 @@ impl ArchFamily {
     }
 }
 
+/// Pre-GSP discrete chip identifiers (`nvdriver` `legacy_hal::chip::ChipId`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LegacyChipId {
+    Gk104,
+    Gk106,
+    Gk107,
+    Gm107,
+    Gm108,
+    Gm200,
+    Gm204,
+    Gm206,
+    Gp100,
+    Gp102,
+    Gp104,
+    Gp106,
+    Gp107,
+    Gp108,
+}
+
+impl LegacyChipId {
+    pub const fn is_kepler(self) -> bool {
+        matches!(self, Self::Gk104 | Self::Gk106 | Self::Gk107)
+    }
+
+    pub const fn is_maxwell(self) -> bool {
+        matches!(
+            self,
+            Self::Gm107 | Self::Gm108 | Self::Gm200 | Self::Gm204 | Self::Gm206
+        )
+    }
+
+    pub const fn is_maxwell_gen1(self) -> bool {
+        matches!(self, Self::Gm107 | Self::Gm108)
+    }
+
+    pub const fn is_pascal(self) -> bool {
+        matches!(
+            self,
+            Self::Gp100 | Self::Gp102 | Self::Gp104 | Self::Gp106 | Self::Gp107 | Self::Gp108
+        )
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -2,9 +2,15 @@
 //! Mirrors `nvdriver/src/nvidia/src/gpu.rs` for Windows WDDM miniport states.
 
 pub mod ada_tensor_unlock;
+pub mod bar0_poll;
 pub mod bringup;
+pub mod bus_stage;
 pub mod chip_arch;
 pub mod clock;
+pub mod clock_gating;
+pub mod clock_gating_feature_tables;
+pub mod clock_gating_providers;
+pub mod clock_gating_tables;
 pub mod cuda_limit;
 pub mod display;
 pub mod dp_aux;
@@ -40,7 +46,11 @@ pub mod instances;
 pub mod interrupts;
 pub mod intr_table;
 pub mod inventory;
+pub mod kernel_mc;
 pub mod maxwell_clock;
+pub mod mc_init;
+pub mod mc_load;
+pub mod mc_reset;
 pub mod mig_fabric;
 pub mod mig_partitions;
 pub mod nvlink;
@@ -62,10 +72,13 @@ pub mod rom_bit;
 pub mod rom_validate;
 pub mod rtd3_pm;
 pub mod sriov_vgpu;
+pub mod stage;
 pub mod start_gate;
 pub mod startup;
 pub mod sync_timeline;
 pub mod telemetry_validity;
+#[cfg(test)]
+pub mod test_mmio;
 pub mod thermal_channels;
 pub mod thermal_sensor;
 pub mod thermal_vbios_table;

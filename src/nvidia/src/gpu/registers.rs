@@ -11,6 +11,9 @@ pub use report::*;
 mod write;
 pub use write::*;
 
+/// Legacy BAR0 mirror of PCI function-0 configuration space (`NV_PBUS_PCI_NV_0`).
+pub const PCFG_BASE: u32 = 0x88000;
+
 /// Fallible 32-bit BAR0 register I/O boundary shared by hardware state machines.
 pub trait RegisterIo {
     fn read32(&mut self, offset: u32) -> Result<u32, NvStatus>;
