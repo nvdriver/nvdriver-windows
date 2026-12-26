@@ -118,10 +118,17 @@ pub const fn accept_set_control_reply(
 }
 
 /// Per-`Device` (`0x0080`) host refcount and desync tracker for CUDA Force-P2 limits.
+///
+/// Requests on a given `Device` must be serialized across the full
+/// [`Self::plan_set_control`] -> GSP-RM RPC -> [`Self::reconcile_set_control`] cycle.
+/// While a forwarded `0x0080_2009` RPC is awaiting reconciliation (`in_flight == true`),
+/// [`Self::plan_set_control`] rejects any overlapping request with [`NV_ERR_BUSY_RETRY`]
+/// so a subsequent rollback can never discard a concurrently accepted increment.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct DeviceCudaLimit {
     pub refcnt: u32,
     pub desynced: bool,
+    pub in_flight: bool,
 }
 
 impl DeviceCudaLimit {
@@ -137,14 +144,21 @@ impl DeviceCudaLimit {
     pub fn clear(&mut self) {
         self.refcnt = 0;
         self.desynced = false;
+        self.in_flight = false;
     }
 
     /// Plans host vs. GSP-RM handling for `NV0080_CTRL_CMD_PERF_CUDA_LIMIT_SET_CONTROL`
     /// (`0x0080_1909`, 1-byte `params = [bCudaLimit]`).
     ///
+    /// Callers must serialize requests per device from `plan_set_control` through
+    /// [`Self::reconcile_set_control`]. Whenever this method returns [`SetControlPlan::Forward`],
+    /// `self.in_flight` is set and any overlapping `plan_set_control` call returns
+    /// `CompleteLocally(NV_ERR_BUSY_RETRY)` until [`Self::reconcile_set_control`] completes.
+    ///
     /// - If `params.len() != 1`: returns `CompleteLocally(NV_ERR_INVALID_ARGUMENT)`.
     /// - If `disable_cuda_p2 == true` (opt-in unlock): returns `CompleteLocally(NV_OK)` without
     ///   changing host state or forwarding to firmware.
+    /// - If `self.in_flight`: returns `CompleteLocally(NV_ERR_BUSY_RETRY)` without mutating state.
     /// - When `!self.desynced`: applies `kperfCudaLimitCliSet` refcounting and forwards
     ///   `0x0080_2009` only on `0 <-> 1` transitions.
     /// - When `self.desynced`: forwards `0x0080_2009` directly without local refcount skipping.
@@ -155,8 +169,12 @@ impl DeviceCudaLimit {
         if disable_cuda_p2 {
             return SetControlPlan::CompleteLocally(NvStatus::OK);
         }
+        if self.in_flight {
+            return SetControlPlan::CompleteLocally(NV_ERR_BUSY_RETRY);
+        }
         let enable = params[0] != 0;
         if self.desynced {
+            self.in_flight = true;
             return SetControlPlan::Forward {
                 wire_cmd: CMD_INTERNAL_PERF_CUDA_LIMIT_SET_CONTROL,
                 rollback: None,
@@ -179,6 +197,7 @@ impl DeviceCudaLimit {
         if was_active == is_active {
             SetControlPlan::CompleteLocally(NvStatus::OK)
         } else {
+            self.in_flight = true;
             SetControlPlan::Forward {
                 wire_cmd: CMD_INTERNAL_PERF_CUDA_LIMIT_SET_CONTROL,
                 rollback: Some(prev),
@@ -186,7 +205,11 @@ impl DeviceCudaLimit {
         }
     }
 
-    /// Reconciles `DeviceCudaLimit` after a forwarded `0x0080_2009` RPC settles.
+    /// Reconciles `DeviceCudaLimit` after a forwarded `0x0080_2009` RPC settles and clears
+    /// `self.in_flight`.
+    ///
+    /// Must be called once for every [`SetControlPlan::Forward`] before another request on the
+    /// same `Device` is planned.
     ///
     /// - On `Ok(NV_OK)`: keeps the updated refcount.
     /// - On ambiguous failure (`TransportFailure::Published` or `NV_ERR_TIMEOUT`): sets
@@ -198,6 +221,7 @@ impl DeviceCudaLimit {
         rollback: Option<u32>,
         result: Result<NvStatus, TransportFailure>,
     ) {
+        self.in_flight = false;
         if result == Ok(NvStatus::OK) {
             return;
         }
@@ -433,15 +457,50 @@ mod tests {
     }
 
     #[test]
+    fn overlapping_plan_while_in_flight_is_rejected_without_corrupting_refcnt() {
+        let mut dev = DeviceCudaLimit::default();
+        let plan = dev.plan_set_control(&[1], false);
+        let SetControlPlan::Forward { rollback, .. } = plan else {
+            panic!("expected Forward");
+        };
+        assert!(dev.in_flight);
+        assert_eq!(dev.refcnt, 1);
+
+        // Second enable before reconcile must be rejected with NV_ERR_BUSY_RETRY and not bump refcnt.
+        assert_eq!(
+            dev.plan_set_control(&[1], false),
+            SetControlPlan::CompleteLocally(NV_ERR_BUSY_RETRY)
+        );
+        assert_eq!(dev.refcnt, 1);
+
+        // Pre-publish failure rolls back cleanly to 0 and releases the in_flight guard.
+        dev.reconcile_set_control(
+            rollback,
+            Err(TransportFailure::NotPublished(NvStatus::INVALID_DATA)),
+        );
+        assert!(!dev.in_flight);
+        assert_eq!(dev.refcnt, 0);
+        assert_eq!(
+            dev.plan_set_control(&[1], false),
+            SetControlPlan::Forward {
+                wire_cmd: CMD_INTERNAL_PERF_CUDA_LIMIT_SET_CONTROL,
+                rollback: Some(0),
+            }
+        );
+    }
+
+    #[test]
     fn teardown_stashes_and_drains_disable_obligations_idempotently() {
         let mut pending = PendingCudaLimitDisables::new();
         let mut d1 = DeviceCudaLimit {
             refcnt: 3, // nested refcnt -> still only 1 firmware decrement
             desynced: false,
+            in_flight: false,
         };
         let mut d2 = DeviceCudaLimit {
             refcnt: 0,
             desynced: true,
+            in_flight: false,
         };
         let mut idle = DeviceCudaLimit::default();
 
@@ -475,6 +534,7 @@ mod tests {
         let mut d3 = DeviceCudaLimit {
             refcnt: 1,
             desynced: false,
+            in_flight: false,
         };
         pending.stash_from_device(&mut d3);
         assert_eq!(pending.count(), 2);
@@ -490,6 +550,7 @@ mod tests {
         let mut d4 = DeviceCudaLimit {
             refcnt: 1,
             desynced: false,
+            in_flight: false,
         };
         pending.stash_from_device(&mut d4);
         pending.drain(0, 0x0080_0001, |_, _| unreachable!());
