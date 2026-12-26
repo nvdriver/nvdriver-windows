@@ -268,14 +268,15 @@ impl<'a, B: Pool> Tree<'a, B> {
         }
         self.address(self.root.ok_or(Error::State)?)
     }
-    fn validate(&self, va: u64) -> Result<(), Error> {
+    fn validate(&self, va: u64) -> Result<u64, Error> {
         if va & 4095 != 0 {
             return Err(Error::Mmu(super::Error::Alignment));
         }
-        if va >= 1u64 << 49 {
+        let high = va >> 49;
+        if high != 0 && (high != 0x7fff || va & (1 << 48) == 0) {
             return Err(Error::Mmu(super::Error::AddressWidth));
         }
-        Ok(())
+        Ok(va & ((1u64 << 49) - 1))
     }
     fn leaf(&mut self, va: u64, create: bool) -> Result<usize, Error> {
         let mut parent = self.root.ok_or(Error::State)?;
@@ -333,7 +334,7 @@ impl<'a, B: Pool> Tree<'a, B> {
         if self.state != State::Editable {
             return Err(Error::State);
         }
-        self.validate(va)?;
+        let va = self.validate(va)?;
         self.clear_journal();
         let result = (|| {
             let leaf = self.leaf(va, !unmap)?;
@@ -443,7 +444,7 @@ impl<'a, B: Pool> Tree<'a, B> {
         if self.state != State::Editable {
             return Err(Error::State);
         }
-        self.validate(va)?;
+        let va = self.validate(va)?;
         let mut result = [0; 5];
         let mut node = self.root.ok_or(Error::State)?;
         for (index, _) in LEVEL_SHIFTS.into_iter().enumerate() {
@@ -467,7 +468,7 @@ impl<'a, B: Pool> Tree<'a, B> {
         if self.state != State::Editable {
             return Err(Error::State);
         }
-        self.validate(va)?;
+        let va = self.validate(va)?;
         let mut result = [0; 5];
         result[0] = self.root_address()?;
         for (level, shift) in LEVEL_SHIFTS.into_iter().enumerate() {

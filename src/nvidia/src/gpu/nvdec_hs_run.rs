@@ -770,7 +770,7 @@ pub(super) fn wait_halt_for<S: Io>(
 ) -> Result<NvStatus, Error> {
     let mut timeout = io.timeout_start(microseconds, flags)?;
     let mut status = NvStatus::OK;
-    while rd(io, falcon, CPUCTL)? & CPUCTL_HALTED == 0 {
+    while !cpuctl_is_halted(rd(io, falcon, CPUCTL)?) {
         status = io.timeout_check(&mut timeout, HALT_CHECK_LINE)?;
         if status == TIMEOUT {
             break;
@@ -939,12 +939,14 @@ pub(super) fn prepare_tagged<'a>(
         .header
         .allocation_size(Role::Primary)
         .map_err(Error::Unpack)?;
-    let (image, tail) = image.split_at_mut_checked(bytes).ok_or(Error::Buffer)?;
+    let decoded_bytes = source.header.decoded_size as usize;
+    let (image_alloc, tail) = image.split_at_mut_checked(bytes).ok_or(Error::Buffer)?;
     let (signature_area, tail) = tail
         .split_at_mut_checked(2 * MAX_SIGNATURE_BYTES)
         .ok_or(Error::Buffer)?;
     let buffer = tail.get_mut(..SMALL_RECORD_BYTES).ok_or(Error::Buffer)?;
-    decode(&source, image, bytes, workspace)?;
+    decode(&source, image_alloc, bytes, workspace)?;
+    let image = image_alloc.get_mut(..decoded_bytes).ok_or(Error::Layout)?;
     // The original looks the five records up before it reads any of them.
     // They are fetched again one at a time below, which keeps this frame
     // small for a kernel build.

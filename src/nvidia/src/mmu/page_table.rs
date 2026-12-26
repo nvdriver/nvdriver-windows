@@ -227,6 +227,11 @@ pub(crate) fn exercise_transitions<T: PageTable>(table: &mut T, va: u64, pte: Pt
     assert_eq!(table.state(), PageTableState::Uninitialized);
     assert!(table.map_4k(va, pte).is_err());
     assert!(table.freeze().is_err());
+
+    // Canonical sign-extended 49-bit address must work identically across every PageTable.
+    if exercise(table, 0xffff_0000_0000_1000, pte).is_err() {
+        panic!("canonical sign-extended 49-bit VA");
+    }
 }
 
 /// Runs the editing/freeze contract through any [`PageTable`]. Used by the two

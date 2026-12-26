@@ -489,6 +489,7 @@ impl<B: CpuAccessBackend, const N: usize> TableStore<B, N> {
         for (i, node) in self.nodes.iter().enumerate() {
             if let Some(node) = node {
                 pins.pins[i] = Some(self.dma.pin(node.handle, PinKind::GpuMapping)?);
+                self.dma.sync_for_device(node.handle, 0, K4)?;
             }
         }
         Ok(())
@@ -529,6 +530,12 @@ impl<B: CpuAccessBackend, const N: usize> TableStore<B, N> {
                             pins,
                         })
                     }
+                }
+                if let Err(e) = self.dma.sync_for_device(n.handle, 0, K4) {
+                    return Err(PinFailure {
+                        error: Error::Dma(e),
+                        pins,
+                    });
                 }
             }
         }
@@ -619,6 +626,8 @@ mod tests {
         allocations: BTreeMap<u64, Allocation>,
         writes: Vec<(u64, u64, usize)>,
         fail_write: usize,
+        fail_sync: usize,
+        syncs_for_device: usize,
         fail_release: bool,
     }
     struct Memory(Rc<RefCell<Observed>>);
@@ -662,6 +671,14 @@ mod tests {
             _: u64,
             _: u64,
         ) -> Result<(), BackendError> {
+            let mut s = self.0.borrow_mut();
+            if s.fail_sync > 0 {
+                s.fail_sync -= 1;
+                if s.fail_sync == 0 {
+                    return Err(BackendError(7));
+                }
+            }
+            s.syncs_for_device += 1;
             Ok(())
         }
         fn sync_for_cpu(
@@ -1034,5 +1051,52 @@ mod tests {
         assert_eq!(table.state(), State::Editable);
         table.drain().unwrap();
         other.drain().unwrap();
+    }
+
+    #[test]
+    fn freeze_and_freeze_retaining_sync_tables_and_retain_pins_on_sync_failure() {
+        let (mut table, obs) = new::<5>();
+        table.initialize().unwrap();
+        table.map_4k(0, pte()).unwrap();
+        assert_eq!(obs.borrow().syncs_for_device, 0);
+
+        // 1. Sync failure on the 3rd table during freeze() must fail and retain the taken pins.
+        obs.borrow_mut().fail_sync = 3;
+        let failure = match table.freeze() {
+            Ok(_) => panic!("freeze must fail when sync_for_device fails"),
+            Err(failure) => failure,
+        };
+        assert!(matches!(failure.error, Error::Dma(_)));
+        assert_eq!(obs.borrow().syncs_for_device, 2);
+        assert_eq!(table.state(), State::Frozen);
+        assert!(table.thaw(failure.pins).is_ok());
+        assert_eq!(table.state(), State::Editable);
+
+        // 2. Successful freeze() syncs all 5 page-table levels.
+        obs.borrow_mut().syncs_for_device = 0;
+        let pins = match table.freeze() {
+            Ok(pins) => pins,
+            Err(_) => panic!("freeze must succeed"),
+        };
+        assert_eq!(obs.borrow().syncs_for_device, 5);
+        assert!(table.thaw(pins).is_ok());
+
+        // 3. freeze_retaining() fails on sync error while retaining taken pins in target,
+        //    and syncs all 5 levels when healthy.
+        obs.borrow_mut().syncs_for_device = 0;
+        obs.borrow_mut().fail_sync = 2;
+        let mut retained = None;
+        assert!(matches!(
+            table.freeze_retaining(&mut retained),
+            Err(Error::Dma(_))
+        ));
+        assert_eq!(obs.borrow().syncs_for_device, 1);
+        assert!(table.thaw(retained.take().unwrap()).is_ok());
+
+        obs.borrow_mut().syncs_for_device = 0;
+        table.freeze_retaining(&mut retained).unwrap();
+        assert_eq!(obs.borrow().syncs_for_device, 5);
+        assert!(table.thaw(retained.take().unwrap()).is_ok());
+        table.drain().unwrap();
     }
 }

@@ -867,3 +867,65 @@ fn quadro_gv100_vpr_enabled_predicate_reads_fuse_2167c_and_runs_scrubber() {
     assert!(io.trace.iter().any(|entry| entry == "fu:2167c"));
     assert!(io.trace.iter().any(|entry| entry == "r:2167c:1"));
 }
+
+#[test]
+fn wait_halt_for_rejects_pri_fault_words() {
+    let state = Falcon::gv100_nvdec(BOOT0);
+    for fault in [0xffff_ffffu32, 0xbad0_0010, 0xbadf_5040] {
+        let mut io = model(&[], &[(NVDEC_BASE + CPUCTL, &[fault, fault])]);
+        io.checks = vec![0, TIMEOUT.0];
+        let status = wait_halt_for(&mut io, &state, HALT_TIMEOUT_US, HALT_TIMEOUT_FLAGS).unwrap();
+        assert_eq!(
+            status, TIMEOUT,
+            "fault word {fault:#x} must not look halted"
+        );
+    }
+    let mut ok_io = model(&[], &[(NVDEC_BASE + CPUCTL, &[CPUCTL_HALTED])]);
+    let status = wait_halt_for(&mut ok_io, &state, HALT_TIMEOUT_US, HALT_TIMEOUT_FLAGS).unwrap();
+    assert_eq!(status, NvStatus::OK);
+}
+
+#[test]
+fn prepare_tagged_rejects_layout_reaching_unwritten_padding_tail() {
+    // Decoded image is 300 bytes (not 256-byte aligned; allocation_size rounds up to 512).
+    // Layout claims data spans offset 256..512 (reaching into the 212-byte unwritten padding tail).
+    let decoded_len = 300usize;
+    let image_bytes = vec![0x42u8; decoded_len];
+    let mut layout_bytes = [0u8; 36];
+    let layout_words: [u32; 9] = [0, 0, 256, 256, 0, 0, 256, 0, 0];
+    for (i, w) in layout_words.iter().enumerate() {
+        layout_bytes[i * 4..(i + 1) * 4].copy_from_slice(&w.to_le_bytes());
+    }
+    let fw = container(&[
+        (0x1, BUNDLE_260, 0x23, decoded_len as u32, 0, image_bytes),
+        (0x2, BUNDLE_260, 0x18, 36, 0, layout_bytes.to_vec()),
+        (0x3, BUNDLE_260, 0x31, 4, 0, 0u32.to_le_bytes().to_vec()),
+        (0x4, BUNDLE_260, 0x32, 4, 0, 0u32.to_le_bytes().to_vec()),
+        (0x5, BUNDLE_260, 0xd, 16, 0, vec![0xaa; 16]),
+        (0x6, BUNDLE_260, 0xe, 16, 0, vec![0xbb; 16]),
+    ]);
+    let pack = Pack::parse(&fw).unwrap();
+    let mut workspace = Workspace::new();
+    let mut scratch = vec![0xeeu8; 512 + SCRATCH_TAIL_BYTES];
+    let prepared = prepare(&pack, BUNDLE_260, false, &mut workspace, &mut scratch)
+        .unwrap()
+        .unwrap();
+    assert_eq!(prepared.image.len(), decoded_len);
+
+    // direct_load must reject the layout that reaches beyond decoded_len into the 0xee scratch tail.
+    let mut pairs = SLOT_220.to_vec();
+    pairs.push(("bx", "f"));
+    let mut io = model(&pairs, &[]);
+    let mut state = falcon(&io);
+    let inputs = run_inputs(&io);
+    assert_eq!(
+        direct_load(
+            &mut io,
+            &mut state,
+            &inputs,
+            prepared.layout,
+            prepared.image
+        ),
+        Err(Error::Layout)
+    );
+}
