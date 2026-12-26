@@ -28,6 +28,10 @@ struct Model {
     /// The bus function at OBJBUS+220 runs `bus_stage::load_slot_220` instead
     /// of leaving the oracle's token.
     real_bus: bool,
+    fail_read: Option<NvStatus>,
+    fail_write: Option<NvStatus>,
+    fail_flush: Option<NvStatus>,
+    fail_release: Option<NvStatus>,
 }
 impl Model {
     fn new() -> Self {
@@ -39,6 +43,10 @@ impl Model {
             policy: None,
             events: Vec::new(),
             real_bus: false,
+            fail_read: None,
+            fail_write: None,
+            fail_flush: None,
+            fail_release: None,
         }
     }
     fn pop(list: &mut Vec<u32>, default: u32) -> u32 {
@@ -51,6 +59,9 @@ impl Model {
 }
 impl RegisterIo for Model {
     fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+        if let Some(err) = self.fail_read {
+            return Err(err);
+        }
         let value = match self.reads.get_mut(&offset) {
             Some(values) if values.len() > 1 => values.remove(0),
             Some(values) if values.len() == 1 => values[0],
@@ -61,6 +72,9 @@ impl RegisterIo for Model {
         Ok(value)
     }
     fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+        if let Some(err) = self.fail_write {
+            return Err(err);
+        }
         self.events.push(format!("w:{offset:x}:{value:x}"));
         Ok(())
     }
@@ -235,6 +249,9 @@ impl lpwr::Services for Model {
     fn release(&mut self, slot: u32, _token: u32) -> Result<(), NvStatus> {
         assert_eq!(slot, 6);
         self.events.push("mr".into());
+        if let Some(err) = self.fail_release {
+            return Err(err);
+        }
         Ok(())
     }
     fn engine_enabled(&mut self, engine: u8) -> Result<bool, NvStatus> {
@@ -275,6 +292,9 @@ impl Services for Model {
     }
     fn write_combine_flush(&mut self) -> Result<(), NvStatus> {
         self.events.push("f".into());
+        if let Some(err) = self.fail_flush {
+            return Err(err);
+        }
         Ok(())
     }
     fn service_recovery(&mut self) {
@@ -633,6 +653,95 @@ fn submit_rejects_unsupported_descriptor_before_acquiring_lpwr() {
         "LPWR mutex must not be acquired on rejected descriptor: {:?}",
         model.events
     );
+}
+
+#[test]
+fn set_scheduling_and_submit_release_lpwr_on_errors_and_retain_on_release_failure() {
+    let inputs = Inputs {
+        records: &[],
+        pbdma_count: 0,
+        objmc: false,
+        gpu: GpuFlags::default(),
+        mc: NO_MC,
+        clock: clock_gating::Inputs {
+            gpu_22c8: None,
+            gpu_6d41: false,
+        },
+        overrides: &[],
+        config: config(None, None, 0, 0).0,
+        flags: 0,
+    };
+    let descriptor = context::Descriptor {
+        address: 0x1000,
+        address_space_70: 2,
+        coherency_7c: 0,
+    };
+
+    // 1) set_scheduling read32 failure releases LPWR cleanly.
+    let mut model = Model::new();
+    model.policy = Some((4, 0, true));
+    model.fail_read = Some(NvStatus::GPU_IS_LOST);
+    let mut reference = lpwr::Reference::default();
+    assert_eq!(
+        set_scheduling(&mut model, &inputs, &mut reference, 0, true),
+        Err(NvStatus::GPU_IS_LOST)
+    );
+    assert!(!reference.is_held());
+    assert!(model.events.iter().any(|event| event == "mr"));
+
+    // 2) set_scheduling write32 failure with failing release retains token and preserves write error.
+    let mut model = Model::new();
+    model.policy = Some((4, 0, true));
+    model.fail_write = Some(NvStatus::GPU_IS_LOST);
+    model.fail_release = Some(NvStatus::TIMEOUT);
+    let mut reference = lpwr::Reference::default();
+    assert_eq!(
+        set_scheduling(&mut model, &inputs, &mut reference, 0, true),
+        Err(NvStatus::GPU_IS_LOST)
+    );
+    assert!(reference.is_held());
+    model.fail_release = None;
+    assert_eq!(reference.release(&mut model), Ok(()));
+    assert!(!reference.is_held());
+
+    // 3) submit write_combine_flush failure releases LPWR cleanly.
+    let mut model = Model::new();
+    model.policy = Some((4, 0, true));
+    model.fail_flush = Some(NvStatus::GPU_IS_LOST);
+    let mut reference = lpwr::Reference::default();
+    assert_eq!(
+        submit(&mut model, &inputs, &mut reference, 2, 0, &descriptor, 1),
+        Err(NvStatus::GPU_IS_LOST)
+    );
+    assert!(!reference.is_held());
+    assert!(model.events.iter().any(|event| event == "mr"));
+
+    // 4) submit_locked write32 failure releases LPWR cleanly.
+    let mut model = Model::new();
+    model.policy = Some((4, 0, true));
+    model.fail_write = Some(NvStatus::GPU_IS_LOST);
+    let mut reference = lpwr::Reference::default();
+    assert_eq!(
+        submit(&mut model, &inputs, &mut reference, 2, 0, &descriptor, 1),
+        Err(NvStatus::GPU_IS_LOST)
+    );
+    assert!(!reference.is_held());
+    assert!(model.events.iter().any(|event| event == "mr"));
+
+    // 5) submit failure with failing release retains token and preserves flush error.
+    let mut model = Model::new();
+    model.policy = Some((4, 0, true));
+    model.fail_flush = Some(NvStatus::GPU_IS_LOST);
+    model.fail_release = Some(NvStatus::TIMEOUT);
+    let mut reference = lpwr::Reference::default();
+    assert_eq!(
+        submit(&mut model, &inputs, &mut reference, 2, 0, &descriptor, 1),
+        Err(NvStatus::GPU_IS_LOST)
+    );
+    assert!(reference.is_held());
+    model.fail_release = None;
+    assert_eq!(reference.release(&mut model), Ok(()));
+    assert!(!reference.is_held());
 }
 
 #[test]

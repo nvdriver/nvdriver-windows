@@ -73,6 +73,10 @@ impl Reference {
         Ok(false)
     }
 
+    pub const fn is_held(&self) -> bool {
+        self.token.is_some()
+    }
+
     /// _nv028130rm release. Retain the token on an unavailable release so
     /// cleanup can retry without reissuing the FIFO command.
     pub fn release(&mut self, ops: &mut (impl Services + ?Sized)) -> Result<(), NvStatus> {

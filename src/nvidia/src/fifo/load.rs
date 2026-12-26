@@ -329,16 +329,22 @@ fn set_scheduling<S: Services>(
 ) -> Result<NvStatus, NvStatus> {
     restricted(services, &inputs.gpu, runlist)?;
     let held = reference.acquire(services)?;
-    let raw = services.read32(SCHEDULING_DISABLE)?;
-    let bit = 1 << (runlist & 0x1f);
-    services.write32(
-        SCHEDULING_DISABLE,
-        if disable { raw | bit } else { raw & !bit },
-    )?;
+    let op = (|| -> Result<NvStatus, NvStatus> {
+        let raw = services.read32(SCHEDULING_DISABLE)?;
+        let bit = 1 << (runlist & 0x1f);
+        services.write32(
+            SCHEDULING_DISABLE,
+            if disable { raw | bit } else { raw & !bit },
+        )?;
+        Ok(NvStatus::OK)
+    })();
     if held {
-        reference.release(services)?;
+        let release = reference.release(services);
+        if op.is_ok() {
+            release?;
+        }
     }
-    Ok(NvStatus::OK)
+    op
 }
 
 /// OBJFIFO+3b0 _nv028192rm with _nv028190rm and +3b8 _nv028203rm. The
@@ -361,14 +367,20 @@ fn submit<S: Services>(
     }
     let mut command = context::Command::new(descriptor, runlist as u8, runlists, entries)?;
     let held = reference.acquire(services)?;
-    services.write_combine_flush()?;
-    let policy = inputs.gpu.policy();
-    // _nv028203rm asks again; the answer above was that it is not restricted.
-    command.submit_locked(services, &policy, |_| Ok(false))?;
+    let op = (|| -> Result<NvStatus, NvStatus> {
+        services.write_combine_flush()?;
+        let policy = inputs.gpu.policy();
+        // _nv028203rm asks again; the answer above was that it is not restricted.
+        command.submit_locked(services, &policy, |_| Ok(false))?;
+        Ok(NvStatus::OK)
+    })();
     if held {
-        reference.release(services)?;
+        let release = reference.release(services);
+        if op.is_ok() {
+            release?;
+        }
     }
-    Ok(NvStatus::OK)
+    op
 }
 
 /// _nv028101rm without a deferred completion: issue and wait.
