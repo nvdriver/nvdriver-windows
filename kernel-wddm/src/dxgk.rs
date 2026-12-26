@@ -6255,6 +6255,8 @@ unsafe fn release_queue_channels(ctx: &mut WddmAdapterContext, keys: &[u32]) {
 struct QueueChannels<'a> {
     hw: &'a mut crate::hw_exec::HwExecManager,
     bar0: &'a mut MappedBar0,
+    /// The overclock watchdog asked that no more client work be started.
+    stopped: bool,
 }
 
 impl hwq::run::Channels for QueueChannels<'_> {
@@ -6271,6 +6273,9 @@ impl hwq::run::Channels for QueueChannels<'_> {
         let Some(i) = self.hw.find_channel(key) else {
             return Sent::Gone;
         };
+        if self.stopped {
+            return Sent::Busy;
+        }
         if unsafe { self.hw.legacy_readiness(i, fence, entries) }
             != crate::hw_exec::Readiness::Ready
         {
@@ -6300,6 +6305,7 @@ fn drain_hw_queues(ctx: &mut WddmAdapterContext) -> bool {
     let mut channels = QueueChannels {
         hw: unsafe { &mut *ctx.hw_exec },
         bar0: &mut ctx.bar0_map,
+        stopped: ctx.oc.blocked(),
     };
     ctx.hwq_run.drain(&mut ctx.wddm_state.hwq, &mut channels) != 0
 }
