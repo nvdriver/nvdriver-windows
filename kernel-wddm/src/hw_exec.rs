@@ -420,6 +420,17 @@ pub const EXP_OC_WATCHDOG_TEST: u32 = 0x400_0000;
 /// unloaded there, as stock does. For a paired restart series.
 pub const EXP_NO_SHUTDOWN_UNLOAD: u32 = 0x100_0000;
 
+/// The original #285 control mask still disables both experiments.
+pub const EXP_NO_REPLY_SPIN: u32 = 0x800_0000;
+pub const EXP_REPLY_SPIN: u32 = 0x2000_0000;
+pub const EXP_IDLE_WAKE: u32 = 0x4000_0000;
+
+/// Read the live opt-in and the old veto from the same mask snapshot.
+#[inline]
+pub fn wait_trial(bit: u32) -> bool {
+    exp_mask() & (EXP_NO_REPLY_SPIN | bit) == bit
+}
+
 #[inline]
 pub fn exp(bit: u32) -> bool {
     exp_mask() & bit != 0

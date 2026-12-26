@@ -31,6 +31,7 @@ pub mod pci_inventory;
 pub mod pre_gsp;
 pub mod rc_watchdog;
 pub mod registers;
+pub mod reply_wait;
 pub mod rtd3_pm;
 pub mod start_gate;
 pub mod startup;

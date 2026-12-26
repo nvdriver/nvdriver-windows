@@ -213,7 +213,61 @@ fn generic_control_uses_transport_status_before_method_copyback() {
 }
 
 #[test]
+fn trial_reply_clock_is_opt_in_and_follows_the_published_request() {
+    use crate::host::QPC_READS;
+    use crate::hw_exec::EXP_GIVEN;
+    let mut f = Fixture::new();
+    let s = unsafe { &mut *f.session };
+    for (mask, spin) in [
+        (0, false),
+        (0x2000_0000, true),
+        (0x4000_0000, false),
+        (0x6000_0000, true),
+        (0x0800_0000, false),
+        (0x6800_0000, false),
+    ] {
+        EXP_GIVEN.set(Some(mask));
+        let before = QPC_READS.get();
+        s.push_rpc(Some(&mut f.bar), func::GSP_RM_CONTROL, &[1])
+            .unwrap();
+        assert_eq!(QPC_READS.get() != before, spin, "TX {mask:x}");
+        EXP_GIVEN.set(Some(mask ^ 0x2000_0000));
+        let before = QPC_READS.get();
+        assert!(matches!(s.recv_msg_620(&mut f.bar, 0), Ok(None)));
+        assert_eq!(QPC_READS.get(), before);
+        assert!(matches!(s.recv_msg_620(&mut f.bar, 3), Ok(None)));
+        assert_eq!(QPC_READS.get() != before, spin, "RX {mask:x}");
+    }
+    EXP_GIVEN.set(None);
+}
+
+#[test]
+fn expired_pause_leaves_the_late_reply_for_a_zero_wait_drain() {
+    crate::hw_exec::EXP_GIVEN.set(Some(0x2000_0000));
+    let mut f = Fixture::new();
+    f.inject(0, 0);
+    let s = unsafe { &mut *f.session };
+    crate::host::set_ticks(0);
+    assert_eq!(
+        s.push_rpc(Some(&mut f.bar), func::GSP_RM_CONTROL, &[1]),
+        Ok(0)
+    );
+    assert_eq!(
+        s.reply_spin_until_us,
+        u64::from(REPLY_SPIN_US.load(Ordering::Relaxed))
+    );
+    crate::host::reply_after_first_poll(1);
+    // The host clock advances 1 us per read: start, pre-pause, expiry.
+    assert!(matches!(s.recv_msg_620(&mut f.bar, 2), Ok(None)));
+    assert_eq!(f.bar.read32(NV_PGSP_QUEUE_TAIL_0), 1);
+    assert_eq!(f.bar.read32(NV_PGSP_MSGQ_TAIL_0), 0);
+    assert!(matches!(f.receive(), Ok(Some(Msg620::Rpc(_, 1)))));
+    assert!(matches!(f.receive(), Ok(None)));
+}
+
+#[test]
 fn failed_rpc_send_consumes_the_sequence_and_keeps_the_ring_cursor() {
+    crate::hw_exec::EXP_GIVEN.set(Some(0x2000_0000));
     let mut f = Fixture::new();
     let s = unsafe { &mut *f.session };
     for n in 0..s.queues.command_count {
@@ -223,12 +277,19 @@ fn failed_rpc_send_consumes_the_sequence_and_keeps_the_ring_cursor() {
         );
     }
     let head = f.bar.read32(NV_PGSP_QUEUE_HEAD_0);
+    let until = s.reply_spin_until_us;
+    let reads = crate::host::QPC_READS.get();
+    crate::host::set_ticks(100_000);
     s.rpc_seq = u32::MAX;
     assert_eq!(
         s.push_rpc(Some(&mut f.bar), func::GSP_RM_CONTROL, &[1]),
         Err(NvStatus(3))
     );
     assert_eq!(f.bar.read32(NV_PGSP_QUEUE_HEAD_0), head);
+    assert_eq!(s.reply_spin_until_us, until);
+    // Only the existing GspTxWait log timestamp.
+    assert_eq!(crate::host::QPC_READS.get(), reads + 1);
+    crate::host::set_ticks(0);
     assert_eq!(s.rpc_seq, 0);
 }
 
@@ -4656,7 +4717,13 @@ fn the_third_unanswered_request_in_a_row_gives_gsp_rm_up() {
 
 #[test]
 fn an_ecc_fast_path_event_is_acknowledged_once_without_a_wait() {
+    crate::hw_exec::EXP_GIVEN.set(Some(0x2000_0000));
     let mut f = Fixture::new();
+    // An unsolicited event cannot renew another request's polling budget.
+    let s = unsafe { &mut *f.session };
+    s.reply_spin = true;
+    s.reply_spin_until_us = 17;
+    let reads = crate::host::QPC_READS.get();
     f.inject_legacy_event(0, event::ECC_POSSIBLE_ERR_FAST_PATH, 0);
     f.bar.write32(NV_PGSP_QUEUE_TAIL_0, 1);
     let start = fake_now();
@@ -4672,6 +4739,10 @@ fn an_ecc_fast_path_event_is_acknowledged_once_without_a_wait() {
     );
     let s = unsafe { &mut *f.session };
     assert_eq!((s.rpc_seq, f.bar.read32(NV_PGSP_QUEUE_HEAD_0)), (1, 1));
+    assert_eq!(s.reply_spin_until_us, 17);
+    assert!(s.reply_spin);
+    // Only the existing GspEccAck log timestamp.
+    assert_eq!(crate::host::QPC_READS.get(), reads + 1);
     assert!(!s.health.fatal());
     // No second acknowledgement without a second event.
     assert!(matches!(f.receive(), Ok(None)));

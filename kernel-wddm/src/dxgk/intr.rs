@@ -218,6 +218,14 @@ pub(crate) struct State {
     waited: AtomicU32,
     asked_dpc: AtomicU64,
     asked_submit: AtomicU64,
+    /// The completion thread is in, or about to enter, its idle wait
+    /// while completion is by polling.
+    idle: AtomicBool,
+    /// Submission routines that have returned. The completion thread
+    /// reads it before a pass and again after it raised `idle`, so work
+    /// issued directly (not through the queue) between its fence scan and
+    /// its wait is not slept through.
+    submits: AtomicU32,
     /// The nodes behind each enabled vector, from GSP-RM's table. Written
     /// at device start, before the enables.
     vector_nodes: [AtomicU32; VECTORS],
@@ -245,6 +253,8 @@ impl State {
             waited: AtomicU32::new(0),
             asked_dpc: AtomicU64::new(0),
             asked_submit: AtomicU64::new(0),
+            idle: AtomicBool::new(false),
+            submits: AtomicU32::new(0),
             vector_nodes: [const { AtomicU32::new(0) }; VECTORS],
             hw_nodes: AtomicU32::new(0),
         }
@@ -537,6 +547,58 @@ impl State {
         self.poll.swap(false, Ordering::AcqRel)
     }
 
+    /// The polling thread found nothing to do and is about to wait.
+    /// Published before it reads the queue once more, as a submission
+    /// publishes its queue entry before it reads this: one of the two
+    /// sees the other.
+    pub(crate) fn idle_enter(&self) {
+        self.idle.store(true, Ordering::SeqCst);
+    }
+
+    pub(crate) fn idle_leave(&self) {
+        self.idle.store(false, Ordering::SeqCst);
+    }
+
+    /// The count of returned submission routines, read before a pass.
+    pub(crate) fn submit_mark(&self) -> u32 {
+        self.submits.load(Ordering::SeqCst)
+    }
+
+    /// A submission routine returns: counted before `idle` is read, as the
+    /// thread raises `idle` before it reads the count, so one of the two
+    /// sees the other. Returns whether the thread has to be woken.
+    pub(crate) fn submit_returned(&self) -> bool {
+        self.submits.fetch_add(1, Ordering::SeqCst);
+        self.idle_waiting()
+    }
+
+    /// Whether the idle wait may start: `idle` is raised and no submission
+    /// routine returned since `mark` was read.
+    pub(crate) fn idle_may_wait(&self, mark: u32) -> bool {
+        self.submits.load(Ordering::SeqCst) == mark
+    }
+
+    /// Whether a returning submission routine has to end an idle wait.
+    pub(crate) fn idle_waiting(&self) -> bool {
+        self.idle.load(Ordering::SeqCst)
+    }
+
+    /// The idle wait of the polling thread: ends on a submission or after
+    /// `timeout_100ns`. Not counted with the interrupt mode's waits.
+    ///
+    /// # Safety
+    /// PASSIVE_LEVEL, after `open`.
+    pub(crate) unsafe fn idle_wait(&self, timeout_100ns: i64) -> bool {
+        let timeout = -timeout_100ns;
+        // The host fixture's wait models a mutex and takes no timeout.
+        if cfg!(test) || !self.wake_ready.load(Ordering::Acquire) {
+            unsafe { crate::nt::KeDelayExecutionThread(0, 0, &timeout) };
+            return false;
+        }
+        // Executive, KernelMode, not alertable.
+        unsafe { KeWaitForSingleObject(self.wake.get().cast(), 0, 0, 0, &timeout) == 0 }
+    }
+
     /// Waits for the interrupt or a new submission. Returns whether the
     /// event ended the wait.
     ///
@@ -576,11 +638,18 @@ fn settle_one(slot: &AtomicU64, base: usize, now: u64, hz: u64) {
 pub(crate) struct WakeAtExit(pub(crate) *const State);
 impl Drop for WakeAtExit {
     fn drop(&mut self) {
-        if on() && !self.0.is_null() {
-            // SAFETY: the state of the adapter whose DDI call is returning;
-            // Dxgkrnl keeps the adapter for the duration of the call.
-            let state = unsafe { &*self.0 };
+        let irq = on();
+        if self.0.is_null() || (!irq && !crate::hw_exec::wait_trial(crate::hw_exec::EXP_IDLE_WAKE))
+        {
+            return;
+        }
+        // SAFETY: the state of the adapter whose DDI call is returning;
+        // Dxgkrnl keeps the adapter for the duration of the call.
+        let state = unsafe { &*self.0 };
+        if irq {
             ask(&state.asked_submit);
+            state.wake();
+        } else if state.submit_returned() {
             state.wake();
         }
     }

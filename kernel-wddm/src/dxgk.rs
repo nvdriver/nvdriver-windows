@@ -2540,6 +2540,13 @@ unsafe extern "system" fn dxgk_ddi_start_device(
     crate::hw_exec::HANG_ARMED.store(0, Ordering::Relaxed);
     crate::hw_exec::ROOT_DROP_ARMED.store(0, Ordering::Relaxed);
     klog::record(b"TrialHang", u64::from(hang), 0, 0, 0xffff);
+    // Polling time of a firmware reply wait (`Trial\ReplySpinUs`).
+    crate::gsp_session::REPLY_SPIN_US.store(
+        nv_win_core::gpu::reply_wait::spin_bound(unsafe {
+            driver_settings::trial_dword("ReplySpinUs")
+        }),
+        Ordering::Relaxed,
+    );
     // Experiment mask; absent on an installed system, where the driver
     // acts on the default layout (third word of the record).
     let exp = unsafe { driver_settings::trial_dword("Exp") };
@@ -5258,6 +5265,10 @@ unsafe extern "system" fn hw_completion_poller(start_ctx: Pvoid) {
             state.settle();
         }
         let cur_us = unsafe { KeQueryUnbiasedInterruptTime() / 10 };
+        // Read before the scan: a submission routine that returns after
+        // this point changes it, whether it queued its work or issued it.
+        let submit_mark = (!enabled && crate::hw_exec::wait_trial(crate::hw_exec::EXP_IDLE_WAKE))
+            .then(|| state.submit_mark());
         let (fences_pending, fences_advanced) = unsafe { scan_channel_fences_ex(ptr) };
         if timed_out && fences_advanced {
             intr::count(intr::C_LATE);
@@ -5332,6 +5343,22 @@ unsafe extern "system" fn hw_completion_poller(start_ctx: Pvoid) {
             {
                 core::hint::spin_loop();
             }
+        } else if let Some(submit_mark) = submit_mark {
+            // Idle: the same 1 ms bound as the sleep it replaces, but a
+            // submission routine that returns ends it (`WakeAtExit`), so
+            // the first work after an idle spell does not wait for a
+            // timer tick. A queue entry published before the flag was
+            // raised is seen by the check; one published after it
+            // raised sets the event. Work issued directly (a legacy
+            // submission after this pass's fence scan) leaves the queue
+            // empty: the count of returned submissions covers it.
+            state.idle_enter();
+            if state.idle_may_wait(submit_mark)
+                && ctx.d3d_q_head.load(Ordering::Acquire) == ctx.d3d_q_tail.load(Ordering::Acquire)
+            {
+                unsafe { state.idle_wait(10_000) };
+            }
+            state.idle_leave();
         } else {
             let interval: i64 = -10_000;
             unsafe { KeDelayExecutionThread(0, 0, &interval) };

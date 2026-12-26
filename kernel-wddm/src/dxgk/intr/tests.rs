@@ -249,6 +249,88 @@ fn a_guard_release_is_asked_for_by_the_adapter_that_waits() {
     assert!(!a.guard_wanted.load(Ordering::Relaxed));
 }
 
+#[test]
+fn trial_idle_wake_is_opt_in_even_with_the_reply_clock_enabled() {
+    use crate::hw_exec::EXP_GIVEN;
+    assert!(!on());
+    for (mask, wake) in [
+        (0, false),
+        (0x2000_0000, false),
+        (0x4000_0000, true),
+        (0x6000_0000, true),
+        (0x0800_0000, false),
+        (0x6800_0000, false),
+    ] {
+        EXP_GIVEN.set(Some(mask));
+        let state = State::new();
+        unsafe { state.open() };
+        state.idle_enter();
+        drop(WakeAtExit(&raw const state));
+        assert_eq!(state.submit_mark(), u32::from(wake), "mark {mask:x}");
+        assert_eq!(unsafe { KeReadStateEvent(state.wake.get()) } != 0, wake);
+        state.idle_leave();
+    }
+    EXP_GIVEN.set(None);
+}
+
+#[test]
+fn a_returning_submission_wakes_only_an_idle_polling_thread() {
+    crate::hw_exec::EXP_GIVEN.set(Some(0x4000_0000));
+    // Completion by polling (the switch is off in the host tests).
+    assert!(!on());
+    let state = State::new();
+    unsafe { state.open() };
+    let set = |s: &State| unsafe { KeReadStateEvent(s.wake.get()) } != 0;
+    // A busy thread: the submission is counted but sets nothing.
+    drop(WakeAtExit(&raw const state));
+    assert!(!set(&state));
+    // The thread raised the flag before its last look at the queue.
+    state.idle_enter();
+    assert!(state.idle_waiting());
+    drop(WakeAtExit(&raw const state));
+    assert!(set(&state));
+    state.idle_leave();
+    assert!(!state.idle_waiting());
+    // A null adapter context: nothing.
+    drop(WakeAtExit(core::ptr::null()));
+}
+
+#[test]
+fn a_direct_submission_between_the_scan_and_the_wait_is_not_slept_through() {
+    crate::hw_exec::EXP_GIVEN.set(Some(0x4000_0000));
+    assert!(!on());
+    let state = State::new();
+    unsafe { state.open() };
+    // The thread reads the count, scans the fences and finds nothing.
+    let mark = state.submit_mark();
+    // A legacy submission issues its work without a queue entry and
+    // returns while the flag is still down: no wake.
+    drop(WakeAtExit(&raw const state));
+    assert_eq!(unsafe { KeReadStateEvent(state.wake.get()) }, 0);
+    // The thread raises the flag; the count tells it not to wait.
+    state.idle_enter();
+    assert!(!state.idle_may_wait(mark));
+    state.idle_leave();
+    // The next pass, with nothing returned in between, may wait.
+    let mark = state.submit_mark();
+    state.idle_enter();
+    assert!(state.idle_may_wait(mark));
+    // A submission returning now sees the flag and sets the event.
+    drop(WakeAtExit(&raw const state));
+    assert_ne!(unsafe { KeReadStateEvent(state.wake.get()) }, 0);
+    state.idle_leave();
+}
+
+#[test]
+fn an_idle_flag_before_open_wakes_nothing() {
+    crate::hw_exec::EXP_GIVEN.set(Some(0x4000_0000));
+    let state = State::new();
+    state.idle_enter();
+    // No event exists yet; the wake must not touch the storage.
+    drop(WakeAtExit(&raw const state));
+    assert!(!state.wake_ready.load(Ordering::Relaxed));
+}
+
 /// Node 0 and 3 behind vector 0, node 1 behind vector 4, node 2 behind 5.
 fn mapped() -> State {
     let state = State::new();

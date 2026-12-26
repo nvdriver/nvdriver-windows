@@ -22,6 +22,7 @@ unsafe extern "system" fn KeReleaseSpinLock(lock: *mut KSpinLock, _: Kirql) {
 
 #[unsafe(no_mangle)]
 unsafe extern "system" fn KeQueryPerformanceCounter(frequency: *mut i64) -> i64 {
+    QPC_READS.set(QPC_READS.get() + 1);
     if !frequency.is_null() {
         unsafe { frequency.write(10_000_000) };
     }
@@ -45,13 +46,14 @@ pub fn trace_end() -> std::vec::Vec<Event> {
 
 std::thread_local! {
     static MAPPING: core::cell::Cell<(*mut u8, usize)> = const {core::cell::Cell::new((core::ptr::null_mut(),0))};
-    static REPLIES: core::cell::Cell<Option<u32>> = const {core::cell::Cell::new(None)};
+    static REPLIES: core::cell::Cell<Option<(u32, u64)>> = const {core::cell::Cell::new(None)};
     static REPLY_JUMP: core::cell::Cell<Option<u32>> = const {core::cell::Cell::new(None)};
     static AFTER_SEND: core::cell::Cell<Option<(u32, u32)>> = const {core::cell::Cell::new(None)};
     static TRACE:core::cell::RefCell<Option<std::vec::Vec<Event>>>=const {core::cell::RefCell::new(None)};
     // Queue waits must advance only with reads from this fixture's thread.
     static INTERRUPT_TIME: core::cell::Cell<u64> = const {core::cell::Cell::new(0)};
     static TEST_TICKS: core::cell::Cell<i64> = const {core::cell::Cell::new(0)};
+    pub(crate) static QPC_READS: core::cell::Cell<u64> = const {core::cell::Cell::new(0)};
     static TEST_IRQL: core::cell::Cell<Kirql> = const {core::cell::Cell::new(0)};
     static FAIL_AT: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
     static BALANCE: core::cell::Cell<isize> = const { core::cell::Cell::new(0) };
@@ -133,7 +135,7 @@ extern "system" fn KeQueryUnbiasedInterruptTime() -> u64 {
             }
         }
     }
-    if let Some(limit) = REPLIES.get() {
+    if let Some((limit, _)) = REPLIES.get().filter(|&(_, at)| INTERRUPT_TIME.get() >= at) {
         use nv_win_core::gpu::gsp_rpc::{
             NV_PGSP_QUEUE_HEAD_0 as HEAD, NV_PGSP_QUEUE_TAIL_0 as TAIL,
         };
@@ -202,7 +204,12 @@ unsafe extern "system" fn MmMapIoSpace(_: u64, n: usize, _: u32) -> crate::nt::P
 }
 
 pub fn script_reply_tail(last: Option<u32>) {
-    REPLIES.set(last)
+    REPLIES.set(last.map(|limit| (limit, 0)))
+}
+
+pub fn reply_after_first_poll(limit: u32) {
+    // Skip the initial time sample taken before the first queue read.
+    REPLIES.set(Some((limit, INTERRUPT_TIME.get() + 10)))
 }
 
 /// Publishes every reply up to `at` when the command head reaches `at`.

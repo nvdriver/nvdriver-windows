@@ -14,6 +14,7 @@ use crate::nt::{
 use crate::pci::MappedBar0;
 use core::mem::size_of;
 use core::ptr;
+use core::sync::atomic::{AtomicU32, Ordering};
 use nv_win_abi::wddm::PciResourceBar;
 use nv_win_abi::NvStatus;
 use nv_win_core::gpu::chip_arch::ArchFamily;
@@ -44,6 +45,7 @@ use nv_win_core::gpu::gsp_rpc::{
     NV_PGSP_CMDQ_TAIL_0, NV_PGSP_MSGQ_TAIL_0, NV_PGSP_QUEUE_HEAD_0, NV_PGSP_QUEUE_TAIL_0,
     RPC_HEADER_BYTES,
 };
+use nv_win_core::gpu::reply_wait::{ReplyWait, Step as ReplyStep, REPLY_PAUSES};
 use nv_win_core::gpu::{MmioAccess, ProbedIdentity};
 use nv_win_core::rmapi::{dispatch_escape_with_gsp, RmServer};
 
@@ -62,6 +64,10 @@ const MAX_UCODES_RUNS: usize = 64;
 const IMAGE_RUN_BYTES: usize = 0x10_0000;
 /// Maximum single R620 RPC element size staged in NonPagedPool scratch (64 KiB = 16 pages).
 const SCRATCH_BYTES: usize = 16 * MSG_PAGE_BYTES;
+/// Polling time of a reply wait before its first sleep, in microseconds.
+/// `Trial\ReplySpinUs` at device start replaces the default.
+pub static REPLY_SPIN_US: AtomicU32 = AtomicU32::new(nv_win_core::gpu::reply_wait::REPLY_SPIN_US);
+
 /// IRQL-safe microsecond delay: uses `ntoskrnl.exe!KeDelayExecutionThread` at `PASSIVE_LEVEL`
 /// and a bounded timestamp spin-wait at `>= DISPATCH_LEVEL`.
 #[inline(never)]
@@ -85,6 +91,26 @@ fn sleep_us(us: u64) {
 #[inline]
 fn now_us() -> u64 {
     unsafe { KeQueryUnbiasedInterruptTime() / 10 }
+}
+
+/// Microseconds of the performance counter: the clock of a reply wait's
+/// polling time. The interrupt time behind `now_us` advances at timer
+/// ticks, which can be longer than the polling time itself.
+#[inline]
+fn spin_clock_us() -> Option<u64> {
+    static HZ: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+    let mut hz = HZ.load(Ordering::Relaxed);
+    // SAFETY: callable at any IRQL; the frequency is a resident local.
+    let count = if hz == 0 {
+        let mut reported = 0i64;
+        let count = unsafe { crate::nt::KeQueryPerformanceCounter(&mut reported) };
+        hz = reported.max(0) as u64;
+        HZ.store(hz, Ordering::Relaxed);
+        count
+    } else {
+        unsafe { crate::nt::KeQueryPerformanceCounter(core::ptr::null_mut()) }
+    };
+    nv_win_core::gpu::reply_wait::counter_us(count.max(0) as u64, hz)
 }
 
 /// Volatile byte copy to coherent DMA memory (avoids SIMD/CRT memcpy).
@@ -357,6 +383,10 @@ pub struct GspRuntimeSession {
     pub recovery: nv_win_core::gpu::gsp_event::RecoveryFlags,
     /// The last GSP_LOCKDOWN_NOTICE (621.47 keeps the same byte).
     pub lockdown: bool,
+    /// Sample the live switch once per request, including all its wait slices.
+    reply_spin: bool,
+    /// Zero also covers an opted-in request with no usable counter.
+    reply_spin_until_us: u64,
     pub log_cursor: LibosLogCursor,
     pub cc_state: ConfidentialComputeState,
     pub static_info: GspStaticConfigInfo,
@@ -560,7 +590,18 @@ impl GspRuntimeSession {
         total: usize,
         pages: u32,
     ) -> Result<(), NvStatus> {
-        self.enqueue_scratch_cmdq_timed(bar0, total, pages, true)
+        // A failed send or a one-way ECC acknowledgement cannot renew this wait.
+        self.enqueue_scratch_cmdq_timed(bar0, total, pages, true)?;
+        self.reply_spin = crate::hw_exec::wait_trial(crate::hw_exec::EXP_REPLY_SPIN);
+        self.reply_spin_until_us = if self.reply_spin {
+            nv_win_core::gpu::reply_wait::spin_until(
+                spin_clock_us(),
+                REPLY_SPIN_US.load(Ordering::Relaxed),
+            )
+        } else {
+            0
+        };
+        Ok(())
     }
 
     /// `wait` false: a full ring is reported at once instead of after the
@@ -681,8 +722,10 @@ impl GspRuntimeSession {
         if self.ecc_acks_owed != 0 {
             self.flush_ecc_acks(bar0);
         }
-        let deadline = now_us().saturating_add(timeout_us);
         let mut spun_us = 0u32;
+        // The polling time belongs to the request, not to this slice of
+        // its wait: callers wait in slices of at most 25 ms.
+        let wait = ReplyWait::slice(now_us(), timeout_us, self.reply_spin_until_us);
         let mut dma = QueueDma {
             shm: self
                 .shm_dma
@@ -704,7 +747,7 @@ impl GspRuntimeSession {
                 // 1401b2670 continues after an unhandled subtype. The page
                 // is already consumed, including on later decode failures.
                 Ok(_) => {
-                    if now_us() >= deadline {
+                    if wait.expired(now_us()) {
                         return Ok(None);
                     }
                     continue;
@@ -712,14 +755,34 @@ impl GspRuntimeSession {
                 Err(NO_MESSAGE) => {}
                 Err(status) => return Err(status),
             }
-            if now_us() >= deadline {
+            if !self.reply_spin {
+                // Default: 2 ms of 5 us stalls, then 1 ms sleeps.
+                if wait.expired(now_us()) {
+                    return Ok(None);
+                }
+                if spun_us < 2000 {
+                    unsafe { crate::nt::KeStallExecutionProcessor(5) };
+                    spun_us += 5;
+                } else {
+                    sleep_us(1000);
+                }
+                continue;
+            }
+            if timeout_us == 0 {
                 return Ok(None);
             }
-            if spun_us < 2000 {
-                unsafe { crate::nt::KeStallExecutionProcessor(5) };
-                spun_us += 5;
-            } else {
-                sleep_us(1000);
+            match wait.step_at(now_us(), spin_clock_us().unwrap_or(u64::MAX)) {
+                ReplyStep::Expired => return Ok(None),
+                ReplyStep::Spin => {
+                    // 1401b9f40: 1401c8122 (20 PAUSE), then 14011a300 before re-poll.
+                    for _ in 0..REPLY_PAUSES {
+                        core::hint::spin_loop();
+                    }
+                    if wait.expired(now_us()) {
+                        return Ok(None);
+                    }
+                }
+                ReplyStep::Sleep => sleep_us(1000),
             }
         };
         let msg = match unpack_raw_620(&self.scratch[..length], false) {
@@ -1345,6 +1408,8 @@ impl GspRuntimeSession {
         }
         self.release_dma();
         self.health = nv_win_core::gpu::gsp_rpc::SessionHealth::new();
+        self.reply_spin = false;
+        self.reply_spin_until_us = 0;
         self.ecc_acks_owed = 0;
         self.recovery = nv_win_core::gpu::gsp_event::RecoveryFlags::new();
         self.lockdown = false;
