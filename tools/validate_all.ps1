@@ -65,6 +65,8 @@ try {
         python (Join-Path $RepoRoot "tools\check_kernel_module.py") (Join-Path $RepoRoot "target\wddm\nvdriver_wddm.sys")
         if ($LASTEXITCODE -ne 0) { return }
         python (Join-Path $RepoRoot "tests\kernel-module-gate\test_pe_gate_cases.py") -v
+        if ($LASTEXITCODE -ne 0) { return }
+        python (Join-Path $RepoRoot "tests\kernel-module-gate\test_ntoskrnl_def.py") -v
     }
 
     if ($SkipChecks) {
