@@ -125,7 +125,10 @@ request's number) are covered by host tests only. The watchdog runs only with th
   is used; "still rising" means at least 1 °C above the temperature at the back off, compared once, 2 s later;
   after a back off the watchdog stays backed off for those 2 s even if the temperature falls at once, and after
   them until a sample reads below the threshold minus 3 °C (`HYSTERESIS_MC`) with no fault, power or fan
-  condition reported, so a standing fault is one back off and not one every 2 s; a stop lasts at least 5 s
+  condition reported, so a standing fault is one back off and not one every 2 s; a back off is held at least
+  10 s (`MIN_BACK_OFF_MS`) whatever the sensor reads, because a bursty load moved it 4 to 6 °C inside 2 s and
+  gave 4 back offs with 4 restores in 6.3 s with the hysteresis alone (measured, build 20.0.16.2626); the stop
+  threshold, the "still rising" comparison and a lost sensor act during the hold as before; a stop lasts at least 5 s
   (`MIN_STOP_MS`) and ends on the same condition; a sample without a reading never ends a back off or a stop; a
   restore that fails or cannot be done within 1 s stops the load, and submissions then stay refused until a restart.
 - **Temperatures** (`src/nvidia/src/gpu/thermal_channels.rs`, `GspRuntimeSession::poll_thermal`): GPU, hot-spot
@@ -164,7 +167,10 @@ request's number) are covered by host tests only. The watchdog runs only with th
 - **Test switch**: bit `0x4000000` of `Trial\Exp` makes the watchdog run as if a setting were away from its
   default. `Trial\OcBackOffC` and `Trial\OcStopC` lower the thresholds (whole degrees; a value above the
   default is ignored). `Trial\OcForce` injects faults: 1 drops the sensor reading, 2 reports a fault, 4 reports
-  step 2 as failed after carrying it out. Without the test bit the watchdog does not run, because no interface
+  step 2 as failed after carrying it out. 8 is a test value, not a mode of operation: step 1 is reported
+  done without refusing anything and the refusal begins when step 2 has run, so that step 2 finds channels
+  that still own work (with the refusal first it found none in 5 stops out of 5 on the card, `OcStopCh a=0`).
+  `Trial\OcHoldMs` replaces the 10 s hold of a back off (kept inside 2 to 60 s). Without the test bit the watchdog does not run, because no interface
   of this build moves a setting above its default. Replacing the mask at run time (`IOCTL_NV_ADMIN_TRIAL`) needs
   administrator rights; the real arming of work order step 3 must not depend on a bit at all.
 - **Open, found while implementing**: the range check of issue #204 accepts a power limit up to the firmware's
