@@ -266,6 +266,11 @@ struct Directory {
 
 /// The tables of one slot: one bit per 64 KiB group in each set. A group
 /// in neither set of a table is zero there.
+const TABLE_SMALL_RELEASED: u8 = 1 << 0;
+const TABLE_BIG_LINKED: u8 = 1 << 1;
+const TABLE_SMALL_LINKED: u8 = 1 << 2;
+const TABLE_SMALL_PARENT_SPARSE: u8 = 1 << 3;
+
 #[derive(Clone, Copy, Debug)]
 struct Tables {
     present: bool,
@@ -277,7 +282,8 @@ struct Tables {
     big: u8,
     has_small: bool,
     small_detached_by: Option<NonZeroU8>,
-    small_released: bool,
+    /// Packed `TABLE_*` flags (release + parent-entry linkage + sparse-parent state).
+    flags: u8,
     small: Level,
     big_sparse: u32,
     big_mapped: u32,
@@ -288,8 +294,48 @@ impl Tables {
     fn big(&self) -> Option<u8> {
         self.has_big.then_some(self.big)
     }
+    fn small_released(&self) -> bool {
+        self.flags & TABLE_SMALL_RELEASED != 0
+    }
+    fn set_small_released(&mut self, value: bool) {
+        if value {
+            self.flags |= TABLE_SMALL_RELEASED;
+        } else {
+            self.flags &= !TABLE_SMALL_RELEASED;
+        }
+    }
+    fn big_linked(&self) -> bool {
+        self.flags & TABLE_BIG_LINKED != 0
+    }
+    fn set_big_linked(&mut self, value: bool) {
+        if value {
+            self.flags |= TABLE_BIG_LINKED;
+        } else {
+            self.flags &= !TABLE_BIG_LINKED;
+        }
+    }
+    fn small_linked(&self) -> bool {
+        self.flags & TABLE_SMALL_LINKED != 0
+    }
+    fn set_small_linked(&mut self, value: bool) {
+        if value {
+            self.flags |= TABLE_SMALL_LINKED;
+        } else {
+            self.flags &= !TABLE_SMALL_LINKED;
+        }
+    }
+    fn small_parent_sparse(&self) -> bool {
+        self.flags & TABLE_SMALL_PARENT_SPARSE != 0
+    }
+    fn set_small_parent_sparse(&mut self, value: bool) {
+        if value {
+            self.flags |= TABLE_SMALL_PARENT_SPARSE;
+        } else {
+            self.flags &= !TABLE_SMALL_PARENT_SPARSE;
+        }
+    }
     fn small(&self) -> Option<Level> {
-        (self.has_small && self.small_detached_by.is_none() && !self.small_released)
+        (self.has_small && self.small_detached_by.is_none() && !self.small_released())
             .then_some(self.small)
     }
     /// The table of 4 KiB pages holds nothing but zeros.
@@ -305,7 +351,7 @@ const NO_TABLES: Tables = Tables {
     big: 0,
     has_small: false,
     small_detached_by: None,
-    small_released: false,
+    flags: 0,
     small: NO_LEVEL,
     big_sparse: 0,
     big_mapped: 0,
@@ -1504,6 +1550,7 @@ impl Space {
             Tables {
                 has_big: true,
                 big: piece,
+                flags: TABLE_BIG_LINKED,
                 big_sparse,
                 ..NO_TABLES
             },
@@ -1535,19 +1582,20 @@ impl Space {
         }
         Self::fill_run(io, plan, directory.bar2 + (slot * 16) as u32, 16)?;
         if matches!(policy, Invalidate::Checked)
-            && (tables.has_big || (tables.has_small && !tables.small_released))
+            && (tables.has_big || (tables.has_small && !tables.small_released()))
         {
             self.commit(io, plan, policy)?;
         }
         if let Some(piece) = tables.big() {
             self.piece_release(piece)?;
             tables.has_big = false;
+            tables.set_big_linked(false);
             self.put_tables(number, tables);
         }
         if tables.has_small {
-            if !tables.small_released {
+            if !tables.small_released() {
                 io.release_level(tables.small.address)?;
-                tables.small_released = true;
+                tables.set_small_released(true);
                 self.put_tables(number, tables);
             }
             io.bar2_drop(tables.small.bar2, PAGE as u32)?;
@@ -1686,10 +1734,7 @@ impl Space {
             let mut tables = self.tables_at(number)?;
             if mapping.page == PageSize::Big {
                 let (big, write_parent) = match tables.big() {
-                    Some(piece) => (
-                        self.piece_level(piece)?,
-                        tables.big_mapped == 0 && tables.big_sparse == 0,
-                    ),
+                    Some(piece) => (self.piece_level(piece)?, !tables.big_linked()),
                     None => {
                         // The slot has a table of 4 KiB pages only: a new
                         // piece, and both tables in the directory entry.
@@ -1699,6 +1744,7 @@ impl Space {
                         };
                         tables.has_big = true;
                         tables.big = piece;
+                        tables.set_big_linked(false);
                         self.put_tables(number, tables);
                         (self.piece_level(piece)?, true)
                     }
@@ -1711,6 +1757,8 @@ impl Space {
                         &dual_entry(Some(big.address), tables.small().map(|small| small.address)),
                         1,
                     )?;
+                    tables.set_big_linked(true);
+                    self.put_tables(number, tables);
                 }
                 if let Some(small) = tables.small() {
                     Self::fill_run(
@@ -1737,7 +1785,7 @@ impl Space {
                 None => None,
             };
             let (small, write_parent) = match tables.small() {
-                Some(small) => (small, tables.small_mapped == 0 && tables.small_sparse == 0),
+                Some(small) => (small, !tables.small_linked()),
                 None => {
                     if tables.small_detached_by.is_some() {
                         return Err(NvStatus::INVALID_ARGUMENT);
@@ -1750,9 +1798,12 @@ impl Space {
                         }
                     };
                     // Persist ownership before any fallible BAR2/parent-entry write so
-                    // retries reuse the table and destroy/destroy_checked always release it.
+                    // retries reuse the table, link its parent entry, and destroy_checked
+                    // always releases it.
                     tables.has_small = true;
                     tables.small = small;
+                    tables.set_small_linked(false);
+                    tables.set_small_parent_sparse(before == Slot::Sparse);
                     self.put_tables(number, tables);
                     (small, true)
                 }
@@ -1765,7 +1816,7 @@ impl Space {
                     &dual_entry(big.map(|big| big.address), Some(small.address)),
                     1,
                 )?;
-                if big.is_none() && before == Slot::Sparse {
+                if big.is_none() && tables.small_parent_sparse() {
                     Self::copy_run(io, plan, small.bar2, &word64(SPARSE), first * 16)?;
                     Self::copy_run(
                         io,
@@ -1775,8 +1826,10 @@ impl Space {
                         (GROUPS - first - count) * 16,
                     )?;
                     tables.small_sparse = !set;
-                    self.put_tables(number, tables);
                 }
+                tables.set_small_linked(true);
+                tables.set_small_parent_sparse(false);
+                self.put_tables(number, tables);
             }
             if let Some(big) = big {
                 Self::fill_run(io, plan, big.bar2 + (first * 8) as u32, (count * 8) as u32)?;
@@ -1811,6 +1864,7 @@ impl Space {
                 )?;
                 self.piece_release(piece)?;
                 tables.has_big = false;
+                tables.set_big_linked(false);
                 tables.big_sparse = 0;
                 tables.big_mapped = 0;
             }
@@ -2011,6 +2065,8 @@ impl Space {
                                 io.release_level(small.address)?;
                                 io.bar2_drop(small.bar2, PAGE as u32)?;
                                 tables.has_small = false;
+                                tables.set_small_linked(false);
+                                tables.set_small_parent_sparse(false);
                             }
                         }
                     }
@@ -2046,14 +2102,16 @@ impl Space {
     ) -> Result<(), NvStatus> {
         for tables in self.tables.iter_mut() {
             if tables.small_detached_by == Some(range_id) {
-                if !tables.small_released {
+                if !tables.small_released() {
                     io.release_level(tables.small.address)?;
-                    tables.small_released = true;
+                    tables.set_small_released(true);
                 }
                 io.bar2_drop(tables.small.bar2, PAGE as u32)?;
                 tables.has_small = false;
+                tables.set_small_linked(false);
+                tables.set_small_parent_sparse(false);
                 tables.small_detached_by = None;
-                tables.small_released = false;
+                tables.set_small_released(false);
                 tables.small = NO_LEVEL;
             }
         }

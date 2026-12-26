@@ -3074,9 +3074,20 @@ fn failed_small_map_parent_write_retains_table_for_destroy_checked_and_retry() {
         "small page table must have been allocated before parent dual-entry write failed"
     );
 
-    // Retry must reuse the saved small table without allocating a second page table.
+    // Retry must reuse the saved small table without allocating a second page table AND
+    // must still write the parent dual entry in directory 0 slot 1 even though reserve sets
+    // small_sparse first.
+    let dir0_slot1_off = space.directories[0].level.bar2 + 16;
+    io.bar2.clear();
     let small_va = space.map(&mut io, &plan, small_req).unwrap().unwrap();
     assert_eq!(io.levels.len(), levels_after_fail);
+    assert!(
+        io.bar2
+            .iter()
+            .any(|op| op == &format!("U {dir0_slot1_off:x} 10")),
+        "retry must link parent directory entry at {dir0_slot1_off:#x}: {:?}",
+        io.bar2
+    );
     assert_eq!(
         space.unmap_checked(&mut io, &plan, small_va),
         Ok(NvStatus::OK)

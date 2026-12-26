@@ -1055,35 +1055,42 @@ impl Probe {
         }
         Ok(())
     }
+    fn read_checked(io: &mut impl Registers, reg: u32) -> Result<u32, Error> {
+        let value = io.read32(reg).map_err(Error::Register)?;
+        if crate::gpu::bar0_poll::is_pri_fault_word(value) {
+            return Err(Error::Register(crate::gpu::stage::INVALID_STATE));
+        }
+        Ok(value)
+    }
     /// Caller serializes the entire selector sequence. Uncertain register IO
     /// retains original selector values and requires recover before retry.
     pub fn discover(&mut self, io: &mut impl Registers) -> Result<Discovered, Error> {
         if self.recovery_required() {
             return Err(Error::Busy);
         }
-        let bytes = usable_bytes(io.read32(0x100ce0).map_err(Error::Register)?);
-        let partitions = io.read32(0x12006c).map_err(Error::Register)? & 0x1f;
+        let bytes = usable_bytes(Self::read_checked(io, 0x100ce0)?);
+        let partitions = Self::read_checked(io, 0x12006c)? & 0x1f;
         if !(0x200000..=1u64 << 40).contains(&bytes) || partitions == 0 {
             return Err(Error::Geometry);
         }
-        self.vpr_selector = Some(io.read32(0x100cd0).map_err(Error::Register)? & 15);
+        self.vpr_selector = Some(Self::read_checked(io, 0x100cd0)? & 15);
         io.write32(0x100cd0, 2).map_err(Error::Register)?;
-        let scrub = io.read32(0x100cd0).map_err(Error::Register)? & 16 != 0;
+        let scrub = Self::read_checked(io, 0x100cd0)? & 16 != 0;
         self.recover(io)?;
         if scrub {
             return Err(Error::VprScrubRequired);
         }
-        self.wpr_selector = Some(io.read32(0x100cd4).map_err(Error::Register)? & 15);
+        self.wpr_selector = Some(Self::read_checked(io, 0x100cd4)? & 15);
         let mut wpr = [None; 2];
         for (index, slot) in wpr.iter_mut().enumerate() {
             // Exact016745 start/end decoding; supported region count2 is the
             // executed005947+148→016916 and016731 constructor result.
             io.write32(0x100cd4, (index as u32 + 1) * 2)
                 .map_err(Error::Register)?;
-            let start = u64::from(io.read32(0x100cd4).map_err(Error::Register)? >> 4) << 12;
+            let start = u64::from(Self::read_checked(io, 0x100cd4)? >> 4) << 12;
             io.write32(0x100cd4, (index as u32 + 1) * 2 + 1)
                 .map_err(Error::Register)?;
-            let last = u64::from(io.read32(0x100cd4).map_err(Error::Register)? >> 4) << 12;
+            let last = u64::from(Self::read_checked(io, 0x100cd4)? >> 4) << 12;
             if start <= last {
                 *slot = Some(Range {
                     start,
@@ -2413,5 +2420,94 @@ mod tests {
             }),
             None
         );
+    }
+
+    #[test]
+    fn probe_discover_rejects_pri_fault_words_and_preserves_selector_for_recovery() {
+        struct FaultRegs {
+            capacity: u32,
+            partitions: u32,
+            vpr_sel: u32,
+            vpr_scrub: u32,
+            wpr_sel: u32,
+            wpr_reads: [u32; 4],
+            wpr_idx: usize,
+            writes: std::vec::Vec<(u32, u32)>,
+        }
+        impl Registers for FaultRegs {
+            fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+                Ok(match offset {
+                    0x100ce0 => self.capacity,
+                    0x12006c => self.partitions,
+                    0x100cd0 => {
+                        if self.writes.iter().any(|&(r, v)| r == 0x100cd0 && v == 2) {
+                            self.vpr_scrub
+                        } else {
+                            self.vpr_sel
+                        }
+                    }
+                    0x100cd4 => {
+                        if self.writes.iter().any(|&(r, _)| r == 0x100cd4) {
+                            let v = self.wpr_reads[self.wpr_idx];
+                            self.wpr_idx += 1;
+                            v
+                        } else {
+                            self.wpr_sel
+                        }
+                    }
+                    _ => 0,
+                })
+            }
+            fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+                self.writes.push((offset, value));
+                Ok(())
+            }
+        }
+
+        // Valid WPR0 start=0x100000, end=0x200000; corrupt WPR0 start with PRI fault word.
+        for fault in [u32::MAX, 0xbadf_1100] {
+            let mut io = FaultRegs {
+                capacity: 0x209, // 16 GiB (base=0x20, range=9)
+                partitions: 8,
+                vpr_sel: 5,
+                vpr_scrub: 0,
+                wpr_sel: 7,
+                wpr_reads: [fault, 0x0000_2000, 0x0000_0020, 0x0000_0010],
+                wpr_idx: 0,
+                writes: std::vec::Vec::new(),
+            };
+            let mut probe = Probe::new();
+            assert_eq!(
+                probe.discover(&mut io),
+                Err(Error::Register(crate::gpu::stage::INVALID_STATE))
+            );
+            assert!(
+                probe.recovery_required(),
+                "saved wpr_selector must be preserved for recovery after fault read"
+            );
+            assert_eq!(probe.discover(&mut io), Err(Error::Busy));
+            probe.recover(&mut io).unwrap();
+            assert!(!probe.recovery_required());
+            assert_eq!(io.writes.last(), Some(&(0x100cd4, 7)));
+
+            // Fault on VPR scrub read must reject and preserve vpr_selector for recovery.
+            let mut io_vpr = FaultRegs {
+                capacity: 0x209,
+                partitions: 8,
+                vpr_sel: 3,
+                vpr_scrub: fault,
+                wpr_sel: 0,
+                wpr_reads: [0; 4],
+                wpr_idx: 0,
+                writes: std::vec::Vec::new(),
+            };
+            assert_eq!(
+                probe.discover(&mut io_vpr),
+                Err(Error::Register(crate::gpu::stage::INVALID_STATE))
+            );
+            assert!(probe.recovery_required());
+            probe.recover(&mut io_vpr).unwrap();
+            assert_eq!(io_vpr.writes.last(), Some(&(0x100cd0, 3)));
+        }
     }
 }
