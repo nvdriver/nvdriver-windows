@@ -390,7 +390,13 @@ fn refusals_leave_the_push_unchanged() {
     assert_eq!(p.noop(36), Err(PushError::Full));
     assert_eq!(p.dwords(), 0);
     // a sink shorter than the push's limit fails the write, and the push stays empty
-    let mut tiny = [0u32; 1];
+    let mut tiny = [0xa5a5_a5a5u32; 1];
+    {
+        let mut p = Push::new(&mut tiny[..], 64, stock::CE_CLASS);
+        assert_eq!(p.noop(8), Err(PushError::Full));
+        assert_eq!(p.dwords(), 0);
+    }
+    assert_eq!(tiny, [0xa5a5_a5a5]);
     let mut p = Push::new(&mut tiny[..], 64, stock::CE_CLASS);
     assert_eq!(p.wait_for_idle(), Err(PushError::Full));
     assert_eq!(p.dwords(), 0);

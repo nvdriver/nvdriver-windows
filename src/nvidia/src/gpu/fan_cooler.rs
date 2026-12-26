@@ -2,6 +2,8 @@
 //!
 //! Ported from `nvdriver/src/nvidia/src/gpu/fan_cooler.rs` (`#![no_std]`, `#![forbid(unsafe_code)]`).
 
+pub mod policy_curve;
+
 use crate::gpu::MmioAccess;
 use nv_win_abi::NvStatus;
 
@@ -9,6 +11,11 @@ pub const NV_THERM_PWM0: u32 = 0x0002_00e0;
 pub const NV_THERM_PWM1: u32 = 0x0002_00e4;
 pub const NV_PMGR_TACH0: u32 = 0x0000_e728;
 pub const PWM1_SETTING_NEW_BIT: u32 = 1 << 31;
+
+/// Convert a VBIOS fan policy percentage (0..=100) into Q16 fixed-point duty ratio.
+pub(crate) const fn rom_percent_q16(percent: u8) -> u32 {
+    (percent as u32 * 0x1_0000 + 49) / 100
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FanMode {

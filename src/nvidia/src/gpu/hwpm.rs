@@ -109,12 +109,17 @@ impl HwpmState {
     }
 
     /// Programs the PMA streamout ring buffer registers on hardware.
+    /// Rejects rebinding while a streamout buffer is already active (`NV_ERR_STATE_IN_USE`);
+    /// callers must call [`Self::unbind_pma_stream`] before binding a new buffer.
     pub fn bind_pma_stream<R: RegisterIo>(
         &mut self,
         regs: &mut R,
         gpu_va: u64,
         size: u32,
     ) -> NvStatus {
+        if self.pma_bound {
+            return NvStatus(0x63); // NV_ERR_STATE_IN_USE
+        }
         if gpu_va == 0 || size == 0 || (size & 0xfff) != 0 {
             return NvStatus::INVALID_ARGUMENT;
         }
@@ -244,6 +249,14 @@ mod tests {
             NvStatus::OK
         );
         assert!(st.pma_bound);
+        let writes_before = regs.count;
+        assert_eq!(
+            st.bind_pma_stream(&mut regs, 0x2000_0000, 0x20000),
+            NvStatus(0x63)
+        );
+        assert_eq!(regs.count, writes_before);
+        assert_eq!(st.pma_out_base, 0x1000_0000);
+        assert_eq!(st.pma_out_size, 0x10000);
         assert_eq!(
             st.configure_sm_debugger(&mut regs, true, true),
             NvStatus::OK

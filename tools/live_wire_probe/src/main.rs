@@ -18,6 +18,10 @@ use nv_win_abi::wddm::{
 };
 use nv_win_abi::{RmFree, Wire};
 
+mod adapter_inventory;
+
+use adapter_inventory::{D3dkmtAdapterInfo, EnumAdapters3};
+
 type NtStatus = i32;
 type Handle = *mut c_void;
 
@@ -31,16 +35,6 @@ const OPEN_EXISTING: u32 = 3;
 const NV01_ROOT_CLIENT: u32 = 0x0000_0041;
 const NV01_DEVICE_0: u32 = 0x0000_0080;
 const NV20_SUBDEVICE_0: u32 = 0x0000_2080;
-
-#[repr(C)]
-#[derive(Clone, Copy, Default)]
-struct D3dkmtAdapterInfo {
-    h_adapter: u32,
-    luid_low: u32,
-    luid_high: i32,
-    num_of_sources: u32,
-    b_present_move_regions_preferred: u32,
-}
 
 #[repr(C)]
 struct D3dkmtEnumAdapters2 {
@@ -154,6 +148,58 @@ unsafe extern "system" {
     ) -> i32;
     fn CloseHandle(h_object: Handle) -> i32;
     fn GetLastError() -> u32;
+    fn GetModuleHandleA(module_name: *const u8) -> Handle;
+    fn GetProcAddress(module: Handle, name: *const u8) -> *const c_void;
+}
+
+/// `--list-adapters` lists PCI IDs and source counts with the SDK's `IncludeComputeOnly`
+/// filter, without opening a device or running the wire probe.
+fn list_adapters() -> Result<(), String> {
+    type EnumFn = unsafe extern "system" fn(*mut EnumAdapters3) -> NtStatus;
+    // gdi32 is already loaded via the probe's other D3DKMT imports.
+    let gdi = unsafe { GetModuleHandleA(c"gdi32.dll".as_ptr().cast()) };
+    if gdi.is_null() {
+        return Err("gdi32.dll is not loaded".into());
+    }
+    let entry = unsafe { GetProcAddress(gdi, c"D3DKMTEnumAdapters3".as_ptr().cast()) };
+    if entry.is_null() {
+        return Err("D3DKMTEnumAdapters3 is unavailable; cannot enumerate MCDM adapters".into());
+    }
+    // The exported entry uses the SDK's single-pointer system ABI.
+    let enumerate = unsafe { core::mem::transmute::<*const c_void, EnumFn>(entry) };
+    let adapters = adapter_inventory::enumerate(|request| unsafe { enumerate(request) })?;
+    let mut incomplete = false;
+    for adapter in adapters {
+        if adapter.h_adapter == 0 {
+            continue;
+        }
+        let mut ids = D3dkmtPhysicalAdapterDeviceIds::default();
+        let id_bytes = unsafe {
+            core::slice::from_raw_parts_mut(
+                (&mut ids as *mut D3dkmtPhysicalAdapterDeviceIds).cast::<u8>(),
+                size_of::<D3dkmtPhysicalAdapterDeviceIds>(),
+            )
+        };
+        let status = query_adapter_info_raw(adapter.h_adapter, 31, id_bytes);
+        if status == 0 {
+            println!(
+                "PCI {:04x}:{:04x} sources={}",
+                ids.vendor_id, ids.device_id, adapter.num_of_sources
+            );
+        } else {
+            eprintln!("KMTQAITYPE_PHYSICALADAPTERDEVICEIDS: 0x{:08x}", status as u32);
+            incomplete = true;
+        }
+        let close = D3dkmtCloseAdapter {
+            h_adapter: adapter.h_adapter,
+        };
+        unsafe { D3DKMTCloseAdapter(&close) };
+    }
+    if incomplete {
+        Err("Could not identify all enumerated adapters".into())
+    } else {
+        Ok(())
+    }
 }
 
 fn query_adapter_info_raw(h_adapter: u32, qtype: u32, buf: &mut [u8]) -> NtStatus {
@@ -763,6 +809,12 @@ fn main() {
             }
         };
         std::process::exit(rc);
+    } else if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--list-adapters")) {
+        if let Err(error) = list_adapters() {
+            eprintln!("{error}");
+            std::process::exit(2);
+        }
+        return;
     }
 
     let requested = if let Some(flag) = command {

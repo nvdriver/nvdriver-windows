@@ -75,6 +75,9 @@ impl NvlsMulticastTable {
         let Some(mc_base) = self.fla_window_base.checked_add(self.next_fla_offset) else {
             return Err(ERR_MC_FLA_OFFSET_TABLE_FULL);
         };
+        if mc_base.checked_add(size_bytes).is_none() {
+            return Err(ERR_MC_FLA_OFFSET_TABLE_FULL);
+        }
         for slot in self.groups.iter_mut() {
             if slot.is_none() {
                 self.next_fla_offset = next_offset;
@@ -167,5 +170,16 @@ mod tests {
             tbl.create_group(0x100, 64 * 1024 * 1024, 2).unwrap(),
             0x4000_0000_0000
         );
+    }
+
+    #[test]
+    fn nvls_multicast_rejects_absolute_end_overflow() {
+        let mut tbl = NvlsMulticastTable::new(0xffff_ffff_ffe0_0000, 0x40_0000);
+        assert_eq!(
+            tbl.create_group(1, 0x40_0000, 1),
+            Err(ERR_MC_FLA_OFFSET_TABLE_FULL)
+        );
+        assert_eq!(tbl.next_fla_offset, 0);
+        assert!(tbl.groups.iter().all(|g| g.is_none()));
     }
 }

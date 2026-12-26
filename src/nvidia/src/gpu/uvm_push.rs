@@ -226,6 +226,12 @@ pub type Result<T> = core::result::Result<T, PushError>;
 /// single volatile write into the pushbuffer, so no copy of several words is ever made.
 pub trait Sink {
     fn put(&mut self, index: u32, value: u32) -> Result<()>;
+
+    /// Verifies that indices `0..end` exist in the sink without writing to them.
+    fn check_end(&self, end: u32) -> Result<()> {
+        let _ = end;
+        Ok(())
+    }
 }
 
 /// A sink over a slice (tests, or a buffer staged before it is copied): index past its end is [`PushError::Full`].
@@ -234,6 +240,14 @@ impl Sink for &mut [u32] {
         let w = self.get_mut(index as usize).ok_or(PushError::Full)?;
         *w = value;
         Ok(())
+    }
+
+    fn check_end(&self, end: u32) -> Result<()> {
+        if (end as usize) <= self.len() {
+            Ok(())
+        } else {
+            Err(PushError::Full)
+        }
     }
 }
 
@@ -750,11 +764,13 @@ impl<S: Sink> Push<S> {
         }
         self.atomic(|p| {
             let mut words = size / 4;
+            let end = p.next.checked_add(words).ok_or(PushError::Full)?;
+            if end > p.limit {
+                return Err(PushError::Full);
+            }
+            p.sink.check_end(end)?;
             while words > 0 {
                 let this = words.min(METHOD_COUNT_MAX + 1);
-                if this > p.limit.saturating_sub(p.next) {
-                    return Err(PushError::Full);
-                }
                 p.sink
                     .put(p.next, method_noninc(SUBCHANNEL_HOST, host::NOP, this - 1))?;
                 p.next += this;
