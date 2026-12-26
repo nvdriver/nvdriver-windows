@@ -976,10 +976,13 @@ impl VgpuHostManager {
             }
         };
 
-        let fb_offset = (gfid as u64 - 1).saturating_mul(profile.fb_length_bytes);
-        if fb_offset.saturating_add(profile.fb_length_bytes) > self.total_fb_bytes {
-            return Err(NvStatus(0x51)); // NV_ERR_NO_MEMORY
+        if profile.fb_length_bytes == 0 {
+            return Err(NvStatus(0x1f)); // NV_ERR_INVALID_ARGUMENT
         }
+
+        let fb_offset = self
+            .find_free_fb_offset(profile.fb_length_bytes)
+            .ok_or(NvStatus(0x51))?; // NV_ERR_NO_MEMORY
 
         for slot in self.instances.iter_mut() {
             if !slot.active {
@@ -1003,6 +1006,41 @@ impl VgpuHostManager {
             }
         }
         Err(NvStatus(0x1a))
+    }
+
+    /// Finds the lowest non-overlapping framebuffer range `[offset, offset + length)`
+    /// within `[0, self.total_fb_bytes]` across all active vGPU instances.
+    fn find_free_fb_offset(&self, length: u64) -> Option<u64> {
+        let mut candidate = 0u64;
+        loop {
+            let candidate_end = candidate.checked_add(length)?;
+            if candidate_end > self.total_fb_bytes {
+                return None;
+            }
+            let mut next_candidate: Option<u64> = None;
+            for inst in self.instances.iter() {
+                if !inst.active || inst.fb_length_bytes == 0 {
+                    continue;
+                }
+                let inst_start = inst.fb_offset_bytes;
+                let inst_end = inst.fb_offset_bytes.saturating_add(inst.fb_length_bytes);
+                if candidate < inst_end && inst_start < candidate_end {
+                    next_candidate = Some(match next_candidate {
+                        Some(prev) => prev.max(inst_end),
+                        None => inst_end,
+                    });
+                }
+            }
+            match next_candidate {
+                Some(bumped) => {
+                    if bumped <= candidate {
+                        return None;
+                    }
+                    candidate = bumped;
+                }
+                None => return Some(candidate),
+            }
+        }
     }
 
     /// Detaches a vGPU instance by UUID and releases its GFID (`vgpuMgrDetachVgpu` / `_nv042337rm`).
@@ -1327,6 +1365,65 @@ mod tests {
         let unhidden = SriovCapConfig::unhide_msix_priv_misc_1(hidden_val);
         assert!(!SriovCapConfig::is_msix_hidden_priv_misc_1(unhidden));
         assert_eq!(unhidden, 0x0000_0042u32);
+    }
+
+    #[test]
+    fn mixed_vgpu_profiles_never_overlap_framebuffer_ranges() {
+        let mut mgr = VgpuHostManager::new(16u64 << 30);
+        assert_eq!(
+            mgr.create_vgpu_type(VgpuTypeProfile {
+                active: true,
+                vgpu_type_id: 0x208,
+                max_instances: 4,
+                fb_length_bytes: 8u64 << 30,
+                fb_reservation_bytes: 256u64 << 20,
+                bar1_length_mb: 256,
+                timeslice_us: 2000,
+                max_heads: 1,
+                frl_config_hz: 60,
+            }),
+            NvStatus::OK
+        );
+        assert_eq!(
+            mgr.create_vgpu_type(VgpuTypeProfile {
+                active: true,
+                vgpu_type_id: 0x204,
+                max_instances: 4,
+                fb_length_bytes: 4u64 << 30,
+                fb_reservation_bytes: 256u64 << 20,
+                bar1_length_mb: 256,
+                timeslice_us: 2000,
+                max_heads: 1,
+                frl_config_hz: 60,
+            }),
+            NvStatus::OK
+        );
+
+        // Attach 8 GiB at GFID 1 -> [0, 8 GiB), then 4 GiB at GFID 2 -> [8 GiB, 12 GiB),
+        // then 4 GiB at GFID 3 -> [12 GiB, 16 GiB). A fourth 4 GiB attach must fail with NO_MEMORY.
+        let i1 = mgr.attach_vgpu([1u8; 16], 0x208, Some(1)).unwrap();
+        let i2 = mgr.attach_vgpu([2u8; 16], 0x204, Some(2)).unwrap();
+        let i3 = mgr.attach_vgpu([3u8; 16], 0x204, Some(3)).unwrap();
+        assert_eq!((i1.fb_offset_bytes, i1.fb_length_bytes), (0, 8u64 << 30));
+        assert_eq!(
+            (i2.fb_offset_bytes, i2.fb_length_bytes),
+            (8u64 << 30, 4u64 << 30)
+        );
+        assert_eq!(
+            (i3.fb_offset_bytes, i3.fb_length_bytes),
+            (12u64 << 30, 4u64 << 30)
+        );
+        assert_eq!(
+            mgr.attach_vgpu([4u8; 16], 0x204, Some(4)),
+            Err(NvStatus(0x51))
+        );
+
+        // Detach the 8 GiB instance ([0, 8 GiB)), then attach a 4 GiB instance into [0, 4 GiB)
+        // and verify an 8 GiB attach is rejected because only [4 GiB, 8 GiB) remains free.
+        assert_eq!(mgr.detach_vgpu(&[1u8; 16]), NvStatus::OK);
+        let i4 = mgr.attach_vgpu([4u8; 16], 0x204, None).unwrap();
+        assert_eq!((i4.fb_offset_bytes, i4.fb_length_bytes), (0, 4u64 << 30));
+        assert_eq!(mgr.attach_vgpu([5u8; 16], 0x208, None), Err(NvStatus(0x51)));
     }
 
     #[cfg(not(target_arch = "x86_64"))]

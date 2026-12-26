@@ -18,15 +18,28 @@ pub const NV_PMC_BOOT_1_VGPU_VF: u32 = 0x0002_0000;
 
 /// Default guest `NV_PMC_BOOT_42` (`AD106` A1: `arch=0x19`, `impl=0x6`, `major=0xA`, `minor=0x1`).
 ///
+/// `PMC_BOOT_42` encodes `arch` in `[29:24]`, `impl` in `[23:20]`, `major_rev` in `[19:16]`,
+/// and `minor_rev` in `[15:12]`.
+///
 /// Guest `nvidia-open` 620.73.04 checks `PDB_PROP_GPU_VGPU_OFFLOAD_CAPABLE`, which is `TRUE` for
 /// AD102..AD107 (`0x19`) and `FALSE` for GA10x (`0x17`).
-pub const DEFAULT_VGPU_BOOT42_AD106: u32 = 0x1960_00a1;
+pub const DEFAULT_VGPU_BOOT42_AD106: u32 = 0x196a_1000;
 
-/// Default guest `NV_PMC_BOOT_0` paired with [`DEFAULT_VGPU_BOOT42_AD106`].
-pub const DEFAULT_VGPU_BOOT0_AD106: u32 = 0x1960_00a1;
+/// Converts a `PMC_BOOT_42` register word into its matching `PMC_BOOT_0` encoding
+/// (`boot0_arch` in `[28:24]` + bit 8, `boot0_impl` in `[23:20]`, `major` in `[7:4]`, `minor` in `[3:0]`).
+pub const fn boot0_from_boot42(boot42: u32) -> u32 {
+    let arch = (boot42 >> 24) & 0x3f;
+    let imp = (boot42 >> 20) & 0xf;
+    let major = (boot42 >> 16) & 0xf;
+    let minor = (boot42 >> 12) & 0xf;
+    ((arch & 0x1f) << 24) | (imp << 20) | (((arch >> 5) & 1) << 8) | (major << 4) | minor
+}
 
-/// Real PF `NV_PMC_BOOT_42` for GA106 (`arch=0x17`, `impl=0x6`, `major=0xA`, `minor=0x1`).
-pub const REAL_GA106_BOOT42: u32 = 0x1760_00a1;
+/// Default guest `NV_PMC_BOOT_0` paired with [`DEFAULT_VGPU_BOOT42_AD106`] (`0x1960_00a1`).
+pub const DEFAULT_VGPU_BOOT0_AD106: u32 = boot0_from_boot42(DEFAULT_VGPU_BOOT42_AD106);
+
+/// Real PF `NV_PMC_BOOT_42` for GA106 A1 (`arch=0x17`, `impl=0x6`, `major=0xA`, `minor=0x1`).
+pub const REAL_GA106_BOOT42: u32 = 0x176a_1000;
 
 /// `VGPU_GSP_CTRL_BUF_V1_VERSION` / `VGPU_GSP_CTRL_BUF_V2_VERSION` (`dev_vgpu.h`).
 pub const VGPU_GSP_CTRL_BUF_V1_VERSION: u32 = 1;
@@ -629,7 +642,7 @@ impl VgpuStaticProfile {
             i += 1;
         }
         Self {
-            boot0: boot42,
+            boot0: boot0_from_boot42(boot42),
             boot1: NV_PMC_BOOT_1_VGPU_VF,
             boot42,
             vram_bytes: if vram_bytes == 0 {
@@ -869,7 +882,7 @@ pub trait VgpuHostBackend {
     }
 
     fn rm_idle_channels(&mut self, _payload: &[u8]) -> u32 {
-        rpc_result::SUCCESS
+        rpc_result::NOT_SUPPORTED
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -896,7 +909,7 @@ pub trait VgpuHostBackend {
     }
 
     fn set_sema_mem_validation_state(&mut self, _payload: &[u8]) -> u32 {
-        rpc_result::SUCCESS
+        rpc_result::NOT_SUPPORTED
     }
 
     fn unloading_guest_driver(&mut self, _in_pm: bool, _gc6: bool, _new_level: u32) -> u32 {
@@ -908,7 +921,7 @@ pub trait VgpuHostBackend {
     }
 
     fn vgpu_hws_command(&mut self, _header: u32, _payload: u32) -> u32 {
-        rpc_result::SUCCESS
+        rpc_result::NOT_SUPPORTED
     }
 }
 
@@ -3285,20 +3298,118 @@ mod tests {
     fn bar0_identity_and_bind_status_match_vgpu_vf_contract() {
         let profile = VgpuStaticProfile::ga106_vgpu(256 * 1024 * 1024, None);
         let mut session = VgpuSession::new(1, profile);
+        let boot0 = session.bar0_read32(bar0_reg::PMC_BOOT_0);
+        let boot42 = session.bar0_read32(bar0_reg::PMC_BOOT_42);
+        assert_eq!(boot0, DEFAULT_VGPU_BOOT0_AD106);
+        assert_eq!(boot0, 0x1960_00a1);
         assert_eq!(
             session.bar0_read32(bar0_reg::PMC_BOOT_1),
             NV_PMC_BOOT_1_VGPU_VF
         );
-        assert_eq!(
-            session.bar0_read32(bar0_reg::PMC_BOOT_42),
-            DEFAULT_VGPU_BOOT42_AD106
-        );
+        assert_eq!(boot42, DEFAULT_VGPU_BOOT42_AD106);
+        assert_eq!(boot42, 0x196a_1000);
         assert_eq!(session.bar0_read32(bar0_reg::VF_BIND_STATUS), 0);
 
-        // Override boot42
-        let custom = VgpuStaticProfile::ga106_vgpu(256 * 1024 * 1024, Some(0x1920_00a1));
-        let mut s2 = VgpuSession::new(2, custom);
-        assert_eq!(s2.bar0_read32(bar0_reg::PMC_BOOT_42), 0x1920_00a1);
+        let decoded = crate::gpu::chip_arch::BootId::decode(boot0, boot42);
+        assert_eq!(decoded.architecture, decoded.boot0_arch);
+        assert_eq!(decoded.implementation, decoded.boot0_impl);
+        assert_eq!(decoded.major_rev, 0xa);
+        assert_eq!(decoded.minor_rev, 0x1);
+        assert_eq!(decoded.major_rev, decoded.boot0_major);
+        assert_eq!(decoded.minor_rev, decoded.boot0_minor);
+
+        // Verify REAL_GA106_BOOT42 and custom AD102 A1 override keep BOOT_0 and BOOT_42 aligned.
+        for &(raw_boot42, expected_boot0) in
+            &[(REAL_GA106_BOOT42, 0x1760_00a1), (0x192a_1000, 0x1920_00a1)]
+        {
+            let custom = VgpuStaticProfile::ga106_vgpu(256 * 1024 * 1024, Some(raw_boot42));
+            let mut s2 = VgpuSession::new(2, custom);
+            let b0 = s2.bar0_read32(bar0_reg::PMC_BOOT_0);
+            let b42 = s2.bar0_read32(bar0_reg::PMC_BOOT_42);
+            assert_eq!(b42, raw_boot42);
+            assert_eq!(b0, expected_boot0);
+            let id = crate::gpu::chip_arch::BootId::decode(b0, b42);
+            assert_eq!(id.architecture, id.boot0_arch);
+            assert_eq!(id.implementation, id.boot0_impl);
+            assert_eq!(id.major_rev, id.boot0_major);
+            assert_eq!(id.minor_rev, id.boot0_minor);
+        }
+
+        // Verify MC_GET_ARCH_INFO reports the same A1 revision as PMC_BOOT_0 and PMC_BOOT_42.
+        let mut backend = MockVgpuHostBackend::new(BASE_GPA);
+        let mut arch_params = [0u8; 16];
+        assert_eq!(
+            VgpuSession::handle_rm_control(
+                &profile,
+                &mut backend,
+                0x1,
+                0x2,
+                CTRL_CMD_MC_GET_ARCH_INFO,
+                &mut arch_params,
+            ),
+            rpc_result::SUCCESS
+        );
+        assert_eq!(rd_u32(&arch_params, 0), 0x190);
+        assert_eq!(rd_u32(&arch_params, 4), 0x6);
+        assert_eq!(rd_u32(&arch_params, 8), 0xa1);
+    }
+
+    #[test]
+    fn default_backend_refuses_unimplemented_idle_sema_and_hws() {
+        struct MinimalBackend;
+        impl VgpuHostBackend for MinimalBackend {
+            fn read_guest_mem(&mut self, _gpa: u64, _out: &mut [u8]) -> Result<(), i32> {
+                Ok(())
+            }
+            fn write_guest_mem(&mut self, _gpa: u64, _data: &[u8]) -> Result<(), i32> {
+                Ok(())
+            }
+            fn inject_irq(&mut self, _vector: u32) {}
+            fn rm_alloc(
+                &mut self,
+                _client: u32,
+                _parent: u32,
+                _object: u32,
+                _host_class: u32,
+                _params: &mut [u8],
+            ) -> u32 {
+                rpc_result::NOT_SUPPORTED
+            }
+            fn rm_free(&mut self, _client: u32, _parent: u32, _object: u32) -> u32 {
+                rpc_result::NOT_SUPPORTED
+            }
+            fn rm_control(
+                &mut self,
+                _client: u32,
+                _object: u32,
+                _cmd: u32,
+                _params: &mut [u8],
+            ) -> u32 {
+                rpc_result::NOT_SUPPORTED
+            }
+            fn rm_dup_object(
+                &mut self,
+                _client: u32,
+                _parent: u32,
+                _object: u32,
+                _client_src: u32,
+                _object_src: u32,
+                _flags: u32,
+            ) -> u32 {
+                rpc_result::NOT_SUPPORTED
+            }
+        }
+
+        let mut backend = MinimalBackend;
+        assert_eq!(
+            backend.rm_idle_channels(&[0u8; 16]),
+            rpc_result::NOT_SUPPORTED
+        );
+        assert_eq!(
+            backend.set_sema_mem_validation_state(&[0u8; 16]),
+            rpc_result::NOT_SUPPORTED
+        );
+        assert_eq!(backend.vgpu_hws_command(1, 2), rpc_result::NOT_SUPPORTED);
     }
 
     #[test]
