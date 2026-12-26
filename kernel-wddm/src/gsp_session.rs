@@ -3191,6 +3191,7 @@ impl GspRuntimeSession {
                 }
             }
         }
+        rm_server.set_recovery_action(self.recovery.action());
         dispatch_escape_with_gsp(rm_server, identity, None, buf)
     }
 }

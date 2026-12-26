@@ -141,6 +141,8 @@ pub struct Host {
     pub load_unix_us: Option<u64>,
     /// The adapter is the chip the chip-specific replies were measured on.
     pub gb202: bool,
+    /// Current `NV2080_CTRL_GPU_RECOVERY_ACTION_*` derived from firmware `RECOVERY_ACTION` events.
+    pub recovery_action: u32,
 }
 
 /// 100 ns intervals between 1601-01-01 and 1970-01-01.
@@ -182,7 +184,7 @@ pub fn answer_with(cmd: u32, params: &mut [u8], host: Host) -> Option<NvStatus> 
         },
         (RM_INSTANCE_ID, _) => INVALID_PARAM_STRUCT,
         (GPU_RECOVERY_ACTION, 4) => {
-            params.fill(0);
+            params.copy_from_slice(&host.recovery_action.to_le_bytes());
             NvStatus::OK
         }
         (GPU_RECOVERY_ACTION, _) => INVALID_PARAM_STRUCT,
@@ -221,7 +223,8 @@ pub fn answer_with(cmd: u32, params: &mut [u8], host: Host) -> Option<NvStatus> 
             }
             None => NvStatus::NOT_SUPPORTED,
         },
-        (TIMER_GET_TIME, _) => NvStatus(0x3a),
+        // MEASURED on stock 621.47 (RTX 5090, #297): 4-byte TIMER_GET_TIME returns 0x1f.
+        (TIMER_GET_TIME, _) => NvStatus::INVALID_ARGUMENT,
         (TIMER_SCHEDULE, _) => NvStatus::NOT_SUPPORTED,
         (ACCT_GET_STATE, 0xc) => {
             params[8..12].copy_from_slice(&1u32.to_le_bytes());
@@ -284,7 +287,7 @@ mod tests {
         );
         assert_eq!(
             answer(TIMER_GET_TIME, &mut [0u8; 4], Some(ns)),
-            Some(NvStatus(0x3a))
+            Some(NvStatus::INVALID_ARGUMENT)
         );
         assert_eq!(
             answer(TIMER_SCHEDULE, &mut [0u8; 8], Some(ns)),
@@ -412,6 +415,20 @@ mod tests {
             Some(NvStatus::OK)
         );
         assert_eq!(action, [0; 4]);
+        let mut server = crate::rmapi::RmServer::new();
+        server.set_recovery_action(2); // OS_REBOOT
+        let mut live_action = [0xa5u8; 4];
+        assert_eq!(
+            server.dispatch_control_params(None, 0, 0, GPU_RECOVERY_ACTION, &mut live_action),
+            NvStatus::OK
+        );
+        assert_eq!(u32::from_le_bytes(live_action), 2);
+        server.set_recovery_action(7); // SYSTEM_REBOOT
+        assert_eq!(
+            server.dispatch_control_params(None, 0, 0, GPU_RECOVERY_ACTION, &mut live_action),
+            NvStatus::OK
+        );
+        assert_eq!(u32::from_le_bytes(live_action), 7);
         assert!(!forwards_flat(GspAbiVersion::R620, GPU_RECOVERY_ACTION));
         assert!(forwards_flat(GspAbiVersion::R580, GPU_RECOVERY_ACTION));
 

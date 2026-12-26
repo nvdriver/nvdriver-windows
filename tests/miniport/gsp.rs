@@ -5007,3 +5007,70 @@ fn another_gmc_event_leaves_no_fault_record() {
     assert!(matches!(f.receive(), Ok(Some(Msg620::GmcApi(_, 4)))));
     assert!(!klog_text().contains("b=0x5a5a1234"));
 }
+
+/// `0x2080_01b2` (`GPU_GET_RECOVERY_ACTION`) answers from the live `GspRuntimeSession::recovery`
+/// flags derived from `RECOVERY_ACTION` events without sending an RPC to GSP-RM (#208).
+#[test]
+fn recovery_action_escape_reports_live_gsp_recovery_flags_without_rpc() {
+    use nv_win_abi::wddm::{
+        esc_id, NvlEscapeHeader, RmControlInlineHeader, NVL_ESC_CLIENT_SIGNATURE,
+        NVL_ESC_HEADER_BYTES, NVL_ESC_SIGNATURE, NVL_ESC_STATUS_SUCCESS, NVL_ESC_VERSION_1_2,
+    };
+    use nv_win_abi::Wire;
+
+    let mut f = Fixture::new();
+    let s = unsafe { &mut *f.session };
+    s.ready = true;
+    // `inject_legacy_event` payload starts with dwords (4, 3): type 4 (bus reset), true -> action 6.
+    f.inject_legacy_event(0, event::RECOVERY_ACTION, 0);
+    f.bar.write32(NV_PGSP_QUEUE_TAIL_0, 1);
+    assert!(matches!(f.receive(), Ok(Some(Msg620::Rpc(_, _)))));
+    let s = unsafe { &mut *f.session };
+    assert_eq!(s.recovery.action(), 6);
+
+    let mut rm = std::boxed::Box::new(RmServer::new());
+    let total = NVL_ESC_HEADER_BYTES + RmControlInlineHeader::SIZE + 4;
+    let mut buf = std::vec![0u8; total];
+    NvlEscapeHeader {
+        signature: NVL_ESC_SIGNATURE,
+        version: NVL_ESC_VERSION_1_2,
+        size: total as u32,
+        client_signature: NVL_ESC_CLIENT_SIGNATURE,
+        escape_id: esc_id::RM_CONTROL_INLINE,
+        reserved0: [0; 3],
+        context_id: 0,
+        reserved1: [0; 3],
+    }
+    .encode(&mut buf[..NVL_ESC_HEADER_BYTES])
+    .unwrap();
+    RmControlInlineHeader {
+        h_client: 0,
+        h_object: 0,
+        cmd: nv_win_core::rmapi::stock_local::GPU_RECOVERY_ACTION,
+        params_size: 4,
+        status: 0,
+    }
+    .encode(&mut buf[NVL_ESC_HEADER_BYTES..NVL_ESC_HEADER_BYTES + RmControlInlineHeader::SIZE])
+    .unwrap();
+    buf[total - 4..total].fill(0xa5);
+
+    let written = unsafe { s.dispatch_escape(&mut f.bar, &mut rm, None, &mut buf) }.unwrap();
+    assert_eq!(written, total);
+    assert_eq!(
+        u32::from_le_bytes(buf[0x2c..0x30].try_into().unwrap()),
+        NVL_ESC_STATUS_SUCCESS
+    );
+    let ch = RmControlInlineHeader::decode(
+        &buf[NVL_ESC_HEADER_BYTES..NVL_ESC_HEADER_BYTES + RmControlInlineHeader::SIZE],
+    )
+    .unwrap();
+    assert_eq!(ch.status, NvStatus::OK.0);
+    assert_eq!(
+        u32::from_le_bytes(buf[total - 4..total].try_into().unwrap()),
+        6
+    );
+    assert_eq!(
+        s.rpc_seq, 0,
+        "0x2080_01b2 must be answered locally with zero RPCs"
+    );
+}

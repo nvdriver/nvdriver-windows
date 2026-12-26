@@ -882,16 +882,20 @@ unsafe fn handle_admin_rm_control_nvos54(
                             {
                                 st
                             }
-                            Err(_) => rm_server.dispatch_control_params(
-                                identity,
-                                req.h_client,
-                                req.h_object,
-                                req.cmd,
-                                params_slice,
-                            ),
+                            Err(_) => {
+                                rm_server.set_recovery_action(gsp.recovery.action());
+                                rm_server.dispatch_control_params(
+                                    identity,
+                                    req.h_client,
+                                    req.h_object,
+                                    req.cmd,
+                                    params_slice,
+                                )
+                            }
                         }
                     }
                 } else {
+                    rm_server.set_recovery_action(gsp.recovery.action());
                     rm_server.dispatch_control_params(
                         identity,
                         req.h_client,
@@ -901,6 +905,11 @@ unsafe fn handle_admin_rm_control_nvos54(
                     )
                 }
             } else {
+                rm_server.set_recovery_action(if gsp_ptr.is_null() {
+                    0
+                } else {
+                    unsafe { (*gsp_ptr).recovery.action() }
+                });
                 rm_server.dispatch_control_params(
                     identity,
                     req.h_client,
@@ -1213,7 +1222,13 @@ unsafe fn handle_admin_device_control(irp: *mut Irp) -> NtStatusRaw {
         let _gsp_guard =
             crate::dxgk::GspLockGuard::acquire(unsafe { &*(&raw const (*ctx_ptr).gsp_lock) });
         let _state_guard = unsafe { (&*(&raw const (*ctx_ptr).state_lock)).lock_raise_to_dpc() };
+        let gsp_ptr = unsafe { (&raw const (*ctx_ptr).gsp_session).read() };
         let rm_server = unsafe { &mut *(&raw mut (*ctx_ptr).rm_server) };
+        rm_server.set_recovery_action(if gsp_ptr.is_null() {
+            0
+        } else {
+            unsafe { (*gsp_ptr).recovery.action() }
+        });
         if ioctl == IOCTL_NV_ADMIN_ENUM_ADAPTERS {
             rm_server.dispatch_admin_enum_adapters(buf)
         } else {

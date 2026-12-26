@@ -223,6 +223,8 @@ pub struct RmServer {
     /// Elapsed time in nanoseconds from a clock that setting the system time does not
     /// move, and its reading when it was set.
     elapsed_source: Option<(fn() -> u64, u64)>,
+    /// Current `NV2080_CTRL_GPU_RECOVERY_ACTION_*` derived from GSP-RM `RECOVERY_ACTION` events.
+    recovery_action: u32,
     clocks: Option<ClockTelemetry>,
     wide_memory: Option<WideMemoryFields>,
     base_private: Option<BasePrivateFields>,
@@ -266,6 +268,7 @@ impl RmServer {
             time_source: None,
             load_unix_ns: None,
             elapsed_source: None,
+            recovery_action: 0,
             clocks: None,
             wide_memory: None,
             base_private: None,
@@ -275,6 +278,12 @@ impl RmServer {
             heap_owners: [const { None }; MAX_OBJECTS],
             spaces: va::Spaces::new(),
         }
+    }
+
+    /// Updates the current `NV2080_CTRL_GPU_RECOVERY_ACTION_*` value mirrored from
+    /// firmware `RECOVERY_ACTION` events for host-side `0x2080_01b2` queries (#208).
+    pub fn set_recovery_action(&mut self, action: u32) {
+        self.recovery_action = action;
     }
 
     /// Initializes a zero-filled `RmServer` in-place with zero stack allocation.
@@ -293,6 +302,7 @@ impl RmServer {
         self.zcull_info = None;
         self.vram_used = 0;
         self.resident_bytes = 0;
+        self.recovery_action = 0;
         self.registration = identity::Registration::EMPTY;
         self.clocks = None;
         self.wide_memory = None;
@@ -1132,6 +1142,7 @@ impl RmServer {
                 },
                 load_unix_us: self.load_unix_ns.map(|ns| ns / 1_000),
                 gb202: capabilities::gb202(identity),
+                recovery_action: self.recovery_action,
             };
             if let Some(status) = stock_local::answer_with(cmd, params, host) {
                 return status;
