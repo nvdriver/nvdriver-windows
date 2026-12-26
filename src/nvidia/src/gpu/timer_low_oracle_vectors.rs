@@ -1,0 +1,28 @@
+// Original _nv059598 plus full-reader instructions with mocked MMIO/recovery.
+#[rustfmt::skip]
+const LOW_VECTORS:&[LowVector]=&[
+LowVector {usermode:false,retry:0,initial_error:0,reads:&[(37888,0)],value:0,final_error:0,recovery:false,warning:None},
+LowVector {usermode:false,retry:0,initial_error:4294967295,reads:&[(37888,0)],value:0,final_error:4294967295,recovery:false,warning:None},
+LowVector {usermode:false,retry:2,initial_error:0,reads:&[(37888,4294967264)],value:4294967264,final_error:0,recovery:false,warning:None},
+LowVector {usermode:false,retry:2,initial_error:4294967295,reads:&[(37888,4294967264)],value:4294967264,final_error:4294967295,recovery:false,warning:None},
+LowVector {usermode:false,retry:2,initial_error:0,reads:&[(37888,1),(37904,7),(37888,32),(37904,7)],value:32,final_error:0,recovery:false,warning:Some(1)},
+LowVector {usermode:false,retry:2,initial_error:4294967295,reads:&[(37888,1),(37904,7),(37888,32),(37904,7)],value:32,final_error:4294967295,recovery:false,warning:Some(1)},
+LowVector {usermode:false,retry:2,initial_error:0,reads:&[(37888,4294967295),(37904,7),(37888,1),(37888,3)],value:0,final_error:1,recovery:true,warning:Some(4294967295)},
+LowVector {usermode:false,retry:2,initial_error:4294967295,reads:&[(37888,4294967295),(37904,7),(37888,1),(37888,3)],value:0,final_error:0,recovery:true,warning:Some(4294967295)},
+LowVector {usermode:false,retry:0,initial_error:0,reads:&[(37888,1),(37904,7)],value:0,final_error:1,recovery:true,warning:Some(1)},
+LowVector {usermode:false,retry:0,initial_error:4294967295,reads:&[(37888,1),(37904,7)],value:0,final_error:0,recovery:true,warning:Some(1)},
+LowVector {usermode:false,retry:2,initial_error:0,reads:&[(37888,1),(37904,4294967295),(37888,4294967264),(37904,0),(37904,0),(37888,32),(37904,0)],value:32,final_error:0,recovery:false,warning:Some(1)},
+LowVector {usermode:false,retry:2,initial_error:4294967295,reads:&[(37888,1),(37904,4294967295),(37888,4294967264),(37904,0),(37904,0),(37888,32),(37904,0)],value:32,final_error:4294967295,recovery:false,warning:Some(1)},
+LowVector {usermode:true,retry:0,initial_error:0,reads:&[(8454272,0)],value:0,final_error:0,recovery:false,warning:None},
+LowVector {usermode:true,retry:0,initial_error:4294967295,reads:&[(8454272,0)],value:0,final_error:4294967295,recovery:false,warning:None},
+LowVector {usermode:true,retry:2,initial_error:0,reads:&[(8454272,4294967264)],value:4294967264,final_error:0,recovery:false,warning:None},
+LowVector {usermode:true,retry:2,initial_error:4294967295,reads:&[(8454272,4294967264)],value:4294967264,final_error:4294967295,recovery:false,warning:None},
+LowVector {usermode:true,retry:2,initial_error:0,reads:&[(8454272,1),(8454276,7),(8454272,32),(8454276,7)],value:32,final_error:0,recovery:false,warning:Some(1)},
+LowVector {usermode:true,retry:2,initial_error:4294967295,reads:&[(8454272,1),(8454276,7),(8454272,32),(8454276,7)],value:32,final_error:4294967295,recovery:false,warning:Some(1)},
+LowVector {usermode:true,retry:2,initial_error:0,reads:&[(8454272,4294967295),(8454276,7),(8454272,1),(8454272,3)],value:0,final_error:1,recovery:true,warning:Some(4294967295)},
+LowVector {usermode:true,retry:2,initial_error:4294967295,reads:&[(8454272,4294967295),(8454276,7),(8454272,1),(8454272,3)],value:0,final_error:0,recovery:true,warning:Some(4294967295)},
+LowVector {usermode:true,retry:0,initial_error:0,reads:&[(8454272,1),(8454276,7)],value:0,final_error:1,recovery:true,warning:Some(1)},
+LowVector {usermode:true,retry:0,initial_error:4294967295,reads:&[(8454272,1),(8454276,7)],value:0,final_error:0,recovery:true,warning:Some(1)},
+LowVector {usermode:true,retry:2,initial_error:0,reads:&[(8454272,1),(8454276,4294967295),(8454272,4294967264),(8454276,0),(8454276,0),(8454272,32),(8454276,0)],value:32,final_error:0,recovery:false,warning:Some(1)},
+LowVector {usermode:true,retry:2,initial_error:4294967295,reads:&[(8454272,1),(8454276,4294967295),(8454272,4294967264),(8454276,0),(8454276,0),(8454272,32),(8454276,0)],value:32,final_error:4294967295,recovery:false,warning:Some(1)},
+];
