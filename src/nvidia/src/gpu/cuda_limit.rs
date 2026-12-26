@@ -261,6 +261,45 @@ impl PendingCudaLimitDisables {
         self.pending
     }
 
+    /// Clears all queued disable obligations (used when a live caller already owns the
+    /// shared firmware limit or when a session is reset on stop).
+    #[inline]
+    pub fn clear(&mut self) {
+        self.pending = 0;
+    }
+
+    /// Pops one queued disable obligation so the caller can release short-held state locks
+    /// before issuing the `0x0080_2004` GSP-RM RPC at `PASSIVE_LEVEL`, then finalize with
+    /// [`Self::settle_popped`].
+    #[inline]
+    pub fn try_pop(&mut self) -> bool {
+        if self.pending == 0 {
+            return false;
+        }
+        self.pending -= 1;
+        true
+    }
+
+    /// Reconciles one obligation previously popped via [`Self::try_pop`] after the
+    /// `0x0080_2004` RPC settles.
+    #[inline]
+    pub fn settle_popped(&mut self, result: Result<NvStatus, TransportFailure>) {
+        match classify_disable_reply(result) {
+            CudaLimitDisableOutcome::Confirmed => {
+                if matches!(
+                    result,
+                    Ok(st) if st == NV_ERR_INVALID_REQUEST || st == NV_ERR_INVALID_STATE
+                ) {
+                    self.pending = 0;
+                }
+            }
+            CudaLimitDisableOutcome::Ambiguous => {}
+            CudaLimitDisableOutcome::Retryable => {
+                self.pending = self.pending.saturating_add(1);
+            }
+        }
+    }
+
     /// Transfers one disable obligation from `device` if `device.needs_disable()`, clearing
     /// `device` immediately so a retried free never double-counts the same device.
     #[inline]

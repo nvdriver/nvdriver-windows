@@ -1371,31 +1371,39 @@ unsafe fn handle_admin_device_control(irp: *mut Irp) -> NtStatusRaw {
         let identity = unsafe { (&raw const (*ctx_ptr).adapter.identity).read() };
         let _gsp_guard =
             crate::dxgk::GspLockGuard::acquire(unsafe { &*(&raw const (*ctx_ptr).gsp_lock) });
-        let _state_guard = unsafe { (&*(&raw const (*ctx_ptr).state_lock)).lock_raise_to_dpc() };
-        let gsp_ptr = unsafe { (&raw const (*ctx_ptr).gsp_session).read() };
-        let rm_server = unsafe { &mut *(&raw mut (*ctx_ptr).rm_server) };
-        rm_server.set_recovery_action(if gsp_ptr.is_null() {
-            0
-        } else {
-            unsafe { (*gsp_ptr).recovery.action() }
-        });
-        if ioctl == IOCTL_NV_ADMIN_ENUM_ADAPTERS {
-            rm_server.dispatch_admin_enum_adapters(buf)
-        } else {
-            let r = rm_server.with_caller_priv(
-                process_exit::current_process(),
-                caller_admin,
-                |server| server.dispatch_admin_mode(identity, buf, mode),
-            );
-            if rm_server.has_pending_cuda_limit_disables() {
-                unsafe {
-                    (*ctx_ptr)
-                        .cuda_limit_disable_pending
-                        .store(true, Ordering::Release);
+        let (r, needs_cuda_drain) = {
+            let _state_guard =
+                unsafe { (&*(&raw const (*ctx_ptr).state_lock)).lock_raise_to_dpc() };
+            let gsp_ptr = unsafe { (&raw const (*ctx_ptr).gsp_session).read() };
+            let rm_server = unsafe { &mut *(&raw mut (*ctx_ptr).rm_server) };
+            rm_server.set_recovery_action(if gsp_ptr.is_null() {
+                0
+            } else {
+                unsafe { (*gsp_ptr).recovery.action() }
+            });
+            if ioctl == IOCTL_NV_ADMIN_ENUM_ADAPTERS {
+                (rm_server.dispatch_admin_enum_adapters(buf), false)
+            } else {
+                let r = rm_server.with_caller_priv(
+                    process_exit::current_process(),
+                    caller_admin,
+                    |server| server.dispatch_admin_mode(identity, buf, mode),
+                );
+                let pending = rm_server.has_pending_cuda_limit_disables();
+                if pending {
+                    unsafe {
+                        (*ctx_ptr)
+                            .cuda_limit_disable_pending
+                            .store(true, Ordering::Release);
+                    }
                 }
+                (r, pending)
             }
-            r
+        };
+        if needs_cuda_drain {
+            unsafe { crate::dxgk::drain_pending_cuda_limit_disables_locked(ctx_ptr) };
         }
+        r
     } else {
         let srv_ptr = ADMIN_RM_SERVER.load(Ordering::Acquire);
         if srv_ptr.is_null() {

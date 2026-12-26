@@ -5312,6 +5312,9 @@ unsafe extern "system" fn hw_completion_poller(start_ctx: Pvoid) {
         any_pending |= unsafe { service_deferred_submissions_ex(ctx, run_retire) };
         unsafe { watchdog.poll(ctx, cur_us) };
         unsafe { stuck_retry_tick(ctx, cur_us) };
+        if !any_pending && ctx.cuda_limit_disable_pending.load(Ordering::Acquire) {
+            unsafe { drain_pending_cuda_limit_disables(ptr) };
+        }
         // Low-latency bounded spin (up to 50 us) when work is in flight or recently active
         // (20 ms burst window) so D3D12 multi-pass frames never hit 15.6 ms timer-tick stalls;
         // yield cleanly via KeDelayExecutionThread when genuinely idle.
@@ -5395,6 +5398,98 @@ unsafe extern "system" fn hw_completion_poller(start_ctx: Pvoid) {
     unsafe { PsTerminateSystemThread(0) };
 }
 
+/// Drains queued `0x0080_2004` (`INTERNAL_PERF_CUDA_LIMIT_DISABLE`) obligations at `PASSIVE_LEVEL`
+/// while the caller already holds `gsp_lock` and does NOT hold `state_lock`.
+///
+/// Acquires `state_lock` only long enough to pop/settle the counter so the GSP-RM RPC wait
+/// never holds a spinlock at `DISPATCH_LEVEL` (`#253`).
+#[inline(never)]
+pub(crate) unsafe fn drain_pending_cuda_limit_disables_locked(ptr: *mut WddmAdapterContext) {
+    use nv_win_core::gpu::cuda_limit::{
+        classify_disable_reply, CudaLimitDisableOutcome, TransportFailure,
+    };
+    let session = unsafe { (&raw const (*ptr).gsp_session).read() };
+    if session.is_null() {
+        return;
+    }
+    let gsp = unsafe { &mut *session };
+    if gsp.refusal().is_some() {
+        unsafe {
+            (*ptr)
+                .cuda_limit_disable_pending
+                .store(false, Ordering::Release);
+        }
+        return;
+    }
+    if !gsp.ready || gsp.static_info.internal_client == 0 || gsp.static_info.internal_device == 0 {
+        return;
+    }
+    let mut bar0 = unsafe { MappedBar0::registers(&raw const (*ptr).bar0_map) };
+    while unsafe { (*ptr).cuda_limit_disable_pending.load(Ordering::Acquire) } {
+        let owed = {
+            let _state = unsafe { (&*(&raw const (*ptr).state_lock)).lock_raise_to_dpc() };
+            let rm = unsafe { &mut *(&raw mut (*ptr).rm_server) };
+            let popped = rm.take_pending_cuda_limit_disable();
+            if !popped {
+                unsafe {
+                    (*ptr)
+                        .cuda_limit_disable_pending
+                        .store(false, Ordering::Release);
+                }
+            }
+            popped
+        };
+        if !owed {
+            break;
+        }
+        // `state_lock` is dropped here: execute the GSP-RM RPC wait at PASSIVE_LEVEL.
+        let rpc_res = gsp.send_cuda_limit_disable_rpc(&mut bar0);
+        let res = rpc_res.unwrap_or(Err(TransportFailure::NotPublished(
+            nv_win_abi::NvStatus::NOT_SUPPORTED,
+        )));
+        let still_pending = {
+            let _state = unsafe { (&*(&raw const (*ptr).state_lock)).lock_raise_to_dpc() };
+            let rm = unsafe { &mut *(&raw mut (*ptr).rm_server) };
+            if gsp.refusal().is_some() {
+                rm.settle_pending_cuda_limit_disable(Ok(nv_win_abi::NvStatus::OK));
+                unsafe {
+                    (*ptr)
+                        .cuda_limit_disable_pending
+                        .store(false, Ordering::Release);
+                }
+                false
+            } else {
+                rm.settle_pending_cuda_limit_disable(res);
+                let more = rm.has_pending_cuda_limit_disables();
+                unsafe {
+                    (*ptr)
+                        .cuda_limit_disable_pending
+                        .store(more, Ordering::Release);
+                }
+                more
+            }
+        };
+        if !still_pending
+            || !matches!(
+                classify_disable_reply(res),
+                CudaLimitDisableOutcome::Confirmed
+            )
+        {
+            break;
+        }
+    }
+}
+
+/// Non-blocking wrapper for the idle completion poller: skips if `gsp_lock` is currently contended
+/// so it never stalls concurrent escapes or submissions.
+#[inline(never)]
+unsafe fn drain_pending_cuda_limit_disables(ptr: *mut WddmAdapterContext) {
+    let Some(_owner) = GspLockGuard::try_acquire(unsafe { &*(&raw const (*ptr).gsp_lock) }) else {
+        return;
+    };
+    unsafe { drain_pending_cuda_limit_disables_locked(ptr) };
+}
+
 /// One read-side interval per pass. 140E00760 and 1418B2390
 /// serialize software withdrawal separately from a device release.
 /// Obtain the manager guard before loading any primary or sibling
@@ -5413,18 +5508,6 @@ unsafe fn scan_channel_fences_ex(ptr: *mut WddmAdapterContext) -> (bool, bool) {
     let manager = unsafe { (*ptr).hw_exec };
     let session = unsafe { (*ptr).gsp_session };
     let bar = unsafe { &mut (*ptr).bar0_map };
-    if !session.is_null() && unsafe { (*ptr).cuda_limit_disable_pending.load(Ordering::Acquire) } {
-        let _state = unsafe { (*ptr).state_lock.lock_raise_to_dpc() };
-        let rm_server = unsafe { &mut (*ptr).rm_server };
-        unsafe { (*session).drain_cuda_limit_disables_live(bar, rm_server) };
-        if !rm_server.has_pending_cuda_limit_disables() {
-            unsafe {
-                (*ptr)
-                    .cuda_limit_disable_pending
-                    .store(false, Ordering::Release);
-            }
-        }
-    }
     let mut any_pending = false;
     let mut any_advanced = false;
     if !manager.is_null() {

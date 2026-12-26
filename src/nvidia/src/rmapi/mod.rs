@@ -911,6 +911,22 @@ impl RmServer {
         {
             SetControlPlan::CompleteLocally(st) => Ok(CudaLimitPlan::CompleteLocally(st)),
             SetControlPlan::Forward { wire_cmd, rollback } => {
+                // Another caller already holds a confirmed firmware limit on the shared internal
+                // device: never forward a desynced caller's disable (which would drop the active
+                // caller's limit) or a duplicate enable.
+                if rollback.is_none() && self.cuda_limit_active_devices > 0 {
+                    let lim = &mut self.objects[index].cuda_limit;
+                    if params[0] == 0 {
+                        lim.clear();
+                    } else {
+                        lim.in_flight = false;
+                        lim.desynced = false;
+                        lim.refcnt = lim.refcnt.saturating_add(1);
+                        self.cuda_limit_active_devices =
+                            self.cuda_limit_active_devices.saturating_add(1);
+                    }
+                    return Ok(CudaLimitPlan::CompleteLocally(NvStatus::OK));
+                }
                 // Becoming active while another caller already holds a confirmed firmware limit:
                 // record this caller's active count locally without a duplicate 0x0080_2009 [1].
                 if rollback == Some(0) && self.cuda_limit_active_devices > 0 {
@@ -985,6 +1001,33 @@ impl RmServer {
                 .any(|o| o.in_use && o.cuda_limit.needs_disable())
     }
 
+    /// Pops one pending `0x0080_2004` disable obligation so the kernel can drop `state_lock`
+    /// before executing the `PASSIVE_LEVEL` GSP-RM RPC, then settle via
+    /// [`Self::settle_pending_cuda_limit_disable`].
+    ///
+    /// If another live caller already holds a confirmed firmware limit, clears any stale
+    /// queued obligation and returns `false` so firmware is never disabled beneath that caller.
+    pub fn take_pending_cuda_limit_disable(&mut self) -> bool {
+        if self.cuda_limit_active_devices > 0 {
+            self.cuda_limit_pending_disables.clear();
+            return false;
+        }
+        self.cuda_limit_pending_disables.try_pop()
+    }
+
+    /// Settles one pending `0x0080_2004` obligation popped via
+    /// [`Self::take_pending_cuda_limit_disable`].
+    pub fn settle_pending_cuda_limit_disable(
+        &mut self,
+        result: Result<NvStatus, crate::gpu::cuda_limit::TransportFailure>,
+    ) {
+        if self.cuda_limit_active_devices > 0 {
+            self.cuda_limit_pending_disables.clear();
+            return;
+        }
+        self.cuda_limit_pending_disables.settle_popped(result);
+    }
+
     /// Drains queued `0x0080_2004` (`INTERNAL_PERF_CUDA_LIMIT_DISABLE`) obligations.
     pub fn drain_cuda_limit_disables(
         &mut self,
@@ -992,6 +1035,10 @@ impl RmServer {
         internal_device: u32,
         send_disable: impl FnMut(u32, u32) -> Result<NvStatus, crate::gpu::cuda_limit::TransportFailure>,
     ) {
+        if self.cuda_limit_active_devices > 0 {
+            self.cuda_limit_pending_disables.clear();
+            return;
+        }
         self.cuda_limit_pending_disables
             .drain(internal_client, internal_device, send_disable);
     }

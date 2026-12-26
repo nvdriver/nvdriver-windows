@@ -2737,6 +2737,29 @@ impl GspRuntimeSession {
         }
     }
 
+    /// Issues a single `NV0080_CTRL_CMD_INTERNAL_PERF_CUDA_LIMIT_DISABLE` (`0x0080_2004`, 0 B)
+    /// RPC on `(internal_client, internal_device)` without borrowing `RmServer`, so kernel
+    /// callers can drop `state_lock` and run the GSP wait at `PASSIVE_LEVEL`.
+    #[inline(never)]
+    pub fn send_cuda_limit_disable_rpc(
+        &mut self,
+        bar0: &mut MappedBar0,
+    ) -> Option<Result<NvStatus, nv_win_core::gpu::cuda_limit::TransportFailure>> {
+        use nv_win_core::gpu::cuda_limit::CMD_INTERNAL_PERF_CUDA_LIMIT_DISABLE;
+        let client = self.static_info.internal_client;
+        let device = self.static_info.internal_device;
+        if !self.ready || client == 0 || device == 0 || self.refusal().is_some() {
+            return None;
+        }
+        Some(self.forward_input_only_control_staged(
+            bar0,
+            client,
+            device,
+            CMD_INTERNAL_PERF_CUDA_LIMIT_DISABLE,
+            &[],
+        ))
+    }
+
     /// Drains any queued `0x0080_2004` (`INTERNAL_PERF_CUDA_LIMIT_DISABLE`, 0 B) obligations
     /// left by freed or exited caller `0x0080` devices (`#253`).
     #[inline(never)]

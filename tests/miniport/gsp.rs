@@ -6550,4 +6550,95 @@ fn cuda_limit_control_translates_refcounts_and_disables_on_teardown() {
         assert!(!rm.has_active_cuda_limit());
         assert_eq!(s.rpc_seq, 2);
     }
+
+    // 4. A desynced caller must never disable the shared firmware limit while another caller
+    //    holds it, and the split take -> send_cuda_limit_disable_rpc -> settle drain works
+    //    without borrowing RmServer across the RPC.
+    {
+        let mut f = Fixture::new();
+        let s = unsafe { &mut *f.session };
+        s.ready = true;
+        s.static_info.internal_client = 0xc1d0_0001;
+        s.static_info.internal_device = 0x0080_0001;
+
+        let mut rm = RmServer::new();
+        let client_a = alloc_client_device(&mut rm, 5001, 0x0080_000a);
+        let client_b = alloc_client_device(&mut rm, 5002, 0x0080_000b);
+
+        // Slot 0: A enable [1] succeeds.
+        push_ctrl_reply(
+            &mut f,
+            0,
+            0,
+            CMD_INTERNAL_PERF_CUDA_LIMIT_SET_CONTROL,
+            0,
+            &[],
+        );
+        // Slot 1: A disable [0] gets a truncated reply -> A becomes desynced with refcnt == 0.
+        let mut rpc_trunc = RpcHeader::request(func::GSP_RM_CONTROL, 16, 1, 0);
+        rpc_trunc.rpc_result = 0;
+        let mut page_trunc = [0u8; MSG_PAGE_BYTES];
+        pack_message_620(
+            &mut page_trunc,
+            NVDM_TYPE_RM_RPC,
+            &rpc_trunc,
+            &[0u8; 16],
+            false,
+            None,
+        )
+        .unwrap();
+        f.page(1).copy_from_slice(&page_trunc);
+        // Slot 2: B enable [1] succeeds.
+        push_ctrl_reply(
+            &mut f,
+            2,
+            2,
+            CMD_INTERNAL_PERF_CUDA_LIMIT_SET_CONTROL,
+            0,
+            &[],
+        );
+        // Slot 3: B exit -> split 0x0080_2004 drain succeeds.
+        push_ctrl_reply(&mut f, 3, 3, CMD_INTERNAL_PERF_CUDA_LIMIT_DISABLE, 0, &[]);
+        f.bar.write32(NV_PGSP_QUEUE_TAIL_0, 4);
+
+        assert_eq!(
+            s.set_cuda_limit_for_caller(&mut f.bar, &mut rm, client_a, 0x0080_000a, &[1]),
+            Ok(NvStatus::OK)
+        );
+        assert_eq!(
+            s.set_cuda_limit_for_caller(&mut f.bar, &mut rm, client_a, 0x0080_000a, &[0]),
+            Err(NvStatus::INVALID_DATA)
+        );
+        // B enables the limit -> confirmed active device count is now 1.
+        assert_eq!(
+            s.set_cuda_limit_for_caller(&mut f.bar, &mut rm, client_b, 0x0080_000b, &[1]),
+            Ok(NvStatus::OK)
+        );
+        assert_eq!(s.rpc_seq, 3);
+
+        // Desynced A sends another [0]: MUST complete locally without forwarding [0] to firmware,
+        // keeping B's firmware limit intact!
+        assert_eq!(
+            s.set_cuda_limit_for_caller(&mut f.bar, &mut rm, client_a, 0x0080_000a, &[0]),
+            Ok(NvStatus::OK)
+        );
+        assert_eq!(s.rpc_seq, 3);
+        assert!(rm.has_active_cuda_limit());
+
+        // Subsequent [0] from A now sees refcnt == 0 and returns INVALID_REQUEST locally.
+        assert_eq!(
+            s.set_cuda_limit_for_caller(&mut f.bar, &mut rm, client_a, 0x0080_000a, &[0]),
+            Ok(NV_ERR_INVALID_REQUEST)
+        );
+        assert_eq!(s.rpc_seq, 3);
+
+        // B exits -> queues 0x0080_2004; drain via the split take -> RPC -> settle protocol.
+        assert!(rm.release_process_client(5002));
+        assert!(rm.take_pending_cuda_limit_disable());
+        let rpc_res = s.send_cuda_limit_disable_rpc(&mut f.bar).unwrap();
+        rm.settle_pending_cuda_limit_disable(rpc_res);
+        assert!(!rm.has_pending_cuda_limit_disables());
+        assert!(!rm.has_active_cuda_limit());
+        assert_eq!(s.rpc_seq, 4);
+    }
 }
