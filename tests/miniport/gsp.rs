@@ -4780,12 +4780,17 @@ fn an_ecc_fast_path_event_is_acknowledged_once_without_a_wait() {
     let mut f = Fixture::new();
     f.inject_legacy_event(0, event::ECC_POSSIBLE_ERR_FAST_PATH, 0);
     f.bar.write32(NV_PGSP_QUEUE_TAIL_0, 1);
+    // The polling time of the request whose wait takes the event.
+    unsafe { (*f.session).reply_spin_until_us = 12_345 };
     let start = fake_now();
     assert!(matches!(
         f.receive(),
         Ok(Some(Msg620::Rpc(h, 0))) if h.function == event::ECC_POSSIBLE_ERR_FAST_PATH
     ));
     assert!(fake_now() - start < 10_000);
+    let _ = f.receive();
+    // The acknowledgement was sent and did not start a new polling time.
+    assert_eq!(unsafe { (*f.session).reply_spin_until_us }, 12_345);
     let ack = sent_rpc(&mut f, 0);
     assert_eq!(
         (ack.function, ack.length as usize, ack.sequence),

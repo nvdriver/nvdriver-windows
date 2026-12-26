@@ -697,12 +697,16 @@ impl GspRuntimeSession {
             }
             let seq = self.rpc_seq;
             let rpc = RpcHeader::request(func::ECC_NOTIFIER_WRITE_ACK, 0, seq, 0);
+            // The acknowledgement has no reply: the polling time stays
+            // that of the request whose wait took the event.
+            let spin_until = self.reply_spin_until_us;
             let sent =
                 pack_message_620(&mut self.scratch, NVDM_TYPE_RM_RPC, &rpc, &[], false, None)
                     .map_err(|_| NvStatus::INVALID_ARGUMENT)
                     .and_then(|(total, pages)| {
                         self.enqueue_scratch_cmdq_timed(Some(bar0), total, pages, false)
                     });
+            self.reply_spin_until_us = spin_until;
             if sent.is_err() {
                 // Not published: the sequence number is not spent.
                 return;
