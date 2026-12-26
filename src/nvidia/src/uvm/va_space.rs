@@ -2429,27 +2429,29 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
                 true
             }
         };
+        let mut all_pins_deferred = true;
         if defer_remaining {
             let (first, last) = self.maps_within(gpu, 0, u64::MAX);
             if keep {
                 self.remove_maps(first, last);
             } else {
-                // Remove only maps whose pin was handed to the GPU VA space so a failed
-                // defer keeps the record for retry without double-deferring succeeded pins.
-                let mut idx = first;
-                let mut end = last;
-                while idx < end {
-                    let pin = self.maps[idx].pin;
-                    match backend.defer_external_pin_on_va_space_destroy(token, pin) {
-                        Ok(()) => {
-                            self.remove_maps(idx, idx + 1);
-                            end -= 1;
-                        }
+                // Compact any maps whose pin deferral failed in one O(N) pass and shift the
+                // remaining suffix once so failed records stay tracked for retry.
+                let mut write = first;
+                for read in first..last {
+                    let map = self.maps[read];
+                    match backend.defer_external_pin_on_va_space_destroy(token, map.pin) {
+                        Ok(()) => {}
                         Err(error) => {
                             note(Err(error));
-                            idx += 1;
+                            all_pins_deferred = false;
+                            self.maps[write] = map;
+                            write += 1;
                         }
                     }
+                }
+                if write < last {
+                    self.remove_maps(write, last);
                 }
             }
         }
@@ -2478,6 +2480,10 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
             }
             note(kept);
             safe
+        } else if !all_pins_deferred {
+            // Keep the GPU VA space token live so a retry or later release can finish
+            // transferring the remaining pins and destroy the tree without leaking them.
+            false
         } else {
             let destroyed = backend.destroy_gpu_va_space(token);
             let safe = destroyed.is_ok();
@@ -4915,73 +4921,42 @@ pub enum MmTarget<'a, const R: usize, const C: usize> {
     Other(&'a mut File<R, C>),
 }
 
-/// Per-file tools-node state used by `needs_va_space == false` tools commands
+/// Returns whether `command` is one of the `needs_va_space == false` tools-node commands
 /// (`UVM_TOOLS_INIT_EVENT_TRACKER(_V2)`, `UVM_TOOLS_SET_NOTIFICATION_THRESHOLD`,
 /// `UVM_TOOLS_EVENT_QUEUE_{ENABLE,DISABLE}_EVENTS`, `UVM_TOOLS_{ENABLE,DISABLE}_COUNTERS`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct ToolsNodeState {
-    event_mask: u64,
-    counter_mask: u64,
-    notification_threshold: u32,
-    tracker_initialized: bool,
+const fn is_tools_node_command(command: u32) -> bool {
+    matches!(
+        command,
+        ioctl::UVM_TOOLS_INIT_EVENT_TRACKER
+            | ioctl::UVM_TOOLS_INIT_EVENT_TRACKER_V2
+            | ioctl::UVM_TOOLS_SET_NOTIFICATION_THRESHOLD
+            | ioctl::UVM_TOOLS_EVENT_QUEUE_ENABLE_EVENTS
+            | ioctl::UVM_TOOLS_EVENT_QUEUE_DISABLE_EVENTS
+            | ioctl::UVM_TOOLS_ENABLE_COUNTERS
+            | ioctl::UVM_TOOLS_DISABLE_COUNTERS
+    )
 }
 
-impl ToolsNodeState {
-    const EMPTY: Self = Self {
-        event_mask: 0,
-        counter_mask: 0,
-        notification_threshold: 1,
-        tracker_initialized: false,
-    };
-
-    const fn is_tools_node_command(command: u32) -> bool {
-        matches!(
-            command,
-            ioctl::UVM_TOOLS_INIT_EVENT_TRACKER
-                | ioctl::UVM_TOOLS_INIT_EVENT_TRACKER_V2
-                | ioctl::UVM_TOOLS_SET_NOTIFICATION_THRESHOLD
-                | ioctl::UVM_TOOLS_EVENT_QUEUE_ENABLE_EVENTS
-                | ioctl::UVM_TOOLS_EVENT_QUEUE_DISABLE_EVENTS
-                | ioctl::UVM_TOOLS_ENABLE_COUNTERS
-                | ioctl::UVM_TOOLS_DISABLE_COUNTERS
-        )
-    }
-
-    fn handle_ioctl(&mut self, command: u32, block: &[u8]) -> Option<NvStatus> {
-        Some(match command {
-            ioctl::UVM_TOOLS_INIT_EVENT_TRACKER | ioctl::UVM_TOOLS_INIT_EVENT_TRACKER_V2 => {
-                let queue_buf = get64(block, 0);
-                let queue_size = get64(block, 8);
-                if queue_buf == 0 || queue_size == 0 {
-                    status::INVALID_ARGUMENT
-                } else {
-                    self.tracker_initialized = true;
-                    status::OK
-                }
+/// Validates and answers unimplemented tools-node profiling ioctls with `NOT_SUPPORTED`
+/// (or `INVALID_ARGUMENT` for zero queue buffer/size) rather than falsely reporting `OK`.
+fn handle_tools_node_ioctl(command: u32, block: &[u8]) -> Option<NvStatus> {
+    Some(match command {
+        ioctl::UVM_TOOLS_INIT_EVENT_TRACKER | ioctl::UVM_TOOLS_INIT_EVENT_TRACKER_V2 => {
+            let queue_buf = get64(block, 0);
+            let queue_size = get64(block, 8);
+            if queue_buf == 0 || queue_size == 0 {
+                status::INVALID_ARGUMENT
+            } else {
+                status::NOT_SUPPORTED
             }
-            ioctl::UVM_TOOLS_SET_NOTIFICATION_THRESHOLD => {
-                self.notification_threshold = get32(block, 0);
-                status::OK
-            }
-            ioctl::UVM_TOOLS_EVENT_QUEUE_ENABLE_EVENTS => {
-                self.event_mask |= get64(block, 0);
-                status::OK
-            }
-            ioctl::UVM_TOOLS_EVENT_QUEUE_DISABLE_EVENTS => {
-                self.event_mask &= !get64(block, 0);
-                status::OK
-            }
-            ioctl::UVM_TOOLS_ENABLE_COUNTERS => {
-                self.counter_mask |= get64(block, 0);
-                status::OK
-            }
-            ioctl::UVM_TOOLS_DISABLE_COUNTERS => {
-                self.counter_mask &= !get64(block, 0);
-                status::OK
-            }
-            _ => return None,
-        })
-    }
+        }
+        ioctl::UVM_TOOLS_SET_NOTIFICATION_THRESHOLD
+        | ioctl::UVM_TOOLS_EVENT_QUEUE_ENABLE_EVENTS
+        | ioctl::UVM_TOOLS_EVENT_QUEUE_DISABLE_EVENTS
+        | ioctl::UVM_TOOLS_ENABLE_COUNTERS
+        | ioctl::UVM_TOOLS_DISABLE_COUNTERS => status::NOT_SUPPORTED,
+        _ => return None,
+    })
 }
 
 /// `filp->private_data` of a `/dev/nvidia-uvm` file (`uvm_fd_type_t`). The VA space lives
@@ -4991,13 +4966,11 @@ impl ToolsNodeState {
 #[derive(Debug)]
 pub enum File<const R: usize, const C: usize> {
     /// The per-file latches set at open, which `UVM_INITIALIZE` hands to the VA space:
-    /// `r615_uvm_free` ([`File::set_r615_uvm_free`]), `init_flags_mask`
-    /// ([`File::latch_init_flags_mask`]), and tools-node state for `needs_va_space == false`
-    /// commands issued before `UVM_INITIALIZE`.
+    /// `r615_uvm_free` ([`File::set_r615_uvm_free`]) and `init_flags_mask`
+    /// ([`File::latch_init_flags_mask`]), which `UVM_INITIALIZE` checks the flags against.
     Uninitialized {
         r615_uvm_free: bool,
         init_flags_mask: u64,
-        tools: ToolsNodeState,
     },
     VaSpace(VaSpace<R, C>),
     /// A file that `UVM_MM_INITIALIZE` turned into the holder of an mm reference.
@@ -5072,7 +5045,6 @@ impl<const R: usize, const C: usize> File<R, C> {
         Self::Uninitialized {
             r615_uvm_free: false,
             init_flags_mask: ioctl::INIT_FLAGS_MASK,
-            tools: ToolsNodeState::EMPTY,
         }
     }
 
@@ -5142,10 +5114,8 @@ impl<const R: usize, const C: usize> File<R, C> {
             Self::Uninitialized {
                 r615_uvm_free,
                 init_flags_mask,
-                tools,
             } => {
-                let (r615_uvm_free, init_flags_mask, tools) =
-                    (*r615_uvm_free, *init_flags_mask, *tools);
+                let (r615_uvm_free, init_flags_mask) = (*r615_uvm_free, *init_flags_mask);
                 // uvm_va_space_create.
                 if flags & !init_flags_mask != 0 {
                     return status::INVALID_ARGUMENT;
@@ -5153,10 +5123,6 @@ impl<const R: usize, const C: usize> File<R, C> {
                 let mut va_space = VaSpace::new(flags);
                 va_space.r615_uvm_free = r615_uvm_free;
                 va_space.init_flags_mask = init_flags_mask;
-                va_space.tools_event_mask = tools.event_mask;
-                va_space.tools_counter_mask = tools.counter_mask;
-                va_space.tools_notification_threshold = tools.notification_threshold;
-                va_space.tools_tracker_initialized = tools.tracker_initialized;
                 *self = Self::VaSpace(va_space);
                 status::OK
             }
@@ -5220,12 +5186,9 @@ impl<const R: usize, const C: usize> File<R, C> {
                     Self::VaSpace(va_space) => {
                         va_space.handle(environment, backend, command, block)?
                     }
-                    Self::Uninitialized { tools, .. } => tools
-                        .handle_ioctl(command, block)
+                    Self::Uninitialized { .. } => handle_tools_node_ioctl(command, block)
                         .ok_or(Unavailable("handler without a VA space"))?,
-                    Self::Mm if ToolsNodeState::is_tools_node_command(command) => {
-                        status::ILLEGAL_ACTION
-                    }
+                    Self::Mm if is_tools_node_command(command) => status::ILLEGAL_ACTION,
                     Self::Mm => return Err(Unavailable("handler without a VA space")),
                 },
             };
@@ -5600,9 +5563,7 @@ impl<const R: usize, const C: usize> KernelFile<R, C> {
                         status::INVALID_ARGUMENT
                     }
                 }
-                _ if self.kind == 2 && ToolsNodeState::is_tools_node_command(command) => {
-                    status::ILLEGAL_ACTION
-                }
+                _ if self.kind == 2 && is_tools_node_command(command) => status::ILLEGAL_ACTION,
                 _ => self.va_space.handle(environment, backend, command, block)?,
             };
         }
@@ -5992,41 +5953,21 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
                 status::OK
             }
             // UVM_TOOLS event tracker, notification threshold, event enable/disable, and counters
-            // (for Nsight Systems / CUPTI UVM profiling).
+            // (not yet connected to an event writer: return NOT_SUPPORTED rather than false OK).
             ioctl::UVM_TOOLS_INIT_EVENT_TRACKER | ioctl::UVM_TOOLS_INIT_EVENT_TRACKER_V2 => {
                 let queue_buf = get64(block, 0);
                 let queue_size = get64(block, 8);
                 if queue_buf == 0 || queue_size == 0 {
                     status::INVALID_ARGUMENT
                 } else {
-                    self.tools_tracker_initialized = true;
-                    status::OK
+                    status::NOT_SUPPORTED
                 }
             }
-            ioctl::UVM_TOOLS_SET_NOTIFICATION_THRESHOLD => {
-                self.tools_notification_threshold = get32(block, 0);
-                status::OK
-            }
-            ioctl::UVM_TOOLS_EVENT_QUEUE_ENABLE_EVENTS => {
-                let mask = get64(block, 0);
-                self.tools_event_mask |= mask;
-                status::OK
-            }
-            ioctl::UVM_TOOLS_EVENT_QUEUE_DISABLE_EVENTS => {
-                let mask = get64(block, 0);
-                self.tools_event_mask &= !mask;
-                status::OK
-            }
-            ioctl::UVM_TOOLS_ENABLE_COUNTERS => {
-                let mask = get64(block, 0);
-                self.tools_counter_mask |= mask;
-                status::OK
-            }
-            ioctl::UVM_TOOLS_DISABLE_COUNTERS => {
-                let mask = get64(block, 0);
-                self.tools_counter_mask &= !mask;
-                status::OK
-            }
+            ioctl::UVM_TOOLS_SET_NOTIFICATION_THRESHOLD
+            | ioctl::UVM_TOOLS_EVENT_QUEUE_ENABLE_EVENTS
+            | ioctl::UVM_TOOLS_EVENT_QUEUE_DISABLE_EVENTS
+            | ioctl::UVM_TOOLS_ENABLE_COUNTERS
+            | ioctl::UVM_TOOLS_DISABLE_COUNTERS => status::NOT_SUPPORTED,
             ioctl::UVM_ENABLE_COUNTERS => {
                 let count = get32(block, 0x384);
                 if count > 24 {

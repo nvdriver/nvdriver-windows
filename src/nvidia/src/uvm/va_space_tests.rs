@@ -457,6 +457,9 @@ impl Backend for Mock {
         token: u64,
         pin: u32,
     ) -> Result<(), Unavailable> {
+        if self.unavailable == Some("defer_external_pin") {
+            return Err(Unavailable("defer_external_pin"));
+        }
         if let Some(tree) = self.tree(token) {
             tree.deferred_pins.push(pin);
         }
@@ -6554,6 +6557,60 @@ fn failed_unmap_external_during_unregister_defers_pins_to_va_space_destroy() {
     mock.unavailable = None;
     assert_eq!(file.release(&mut mock), Ok(()));
     assert!(mock.pins.is_empty());
+
+    // When defer_external_pin_on_va_space_destroy itself fails (after unmap_external fails),
+    // teardown must keep the GPU VA space token and remaining mapping records alive so a
+    // subsequent release retries and frees every pin cleanly without leaking them.
+    let (mut file2, mut mock2) = ready();
+    assert_eq!(
+        range(
+            &mut file2,
+            &mut mock2,
+            ioctl::UVM_CREATE_EXTERNAL_RANGE,
+            base,
+            len * 2
+        ),
+        0
+    );
+    assert_eq!(map(&mut file2, &mut mock2, base, len, &attrs, 1), 0);
+    assert_eq!(map(&mut file2, &mut mock2, base + len, len, &attrs, 1), 0);
+    assert_eq!(mock2.pins.len(), 2);
+    mock2.taken();
+
+    mock2.pre_unmap_fail = Some(status::NO_MEMORY);
+    mock2.unavailable = Some("defer_external_pin");
+    let mut unreg2 = [0u8; 0x14];
+    unreg2[..16].copy_from_slice(&UUID_A);
+    assert_eq!(
+        file2.ioctl(
+            &ENV,
+            &mut mock2,
+            ioctl::UVM_UNREGISTER_GPU_VASPACE,
+            &mut unreg2,
+            MmTarget::NotUvm,
+        ),
+        Err(Unavailable("defer_external_pin"))
+    );
+    assert_eq!(
+        mock2.pins.len(),
+        2,
+        "pins must remain tracked when defer_external_pin fails"
+    );
+    assert!(
+        !mock2
+            .taken()
+            .iter()
+            .any(|l| l.starts_with("destroy_gpu_va_space")),
+        "tree must not be destroyed while pin deferrals failed"
+    );
+
+    mock2.pre_unmap_fail = None;
+    mock2.unavailable = None;
+    assert_eq!(file2.release(&mut mock2), Ok(()));
+    assert!(
+        mock2.pins.is_empty(),
+        "subsequent release must retry retained GPU VA space and release all pins"
+    );
 }
 
 #[test]
@@ -6561,7 +6618,9 @@ fn uninitialized_file_accepts_tools_node_commands_and_mm_rejects_them() {
     let mut file = TestFile::open();
     let mut mock = Mock::default();
 
-    // Tools-node commands have needs_va_space = false and must work on an uninitialized File.
+    // Tools-node commands have needs_va_space = false: uninitialized File must route them
+    // cleanly (returning Ok(0) with rmStatus = NOT_SUPPORTED until event collection exists,
+    // never Err(Unavailable("handler without a VA space"))).
     let mut thresh = [0u8; 8];
     put32(&mut thresh, 0, 7);
     put32(&mut thresh, 4, 0xdead_beef);
@@ -6575,7 +6634,7 @@ fn uninitialized_file_accepts_tools_node_commands_and_mm_rejects_them() {
         ),
         Ok(0)
     );
-    assert_eq!(ioctl::get32(&thresh, 4), status::OK.0);
+    assert_eq!(ioctl::get32(&thresh, 4), status::NOT_SUPPORTED.0);
 
     let mut init_tracker = [0u8; 0x38];
     put64(&mut init_tracker, 0, 0x2000);
@@ -6590,7 +6649,7 @@ fn uninitialized_file_accepts_tools_node_commands_and_mm_rejects_them() {
         ),
         Ok(0)
     );
-    assert_eq!(ioctl::get32(&init_tracker, 0x30), status::OK.0);
+    assert_eq!(ioctl::get32(&init_tracker, 0x30), status::NOT_SUPPORTED.0);
 
     // An Mm fd must reject tools-node commands with ILLEGAL_ACTION rather than Err(Unavailable).
     let (mut va_file, mut mm_mock) = ready();
@@ -10675,7 +10734,7 @@ fn expanded_rm_lock_free_uvm_opcodes_never_invoke_rm_or_gpu_backend() {
         0
     );
 
-    // 0x39 UVM_TOOLS_SET_NOTIFICATION_THRESHOLD (tools-node command routed in 580)
+    // 0x39 UVM_TOOLS_SET_NOTIFICATION_THRESHOLD (tools-node command routed in 580; NOT_SUPPORTED until event collection exists)
     let mut thresh = vec![
         0u8;
         ioctl::route_580(ioctl::UVM_TOOLS_SET_NOTIFICATION_THRESHOLD)
@@ -10689,7 +10748,7 @@ fn expanded_rm_lock_free_uvm_opcodes_never_invoke_rm_or_gpu_backend() {
             ioctl::UVM_TOOLS_SET_NOTIFICATION_THRESHOLD,
             &mut thresh
         ),
-        0
+        status::NOT_SUPPORTED.0
     );
 
     // 0x14 UVM_GET_GPU_UUID_TABLE (EXT_ROUTES: -ENOSYS on 580, OK on GMC; never calls RM/GPU)
@@ -10833,6 +10892,7 @@ fn expanded_rm_lock_free_uvm_opcodes_never_invoke_rm_or_gpu_backend() {
                     "routed opcode 0x{cmd:x} (abi={abi:?}) must return 0"
                 );
                 let expected_rm = if cmd == ioctl::UVM_RUN_TEST
+                    || matches!(cmd, 0x38 | 0x3a..=0x3d | 0x4c)
                     || (is_gmc && matches!(cmd, 0x0a | 0x0c..=0x11))
                 {
                     status::NOT_SUPPORTED.0
