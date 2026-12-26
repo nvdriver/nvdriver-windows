@@ -3123,6 +3123,12 @@ enum Hung {
     /// Two quarantined channels: the first asked about gets no reply, and
     /// the pass goes on to the second.
     SkippedSilent,
+    /// Three quarantined channels and a firmware that stays silent: the
+    /// next pass starts after the first silent one, so the third is asked.
+    RotatedScan,
+    /// The pass's time is used up in the middle of a release that the
+    /// firmware answers: nothing more is sent, and the next pass resumes.
+    OutOfTime,
     /// The retry's channel free gets no reply, the firmware frees the
     /// channel afterwards, and the repeated free finds no object.
     DelayedFree,
@@ -3341,6 +3347,110 @@ fn hung_release(
     // The context is gone: a second destroy finds nothing and asks nothing.
     unsafe { hw.destroy_channel(Some(s), &mut f.bar, u64::MAX, 11) };
     assert_eq!(f.bar.read32(NV_PGSP_QUEUE_HEAD_0), first + 1);
+    if case == Hung::RotatedScan {
+        let fake = |hw: &mut HwExecManager, slot: usize| {
+            let other = group + 0x100 * slot as u32;
+            hw.quarantined_member_for_test(slot, 0);
+            hw.channels[slot].guest_of = 0;
+            hw.channels[slot].tsg_handle = other;
+            let mut buf = [0u8; 16];
+            let n = nv_win_core::gpu::gsp_rpc::FreePayload {
+                client: 123,
+                parent: 234,
+                object: other,
+                status: 0,
+            }
+            .encode(&mut buf)
+            .unwrap();
+            (func::FREE, buf[..n].to_vec())
+        };
+        let free9 = fake(hw, 9);
+        let free12 = fake(hw, 12);
+        // A silent firmware: slots 0 and 9 are asked, and the pass ends at
+        // the second request without a reply. Slot 12 is not reached.
+        assert_eq!(
+            unsafe { hw.recover_stuck(Some(s), &mut f.bar, u64::MAX) },
+            (3, 0)
+        );
+        sent_matches(f, first + 1, &[forced[0].clone(), free9.clone()]);
+        // Still silent: the pass starts after slot 0, so slot 12 has its
+        // turn and slot 0 waits.
+        assert_eq!(
+            unsafe { hw.recover_stuck(Some(s), &mut f.bar, u64::MAX) },
+            (3, 0)
+        );
+        sent_matches(f, first + 3, &[free9.clone(), free12.clone()]);
+        assert_eq!(hw.stuck_channels(), 3);
+        // The firmware comes back: the five late replies are dropped by
+        // sequence. The pass starts after slot 9: 12, then 0, then 9.
+        for (i, entry) in [stop, &forced[0], &free9, &free9, &free12]
+            .into_iter()
+            .enumerate()
+        {
+            reply(f, first + i as u32, entry, 0);
+        }
+        f.bar.write32(NV_PGSP_QUEUE_TAIL_0, first + 5);
+        let base = first + 5;
+        let mut all = std::vec![free12];
+        all.extend_from_slice(&forced);
+        all.push(free9);
+        for (i, entry) in all.iter().enumerate() {
+            reply(f, base + i as u32, entry, 0);
+        }
+        crate::host::script_reply_tail(Some(base + all.len() as u32));
+        assert_eq!(
+            unsafe { hw.recover_stuck(Some(s), &mut f.bar, u64::MAX) },
+            (3, 3)
+        );
+        crate::host::script_reply_tail(None);
+        sent_matches(f, base, &all);
+        assert_eq!(hw.stuck_channels(), 0);
+        return;
+    }
+    if case == Hung::OutOfTime {
+        // The firmware answers again: the late stop reply, then every
+        // request of the release in step.
+        reply(f, first, stop, 0);
+        f.bar.write32(NV_PGSP_QUEUE_TAIL_0, first + 1);
+        let base = first + 1;
+        for (i, entry) in forced.iter().enumerate() {
+            reply(f, base + i as u32, entry, 0);
+        }
+        crate::host::script_reply_tail(Some(base + forced.len() as u32));
+        // A pass with almost no time: it ends between two requests that
+        // would both have been answered.
+        assert_eq!(
+            unsafe { hw.recover_stuck_within(Some(s), &mut f.bar, u64::MAX, OUT_OF_TIME_US) },
+            (1, 0)
+        );
+        let sent = (f.bar.read32(NV_PGSP_QUEUE_HEAD_0) - base) as usize;
+        // Before the first channel free (index 9): after it the stops of
+        // the next pass are no longer the same three.
+        assert!(sent > 0 && sent <= 9, "sent {sent}");
+        sent_matches(f, base, &forced[..sent]);
+        assert!(hw.channels[0].in_use && hw.channels[0].stuck);
+        // The next pass resumes: the stops and the eviction again, then
+        // what was not yet freed.
+        let next = base + sent as u32;
+        let mut again = forced[..4.min(sent)].to_vec();
+        again.extend_from_slice(&forced[sent.max(4)..]);
+        if sent < 4 {
+            again = forced.clone();
+        }
+        for (i, entry) in again.iter().enumerate() {
+            reply(f, next + i as u32, entry, 0);
+        }
+        crate::host::script_reply_tail(Some(next + again.len() as u32));
+        assert_eq!(
+            unsafe { hw.recover_stuck(Some(s), &mut f.bar, u64::MAX) },
+            (1, 1),
+            "after {sent} requests"
+        );
+        crate::host::script_reply_tail(None);
+        sent_matches(f, next, &again);
+        assert!(!hw.channels[0].in_use && hw.stuck_channels() == 0);
+        return;
+    }
     if case == Hung::SkippedSilent {
         // A second quarantined channel in a later slot, in a group of its
         // own; all that is left of it in the firmware is that group.
@@ -3530,6 +3640,27 @@ fn a_free_answered_late_is_not_asked_for_forever() {
 fn a_pass_skips_a_channel_that_gets_no_reply_and_asks_the_others() {
     let before = crate::host::pool_balance();
     HUNG_RELEASE.set(Some(Hung::SkippedSilent));
+    gr_token_failure(3, None);
+    HUNG_RELEASE.set(None);
+    assert_eq!(crate::host::pool_balance(), before);
+}
+
+#[test]
+fn a_silent_channel_does_not_keep_the_later_ones_from_their_turn() {
+    let before = crate::host::pool_balance();
+    HUNG_RELEASE.set(Some(Hung::RotatedScan));
+    gr_token_failure(3, None);
+    HUNG_RELEASE.set(None);
+    assert_eq!(crate::host::pool_balance(), before);
+}
+
+/// Microseconds of the host test clock, which moves with every reading.
+const OUT_OF_TIME_US: u64 = 30;
+
+#[test]
+fn a_pass_out_of_time_sends_nothing_more_and_the_next_one_resumes() {
+    let before = crate::host::pool_balance();
+    HUNG_RELEASE.set(Some(Hung::OutOfTime));
     gr_token_failure(3, None);
     HUNG_RELEASE.set(None);
     assert_eq!(crate::host::pool_balance(), before);

@@ -8837,6 +8837,7 @@ unsafe fn retry_stuck_channels(
     state_lock: &SpinLock,
     tracking: &[scheduler::Tracking; GP_LANES],
     paging_batches: &paging::Batches<256>,
+    bound_us: u64,
 ) {
     let (Some(hw), Some(gsp)) = (unsafe { hw_exec.as_mut() }, unsafe { gsp_session.as_mut() })
     else {
@@ -8849,7 +8850,8 @@ unsafe fn retry_stuck_channels(
         let _guard = unsafe { state_lock.lock_raise_to_dpc() };
         retained_directories(paging_batches, &tracking[..])
     };
-    let (found, released) = unsafe { hw.recover_stuck(Some(gsp), bar0_map, retained) };
+    let (found, released) =
+        unsafe { hw.recover_stuck_within(Some(gsp), bar0_map, retained, bound_us) };
     drop(hw.take_retired_queue());
     klog::record(b"TdrStuck", u64::from(found), u64::from(released), 0, 0);
 }
@@ -8864,8 +8866,10 @@ unsafe fn retry_stuck_channels(
 /// A try is due `STUCK_RETRY_AFTER_EVENT_US` after a recovery event or
 /// `STUCK_RETRY_FALLBACK_US` after the quarantine. While one is scheduled
 /// the event queue is looked at every `STUCK_PEEK_US` when the device guard
-/// is free. At most `STUCK_RETRIES` tries per quarantine, each bounded by
-/// `recover_stuck`. klog `StuckTry` (quarantined before, released now,
+/// is free. At most `STUCK_RETRIES` tries per quarantine. A try holds the
+/// dispatch mutex and the device guard, so it is bounded by
+/// `STUCK_TICK_BOUND_US` (one wait for a reply, and no request after it):
+/// healthy work is not submitted or reported complete meanwhile. klog `StuckTry` (quarantined before, released now,
 /// tries left, 1 = after an event).
 ///
 /// # Safety
@@ -8930,6 +8934,7 @@ unsafe fn stuck_retry_tick(ctx: &mut WddmAdapterContext, now_us: u64) {
             &ctx.state_lock,
             &ctx.tracking,
             &ctx.paging_batches,
+            crate::hw_exec::STUCK_TICK_BOUND_US,
         )
     };
     let Some(hw) = (unsafe { ctx.hw_exec.as_ref() }) else {
@@ -9025,6 +9030,7 @@ unsafe fn reset_from_timeout(miniport_device_context: Pvoid) -> NtStatusRaw {
             &ctx.state_lock,
             &ctx.tracking,
             &ctx.paging_batches,
+            crate::hw_exec::STUCK_PASS_BOUND_US,
         )
     };
     // 140e41a30 intervenes before software retirement. A device that

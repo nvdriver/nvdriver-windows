@@ -900,6 +900,11 @@ pub struct HwChannel {
     release_begun: bool,
     /// The last release pass ended on a request without a reply.
     release_silent: bool,
+    /// The last release pass ended because its time was used up.
+    release_expired: bool,
+    /// While a pass over the quarantined channels runs: when it ends
+    /// (microseconds of interrupt time). 0 otherwise.
+    pass_deadline_us: u64,
     stuck_subdevice: u32,
     /// The object whose free got no reply. The firmware may have freed
     /// it since; its late reply is dropped by sequence, so the answer to
@@ -1019,6 +1024,10 @@ pub struct HwExecManager {
     pub stuck_peek_at_us: AtomicU64,
     /// Nonzero when the scheduled try follows a recovery event.
     pub stuck_event_seen: AtomicU32,
+    /// The slot the next pass over the quarantined channels starts at: the
+    /// one after the first that got no reply in the last pass, so channels
+    /// that stay silent cannot keep the later ones from their turn.
+    stuck_scan: usize,
 }
 
 /// A quarantined channel is tried again this long after its quarantine when
@@ -1036,6 +1045,9 @@ pub const STUCK_PEEK_US: u64 = 100_000;
 /// without a reply (each costs one 500 ms wait) or after this long.
 pub const STUCK_PASS_SILENT_MAX: u32 = 2;
 pub const STUCK_PASS_BOUND_US: u64 = 1_500_000;
+/// The bound of a pass from the completion thread, which runs beside healthy
+/// work: one 500 ms wait for a reply, and nothing is sent after it.
+pub const STUCK_TICK_BOUND_US: u64 = 600_000;
 
 #[inline(never)]
 fn fill_invalid_pdes_4k(dma: &mut DmaAllocation, dual: bool) {
@@ -4419,24 +4431,47 @@ impl HwExecManager {
     /// `STUCK_PASS_SILENT_MAX` requests without a reply or
     /// `STUCK_PASS_BOUND_US`, whichever comes first. Returns
     /// (quarantined before, released now). klog `HwUnstuck` (slot, result:
-    /// 0 released, 1 kept, 2 no reply).
+    /// 0 released, 1 kept, 2 no reply, 3 out of time). The next pass starts
+    /// after the first channel that got no reply in this one.
     ///
     /// # Safety
     /// As `destroy_channel`.
     #[inline(never)]
     pub unsafe fn recover_stuck(
         &mut self,
-        mut gsp: Option<&mut GspRuntimeSession>,
+        gsp: Option<&mut GspRuntimeSession>,
         bar0: &mut MappedBar0,
         retained: u64,
     ) -> (u32, u32) {
+        unsafe { self.recover_stuck_within(gsp, bar0, retained, STUCK_PASS_BOUND_US) }
+    }
+
+    /// `recover_stuck` with the pass's time bound given. No request is sent
+    /// once the bound is used up, also in the middle of one channel's
+    /// release (which is resumable): the pass runs beside healthy work,
+    /// under the dispatch mutex and the device guard.
+    ///
+    /// # Safety
+    /// As `destroy_channel`.
+    #[inline(never)]
+    pub(crate) unsafe fn recover_stuck_within(
+        &mut self,
+        mut gsp: Option<&mut GspRuntimeSession>,
+        bar0: &mut MappedBar0,
+        retained: u64,
+        bound_us: u64,
+    ) -> (u32, u32) {
         let (mut found, mut released) = (0u32, 0u32);
         let mut silent = 0u32;
-        let deadline = now_us().saturating_add(STUCK_PASS_BOUND_US);
+        let deadline = now_us().saturating_add(bound_us).max(1);
+        let start = self.stuck_scan % MAX_HW_CHANNELS;
+        let mut first_silent = None;
         let mut asked = [0u64; MAX_HW_CHANNELS / 64];
         // The channels that joined a group before the group's owner: a
         // group is freed after its last member.
-        for (pass, i) in (0..2).flat_map(|pass| (0..MAX_HW_CHANNELS).map(move |i| (pass, i))) {
+        for (pass, i) in (0..2).flat_map(|pass| {
+            (0..MAX_HW_CHANNELS).map(move |k| (pass, (start + k) % MAX_HW_CHANNELS))
+        }) {
             if !self.channels[i].in_use
                 || !self.channels[i].stuck
                 || (self.channels[i].guest_of != 0) != (pass == 0)
@@ -4459,7 +4494,9 @@ impl HwExecManager {
             };
             let host = usize::from(self.channels[i].guest_of).checked_sub(1);
             let context = self.channels[i].stuck_context;
+            self.channels[i].pass_deadline_us = deadline;
             let result = self.channels[i].release_stuck(va, gsp.as_deref_mut(), bar0);
+            self.channels[i].pass_deadline_us = 0;
             klog::record(b"HwUnstuck", i as u64, result as u64, 0, 0);
             match result {
                 release::Retry::Released => {
@@ -4486,9 +4523,15 @@ impl HwExecManager {
                         silent += u32::from(self.channels[h].release_silent);
                     }
                 }
-                release::Retry::Kept => {}
-                release::Retry::Silent => silent += 1,
+                release::Retry::Kept | release::Retry::Expired => {}
+                release::Retry::Silent => {
+                    silent += 1;
+                    first_silent.get_or_insert(i);
+                }
             }
+        }
+        if let Some(i) = first_silent {
+            self.stuck_scan = (i + 1) % MAX_HW_CHANNELS;
         }
         (found, released)
     }

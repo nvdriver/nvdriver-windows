@@ -74,6 +74,13 @@ struct Session<'a> {
     silent: bool,
     /// The object whose free got no reply, in this pass or an earlier one.
     unanswered: u32,
+    /// Nothing is sent at or after this time (microseconds of interrupt
+    /// time; 0 = no bound): the pass ends as it does at a missing reply,
+    /// and the next pass resumes. Set for the passes over quarantined
+    /// channels, which run beside healthy work.
+    deadline_us: u64,
+    /// The bound ended the pass; nothing went unanswered.
+    expired: bool,
 }
 
 impl Session<'_> {
@@ -87,7 +94,22 @@ impl Session<'_> {
         self.reply == Ok(NvStatus::OK.0)
     }
 
+    /// True once the pass's time is used up. The request is not sent.
+    fn out_of_time(&mut self, object: u32) -> bool {
+        if self.deadline_us == 0 || super::now_us() < self.deadline_us {
+            return false;
+        }
+        self.object = object;
+        self.reply = Err(NvStatus::TIMEOUT.0);
+        self.silent = true;
+        self.expired = true;
+        true
+    }
+
     fn control(&mut self, target: u32, cmd: u32, data: &mut [u8]) -> bool {
+        if self.out_of_time(target) {
+            return false;
+        }
         let reply = self
             .gsp
             .forward_rm_control_obj_live(self.bar, self.client, target, cmd, data);
@@ -102,6 +124,9 @@ impl Session<'_> {
         if parent == 0 {
             self.object = *object;
             self.reply = Ok(NvStatus::INVALID_ARGUMENT.0);
+            return false;
+        }
+        if self.out_of_time(*object) {
             return false;
         }
         let reply = self
@@ -173,6 +198,9 @@ pub(crate) enum Retry {
     Kept,
     /// No reply: the firmware is busy, do not ask about other channels.
     Silent,
+    /// The pass's time was used up before the release finished: nothing
+    /// went unanswered, and the next pass resumes.
+    Expired,
 }
 
 impl HwChannel {
@@ -217,6 +245,8 @@ impl HwChannel {
             reply: Ok(0),
             silent: false,
             unanswered: 0,
+            deadline_us: 0,
+            expired: false,
         };
         if session.free(self.tsg_handle, &mut self.chan_handle)
             && session.free(self.tsg_handle, &mut self.sib_share_handle)
@@ -310,6 +340,8 @@ impl HwChannel {
             reply: Ok(0),
             silent: false,
             unanswered: 0,
+            deadline_us: 0,
+            expired: false,
         };
         let mut stopped = true;
         for i in 0..=super::GR0_SIBLING_COUNT {
@@ -344,6 +376,7 @@ impl HwChannel {
     ) -> bool {
         let context = self.context_handle;
         self.release_silent = false;
+        self.release_expired = false;
         // Steps 1 and 2 of `RelFail`: no firmware session, and a channel
         // that is still admitted or does not belong to this session (`c`:
         // bit 0 admitted, bit 1 registered queue, bits 4.. the owner kind).
@@ -391,9 +424,12 @@ impl HwChannel {
             reply: Ok(0),
             silent: false,
             unanswered: self.free_unanswered,
+            deadline_us: self.pass_deadline_us,
+            expired: false,
         };
         let done = self.release_ordinary(&mut session, device, subdevice, mode);
         self.release_silent = session.silent;
+        self.release_expired = session.expired;
         self.free_unanswered = session.unanswered;
         if !done {
             return false;
@@ -422,9 +458,12 @@ impl HwChannel {
         if !self.release_begun {
             // The first pass never reached the firmware (no session then).
             self.release_silent = false;
+            self.release_expired = false;
             return if self.release_objects(va, Some(g), bar, Release::Forced) {
                 self.stuck = false;
                 Retry::Released
+            } else if self.release_expired {
+                Retry::Expired
             } else if self.release_silent {
                 Retry::Silent
             } else {
@@ -449,11 +488,15 @@ impl HwChannel {
             reply: Ok(0),
             silent: false,
             unanswered: self.free_unanswered,
+            deadline_us: self.pass_deadline_us,
+            expired: false,
         };
         let done = self.release_ordinary(&mut session, device, subdevice, Release::Forced);
         self.free_unanswered = session.unanswered;
         if !done {
-            return if session.silent {
+            return if session.expired {
+                Retry::Expired
+            } else if session.silent {
                 Retry::Silent
             } else {
                 Retry::Kept
