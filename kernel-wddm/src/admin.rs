@@ -712,6 +712,9 @@ unsafe fn handle_admin_rm_control_nvos54(
         core::ptr::null_mut()
     };
 
+    // Sample caller administrator privilege at PASSIVE_LEVEL for `0x0000_0135`
+    // (`NV0000_CTRL_CMD_SYSTEM_GET_PRIVILEGED_STATUS`) before raising to DISPATCH_LEVEL.
+    let caller_admin = req.cmd == 0x0000_0135 && crate::nt::caller_is_administrator();
     // Marshal pointer-bearing `NV2080_CTRL_CMD_BUS_GET_INFO` (`0x2080_1802`, 16B:
     // `+0x00 busInfoListSize`, `+0x08 NvP64 busInfoList`) into fixed 420-byte (`0x1a4` B)
     // `NV2080_CTRL_BUS_GET_INFO_V2_PARAMS` (`0x2080_1823`, max 52 entries) at PASSIVE_LEVEL.
@@ -884,25 +887,29 @@ unsafe fn handle_admin_rm_control_nvos54(
                             }
                             Err(_) => {
                                 rm_server.set_recovery_action(gsp.recovery.action());
-                                rm_server.dispatch_control_params(
-                                    identity,
-                                    req.h_client,
-                                    req.h_object,
-                                    req.cmd,
-                                    params_slice,
-                                )
+                                rm_server.with_caller_priv(0, caller_admin, |server| {
+                                    server.dispatch_control_params(
+                                        identity,
+                                        req.h_client,
+                                        req.h_object,
+                                        req.cmd,
+                                        params_slice,
+                                    )
+                                })
                             }
                         }
                     }
                 } else {
                     rm_server.set_recovery_action(gsp.recovery.action());
-                    rm_server.dispatch_control_params(
-                        identity,
-                        req.h_client,
-                        req.h_object,
-                        req.cmd,
-                        params_slice,
-                    )
+                    rm_server.with_caller_priv(0, caller_admin, |server| {
+                        server.dispatch_control_params(
+                            identity,
+                            req.h_client,
+                            req.h_object,
+                            req.cmd,
+                            params_slice,
+                        )
+                    })
                 }
             } else {
                 rm_server.set_recovery_action(if gsp_ptr.is_null() {
@@ -910,13 +917,15 @@ unsafe fn handle_admin_rm_control_nvos54(
                 } else {
                     unsafe { (*gsp_ptr).recovery.action() }
                 });
-                rm_server.dispatch_control_params(
-                    identity,
-                    req.h_client,
-                    req.h_object,
-                    req.cmd,
-                    params_slice,
-                )
+                rm_server.with_caller_priv(0, caller_admin, |server| {
+                    server.dispatch_control_params(
+                        identity,
+                        req.h_client,
+                        req.h_object,
+                        req.cmd,
+                        params_slice,
+                    )
+                })
             }
         }
     } else {
@@ -926,7 +935,15 @@ unsafe fn handle_admin_rm_control_nvos54(
         } else {
             let srv = unsafe { &mut *srv_ptr };
             let _guard = unsafe { ADMIN_LOCK.lock_raise_to_dpc() };
-            srv.dispatch_control_params(None, req.h_client, req.h_object, req.cmd, params_slice)
+            srv.with_caller_priv(0, caller_admin, |server| {
+                server.dispatch_control_params(
+                    None,
+                    req.h_client,
+                    req.h_object,
+                    req.cmd,
+                    params_slice,
+                )
+            })
         }
     };
 
@@ -1209,6 +1226,10 @@ unsafe fn handle_admin_device_control(irp: *mut Irp) -> NtStatusRaw {
     } else {
         (0, 0)
     };
+    let caller_admin = ioctl == IOCTL_NV_ADMIN_ESCAPE
+        && matches!(esc_id, 0x0500_002b | 0x0500_0024)
+        && esc_sub == 0x0000_0135
+        && crate::nt::caller_is_administrator();
     let res = if ioctl == IOCTL_NV_ADMIN_ESCAPE && refuse_unelevated_set(buf) {
         let total =
             NvAdminIoctlHeader::SIZE + u32::from_le_bytes(buf[8..12].try_into().unwrap()) as usize;
@@ -1232,7 +1253,7 @@ unsafe fn handle_admin_device_control(irp: *mut Irp) -> NtStatusRaw {
         if ioctl == IOCTL_NV_ADMIN_ENUM_ADAPTERS {
             rm_server.dispatch_admin_enum_adapters(buf)
         } else {
-            rm_server.with_caller(process_exit::current_process(), |server| {
+            rm_server.with_caller_priv(process_exit::current_process(), caller_admin, |server| {
                 server.dispatch_admin_mode(identity, buf, mode)
             })
         }
@@ -1246,7 +1267,7 @@ unsafe fn handle_admin_device_control(irp: *mut Irp) -> NtStatusRaw {
         if ioctl == IOCTL_NV_ADMIN_ENUM_ADAPTERS {
             srv.dispatch_admin_enum_adapters(buf)
         } else {
-            srv.with_caller(process_exit::current_process(), |server| {
+            srv.with_caller_priv(process_exit::current_process(), caller_admin, |server| {
                 server.dispatch_admin_mode(None, buf, mode)
             })
         }

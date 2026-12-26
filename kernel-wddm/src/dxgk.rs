@@ -8475,6 +8475,7 @@ unsafe extern "system" fn dxgk_ddi_escape(
     // answers 0x1B to an unelevated power limit set (MEASURED); the request never reaches the
     // firmware. Checked here, at PASSIVE_LEVEL in the caller's thread, before any pointer
     // parameter is touched.
+    let mut caller_admin = false;
     if buf.len() >= 0x3c {
         let eid = u32::from_le_bytes(buf[0x10..0x14].try_into().unwrap());
         let status_off = match eid {
@@ -8495,6 +8496,8 @@ unsafe extern "system" fn dxgk_ddi_escape(
                         .copy_from_slice(&nv_win_abi::wddm::NVL_ESC_STATUS_SUCCESS.to_le_bytes());
                     return NtStatus::SUCCESS.raw();
                 }
+            } else if cmd == 0x0000_0135 {
+                caller_admin = crate::nt::caller_is_administrator();
             }
         }
     }
@@ -8753,13 +8756,18 @@ unsafe extern "system" fn dxgk_ddi_escape(
                             unsafe { (&*(&raw const (*ctx_ptr).state_lock)).lock_raise_to_dpc() };
                         let gsp_ptr = unsafe { (&raw const (*ctx_ptr).gsp_session).read() };
                         let rm_server = unsafe { &mut *(&raw mut (*ctx_ptr).rm_server) };
+                        let caller = crate::process_exit::current_process();
                         if !gsp_ptr.is_null() {
                             let gsp = unsafe { &mut *gsp_ptr };
                             let mut bar0 =
                                 unsafe { MappedBar0::registers(&raw const (*ctx_ptr).bar0_map) };
-                            unsafe { gsp.dispatch_escape(&mut bar0, rm_server, identity, bslice) }
+                            rm_server.with_caller_priv(caller, caller_admin, |server| unsafe {
+                                gsp.dispatch_escape(&mut bar0, server, identity, bslice)
+                            })
                         } else {
-                            dispatch_escape(rm_server, identity, bslice)
+                            rm_server.with_caller_priv(caller, caller_admin, |server| {
+                                dispatch_escape(server, identity, bslice)
+                            })
                         }
                     };
                     let rm_st = u32::from_le_bytes(bslice[0x40..0x44].try_into().unwrap());
@@ -8825,11 +8833,13 @@ unsafe extern "system" fn dxgk_ddi_escape(
         if !gsp_ptr.is_null() {
             let gsp = unsafe { &mut *gsp_ptr };
             let mut bar0 = unsafe { MappedBar0::registers(&raw const (*ctx_ptr).bar0_map) };
-            rm_server.with_caller(caller, |server| unsafe {
+            rm_server.with_caller_priv(caller, caller_admin, |server| unsafe {
                 gsp.dispatch_escape(&mut bar0, server, identity, buf)
             })
         } else {
-            rm_server.with_caller(caller, |server| dispatch_escape(server, identity, buf))
+            rm_server.with_caller_priv(caller, caller_admin, |server| {
+                dispatch_escape(server, identity, buf)
+            })
         }
     };
     if let Err(nv_err) = res {

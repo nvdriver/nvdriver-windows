@@ -84,6 +84,9 @@ struct RmClient {
     counter: u32,
     /// Process that created the client, 0 when no process did.
     owner: u64,
+    /// Root class the client was allocated with (`NV01_ROOT`, `NV01_ROOT_NON_PRIV`,
+    /// or `NV01_ROOT_CLIENT`).
+    class_id: u32,
 }
 
 impl RmClient {
@@ -91,6 +94,7 @@ impl RmClient {
         handle: 0,
         counter: 0,
         owner: 0,
+        class_id: 0,
     };
 }
 
@@ -203,6 +207,8 @@ pub struct RmServer {
     next_client_handle: u32,
     /// Process whose request is being dispatched. Only set inside `with_caller`.
     caller: u64,
+    /// Whether the calling thread has administrator privileges. Only set inside `with_caller_priv`.
+    caller_admin: bool,
     next_gpu_va: u64,
     vram_total: u64,
     /// The firmware reported `vram_total` (`set_vram_total`); until then it is
@@ -257,6 +263,7 @@ impl RmServer {
             os_version: OsVersionInfo::EMPTY,
             next_client_handle: 0xC1D0_0001,
             caller: 0,
+            caller_admin: false,
             next_gpu_va: GPU_VA_BASE,
             vram_total: DEFAULT_VRAM_BYTES,
             vram_reported: false,
@@ -296,6 +303,7 @@ impl RmServer {
         self.os_version = OsVersionInfo::EMPTY;
         self.next_client_handle = 0xC1D0_0001;
         self.caller = 0;
+        self.caller_admin = false;
         self.next_gpu_va = GPU_VA_BASE;
         self.vram_total = DEFAULT_VRAM_BYTES;
         self.vram_reported = false;
@@ -550,7 +558,21 @@ impl RmServer {
         h_client != 0 && self.clients.iter().any(|c| c.handle == h_client)
     }
 
+    fn client_class(&self, h_client: u32) -> Option<u32> {
+        if h_client == 0 {
+            return None;
+        }
+        self.clients
+            .iter()
+            .find(|c| c.handle == h_client)
+            .map(|c| c.class_id)
+    }
+
     fn alloc_root(&mut self, requested: u32) -> Result<u32, NvStatus> {
+        self.alloc_root_class(requested, rm_class::NV01_ROOT_CLIENT)
+    }
+
+    fn alloc_root_class(&mut self, requested: u32, class_id: u32) -> Result<u32, NvStatus> {
         if self.has_client(requested) {
             return Err(NvStatus::STATE_IN_USE);
         }
@@ -574,6 +596,7 @@ impl RmServer {
             handle,
             counter: 0,
             owner: self.caller,
+            class_id,
         };
         Ok(handle)
     }
@@ -581,9 +604,23 @@ impl RmServer {
     /// Dispatch a request on behalf of process `pid`. Every root client it
     /// creates belongs to that process until it is freed.
     pub fn with_caller<R>(&mut self, pid: u64, dispatch: impl FnOnce(&mut Self) -> R) -> R {
+        self.with_caller_priv(pid, false, dispatch)
+    }
+
+    /// Dispatch a request on behalf of process `pid` with caller administrator privilege `admin`.
+    pub fn with_caller_priv<R>(
+        &mut self,
+        pid: u64,
+        admin: bool,
+        dispatch: impl FnOnce(&mut Self) -> R,
+    ) -> R {
+        let prev_caller = self.caller;
+        let prev_admin = self.caller_admin;
         self.caller = pid;
+        self.caller_admin = admin;
         let result = dispatch(self);
-        self.caller = 0;
+        self.caller = prev_caller;
+        self.caller_admin = prev_admin;
         result
     }
 
@@ -641,7 +678,7 @@ impl RmServer {
             class_id,
             rm_class::NV01_ROOT | rm_class::NV01_ROOT_NON_PRIV | rm_class::NV01_ROOT_CLIENT
         ) {
-            *h_new = self.alloc_root(*h_new)?;
+            *h_new = self.alloc_root_class(*h_new, class_id)?;
             return Ok(*h_new);
         }
         if class_id == 0x70 {
@@ -962,12 +999,23 @@ impl RmServer {
         })
     }
 
-    // 1402DB180 resolves the supplied reference before checking which
-    // property to return. Selector one writes only the low DWORD.
+    /// `0x0000_0d02` `NV0000_CTRL_CMD_CLIENT_GET_HANDLE_INFO` (16 bytes): `hObject` (+0),
+    /// `index` (+4), `data` (+8).
+    /// `cliresCtrlCmdClientGetHandleInfo_IMPL` (620.85.02 `client_resource.c:5620-5649`;
+    /// 621.47 `1402DB180`): resolves the supplied reference in the calling client before
+    /// checking `index`. Index 1 (`PARENT`) writes only the low DWORD (`hResult`); index 2
+    /// (`CLASSID`) writes the external class as `u64` (`iResult`); any other index returns
+    /// `INVALID_ARGUMENT`.
     fn object_property(&self, client: u32, data: &mut [u8]) -> NvStatus {
+        if data.len() != 16 {
+            return NvStatus(0x3a);
+        }
         let object = u32::from_le_bytes(data[..4].try_into().unwrap());
         let (parent, class) = if object == client {
-            (0, rm_class::NV01_ROOT_CLIENT)
+            match self.client_class(client) {
+                Some(class) => (0, class),
+                None => return NvStatus::OBJECT_NOT_FOUND,
+            }
         } else {
             match self.object_index(client, object) {
                 Ok(i) => (self.objects[i].h_parent, self.objects[i].class_id),
@@ -979,6 +1027,24 @@ impl RmServer {
             2 => data[8..16].copy_from_slice(&u64::from(class).to_le_bytes()),
             _ => return NvStatus::INVALID_ARGUMENT,
         }
+        NvStatus::OK
+    }
+
+    /// `0x0000_0135` `NV0000_CTRL_CMD_SYSTEM_GET_PRIVILEGED_STATUS` (1 byte):
+    /// `cliresCtrlCmdSystemGetPrivilegedStatus_IMPL` (620.85.02 `client_resource.c:5116-5146`):
+    /// bit 0 `PRIV_USER_FLAG` for administrator callers, bit 1 `KERNEL_HANDLE_FLAG` for kernel
+    /// callers, and bit 2 `PRIV_HANDLE_FLAG` when `rmclientIsAdmin` (`client.c:430-440`):
+    /// administrator caller and client not allocated as `NV01_ROOT_NON_PRIV`.
+    fn privileged_status(&self, client: u32, data: &mut [u8]) -> NvStatus {
+        let Some(class) = self.client_class(client) else {
+            return NvStatus::INVALID_CLIENT;
+        };
+        if data.len() != 1 {
+            return NvStatus(0x3a);
+        }
+        let priv_user = self.caller_admin;
+        let priv_handle = priv_user && class != rm_class::NV01_ROOT_NON_PRIV;
+        data[0] = u8::from(priv_user) | (u8::from(priv_handle) << 2);
         NvStatus::OK
     }
 
@@ -1161,6 +1227,13 @@ impl RmServer {
                 );
             }
         }
+        if h_client != 0 && h_object == h_client {
+            match cmd {
+                0x0000_0135 => return self.privileged_status(h_client, params),
+                0x0000_0d02 => return self.object_property(h_client, params),
+                _ => {}
+            }
+        }
         if h_client != 0 && capabilities::gb202(identity) {
             match (cmd, params.len()) {
                 (memory::legacy::BIND, 4) => {
@@ -1169,9 +1242,6 @@ impl RmServer {
                         h_object,
                         u32::from_le_bytes(params[..4].try_into().unwrap()),
                     )
-                }
-                (0xd02, 16) if h_object == h_client => {
-                    return self.object_property(h_client, params)
                 }
                 (0x800293, 8) => return self.get_subdevice(h_client, h_object, params),
                 _ => {}
@@ -4781,6 +4851,138 @@ pub(crate) mod tests {
                 }
             ),
             NvStatus::OK.0
+        );
+    }
+
+    #[test]
+    fn client_get_handle_info_and_privileged_status_match_stock() {
+        let mut srv = RmServer::new();
+        // Test on a non-GB202 GPU (GV100) to verify neither 0xd02 nor 0x0135 is GB202-gated.
+        let gv100_boot0 = (0x140 << 20) | (0xa << 4) | 0x1;
+        let gv100_boot42 = (0x140 << 20) | (0xa << 16) | (0x1 << 12);
+        let gv100 = ProbedIdentity {
+            boot0: gv100_boot0,
+            boot42: gv100_boot42,
+            boot_id: BootId::decode(gv100_boot0, gv100_boot42),
+            arch_family: ArchFamily::Volta,
+            gsp_abi: GspAbiVersion::R580,
+            gsp_firmware: None,
+            pci_device_id: 0,
+            pci_subsys_id: 0,
+        };
+
+        let c_priv = srv
+            .alloc_object(0, 0, 0, rm_class::NV01_ROOT_CLIENT)
+            .unwrap();
+        let c_non_priv = srv
+            .alloc_object(0, 0, 0, rm_class::NV01_ROOT_NON_PRIV)
+            .unwrap();
+        let dev = srv
+            .alloc_object(c_priv, c_priv, 0x100, rm_class::NV01_DEVICE_0)
+            .unwrap();
+        let sub = srv
+            .alloc_object(c_priv, dev, 0x101, rm_class::NV20_SUBDEVICE_0)
+            .unwrap();
+
+        let query_info = |srv: &mut RmServer, client: u32, obj: u32, index: u32| {
+            let mut p = [0xa5u8; 16];
+            p[0..4].copy_from_slice(&obj.to_le_bytes());
+            p[4..8].copy_from_slice(&index.to_le_bytes());
+            let st = srv.dispatch_control_params(Some(gv100), client, client, 0x0000_0d02, &mut p);
+            (st, p)
+        };
+
+        // Missing handle returns OBJECT_NOT_FOUND without touching data.
+        let (st, p) = query_info(&mut srv, c_priv, 0xdead_beef, 1);
+        assert_eq!(st, NvStatus::OBJECT_NOT_FOUND);
+        assert!(p[8..].iter().all(|&b| b == 0xa5));
+
+        // PARENT (index 1) writes only low DWORD (hResult) and preserves bytes 12..16.
+        for (obj, expected_parent) in [(sub, dev), (dev, c_priv), (c_priv, 0)] {
+            let (st, p) = query_info(&mut srv, c_priv, obj, 1);
+            assert_eq!(st, NvStatus::OK);
+            assert_eq!(
+                u32::from_le_bytes(p[8..12].try_into().unwrap()),
+                expected_parent
+            );
+            assert_eq!(
+                u32::from_le_bytes(p[12..16].try_into().unwrap()),
+                0xa5a5_a5a5
+            );
+        }
+
+        // CLASSID (index 2) reports the actual allocated root class and object classes as u64.
+        for (client, obj, expected_class) in [
+            (c_priv, sub, u64::from(rm_class::NV20_SUBDEVICE_0)),
+            (c_priv, dev, u64::from(rm_class::NV01_DEVICE_0)),
+            (c_priv, c_priv, u64::from(rm_class::NV01_ROOT_CLIENT)),
+            (
+                c_non_priv,
+                c_non_priv,
+                u64::from(rm_class::NV01_ROOT_NON_PRIV),
+            ),
+        ] {
+            let (st, p) = query_info(&mut srv, client, obj, 2);
+            assert_eq!(st, NvStatus::OK);
+            assert_eq!(
+                u64::from_le_bytes(p[8..16].try_into().unwrap()),
+                expected_class
+            );
+        }
+
+        // Invalid index returns INVALID_ARGUMENT; wrong size returns INVALID_PARAM_STRUCT (0x3a).
+        for bad_idx in [0u32, 3, 0xffff_ffff] {
+            let (st, p) = query_info(&mut srv, c_priv, sub, bad_idx);
+            assert_eq!(st, NvStatus::INVALID_ARGUMENT);
+            assert!(p[8..].iter().all(|&b| b == 0xa5));
+        }
+        assert_eq!(
+            srv.dispatch_control_params(Some(gv100), c_priv, c_priv, 0x0000_0d02, &mut [0u8; 8]),
+            NvStatus(0x3a)
+        );
+
+        // 0x0000_0135 SYSTEM_GET_PRIVILEGED_STATUS (1 byte):
+        // unelevated -> 0; admin + NV01_ROOT_CLIENT -> PRIV_USER(1) | PRIV_HANDLE(4) = 5;
+        // admin + NV01_ROOT_NON_PRIV -> PRIV_USER(1) only.
+        let mut flag = [0xa5u8; 1];
+        assert_eq!(
+            srv.with_caller_priv(100, false, |s| {
+                s.dispatch_control_params(Some(gv100), c_priv, c_priv, 0x0000_0135, &mut flag)
+            }),
+            NvStatus::OK
+        );
+        assert_eq!(flag[0], 0);
+
+        assert_eq!(
+            srv.with_caller_priv(100, true, |s| {
+                s.dispatch_control_params(Some(gv100), c_priv, c_priv, 0x0000_0135, &mut flag)
+            }),
+            NvStatus::OK
+        );
+        assert_eq!(flag[0], 0x5);
+
+        assert_eq!(
+            srv.with_caller_priv(100, true, |s| {
+                s.dispatch_control_params(
+                    Some(gv100),
+                    c_non_priv,
+                    c_non_priv,
+                    0x0000_0135,
+                    &mut flag,
+                )
+            }),
+            NvStatus::OK
+        );
+        assert_eq!(flag[0], 0x1);
+
+        // Wrong size returns INVALID_PARAM_STRUCT (0x3a); non-client target returns NOT_SUPPORTED.
+        assert_eq!(
+            srv.dispatch_control_params(Some(gv100), c_priv, c_priv, 0x0000_0135, &mut [0u8; 4]),
+            NvStatus(0x3a)
+        );
+        assert_eq!(
+            srv.dispatch_control_params(Some(gv100), c_priv, dev, 0x0000_0135, &mut flag),
+            NvStatus::NOT_SUPPORTED
         );
     }
 
