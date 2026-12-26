@@ -6335,6 +6335,11 @@ unsafe fn reset_queue_channels(adapter: *mut WddmAdapterContext, node: Option<u3
     };
     let hw = unsafe { &mut *ctx.hw_exec };
     for &(_, key) in &lost[..n] {
+        // A channel under reset cannot go idle: its release does not wait,
+        // and missing replies are not counted against GSP-RM.
+        if let Some(i) = hw.find_channel(key) {
+            hw.channels[i].hung_logged.store(1, Ordering::Release);
+        }
         let gsp = unsafe { ctx.gsp_session.as_mut() };
         // A release the firmware does not finish quarantines the slot, so
         // its memory stays while the GPU may still write it.
