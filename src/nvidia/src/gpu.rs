@@ -11,6 +11,7 @@ pub mod firmware_pack;
 pub mod fsp;
 pub mod ga10x_gsp;
 pub mod gsp_boot;
+pub mod gsp_clk_offset;
 pub mod gsp_event;
 pub mod gsp_image;
 pub mod gsp_live;
