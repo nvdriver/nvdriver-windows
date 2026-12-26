@@ -6135,6 +6135,15 @@ unsafe fn bind_hw_queue(ctx: &mut WddmAdapterContext, handle: u32, context: u32,
         hw.channels[parent].vaspace_idx,
         hw.channels[parent].owner_pid,
     );
+    // Queue creation and `DxgkDdiSetRootPageTable` may both come here; under
+    // `gsp_lock` the second finds the queue bound and leaves it alone.
+    let bound = {
+        let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
+        ctx.wddm_state.hwq.binding(handle).is_some()
+    };
+    if bound {
+        return;
+    }
     let key = hwq::channel_key(handle);
     let Some(ch) = (unsafe { hw.ensure_channel_live(gsp, &mut ctx.bar0_map, key, node, va, 0) })
     else {
