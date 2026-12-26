@@ -459,6 +459,143 @@ pub fn bar1_roundtrip_probe_with(
     Ok((got, back))
 }
 
+/// Base BAR0 offset of the `NV_PRAMIN` VRAM window (`0x0070_0000`).
+pub const NV_PRAMIN_BASE: u32 = 0x0070_0000;
+
+/// Architecture-matched page-table write flush strategy (`#219`, `nvdriver/nvdriver@721f6bf6`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PtWriteFlushMode {
+    /// Stock `kbusFlushSingle_GV100` (`bReadCpuPointerToFlush`) on Turing, Ampere, and Ada
+    /// with video memory: full memory fence + one read through the CPU mapping used for writes
+    /// (PRAMIN when used, plus BAR1 WC drain), with no `NV_UFLUSH_FB_FLUSH` write/poll.
+    CpuMappingRead,
+    /// Zero-FB chips and chips past Ada (Hopper/Blackwell/Rubin) keep `NV_UFLUSH_FB_FLUSH`.
+    FbFlush,
+}
+
+/// Selects the stock page-table write flush strategy for `(family, zero_fb)` (`#219`).
+pub const fn pt_write_flush_mode(family: ArchFamily, zero_fb: bool) -> PtWriteFlushMode {
+    if zero_fb {
+        return PtWriteFlushMode::FbFlush;
+    }
+    match family {
+        ArchFamily::Turing | ArchFamily::Ampere | ArchFamily::Ada => {
+            PtWriteFlushMode::CpuMappingRead
+        }
+        _ => PtWriteFlushMode::FbFlush,
+    }
+}
+
+/// Mockable transport for [`flush_pt_writes_with`].
+pub trait PtWriteFlushIo {
+    /// Full CPU memory fence ordering page-table writes before the flush read.
+    fn fence(&self);
+    /// Reads one dword through `NV_PRAMIN` (`NV_PRAMIN_BASE`), returning an error only on a
+    /// transport/bus failure (VRAM contents themselves are arbitrary data).
+    fn read_pramin0(&mut self) -> Result<(), NvStatus>;
+    /// Drains the BAR1 write-combining buffer via one read through the CPU mapping.
+    fn drain_bar1_wc(&mut self) -> Result<(), NvStatus>;
+    /// Issues and waits for `NV_UFLUSH_FB_FLUSH`.
+    fn fb_flush(&mut self) -> Result<(), NvStatus>;
+}
+
+/// Flushes page-table writes according to `mode` (`#219`, `nvdriver/nvdriver@721f6bf6`).
+///
+/// If `*pramin_used` is set, performs one `NV_PRAMIN` read and clears `*pramin_used` **only**
+/// after the read succeeds (so a failed read leaves the PRAMIN flush owed). Always propagates
+/// BAR1 drain failures; issues `fb_flush()` only under [`PtWriteFlushMode::FbFlush`].
+pub fn flush_pt_writes_with(
+    mode: PtWriteFlushMode,
+    pramin_used: &mut bool,
+    io: &mut impl PtWriteFlushIo,
+) -> Result<(), NvStatus> {
+    io.fence();
+    if *pramin_used {
+        io.read_pramin0()?;
+        *pramin_used = false;
+    }
+    io.drain_bar1_wc()?;
+    match mode {
+        PtWriteFlushMode::CpuMappingRead => Ok(()),
+        PtWriteFlushMode::FbFlush => io.fb_flush(),
+    }
+}
+
+/// Returns whether unmapping a page with `(is_sysmem, is_volatile)` on `family` requires an L2
+/// sysmem eviction after TLB invalidation (`#213`, `kmemsysNeedInvalidateGpuCacheOnUnmap_T194`
+/// and `nvdriver/nvdriver@c01804f2`).
+///
+/// Applies to Ampere and Ada for non-volatile (GPU-cached) system memory; Turing evicts at map
+/// time and Hopper+ are excluded.
+pub const fn needs_l2_invalidate_at_unmap(
+    family: ArchFamily,
+    is_sysmem: bool,
+    is_volatile: bool,
+) -> bool {
+    matches!(family, ArchFamily::Ampere | ArchFamily::Ada) && is_sysmem && !is_volatile
+}
+
+/// Per-VA-space tracker for L2 sysmem evictions owed by unmaps of GPU-cached system memory
+/// (`#213`, `nvdriver/nvdriver@c01804f2`).
+///
+/// Keeping this flag per VA space ensures a failed TLB invalidate on one VA space cannot be
+/// prematurely cleared by an eviction on a different VA space.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct VasL2EvictTracker {
+    evict_owed: bool,
+}
+
+impl VasL2EvictTracker {
+    pub const fn new() -> Self {
+        Self { evict_owed: false }
+    }
+
+    pub const fn is_owed(&self) -> bool {
+        self.evict_owed
+    }
+
+    /// Records an unmap of a page with known `(is_sysmem, is_volatile)` attributes.
+    /// Does nothing until the GPU has seen at least one GPU-cached sysmem mapping.
+    pub fn note_unmap(
+        &mut self,
+        family: ArchFamily,
+        gpu_seen_cached_sysmem: bool,
+        is_sysmem: bool,
+        is_volatile: bool,
+    ) {
+        if gpu_seen_cached_sysmem && needs_l2_invalidate_at_unmap(family, is_sysmem, is_volatile) {
+            self.evict_owed = true;
+        }
+    }
+
+    /// Records an unmap or sparse-range teardown that drops page tables without reading every PTE.
+    /// Owes an eviction on Ampere/Ada once the GPU has seen any GPU-cached sysmem mapping.
+    pub fn note_unread_unmap(&mut self, family: ArchFamily, gpu_seen_cached_sysmem: bool) {
+        if gpu_seen_cached_sysmem && matches!(family, ArchFamily::Ampere | ArchFamily::Ada) {
+            self.evict_owed = true;
+        }
+    }
+
+    /// Settles an owed L2 sysmem eviction after a VA-space TLB invalidation.
+    ///
+    /// - When `tlb_ok` is `false`, does not call `evict` and keeps `evict_owed` set.
+    /// - When nothing is owed, returns `Ok(false)` without touching the L2.
+    /// - When `tlb_ok` is `true` and an eviction is owed, calls `evict()` and clears `evict_owed`
+    ///   only on `Ok(())`, returning `Ok(true)`.
+    pub fn settle_after_tlb_invalidate<E>(
+        &mut self,
+        tlb_ok: bool,
+        evict: impl FnOnce() -> Result<(), E>,
+    ) -> Result<bool, E> {
+        if !tlb_ok || !self.evict_owed {
+            return Ok(false);
+        }
+        evict()?;
+        self.evict_owed = false;
+        Ok(true)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     extern crate std;
@@ -971,5 +1108,225 @@ mod tests {
         );
         assert_eq!(r, Err(NvStatus::INVALID_DATA));
         assert_eq!(events, ["activate", "recover"]);
+    }
+
+    #[test]
+    fn pt_write_flush_mode_and_failure_semantics() {
+        assert_eq!(
+            pt_write_flush_mode(ArchFamily::Turing, false),
+            PtWriteFlushMode::CpuMappingRead
+        );
+        assert_eq!(
+            pt_write_flush_mode(ArchFamily::Ampere, false),
+            PtWriteFlushMode::CpuMappingRead
+        );
+        assert_eq!(
+            pt_write_flush_mode(ArchFamily::Ada, false),
+            PtWriteFlushMode::CpuMappingRead
+        );
+        assert_eq!(
+            pt_write_flush_mode(ArchFamily::Ampere, true),
+            PtWriteFlushMode::FbFlush
+        );
+        assert_eq!(
+            pt_write_flush_mode(ArchFamily::Hopper, false),
+            PtWriteFlushMode::FbFlush
+        );
+        assert_eq!(
+            pt_write_flush_mode(ArchFamily::Blackwell2, false),
+            PtWriteFlushMode::FbFlush
+        );
+
+        struct MockPtFlush {
+            ops: RefCell<Vec<&'static str>>,
+            pramin_err: Option<NvStatus>,
+            bar1_err: Option<NvStatus>,
+            fb_err: Option<NvStatus>,
+        }
+        impl PtWriteFlushIo for MockPtFlush {
+            fn fence(&self) {
+                self.ops.borrow_mut().push("fence");
+            }
+            fn read_pramin0(&mut self) -> Result<(), NvStatus> {
+                self.ops.borrow_mut().push("pramin");
+                self.pramin_err.map_or(Ok(()), Err)
+            }
+            fn drain_bar1_wc(&mut self) -> Result<(), NvStatus> {
+                self.ops.borrow_mut().push("bar1_wc");
+                self.bar1_err.map_or(Ok(()), Err)
+            }
+            fn fb_flush(&mut self) -> Result<(), NvStatus> {
+                self.ops.borrow_mut().push("fb_flush");
+                self.fb_err.map_or(Ok(()), Err)
+            }
+        }
+
+        // CpuMappingRead (Turing/Ampere/Ada with VRAM): fence -> pramin -> bar1_wc, NO fb_flush.
+        let mut io = MockPtFlush {
+            ops: RefCell::new(Vec::new()),
+            pramin_err: None,
+            bar1_err: None,
+            fb_err: None,
+        };
+        let mut pramin_used = true;
+        assert_eq!(
+            flush_pt_writes_with(PtWriteFlushMode::CpuMappingRead, &mut pramin_used, &mut io),
+            Ok(())
+        );
+        assert!(!pramin_used);
+        assert_eq!(*io.ops.borrow(), ["fence", "pramin", "bar1_wc"]);
+
+        // Failed PRAMIN read fails the flush and keeps pramin_used owed.
+        let mut io_fail_pramin = MockPtFlush {
+            ops: RefCell::new(Vec::new()),
+            pramin_err: Some(NvStatus::INVALID_DATA),
+            bar1_err: None,
+            fb_err: None,
+        };
+        let mut owed = true;
+        assert_eq!(
+            flush_pt_writes_with(
+                PtWriteFlushMode::CpuMappingRead,
+                &mut owed,
+                &mut io_fail_pramin
+            ),
+            Err(NvStatus::INVALID_DATA)
+        );
+        assert!(owed, "failed PRAMIN read must leave pramin_used owed");
+        assert_eq!(*io_fail_pramin.ops.borrow(), ["fence", "pramin"]);
+
+        // Failed BAR1 drain propagates error after PRAMIN succeeded.
+        let mut io_fail_bar1 = MockPtFlush {
+            ops: RefCell::new(Vec::new()),
+            pramin_err: None,
+            bar1_err: Some(NvStatus::TIMEOUT),
+            fb_err: None,
+        };
+        let mut pramin_ok = true;
+        assert_eq!(
+            flush_pt_writes_with(
+                PtWriteFlushMode::CpuMappingRead,
+                &mut pramin_ok,
+                &mut io_fail_bar1
+            ),
+            Err(NvStatus::TIMEOUT)
+        );
+        assert!(!pramin_ok);
+        assert_eq!(*io_fail_bar1.ops.borrow(), ["fence", "pramin", "bar1_wc"]);
+
+        // FbFlush (Hopper+/Blackwell or ZERO_FB): runs fb_flush after drain_bar1_wc.
+        let mut io_fb = MockPtFlush {
+            ops: RefCell::new(Vec::new()),
+            pramin_err: None,
+            bar1_err: None,
+            fb_err: None,
+        };
+        let mut no_pramin = false;
+        assert_eq!(
+            flush_pt_writes_with(PtWriteFlushMode::FbFlush, &mut no_pramin, &mut io_fb),
+            Ok(())
+        );
+        assert_eq!(*io_fb.ops.borrow(), ["fence", "bar1_wc", "fb_flush"]);
+    }
+
+    #[test]
+    fn vas_l2_evict_tracker_scopes_evictions_per_va_space_and_family() {
+        assert!(needs_l2_invalidate_at_unmap(
+            ArchFamily::Ampere,
+            true,
+            false
+        ));
+        assert!(needs_l2_invalidate_at_unmap(ArchFamily::Ada, true, false));
+        assert!(!needs_l2_invalidate_at_unmap(
+            ArchFamily::Ampere,
+            true,
+            true
+        ));
+        assert!(!needs_l2_invalidate_at_unmap(
+            ArchFamily::Ampere,
+            false,
+            false
+        ));
+        assert!(!needs_l2_invalidate_at_unmap(
+            ArchFamily::Turing,
+            true,
+            false
+        ));
+        assert!(!needs_l2_invalidate_at_unmap(
+            ArchFamily::Hopper,
+            true,
+            false
+        ));
+        assert!(!needs_l2_invalidate_at_unmap(
+            ArchFamily::Blackwell2,
+            true,
+            false
+        ));
+
+        let mut vas_a = VasL2EvictTracker::new();
+        let mut vas_b = VasL2EvictTracker::new();
+
+        // Until the GPU has seen any cached sysmem mapping, nothing is owed.
+        vas_a.note_unmap(ArchFamily::Ada, false, true, false);
+        vas_a.note_unread_unmap(ArchFamily::Ada, false);
+        assert!(!vas_a.is_owed());
+
+        // Cached sysmem unmap on Ada marks vas_a owed; VRAM unmap on vas_b owes nothing.
+        vas_a.note_unmap(ArchFamily::Ada, true, true, false);
+        vas_b.note_unmap(ArchFamily::Ada, true, false, false);
+        assert!(vas_a.is_owed());
+        assert!(!vas_b.is_owed());
+
+        // Failed TLB invalidate keeps vas_a owed without touching L2.
+        let mut evicts = 0u32;
+        assert_eq!(
+            vas_a.settle_after_tlb_invalidate::<NvStatus>(false, || {
+                evicts += 1;
+                Ok(())
+            }),
+            Ok(false)
+        );
+        assert!(vas_a.is_owed());
+        assert_eq!(evicts, 0);
+
+        // Unrelated vas_b settles nothing and cannot clear vas_a.
+        assert_eq!(
+            vas_b.settle_after_tlb_invalidate::<NvStatus>(true, || {
+                evicts += 1;
+                Ok(())
+            }),
+            Ok(false)
+        );
+        assert!(vas_a.is_owed());
+        assert_eq!(evicts, 0);
+
+        // Failed L2 eviction preserves owed flag; subsequent success clears it.
+        assert_eq!(
+            vas_a.settle_after_tlb_invalidate(true, || {
+                evicts += 1;
+                Err(NvStatus::TIMEOUT)
+            }),
+            Err(NvStatus::TIMEOUT)
+        );
+        assert!(vas_a.is_owed());
+        assert_eq!(evicts, 1);
+
+        assert_eq!(
+            vas_a.settle_after_tlb_invalidate::<NvStatus>(true, || {
+                evicts += 1;
+                Ok(())
+            }),
+            Ok(true)
+        );
+        assert!(!vas_a.is_owed());
+        assert_eq!(evicts, 2);
+
+        // Unread sparse/mapper unmap owes eviction on Ampere once cached sysmem was seen.
+        vas_b.note_unread_unmap(ArchFamily::Ampere, true);
+        assert!(vas_b.is_owed());
+        // Hopper+ unread unmap does not owe L2 eviction.
+        let mut vas_c = VasL2EvictTracker::new();
+        vas_c.note_unread_unmap(ArchFamily::Blackwell2, true);
+        assert!(!vas_c.is_owed());
     }
 }
