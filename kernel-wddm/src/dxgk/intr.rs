@@ -307,6 +307,13 @@ impl State {
         true
     }
 
+    /// Some node has hardware queues. Their completion is announced only by
+    /// the interrupt, so it then stays in use whatever `Trial\IntrCompletion`
+    /// is changed to while the adapter runs.
+    pub(crate) fn has_hw_queues(&self) -> bool {
+        self.hw_nodes.load(Ordering::Acquire) != 0
+    }
+
     /// Whether `set_hw_nodes` marked `node` since the last `open`.
     pub(crate) fn has_hw_node(&self, node: u32) -> bool {
         let bit = 1u32.checked_shl(node).unwrap_or(0);
@@ -641,7 +648,9 @@ fn settle_one(slot: &AtomicU64, base: usize, now: u64, hz: u64) {
 pub(crate) struct WakeAtExit(pub(crate) *const State);
 impl Drop for WakeAtExit {
     fn drop(&mut self) {
-        let irq = on();
+        // SAFETY: the state of the adapter whose DDI call is returning;
+        // Dxgkrnl keeps the adapter for the duration of the call.
+        let irq = on() || unsafe { self.0.as_ref() }.is_some_and(State::has_hw_queues);
         if self.0.is_null() || (!irq && !crate::hw_exec::wait_trial(crate::hw_exec::EXP_IDLE_WAKE))
         {
             return;

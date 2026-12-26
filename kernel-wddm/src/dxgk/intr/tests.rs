@@ -453,3 +453,16 @@ fn the_notification_names_the_node_where_the_wdk_puts_it() {
     (want[0], want[2]) = (11, 5);
     assert_eq!(words, want);
 }
+
+#[test]
+fn a_node_with_hardware_queues_keeps_the_interrupt_in_use() {
+    let state = State::new();
+    assert!(!state.has_hw_queues());
+    assert!(state.set_hw_nodes(0));
+    assert!(!state.has_hw_queues());
+    let mut nodes = [0; VECTORS];
+    nodes[0] = 1;
+    state.map_vectors(&nodes);
+    assert!(state.set_hw_nodes(1));
+    assert!(state.has_hw_queues());
+}

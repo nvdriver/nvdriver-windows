@@ -5290,7 +5290,7 @@ unsafe extern "system" fn hw_completion_poller(start_ctx: Pvoid) {
             continue;
         }
         let state = unsafe { &(*ptr).gsp_lock.intr };
-        if intr::on() != enabled && !state.closed() {
+        if (intr::on() || state.has_hw_queues()) != enabled && !state.closed() {
             if enabled {
                 unsafe { intr_switch(ptr, IntrSwitch::Mask) };
             } else {
