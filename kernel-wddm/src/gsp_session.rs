@@ -17,6 +17,7 @@ use core::ptr;
 use nv_win_abi::wddm::PciResourceBar;
 use nv_win_abi::NvStatus;
 use nv_win_core::gpu::chip_arch::ArchFamily;
+use nv_win_core::gpu::fault_notice;
 use nv_win_core::gpu::fsp::{self, COT_PACKET_BYTES, FRTS_BYTES};
 use nv_win_core::gpu::ga10x_gsp::{
     align_up, parse_riscv_bootloader, write_libos3_rmargs_r620_full, LibosR620InitArgs, Queues,
@@ -697,7 +698,8 @@ impl GspRuntimeSession {
                             0,
                         ),
                         Ok(None) if rpc.function == event::MMU_FAULT_QUEUED => {
-                            klog::record(b"GspMmu", u64::from(rpc.sequence), plen as u64, 0, 0)
+                            klog::record(b"GspMmu", u64::from(rpc.sequence), plen as u64, 0, 0);
+                            log_fault_registers(bar0);
                         }
                         Ok(None) => {}
                     }
@@ -752,6 +754,32 @@ impl GspRuntimeSession {
                 Ok(hdr) => {
                     let plen =
                         (hdr.size as usize).min(body.len().saturating_sub(GMCAPI_HEADER_BYTES));
+                    // Diagnostic only (issue 277): what the fault notice
+                    // carried and what the fault registers hold. Nothing
+                    // is written and no consumer changes its course.
+                    if let Some(notice) = fault_notice::decode(
+                        hdr.command_id(),
+                        hdr.is_response(),
+                        hdr.size,
+                        &body[GMCAPI_HEADER_BYTES..GMCAPI_HEADER_BYTES + plen],
+                    ) {
+                        let w = notice.words;
+                        klog::record(
+                            b"GspMmuQ",
+                            u64::from(notice.size),
+                            u64::from(w[0]),
+                            u64::from(w[1]),
+                            u64::from(w[2]),
+                        );
+                        klog::record(
+                            b"GspMmuQ2",
+                            u64::from(w[3]),
+                            u64::from(w[4]),
+                            u64::from(w[5]),
+                            u64::from(w[6]),
+                        );
+                        log_fault_registers(bar0);
+                    }
                     Msg620::GmcApi(hdr, plen)
                 }
                 Err(_) => {
@@ -2653,6 +2681,30 @@ impl GspRuntimeSession {
         }
     }
 
+    /// Host half of `GPU_GET_INFO_V2` (`1404ad0d0`): the final status when host RM answers
+    /// the whole list, `None` when the list has to go to the firmware (its entries are then
+    /// marked) or names a case that is not derived. Shared by the KMT escape and the
+    /// `NvAdminDevice` path. IRQL <= `DISPATCH_LEVEL`.
+    #[inline(never)]
+    pub fn gpu_info_host_pass(
+        &mut self,
+        bar0: &mut MappedBar0,
+        params: &mut [u8],
+        uptime_s: u32,
+    ) -> Option<NvStatus> {
+        use nv_win_core::rmapi::gpu_info::{host_pass, Outcome, Static};
+        let mut config = Static::read(self.config.as_bytes());
+        config.uptime_s = uptime_s;
+        let outcome = host_pass(params, config, |cmd, word| {
+            self.forward_rm_control_live(bar0, cmd, word)
+                .unwrap_or_else(|e| e)
+        });
+        match outcome {
+            Outcome::Done(st) => Some(st),
+            Outcome::Physical | Outcome::Undecoded => None,
+        }
+    }
+
     /// Host check of a set control before it is forwarded (issue #204). Only the power limit
     /// set has one: its value must lie inside the range the firmware reports in the power
     /// policy table. The table is read once per start of the firmware. IRQL <= `DISPATCH_LEVEL`.
@@ -2746,14 +2798,9 @@ impl GspRuntimeSession {
                         // 1404ad0d0 walks the list in host RM. Only a list holding
                         // firmware-owned entries reaches GSP, with those marked.
                         if ch.cmd == nv_win_core::rmapi::gpu_info::CMD && need <= payload.len() {
-                            use nv_win_core::rmapi::gpu_info::{host_pass, Outcome, Static};
                             let params = &mut payload[RmControlInlineHeader::SIZE..need];
-                            let config = Static::read(self.config.as_bytes());
-                            let outcome = host_pass(params, config, |cmd, word| {
-                                self.forward_rm_control_live(bar0, cmd, word)
-                                    .unwrap_or_else(|e| e)
-                            });
-                            if let Outcome::Done(st) = outcome {
+                            let uptime_s = rm_server.uptime_seconds();
+                            if let Some(st) = self.gpu_info_host_pass(bar0, params, uptime_s) {
                                 ch.status = st.0;
                                 let _ = ch.encode(&mut payload[..RmControlInlineHeader::SIZE]);
                                 buf[0x2c..0x30]
@@ -2764,8 +2811,10 @@ impl GspRuntimeSession {
                         if !is_cpu_local
                             && need <= payload.len()
                             && gsp_pointer_controls::forwards_flat(abi, ch.cmd)
+                            && !nv_win_core::rmapi::stock_local::keeps_local_for(identity, ch.cmd)
                         {
                             let params = &mut payload[RmControlInlineHeader::SIZE..need];
+                            nv_win_core::rmapi::stock_local::prepare_forward(ch.cmd, params);
                             let vetted = self.vet_set_control(bar0, ch.cmd, params);
                             match vetted
                                 .and_then(|()| self.forward_rm_control_live(bar0, ch.cmd, params))
@@ -2802,6 +2851,28 @@ impl GspRuntimeSession {
         }
         dispatch_escape_with_gsp(rm_server, identity, None, buf)
     }
+}
+
+/// The non-replayable fault buffer's pointers and the fault snapshot, as two
+/// records. Reads only: none of these registers clears on read. `GspMmuR`
+/// is GET, PUT, status, info; `GspMmuA` is the address and the instance.
+#[inline(never)]
+fn log_fault_registers(bar0: &MappedBar0) {
+    let r = fault_notice::Registers::vf_window();
+    klog::record(
+        b"GspMmuR",
+        u64::from(bar0.read32(r.get)),
+        u64::from(bar0.read32(r.put)),
+        u64::from(bar0.read32(r.status)),
+        u64::from(bar0.read32(r.info)),
+    );
+    klog::record(
+        b"GspMmuA",
+        u64::from(bar0.read32(r.addr_lo)),
+        u64::from(bar0.read32(r.addr_hi)),
+        u64::from(bar0.read32(r.inst_lo)),
+        u64::from(bar0.read32(r.inst_hi)),
+    );
 }
 
 #[cfg(test)]

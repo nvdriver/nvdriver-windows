@@ -2062,6 +2062,95 @@ fn context_without_a_channel_faults_accepted_work_and_refuses_the_next() {
 }
 
 #[test]
+fn failed_context_cannot_keep_queued_work_waiting_for_ring_space() {
+    with_adapter(|ctx| {
+        let mut trace = InterruptTrace::default();
+        set_trace(ctx, &mut trace);
+        ctx.hw_exec = unsafe { HwExecManager::alloc_uninit() };
+        assert!(!ctx.hw_exec.is_null());
+        let device = ctx.wddm_state.create_device(0).unwrap();
+        let mut c = context(ctx);
+        c.handle = ctx.wddm_state.create_context(device, 0, 1).unwrap();
+        let ch = unsafe { &mut (*ctx.hw_exec).channels[0] };
+        ch.in_use = true;
+        ch.ready = true;
+        ch.context_handle = c.handle;
+        let mut arg: DxgkArgSubmitCommand = unsafe { core::mem::zeroed() };
+        arg.h_context = from_mut(&mut c).cast();
+        arg.dma_buffer_virtual_address = 0x400000;
+        arg.dma_buffer_size = 84;
+        arg.dma_buffer_submission_end_offset = 84;
+        arg.submission_fence_id = 1;
+        assert_eq!(
+            unsafe { dxgk_ddi_submit_command(from_mut(ctx).cast(), &arg) },
+            0
+        );
+        assert_eq!(ctx.d3d_q_tail.load(Ordering::Acquire), 1);
+        ctx.wddm_state.fail_context(c.handle);
+        unsafe { service_deferred_submissions(ctx) };
+        assert_eq!(ctx.d3d_q_head.load(Ordering::Acquire), 1);
+        assert_eq!(trace.packets, [[9, 1, 0, 0, 0, 0]]);
+        assert_eq!(ctx.tracking[0].outstanding(), 0);
+        // Legacy submit must return success even when it takes no work.
+        let sequences = ctx.gp_sequences;
+        arg.submission_fence_id = 2;
+        assert_eq!(
+            unsafe { dxgk_ddi_submit_command(from_mut(ctx).cast(), &arg) },
+            0
+        );
+        assert_eq!(ctx.gp_sequences, sequences);
+        assert_eq!(ctx.d3d_q_tail.load(Ordering::Acquire), 1);
+        assert_eq!(ctx.wddm_state.commands_submitted, 1);
+        assert_eq!(trace.packets.len(), 1);
+        unsafe { ExFreePoolWithTag(ctx.hw_exec.cast(), NVWIN_POOL_TAG) };
+        ctx.hw_exec = null_mut();
+    });
+}
+
+#[test]
+fn failed_submitter_faults_queued_redirect_without_marking_its_target() {
+    with_adapter(|ctx| {
+        let mut trace = InterruptTrace::default();
+        set_trace(ctx, &mut trace);
+        ctx.hw_exec = unsafe { HwExecManager::alloc_uninit() };
+        assert!(!ctx.hw_exec.is_null());
+        let device = ctx.wddm_state.create_device(0).unwrap();
+        let mut c = context(ctx);
+        c.handle = ctx.wddm_state.create_context(device, 0, 1).unwrap();
+        let target = ctx.wddm_state.create_context(device, 0, 1).unwrap();
+        let gp = GpContext {
+            name: 7,
+            ..Default::default()
+        };
+        assert!(ctx.wddm_state.bind_gp(target, gp));
+        let mut private = [0u8; 0x168];
+        private[..4].copy_from_slice(&nv_win_abi::wddm::NVL_ESC_SIGNATURE.to_le_bytes());
+        private[0xc] = 0x28;
+        private[0x18] = 1;
+        private[0x20..0x28].copy_from_slice(&0x400000u64.to_le_bytes());
+        private[0x28] = 0x20;
+        private[0x164..].copy_from_slice(&gp.name.to_le_bytes());
+        let mut arg: DxgkArgSubmitCommandVirtual = unsafe { core::mem::zeroed() };
+        arg.h_context = from_mut(&mut c).cast();
+        arg.dma_buffer_private_data = private.as_mut_ptr().cast();
+        arg.dma_buffer_private_data_size = private.len() as u32;
+        arg.submission_fence_id = 1;
+        let submit = |ctx: &mut WddmAdapterContext| unsafe {
+            dxgk_ddi_submit_command_virtual(from_mut(ctx).cast(), &arg)
+        };
+        assert_eq!(submit(ctx), 0);
+        assert_eq!(ctx.d3d_q[0].ch, target);
+        ctx.wddm_state.fail_context(c.handle);
+        assert_eq!(submit(ctx), NtStatus::INVALID_PARAMETER.raw());
+        unsafe { service_deferred_submissions(ctx) };
+        assert_eq!(trace.packets, [[9, 1, 0, 0, 0, 0]]);
+        assert!(!ctx.wddm_state.context_failed(target));
+        unsafe { ExFreePoolWithTag(ctx.hw_exec.cast(), NVWIN_POOL_TAG) };
+        ctx.hw_exec = null_mut();
+    });
+}
+
+#[test]
 fn rejection_legacy_nonempty_work_cannot_self_complete() {
     with_adapter(|ctx| {
         let mut trace = InterruptTrace::default();

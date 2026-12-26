@@ -14,12 +14,17 @@ pub enum NvlinkVersion {
     None = 0,
     V1_0 = 1,
     V2_0 = 2,
-    V2_2 = 3,
-    V3_0 = 4,
-    V3_1 = 5,
-    V4_0 = 6,
-    V5_0 = 7,
+    // `NV2080_CTRL_NVLINK_CAPS_NVLINK_VERSION_*`: 3 is not a version code (#233).
+    V2_2 = 4,
+    V3_0 = 5,
+    V3_1 = 6,
+    V4_0 = 7,
+    V5_0 = 8,
 }
+
+/// `NV2080_CTRL_NVLINK_CAPS_SLI_BRIDGE_SENSABLE` (byte 0 of `capsTbl`): a property of the
+/// board's links, not of the protocol version.
+const CAPS_SLI_BRIDGE_SENSABLE: u32 = 0x80;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct NvlinkProfile {
@@ -37,8 +42,12 @@ impl NvlinkProfile {
         };
         let mut hi: u32 = match version {
             NvlinkVersion::None => 0,
-            NvlinkVersion::V1_0 | NvlinkVersion::V2_0 | NvlinkVersion::V2_2 => 0x01,
-            NvlinkVersion::V3_0 | NvlinkVersion::V3_1 | NvlinkVersion::V4_0 => 0x05,
+            NvlinkVersion::V1_0 | NvlinkVersion::V2_0 => 0x01,
+            // L0 and L2.
+            NvlinkVersion::V2_2
+            | NvlinkVersion::V3_0
+            | NvlinkVersion::V3_1
+            | NvlinkVersion::V4_0 => 0x05,
             NvlinkVersion::V5_0 => 0x03,
         };
         if enabled {
@@ -65,10 +74,13 @@ impl NvlinkProfile {
                 max_links: 6,
                 caps_tbl: Self::caps_tbl_for_version(NvlinkVersion::V2_0, true),
             },
+            // TU102 stock capsTbl is 0x159f (measured with the Linux driver's stock
+            // capture): its links can sense an SLI bridge.
             ArchFamily::Turing => Self {
                 version: NvlinkVersion::V2_2,
                 max_links: 2,
-                caps_tbl: Self::caps_tbl_for_version(NvlinkVersion::V2_2, true),
+                caps_tbl: Self::caps_tbl_for_version(NvlinkVersion::V2_2, true)
+                    | CAPS_SLI_BRIDGE_SENSABLE,
             },
             ArchFamily::Ampere => Self {
                 version: NvlinkVersion::V3_0,
@@ -117,4 +129,31 @@ pub fn encode_caps(
         out[0x28..0x30].copy_from_slice(&enabled_mask.to_le_bytes());
     }
     NvStatus::OK
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn version_codes_and_caps_match_stock() {
+        assert_eq!(NvlinkVersion::V2_0 as u8, 2);
+        assert_eq!(NvlinkVersion::V2_2 as u8, 4);
+        assert_eq!(NvlinkVersion::V3_0 as u8, 5);
+        assert_eq!(NvlinkVersion::V3_1 as u8, 6);
+        assert_eq!(NvlinkVersion::V4_0 as u8, 7);
+        assert_eq!(NvlinkVersion::V5_0 as u8, 8);
+        // V100-SXM2 stock capsTbl.
+        assert_eq!(
+            NvlinkProfile::for_family(ArchFamily::Volta).caps_tbl,
+            0x111f
+        );
+        // TU102 stock capsTbl: L0 and L2, SLI bridge sensable.
+        let turing = NvlinkProfile::for_family(ArchFamily::Turing);
+        assert_eq!(turing.caps_tbl, 0x159f);
+        let mut out = [0xa5u8; CAPS_PARAMS_BYTES];
+        assert_eq!(encode_caps(turing, 3, 3, &mut out), NvStatus::OK);
+        assert_eq!(&out[..8], &[0x9f, 0x15, 0, 0, 4, 4, 4, 4]);
+        assert_eq!(NvlinkProfile::for_family(ArchFamily::Ada).caps_tbl, 0);
+    }
 }
