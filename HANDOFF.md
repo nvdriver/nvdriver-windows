@@ -4,6 +4,10 @@ Running engineering log for `nvdriver-windows` (latest status at the top). Updat
 
 ---
 
+## 2026-12-25 · 277 · Silent requests to a hung channel do not count towards a fatal GSP-RM (trial build 20.0.16.2623, pre-flight)
+
+- Merge with main after #291 (the three-unanswered rule of #281): a request of a forced release, or the immediate stop of a hung holder, that gets no reply is recorded as `GspTmo` with d = 1 and is NOT counted towards the session's fatal state (`SessionHealth::expect_silence`). Basis: measured on 2607/2610, GSP-RM answers such a request 1.2 to 1.7 s after the send, after its own recovery of the channel, and every later request was answered. Without this, two silent stops of one hang plus one retry would mark GSP-RM fatal and refuse every later send. The orderly (non-forced) stop that first meets the hang still counts as one. Not yet run on the card with #281's rule present.
+
 ## 2026-12-25 · 277 · Quarantined channels are tried again from the completion thread (trial build 20.0.16.2607, pre-flight)
 
 Issue #277, PR #286, after the hardware run of `a5de758` (job hx, build 2607 / 2610). `main` `5daa788` (#288) merged. Offline only; nothing here ran in the VM or on the card.

@@ -451,6 +451,11 @@ pub const UNANSWERED_LIMIT: u8 = 3;
 pub struct SessionHealth {
     unanswered: u8,
     fatal: bool,
+    /// The request being waited on goes to a channel known hung. GSP-RM
+    /// answers such a request only after its own recovery of the channel
+    /// (measured 1.2 to 1.7 s after the send on GB202, with every later
+    /// request answered), so its silence says nothing about GSP-RM.
+    silence_expected: bool,
 }
 
 impl SessionHealth {
@@ -458,7 +463,18 @@ impl SessionHealth {
         Self {
             unanswered: 0,
             fatal: false,
+            silence_expected: false,
         }
+    }
+
+    /// Set around a request to a channel known hung, cleared after it. A
+    /// wait that expires meanwhile is not counted towards the fatal state.
+    pub fn expect_silence(&mut self, expected: bool) {
+        self.silence_expected = expected;
+    }
+
+    pub const fn silence_expected(&self) -> bool {
+        self.silence_expected
     }
 
     pub const fn fatal(&self) -> bool {
@@ -480,6 +496,9 @@ impl SessionHealth {
 
     /// A wait ran to its deadline. True when this one made the state fatal.
     pub fn timed_out(&mut self) -> bool {
+        if self.silence_expected {
+            return false;
+        }
         self.unanswered = self.unanswered.saturating_add(1);
         if self.unanswered >= UNANSWERED_LIMIT && !self.fatal {
             self.fatal = true;
@@ -1658,6 +1677,25 @@ mod tests {
             [0x101c, 0x1021, 0x1022, 0x1023, 0x1029, 0x102a]
         );
         assert_eq!(func::ECC_NOTIFIER_WRITE_ACK, 0xca);
+    }
+
+    #[test]
+    fn silence_from_a_hung_channel_is_not_counted() {
+        let mut h = SessionHealth::new();
+        assert!(!h.timed_out());
+        h.expect_silence(true);
+        for _ in 0..5 {
+            assert!(!h.timed_out());
+        }
+        assert_eq!(h.unanswered(), 1);
+        assert!(!h.fatal());
+        h.expect_silence(false);
+        assert!(!h.timed_out());
+        assert!(h.timed_out());
+        assert!(h.fatal());
+        // A fatal state is not undone by expecting silence.
+        h.expect_silence(true);
+        assert!(h.gate().is_err());
     }
 
     #[test]

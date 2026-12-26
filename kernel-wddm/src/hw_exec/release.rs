@@ -81,6 +81,11 @@ struct Session<'a> {
     deadline_us: u64,
     /// The bound ended the pass; nothing went unanswered.
     expired: bool,
+    /// The requests go to a channel known hung (a forced release, or the
+    /// immediate stop of a hung holder). The firmware answers them only
+    /// after its own recovery of the channel, so a missing reply is not
+    /// counted towards the session's fatal state.
+    hung: bool,
 }
 
 impl Session<'_> {
@@ -110,9 +115,11 @@ impl Session<'_> {
         if self.out_of_time(target) {
             return false;
         }
+        self.gsp.health.expect_silence(self.hung);
         let reply = self
             .gsp
             .forward_rm_control_obj_live(self.bar, self.client, target, cmd, data);
+        self.gsp.health.expect_silence(false);
         self.note(target, reply)
     }
 
@@ -129,9 +136,11 @@ impl Session<'_> {
         if self.out_of_time(*object) {
             return false;
         }
+        self.gsp.health.expect_silence(self.hung);
         let reply = self
             .gsp
             .forward_rm_free_live(self.bar, self.client, parent, *object);
+        self.gsp.health.expect_silence(false);
         self.note(*object, reply);
         match self.reply {
             Ok(0) => {}
@@ -251,6 +260,7 @@ impl HwChannel {
             unanswered: 0,
             deadline_us: 0,
             expired: false,
+            hung: false,
         };
         if session.free(self.tsg_handle, &mut self.chan_handle)
             && session.free(self.tsg_handle, &mut self.sib_share_handle)
@@ -346,7 +356,9 @@ impl HwChannel {
             unanswered: 0,
             deadline_us: 0,
             expired: false,
+            hung: false,
         };
+        session.hung = immediate;
         let mut stopped = true;
         for i in 0..=super::GR0_SIBLING_COUNT {
             let member = match self.siblings.get(i) {
@@ -430,6 +442,7 @@ impl HwChannel {
             unanswered: self.free_unanswered,
             deadline_us: self.pass_deadline_us,
             expired: false,
+            hung: false,
         };
         let done = self.release_ordinary(&mut session, device, subdevice, mode);
         self.release_silent = session.silent;
@@ -494,6 +507,7 @@ impl HwChannel {
             unanswered: self.free_unanswered,
             deadline_us: self.pass_deadline_us,
             expired: false,
+            hung: false,
         };
         let done = self.release_ordinary(&mut session, device, subdevice, Release::Forced);
         self.free_unanswered = session.unanswered;
@@ -524,6 +538,7 @@ impl HwChannel {
     ) -> bool {
         let client = session.client;
         let forced = mode == Release::Forced;
+        session.hung = forced;
         // A quarantined channel has given its context up (`quarantine`).
         let context = if self.stuck {
             self.stuck_context
