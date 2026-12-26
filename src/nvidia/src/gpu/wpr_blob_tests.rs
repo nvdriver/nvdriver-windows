@@ -1574,6 +1574,108 @@ fn gp100_refuses_swapped_unsigned_and_oversized_clients() {
     );
 }
 
+#[test]
+fn gv100_and_gp104_reject_malformed_loader_ranges_and_zero_dmem() {
+    let valid_loader = || gp100_pmu_layout([0x100, 0, 0x100, 0x100, 0, 0, 0x100, 0x80, 0x80]);
+    let bad_loader = || {
+        // code_offset + code_size exceeds app_size (0x100)
+        gp100_pmu_layout([0x100, 0, 0x100, 0x100, 0, 0, 0x200, 0x80, 0x80])
+    };
+
+    for (fw, records) in [
+        (super::Firmware::Gv100, &GV100_RECORDS),
+        (super::Firmware::Gp104, &GP104_RECORDS),
+    ] {
+        let sec2 = records.sec2.as_ref().unwrap();
+        let make_pack = |pmu_layout: Vec<u8>, sec2_layout: Vec<u8>| {
+            let mut rows = vec![
+                (records.netlist, vec![0u8; 64]),
+                (records.fecs.image, vec![0xfe; 0x200]),
+                (records.fecs.layout, vec![0u8; 24]),
+                (
+                    records.fecs.signature,
+                    synthetic_signature(FALCON_FECS, Some(1)).to_vec(),
+                ),
+                (records.gpccs.image, vec![0xcb; 0x200]),
+                (records.gpccs.layout, vec![0u8; 24]),
+                (
+                    records.gpccs.signature,
+                    synthetic_signature(FALCON_GPCCS, Some(1)).to_vec(),
+                ),
+                (records.pmu.image, vec![0xab; 0x200]),
+                (records.pmu.layout, pmu_layout),
+                (
+                    records.pmu.signature,
+                    synthetic_signature(FALCON_PMU, Some(1)).to_vec(),
+                ),
+                (sec2.image, vec![0xcd; 0x200]),
+                (sec2.layout, sec2_layout),
+                (
+                    sec2.signature,
+                    synthetic_signature(FALCON_SEC2, Some(1)).to_vec(),
+                ),
+            ];
+            if let Some(nvdec) = &records.nvdec {
+                let mut segs = vec![0u8; 40];
+                segs[0..4].copy_from_slice(&0x100u32.to_le_bytes());
+                segs[4..8].copy_from_slice(&0x100u32.to_le_bytes());
+                rows.push((nvdec.image, vec![0x11; 0x200]));
+                rows.push((nvdec.layout, segs));
+                rows.push((
+                    nvdec.signature,
+                    synthetic_signature(FALCON_NVDEC, Some(1)).to_vec(),
+                ));
+            }
+            gp100_pack(&rows)
+        };
+
+        let run = |pack_bytes: &[u8], pmu_hwcfg: u32, sec2_hwcfg: u32| {
+            let pack = Pack::parse(pack_bytes).unwrap();
+            let mut scratch = vec![0u8; scratch_bytes(&pack, records).unwrap()];
+            let mut output = vec![0u8; 0x8000];
+            let mut composed = Composed::EMPTY;
+            let mut workspace = Box::new(Workspace::new());
+            fw.compose_into(
+                &pack,
+                &Inputs {
+                    region_base: 0x3_fff0_0000,
+                    pmu_debug_word: 0,
+                    nvdec_select_word: None,
+                    pmu_hwcfg,
+                    sec2_hwcfg,
+                },
+                &mut workspace,
+                &mut scratch,
+                &mut output,
+                &mut composed,
+            )
+        };
+
+        // Zero DMEM/IMEM hwcfg must be rejected with Error::Layout (never wrapping_sub)
+        let good = make_pack(valid_loader(), valid_loader());
+        assert_eq!(
+            run(&good, 0, TRACED.sec2_hwcfg),
+            Err(Error::Layout(records.pmu.layout))
+        );
+        assert_eq!(
+            run(&good, TRACED.pmu_hwcfg, 0),
+            Err(Error::Layout(sec2.layout))
+        );
+
+        // Out-of-range PMU or SEC2 loader fields must be rejected with Error::Layout
+        let bad_pmu = make_pack(bad_loader(), valid_loader());
+        assert_eq!(
+            run(&bad_pmu, TRACED.pmu_hwcfg, TRACED.sec2_hwcfg),
+            Err(Error::Layout(records.pmu.layout))
+        );
+        let bad_sec2 = make_pack(valid_loader(), bad_loader());
+        assert_eq!(
+            run(&bad_sec2, TRACED.pmu_hwcfg, TRACED.sec2_hwcfg),
+            Err(Error::Layout(sec2.layout))
+        );
+    }
+}
+
 /// The image from the real container. It prints the digest and compares nothing with stock.
 #[test]
 #[ignore = "set NV_RS_GP100_FIRMWARE to gp100.fw from extract_gv100_firmware.py --family gp100"]

@@ -65,6 +65,25 @@ fn loader(
     Loader::parse(output).map_err(Error::Entry)
 }
 
+fn validated_loader(
+    pack: &Pack<'_>,
+    address: u32,
+    image_bytes: u32,
+    hwcfg: u32,
+    argument_bytes: u32,
+    workspace: &mut Workspace,
+    scratch: &mut [u8],
+) -> Result<(Loader, u32), Error> {
+    let r = record(pack, address)?;
+    let bytes = r.header.decoded_size as usize;
+    let output = scratch.get_mut(..bytes).ok_or(Error::Scratch)?;
+    hs::decode(&r, output, bytes, workspace).map_err(|error| match error {
+        hs::Error::Unpack(kind) => Error::Unpack(kind),
+        _ => Error::RecordSize(address),
+    })?;
+    wpr::validated_loader(output, address, image_bytes, hwcfg, argument_bytes)
+}
+
 // GP106 ACR properties: +37f=1,+388=0. Interface003365 sets lazy;
 // PMU052061 clears it. SEC2+513 is clear in the normal configuration.
 const LAZY: Policy = Policy {
@@ -113,10 +132,19 @@ pub fn compose_into(
     composed: &mut Composed,
 ) -> Result<(), Error> {
     let image = record(pack, PMU_IMAGE)?;
+    let (pmu_loader, pmu_arguments) = validated_loader(
+        pack,
+        PMU_LOADER,
+        image.header.decoded_size,
+        inputs.pmu_hwcfg,
+        0x30,
+        workspace,
+        scratch,
+    )?;
     let mut pmu = Client {
         entry: Entry::from_loader(
             signature(pack, PMU_SIGNATURE, 0)?,
-            loader(pack, PMU_LOADER, workspace, scratch)?,
+            pmu_loader,
             image.header.decoded_size,
             Policy {
                 falcon_3a2: false,
@@ -125,7 +153,7 @@ pub fn compose_into(
         ),
         image: Image::Packed(image),
         dma_context: 0,
-        arguments: Some(wpr::dmem_bytes(inputs.pmu_hwcfg).wrapping_sub(0x30)),
+        arguments: Some(pmu_arguments),
         required: true,
     };
     compose_sec2(pack, inputs, workspace, scratch, output, composed, &mut pmu)
@@ -143,16 +171,25 @@ fn compose_sec2<'a>(
     pmu: &mut Client<'a>,
 ) -> Result<(), Error> {
     let image = record(pack, SEC2_IMAGE)?;
+    let (sec2_loader, sec2_arguments) = validated_loader(
+        pack,
+        SEC2_LOADER,
+        image.header.decoded_size,
+        inputs.sec2_hwcfg,
+        0x78,
+        workspace,
+        scratch,
+    )?;
     let mut sec2 = Client {
         entry: Entry::from_loader(
             signature(pack, SEC2_SIGNATURE, 7)?,
-            loader(pack, SEC2_LOADER, workspace, scratch)?,
+            sec2_loader,
             image.header.decoded_size,
             LAZY,
         ),
         image: Image::Packed(image),
         dma_context: 6,
-        arguments: Some(wpr::dmem_bytes(inputs.sec2_hwcfg).wrapping_sub(0x78)),
+        arguments: Some(sec2_arguments),
         required: true,
     };
     wpr::compose_into(
@@ -231,5 +268,116 @@ mod tests {
             }
         }
         assert!(scratch[size..].iter().all(|v| *v == 0xa5));
+    }
+
+    #[test]
+    fn gp106_rejects_malformed_loader_ranges_and_zero_dmem() {
+        let sig = |falcon_id: u32| {
+            let mut s = [0u8; 192];
+            s[..64].fill(0x11);
+            s[64..68].copy_from_slice(&1u32.to_le_bytes());
+            s[68..72].copy_from_slice(&1u32.to_le_bytes());
+            s[72..76].copy_from_slice(&falcon_id.to_le_bytes());
+            s[76..80].copy_from_slice(&1u32.to_le_bytes());
+            s[80..84].copy_from_slice(&1u32.to_le_bytes());
+            s.to_vec()
+        };
+        let loader_bytes = |code_size: u32| {
+            let mut b = vec![0u8; 0x88];
+            b[8..12].copy_from_slice(&4u32.to_le_bytes());
+            for (offset, w) in [0x58, 0x5c, 0x64, 0x68, 0x70, 0x78, 0x7c, 0x80, 0x84]
+                .into_iter()
+                .zip([0x100u32, 0, 0x100, 0x100, 0, 0, code_size, 0x80, 0x80])
+            {
+                b[offset..offset + 4].copy_from_slice(&w.to_le_bytes());
+            }
+            b
+        };
+        let build_pack = |pmu_loader: std::vec::Vec<u8>, sec2_loader: std::vec::Vec<u8>| {
+            let pmu_img = vec![0xaa; 0x200];
+            let sec2_img = vec![0xbb; 0x200];
+            let pmu_sig = sig(0);
+            let sec2_sig = sig(7);
+            let rows = [
+                (PMU_IMAGE, 0, 0, pmu_img.len() as u32, 2, pmu_img.as_slice()),
+                (
+                    PMU_LOADER,
+                    0,
+                    0,
+                    pmu_loader.len() as u32,
+                    2,
+                    pmu_loader.as_slice(),
+                ),
+                (
+                    PMU_SIGNATURE,
+                    0,
+                    0,
+                    pmu_sig.len() as u32,
+                    2,
+                    pmu_sig.as_slice(),
+                ),
+                (
+                    SEC2_IMAGE,
+                    0,
+                    0,
+                    sec2_img.len() as u32,
+                    2,
+                    sec2_img.as_slice(),
+                ),
+                (
+                    SEC2_LOADER,
+                    0,
+                    0,
+                    sec2_loader.len() as u32,
+                    2,
+                    sec2_loader.as_slice(),
+                ),
+                (
+                    SEC2_SIGNATURE,
+                    0,
+                    0,
+                    sec2_sig.len() as u32,
+                    2,
+                    sec2_sig.as_slice(),
+                ),
+            ];
+            crate::gpu::firmware_pack::tests::build(&rows)
+        };
+        let run = |pack_bytes: &[u8], pmu_hwcfg: u32, sec2_hwcfg: u32| {
+            let pack = Pack::parse(pack_bytes).unwrap();
+            let mut workspace = Box::new(Workspace::new());
+            let mut scratch = vec![0u8; scratch_bytes(&pack).unwrap()];
+            let mut output = vec![0u8; 0x4000];
+            let mut composed = Composed::EMPTY;
+            compose_into(
+                &pack,
+                &Inputs {
+                    region_base: 0x40000,
+                    debug_word: 0,
+                    pmu_hwcfg,
+                    sec2_hwcfg,
+                },
+                &mut workspace,
+                &mut scratch,
+                &mut output,
+                &mut composed,
+            )
+        };
+
+        let hwcfg_ok = 0x400e_0100;
+        let good = build_pack(loader_bytes(0x100), loader_bytes(0x100));
+        assert_eq!(run(&good, 0, hwcfg_ok), Err(Error::Layout(PMU_LOADER)));
+        assert_eq!(run(&good, hwcfg_ok, 0), Err(Error::Layout(SEC2_LOADER)));
+
+        let bad_pmu = build_pack(loader_bytes(0x200), loader_bytes(0x100));
+        assert_eq!(
+            run(&bad_pmu, hwcfg_ok, hwcfg_ok),
+            Err(Error::Layout(PMU_LOADER))
+        );
+        let bad_sec2 = build_pack(loader_bytes(0x100), loader_bytes(0x200));
+        assert_eq!(
+            run(&bad_sec2, hwcfg_ok, hwcfg_ok),
+            Err(Error::Layout(SEC2_LOADER))
+        );
     }
 }

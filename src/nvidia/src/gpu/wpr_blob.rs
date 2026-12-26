@@ -910,9 +910,23 @@ fn compose_selected(
     } else {
         None
     };
-    let pmu_loader = Loader::parse(small(pack, records.pmu.layout, scratch, workspace)?)?;
+    let pmu_image = record(pack, records.pmu.image)?;
+    let (pmu_loader, pmu_arguments) = validated_loader(
+        small(pack, records.pmu.layout, scratch, workspace)?,
+        records.pmu.layout,
+        pmu_image.header.decoded_size,
+        build.inputs.pmu_hwcfg,
+        gv100::PMU_ARGUMENT_BYTES,
+    )?;
     let sec2 = records.sec2.as_ref().ok_or(Error::Clients)?;
-    let sec2_loader = Loader::parse(small(pack, sec2.layout, scratch, workspace)?)?;
+    let sec2_image = record(pack, sec2.image)?;
+    let (sec2_loader, sec2_arguments) = validated_loader(
+        small(pack, sec2.layout, scratch, workspace)?,
+        sec2.layout,
+        sec2_image.header.decoded_size,
+        build.inputs.sec2_hwcfg,
+        gv100::SEC2_ARGUMENT_BYTES,
+    )?;
 
     let mut fecs = None;
     let mut gpccs = None;
@@ -927,7 +941,9 @@ fn compose_selected(
         ClientParts {
             nvdec,
             pmu_loader,
+            pmu_arguments,
             sec2_loader,
+            sec2_arguments,
             fecs,
             gpccs,
         },
@@ -942,7 +958,9 @@ fn compose_selected(
 struct ClientParts<'a> {
     nvdec: Option<(&'static FalconRecords, Segments)>,
     pmu_loader: Loader,
+    pmu_arguments: u32,
     sec2_loader: Loader,
+    sec2_arguments: u32,
     fecs: &'a Plan<'a>,
     gpccs: &'a Plan<'a>,
 }
@@ -992,7 +1010,10 @@ fn compose_clients(
     compose_last(
         pack,
         build,
-        (parts.pmu_loader, parts.sec2_loader),
+        (
+            (parts.pmu_loader, parts.pmu_arguments),
+            (parts.sec2_loader, parts.sec2_arguments),
+        ),
         (nvdec.as_mut(), [&mut gpccs, &mut fecs]),
         workspace,
         output,
@@ -1012,7 +1033,7 @@ const LAZY_BOOTSTRAP: Policy = Policy {
 fn compose_last<'a>(
     pack: &Pack<'a>,
     build: &mut Build<'_, impl FnMut(AllocationRequest) -> Result<u64, Error>>,
-    loaders: (Loader, Loader),
+    loaders: ((Loader, u32), (Loader, u32)),
     first: (Option<&mut Client<'a>>, [&mut Client<'a>; 2]),
     workspace: &mut Workspace,
     output: &mut (impl ImageBuffer + ?Sized),
@@ -1026,10 +1047,11 @@ fn compose_last<'a>(
     let pmu_image = record(pack, records.pmu.image)?;
     let sec2_records = records.sec2.as_ref().ok_or(Error::Clients)?;
     let sec2_image = record(pack, sec2_records.image)?;
+    let ((pmu_loader, pmu_arguments), (sec2_loader, sec2_arguments)) = loaders;
     let mut pmu = Client {
         entry: Entry::from_loader(
             signature(pack, records.pmu.signature, FALCON_PMU)?,
-            loaders.0,
+            pmu_loader,
             pmu_image.header.decoded_size,
             Policy {
                 falcon_3a2: false,
@@ -1038,19 +1060,19 @@ fn compose_last<'a>(
         ),
         image: Image::Packed(pmu_image),
         dma_context: 0,
-        arguments: Some(dmem_bytes(inputs.pmu_hwcfg).wrapping_sub(gv100::PMU_ARGUMENT_BYTES)),
+        arguments: Some(pmu_arguments),
         required: true,
     };
     let mut sec2 = Client {
         entry: Entry::from_loader(
             signature(pack, sec2_records.signature, FALCON_SEC2)?,
-            loaders.1,
+            sec2_loader,
             sec2_image.header.decoded_size,
             LAZY_BOOTSTRAP,
         ),
         image: Image::Packed(sec2_image),
         dma_context: gv100::SEC2_DMA_CONTEXT,
-        arguments: Some(dmem_bytes(inputs.sec2_hwcfg).wrapping_sub(gv100::SEC2_ARGUMENT_BYTES)),
+        arguments: Some(sec2_arguments),
         required: true,
     };
     let (nvdec, [gpccs, fecs]) = first;
@@ -1126,15 +1148,25 @@ pub fn check_gp100_stored_records(pack: &Pack<'_>) -> Result<(), Error> {
     Ok(())
 }
 
-/// The PMU layout, refused unless the boot loader and the application lie in the image, code and
-/// data lie in the application, the boot loader ends within the IMEM when it is placed at its
-/// offset in the 256-byte blocks its header states, and the data fits below the argument block at
-/// the end of the DMEM. `hwcfg` is the PMU's `0x108`.
-fn gp100_pmu_loader(layout: &[u8], image_bytes: u32, hwcfg: u32) -> Result<Loader, Error> {
+/// Parses and validates a Falcon loader layout: the boot loader and application must lie inside
+/// `image_bytes`, code and data must lie inside the application, the boot loader must fit in the
+/// Falcon IMEM (`hwcfg` bits `8:0`), and `data_size + argument_bytes` must fit inside the Falcon
+/// DMEM (`hwcfg` bits `17:9`). Returns `(loader, dmem_bytes - argument_bytes)`.
+pub(crate) fn validated_loader(
+    layout: &[u8],
+    layout_descriptor: u32,
+    image_bytes: u32,
+    hwcfg: u32,
+    argument_bytes: u32,
+) -> Result<(Loader, u32), Error> {
     let loader = Loader::parse(layout)?;
     let within = |offset: u32, size: u32, limit: u32| {
         offset.checked_add(size).is_some_and(|end| end <= limit)
     };
+    let dmem = dmem_bytes(hwcfg);
+    let arguments = dmem
+        .checked_sub(argument_bytes)
+        .ok_or(Error::Layout(layout_descriptor))?;
     let fits = loader.bootloader_size != 0
         && loader.bootloader_size <= image_bytes
         && loader
@@ -1145,15 +1177,22 @@ fn gp100_pmu_loader(layout: &[u8], image_bytes: u32, hwcfg: u32) -> Result<Loade
         && within(loader.app_start, loader.app_size, image_bytes)
         && within(loader.code_offset, loader.code_size, loader.app_size)
         && within(loader.data_offset, loader.data_size, loader.app_size)
-        && within(
-            loader.data_size,
-            gv100::PMU_ARGUMENT_BYTES,
-            dmem_bytes(hwcfg),
-        );
+        && within(loader.data_size, argument_bytes, dmem);
     if !fits {
-        return Err(Error::Layout(GP100_RECORDS.pmu.layout));
+        return Err(Error::Layout(layout_descriptor));
     }
-    Ok(loader)
+    Ok((loader, arguments))
+}
+
+fn gp100_pmu_loader(layout: &[u8], image_bytes: u32, hwcfg: u32) -> Result<Loader, Error> {
+    validated_loader(
+        layout,
+        GP100_RECORDS.pmu.layout,
+        image_bytes,
+        hwcfg,
+        gv100::PMU_ARGUMENT_BYTES,
+    )
+    .map(|(loader, _)| loader)
 }
 
 /// The GP100 image with the clients GPCCS, FECS and PMU, from the 580.178.04 records of

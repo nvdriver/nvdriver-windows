@@ -96,8 +96,9 @@ impl LegacyHal {
         Ok(NvStatus::OK)
     }
 
-    /// Multi-architecture HAL binding (Maxwell, Pascal, Volta, Turing, Ampere+) generalizing
-    /// `bind_boot` off hardcoded GV100 slot 35.
+    /// Multi-architecture HAL binding returning the matched factory slot index.
+    /// Restricts selection to `self.index` so the published HAL object address
+    /// at `0x1e68` always matches the selected slot at `0x9e8`.
     pub fn bind_boot_multi_arch<B: Io>(
         &self,
         io: &mut B,
@@ -108,10 +109,17 @@ impl LegacyHal {
         let key = if soc_chip_id == 0 { boot0 } else { soc_chip_id };
         io.store_gpu(0xde0, 32, u64::from(boot0))?;
         io.store_gpu(0xde4, 32, u64::from(boot42))?;
-        let slots = [true; 113];
+        let mut slots = [false; 113];
+        let Some(slot) = slots.get_mut(self.index as usize) else {
+            return Err(NvStatus(0x40));
+        };
+        *slot = true;
         let Some(index) = crate::hardware::chip_dispatch(key, boot42, &slots) else {
             return Err(NvStatus(0x56));
         };
+        if index != self.index as usize {
+            return Err(NvStatus(0x40));
+        }
         io.store_gpu(0x9e8, 32, index as u64)?;
         io.store_gpu(0x1e68, 64, self.base.get())?;
         Ok(index)
@@ -1052,7 +1060,7 @@ pub mod mmu_v2_pascal {
             let page = u64::from(index);
             let word = encode_pte(PteParams {
                 valid: true,
-                aperture: Aperture::VideoMemory,
+                aperture: PteAperture::VideoMemory,
                 volatile: false,
                 encrypted: false,
                 privilege: false,
@@ -1063,9 +1071,7 @@ pub mod mmu_v2_pascal {
                 comptagline: 0,
                 kind: 0,
             });
-            // GP100 PTE aperture 0 selects VRAM; its PDE aperture is 1.
-            // See Nouveau's gp100_vmm_valid and gf100_vmm_aper.
-            Some((4 * Self::PAGE + 8 * page, word & !(3 << 1)))
+            Some((4 * Self::PAGE + 8 * page, word))
         }
     }
 
@@ -1245,10 +1251,32 @@ pub mod mmu_v2_pascal {
         }
     }
 
+    /// Pascal GMMU Ver2 PTE aperture encoding (`NV_MMU_VER2_PTE_APERTURE_*`, bits `2:1`).
+    /// Distinct from PDE [`Aperture`], where `0` is `Invalid` and `1` is `VideoMemory`.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    #[repr(u8)]
+    pub enum PteAperture {
+        VideoMemory = 0,
+        Peer = 1,
+        SysMemCoh = 2,
+        SysMemNcoh = 3,
+    }
+
+    impl PteAperture {
+        pub const fn from_bits(v: u8) -> Self {
+            match v & 3 {
+                0 => Self::VideoMemory,
+                1 => Self::Peer,
+                2 => Self::SysMemCoh,
+                _ => Self::SysMemNcoh,
+            }
+        }
+    }
+
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub struct PteParams {
         pub valid: bool,
-        pub aperture: Aperture,
+        pub aperture: PteAperture,
         pub volatile: bool,
         pub encrypted: bool,
         pub privilege: bool,
@@ -1261,10 +1289,10 @@ pub mod mmu_v2_pascal {
     }
 
     /// Exact `_nv040781rm` (`gmmuFmtInitPte_GP10X`) 8-byte PTE encoder.
-    /// - `VALID`: bit 0, `APERTURE`: bits `2:1`, `VOL`: bit 3, `ENCRYPTED`: bit 4
+    /// - `VALID`: bit 0, `APERTURE`: bits `2:1` (`0=VID, 1=PEER, 2=SYS_COH, 3=SYS_NCOH`), `VOL`: bit 3, `ENCRYPTED`: bit 4
     /// - `PRIVILEGE`: bit 5, `READ_ONLY`: bit 6, `ATOMIC_DISABLE`: bit 7
-    /// - `ADDR_SYS`: bits `53:8` (shift 12); `ADDR_VID`: bits `32:8` (shift 12), `PEER`: bits `35:33`
-    /// - `COMPTAGLINE`: bits `53:36` (18 bits, when VID/PEER), `KIND`: bits `63:56`
+    /// - `ADDR_SYS`: bits `53:8` (shift 12); `ADDR_VID`: bits `32:8` (shift 12), `PEER`: bits `35:33` (when `Peer`)
+    /// - `COMPTAGLINE`: bits `53:36` (18 bits, when `VideoMemory`/`Peer`), `KIND`: bits `63:56`
     pub const fn encode_pte(p: PteParams) -> u64 {
         let mut raw: u64 = 0;
         raw |= p.valid as u64;
@@ -1275,12 +1303,16 @@ pub mod mmu_v2_pascal {
         raw |= (p.read_only as u64) << 6;
         raw |= (p.atomic_disable as u64) << 7;
         match p.aperture {
-            Aperture::VideoMemory => {
+            PteAperture::VideoMemory => {
+                raw |= ((p.phys_addr >> 12) & 0x01ff_ffff) << 8;
+                raw |= ((p.comptagline as u64) & 0x3_ffff) << 36;
+            }
+            PteAperture::Peer => {
                 raw |= ((p.phys_addr >> 12) & 0x01ff_ffff) << 8;
                 raw |= ((p.peer_id as u64) & 0x7) << 33;
                 raw |= ((p.comptagline as u64) & 0x3_ffff) << 36;
             }
-            _ => {
+            PteAperture::SysMemCoh | PteAperture::SysMemNcoh => {
                 raw |= ((p.phys_addr >> 12) & 0x3fff_ffff_ffff) << 8;
             }
         }
@@ -1289,14 +1321,21 @@ pub mod mmu_v2_pascal {
     }
 
     pub const fn decode_pte(raw: u64) -> PteParams {
-        let aperture = Aperture::from_bits(((raw >> 1) & 0x3) as u8);
+        let aperture = PteAperture::from_bits(((raw >> 1) & 0x3) as u8);
         let (phys_addr, peer_id, comptagline) = match aperture {
-            Aperture::VideoMemory => (
+            PteAperture::VideoMemory => (
+                ((raw >> 8) & 0x01ff_ffff) << 12,
+                0,
+                ((raw >> 36) & 0x3_ffff) as u32,
+            ),
+            PteAperture::Peer => (
                 ((raw >> 8) & 0x01ff_ffff) << 12,
                 ((raw >> 33) & 0x7) as u8,
                 ((raw >> 36) & 0x3_ffff) as u32,
             ),
-            _ => ((((raw >> 8) & 0x3fff_ffff_ffff) << 12), 0, 0),
+            PteAperture::SysMemCoh | PteAperture::SysMemNcoh => {
+                (((raw >> 8) & 0x3fff_ffff_ffff) << 12, 0, 0)
+            }
         };
         PteParams {
             valid: (raw & 1) != 0,
@@ -1631,42 +1670,62 @@ pub mod pre_gsp_boot {
     }
 
     /// Parses up to 64 `NV_PTOP_DEVICE_INFO` entries (`0x22700 + i*4`, `_nv028142rm`) to
-    /// extract real GR and CE runlist IDs on Maxwell/Pascal.
+    /// extract real GR and CE runlist IDs on Maxwell/Pascal using the hardware chain format:
+    /// - tag `0`: empty slot (skip when between chains)
+    /// - tag `2` (`ENTRY_ENUM`): runlist valid when bit `4` (`0x10`) is set, ID in bits `[24:21]`
+    /// - tag `3` (`ENTRY_ENGINE_TYPE`): engine type in bits `[30:2]` (`0` = GR, `1..=3` = CE0..2, `0x13` = LCE)
+    /// - bit `31`: chain continuation (`0` terminates the current descriptor chain)
     pub fn parse_ptop_device_info(
         mut read32: impl FnMut(u32) -> Option<u32>,
     ) -> PtopRunlistDiscovery {
         let mut gr_runlist = 0u32;
         let mut ce_runlist = 1u32;
         let mut entries_scanned = 0u32;
-        let mut current_engine_type: Option<u32> = None;
+        let mut chain_engine_type: Option<u32> = None;
+        let mut chain_runlist: Option<u32> = None;
+        let mut seen_ce = false;
         let mut i = 0u32;
         while i < 64 {
             let Some(word) = read32(0x0002_2700 + i * 4) else {
                 break;
             };
-            if word == 0 || word == 0xffff_ffff || (word >> 20) == 0xbad {
+            if crate::gpu::bar0_poll::is_pri_fault_word(word) {
+                break;
+            }
+            if word == 0 {
+                if chain_engine_type.is_none() && chain_runlist.is_none() {
+                    i += 1;
+                    continue;
+                }
                 break;
             }
             entries_scanned += 1;
-            let entry_type = word & 0x3;
-            match entry_type {
-                // ENTRY_ENGINE_TYPE (3): engine enum in bits [30:26]
-                3 => {
-                    current_engine_type = Some((word >> 26) & 0x1f);
-                }
-                // ENTRY_DATA (1): runlist_id valid when bit 28 set, runlist in bits [13:9]
-                1 if (word & (1 << 28)) != 0 => {
-                    let rl = (word >> 9) & 0x1f;
-                    match current_engine_type {
-                        Some(0) => gr_runlist = rl,     // GR
-                        Some(1..=3) => ce_runlist = rl, // CE0..CE2
-                        _ => {}
+            match word & 0x3 {
+                // ENTRY_ENUM (2): runlist_id valid when bit 4 (0x10) set, ID in bits [24:21]
+                2 => {
+                    if (word & 0x10) != 0 {
+                        chain_runlist = Some((word >> 21) & 0xf);
                     }
+                }
+                // ENTRY_ENGINE_TYPE (3): engine enum in bits [30:2]
+                3 => {
+                    chain_engine_type = Some((word & 0x7fff_fffc) >> 2);
                 }
                 _ => {}
             }
             if (word & (1 << 31)) == 0 {
-                current_engine_type = None;
+                if let (Some(engine_type), Some(rl)) = (chain_engine_type, chain_runlist) {
+                    match engine_type {
+                        0 => gr_runlist = rl, // GR
+                        1..=3 | 0x13 if !seen_ce => {
+                            ce_runlist = rl;
+                            seen_ce = true;
+                        }
+                        _ => {}
+                    }
+                }
+                chain_engine_type = None;
+                chain_runlist = None;
             }
             i += 1;
         }
@@ -3459,7 +3518,7 @@ mod tests {
 
         let pte = mmu_v2_pascal::PteParams {
             valid: true,
-            aperture: mmu_v2_pascal::Aperture::VideoMemory,
+            aperture: mmu_v2_pascal::PteAperture::Peer,
             volatile: true,
             encrypted: false,
             privilege: true,
@@ -3473,6 +3532,77 @@ mod tests {
         let raw_pte = mmu_v2_pascal::encode_pte(pte);
         assert_eq!(raw_pte, ORIGINAL_MMU_V2_PTE_VECTOR);
         assert_eq!(mmu_v2_pascal::decode_pte(raw_pte), pte);
+
+        // Cross-check Pascal PTE apertures against crate::mmu::encode_pte (Volta/Pascal format 2)
+        for (pte_ap, mmu_ap, peer_id, pa) in [
+            (
+                mmu_v2_pascal::PteAperture::VideoMemory,
+                crate::mmu::Aperture::Video,
+                0u8,
+                0x0000_0000_abcd_e000u64,
+            ),
+            (
+                mmu_v2_pascal::PteAperture::Peer,
+                crate::mmu::Aperture::Peer(2),
+                2u8,
+                0x0000_0000_abcd_e000u64,
+            ),
+            (
+                mmu_v2_pascal::PteAperture::SysMemCoh,
+                crate::mmu::Aperture::SystemCoherent,
+                0u8,
+                0x0000_1234_5678_9000u64,
+            ),
+        ] {
+            let p = mmu_v2_pascal::PteParams {
+                valid: true,
+                aperture: pte_ap,
+                volatile: true,
+                encrypted: false,
+                privilege: false,
+                read_only: false,
+                atomic_disable: true,
+                phys_addr: pa,
+                peer_id,
+                comptagline: 0,
+                kind: 0,
+            };
+            let encoded = mmu_v2_pascal::encode_pte(p);
+            let mmu_encoded = crate::mmu::encode_pte(
+                crate::mmu::Architecture::Volta,
+                crate::mmu::Pte {
+                    address: pa,
+                    aperture: mmu_ap,
+                    protection: crate::mmu::Protection::ReadWrite,
+                    cached: false,
+                    access_counters_disabled: false,
+                },
+                crate::mmu::K4,
+            )
+            .unwrap();
+            assert_eq!(encoded, mmu_encoded, "aperture {pte_ap:?}");
+            assert_eq!(mmu_v2_pascal::decode_pte(encoded), p, "aperture {pte_ap:?}");
+        }
+        // Local video memory uses PTE aperture bits 2:1 == 0 (never 1/Peer)
+        let local_raw = mmu_v2_pascal::encode_pte(mmu_v2_pascal::PteParams {
+            valid: true,
+            aperture: mmu_v2_pascal::PteAperture::VideoMemory,
+            volatile: false,
+            encrypted: false,
+            privilege: false,
+            read_only: false,
+            atomic_disable: true,
+            phys_addr: 0x0000_0000_0040_0000,
+            peer_id: 5, // ignored for local VideoMemory
+            comptagline: 0,
+            kind: 0,
+        });
+        assert_eq!((local_raw >> 1) & 3, 0);
+        assert_eq!(
+            mmu_v2_pascal::decode_pte(local_raw).aperture,
+            mmu_v2_pascal::PteAperture::VideoMemory
+        );
+        assert_eq!(mmu_v2_pascal::decode_pte(local_raw).peer_id, 0);
 
         // Pascal TLB invalidate writes BOTH 0x100cb8 and 0x100cec
         let params = mmu_v2_pascal::TlbInvalidateParams {
@@ -5947,5 +6077,72 @@ mod tests {
             assert_eq!(got, if runs { outcome } else { Ok(()) });
             assert_eq!(seen, reported);
         }
+    }
+
+    #[test]
+    fn parse_ptop_device_info_decodes_hardware_chains() {
+        // Tag-2 runlist valid (0x10) with runlist 5 at bits [24:21] chained to tag-3 CE0 (engine 1 at bits [30:2])
+        let words = [0x80a0_0012u32, 0x0000_0007, 0];
+        let disc = pre_gsp_boot::parse_ptop_device_info(|reg| {
+            let idx = ((reg - mmu_v1::NV_PTOP_DEVICE_INFO_BASE) / 4) as usize;
+            words.get(idx).copied()
+        });
+        assert_eq!(disc.ce_runlist, 5);
+        assert_eq!(disc.entries_scanned, 2);
+
+        // GR on runlist 2 (tag-2 valid + rl=2, chained to tag-3 engine=0) and LCE (0x13) on runlist 6,
+        // separated by an empty zero slot.
+        let gr_and_lce = [
+            0x8000_0000 | (2 << 21) | 0x10 | 2,
+            0x0000_0003,
+            0,
+            0x8000_0000 | (6 << 21) | 0x10 | 2,
+            (0x13 << 2) | 3,
+            0xffff_ffff,
+        ];
+        let disc2 = pre_gsp_boot::parse_ptop_device_info(|reg| {
+            let idx = ((reg - mmu_v1::NV_PTOP_DEVICE_INFO_BASE) / 4) as usize;
+            gr_and_lce.get(idx).copied()
+        });
+        assert_eq!(disc2.gr_runlist, 2);
+        assert_eq!(disc2.ce_runlist, 6);
+        assert_eq!(disc2.entries_scanned, 4);
+    }
+
+    #[test]
+    fn bind_boot_multi_arch_enforces_registered_slot() {
+        struct RecIo(Vec<(u16, u8, u64)>);
+        impl Io for RecIo {
+            fn store_gpu(&mut self, offset: u16, width: u8, value: u64) -> Result<(), NvStatus> {
+                self.0.push((offset, width, value));
+                Ok(())
+            }
+        }
+        let base = NonZeroU64::new(0x1000).unwrap();
+        let gv100 = LegacyHal::gv100(base).unwrap();
+        let mut io = RecIo(Vec::new());
+        // GP106 boot42 (slot 0x20) must NOT bind onto a GV100 HAL object (slot 0x23)
+        assert_eq!(
+            gv100.bind_boot_multi_arch(&mut io, 0, 0x1360_0000, 0),
+            Err(NvStatus(0x56))
+        );
+        assert_eq!(io.0, [(0xde0, 32, 0), (0xde4, 32, 0x1360_0000)]);
+
+        // Matching GP106 HAL object (slot 0x20) succeeds and publishes slot 0x20 + base
+        let gp106 = LegacyHal::selected(base, 0x20).unwrap();
+        let mut io2 = RecIo(Vec::new());
+        assert_eq!(
+            gp106.bind_boot_multi_arch(&mut io2, 0, 0x1360_0000, 0),
+            Ok(0x20)
+        );
+        assert_eq!(
+            io2.0,
+            [
+                (0xde0, 32, 0),
+                (0xde4, 32, 0x1360_0000),
+                (0x9e8, 32, 0x20),
+                (0x1e68, 64, 0x1000),
+            ]
+        );
     }
 }
