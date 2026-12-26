@@ -22,6 +22,23 @@ pub const GSP_FW_WPR_META_FLAG_BOOST_CLOCKS: u8 = 1 << 0;
 pub const GSP_FW_WPR_META_FLAG_SRIOV_ENABLED: u8 = 1 << 2;
 pub const GSP_FW_WPR_META_FLAG_MULTI_GPU_NVLE: u8 = 1 << 3;
 
+/// Registry key that turns [`boots_with_boost_clocks`] off with the value `0`
+/// (`NV_REG_STR_RM_BOOT_GSPRM_WITH_BOOST_CLOCKS`, `nvrm_registry.h`).
+pub const BOOST_CLOCKS_REGKEY: &[u8] = b"RmBootGspRmWithBoostClocks";
+
+/// `bBootGspRmWithBoostClocks` for a Booter boot (`kgspPopulateWprMeta_TU102`, identical across
+/// R580, R615, and R620; ports `nvdriver/nvdriver` `ee52b180`, issue `#234`):
+/// enabled for Turing, Ampere, and Ada chips unless the registry key is `0` or the board is
+/// `10de:20bb` with subsystem `10de:14a1`. IDs are packed as `device << 16 | vendor`.
+/// FMC boots (Hopper and later) never set the flag.
+pub const fn boots_with_boost_clocks(
+    regkey: Option<u32>,
+    pci_id: u32,
+    pci_subsystem_id: u32,
+) -> bool {
+    !matches!(regkey, Some(0)) && !(pci_id == 0x20bb_10de && pci_subsystem_id == 0x14a1_10de)
+}
+
 pub const DEFAULT_VGA_WORKSPACE_SIZE: u64 = 0x10_0000;
 pub const GH100_VGA_WORKSPACE_SIZE: u64 = 0x2_0000;
 pub const WPR2_META_GUARD_SIZE: u64 = 0x10_0000;
@@ -181,6 +198,27 @@ impl GspFwWprMeta {
         self.magic == GSP_FW_WPR_META_MAGIC
             && self.revision == GSP_FW_WPR_META_REVISION
             && self.verified == GSP_FW_WPR_META_VERIFIED
+    }
+
+    /// Updates `GSP_FW_WPR_META_FLAG_BOOST_CLOCKS` for Booter chips (`Turing`, `Ampere`, `Ada`)
+    /// using [`boots_with_boost_clocks`]; FMC boots (`Hopper`, `Blackwell1`, `Blackwell2`, `Rubin`)
+    /// and pre-GSP architectures always clear the bit (`#234`).
+    pub fn apply_booter_boost_clocks(
+        &mut self,
+        family: ArchFamily,
+        regkey: Option<u32>,
+        pci_id: u32,
+        pci_subsystem_id: u32,
+    ) {
+        let is_booter = matches!(
+            family,
+            ArchFamily::Turing | ArchFamily::Ampere | ArchFamily::Ada
+        );
+        if is_booter && boots_with_boost_clocks(regkey, pci_id, pci_subsystem_id) {
+            self.flags |= GSP_FW_WPR_META_FLAG_BOOST_CLOCKS;
+        } else {
+            self.flags &= !GSP_FW_WPR_META_FLAG_BOOST_CLOCKS;
+        }
     }
 
     pub fn write_le_bytes(&self, out: &mut [u8]) -> Option<usize> {
@@ -576,5 +614,39 @@ mod tests {
         // Bus drop (`u32::MAX`) must not falsely trigger WPR2-up guard
         io.wpr2_hi = u32::MAX;
         assert!(!is_wpr2_up(&io));
+    }
+
+    #[test]
+    fn boost_clocks_policy_matches_booter_and_fmc_rules() {
+        assert_eq!(BOOST_CLOCKS_REGKEY, b"RmBootGspRmWithBoostClocks");
+        assert!(boots_with_boost_clocks(None, 0x1e87_10de, 0x12a4_10de));
+        assert!(boots_with_boost_clocks(Some(1), 0x1e87_10de, 0x12a4_10de));
+        assert!(!boots_with_boost_clocks(Some(0), 0x1e87_10de, 0x12a4_10de));
+        assert!(!boots_with_boost_clocks(None, 0x20bb_10de, 0x14a1_10de));
+        assert!(boots_with_boost_clocks(None, 0x20bb_10de, 0x1450_10de));
+
+        let mut meta = GspFwWprMeta::zeroed();
+        for booter_fam in [ArchFamily::Turing, ArchFamily::Ampere, ArchFamily::Ada] {
+            meta.apply_booter_boost_clocks(booter_fam, None, 0x1e87_10de, 0x12a4_10de);
+            assert_eq!(meta.flags, GSP_FW_WPR_META_FLAG_BOOST_CLOCKS);
+            meta.apply_booter_boost_clocks(booter_fam, Some(0), 0x1e87_10de, 0x12a4_10de);
+            assert_eq!(meta.flags, 0);
+            meta.apply_booter_boost_clocks(booter_fam, Some(1), 0x20bb_10de, 0x14a1_10de);
+            assert_eq!(meta.flags, 0);
+        }
+        // FMC chips (Hopper/Blackwell/Rubin) and pre-GSP chips never set BOOST_CLOCKS.
+        for non_booter_fam in [
+            ArchFamily::Maxwell1,
+            ArchFamily::Pascal,
+            ArchFamily::Volta,
+            ArchFamily::Hopper,
+            ArchFamily::Blackwell1,
+            ArchFamily::Blackwell2,
+            ArchFamily::Rubin,
+        ] {
+            meta.flags = GSP_FW_WPR_META_FLAG_BOOST_CLOCKS | GSP_FW_WPR_META_FLAG_SRIOV_ENABLED;
+            meta.apply_booter_boost_clocks(non_booter_fam, None, 0x2b85_10de, 0x1234_10de);
+            assert_eq!(meta.flags, GSP_FW_WPR_META_FLAG_SRIOV_ENABLED);
+        }
     }
 }
