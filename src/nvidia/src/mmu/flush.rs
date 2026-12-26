@@ -612,6 +612,120 @@ mod tests {
         assert!(!Bar1Invalidate::Ampere.root_entry_readable(0x0000_0001_ffff_ffff));
     }
 
+    #[test]
+    fn vf_tlb_invalidate_issue_covers_all_variants_upper_pdb_and_wait_failure() {
+        // 45-bit PDB (bits above 40 are nonzero: 0x12 in UPPER_PDB, 0xabcd_ef50 in PDB).
+        const PDB_45B: u64 = 0x0000_12ab_cdef_5000;
+        const LO_VID: u32 = 0xabcd_ef50;
+        const LO_SYS: u32 = 0xabcd_ef52; // bit 1 = PDB_APERTURE_SYS_MEM
+        const HI: u32 = 0x0000_0012;
+
+        let cases: &[(VfTlbInvalidate, &[(u32, u32)])] = &[
+            (
+                VfTlbInvalidate::AllPdbs(false),
+                &[(VF_MMU_INVALIDATE, 0x8000_0003)],
+            ),
+            (
+                VfTlbInvalidate::AllPdbs(true),
+                &[(VF_MMU_INVALIDATE, 0x8000_00c3)],
+            ),
+            (
+                VfTlbInvalidate::VideoPdb(PDB_45B, false),
+                &[
+                    (VF_MMU_INVALIDATE_PDB, LO_VID),
+                    (VF_MMU_INVALIDATE_UPPER_PDB, HI),
+                    (VF_MMU_INVALIDATE, 0x8000_0001),
+                ],
+            ),
+            (
+                VfTlbInvalidate::VideoPdb(PDB_45B, true),
+                &[
+                    (VF_MMU_INVALIDATE_PDB, LO_VID),
+                    (VF_MMU_INVALIDATE_UPPER_PDB, HI),
+                    (VF_MMU_INVALIDATE, 0x8000_00c1),
+                ],
+            ),
+            (
+                VfTlbInvalidate::SysmemPdb(PDB_45B, false),
+                &[
+                    (VF_MMU_INVALIDATE_PDB, LO_SYS),
+                    (VF_MMU_INVALIDATE_UPPER_PDB, HI),
+                    (VF_MMU_INVALIDATE, 0x8000_0001),
+                ],
+            ),
+            (
+                VfTlbInvalidate::SysmemPdb(PDB_45B, true),
+                &[
+                    (VF_MMU_INVALIDATE_PDB, LO_SYS),
+                    (VF_MMU_INVALIDATE_UPPER_PDB, HI),
+                    (VF_MMU_INVALIDATE, 0x8000_00c1),
+                ],
+            ),
+            (
+                VfTlbInvalidate::TuringBar1(PDB_45B),
+                &[
+                    (VF_MMU_INVALIDATE_PDB, LO_VID),
+                    (VF_MMU_INVALIDATE_UPPER_PDB, HI),
+                    (VF_MMU_INVALIDATE, TURING_BAR1_INVALIDATE_ENTRIES),
+                ],
+            ),
+            (
+                VfTlbInvalidate::AmpereBar1(PDB_45B),
+                &[
+                    (VF_MMU_INVALIDATE_PDB, LO_VID),
+                    (VF_MMU_INVALIDATE_UPPER_PDB, HI),
+                    (VF_MMU_INVALIDATE, 0x8001_0005),
+                ],
+            ),
+        ];
+
+        for &(variant, expected_writes) in cases {
+            let waits = Cell::new(0u32);
+            let mut writes = Vec::new();
+            let res: Result<(), NvStatus> = variant.issue(
+                || {
+                    waits.set(waits.get() + 1);
+                    Ok(())
+                },
+                |reg, val| writes.push((reg, val)),
+            );
+            assert_eq!(res, Ok(()), "{variant:?}");
+            assert_eq!(waits.get(), 2, "{variant:?}");
+            assert_eq!(writes.as_slice(), expected_writes, "{variant:?}");
+        }
+
+        // A failed initial wait must prevent every register write.
+        let mut writes = Vec::new();
+        assert_eq!(
+            VfTlbInvalidate::AmpereBar1(PDB_45B).issue(
+                || Err(NvStatus::TIMEOUT),
+                |reg, val| writes.push((reg, val)),
+            ),
+            Err(NvStatus::TIMEOUT)
+        );
+        assert!(writes.is_empty());
+
+        // A failed post-trigger wait returns the error after issuing all writes.
+        let waits = Cell::new(0u32);
+        let mut writes = Vec::new();
+        assert_eq!(
+            VfTlbInvalidate::AmpereBar1(PDB_45B).issue(
+                || {
+                    let n = waits.get();
+                    waits.set(n + 1);
+                    if n == 0 {
+                        Ok(())
+                    } else {
+                        Err(NvStatus::TIMEOUT)
+                    }
+                },
+                |reg, val| writes.push((reg, val)),
+            ),
+            Err(NvStatus::TIMEOUT)
+        );
+        assert_eq!(writes.len(), 3);
+    }
+
     struct MockBar1Root {
         root_val: Cell<u64>,
         inst_block: u64,
