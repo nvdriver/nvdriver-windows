@@ -111,12 +111,35 @@ pub mod cmd {
     pub const NV2080_CTRL_CMD_NVLINK_GET_NVLINK_STATUS: u32 = 0x2080_3002;
     pub const NV2080_CTRL_CMD_ECC_GET_AGGREGATE_ERROR_COUNTS: u32 = 0x2080_3403;
 
+    // NV2080_CTRL_CE_*
+    pub const NV2080_CTRL_CMD_CE_GET_CAPS_V2: u32 = 0x2080_2a03;
+    pub const NV2080_CTRL_CMD_CE_GET_PHYSICAL_CAPS: u32 = 0x2080_2a07;
+
     // NV2080_CTRL_GSP_*
     pub const NV2080_CTRL_CMD_GSP_GET_FEATURES: u32 = 0x2080_3601;
 
     // VASpace & NVENC session controls
     pub const NV90F1_CTRL_CMD_VASPACE_GET_GMMU_FORMAT: u32 = 0x90f1_0101;
     pub const NVA0BC_CTRL_CMD_NVENC_SW_SESSION_UPDATE_INFO: u32 = 0xa0bc_0101;
+}
+
+/// `sizeof(NV2080_CTRL_CE_GET_CAPS_V2_PARAMS)` (`u32 ceEngineType`, `u8 capsTbl[2]`, 2 B pad).
+pub const NV2080_CTRL_CE_GET_CAPS_V2_BYTES: usize = 8;
+
+/// Normalizes an `NV2080_ENGINE_TYPE_COPY*` (`0x09..=0x12`, `0x34..=0x3d`) or
+/// `NV2080_ENGINE_TYPE_COMP_DECOMP_COPY*` (`0x40..=0x53`) engine type to the canonical
+/// `NV2080_ENGINE_TYPE_COPY(idx)` sent to GSP-RM's `NV2080_CTRL_CMD_CE_GET_PHYSICAL_CAPS`
+/// (`0x2080_2a07`, `kernel_ce.c:560`, `cl2080_notification.h:297-409`).
+///
+/// Returns `None` for non-copy engine types (which stock `subdeviceCtrlCmdCeGetCapsV2_IMPL`
+/// rejects with `NV_ERR_NOT_SUPPORTED`).
+pub const fn normalize_ce_engine_type(engine_type: u32) -> Option<u32> {
+    match engine_type {
+        0x09..=0x12 | 0x34..=0x3d => Some(engine_type),
+        0x40..=0x49 => Some(0x09 + (engine_type - 0x40)),
+        0x4a..=0x53 => Some(0x34 + (engine_type - 0x4a)),
+        _ => None,
+    }
 }
 
 /// Unlocked capability bits advertised in `NV0000_CTRL_CMD_SYSTEM_GET_P2P_CAPS*`.
@@ -1331,7 +1354,9 @@ pub(super) fn dispatch_registered(
         cmd::NV2080_CTRL_CMD_BUS_GET_PCI_INFO => handle_bus_pci_info(identity, &specs, params),
         cmd::NV2080_CTRL_CMD_BUS_GET_PCI_BAR_INFO => handle_bus_pci_bar_info(&specs, params),
         cmd::NV2080_CTRL_CMD_BUS_GET_INFO_V2 => handle_bus_info_v2(&specs, params),
-        cmd::NV2080_CTRL_CMD_BUS_GET_C2C_INFO | 0x2080_012f | 0x2080_2a03 => {
+        cmd::NV2080_CTRL_CMD_BUS_GET_C2C_INFO
+        | 0x2080_012f
+        | cmd::NV2080_CTRL_CMD_CE_GET_CAPS_V2 => {
             if params.len() < 4 {
                 return NvStatus::INVALID_ARGUMENT;
             }
@@ -1964,5 +1989,23 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn normalize_ce_engine_type_covers_copy_and_comp_decomp_ranges() {
+        assert_eq!(normalize_ce_engine_type(0x09), Some(0x09));
+        assert_eq!(normalize_ce_engine_type(0x12), Some(0x12));
+        assert_eq!(normalize_ce_engine_type(0x34), Some(0x34));
+        assert_eq!(normalize_ce_engine_type(0x3d), Some(0x3d));
+        assert_eq!(normalize_ce_engine_type(0x40), Some(0x09));
+        assert_eq!(normalize_ce_engine_type(0x49), Some(0x12));
+        assert_eq!(normalize_ce_engine_type(0x4a), Some(0x34));
+        assert_eq!(normalize_ce_engine_type(0x53), Some(0x3d));
+        assert_eq!(normalize_ce_engine_type(0x00), None);
+        assert_eq!(normalize_ce_engine_type(0x01), None);
+        assert_eq!(normalize_ce_engine_type(0x13), None);
+        assert_eq!(normalize_ce_engine_type(0x33), None);
+        assert_eq!(normalize_ce_engine_type(0x3e), None);
+        assert_eq!(normalize_ce_engine_type(0x54), None);
     }
 }

@@ -2509,6 +2509,9 @@ impl GspRuntimeSession {
         if cmd == nv_win_core::rmapi::kernel_graphics::CMD_GET_SM_ISSUE_THROTTLE_CTRL {
             return self.query_sm_issue_throttle_ctrl(bar0, params);
         }
+        if cmd == nv_win_core::rmapi::controls::cmd::NV2080_CTRL_CMD_CE_GET_CAPS_V2 {
+            return self.query_ce_caps_v2(bar0, params);
+        }
         let target_obj = match cmd >> 16 {
             0x0080 => self.static_info.internal_device,
             0x2080 => self.internal_subdevice,
@@ -2521,6 +2524,47 @@ impl GspRuntimeSession {
             cmd,
             params,
         )
+    }
+
+    /// `NV2080_CTRL_CMD_CE_GET_CAPS_V2` (`0x2080_2a03`, 8 B):
+    /// CPU-RM validates the copy-engine type, normalizes `COMP_DECOMP_COPY*` to
+    /// `NV2080_ENGINE_TYPE_COPY*`, and queries GSP-RM's `NV2080_CTRL_CMD_CE_GET_PHYSICAL_CAPS`
+    /// (`0x2080_2a07`) with the same 8-byte layout (`kernel_ce.c:557-579`, `#280`).
+    #[inline(never)]
+    fn query_ce_caps_v2(
+        &mut self,
+        bar0: &mut MappedBar0,
+        params: &mut [u8],
+    ) -> Result<NvStatus, NvStatus> {
+        use nv_win_core::rmapi::controls::{
+            cmd, normalize_ce_engine_type, NV2080_CTRL_CE_GET_CAPS_V2_BYTES,
+        };
+        if !self.ready || self.static_info.internal_client == 0 || self.internal_subdevice == 0 {
+            return Err(NvStatus::NOT_SUPPORTED);
+        }
+        if params.len() != NV2080_CTRL_CE_GET_CAPS_V2_BYTES {
+            return Ok(NvStatus(0x3a));
+        }
+        let ce_engine = u32::from_le_bytes([params[0], params[1], params[2], params[3]]);
+        let Some(phys_engine) = normalize_ce_engine_type(ce_engine) else {
+            return Ok(NvStatus::NOT_SUPPORTED);
+        };
+        params[4] = 0;
+        params[5] = 0;
+        let mut physical_caps = [0u8; NV2080_CTRL_CE_GET_CAPS_V2_BYTES];
+        physical_caps[0..4].copy_from_slice(&phys_engine.to_le_bytes());
+        let st = self.forward_rm_control_obj_live(
+            bar0,
+            self.static_info.internal_client,
+            self.internal_subdevice,
+            cmd::NV2080_CTRL_CMD_CE_GET_PHYSICAL_CAPS,
+            &mut physical_caps,
+        )?;
+        if st == NvStatus::OK {
+            params[4] = physical_caps[4];
+            params[5] = physical_caps[5];
+        }
+        Ok(st)
     }
 
     /// `NV2080_CTRL_CMD_GR_GET_SM_ISSUE_THROTTLE_CTRL` (`0x2080_123d`, 2,044 B):

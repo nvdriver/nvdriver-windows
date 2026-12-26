@@ -5521,3 +5521,126 @@ fn dispatch_escape_enforces_client_handle_scoping_before_gsp() {
         "rejected client/object handles must never reach GSP-RM"
     );
 }
+
+#[test]
+fn ce_get_caps_v2_translates_to_physical_caps_and_preserves_caller_engine() {
+    use nv_win_core::gpu::gsp_rpc::{unpack_message_620, RM_CONTROL_HEADER_BYTES};
+    use nv_win_core::rmapi::controls::{cmd, NV2080_CTRL_CE_GET_CAPS_V2_BYTES};
+
+    let run = |reply_status: u32,
+               reply_caps: [u8; 2],
+               params: &mut [u8]|
+     -> (Result<NvStatus, NvStatus>, u32, Option<(u32, u32)>) {
+        let mut f = Fixture::new();
+        let s = unsafe { &mut *f.session };
+        s.ready = true;
+        s.static_info.internal_client = 0xc1d0_0001;
+        s.internal_subdevice = 0x2080_0001;
+
+        let total = RM_CONTROL_HEADER_BYTES + NV2080_CTRL_CE_GET_CAPS_V2_BYTES;
+        let mut reply = std::vec![0u8; total];
+        for (i, v) in [
+            s.static_info.internal_client,
+            s.internal_subdevice,
+            cmd::NV2080_CTRL_CMD_CE_GET_PHYSICAL_CAPS,
+            reply_status,
+            NV2080_CTRL_CE_GET_CAPS_V2_BYTES as u32,
+            0,
+            0,
+            0,
+            0,
+            0,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            reply[4 * i..4 * i + 4].copy_from_slice(&v.to_le_bytes());
+        }
+        reply[RM_CONTROL_HEADER_BYTES + 4] = reply_caps[0];
+        reply[RM_CONTROL_HEADER_BYTES + 5] = reply_caps[1];
+
+        let mut h = RpcHeader::request(func::GSP_RM_CONTROL, total as u32, 0, 0);
+        h.rpc_result = 0;
+        let mut pages = std::vec![0u8; 4096];
+        let (_, count) =
+            pack_message_620(&mut pages, NVDM_TYPE_RM_RPC, &h, &reply, false, None).unwrap();
+        f.page(0).copy_from_slice(&pages);
+        f.bar.write32(NV_PGSP_QUEUE_TAIL_0, count);
+
+        let res =
+            s.forward_rm_control_live(&mut f.bar, cmd::NV2080_CTRL_CMD_CE_GET_CAPS_V2, params);
+        let sent = if s.rpc_seq > 0 {
+            let off = s.queues.cmdq_entry(0) as usize;
+            let mem = unsafe { s.shm_dma.as_ref().unwrap().as_bytes() };
+            let (_, _, rpc_body) =
+                unpack_message_620(&mem[off..off + MSG_PAGE_BYTES], false).unwrap();
+            let sent_cmd = u32::from_le_bytes(rpc_body[8..12].try_into().unwrap());
+            let sent_engine = u32::from_le_bytes(
+                rpc_body[RM_CONTROL_HEADER_BYTES..RM_CONTROL_HEADER_BYTES + 4]
+                    .try_into()
+                    .unwrap(),
+            );
+            Some((sent_cmd, sent_engine))
+        } else {
+            None
+        };
+        (res, s.rpc_seq, sent)
+    };
+
+    // Wrong length -> INVALID_PARAM_STRUCT (0x3a) with zero RPCs.
+    let mut short = [0xa5u8; 6];
+    assert_eq!(
+        run(0, [0xfe, 0x03], &mut short),
+        (Ok(NvStatus(0x3a)), 0, None)
+    );
+    assert!(short.iter().all(|&b| b == 0xa5));
+
+    // Non-copy engine -> NOT_SUPPORTED (0x56) with zero RPCs.
+    let mut bad_eng = [0u8; 8];
+    bad_eng[0..4].copy_from_slice(&0x01u32.to_le_bytes());
+    assert_eq!(
+        run(0, [0xfe, 0x03], &mut bad_eng),
+        (Ok(NvStatus::NOT_SUPPORTED), 0, None)
+    );
+
+    // COPY0 (0x09) translates to CE_GET_PHYSICAL_CAPS (0x2080_2a07) and copies capsTbl[0..2].
+    let mut copy0 = [0u8; 8];
+    copy0[0..4].copy_from_slice(&0x09u32.to_le_bytes());
+    assert_eq!(
+        run(0, [0xef, 0x03], &mut copy0),
+        (
+            Ok(NvStatus::OK),
+            1,
+            Some((cmd::NV2080_CTRL_CMD_CE_GET_PHYSICAL_CAPS, 0x09))
+        )
+    );
+    assert_eq!(u32::from_le_bytes(copy0[0..4].try_into().unwrap()), 0x09);
+    assert_eq!(&copy0[4..6], &[0xef, 0x03]);
+
+    // COMP_DECOMP_COPY10 (0x4a) normalizes to COPY10 (0x34) for GSP-RM while preserving caller's 0x4a.
+    let mut comp10 = [0xffu8; 8];
+    comp10[0..4].copy_from_slice(&0x4au32.to_le_bytes());
+    assert_eq!(
+        run(0, [0x2c, 0x0b], &mut comp10),
+        (
+            Ok(NvStatus::OK),
+            1,
+            Some((cmd::NV2080_CTRL_CMD_CE_GET_PHYSICAL_CAPS, 0x34))
+        )
+    );
+    assert_eq!(u32::from_le_bytes(comp10[0..4].try_into().unwrap()), 0x4a);
+    assert_eq!(&comp10[4..6], &[0x2c, 0x0b]);
+
+    // Stubbed CE refused by GSP-RM -> propagates NOT_SUPPORTED and leaves capsTbl zeroed.
+    let mut stub = [0xffu8; 8];
+    stub[0..4].copy_from_slice(&0x12u32.to_le_bytes());
+    assert_eq!(
+        run(NvStatus::NOT_SUPPORTED.0, [0xaa, 0xbb], &mut stub),
+        (
+            Ok(NvStatus::NOT_SUPPORTED),
+            1,
+            Some((cmd::NV2080_CTRL_CMD_CE_GET_PHYSICAL_CAPS, 0x12))
+        )
+    );
+    assert_eq!(&stub[4..6], &[0, 0]);
+}
