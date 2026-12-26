@@ -8,6 +8,7 @@ pub mod bar1;
 pub mod deadline;
 pub mod directory;
 pub mod host_aperture;
+pub mod pool;
 pub mod process;
 pub mod progress;
 pub mod root;

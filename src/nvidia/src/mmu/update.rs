@@ -2,6 +2,8 @@
 //! page numbers. Only the destination contains hardware translation words.
 //! References are to the 621.01 Windows build, preferred base 140000000h.
 
+use super::pool::PoolPages;
+
 /// Layout shared with DXGK_PTE in the x64 adapter.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -163,6 +165,23 @@ pub struct Policy {
     pub directory_bias: u64,
     pub large_bias: u64,
 }
+impl Policy {
+    /// 621.47 1418c1dee: adapter +C18C is 5 when bit 0 of +C2D and capability 37h are set and 58h is clear. Then the memory
+    /// of Vulkan's images (usage bit 25) can be compressed like any other. Observed: the stock driver answers 5 at +cca0 of
+    /// the private data on a bare-metal GB203, as in the GB202 capture, and clears such images as fast as compressed ones.
+    pub const CARD: Self = Self {
+        system: false,
+        relax_read_only: false,
+        cap55: true,
+        cap88: false,
+        special_enabled: true,
+        default_alternate: false,
+        expanded: false,
+        leaf_bias: 0,
+        directory_bias: 0,
+        large_bias: 0,
+    };
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Level {
@@ -251,6 +270,18 @@ impl Update {
         policy: Policy,
         allocation: Option<Placement>,
     ) -> Result<Written, Error> {
+        self.write_pages(tables, capacity, policy, allocation, None)
+    }
+
+    /// As [`Self::write`], with the page states of the allocation. Without them no memory pool is compressed.
+    pub fn write_pages(
+        self,
+        tables: &mut impl Tables,
+        capacity: usize,
+        policy: Policy,
+        allocation: Option<Placement>,
+        pages: Option<&PoolPages>,
+    ) -> Result<Written, Error> {
         let mut result = Written {
             progress: self.progress,
             association: None,
@@ -285,17 +316,52 @@ impl Update {
             }
         }
         match self.level {
-            Level::Leaf => self.leaves(tables, policy, allocation),
-            Level::Middle => result.association = self.middle(tables, policy, allocation, pairs)?,
+            Level::Leaf => self.leaves(tables, policy, allocation, pages),
+            Level::Middle => {
+                result.association = self.middle(tables, policy, allocation, pages, pairs)?
+            }
             Level::Upper => self.upper(tables, policy),
         }
         result.progress = self.count;
         Ok(result)
     }
 
+    /// 1419b23b0. The kind of the page or pages of 64 KiB of entry `i`. In a memory pool a compressible kind is only for pages that
+    /// hold a compressed image. Architecture 1B0h has kind 6 for all others.
+    fn pool_kind(
+        self,
+        kind: u8,
+        i: u32,
+        size: u32,
+        policy: Policy,
+        allocation: Option<Placement>,
+        pages: Option<&PoolPages>,
+    ) -> u8 {
+        let Some(a) = allocation.filter(|a| a.special) else {
+            return kind;
+        };
+        if !policy.cap55 || policy.system || !a.eligible(policy, true, size) {
+            return kind;
+        }
+        let at = self
+            .allocation_offset
+            .wrapping_add(u64::from(self.source_index(i)) * u64::from(size));
+        let (first, count) = ((at >> 16) as usize, (size >> 16).max(1) as usize);
+        match pages {
+            Some(p) if p.map(first, count, self.protection) => kind,
+            _ => 6,
+        }
+    }
+
     // 14199ac10. Only the PFN advances. Attributes, zero and invalid
     // classification apply to the entire remaining interval.
-    fn leaves(self, io: &mut impl Tables, policy: Policy, allocation: Option<Placement>) {
+    fn leaves(
+        self,
+        io: &mut impl Tables,
+        policy: Policy,
+        allocation: Option<Placement>,
+        pages: Option<&PoolPages>,
+    ) {
         let first = io.source(false, self.source_index(self.progress));
         if !first.valid() || first.zero() {
             let value = if first.valid() { ZERO } else { 0 };
@@ -354,6 +420,11 @@ impl Update {
                 .source(false, self.source_index(i))
                 .page_address
                 .wrapping_add(bias);
+            let kind = if local {
+                self.pool_kind(kind, i, size, policy, allocation, pages)
+            } else {
+                kind
+            };
             io.store((self.start + i) as usize, leaf(frame, kind, ap, cache, ro));
             if local && !bulk {
                 io.track(frame << 12, u64::from(size));
@@ -408,6 +479,7 @@ impl Update {
         io: &mut impl Tables,
         policy: Policy,
         allocation: Option<Placement>,
+        pages: Option<&PoolPages>,
         pairs: usize,
     ) -> Result<Option<Association>, Error> {
         let mut tracked = [false; 2];
@@ -434,13 +506,9 @@ impl Update {
                     } else {
                         e.read_only()
                     };
-                    let value = leaf(
-                        frame,
-                        a.kind(policy, true, 1 << 21, self.protection),
-                        0,
-                        true,
-                        ro,
-                    );
+                    let kind = a.kind(policy, true, 1 << 21, self.protection);
+                    let kind = self.pool_kind(kind, i, 1 << 21, policy, allocation, pages);
+                    let value = leaf(frame, kind, 0, true, ro);
                     io.store(base, value);
                     let delta = u64::from(i << 21);
                     if self.allocation_offset.wrapping_add(delta) == 0 && !policy.system {
