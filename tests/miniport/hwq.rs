@@ -326,3 +326,9 @@ fn resets_drop_the_work_in_flight() {
         assert_eq!(ctx.wddm_state.hwq.in_flight(b), 0);
     });
 }
+
+#[test]
+fn a_queue_channel_key_is_no_context_handle() {
+    assert_eq!(channel_key(1), 0x4000_0001);
+    assert_eq!(channel_key(u32::MAX), 0x7fff_ffff);
+}

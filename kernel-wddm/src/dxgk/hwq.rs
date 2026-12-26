@@ -35,6 +35,14 @@ pub(crate) const SUBMIT_READY: bool = false;
 /// node 0".
 pub(crate) const NODE: u32 = 0;
 
+/// Channel owner key of the queue `handle`: what
+/// `HwExecManager::ensure_channel_live` and `destroy_channel` take in place
+/// of a context handle. Context handles count up from `0xC000_0001`, so the
+/// two ranges do not meet.
+pub(crate) const fn channel_key(handle: u32) -> u32 {
+    0x4000_0000 | (handle & 0x3fff_ffff)
+}
+
 pub(crate) fn configure(value: Option<u32>) -> u32 {
     let mode = value.unwrap_or(0) & (TRACK | ADVERTISE);
     MODE.store(mode, Ordering::Relaxed);

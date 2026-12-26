@@ -5698,7 +5698,7 @@ unsafe extern "system" fn dxgk_ddi_set_root_page_table(
         );
         return;
     }
-    let _gsp_guard = GspLockGuard::acquire(&ctx.gsp_lock);
+    let _gsp_guard = GspLockGuard::acquire(unsafe { &*(&raw const ctx.gsp_lock) });
     let hw = unsafe { &mut *ctx.hw_exec };
     let gsp = unsafe { &mut *ctx.gsp_session };
     // PageTableSegmentId is zero at all four levels on this adapter.
@@ -5738,6 +5738,9 @@ unsafe extern "system" fn dxgk_ddi_set_root_page_table(
             .publish_installed(ctx_h, installed)
             .then_some(ch)
     });
+    if ready.is_some() && hwq::tracking() {
+        unsafe { bind_hw_queues(ctx, ctx_h) };
+    }
     if ready.is_none() {
         // 621.01 0x14188903d..65 marks the context on failed dispatch.
         // The void DDI must not leave an older channel eligible for work.
@@ -5997,6 +6000,11 @@ unsafe extern "system" fn dxgk_ddi_create_hw_queue(
         };
         return NtStatus::INSUFFICIENT_RESOURCES.raw();
     }
+    if tracked {
+        let ctx = unsafe { &mut *ctx };
+        let _gsp_guard = GspLockGuard::acquire(unsafe { &*(&raw const ctx.gsp_lock) });
+        unsafe { bind_hw_queue(ctx, handle, cw.handle, cw.node_ordinal) };
+    }
     unsafe {
         let w = raw.cast::<WddmHwQueueWrapper>();
         (*w).adapter = cw.adapter;
@@ -6018,27 +6026,42 @@ unsafe extern "system" fn dxgk_ddi_destroy_hw_queue(h_hw_queue: Pvoid) -> NtStat
     let w = unsafe { &*h_hw_queue.cast::<WddmHwQueueWrapper>() };
     if !w.adapter.is_null() {
         let ctx = w.adapter;
-        let _guard = unsafe { (&*(&raw const (*ctx).state_lock)).lock_raise_to_dpc() };
-        let wddm_state = unsafe { &mut *(&raw mut (*ctx).wddm_state) };
-        if w.tracked {
-            use nv_win_core::scheduler::hw_queue::Destroyed;
-            // No queue is bound to a channel yet (see `hwq`), so there is
-            // nothing to stop or release here; the result is logged.
-            let (code, unfinished) = match wddm_state.hwq.destroy(w.handle) {
-                Ok(Destroyed::Idle { .. }) => (0, 0),
-                Ok(Destroyed::Pending { unfinished, .. }) => (1, unfinished),
-                Ok(Destroyed::Kept) => (2, 0),
-                Err(_) => (3, 0),
-            };
-            klog::record(
-                b"HwQDel",
-                u64::from(w.handle),
-                code,
-                u64::from(unfinished),
-                wddm_state.hwq.in_use() as u64,
-            );
-        } else {
-            let _ = wddm_state.destroy_hw_queue(w.handle);
+        let mut binding = 0;
+        {
+            let _guard = unsafe { (&*(&raw const (*ctx).state_lock)).lock_raise_to_dpc() };
+            let wddm_state = unsafe { &mut *(&raw mut (*ctx).wddm_state) };
+            if w.tracked {
+                use nv_win_core::scheduler::hw_queue::Destroyed;
+                let (code, unfinished) = match wddm_state.hwq.destroy(w.handle) {
+                    Ok(Destroyed::Idle { binding: b }) => {
+                        binding = b;
+                        (0, 0)
+                    }
+                    Ok(Destroyed::Pending {
+                        binding: b,
+                        unfinished,
+                    }) => {
+                        binding = b;
+                        (1, unfinished)
+                    }
+                    Ok(Destroyed::Kept) => (2, 0),
+                    Err(_) => (3, 0),
+                };
+                klog::record(
+                    b"HwQDel",
+                    u64::from(w.handle),
+                    code,
+                    u64::from(unfinished),
+                    wddm_state.hwq.in_use() as u64,
+                );
+            } else {
+                let _ = wddm_state.destroy_hw_queue(w.handle);
+            }
+        }
+        if binding != 0 {
+            // Releasing the channel stops it before its memory is freed;
+            // a release the firmware does not finish quarantines the slot.
+            unsafe { release_queue_channels(&mut *ctx, &[binding]) };
         }
     }
     unsafe { ExFreePoolWithTag(h_hw_queue, NVWIN_POOL_TAG) };
@@ -6091,6 +6114,143 @@ unsafe extern "system" fn dxgk_ddi_submit_command_to_hw_queue(
         Ok(_) => NtStatus::SUCCESS.raw(),
         Err(e) => NtStatus::from_nv_status(e).raw(),
     }
+}
+
+/// Gives the queue `handle` of `context` a channel of its own, in the address
+/// space of the context's channel. Without a channel there (no root page table
+/// yet) the queue stays unbound until `DxgkDdiSetRootPageTable`.
+///
+/// # Safety
+/// The caller holds `gsp_lock`, at PASSIVE_LEVEL.
+unsafe fn bind_hw_queue(ctx: &mut WddmAdapterContext, handle: u32, context: u32, node: u32) {
+    if ctx.hw_exec.is_null() || ctx.gsp_session.is_null() {
+        return;
+    }
+    let hw = unsafe { &mut *ctx.hw_exec };
+    let gsp = unsafe { &mut *ctx.gsp_session };
+    let Some(parent) = hw.find_channel(context) else {
+        return;
+    };
+    let (va, pid) = (
+        hw.channels[parent].vaspace_idx,
+        hw.channels[parent].owner_pid,
+    );
+    // Queue creation and `DxgkDdiSetRootPageTable` may both come here; under
+    // `gsp_lock` the second finds the queue bound and leaves it alone.
+    let bound = {
+        let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
+        ctx.wddm_state.hwq.binding(handle).is_some()
+    };
+    if bound {
+        return;
+    }
+    let key = hwq::channel_key(handle);
+    let Some(ch) = (unsafe { hw.ensure_channel_live(gsp, &mut ctx.bar0_map, key, node, va, 0) })
+    else {
+        klog::record(b"HwQBind", u64::from(handle), u64::from(node), 0, 0);
+        // A setup that stopped half way still owns a slot and memory.
+        unsafe { drop_queue_channel(ctx, key) };
+        return;
+    };
+    hw.channels[ch].owner_pid = pid;
+    let status = {
+        let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
+        ctx.wddm_state.hwq.bind(handle, key)
+    };
+    klog::record(
+        b"HwQBind",
+        u64::from(handle),
+        u64::from(node),
+        1,
+        u64::from(status.0),
+    );
+    if status != nv_win_abi::NvStatus::OK {
+        unsafe { drop_queue_channel(ctx, key) };
+    }
+}
+
+/// Releases whatever channel `key` has, bound to a queue or not.
+///
+/// # Safety
+/// As [`bind_hw_queue`].
+unsafe fn drop_queue_channel(ctx: &mut WddmAdapterContext, key: u32) {
+    let retained = {
+        let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
+        retained_directories(&ctx.paging_batches, &ctx.tracking)
+    };
+    let hw = unsafe { &mut *ctx.hw_exec };
+    let gsp = unsafe { ctx.gsp_session.as_mut() };
+    unsafe { hw.destroy_channel(gsp, &mut ctx.bar0_map, retained, key) };
+}
+
+/// Binds every unbound queue of `context`.
+///
+/// # Safety
+/// As [`bind_hw_queue`].
+unsafe fn bind_hw_queues(ctx: &mut WddmAdapterContext, context: u32) {
+    let mut unbound = [(0u32, 0u32); nv_win_core::scheduler::hw_queue::CAPACITY];
+    let mut n = 0;
+    {
+        let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
+        for (handle, owner, node, binding) in ctx.wddm_state.hwq.live() {
+            if owner == context && binding == 0 && n < unbound.len() {
+                unbound[n] = (handle, node);
+                n += 1;
+            }
+        }
+    }
+    for &(handle, node) in &unbound[..n] {
+        unsafe { bind_hw_queue(ctx, handle, context, node) };
+    }
+}
+
+/// Destroys the queues Dxgkrnl left in `context` and releases their channels.
+///
+/// # Safety
+/// As [`release_queue_channels`].
+unsafe fn drop_context_queues(ctx: &mut WddmAdapterContext, context: u32) {
+    use nv_win_core::scheduler::hw_queue::{Destroyed, CAPACITY};
+    let mut keys = [0u32; CAPACITY];
+    let mut n = 0;
+    {
+        let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
+        ctx.wddm_state.hwq.drop_context(context, |queue, result| {
+            klog::record(b"HwQDrop", u64::from(queue), u64::from(context), 0, 0);
+            if let Destroyed::Idle { binding } | Destroyed::Pending { binding, .. } = result
+                && binding != 0
+                && n < CAPACITY
+            {
+                keys[n] = binding;
+                n += 1;
+            }
+        });
+    }
+    if n != 0 {
+        unsafe { release_queue_channels(ctx, &keys[..n]) };
+    }
+}
+
+/// Releases the channels of destroyed or lost queues.
+///
+/// # Safety
+/// PASSIVE_LEVEL, with neither `gsp_lock` nor `state_lock` held.
+unsafe fn release_queue_channels(ctx: &mut WddmAdapterContext, keys: &[u32]) {
+    if ctx.hw_exec.is_null() {
+        return;
+    }
+    let _gsp_guard = GspLockGuard::acquire(&ctx.gsp_lock);
+    let retained = {
+        let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
+        retained_directories(&ctx.paging_batches, &ctx.tracking)
+    };
+    let hw = unsafe { &mut *ctx.hw_exec };
+    for &key in keys {
+        let gsp = unsafe { ctx.gsp_session.as_mut() };
+        unsafe { hw.destroy_channel(gsp, &mut ctx.bar0_map, retained, key) };
+    }
+    let retired = hw.take_retired_queue();
+    drop(_gsp_guard);
+    drop(retired);
 }
 
 /// `DxgkDdiSubmitCommandToHwQueue` for a queue of `WddmState::hwq`
@@ -6569,12 +6729,7 @@ unsafe extern "system" fn dxgk_ddi_destroy_context(h_context: Pvoid) -> NtStatus
             );
         }
         if hwq::tracking() {
-            // Dxgkrnl destroys a context's queues first. Whatever is left
-            // (none is bound to a channel yet) goes with the context.
-            let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
-            ctx.wddm_state.hwq.drop_context(w.handle, |queue, _| {
-                klog::record(b"HwQDrop", u64::from(queue), u64::from(w.handle), 0, 0);
-            });
+            unsafe { drop_context_queues(ctx, w.handle) };
         }
         if !ctx.hw_exec.is_null() {
             let _gsp_guard = GspLockGuard::acquire(&ctx.gsp_lock);
@@ -9946,6 +10101,14 @@ unsafe extern "system" fn dxgk_ddi_destroy_hw_context(h_hw_context: Pvoid) -> Nt
     let cw = unsafe { &*h_hw_context.cast::<WddmContextWrapper>() };
     if !cw.adapter.is_null() {
         let ctx = unsafe { &mut *cw.adapter };
+        if hwq::tracking() {
+            // The queues' channels, then the one `DxgkDdiSetRootPageTable`
+            // made for the context itself.
+            unsafe {
+                drop_context_queues(ctx, cw.handle);
+                release_queue_channels(ctx, &[cw.handle]);
+            }
+        }
         let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
         let _ = ctx.wddm_state.destroy_context(cw.handle);
     }
