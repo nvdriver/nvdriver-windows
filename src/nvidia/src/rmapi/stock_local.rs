@@ -51,6 +51,24 @@ pub const LICENSE_QUERY_SIZE: usize = 0x560;
 pub const NVENC_SW_SESSION_UPDATE_INFO: u32 = 0xa0bc_0101;
 pub const NVENC_SW_SESSION_UPDATE_INFO_V2: u32 = 0xa0bc_0102;
 pub const NVENC_MAX_BUFFER_ENTRIES: u32 = 60;
+/// `NV_CONF_COMPUTE_CTRL_CMD_SYSTEM_GET_CAPABILITIES` (`0xcb33_0101`, 6 B:
+/// `cpuCapability`, `gpusCapability`, `environment`, `ccFeature`, `devToolsMode`, `multiGpuMode`).
+/// READ (620 `conf_compute_api.c:228-323`, host RM, `flags = 0x08`) & MEASURED on GB202 621.47
+/// (`#297`): OK, `[0x00, 0x02, 0x00, 0x00, 0x00, 0x00]` (`gpusCapability = HCC` on Hopper+).
+pub const CONF_COMPUTE_GET_CAPS: u32 = 0xcb33_0101;
+pub const CONF_COMPUTE_GET_CAPS_SIZE: usize = 6;
+pub const CONF_COMPUTE_GPUS_CAPABILITY_HCC: u8 = 2;
+/// `NV_CONF_COMPUTE_CTRL_CMD_SYSTEM_GET_GPUS_STATE` (`0xcb33_0104`, 1 B: `bAcceptClientRequest`).
+/// READ (620 `conf_compute_api.c:326-340`, `gpu_mgr.c:171`, host RM, `flags = 0x08`) & MEASURED
+/// on GB202 621.47 (`#297`): OK, `bAcceptClientRequest = 0` when CC devtools mode is disabled.
+pub const CONF_COMPUTE_GET_GPUS_STATE: u32 = 0xcb33_0104;
+pub const CONF_COMPUTE_GET_GPUS_STATE_SIZE: usize = 1;
+/// `NV208F_CTRL_CMD_GPU_VERIFY_INFOROM` (`0x208f_1105`, 8 B: `+0x00 result`, `+0x04 checksum`).
+/// MEASURED on GB202 with 621.47 (`#297`): OK, `result = 2` (`VALID`), `checksum = 0`.
+/// Answered locally for GB202 only; other chips keep their path.
+pub const DIAG_GPU_VERIFY_INFOROM: u32 = 0x208f_1105;
+pub const DIAG_GPU_VERIFY_INFOROM_SIZE: usize = 8;
+pub const INFOROM_VERIFICATION_RESULT_VALID: u32 = 2;
 /// `NV2080_CTRL_CMD_THERMAL_SYSTEM_EXECUTE_V2`, 1432 bytes: instruction count at `+20`,
 /// 32 instructions of 44 bytes from `+24`, each with its `executed` word at `+4`.
 /// READ (620 source): host RM clears every `executed` word before the request goes to
@@ -106,14 +124,19 @@ pub fn is_test_only(cmd: u32) -> bool {
 pub fn keeps_local(cmd: u32) -> bool {
     matches!(
         cmd,
-        TIMER_SCHEDULE | TIMER_GET_TIME | GPU_RECOVERY_ACTION | FABRIC_PROBE_INFO
+        TIMER_SCHEDULE
+            | TIMER_GET_TIME
+            | GPU_RECOVERY_ACTION
+            | FABRIC_PROBE_INFO
+            | CONF_COMPUTE_GET_CAPS
+            | CONF_COMPUTE_GET_GPUS_STATE
     ) || is_test_only(cmd)
 }
 
 /// True for a control that host RM answers on this chip only. `gb202` is the chip the
 /// reply was measured on; the forwarding rule of every other chip is unchanged.
 pub fn keeps_local_on(cmd: u32, gb202: bool) -> bool {
-    gb202 && cmd == NVLINK_CAPS
+    gb202 && matches!(cmd, NVLINK_CAPS | DIAG_GPU_VERIFY_INFOROM)
 }
 
 /// [`keeps_local_on`] for a probed adapter (`None` is the offline default, a GB202).
@@ -141,6 +164,8 @@ pub struct Host {
     pub load_unix_us: Option<u64>,
     /// The adapter is the chip the chip-specific replies were measured on.
     pub gb202: bool,
+    /// True when the GPU architecture supports Hopper Confidential Compute (`Hopper` and later).
+    pub hcc_capable: bool,
     /// Current `NV2080_CTRL_GPU_RECOVERY_ACTION_*` derived from firmware `RECOVERY_ACTION` events.
     pub recovery_action: u32,
 }
@@ -203,6 +228,25 @@ pub fn answer_with(cmd: u32, params: &mut [u8], host: Host) -> Option<NvStatus> 
             params.fill(0);
             NvStatus::OK
         }
+        (CONF_COMPUTE_GET_CAPS, CONF_COMPUTE_GET_CAPS_SIZE) => {
+            params.fill(0);
+            if host.hcc_capable {
+                params[1] = CONF_COMPUTE_GPUS_CAPABILITY_HCC;
+            }
+            NvStatus::OK
+        }
+        (CONF_COMPUTE_GET_CAPS, _) => INVALID_PARAM_STRUCT,
+        (CONF_COMPUTE_GET_GPUS_STATE, CONF_COMPUTE_GET_GPUS_STATE_SIZE) => {
+            params[0] = 0;
+            NvStatus::OK
+        }
+        (CONF_COMPUTE_GET_GPUS_STATE, _) => INVALID_PARAM_STRUCT,
+        (DIAG_GPU_VERIFY_INFOROM, DIAG_GPU_VERIFY_INFOROM_SIZE) if host.gb202 => {
+            params[0..4].copy_from_slice(&INFOROM_VERIFICATION_RESULT_VALID.to_le_bytes());
+            params[4..8].fill(0);
+            NvStatus::OK
+        }
+        (DIAG_GPU_VERIFY_INFOROM, _) if host.gb202 => INVALID_PARAM_STRUCT,
         // Only the measured request: all zero in, all zero out.
         (LICENSE_QUERY, LICENSE_QUERY_SIZE) if params.iter().all(|&b| b == 0) => NvStatus::OK,
         (NVENC_SW_SESSION_UPDATE_INFO | NVENC_SW_SESSION_UPDATE_INFO_V2, n) => {
@@ -585,5 +629,116 @@ mod tests {
         assert!(pointer_form_copies_back(0));
         assert!(!pointer_form_copies_back(0x1f));
         assert!(!pointer_form_copies_back(0x57));
+    }
+
+    #[test]
+    fn conf_compute_and_diag_verify_inforom_match_stock() {
+        assert!(keeps_local(CONF_COMPUTE_GET_CAPS));
+        assert!(keeps_local(CONF_COMPUTE_GET_GPUS_STATE));
+        assert!(!forwards_flat(GspAbiVersion::R620, CONF_COMPUTE_GET_CAPS));
+        assert!(!forwards_flat(
+            GspAbiVersion::R620,
+            CONF_COMPUTE_GET_GPUS_STATE
+        ));
+        assert!(keeps_local_on(DIAG_GPU_VERIFY_INFOROM, true));
+        assert!(!keeps_local_on(DIAG_GPU_VERIFY_INFOROM, false));
+
+        // 0xcb33_0101: Hopper+ reports gpusCapability = 2 (HCC); pre-Hopper reports 0.
+        let mut caps = [0xa5u8; CONF_COMPUTE_GET_CAPS_SIZE];
+        let hcc = Host {
+            hcc_capable: true,
+            ..Host::default()
+        };
+        assert_eq!(
+            answer_with(CONF_COMPUTE_GET_CAPS, &mut caps, hcc),
+            Some(NvStatus::OK)
+        );
+        assert_eq!(caps, [0x00, 0x02, 0x00, 0x00, 0x00, 0x00]);
+        assert_eq!(
+            answer_with(CONF_COMPUTE_GET_CAPS, &mut [0u8; 4], hcc),
+            Some(INVALID_PARAM_STRUCT)
+        );
+        let mut pre_hcc = [0xa5u8; CONF_COMPUTE_GET_CAPS_SIZE];
+        assert_eq!(
+            answer_with(CONF_COMPUTE_GET_CAPS, &mut pre_hcc, Host::default()),
+            Some(NvStatus::OK)
+        );
+        assert_eq!(pre_hcc, [0; 6]);
+
+        // 0xcb33_0104: bAcceptClientRequest = 0 when devtools mode is off.
+        let mut state = [0xa5u8; CONF_COMPUTE_GET_GPUS_STATE_SIZE];
+        assert_eq!(
+            answer_with(CONF_COMPUTE_GET_GPUS_STATE, &mut state, hcc),
+            Some(NvStatus::OK)
+        );
+        assert_eq!(state, [0]);
+        assert_eq!(
+            answer_with(CONF_COMPUTE_GET_GPUS_STATE, &mut [0u8; 4], hcc),
+            Some(INVALID_PARAM_STRUCT)
+        );
+
+        // 0x208f_1105: GB202 reports VALID (2) and checksum 0; other chips fall through.
+        let mut inforom = [0xa5u8; DIAG_GPU_VERIFY_INFOROM_SIZE];
+        let gb202 = Host {
+            gb202: true,
+            ..Host::default()
+        };
+        assert_eq!(
+            answer_with(DIAG_GPU_VERIFY_INFOROM, &mut inforom, gb202),
+            Some(NvStatus::OK)
+        );
+        assert_eq!(inforom, [0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]);
+        assert_eq!(
+            answer_with(DIAG_GPU_VERIFY_INFOROM, &mut [0u8; 4], gb202),
+            Some(INVALID_PARAM_STRUCT)
+        );
+        assert_eq!(
+            answer_with(DIAG_GPU_VERIFY_INFOROM, &mut inforom, Host::default()),
+            None
+        );
+
+        // End-to-end RmServer dispatch through allocated 0xcb33 and 0x208f objects.
+        let mut server = super::super::RmServer::new();
+        let client = server.alloc_root(0).unwrap();
+        let dev = server.alloc_object(client, client, 0x80, 0x0080).unwrap();
+        let sub = server.alloc_object(client, dev, 0x2080, 0x2080).unwrap();
+        let cc = server.alloc_object(client, client, 0xcb33, 0xcb33).unwrap();
+        let diag = server.alloc_object(client, sub, 0x208f, 0x208f).unwrap();
+
+        let mut caps_out = [0xffu8; 6];
+        assert_eq!(
+            server.dispatch_control_params(None, client, cc, CONF_COMPUTE_GET_CAPS, &mut caps_out),
+            NvStatus::OK
+        );
+        assert_eq!(caps_out, [0x00, 0x02, 0x00, 0x00, 0x00, 0x00]);
+
+        let mut state_out = [0xffu8; 1];
+        assert_eq!(
+            server.dispatch_control_params(
+                None,
+                client,
+                cc,
+                CONF_COMPUTE_GET_GPUS_STATE,
+                &mut state_out
+            ),
+            NvStatus::OK
+        );
+        assert_eq!(state_out, [0]);
+
+        let mut inforom_out = [0xffu8; 8];
+        assert_eq!(
+            server.dispatch_control_params(
+                None,
+                client,
+                diag,
+                DIAG_GPU_VERIFY_INFOROM,
+                &mut inforom_out
+            ),
+            NvStatus::OK
+        );
+        assert_eq!(
+            inforom_out,
+            [0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]
+        );
     }
 }

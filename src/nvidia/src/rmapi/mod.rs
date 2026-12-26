@@ -1252,6 +1252,7 @@ impl RmServer {
                 },
                 load_unix_us: self.load_unix_ns.map(|ns| ns / 1_000),
                 gb202: capabilities::gb202(identity),
+                hcc_capable: identity.is_none_or(|id| id.arch_family.requires_gsp()),
                 recovery_action: self.recovery_action,
             };
             if let Some(status) = stock_local::answer_with(cmd, params, host) {
