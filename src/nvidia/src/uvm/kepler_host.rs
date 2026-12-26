@@ -97,7 +97,7 @@
 //! returns `Err(status::INVALID_ARGUMENT)` *before* writing anything. Tests on
 //! those vectors verify `vector.asserted == true` and the exact Rust `Err`.
 //!
-//! ## Differential verification (`[O]` offline only, not executed on silicon)
+//! ## Differential verification (`[V]` offline only, not executed on silicon)
 //! Vectors in `kepler_host_vectors.rs` are produced by
 //! `tools/generate_kepler_host_push_oracle.py`, which extracts all 24 C function
 //! bodies verbatim, compiles them with `/usr/bin/gcc` and runs them in a temp

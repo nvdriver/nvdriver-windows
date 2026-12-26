@@ -157,7 +157,7 @@
 //!   `Capacity` case with the same `flags` and a full buffer and confirm the C
 //!   word stream, `ret_u32` and `flags_out` match a direct call.
 //!
-//! ## `[O]` Offline verification only (not executed on silicon)
+//! ## `[V]` Offline verification only (not executed on silicon)
 //! All differential checks run offline in `cargo test` from committed vectors
 //! (never reading `tmp/` or invoking gcc). Not executed on Kepler hardware, no
 //! ring doorbell or live CE channel submit, and no caller in the driver yet.
