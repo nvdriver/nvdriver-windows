@@ -5,7 +5,9 @@
 
 pub mod activation;
 pub mod bar1;
+pub mod bar1_setup;
 pub mod bar2;
+pub mod bar2_setup;
 pub mod deadline;
 pub mod directory;
 pub mod engine_cache;
@@ -20,14 +22,20 @@ pub mod group_recovery;
 pub mod gv100_channel;
 pub mod host_aperture;
 pub mod init;
+pub mod kepler_big_page;
 pub mod kepler_bus_aperture;
 pub mod kepler_dma_mapping;
 pub mod kepler_engine_table;
 pub mod kepler_fault_unit;
+pub mod kepler_fb_mask;
+pub mod kepler_ltc;
+pub mod kepler_ltc_methods;
 pub mod kepler_page_table;
 pub mod kepler_pte;
+pub mod kepler_tlb;
 pub mod mmu_recovery;
 pub mod nbsi_prefix;
+pub mod placement;
 pub mod pramin;
 pub mod process;
 pub mod progress;
@@ -38,6 +46,7 @@ pub mod root_migration;
 pub mod system_os;
 pub mod update;
 pub mod v2_map;
+pub mod vram;
 pub mod wddm;
 pub mod window;
 
@@ -51,7 +60,19 @@ pub(crate) fn copy_slice<T: Copy>(dst: &mut [T], src: &[T]) {
     }
 }
 
-/// BAR0 PRI MMU TLB invalidation registers (`NV_PFB_PRI_MMU_INVALIDATE_PDB` / `_INVALIDATE`).
+/// Byte offset of the 4 KiB leaf PTE for `va` within its 4 KiB page table.
+pub const fn leaf_entry_offset(va: u64) -> u64 {
+    ((va >> 12) & 0x1ff) * 8
+}
+
+/// BAR0 PRI MMU control and TLB invalidation registers (`NV_PFB_PRI_MMU_CTRL`, `_INVALIDATE_PDB`, `_INVALIDATE`).
+pub const NV_PFB_PRI_MMU_CTRL: u32 = 0x0010_0c80;
+/// `NV_PFB_PRI_MMU_CTRL_VM_PG_SIZE` (bit 0): `0` = 128 KiB big pages, `1` = 64 KiB.
+pub const MMU_CTRL_VM_PG_SIZE_64K: u32 = 1 << 0;
+/// `NV_PFB_PRI_MMU_CTRL_PRI_FIFO_EMPTY` (bit 15): 1 once sent invalidates have drained.
+pub const MMU_CTRL_PRI_FIFO_EMPTY: u32 = 1 << 15;
+/// `NV_PFB_PRI_MMU_CTRL_PRI_FIFO_SPACE` (bits 23:16): room for a new invalidate.
+pub const MMU_CTRL_PRI_FIFO_SPACE: u32 = 0x00ff_0000;
 pub const NV_PFB_PRI_MMU_INVALIDATE_PDB: u32 = 0x0010_0cb8;
 pub const NV_PFB_PRI_MMU_INVALIDATE: u32 = 0x0010_0cbc;
 pub const MMU_INVALIDATE_TRIGGER: u32 = 1 << 31;

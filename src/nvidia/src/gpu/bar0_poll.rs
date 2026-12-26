@@ -54,6 +54,72 @@ where
     Err(TIMEOUT)
 }
 
+/// Declarative BAR0 MMIO operation emitted by pure pre-GSP / Kepler hardware sequences.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MmioOp {
+    Write32 { reg: u32, val: u32 },
+    Read32 { reg: u32 },
+    Poll32 { reg: u32, mask: u32, expect: u32 },
+}
+
+/// Returns `true` when a BAR0 word is neither PCIe bus-loss (`0xffff_ffff`) nor an NVIDIA
+/// PRI fault (`0xbad0_0000..=0xbadf_ffff`).
+#[inline]
+pub const fn readable_u32(value: u32) -> bool {
+    !is_pri_fault_word(value)
+}
+
+/// Default bounded poll limit for [`exec_mmio_ops`].
+pub const MMIO_POLL_ITERATIONS: u32 = 10_000;
+
+/// Failure returned by [`exec_mmio_ops`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExecError<E> {
+    Register(E),
+    BusLost,
+    Timeout,
+}
+
+/// Executes a slice of [`MmioOp`] against a caller-owned register provider, returning the
+/// last read value (if any). Polls decompose into plain [`MmioOp::Read32`] operations and
+/// fail immediately on bus loss (`0xffff_ffff` or `0xbad*_****`) or poll exhaustion.
+pub fn exec_mmio_ops<E: Copy>(
+    mut apply: impl FnMut(MmioOp) -> Result<u32, E>,
+    ops: &[MmioOp],
+    mut delay_us: impl FnMut(),
+) -> Result<u32, ExecError<E>> {
+    let mut last_read = 0u32;
+    for &op in ops {
+        match op {
+            MmioOp::Write32 { .. } => {
+                apply(op).map_err(ExecError::Register)?;
+            }
+            MmioOp::Read32 { .. } => {
+                last_read = apply(op).map_err(ExecError::Register)?;
+            }
+            MmioOp::Poll32 { reg, mask, expect } => {
+                let mut matched = false;
+                for _ in 0..MMIO_POLL_ITERATIONS {
+                    let value = apply(MmioOp::Read32 { reg }).map_err(ExecError::Register)?;
+                    if !readable_u32(value) {
+                        return Err(ExecError::BusLost);
+                    }
+                    last_read = value;
+                    if value & mask == expect {
+                        matched = true;
+                        break;
+                    }
+                    delay_us();
+                }
+                if !matched {
+                    return Err(ExecError::Timeout);
+                }
+            }
+        }
+    }
+    Ok(last_read)
+}
+
 #[cfg(test)]
 mod tests {
     extern crate std;
