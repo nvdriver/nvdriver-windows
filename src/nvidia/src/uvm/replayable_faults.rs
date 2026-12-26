@@ -985,18 +985,42 @@ impl ReplayableFaultRing {
                             continue;
                         }
                     }
+                    // A targeted cancel terminates every stalled fault for `(inst_ptr, inst_aperture)`.
+                    // Group all remaining un-ready entries of this instance contiguously at `ready`
+                    // so `acked_cancel.covered` preserves every fault report covered by this cancel
+                    // even if `fb_flush` fails before `resync`.
+                    let mut group_len = 1usize;
+                    for next in (ready + 1)..len {
+                        let next_idx = (head + next) % MAX_QUEUED_CANCELLED_FAULTS;
+                        let cand = self.cancelled_queue[next_idx];
+                        if !cand.retired
+                            && cand.inst_ptr == entry.inst_ptr
+                            && cand.inst_aperture == entry.inst_aperture
+                        {
+                            let dst_idx = (head + ready + group_len) % MAX_QUEUED_CANCELLED_FAULTS;
+                            if next_idx != dst_idx {
+                                self.cancelled_queue.swap(dst_idx, next_idx);
+                            }
+                            group_len += 1;
+                        }
+                    }
+                    let first_unqueued = self.pending_first_cancelled.is_some_and(|f| {
+                        f.inst_ptr == entry.inst_ptr
+                            && f.inst_aperture == entry.inst_aperture
+                            && !self.contains_cancelled(&f, len)
+                    });
                     Self::issue_targeted_cancel_invalidate(
                         io,
                         entry.inst_ptr,
                         entry.inst_aperture,
                     )?;
                     self.acked_cancel = Some(AckedCancel {
-                        covered: 1,
-                        first_unqueued: false,
+                        covered: group_len as u8,
+                        first_unqueued,
                     });
                     fb_flush(io)?;
                     self.acked_cancel = None;
-                    self.cancelled_ready_len += 1;
+                    self.cancelled_ready_len += group_len as u8;
                     targeted_any = true;
                 }
                 if !deferred_untargetable
@@ -3823,27 +3847,36 @@ mod tests {
         let mut ring_state = ReplayableFaultRing::new();
         ring_state.enable(&mut gpu, 0x5000_0000, 8, false).unwrap();
         let mut buf = [[0u32; 8]; 8];
+        // Two fatal faults on channel 0x10_0000 interleaved with channel 0x20_0000,
+        // plus an unread serviceable fault in slot 3.
         buf[0] = make_pkt(0x10_0000, 0xdead_2000, 3, 0x0, true);
-        buf[1] = make_pkt(0x20_0000, 0x7f00_0006_0000, 2, 0x1, true);
-        gpu.put = 2;
-        // Targeted cancel MMU ACK succeeds, then FB flush times out.
+        buf[1] = make_pkt(0x20_0000, 0xdead_4000, 3, 0x0, true);
+        buf[2] = make_pkt(0x10_0000, 0xdead_3000, 3, 0x0, true);
+        buf[3] = make_pkt(0x30_0000, 0x7f00_0006_0000, 2, 0x1, true);
+        gpu.put = 4;
+        // Targeted cancel for channel 0x10_0000 MMU ACK succeeds, then FB flush times out.
         gpu.fb_flush = 1;
 
-        let mut scratch = [CoalescedFault::empty(); 1];
+        let mut scratch = [CoalescedFault::empty(); 3];
         let mut mapper = GoodMapper;
         assert_eq!(
             ring_state.service_batch(&mut gpu, &mut buf, &mut scratch, &mut mapper),
             Err(NvStatus(0x65))
         );
-        // Hand over + resync must preserve the MMU-acknowledged targeted cancel identity for RC.
+        // Hand over + resync must preserve EVERY fault report of channel 0x10_0000 (both VAs)
+        // while dropping the uncancelled channel 0x20_0000 entry to re-fault on replay.
         gpu.fb_flush = 0;
         ring_state.hand_over(&mut gpu).unwrap();
         ring_state.resync(&mut gpu).unwrap();
-        assert!(ring_state.has_ready_cancelled());
-        let delivered = ring_state.take_ready_cancelled(true).unwrap();
+        let mut delivered = Vec::new();
+        while let Some(s) = ring_state.take_ready_cancelled(true) {
+            if let Some(f) = s.first_cancelled {
+                delivered.push((f.inst_ptr, f.page_va));
+            }
+        }
         assert_eq!(
-            delivered.first_cancelled.map(|f| (f.inst_ptr, f.page_va)),
-            Some((0x10_0000, 0xdead_2000))
+            delivered,
+            std::vec![(0x10_0000, 0xdead_2000), (0x10_0000, 0xdead_3000)]
         );
     }
 }
