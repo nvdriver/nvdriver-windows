@@ -268,6 +268,22 @@ fn routed_inline_list_waits_for_a_busy_sibling() {
     assert_eq!(check(hw, Some(&long), 10), Readiness::Busy);
     // Without the routes the same list is seen as the channel's alone.
     assert_eq!(check(hw, None, 10), Readiness::Ready);
+    let counted = |counts: &[u32], indexed| unsafe {
+        hw.group_readiness(0, fence, 0, 0, indexed, counts, None)
+    };
+    assert_eq!(counted(&[1], false), Readiness::Ready);
+    assert_eq!(counted(&[1, 0, 1], false), Readiness::Ready);
+    assert_eq!(counted(&[1, 1], false), Readiness::Busy);
+    assert_eq!(counted(&[1, 1], true), Readiness::Busy);
+    let mut last = [0; super::GP_CHANNELS];
+    last[super::GP_CHANNELS - 1] = 1;
+    assert_eq!(counted(&last, false), Readiness::Rejected);
+    // Even an empty indexed prefix requires the producer, absent here.
+    assert_eq!(counted(&[], true), Readiness::Rejected);
+    assert_eq!(
+        counted(&[super::GPFIFO_ENTRIES], false),
+        Readiness::Rejected
+    );
     // A list that does not write to the busy subcontext is not held back.
     let mut other = [0u16; INLINE_ROUTES];
     other[0] = 1;
@@ -296,6 +312,16 @@ fn routed_inline_list_waits_for_a_busy_sibling() {
     absent[0] = 1;
     absent[6] = 1;
     assert_eq!(check(hw, Some(&absent), 2), Readiness::Rejected);
+    absent[6] = 0;
+    absent[INLINE_ROUTES - 1] = 1;
+    assert_eq!(check(hw, Some(&absent), 2), Readiness::Rejected);
+    hw.channels[0].siblings.swap(0, super::GP_PRODUCER);
+    let indexed = |pre| unsafe { hw.group_readiness(0, fence, 0, pre, true, &[1], None) };
+    assert_eq!(indexed(0), Readiness::Ready);
+    assert_eq!(indexed(0x400 - 3), Readiness::Ready);
+    assert_eq!(indexed(0x400 - 2), Readiness::Rejected);
+    hw.channels[0].fence_pb_va = 0;
+    assert_eq!(check(hw, None, 1), Readiness::Busy);
 
     unsafe {
         core::ptr::drop_in_place(m);

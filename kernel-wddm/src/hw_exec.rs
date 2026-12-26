@@ -170,6 +170,7 @@ fn private_pb_base(slot: usize) -> u64 {
 }
 
 const GR0_SIBLING_COUNT: usize = GP_PRODUCER + 1;
+const _: () = assert!(GP_CHANNELS <= GP_PRODUCER + 1 && INLINE_ROUTES <= GP_PRODUCER + 1);
 const AUX_VA_COUNT: usize =
     ((KMD_PRIM_GP_VA_BASE - KMD_SIB_VA_BASE) / KMD_SIB_SLOT_STRIDE) as usize;
 const _: () = assert!(AUX_VA_COUNT == 512 && KMD_SIB_SLOT_STRIDE >= 0x19000);
@@ -5083,11 +5084,14 @@ impl HwExecManager {
         if main_state != Readiness::Ready {
             return main_state;
         }
-        for (i, sib) in ch.siblings.iter().enumerate() {
+        // Slot zero is the main channel. Only indexed work uses the separate producer.
+        let members = routes.map_or(counts.len(), |r| r.len()).saturating_sub(1);
+        for i in (0..members).chain(indexed.then_some(GP_PRODUCER)) {
             let n = sibling_work(i, pre, indexed, counts, routes);
-            if n == 0 && !(indexed && i == GP_PRODUCER) {
+            if n == 0 && i != GP_PRODUCER {
                 continue;
             }
+            let sib = &ch.siblings[i];
             if ch.sibling_unbuilt(i)
                 || !sib.ready
                 || sib.sem_cpu_va.load(Ordering::Acquire) == 0
