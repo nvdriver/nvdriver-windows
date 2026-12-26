@@ -11,6 +11,12 @@ pub use report::*;
 mod write;
 pub use write::*;
 
+/// Fallible 32-bit BAR0 register I/O boundary shared by hardware state machines.
+pub trait RegisterIo {
+    fn read32(&mut self, offset: u32) -> Result<u32, NvStatus>;
+    fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus>;
+}
+
 /// Sampling boundaries of 14012D2C0 for both checked reads and writes.
 pub trait Validation {
     /// Save the optional G+27D0 object's +120 byte before any callback.
