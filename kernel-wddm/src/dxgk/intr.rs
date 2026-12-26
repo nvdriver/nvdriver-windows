@@ -295,10 +295,6 @@ impl State {
     /// Dxgkrnl would wait for a notification that cannot come.
     /// Before opting in, verify job completion actually raises the vector on
     /// this GPU. The table alone cannot rule out a silent engine.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "no node has hardware queues yet (issue #153)")
-    )]
     pub(crate) fn set_hw_nodes(&self, nodes: u32) -> bool {
         let reachable = self
             .vector_nodes
@@ -309,6 +305,12 @@ impl State {
         }
         self.hw_nodes.store(nodes, Ordering::Release);
         true
+    }
+
+    /// Whether `set_hw_nodes` marked `node` since the last `open`.
+    pub(crate) fn has_hw_node(&self, node: u32) -> bool {
+        let bit = 1u32.checked_shl(node).unwrap_or(0);
+        self.hw_nodes.load(Ordering::Acquire) & bit != 0
     }
 
     /// The nodes to announce for the pending vectors.

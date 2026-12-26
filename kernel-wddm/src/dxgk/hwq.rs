@@ -14,6 +14,7 @@
 //! node list without the two software roles. Until then no queue is bound
 //! and a submission to a tracked queue is refused before any register is
 //! written.
+use super::intr;
 use core::sync::atomic::{AtomicU32, Ordering};
 
 /// `Trial\HwQueues`, read at device start.
@@ -53,6 +54,21 @@ pub(crate) fn advertised(node: u32) -> bool {
 /// queue DDIs, so it needs both bits.
 pub(crate) const fn advertised_in(mode: u32, ready: bool, node: u32) -> bool {
     ready && node == NODE && mode & (TRACK | ADVERTISE) == TRACK | ADVERTISE
+}
+
+/// Device start, after the vector table was read: marks the node for the
+/// type `0Bh` notification. False leaves it unmarked, which is the case when
+/// the node has no vector in the table (the table is only read with
+/// `Trial\IntrCompletion` bit 0).
+pub(crate) fn opt_in(advertised: bool, state: &intr::State) -> bool {
+    advertised && state.set_hw_nodes(1 << NODE)
+}
+
+/// What the metadata of `node` says: hardware queues only where their
+/// completion is announced. Otherwise Dxgkrnl would wait for a notification
+/// that never comes.
+pub(crate) fn reported(advertised: bool, state: &intr::State, node: u32) -> bool {
+    advertised && state.has_hw_node(node)
 }
 
 #[cfg(test)]
