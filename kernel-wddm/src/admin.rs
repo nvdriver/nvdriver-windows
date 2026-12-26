@@ -35,8 +35,7 @@ pub const FILE_DEVICE_SECURE_OPEN: u32 = 0x0000_0100;
 static ADMIN_DEVICE_OBJ: AtomicPtr<DeviceObject> = AtomicPtr::new(core::ptr::null_mut());
 static ADMIN_RM_SERVER: AtomicPtr<RmServer> = AtomicPtr::new(core::ptr::null_mut());
 static ADMIN_DRIVER_OBJ: AtomicPtr<DriverObject> = AtomicPtr::new(core::ptr::null_mut());
-static ADMIN_USE_FALLBACK_NAME: core::sync::atomic::AtomicBool =
-    core::sync::atomic::AtomicBool::new(false);
+static ADMIN_USE_FALLBACK_NAME: AtomicBool = AtomicBool::new(false);
 static ACTIVE_ADAPTER_CTX: AtomicPtr<WddmAdapterContext> = AtomicPtr::new(core::ptr::null_mut());
 static ADMIN_LOCK: SpinLock = SpinLock::uninit();
 
@@ -754,7 +753,7 @@ pub(crate) unsafe fn admin_gpu_get_engines_v1(
 /// `PASSIVE_LEVEL`, safely copying user-mode `params` in/out via `MmCopyVirtualMemory` outside
 /// any spinlock so `nvml.dll` / `nvidia-smi` controls execute without IRQL or SEH hazards.
 #[inline(never)]
-unsafe fn handle_admin_rm_control_nvos54(
+pub(crate) unsafe fn handle_admin_rm_control_nvos54(
     ctx_ptr: *mut WddmAdapterContext,
     buf: &mut [u8],
 ) -> Result<usize, NvStatus> {
@@ -846,9 +845,10 @@ unsafe fn handle_admin_rm_control_nvos54(
         };
         unsafe { ExFreePoolWithTag(bounce_raw, NVWIN_POOL_TAG) };
         req.status = st_gr.0;
-        let _ = req.encode(&mut buf[NVL_ESC_HEADER_BYTES..NVL_ESC_HEADER_BYTES + 0x20]);
-        buf[0x2c..0x30].copy_from_slice(&NVL_ESC_STATUS_SUCCESS.to_le_bytes());
-        return Ok(hdr.size as usize);
+        let _ = req.encode(&mut buf[payload_off..payload_off + RmControl::SIZE]);
+        buf[NvAdminIoctlHeader::SIZE + 0x2c..NvAdminIoctlHeader::SIZE + 0x30]
+            .copy_from_slice(&NVL_ESC_STATUS_SUCCESS.to_le_bytes());
+        return Ok(total);
     }
     // Handle pointer-bearing `NV2080_CTRL_CMD_GPU_GET_ENGINES` (`0x2080_0123`, 16 B) at
     // PASSIVE_LEVEL (#297).

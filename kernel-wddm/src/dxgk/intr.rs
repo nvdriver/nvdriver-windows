@@ -239,6 +239,7 @@ pub(crate) struct State {
 unsafe impl Sync for State {}
 
 impl State {
+    #[cfg(test)]
     pub(crate) const fn new() -> Self {
         Self {
             live: AtomicBool::new(false),

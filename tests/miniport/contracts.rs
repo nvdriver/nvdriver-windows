@@ -5988,7 +5988,7 @@ fn an_impersonating_caller_is_judged_by_its_client_token() {
     use crate::host::{CALLER_IS_ADMIN, CLIENT_IS_ADMIN, CLIENT_LEVEL_PLUS_ONE, SUBJECT_CAPTURES};
     use core::sync::atomic::Ordering;
     residency_case(|_, _| {
-        let mut ask = |primary: bool, client: bool, level_plus_one: u32| {
+        let ask = |primary: bool, client: bool, level_plus_one: u32| {
             CALLER_IS_ADMIN.store(primary, Ordering::SeqCst);
             CLIENT_IS_ADMIN.store(client, Ordering::SeqCst);
             CLIENT_LEVEL_PLUS_ONE.store(level_plus_one, Ordering::SeqCst);
@@ -8105,5 +8105,154 @@ fn admin_gpu_get_engines_v1_copies_list_and_enforces_bounds_and_handles() {
             NvStatus::INVALID_ARGUMENT
         );
         assert_eq!(copy_fail, before);
+    });
+}
+
+#[test]
+fn admin_nvos54_gr_get_info_preserves_ioctl_header_and_encodes_status_at_payload_off() {
+    use nv_win_abi::wddm::{
+        esc_id, NvAdminIoctlHeader, NvlEscapeHeader, RmAlloc21, NVL_ESC_CLIENT_SIGNATURE,
+        NVL_ESC_HEADER_BYTES, NVL_ESC_SIGNATURE, NVL_ESC_VERSION_1_2,
+    };
+    use nv_win_abi::{NvStatus, RmControl, Wire};
+    use nv_win_core::rmapi::{rm_class, RmServer};
+
+    let alloc = |rm: &mut RmServer, h_root: u32, h_parent: u32, h_new: u32, class: u32| -> u32 {
+        let mut buf = [0u8; NVL_ESC_HEADER_BYTES + RmAlloc21::SIZE];
+        NvlEscapeHeader {
+            signature: NVL_ESC_SIGNATURE,
+            version: NVL_ESC_VERSION_1_2,
+            size: buf.len() as u32,
+            client_signature: NVL_ESC_CLIENT_SIGNATURE,
+            escape_id: esc_id::RM_ALLOC_NVOS21,
+            reserved0: [0; 3],
+            context_id: 0,
+            reserved1: [0; 3],
+        }
+        .encode(&mut buf[..NVL_ESC_HEADER_BYTES])
+        .unwrap();
+        RmAlloc21 {
+            h_root,
+            h_parent,
+            h_new,
+            class,
+            params: 0,
+            status: 0,
+            _pad: 0,
+        }
+        .encode(&mut buf[NVL_ESC_HEADER_BYTES..])
+        .unwrap();
+        rm.dispatch_nvl_escape(None, &mut buf).unwrap();
+        let out = RmAlloc21::decode(&buf[NVL_ESC_HEADER_BYTES..]).unwrap();
+        assert_eq!(out.status, NvStatus::OK.0);
+        out.h_new
+    };
+
+    with_adapter(|ctx| {
+        let client_a = alloc(&mut ctx.rm_server, 0, 0, 0, rm_class::NV01_ROOT_CLIENT);
+        let dev_a = alloc(
+            &mut ctx.rm_server,
+            client_a,
+            client_a,
+            0x0080_0001,
+            rm_class::NV01_DEVICE_0,
+        );
+        let sub_a = alloc(
+            &mut ctx.rm_server,
+            client_a,
+            dev_a,
+            0x2080_0001,
+            rm_class::NV20_SUBDEVICE_0,
+        );
+        let client_b = alloc(&mut ctx.rm_server, 0, 0, 0, rm_class::NV01_ROOT_CLIENT);
+        let ctx_ptr = core::ptr::from_mut(ctx);
+
+        const ESC_LEN: usize = NVL_ESC_HEADER_BYTES + RmControl::SIZE;
+        const TOTAL: usize = NvAdminIoctlHeader::SIZE + ESC_LEN;
+        const PAYLOAD_OFF: usize = NvAdminIoctlHeader::SIZE + NVL_ESC_HEADER_BYTES;
+
+        let build_buf = |h_client: u32, h_object: u32, params_ptr: u64| {
+            let mut buf = [0u8; TOTAL];
+            NvAdminIoctlHeader {
+                adapter_id: 0,
+                flags: 0,
+                escape_size: ESC_LEN as u32,
+            }
+            .encode(&mut buf[..NvAdminIoctlHeader::SIZE])
+            .unwrap();
+            NvlEscapeHeader {
+                signature: NVL_ESC_SIGNATURE,
+                version: NVL_ESC_VERSION_1_2,
+                size: ESC_LEN as u32,
+                client_signature: NVL_ESC_CLIENT_SIGNATURE,
+                escape_id: esc_id::RM_CONTROL,
+                reserved0: [0; 3],
+                context_id: 0,
+                reserved1: [0, 0, 0xdead_beef],
+            }
+            .encode(&mut buf[NvAdminIoctlHeader::SIZE..PAYLOAD_OFF])
+            .unwrap();
+            RmControl {
+                h_client,
+                h_object,
+                cmd: 0x2080_1201,
+                flags: 0,
+                params: params_ptr,
+                params_size: 16,
+                status: 0x1234_5678,
+            }
+            .encode(&mut buf[PAYLOAD_OFF..PAYLOAD_OFF + RmControl::SIZE])
+            .unwrap();
+            buf
+        };
+
+        let mut gr_entry = std::boxed::Box::new([0u8; 8]);
+        gr_entry[0..4].copy_from_slice(&0x14u32.to_le_bytes()); // SM count index
+        let mut p16 = std::boxed::Box::new([0u8; 16]);
+        p16[0..4].copy_from_slice(&1u32.to_le_bytes());
+        p16[8..16].copy_from_slice(&(gr_entry.as_mut_ptr() as u64).to_le_bytes());
+        assert!(
+            (p16.as_ptr() as u64) < 0x0000_7fff_ffff_0000
+                && (gr_entry.as_ptr() as u64) < 0x0000_7fff_ffff_0000
+        );
+
+        // Cross-client call must preserve NvAdminIoctlHeader/NvlEscapeHeader, return Ok(TOTAL),
+        // and encode OBJECT_NOT_FOUND (0x57) in RmControl.status at PAYLOAD_OFF.
+        let mut bad_buf = build_buf(client_b, sub_a, p16.as_mut_ptr() as u64);
+        let prefix_before = bad_buf;
+        assert_eq!(
+            unsafe { crate::admin::handle_admin_rm_control_nvos54(ctx_ptr, &mut bad_buf) },
+            Ok(TOTAL)
+        );
+        assert_eq!(
+            &bad_buf[..NvAdminIoctlHeader::SIZE + 0x2c],
+            &prefix_before[..NvAdminIoctlHeader::SIZE + 0x2c]
+        );
+        assert_eq!(
+            u32::from_le_bytes(
+                bad_buf[NvAdminIoctlHeader::SIZE + 0x2c..NvAdminIoctlHeader::SIZE + 0x30]
+                    .try_into()
+                    .unwrap()
+            ),
+            nv_win_abi::wddm::NVL_ESC_STATUS_SUCCESS
+        );
+        let decoded_bad =
+            RmControl::decode(&bad_buf[PAYLOAD_OFF..PAYLOAD_OFF + RmControl::SIZE]).unwrap();
+        assert_eq!(decoded_bad.status, NvStatus::OBJECT_NOT_FOUND.0);
+
+        // Owning client succeeds with NV_OK at PAYLOAD_OFF and keeps prefix intact.
+        let mut ok_buf = build_buf(client_a, sub_a, p16.as_mut_ptr() as u64);
+        let ok_prefix = ok_buf;
+        assert_eq!(
+            unsafe { crate::admin::handle_admin_rm_control_nvos54(ctx_ptr, &mut ok_buf) },
+            Ok(TOTAL)
+        );
+        assert_eq!(
+            &ok_buf[..NvAdminIoctlHeader::SIZE + 0x2c],
+            &ok_prefix[..NvAdminIoctlHeader::SIZE + 0x2c]
+        );
+        let decoded_ok =
+            RmControl::decode(&ok_buf[PAYLOAD_OFF..PAYLOAD_OFF + RmControl::SIZE]).unwrap();
+        assert_eq!(decoded_ok.status, NvStatus::OK.0);
     });
 }
