@@ -5,14 +5,25 @@
 //! Ported from `nvdriver/nvdriver` `src/nvidia/src/uvm/`.
 
 pub mod access_counter_packet;
+pub mod address_space;
+pub mod channel;
+pub mod channel_stop;
+pub mod device;
+pub mod external_ptes;
 pub mod fault_packet;
 pub mod gp100_fault_ring;
+pub mod gpu_ops;
+pub mod gpu_slots;
+pub mod hmm;
+pub mod hmm_faults;
+pub mod ioctl;
 pub mod kepler_ce;
 pub mod kepler_host;
 pub mod lock_order;
 pub mod mmu_v1;
 pub mod mmu_v2;
 pub mod mmu_v3;
+pub mod objects;
 pub mod pde0_split;
 pub mod perf_heuristics;
 pub mod pushbuffer;
@@ -36,6 +47,12 @@ pub mod va_space {
 
 #[cfg(test)]
 mod gp100_fault_ring_tests;
+#[cfg(test)]
+mod gpu_ops2_tests;
+#[cfg(test)]
+mod gpu_ops_tests;
+#[cfg(test)]
+mod hmm_faults_tests;
 #[cfg(test)]
 mod lock_order_tests;
 #[cfg(test)]
