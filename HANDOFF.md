@@ -4,6 +4,14 @@ Running engineering log for `nvdriver-windows` (latest status at the top). Updat
 
 ---
 
+## 2026-12-26 · Hardware queues: the 0Bh notification is tied to the advertised node (host work only)
+
+Issue #153, stacked on `perf/hwqueue-ddis`. Nothing here has run on a card or in the VM.
+
+- At device start, after the vector table (#288), the hardware-queue node is marked with `set_hw_nodes`, and `DxgkDdiGetNodeMetadata` reports `ContextSchedulingSupported` only for a marked node. A node whose completion would not be announced is therefore never offered to Dxgkrnl. klog `HwQIntr` (node, marked).
+- `Trial\HwQueues` = 3 now also needs `Trial\IntrCompletion` bit 0, which is what makes the driver read the table and enable the vectors.
+- No change today: `hwq::SUBMIT_READY` is false, so the node is never asked for.
+
 ## 2026-12-26 · Hardware queues, first piece: queue bookkeeping behind `Trial\HwQueues`, off by default (trial build 20.0.16.2630, host work only)
 
 Issue #153. Branch `perf/hwqueue-ddis` on main `bd1c2eb`. Nothing here has run on a card or in the VM.

@@ -2944,6 +2944,10 @@ unsafe fn start_runtime(
             if intr::on() {
                 unsafe { map_intr_vectors(gsp, &mut ctx.bar0_map, &ctx.gsp_lock.intr) };
             }
+            if hwq::advertised(hwq::NODE) {
+                let marked = hwq::opt_in(true, &ctx.gsp_lock.intr);
+                klog::record(b"HwQIntr", u64::from(hwq::NODE), u64::from(marked), 0, 0);
+            }
             // 1400f6475, 1401b6db4 and 140564ee0. This physical
             // adapter's R620 client completed GSP_INIT. A PCI ID
             // or the presence of firmware alone is insufficient.
@@ -9833,7 +9837,7 @@ unsafe extern "system" fn dxgk_ddi_notify_surprise_removal(
 }
 
 unsafe extern "system" fn dxgk_ddi_get_node_metadata(
-    _adapter: Pvoid,
+    adapter: Pvoid,
     node_ordinal_and_adapter_index: u32,
     node_metadata: Pvoid,
 ) -> NtStatusRaw {
@@ -9843,7 +9847,12 @@ unsafe extern "system" fn dxgk_ddi_get_node_metadata(
     // Exact x64 WDK `sizeof(DXGK_NODEMETADATA) == 0x4a`.
     let out = unsafe { core::slice::from_raw_parts_mut(node_metadata.cast::<u8>(), 0x4a) };
     let node_ordinal = node_ordinal_and_adapter_index & 0xffff;
-    let st = match fill_node_metadata(node_ordinal, hwq::advertised(node_ordinal), out) {
+    let hw_queues = !adapter.is_null() && {
+        // SAFETY: the adapter context Dxgkrnl was given; the state is atomics.
+        let state = unsafe { &(*adapter.cast::<WddmAdapterContext>()).gsp_lock.intr };
+        hwq::reported(hwq::advertised(node_ordinal), state, node_ordinal)
+    };
+    let st = match fill_node_metadata(node_ordinal, hw_queues, out) {
         Ok(()) => NtStatus::SUCCESS.raw(),
         Err(nv_err) => NtStatus::from_nv_status(nv_err).raw(),
     };

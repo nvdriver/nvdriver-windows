@@ -253,3 +253,31 @@ fn destroying_a_context_drops_the_queues_dxgkrnl_left() {
         assert_eq!(unsafe { dxgk_ddi_destroy_hw_queue(keep.cast()) }, 0);
     });
 }
+
+/// A node reports hardware queues only if the interrupt routine can
+/// announce their completions.
+#[test]
+fn a_node_takes_hardware_queues_only_with_a_vector() {
+    let mut vectors = [0; nv_win_core::gpu::intr_table::VECTORS];
+    let asked = advertised_in(TRACK | ADVERTISE, true, NODE);
+    with_adapter(None, |ctx| {
+        let state = &ctx.gsp_lock.intr;
+        // No table (`Trial\IntrCompletion` off or a refused read).
+        assert!(!opt_in(asked, state));
+        assert!(!reported(asked, state, NODE));
+        // Another node's vector does not do.
+        vectors[1] = 1 << (NODE + 1);
+        state.map_vectors(&vectors);
+        assert!(!opt_in(asked, state));
+        vectors[0] = 1 << NODE;
+        state.map_vectors(&vectors);
+        // Not asked for: a reachable node stays unmarked.
+        assert!(!opt_in(false, state));
+        assert!(!state.has_hw_node(NODE));
+        assert!(opt_in(asked, state));
+        assert!(reported(asked, state, NODE));
+        assert!(!reported(asked, state, NODE + 1));
+        assert!(!reported(asked, state, u32::MAX));
+        assert!(!reported(false, state, NODE));
+    });
+}
