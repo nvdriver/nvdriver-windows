@@ -24,6 +24,10 @@ use nv_win_abi::NvStatus;
 /// Queues of all contexts of one adapter.
 pub const CAPACITY: usize = 64;
 
+/// Submissions of one queue that may be unfinished at a time. A further
+/// one is refused until progress is reported.
+pub const DEPTH: usize = 32;
+
 /// A node ordinal that fits the mask of [`Table::nodes`].
 pub const NODES: u32 = 32;
 
@@ -54,7 +58,9 @@ struct Queue {
     submitted: u64,
     /// Progress fence value reported as finished.
     completed: u64,
-    /// Accepted submissions not yet reported.
+    /// Progress values of the accepted submissions not yet reported, in
+    /// the order accepted (so ascending), in `pending[..in_flight]`.
+    pending: [u64; DEPTH],
     in_flight: u32,
 }
 
@@ -67,6 +73,7 @@ impl Queue {
         binding: 0,
         submitted: 0,
         completed: 0,
+        pending: [0; DEPTH],
         in_flight: 0,
     };
 }
@@ -210,9 +217,12 @@ impl Table {
             NvStatus::NOT_SUPPORTED
         } else if progress <= q.submitted {
             NvStatus::INVALID_ARGUMENT
+        } else if q.in_flight as usize >= DEPTH {
+            NvStatus::INSUFFICIENT_RESOURCES
         } else {
             q.submitted = progress;
-            q.in_flight = q.in_flight.saturating_add(1);
+            q.pending[q.in_flight as usize] = progress;
+            q.in_flight += 1;
             self.submissions = self.submissions.wrapping_add(1);
             return Ok(q.binding);
         };
@@ -228,9 +238,11 @@ impl Table {
             && q.submitted == progress
             && previous < progress
             && previous >= q.completed
+            && q.in_flight != 0
+            && q.pending[q.in_flight as usize - 1] == progress
         {
             q.submitted = previous;
-            q.in_flight = q.in_flight.saturating_sub(1);
+            q.in_flight -= 1;
         }
     }
 
@@ -241,21 +253,19 @@ impl Table {
             .map_or(0, |q| q.submitted)
     }
 
-    /// The GPU finished the submission with `progress` on this queue. The
-    /// result is what to publish, or `None` when it tells Dxgkrnl nothing
-    /// new (a repeated or older value, a value never submitted, a queue
-    /// that is gone).
-    pub fn finished(&mut self, handle: u32, progress: u64, done: u32) -> Option<Progress> {
+    /// The GPU finished the submission accepted with `progress` on this
+    /// queue, and with it every earlier one of the queue. The result is
+    /// what to publish, or `None` when it tells Dxgkrnl nothing new: a
+    /// value that is not one of the unfinished submissions (repeated,
+    /// older, never submitted, or between two submitted values), or a
+    /// queue that is gone.
+    pub fn finished(&mut self, handle: u32, progress: u64) -> Option<Progress> {
         let q = self.find(handle)?;
-        if progress <= q.completed || progress > q.submitted {
-            return None;
-        }
+        let live = q.in_flight as usize;
+        let at = q.pending[..live].iter().position(|&v| v == progress)?;
+        q.pending.copy_within(at + 1..live, 0);
+        q.in_flight = (live - at - 1) as u32;
         q.completed = progress;
-        q.in_flight = if progress == q.submitted {
-            0
-        } else {
-            q.in_flight.saturating_sub(done.max(1)).max(1)
-        };
         Some(Progress {
             handle,
             node: q.node,
@@ -292,21 +302,24 @@ impl Table {
     /// The engine of `node` was reset. Every queue of the node with work in
     /// flight loses it: the result lists, queue by queue, the last value
     /// submitted, which the caller reports as faulted. The queues stay
-    /// live. Returns the number of entries written to `out`.
+    /// live. Returns the number of entries written to `out`; a queue is
+    /// only cleared when its entry fits, so a result equal to `out.len()`
+    /// means: report these and call again.
     pub fn engine_reset(&mut self, node: u32, out: &mut [Progress]) -> usize {
         let mut n = 0;
         for q in &mut self.queues {
             if q.state == State::Live && q.node == node && q.in_flight != 0 {
+                let Some(slot) = out.get_mut(n) else {
+                    break;
+                };
+                *slot = Progress {
+                    handle: q.handle,
+                    node,
+                    value: q.submitted,
+                };
+                n += 1;
                 q.completed = q.submitted;
                 q.in_flight = 0;
-                if let Some(slot) = out.get_mut(n) {
-                    *slot = Progress {
-                        handle: q.handle,
-                        node,
-                        value: q.submitted,
-                    };
-                    n += 1;
-                }
             }
         }
         n
@@ -449,9 +462,13 @@ mod tests {
         assert_eq!(t.accept(q, 8), Err(NvStatus::INVALID_ARGUMENT));
         assert_eq!(t.in_flight(q), 3);
         // A value never submitted, then real ones out of order.
-        assert_eq!(t.finished(q, 10, 1), None);
+        assert_eq!(t.finished(q, 10), None);
+        // A value between two submitted ones was never submitted either.
+        assert_eq!(t.finished(q, 7), None);
+        assert_eq!(t.finished(q, 8), None);
+        assert_eq!(t.in_flight(q), 3);
         assert_eq!(
-            t.finished(q, 6, 2),
+            t.finished(q, 6),
             Some(Progress {
                 handle: q,
                 node: 3,
@@ -459,23 +476,38 @@ mod tests {
             })
         );
         assert_eq!(t.in_flight(q), 1);
-        assert_eq!(t.finished(q, 5, 1), None);
-        assert_eq!(t.finished(q, 6, 1), None);
-        assert_eq!(t.finished(q, 9, 1).unwrap().value, 9);
+        assert_eq!(t.finished(q, 5), None);
+        assert_eq!(t.finished(q, 6), None);
+        assert_eq!(t.finished(q, 9).unwrap().value, 9);
         assert_eq!(t.in_flight(q), 0);
         assert_eq!(t.submissions, 3);
     }
 
     #[test]
-    fn in_flight_never_reads_idle_while_work_is_out() {
+    fn depth_bounds_the_unfinished_work_of_a_queue() {
         let mut t = Table::new();
         let q = t.create(1, 0).unwrap();
         t.bind(q, 1);
-        t.accept(q, 1).unwrap();
-        t.accept(q, 2).unwrap();
-        // A caller that over-counts what finished cannot empty the queue.
-        t.finished(q, 1, 50).unwrap();
-        assert_eq!(t.in_flight(q), 1);
+        for v in 1..=DEPTH as u64 {
+            assert_eq!(t.accept(q, v), Ok(1));
+        }
+        assert_eq!(
+            t.accept(q, DEPTH as u64 + 1),
+            Err(NvStatus::INSUFFICIENT_RESOURCES)
+        );
+        assert_eq!(t.submitted(q), DEPTH as u64);
+        // One report for the first half makes room for as many again.
+        assert_eq!(t.finished(q, DEPTH as u64 / 2).unwrap().value, 16);
+        assert_eq!(t.in_flight(q), DEPTH as u32 / 2);
+        for v in 0..DEPTH as u64 / 2 {
+            assert_eq!(t.accept(q, 100 + v), Ok(1));
+        }
+        assert_eq!(t.accept(q, 200), Err(NvStatus::INSUFFICIENT_RESOURCES));
+        assert_eq!(
+            t.finished(q, 100 + DEPTH as u64 / 2 - 1).unwrap().value,
+            115
+        );
+        assert_eq!(t.in_flight(q), 0);
     }
 
     #[test]
@@ -510,7 +542,7 @@ mod tests {
             })
         );
         assert_eq!(t.destroy(b), Err(NvStatus::OBJECT_NOT_FOUND));
-        assert_eq!(t.finished(b, 1, 1), None);
+        assert_eq!(t.finished(b, 1), None);
         assert_eq!(t.in_use(), 0);
         assert_eq!(t.nodes(), 0);
     }
@@ -547,7 +579,31 @@ mod tests {
         assert_eq!(t.accept(a, 12), Err(NvStatus::INVALID_ARGUMENT));
         assert_eq!(t.accept(a, 13), Ok(1));
         // A late completion of faulted work is not reported twice.
-        assert_eq!(t.finished(a, 11, 1), None);
+        assert_eq!(t.finished(a, 11), None);
+    }
+
+    #[test]
+    fn engine_reset_keeps_what_does_not_fit_for_the_next_call() {
+        let mut t = Table::new();
+        let a = t.create(1, 3).unwrap();
+        let b = t.create(1, 3).unwrap();
+        t.bind(a, 1);
+        t.bind(b, 2);
+        t.accept(a, 4).unwrap();
+        t.accept(b, 7).unwrap();
+        let mut one = [Progress {
+            handle: 0,
+            node: 0,
+            value: 0,
+        }];
+        assert_eq!(t.engine_reset(3, &mut []), 0);
+        assert_eq!((t.in_flight(a), t.in_flight(b)), (1, 1));
+        assert_eq!(t.engine_reset(3, &mut one), 1);
+        assert_eq!((one[0].handle, one[0].value), (a, 4));
+        assert_eq!(t.in_flight(b), 1);
+        assert_eq!(t.engine_reset(3, &mut one), 1);
+        assert_eq!((one[0].handle, one[0].value), (b, 7));
+        assert_eq!(t.engine_reset(3, &mut one), 0);
     }
 
     #[test]
