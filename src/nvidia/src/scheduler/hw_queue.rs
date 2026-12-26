@@ -402,6 +402,15 @@ impl Table {
         }
     }
 
+    /// The queues that accept submissions, as (handle, context, node,
+    /// binding); binding zero means no channel.
+    pub fn live(&self) -> impl Iterator<Item = (u32, u32, u32, u32)> + '_ {
+        self.queues
+            .iter()
+            .filter(|q| q.state == State::Live)
+            .map(|q| (q.handle, q.context, q.node, q.binding))
+    }
+
     /// Bit `n`: node `n` has a queue Dxgkrnl can submit to.
     pub fn nodes(&self) -> u32 {
         self.queues
@@ -426,6 +435,17 @@ pub const NODE_CONTEXT_SCHEDULING: u32 = 1;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn live_lists_context_node_and_binding() {
+        let mut t = Table::new();
+        let a = t.create(1, 0).unwrap();
+        let b = t.create(2, 0).unwrap();
+        assert_eq!(t.bind(b, 7), NvStatus::OK);
+        assert!(t.live().eq([(a, 1, 0, 0), (b, 2, 0, 7)]));
+        t.destroy(a).unwrap();
+        assert!(t.live().eq([(b, 2, 0, 7)]));
+    }
 
     #[test]
     fn handles_are_nonzero_and_unique_across_wrap() {
