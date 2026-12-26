@@ -6151,6 +6151,15 @@ unsafe fn bind_hw_queue(ctx: &mut WddmAdapterContext, handle: u32, context: u32,
         hw.channels[parent].vaspace_idx,
         hw.channels[parent].owner_pid,
     );
+    // Queue creation and `DxgkDdiSetRootPageTable` may both come here; under
+    // `gsp_lock` the second finds the queue bound and leaves it alone.
+    let bound = {
+        let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
+        ctx.wddm_state.hwq.binding(handle).is_some()
+    };
+    if bound {
+        return;
+    }
     let key = hwq::channel_key(handle);
     let Some(ch) = (unsafe { hw.ensure_channel_live(gsp, &mut ctx.bar0_map, key, node, va, 0) })
     else {
@@ -6367,6 +6376,12 @@ fn drain_hw_queues(ctx: &mut WddmAdapterContext) -> bool {
         return true;
     };
     let _guard = unsafe { (&*(&raw const ctx.state_lock)).lock_raise_to_dpc() };
+    // A context that failed since its work was accepted starts nothing more.
+    for (handle, owner, _, _) in ctx.wddm_state.hwq.live() {
+        if ctx.wddm_state.context_failed(owner) {
+            ctx.hwq_run.drop_waiting(handle);
+        }
+    }
     let mut channels = QueueChannels {
         hw: unsafe { &mut *ctx.hw_exec },
         bar0: &mut ctx.bar0_map,

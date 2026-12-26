@@ -455,4 +455,24 @@ fn present_on_a_tracked_queue_is_refused() {
         assert_eq!(status, NOT_SUPPORTED);
         unsafe { dxgk_ddi_destroy_hw_queue(queue.cast()) };
     });
+    });
+}
+
+#[test]
+fn waiting_work_of_a_queue_can_be_dropped_and_is_not_finished() {
+    let mut table = Table::new();
+    let mut ring = unsafe { Box::<run::Run>::new_zeroed().assume_init() };
+    let a = table.create(1, 0).unwrap();
+    table.bind(a, 7);
+    queued(&mut table, &mut ring, a, 1);
+    ring.drop_waiting(a);
+    let mut gpu = Fake {
+        reached: u32::MAX / 4,
+        room: 1,
+        gone: false,
+        sent: std::vec::Vec::new(),
+    };
+    assert_eq!(ring.drain(&mut table, &mut gpu), 0);
+    assert!(gpu.sent.is_empty());
+    assert_eq!(table.in_flight(a), 1);
 }

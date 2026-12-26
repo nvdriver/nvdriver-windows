@@ -11,8 +11,10 @@
 
 use nv_win_core::scheduler::hw_queue::{Table, CAPACITY};
 
-/// Submissions waiting or running, over all queues.
-pub(crate) const RING: usize = 256;
+/// Submissions waiting or running, over all queues: room for every queue at
+/// twice the in-flight limit the node reports, as a buffer may be retired here
+/// after Dxgkrnl saw its progress fence.
+pub(crate) const RING: usize = CAPACITY * 16;
 /// Largest range one GP entry can name.
 const CHUNK: u32 = 0x7f_fffc;
 /// GP entries per submission.
@@ -126,6 +128,12 @@ impl Run {
         true
     }
 
+    /// Drops what still waits on a queue that may start nothing more. It is
+    /// not reported as finished.
+    pub(crate) fn drop_waiting(&mut self, handle: u32) {
+        self.retain(|work| work.fence != 0 || work.handle != handle);
+    }
+
     /// Drops everything of a destroyed or lost queue.
     pub(crate) fn forget(&mut self, handle: u32) {
         self.retain(|work| work.handle != handle);
@@ -176,6 +184,9 @@ impl Run {
             }
         });
         let mut waiting = 0;
+        // Queues with waiting work already passed over in this round.
+        let mut blocked = [0u32; CAPACITY];
+        let mut blocked_len = 0;
         let mut i = 0;
         while i < self.len {
             let work = self.work[i];
@@ -183,9 +194,7 @@ impl Run {
             if work.fence != 0 {
                 continue;
             }
-            let behind = self.work[..i - 1]
-                .iter()
-                .any(|w| w.handle == work.handle && w.fence == 0);
+            let behind = blocked[..blocked_len].contains(&work.handle);
             let sent = match entries(work.va, work.size) {
                 _ if behind => Sent::Busy,
                 None => Sent::Gone,
@@ -204,7 +213,13 @@ impl Run {
             };
             match sent {
                 Sent::Yes => {}
-                Sent::Busy => waiting += 1,
+                Sent::Busy => {
+                    waiting += 1;
+                    if !behind && blocked_len < CAPACITY {
+                        blocked[blocked_len] = work.handle;
+                        blocked_len += 1;
+                    }
+                }
                 Sent::Gone => {
                     self.work.copy_within(i..self.len, i - 1);
                     self.len -= 1;
