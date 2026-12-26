@@ -1081,6 +1081,94 @@ fn handle_thermal_temp(params: &mut [u8]) -> NvStatus {
     NvStatus::OK
 }
 
+/// `NV2080_CTRL_CMD_THERMAL_SYSTEM_EXECUTE_V2` (`0x2080_0513`, 1,432 bytes).
+///
+/// Follows the stock two-pass cache + execute sequence (`_nv058657rm` -> `_nv058656rm`,
+/// ported from `nvdriver/nvdriver` `20b129c9`):
+/// - Validates exact 1,432-byte struct size (`NV_ERR_INVALID_PARAM_STRUCT = 0x3a`),
+///   instruction count `<= 32` (`NV_ERR_INVALID_ARGUMENT = 0x1f`), and
+///   `(clientAPIVersion == 1, clientAPIRevision == 0, clientInstructionSizeOf == 0x2c)`
+///   (`NV_ERR_NOT_SUPPORTED = 0x56`).
+/// - Clears every `executed` flag before executing.
+/// - Pass 1 answers cached static topology (`0x500`, `0x510`, `0x520`, `0x101`, `0x301`, `0x540`)
+///   and live sensor 0 temperature (`0x1500` when `temp_celsius > 0`), accumulating into the
+///   caller's `successfulInstructions` word (`+0x10`).
+/// - Pass 2 runs remaining instructions (`0x100`, `0x300`, missing temperature `0x1500`, invalid
+///   indices -> `NV_ERR_GENERIC = 0xffff`, unsupported opcodes -> `NV_ERR_INVALID_ARGUMENT`),
+///   resetting `successfulInstructions` to the pass-2 success count and stopping at the first
+///   error unless `executeFlags` bit 0 (`IGNORE_FAIL`) is set.
+#[inline(never)]
+pub fn thermal_system_execute_v2(temp_celsius: i32, params: &mut [u8]) -> NvStatus {
+    const SIZE: usize = super::stock_local::THERMAL_SYSTEM_EXECUTE_V2_SIZE;
+    const INVALID_PARAM_STRUCT: NvStatus = NvStatus(0x3a);
+    const GENERIC: NvStatus = NvStatus(0xffff);
+
+    if params.len() != SIZE {
+        return INVALID_PARAM_STRUCT;
+    }
+    let count = rd32(params, 20) as usize;
+    if count > 32 {
+        return NvStatus::INVALID_ARGUMENT;
+    }
+    if rd32(params, 0) != 1 || rd32(params, 4) != 0 || rd32(params, 8) != 0x2c {
+        return NvStatus::NOT_SUPPORTED;
+    }
+    super::stock_local::prepare_forward(cmd::NV2080_CTRL_CMD_THERMAL_SYSTEM_EXECUTE_V2, params);
+
+    let mut ok_count = rd32(params, 16);
+    let mut left = false;
+    for i in 0..count {
+        let base = 24 + 44 * i;
+        let (at, answer) = match (rd32(params, base + 8), rd32(params, base + 12)) {
+            (0x500, _) => (12, 1),         // 1 sensor (GPU)
+            (0x510 | 0x520, 0) => (16, 0), // sensor 0 provider / target index = 0
+            (0x101 | 0x301, 0) => (16, 1), // TARGET_GPU = 1 / PROVIDER_TYPE_GPU_INTERNAL = 1
+            (0x540, 0) => {
+                wr32(params, base + 20, 127); // 0..127 C range
+                (16, 0)
+            }
+            (0x1500, 0) if temp_celsius > 0 => (16, temp_celsius as u32),
+            _ => {
+                left = true;
+                continue;
+            }
+        };
+        wr32(params, base + at, answer);
+        wr32(params, base, 0);
+        wr32(params, base + 4, 1);
+        ok_count = ok_count.wrapping_add(1);
+    }
+    if left {
+        ok_count = 0;
+        let ignore_fail = rd32(params, 12) & 1 != 0;
+        for i in 0..count {
+            let base = 24 + 44 * i;
+            if rd32(params, base + 4) != 0 {
+                continue;
+            }
+            let result = match (rd32(params, base + 8), rd32(params, base + 12)) {
+                (0x100 | 0x300, _) => {
+                    wr32(params, base + 12, 1); // 1 target / provider (GPU)
+                    NvStatus::OK
+                }
+                (0x1500, 0) => NvStatus::NOT_SUPPORTED, // no live reading available
+                // No such target, provider, or sensor index.
+                (0x101 | 0x301 | 0x510 | 0x520 | 0x540 | 0x1500, _) => GENERIC,
+                _ => NvStatus::INVALID_ARGUMENT,
+            };
+            wr32(params, base, result.0);
+            wr32(params, base + 4, 1);
+            if result == NvStatus::OK {
+                ok_count += 1;
+            } else if !ignore_fail {
+                break;
+            }
+        }
+    }
+    wr32(params, 16, ok_count);
+    NvStatus::OK
+}
+
 #[inline(never)]
 fn handle_clk_info(specs: &ChipSpecs, params: &mut [u8]) -> NvStatus {
     if params.len() < 12 {
@@ -1340,8 +1428,8 @@ pub(super) fn dispatch_registered(
         // request was denied before writing either attribute array.
         super::engines::ATTR_CMD if params.len() == super::engines::ATTR_SIZE => NvStatus(0x1b),
         cmd::NV2080_CTRL_CMD_GPU_GET_INFO_V2 => handle_gpu_info_v2(identity, params),
-        cmd::NV2080_CTRL_CMD_THERMAL_GET_TEMPERATURE
-        | cmd::NV2080_CTRL_CMD_THERMAL_SYSTEM_EXECUTE_V2 => handle_thermal_temp(params),
+        cmd::NV2080_CTRL_CMD_THERMAL_GET_TEMPERATURE => handle_thermal_temp(params),
+        cmd::NV2080_CTRL_CMD_THERMAL_SYSTEM_EXECUTE_V2 => thermal_system_execute_v2(0, params),
         cmd::NV2080_CTRL_CMD_FIFO_GET_INFO => handle_fifo_info(params),
         cmd::NV2080_CTRL_CMD_GR_GET_INFO_V2 => handle_gr_info_v2(&specs, params),
         cmd::NV2080_CTRL_CMD_FB_GET_INFO_V2 | cmd::NV2080_CTRL_CMD_BUS_GET_INFO_V2
@@ -2007,5 +2095,171 @@ mod tests {
         assert_eq!(normalize_ce_engine_type(0x33), None);
         assert_eq!(normalize_ce_engine_type(0x3e), None);
         assert_eq!(normalize_ce_engine_type(0x54), None);
+    }
+
+    #[test]
+    fn thermal_system_execute_v2_reports_gpu_internal_controller_and_indices() {
+        let mut p = [0u8; 1432];
+        wr32(&mut p, 0, 1);
+        wr32(&mut p, 8, 0x2c);
+        // Query sequence matching stock _nv059402rm / _nv058657rm for nvmlDeviceGetThermalSettings.
+        let ops: [(u32, u32); 10] = [
+            (0x100, 0),  // target count -> 1
+            (0x300, 0),  // provider count -> 1
+            (0x500, 0),  // sensor count -> 1
+            (0x510, 0),  // sensor 0 provider index -> 0
+            (0x520, 0),  // sensor 0 target index -> 0
+            (0x301, 0),  // provider 0 type -> 1 (PROVIDER_TYPE_GPU_INTERNAL)
+            (0x101, 0),  // target 0 type -> 1 (TARGET_GPU)
+            (0x540, 0),  // sensor 0 range -> 0..127
+            (0x1500, 0), // sensor 0 temp -> 42
+            (0x301, 1),  // no provider 1 -> NV_ERR_GENERIC (never temperature)
+        ];
+        wr32(&mut p, 20, ops.len() as u32);
+        for (i, &(op, arg)) in ops.iter().enumerate() {
+            let base = 24 + 44 * i;
+            wr32(&mut p, base + 8, op);
+            wr32(&mut p, base + 12, arg);
+            wr32(&mut p, base + 16, 0xdead_beef);
+        }
+        assert_eq!(thermal_system_execute_v2(42, &mut p), NvStatus::OK);
+        assert_eq!(rd32(&p, 16), 2); // 0x100 and 0x300 answered in pass 2
+        assert_eq!(rd32(&p, 24 + 12), 1); // 0x100 count
+        assert_eq!(rd32(&p, 24 + 44 + 12), 1); // 0x300 count
+        assert_eq!(rd32(&p, 24 + 44 * 2 + 12), 1); // 0x500 count
+        assert_eq!(rd32(&p, 24 + 44 * 3 + 16), 0); // 0x510(0) provider idx = 0
+        assert_eq!(rd32(&p, 24 + 44 * 4 + 16), 0); // 0x520(0) target idx = 0
+        assert_eq!(rd32(&p, 24 + 44 * 5 + 16), 1); // 0x301(0) GPU_INTERNAL = 1
+        assert_eq!(rd32(&p, 24 + 44 * 6 + 16), 1); // 0x101(0) TARGET_GPU = 1
+        assert_eq!(rd32(&p, 24 + 44 * 7 + 16), 0); // 0x540(0) min = 0
+        assert_eq!(rd32(&p, 24 + 44 * 7 + 20), 127); // 0x540(0) max = 127
+        assert_eq!(rd32(&p, 24 + 44 * 8 + 16), 42); // 0x1500(0) temp = 42
+        assert_eq!(rd32(&p, 24 + 44 * 9), 0xffff); // 0x301(1) NV_ERR_GENERIC
+        assert_eq!(rd32(&p, 24 + 44 * 9 + 4), 1);
+        assert_eq!(rd32(&p, 24 + 44 * 9 + 16), 0xdead_beef);
+
+        // Without a live temperature (0), provider/target type stay 1 while 0x1500 returns NOT_SUPPORTED.
+        let mut p0 = [0u8; 1432];
+        wr32(&mut p0, 0, 1);
+        wr32(&mut p0, 8, 0x2c);
+        wr32(&mut p0, 20, 3);
+        wr32(&mut p0, 24 + 8, 0x301);
+        wr32(&mut p0, 24 + 44 + 8, 0x101);
+        wr32(&mut p0, 24 + 88 + 8, 0x1500);
+        assert_eq!(
+            dispatch_rm_control(
+                None,
+                cmd::NV2080_CTRL_CMD_THERMAL_SYSTEM_EXECUTE_V2,
+                &mut p0
+            ),
+            NvStatus::OK
+        );
+        assert_eq!(rd32(&p0, 16), 0);
+        assert_eq!(rd32(&p0, 24 + 16), 1);
+        assert_eq!(rd32(&p0, 24 + 44 + 16), 1);
+        assert_eq!(rd32(&p0, 24 + 88 + 4), 1);
+        assert_eq!(rd32(&p0, 24 + 88), NvStatus::NOT_SUPPORTED.0);
+
+        // Struct-size, count, and header validation.
+        assert_eq!(
+            thermal_system_execute_v2(42, &mut [0u8; 1431]),
+            NvStatus(0x3a)
+        );
+        let mut bad_count = [0u8; 1432];
+        wr32(&mut bad_count, 0, 1);
+        wr32(&mut bad_count, 8, 0x2c);
+        wr32(&mut bad_count, 20, 33);
+        assert_eq!(
+            thermal_system_execute_v2(42, &mut bad_count),
+            NvStatus::INVALID_ARGUMENT
+        );
+        let mut bad_hdr = [0u8; 1432];
+        wr32(&mut bad_hdr, 0, 2);
+        wr32(&mut bad_hdr, 8, 0x2c);
+        assert_eq!(
+            thermal_system_execute_v2(42, &mut bad_hdr),
+            NvStatus::NOT_SUPPORTED
+        );
+    }
+
+    #[test]
+    fn thermal_system_execute_v2_stops_at_an_error_like_stock() {
+        const ERROR: u32 = 0xffff;
+        let run2 = |flags: u32, initial_count: u32, ops: [(u32, u32); 2]| {
+            let mut p = [0u8; 1432];
+            for (at, value) in [
+                (0, 1),
+                (8, 0x2c),
+                (12, flags),
+                (16, initial_count),
+                (20, ops.len() as u32),
+            ] {
+                wr32(&mut p, at, value);
+            }
+            for (i, &(op, arg)) in ops.iter().enumerate() {
+                for (at, value) in [(0, 0xdead), (4, 1), (8, op), (12, arg)] {
+                    wr32(&mut p, 24 + 44 * i + at, value);
+                }
+            }
+            assert_eq!(thermal_system_execute_v2(42, &mut p), NvStatus::OK);
+            let row = |i: usize| (rd32(&p, 24 + 44 * i), rd32(&p, 24 + 44 * i + 4));
+            ([row(0), row(1)], rd32(&p, 16))
+        };
+
+        // `(0xdead, 0)` means the instruction was cleared and left unexecuted.
+        for (flags, ops, rows, count) in [
+            (0, [(0x301, 1), (0x300, 0)], [(ERROR, 1), (0xdead, 0)], 0),
+            (1, [(0x301, 1), (0x300, 0)], [(ERROR, 1), (0, 1)], 1),
+            (0, [(0x300, 0), (0x301, 1)], [(0, 1), (ERROR, 1)], 1),
+            (0, [(0x301, 1), (0x301, 0)], [(ERROR, 1), (0, 1)], 0), // 2nd answered in pass 1
+            (0, [(0x301, 0), (0x1500, 0)], [(0, 1), (0, 1)], 7),    // both pass 1: count adds to 5
+            (
+                0,
+                [(0x7777, 0), (0x100, 0)],
+                [(NvStatus::INVALID_ARGUMENT.0, 1), (0xdead, 0)],
+                0,
+            ),
+            (
+                1,
+                [(0x7777, 0), (0x100, 0)],
+                [(NvStatus::INVALID_ARGUMENT.0, 1), (0, 1)],
+                1,
+            ),
+        ] {
+            assert_eq!(run2(flags, 5, ops), (rows, count), "{flags} {ops:x?}");
+        }
+
+        // Wrapping pass-1 accumulation (u32::MAX + 1 == 0) and flag bit 1 alone does not ignore errors.
+        let mut p3 = [0u8; 1432];
+        wr32(&mut p3, 0, 1);
+        wr32(&mut p3, 8, 0x2c);
+        wr32(&mut p3, 12, 2);
+        wr32(&mut p3, 16, 5);
+        wr32(&mut p3, 20, 3);
+        for (i, &(op, arg)) in [(0x301, 1), (0x540, 0), (0x100, 0)].iter().enumerate() {
+            wr32(&mut p3, 24 + 44 * i, 0xdead);
+            wr32(&mut p3, 24 + 44 * i + 4, 1);
+            wr32(&mut p3, 24 + 44 * i + 8, op);
+            wr32(&mut p3, 24 + 44 * i + 12, arg);
+        }
+        assert_eq!(thermal_system_execute_v2(42, &mut p3), NvStatus::OK);
+        assert_eq!(rd32(&p3, 16), 0);
+        assert_eq!((rd32(&p3, 24), rd32(&p3, 28)), (ERROR, 1));
+        assert_eq!((rd32(&p3, 24 + 44), rd32(&p3, 24 + 48)), (0, 1));
+        assert_eq!((rd32(&p3, 24 + 88), rd32(&p3, 24 + 92)), (0xdead, 0));
+
+        // Every indexed opcode with out-of-range arg 1 returns NV_ERR_GENERIC.
+        for op in [0x101u32, 0x301, 0x510, 0x520, 0x540, 0x1500] {
+            let mut p1 = [0u8; 1432];
+            wr32(&mut p1, 0, 1);
+            wr32(&mut p1, 8, 0x2c);
+            wr32(&mut p1, 16, 5);
+            wr32(&mut p1, 20, 1);
+            wr32(&mut p1, 24 + 8, op);
+            wr32(&mut p1, 24 + 12, 1);
+            assert_eq!(thermal_system_execute_v2(42, &mut p1), NvStatus::OK);
+            assert_eq!((rd32(&p1, 24), rd32(&p1, 28)), (ERROR, 1), "{op:#x}");
+            assert_eq!(rd32(&p1, 16), 0);
+        }
     }
 }

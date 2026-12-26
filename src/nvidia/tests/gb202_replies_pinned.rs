@@ -9,11 +9,14 @@
 //! change (main abe030c) and are identical after it. A digest that moves means
 //! a GB202 reply byte or status changed.
 //!
-//! The control digest was moved once on purpose, by the second batch of host
-//! answers (#293): client control `0x274` (UUID lookup) is answered where it
-//! was not supported, and the NVLink caps reply `0x20803001` carries the stock
-//! version codes. A sweep of main against that branch showed no other entry
-//! different.
+//! The control digest was moved on purpose:
+//! - By the second batch of host answers (#293): client control `0x274` (UUID
+//!   lookup) is answered where it was not supported, and the NVLink caps reply
+//!   `0x20803001` carries the stock version codes.
+//! - By the stock two-pass `NV2080_CTRL_CMD_THERMAL_SYSTEM_EXECUTE_V2`
+//!   (`0x20800513`, 1,432 B) executor: non-1,432-byte requests now return
+//!   `NV_ERR_INVALID_PARAM_STRUCT` (`0x3a`) untouched instead of writing `38`
+//!   at `+0x04` and returning `NV_OK`. No other command in the sweep changed.
 //!
 //! The second half checks the other direction: chips that are not GB202 do
 //! not receive the GB202 values.
@@ -103,7 +106,7 @@ fn private_digest(id: Option<ProbedIdentity>) -> u64 {
     hash
 }
 
-const GB202_CONTROL_DIGEST: u64 = 0x85f0_8c51_58e8_7686;
+const GB202_CONTROL_DIGEST: u64 = 0x43c1_2895_2fec_d1ae;
 const GB202_PRIVATE_DIGEST: u64 = 0x5df3_78ee_388b_0e63;
 
 #[test]
