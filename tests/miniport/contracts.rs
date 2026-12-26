@@ -2087,6 +2087,82 @@ fn check_accepted_work_fault(lazy_sibling: bool) {
     });
 }
 
+// Safety watchdog, stop load step 1: while submissions are refused, queued
+// client work is reported as faulted in order and its context takes no
+// more; when they are accepted again the context stays marked and another
+// context is served as before.
+#[test]
+fn refused_submissions_fault_queued_client_work_and_mark_the_context() {
+    with_adapter(|ctx| {
+        let mut trace = InterruptTrace::default();
+        set_trace(ctx, &mut trace);
+        ctx.hw_exec = unsafe { HwExecManager::alloc_uninit() };
+        assert!(!ctx.hw_exec.is_null());
+        let device = ctx.wddm_state.create_device(0).unwrap();
+        let mut c = context(ctx);
+        c.handle = ctx.wddm_state.create_context(device, 0, 1).unwrap();
+        let mut private = [0u8; 0x40];
+        let mut submit = |ctx: &mut WddmAdapterContext, c: &mut WddmContextWrapper, fence| {
+            let mut a: DxgkArgSubmitCommandVirtual = unsafe { core::mem::zeroed() };
+            a.h_context = from_mut(c).cast();
+            a.dma_buffer_virtual_address = 0x400000;
+            a.dma_buffer_size = 84;
+            a.dma_buffer_private_data = private.as_mut_ptr().cast();
+            a.dma_buffer_private_data_size = private.len() as u32;
+            a.submission_fence_id = fence;
+            unsafe { dxgk_ddi_submit_command_virtual(from_mut(ctx).cast(), &a) }
+        };
+        let words = |ctx: &WddmAdapterContext| {
+            let mut out = [0u8; oc::STATE_WORDS * 4];
+            ctx.oc.report(&mut out).unwrap();
+            // Blocked and refused: words 14 and 15 of the report.
+            (
+                u32::from_le_bytes(out[56..60].try_into().unwrap()),
+                u32::from_le_bytes(out[60..64].try_into().unwrap()),
+            )
+        };
+        assert_eq!(words(ctx), (0, 0));
+        let mut rt = oc::Runtime::new();
+        // Step 1 as the watchdog takes it: a lost sensor, a restore that cannot be done.
+        let arming = oc::Arming {
+            armed: true,
+            limits: nv_win_core::gpu::oc_watchdog::Limits::DEFAULT,
+            force: oc::FORCE_SENSOR_LOST,
+        };
+        for t in 0..8 {
+            unsafe { rt.tick(ctx, 1000 + 100 * t, &arming) };
+            if ctx.oc.blocked() {
+                break;
+            }
+        }
+        assert!(ctx.oc.blocked());
+        // The submit call still accepts: the refusal is in order, at dispatch.
+        assert_eq!(submit(ctx, &mut c, 1), 0);
+        assert_eq!(submit(ctx, &mut c, 2), 0);
+        unsafe {
+            service_deferred_submissions(ctx);
+        }
+        assert_eq!(words(ctx), (1, 2));
+        assert_eq!(trace.packets, [[9, 1, 0, 0, 0, 0], [9, 2, 0, 0, 0, 0]]);
+        assert!(trace.packets.iter().all(|p| p[0] != 1));
+        assert_eq!(ctx.tracking[0].outstanding(), 0);
+        assert!(ctx.wddm_state.context_failed(c.handle));
+        assert_eq!(submit(ctx, &mut c, 3), NtStatus::INVALID_PARAMETER.raw());
+        // A restart of the device accepts work again; nothing is counted as refused then.
+        ctx.oc.reset();
+        let mut other = context(ctx);
+        other.handle = ctx.wddm_state.create_context(device, 0, 1).unwrap();
+        assert_eq!(submit(ctx, &mut other, 4), 0);
+        unsafe {
+            service_deferred_submissions(ctx);
+        }
+        assert_eq!(words(ctx), (0, 0));
+        unsafe { rt.release() };
+        unsafe { ExFreePoolWithTag(ctx.hw_exec.cast(), NVWIN_POOL_TAG) };
+        ctx.hw_exec = null_mut();
+    });
+}
+
 #[test]
 fn failed_context_cannot_keep_queued_work_waiting_for_ring_space() {
     with_adapter(|ctx| {
@@ -7600,6 +7676,26 @@ fn adapter_queries_reach_the_firmware_one_at_a_time() {
         }
         ctx.gsp_session = null_mut();
         assert_eq!(crate::host::pool_balance(), base);
+    });
+}
+
+#[test]
+fn stopping_client_channels_keeps_the_paging_lanes_records() {
+    with_adapter(|ctx| {
+        let paging = gp_lane(nv_win_core::wddm_state::PAGING_NODE, 0).unwrap();
+        let client = (0..GP_LANES).find(|&l| !paging_lane(l)).unwrap();
+        assert!(paging_lane(paging) && paging_lane(paging + 7));
+        for lane in [paging, client] {
+            accept_submission(&ctx.lanes[lane], &mut ctx.tracking[lane], 1, 1, 7, true);
+            assert_eq!(ctx.tracking[lane].outstanding(), 1);
+        }
+        // The watchdog's stop: client lanes only.
+        discard_records(&mut ctx.tracking, true);
+        assert_eq!(ctx.tracking[paging].outstanding(), 1);
+        assert_eq!(ctx.tracking[client].outstanding(), 0);
+        // The timeout reset: every lane.
+        discard_records(&mut ctx.tracking, false);
+        assert_eq!(ctx.tracking[paging].outstanding(), 0);
     });
 }
 

@@ -4,6 +4,33 @@ Running engineering log for `nvdriver-windows` (latest status at the top). Updat
 
 ---
 
+## 2026-12-25 · Overclock watchdog: fixes after the first hardware run (build number stays 20.0.16.2605, host work only)
+
+Branch `feat/oc-watchdog`, merged with main `068c667`. Hardware run of head `a8313f7`: `docs/OVERCLOCK_DESIGN.md` 4.1.2.
+
+- `IOCTL_NV_ADMIN_OC_STATE` is `0x08DE00F8` (was the kernel log's `0x08DE00F0`); `tools/oc_state.py` follows; a host test keeps the control device's numbers distinct. The report is 21 words, version 2: word 20 is the longest thermal poll in microseconds, flags bit 2 says a limit above default is set.
+- A back off never raises a limit: the power default is sent only after a set above it (`set_gate::power_limit_raises`, `GspRuntimeSession::power_raised`). `TABLE_CURRENT` is `TABLE_DEFAULT`.
+- `IOCTL_NV_ADMIN_TRIAL` refuses a mask from a caller without administrator rights (`STATUS_ACCESS_DENIED`, klog `TrialDeny`); reading stays open.
+- Watchdog: 3 C hysteresis for leaving a back off and for a resume, 5 s minimum stop, no return to watching on a sample without a reading or while a fault, power or fan condition is reported. The still-rising rule is unchanged.
+- [V] offline only. To re-check on the card: state readable through `tools/oc_state.py` unmodified; stage 3a one back off per crossing; stage 3b a 500 W limit stays 500 W through a back off (no `OcPwrDef`) and the run finishes; stage 4 a stop lasts at least 5 s and resumes below threshold minus 3 C; `OcForce` 2 one back off; an unelevated mask write is refused; `poll_max_us` at idle and under load. Scripts that replace the mask must run elevated.
+
+## 2026-12-25 · Overclock design step 2: thermal channels, safety watchdog, restore-defaults path (trial build 20.0.16.2605, pre-flight, nothing run on hardware)
+
+Branch `feat/oc-watchdog` on `cfd856a`. `docs/OVERCLOCK_DESIGN.md` 4.1 and 4.1.1; Linux issues #269, #270. Host work only: no build of the `.sys`, no VM, no GPU.
+
+- What it adds: the 4.1 state machine (`src/nvidia/src/gpu/oc_watchdog.rs`), the thermal channel codec (`src/nvidia/src/gpu/thermal_channels.rs`), `GspRuntimeSession::poll_thermal` and `restore_power_default`, the glue on the completion thread (`kernel-wddm/src/dxgk/oc.rs`), the read-only `IOCTL_NV_ADMIN_OC_STATE` (`0x08DE00F0`), and the refusal of client work at dispatch while a stop is in force.
+- What it cannot do: no interface raises a setting; the watchdog runs only with `Trial\Exp` bit `0x4000000`. Stop load steps 3 (adapter-wide reset) and 4 (bus-level reset) report "not available", so a stop ends at step 2 or at step 5. Clock, voltage and fan restores are stubs. Power draw, fan tachometer and firmware exception reports are not fed to the watchdog.
+- MEASURED (existing capture `lxm/nv_detail.txt`, this driver and stock on the one RTX 5090): `0x2080853A` is `0x43f0` bytes, header `0x34`, records of `0x44` bytes; 24 channels; primary indices GPU average 1, GPU maximum 0, memory 2; each record's range -40..150 C.
+- READ (stock 621.47 control table): `0x2080853B` is `0x12afc` bytes. INFERRED: header `0x28`, 255 records of `0x12c` bytes, temperature at record `+4` as on 580. No reply of it has been captured. The driver uses the channels only after their GPU temperature agreed with the single read within 20 C.
+- INFERRED: the middle value of the power policy table (`+0x8F8`) at the first read after a firmware start is the default. Whether that value follows a set is not known; the hardware job has to read it after a set.
+- [V] offline: `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`, miniport tests; counts in the PR. The kernel crate type-checks for `x86_64-pc-windows-msvc` in a scratch copy. Not run: `tools/build_sys.ps1` and the PE gate, so the 1,024-byte stack limit is not checked for the new functions.
+- Plan for the VM job (default-range values only; firmware thermal protection untouched), each stage read through `IOCTL_NV_ADMIN_OC_STATE` and the kernel log:
+  1. No `Trial` key: the report stays in state 0 with 0 ticks under a benchmark; scores inside the usual spread.
+  2. `Trial\Exp` = `0x4000000`, no thresholds: state 1, `ThermMap` verdict and `ThermRaw` recorded, the three temperatures compared with `nvidia-smi` at idle and under load; no back off under a benchmark below 83 C.
+  3. `OcBackOffC` below the load temperature, `OcStopC` far above: one back off (`OcWd`, `OcRestore`), the workload keeps running, return to state 1 after cooling. With a power limit set to 500 W before: `OcPwrDef` restores 575 W, and the table's middle value before and after the set is recorded.
+  4. `OcBackOffC`/`OcStopC` both below the load temperature but above idle: steps 1 and 2 (`OcRefuse`, `OcStopCh`, `TdrHung`/`TdrRebld`), whether Windows runs a timeout reset, what the application sees, resume below the back off threshold, a new process renders again.
+  5. Both thresholds below the idle temperature: state 8 after 5 s (`OcUnknown`), submissions refused until the device restarts, clean after a restart.
+  6. `OcForce` = 4 with the thresholds of stage 4: actions 3, 4, 5, 6 in order, ending in state 8. `OcForce` = 1: back off after 500 ms, stop after 2 s more. `OcForce` = 2: a back off every excursion, no stop.
 ## 2026-12-25 · 277 · Silent requests to a hung channel do not count towards a fatal GSP-RM (trial build 20.0.16.2623, pre-flight)
 
 - Merge with main after #291 (the three-unanswered rule of #281): a request of a forced release, or the immediate stop of a hung holder, that gets no reply is recorded as `GspTmo` with d = 1 and is NOT counted towards the session's fatal state (`SessionHealth::expect_silence`). Basis: measured on 2607/2610, GSP-RM answers such a request 1.2 to 1.7 s after the send, after its own recovery of the channel, and every later request was answered. Without this, two silent stops of one hang plus one retry would mark GSP-RM fatal and refuse every later send. The orderly (non-forced) stop that first meets the hang still counts as one. Not yet run on the card with #281's rule present.

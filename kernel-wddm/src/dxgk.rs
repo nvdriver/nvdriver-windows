@@ -9,6 +9,8 @@ mod allocation;
 mod clock;
 #[path = "dxgk/intr.rs"]
 pub(crate) mod intr;
+#[path = "dxgk/oc.rs"]
+pub(crate) mod oc;
 #[path = "dxgk/page_table.rs"]
 mod page_table;
 #[path = "dxgk/paging_sync.rs"]
@@ -528,6 +530,8 @@ pub struct WddmAdapterContext {
     pub d3d_q: [PendingD3dSub; scheduler::DISPATCH_SLOTS],
     pub d3d_q_head: AtomicU32,
     pub d3d_q_tail: AtomicU32,
+    /// Safety watchdog: what other threads read of it. Zero-valid.
+    pub(crate) oc: oc::Shared,
     pub gsp_session: *mut GspRuntimeSession,
     pub hw_exec: *mut HwExecManager,
     poller: poller::Worker,
@@ -2548,6 +2552,13 @@ unsafe extern "system" fn dxgk_ddi_start_device(
         u64::from(crate::hw_exec::exp_mask()),
         0,
     );
+    // Test of the safety watchdog; absent on an installed system.
+    oc::configure(
+        unsafe { driver_settings::trial_dword("OcBackOffC") },
+        unsafe { driver_settings::trial_dword("OcStopC") },
+        unsafe { driver_settings::trial_dword("OcForce") },
+    );
+    unsafe { (*ptr).oc.reset() };
     // Completion by interrupt (issue #153); absent on an installed system.
     let intr_mode = unsafe { driver_settings::trial_dword("IntrCompletion") }.unwrap_or(0);
     intr::MODE.store(intr_mode, Ordering::Relaxed);
@@ -5210,6 +5221,8 @@ unsafe extern "system" fn hw_completion_poller(start_ctx: Pvoid) {
     let mut timed_out = false;
     #[cfg(not(test))]
     let mut high_priority = false;
+    // Safety watchdog of settings away from their default; idle otherwise.
+    let mut watchdog = oc::Runtime::new();
     while !unsafe { (*ptr).poller.stopping() } {
         // The creator finishes output initialization before publication.
         if !unsafe { (*ptr).access.bound() } {
@@ -5259,6 +5272,7 @@ unsafe extern "system" fn hw_completion_poller(start_ctx: Pvoid) {
         let ctx = unsafe { &mut *ptr };
         let mut any_pending = fences_pending;
         any_pending |= unsafe { service_deferred_submissions_ex(ctx, run_retire) };
+        unsafe { watchdog.poll(ctx, cur_us) };
         unsafe { stuck_retry_tick(ctx, cur_us) };
         // Low-latency bounded spin (up to 50 us) when work is in flight or recently active
         // (20 ms burst window) so D3D12 multi-pass frames never hit 15.6 ms timer-tick stalls;
@@ -5290,7 +5304,14 @@ unsafe extern "system" fn hw_completion_poller(start_ctx: Pvoid) {
             }
             // The timeout bounds a lost edge and runs the hang watch; the
             // system timer may round it up to a clock tick.
-            let timeout = if recently_active { 20_000 } else { 200_000 };
+            // A running watchdog samples every 100 ms.
+            let timeout = if recently_active {
+                20_000
+            } else if watchdog.active() {
+                100_000
+            } else {
+                200_000
+            };
             if recently_active {
                 // Experiment: a set event makes the wait below return at once.
                 let _ = unsafe { state.poll_window() };
@@ -5316,6 +5337,7 @@ unsafe extern "system" fn hw_completion_poller(start_ctx: Pvoid) {
             unsafe { KeDelayExecutionThread(0, 0, &interval) };
         }
     }
+    unsafe { watchdog.release() };
     unsafe { PsTerminateSystemThread(0) };
 }
 
@@ -7886,9 +7908,14 @@ unsafe fn service_deferred_submissions_ex(
                     let inline = &item.pre_gp[..item.pre_n as usize];
                     let need_channel =
                         nv_win_core::wddm_state::needs_channel(item.gp_count, inline.len(), counts);
+                    // Safety watchdog, stop load step 1: client work is refused. It takes
+                    // the path of work whose channel is gone below: reported as faulted, in
+                    // order, and its context takes no more. Paging work is never refused.
+                    let refused = need_channel && !withdrawn && !paging_work && ctx.oc.blocked();
+                    let quiet = refused && ctx.oc.count_refused() > 16;
                     // A previous dispatch can mark a context after the DDI has returned.
                     // Its channel must remain visible for fences already issued.
-                    let selected = if need_channel && !withdrawn && !failed {
+                    let selected = if need_channel && !withdrawn && !failed && !refused {
                         hw.find_channel(item.ch)
                     } else {
                         None
@@ -8138,13 +8165,19 @@ unsafe fn service_deferred_submissions_ex(
                             }
                         }
                     } else {
-                        klog::record(
-                            b"D3dNoCh",
-                            u64::from(item.node_ord),
-                            u64::from(item.fence_id),
-                            u64::from(item.ch),
-                            u64::from(item.sequence),
-                        );
+                        if !quiet {
+                            klog::record(
+                                if refused {
+                                    &b"OcRefuse"[..]
+                                } else {
+                                    &b"D3dNoCh"[..]
+                                },
+                                u64::from(item.node_ord),
+                                u64::from(item.fence_id),
+                                u64::from(item.ch),
+                                u64::from(item.sequence),
+                            );
+                        }
                         // Stock tests the context in the submit DDI and refuses
                         // there (140e6239a), and its dispatch runs inside the
                         // DDI, which returns the failure for a missing channel
@@ -8928,6 +8961,46 @@ unsafe fn recover_hung_channels(
     tracking: &mut [scheduler::Tracking; GP_LANES],
     paging_batches: &paging::Batches<256>,
 ) -> bool {
+    unsafe {
+        recover_hung_channels_until(
+            hw_exec,
+            gsp_session,
+            bar0_map,
+            state_lock,
+            tracking,
+            paging_batches,
+            None,
+            false,
+        )
+    }
+}
+
+/// [`recover_hung_channels`] under a deadline in microseconds of unbiased
+/// interrupt time. The deadline is checked before each channel: once it
+/// has passed, the channels not yet reached keep their work and the
+/// result is false (klog `TdrDeadl`: channels left). One channel's own
+/// teardown is not interrupted.
+///
+/// `keep_paging`: the records of the paging node's lanes are left alone.
+/// The timeout reset drops every lane, because Windows resets the whole
+/// adapter then. A caller that stops client channels only must not: a
+/// paging request queued but not yet issued has equal fences, so its
+/// channel is not seen as busy, and dropping its record would lose work
+/// Windows still waits for.
+///
+/// # Safety
+/// As [`recover_hung_channels`].
+#[inline(never)]
+unsafe fn recover_hung_channels_until(
+    hw_exec: *mut HwExecManager,
+    gsp_session: *mut GspRuntimeSession,
+    bar0_map: &mut MappedBar0,
+    state_lock: &SpinLock,
+    tracking: &mut [scheduler::Tracking; GP_LANES],
+    paging_batches: &paging::Batches<256>,
+    deadline_us: Option<u64>,
+    keep_paging: bool,
+) -> bool {
     // One bit per channel slot: the table does not fit the kernel stack as
     // a list of handles. A context has one channel, so no two bits name
     // the same context.
@@ -8962,13 +9035,18 @@ unsafe fn recover_hung_channels(
     // them first, as DestroyContext withdraws them before its release.
     let retained = {
         let _guard = unsafe { state_lock.lock_raise_to_dpc() };
-        for records in tracking.iter_mut() {
-            records.discard();
-        }
+        discard_records(tracking, keep_paging);
         retained_directories(paging_batches, &tracking[..])
     };
     let mut all_released = true;
+    let mut done = 0usize;
     for i in (0..crate::hw_exec::MAX_HW_CHANNELS).filter(|i| hung[i / 64] >> (i % 64) & 1 != 0) {
+        if deadline_passed(deadline_us, unsafe { KeQueryUnbiasedInterruptTime() / 10 }) {
+            klog::record(b"TdrDeadl", (n - done) as u64, done as u64, 0, 0);
+            all_released = false;
+            break;
+        }
+        done += 1;
         // Every record is dropped above, so the channels that joined this
         // channel's group go with it and no slot is left holding a group
         // unless a release fails. A slot released as such a channel by an
@@ -9003,6 +9081,26 @@ unsafe fn recover_hung_channels(
     let still = pending_channel_dma(unsafe { hw_exec.as_ref() }, None);
     klog::record(b"TdrPost", u64::from(still), u64::from(all_released), 0, 0);
     all_released && !still
+}
+
+/// Drops the outstanding records of every lane, or with `keep_paging` of
+/// every lane but the paging node's. Under the state lock.
+fn discard_records(tracking: &mut [scheduler::Tracking; GP_LANES], keep_paging: bool) {
+    for (lane, records) in tracking.iter_mut().enumerate() {
+        if !(keep_paging && paging_lane(lane)) {
+            records.discard();
+        }
+    }
+}
+
+/// True for a lane of the paging node (`wddm_state::gp_lane`: eight lanes a node).
+pub(crate) fn paging_lane(lane: usize) -> bool {
+    lane / 8 == nv_win_core::wddm_state::PAGING_NODE as usize
+}
+
+/// True when `deadline_us` is set and `now_us` has reached it.
+pub(crate) fn deadline_passed(deadline_us: Option<u64>, now_us: u64) -> bool {
+    deadline_us.is_some_and(|end| now_us >= end)
 }
 
 /// Another release pass over quarantined channels, for

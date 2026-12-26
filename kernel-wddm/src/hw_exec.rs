@@ -411,6 +411,9 @@ pub fn exp_mask() -> u32 {
     }
     nv_win_core::wddm_state::effective_exp(EXP.load(Ordering::Relaxed))
 }
+/// Test of the safety watchdog (`dxgk::oc`): the watchdog runs as if a setting were away
+/// from its default, with the thresholds of `Trial\OcBackOffC` and `Trial\OcStopC`.
+pub const EXP_OC_WATCHDOG_TEST: u32 = 0x400_0000;
 
 /// `DxgkDdiSetPowerState` to D3 for a shutdown or restart only records the
 /// state, as before, and leaves GSP-RM running. Without the bit GSP-RM is

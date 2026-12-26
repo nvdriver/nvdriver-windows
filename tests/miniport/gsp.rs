@@ -4521,6 +4521,147 @@ fn private_slot_returns_after_a_completed_invalidate() {
     assert_eq!(crate::host::pool_balance(), before);
 }
 
+#[test]
+fn a_spent_control_budget_sends_nothing() {
+    let mut f = Fixture::new();
+    let s = unsafe { &mut *f.session };
+    s.ready = true;
+    while now_us() < 2 {}
+    s.control_deadline_us = 1;
+    let mut arg = [0x5a; 16];
+    let status = s.forward_rm_control_obj_live(&mut f.bar, 11, 22, 0x2080_852b, &mut arg);
+    assert_eq!(status, Err(NvStatus::TIMEOUT));
+    assert_eq!(arg, [0x5a; 16]);
+    let start = s.queues.cmdq_entry(0) as usize;
+    let mem = unsafe { s.shm_dma.as_mut().unwrap().as_bytes_mut() };
+    assert!(mem[start..start + 0x80].iter().all(|&b| b == 0));
+}
+
+#[test]
+fn a_control_budget_ends_the_reply_wait_early() {
+    let mut f = Fixture::new();
+    let s = unsafe { &mut *f.session };
+    s.ready = true;
+    let start = now_us();
+    s.control_deadline_us = start + 20_000;
+    let mut arg = [0u8; 16];
+    // No reply is scripted: the wait ends at the budget, not at the 500 ms of a request.
+    let status = s.forward_rm_control_obj_live(&mut f.bar, 11, 22, 0x2080_852b, &mut arg);
+    assert_eq!(status, Err(NvStatus::TIMEOUT));
+    assert!(now_us() - start < 100_000, "{}", now_us() - start);
+}
+
+#[test]
+fn a_silent_firmware_costs_one_thermal_poll_its_budget_and_no_verdict_on_the_channels() {
+    let mut f = Fixture::new();
+    let s = unsafe { &mut *f.session };
+    s.ready = true;
+    s.static_info.internal_client = 11;
+    s.internal_subdevice = 22;
+    let mut buf = std::vec![0u8; ThermalSource::BUFFER];
+    for poll in 1..=3u8 {
+        let start = now_us();
+        let sample = unsafe { s.poll_thermal(&mut f.bar, &mut buf) };
+        let spent = now_us() - start;
+        assert!(sample.reading.gpu_mc.is_none());
+        assert_eq!(sample.source, 0);
+        // One budget for all requests of the poll, not 500 ms for each.
+        assert!(
+            spent < ThermalSource::POLL_BUDGET_US + 50_000,
+            "poll {poll}: {spent}"
+        );
+        assert_eq!(s.control_deadline_us, 0);
+        // A probe cut short by the budget decides nothing, three times at most.
+        assert_eq!(
+            matches!(s.thermal, ThermalSource::Unprobed),
+            poll < 3,
+            "poll {poll}"
+        );
+    }
+    assert!(matches!(s.thermal, ThermalSource::Single));
+    // The longest poll is kept for the state report, and forgotten with the session.
+    let longest = u64::from(s.thermal_poll_max_us());
+    assert!(
+        (ThermalSource::POLL_BUDGET_US / 2..ThermalSource::POLL_BUDGET_US + 50_000)
+            .contains(&longest),
+        "{longest}"
+    );
+    s.forget_session_facts();
+    assert_eq!(s.thermal_poll_max_us(), 0);
+}
+
+/// Measured on the RTX 5090: a back off restored 575 W over the user's 500 W, the card
+/// heated and the workload was stopped. A back off never raises a limit.
+#[test]
+fn a_power_limit_at_or_below_the_default_is_not_restored() {
+    use nv_win_core::gpu::oc_watchdog::Restored;
+    use nv_win_core::rmapi::set_gate;
+    let mut f = Fixture::new();
+    let s = unsafe { &mut *f.session };
+    s.ready = true;
+    s.static_info.internal_client = 11;
+    s.internal_subdevice = 22;
+    let mut table = std::vec![0u8; set_gate::POWER_POLICY_TABLE_SIZE];
+    for (at, mw) in [(0x8f4, 400_000u32), (0x8f8, 575_000), (0x8fc, 600_000)] {
+        table[at..at + 4].copy_from_slice(&mw.to_le_bytes());
+    }
+    s.power_range = set_gate::PowerRange::from_table(&table);
+    s.power_default_mw = set_gate::power_default_in_table(&table);
+    assert_eq!(s.power_default(), (Some(575_000), false, false));
+
+    let sent = |s: &mut GspRuntimeSession| {
+        let start = s.queues.cmdq_entry(0) as usize;
+        let mem = unsafe { s.shm_dma.as_mut().unwrap().as_bytes_mut() };
+        mem[start..start + 0x80].iter().any(|&b| b != 0)
+    };
+    // A set as the dispatchers make it: the range check, then the outcome of the forward.
+    let set = |s: &mut GspRuntimeSession, bar: &mut MappedBar0, mw, sent| {
+        let request = set_gate::power_limit_request(mw);
+        let vetted = s.vet_set_control(bar, set_gate::POWER_LIMIT_SET, &request);
+        s.note_set_result(set_gate::POWER_LIMIT_SET, &vetted.and(sent));
+        vetted
+    };
+    for mw in [500_000, 575_000] {
+        assert_eq!(set(s, &mut f.bar, mw, Ok(NvStatus::OK)), Ok(()));
+        assert_eq!(s.power_default(), (Some(575_000), true, false), "{mw}");
+        assert_eq!(
+            s.restore_power_default(&mut f.bar),
+            Restored::NothingToRestore
+        );
+        assert!(!sent(s), "{mw}: nothing goes to the firmware");
+    }
+    // A set the range check refuses (above the maximum) raises nothing either.
+    assert!(set(s, &mut f.bar, 650_000, Ok(NvStatus::OK)).is_err());
+    assert_eq!(s.power_default(), (Some(575_000), true, false));
+    // Raised and then lowered again: the firmware accepted 500 W, so nothing is owed.
+    assert_eq!(set(s, &mut f.bar, 600_000, Ok(NvStatus::OK)), Ok(()));
+    assert_eq!(s.power_default(), (Some(575_000), true, true));
+    assert_eq!(set(s, &mut f.bar, 500_000, Ok(NvStatus::OK)), Ok(()));
+    assert_eq!(s.power_default(), (Some(575_000), true, false));
+    assert_eq!(
+        s.restore_power_default(&mut f.bar),
+        Restored::NothingToRestore
+    );
+    assert!(!sent(s));
+    // A lowering the firmware did not accept leaves the raise in place.
+    assert_eq!(set(s, &mut f.bar, 600_000, Ok(NvStatus::OK)), Ok(()));
+    for refused in [Ok(NvStatus::INVALID_ARGUMENT), Err(NvStatus::TIMEOUT)] {
+        assert_eq!(set(s, &mut f.bar, 500_000, refused), Ok(()));
+        assert_eq!(s.power_default(), (Some(575_000), true, true));
+    }
+    // A raise that went unanswered may have taken effect.
+    s.power_raised = false;
+    assert_eq!(set(s, &mut f.bar, 600_000, Err(NvStatus::TIMEOUT)), Ok(()));
+    assert_eq!(s.power_default(), (Some(575_000), true, true));
+    // A set above the default is taken back; with a silent firmware the restore fails
+    // and stays owed.
+    s.control_deadline_us = now_us() + 20_000;
+    assert_eq!(s.restore_power_default(&mut f.bar), Restored::Failed);
+    s.control_deadline_us = 0;
+    assert!(sent(s));
+    assert_eq!(s.power_default(), (Some(575_000), true, true));
+}
+
 // The fatal state, the unanswered count, the ECC acknowledgement and the
 // shutdown unload, on the same fake ring.
 fn fake_now() -> u64 {

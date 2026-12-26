@@ -111,6 +111,24 @@ impl DispatchMutex {
         unsafe { Self::acquire_resident(self) }
     }
 
+    /// As [`Self::acquire`], but gives up after `timeout_ms` (`None` on a
+    /// timeout as well). For callers that run under a deadline.
+    #[must_use]
+    pub unsafe fn acquire_within(&self, timeout_ms: u32) -> Option<DispatchGuard<'_>> {
+        let address: crate::nt::Pvoid = core::ptr::from_ref(self).cast_mut().cast();
+        if SpinLock::current_irql() != crate::nt::PASSIVE_LEVEL {
+            return None;
+        }
+        // Relative time in 100 ns units.
+        let timeout: i64 = -(i64::from(timeout_ms) * 10_000);
+        let status = unsafe { crate::nt::KeWaitForSingleObject(address, 0, 0, 0, &timeout) };
+        // STATUS_ABANDONED transfers ownership; STATUS_TIMEOUT (0x102) does not.
+        if status == 0x80 {
+            unsafe { crate::nt::KeReleaseMutex(address, 0) };
+        }
+        (status == 0).then(|| DispatchGuard(address, core::marker::PhantomData))
+    }
+
     /// The caller guarantees the same passive execution conditions as
     /// acquire(), and keeps this embedded KMUTEX at a fixed address for
     /// the guard lifetime. Do not retain a Rust borrow of an adapter
