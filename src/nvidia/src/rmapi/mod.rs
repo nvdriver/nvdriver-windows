@@ -993,6 +993,12 @@ impl RmServer {
         self.cuda_limit_pending_disables.count() > 0
     }
 
+    /// Returns the number of queued `0x0080_2004` firmware disable obligations.
+    #[inline]
+    pub const fn pending_cuda_limit_disable_count(&self) -> u32 {
+        self.cuda_limit_pending_disables.count()
+    }
+
     /// Returns `true` when any live device or queued teardown owes a CUDA Force-P2 disable.
     pub fn has_active_cuda_limit(&self) -> bool {
         self.cuda_limit_active_devices > 0

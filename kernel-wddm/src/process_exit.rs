@@ -166,8 +166,10 @@ fn release_adapter_client(
             return (false, None);
         }
         let _state = (*ctx).state_lock.lock_at_dpc();
+        let pending_before = (*ctx).rm_server.pending_cuda_limit_disable_count();
         let released = (*ctx).rm_server.release_process_client(pid);
-        let guard = if (*ctx).rm_server.has_pending_cuda_limit_disables() {
+        let pending_after = (*ctx).rm_server.pending_cuda_limit_disable_count();
+        let guard = if released && pending_after > pending_before {
             (*ctx)
                 .cuda_limit_disable_pending
                 .store(true, Ordering::Release);
