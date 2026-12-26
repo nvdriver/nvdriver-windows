@@ -2816,9 +2816,8 @@ impl HwExecManager {
     /// running group. The caller holds the GSP owner guard and runs at
     /// passive level (the dispatcher of the completion thread).
     ///
-    /// A member is asked for once. `Failed` moves every member asked for
-    /// that did not come up to `lazy_failed`; the channel itself stays as
-    /// it is, and what was built stays for the context's release.
+    /// A failed batch stays owned for release. No later request may
+    /// schedule a group containing an incompletely constructed member.
     #[inline(never)]
     pub unsafe fn materialize_members(
         &mut self,
@@ -2846,18 +2845,19 @@ impl HwExecManager {
         );
         let (main_va, patch_va, compute_queue) =
             (ch.lazy_main_va, ch.lazy_patch_va, ch.lazy_compute_queue);
+        let usable = ch.in_use
+            && ch.ready
+            && !ch.orphan
+            && va_idx < MAX_HW_VASPACES
+            && self.vaspaces[va_idx].attached()
+            && !self.group_has_failed_member(ch);
         // Asked for once, whatever the outcome.
         let ch = &mut self.channels[ch_idx];
         ch.lazy_pending &= !build;
         ch.lazy_failed |= build;
-        let usable = ch.in_use
-            && ch.ready
-            && !ch.orphan
-            && tsg_h != 0
-            && chan_h != 0
-            && va_idx < MAX_HW_VASPACES
-            && self.vaspaces[va_idx].attached();
-        let Some(gsp) = gsp.filter(|g| usable && g.ready) else {
+        let Some(gsp) =
+            gsp.filter(|g| usable && g.ready && ch.matches_session(&self.vaspaces[va_idx], g))
+        else {
             klog::record(b"LazyFail", u64::from(chan_h), u64::from(build), 0, 0);
             return Materialized::Failed;
         };
@@ -2875,8 +2875,7 @@ impl HwExecManager {
                 compute_queue,
             )
         };
-        // The members that have their token are the ones to start. A
-        // construction that stopped part way leaves the rest failed.
+        // Keep the partial token mask for the failure record.
         let mut built = 0u32;
         let mut left = build;
         while left != 0 {
@@ -2887,7 +2886,8 @@ impl HwExecManager {
             }
         }
         debug_assert_eq!(built.count_ones(), u32::from(created));
-        let started = built != 0
+        // 621.47 141990b90 returns before A06C0101 on any child failure.
+        let started = built == build
             && Self::enable_group(gsp, bar0, chan_h, tsg_h, node)
             && unsafe { self.init_gr0_siblings(bar0, ch_idx, built, built.count_ones()) };
         gsp.drain_events_to_klog(bar0);
@@ -2896,17 +2896,13 @@ impl HwExecManager {
             self.channels[ch_idx].lazy_failed &= !built;
         }
         klog::record(
-            if started && built == build {
-                b"LazySib"
-            } else {
-                b"LazyFail"
-            },
+            if started { b"LazySib" } else { b"LazyFail" },
             u64::from(chan_h),
             (u64::from(build) << 32) | u64::from(built),
             1,
             us,
         );
-        if started && built == build {
+        if started {
             Materialized::Ready
         } else {
             Materialized::Failed
@@ -3379,12 +3375,10 @@ impl HwExecManager {
             && exp(EXP_SHARED_GROUP);
         let host = if shared && node_ordinal == 4 {
             self.channels.iter().enumerate().find_map(|(i, c)| {
-                (c.may_host(va_idx) && c.matches_session(va, gsp)).then_some((
-                    i,
-                    c.tsg_handle,
-                    c.main_ctx_va,
-                    c.patch_ctx_va,
-                ))
+                (c.may_host(va_idx)
+                    && c.matches_session(va, gsp)
+                    && !self.group_has_failed_member(c))
+                .then_some((i, c.tsg_handle, c.main_ctx_va, c.patch_ctx_va))
             })
         } else {
             None
@@ -4004,6 +3998,17 @@ impl HwExecManager {
                     Some(word * 64 + bit)
                 })
             })
+    }
+
+    /// Scheduling acts on the whole group, including other contexts'
+    /// members retained for release after an incomplete construction.
+    fn group_has_failed_member(&self, ch: &HwChannel) -> bool {
+        self.channels.iter().any(|c| {
+            c.in_use
+                && c.lazy_failed != 0
+                && c.rm_client == ch.rm_client
+                && c.tsg_handle == ch.tsg_handle
+        })
     }
 
     /// A channel of another context is still in the group of slot `i`.
@@ -5071,7 +5076,8 @@ impl HwExecManager {
             if n == 0 && !(indexed && i == GP_PRODUCER) {
                 continue;
             }
-            if !sib.ready
+            if ch.sibling_unbuilt(i)
+                || !sib.ready
                 || sib.sem_cpu_va.load(Ordering::Acquire) == 0
                 || sib.chan_handle == 0
                 || sib.work_submit_token == 0

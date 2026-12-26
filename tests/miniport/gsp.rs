@@ -242,6 +242,31 @@ fn trial_reply_clock_is_opt_in_and_follows_the_published_request() {
 }
 
 #[test]
+fn polling_ends_at_the_request_budget_and_stays_asleep_across_slices() {
+    use crate::host::{set_ticks, trace_begin, trace_end, QPC_READS, QPC_STEP};
+    use crate::hw_exec::EXP_GIVEN;
+    let mut f = Fixture::new();
+    let s = unsafe { &mut *f.session };
+    EXP_GIVEN.set(Some(0x2000_0000));
+    set_ticks(0);
+    s.push_rpc(Some(&mut f.bar), func::GSP_RM_CONTROL, &[1])
+        .unwrap();
+    // At 10 MHz, start one microsecond before cutoff and advance 1 us per poll.
+    set_ticks((i64::from(REPLY_SPIN_US.load(Ordering::Relaxed)) - 1) * 10);
+    QPC_STEP.set(10);
+    let before = QPC_READS.get() as usize;
+    trace_begin();
+    assert!(matches!(s.recv_msg_620(&mut f.bar, 5), Ok(None)));
+    assert_eq!(trace_end(), [(9, before + 2, 0), (9, before + 3, 0)]);
+    trace_begin();
+    assert!(matches!(s.recv_msg_620(&mut f.bar, 3), Ok(None)));
+    assert_eq!(trace_end(), [(9, before + 5, 0), (9, before + 6, 0)]);
+    QPC_STEP.set(0);
+    set_ticks(0);
+    EXP_GIVEN.set(None);
+}
+
+#[test]
 fn expired_pause_leaves_the_late_reply_for_a_zero_wait_drain() {
     crate::hw_exec::EXP_GIVEN.set(Some(0x2000_0000));
     let mut f = Fixture::new();
@@ -2502,39 +2527,14 @@ std::thread_local! {
     static DEFAULT_LAYOUT: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
 }
 
-fn gr_construction(stop: usize, release: Option<usize>, pending: Option<usize>, refusal: bool) {
-    use crate::hw_exec::HwExecManager;
-    use nv_win_core::gpu::gsp_rpc::{unpack_message_620, RmAllocHeader, RmControlHeader};
-    use nv_win_core::rmapi::engines::EngineInventory;
-    let mut f = Fixture::new();
-    let manager = unsafe { HwExecManager::alloc_uninit() };
-    assert!(!manager.is_null());
-    let hw = unsafe { &mut *manager };
-    let g = hw.next_rm_handle;
-    let default_layout = DEFAULT_LAYOUT.get();
-    crate::hw_exec::EXP_GIVEN.set(Some(if default_layout {
-        0
-    } else {
-        crate::hw_exec::EXP_OLD_LAYOUT
-    }));
-    // Handles are given in the order of the requests; the default layout
-    // asks for a share (class 9067h) under the group before the context
-    // channel and for another before the first sibling channel.
-    // The layout applies to the direct queue of an address space (node 3).
-    let node = if default_layout { 3 } else { 0 };
-    let shares = u32::from(default_layout);
-    let a = g + 1 + shares;
-    let b = g + 7 + 2 * shares;
-    let c = g + 9 + 2 * shares;
-    const PROMOTE: u32 = 0x2080_012b;
-    const TOKEN: u32 = 0xc36f_0108;
-    const ENABLE: u32 = 0xa06c_0101;
-    const SHARE: u32 = 0x9067;
-    let mut packets = std::vec![
-        (0xa06c, g, 234),
-        (SHARE, g + 1, g),
+const PROMOTE: u32 = 0x2080_012b;
+const TOKEN: u32 = 0xc36f_0108;
+const ENABLE: u32 = 0xa06c_0101;
+const SHARE: u32 = 0x9067;
+
+fn graphics_channel(g: u32, a: u32) -> [(u32, u32, u32); 8] {
+    [
         (0xca6f, a, g),
-        (PROMOTE, 999, 0),
         (0xcab5, a + 1, a),
         (0xcd40, a + 2, a),
         (0x902d, a + 3, a),
@@ -2542,32 +2542,25 @@ fn gr_construction(stop: usize, release: Option<usize>, pending: Option<usize>, 
         (0xcec0, a + 5, a),
         (PROMOTE, 999, 0),
         (TOKEN, a, 0),
-        (SHARE, a + 6, g),
-        (0xca6f, b, g),
-        (0xcec0, b + 1, b),
-        (PROMOTE, 999, 0),
-        (TOKEN, b, 0),
-        (0xca6f, c, g),
-        (0xcec0, c + 1, c),
-        (PROMOTE, 999, 0),
-        (TOKEN, c, 0),
-        (ENABLE, g, 0),
-    ];
-    if !default_layout {
-        packets.retain(|p| p.0 != SHARE);
-    }
-    let first_promotion = packets.iter().position(|p| p.0 == PROMOTE).unwrap() as u32;
-    let cutoff = pending.unwrap_or_else(|| {
-        packets
-            .iter()
-            .enumerate()
-            .filter(|(_, p)| matches!(p.0, TOKEN | ENABLE))
-            .nth(stop)
-            .unwrap()
-            .0
-    });
-    let packets = &packets[..=cutoff];
-    let count = packets.len() as u32;
+    ]
+}
+
+fn graphics_group(g: u32, a: u32) -> std::vec::Vec<(u32, u32, u32)> {
+    let mut packets = std::vec![(0xa06c, g, 234), (SHARE, g + 1, g)];
+    packets.extend(graphics_channel(g, a));
+    // The primary channel also creates the group's context images.
+    packets.insert(3, (PROMOTE, 999, 0));
+    packets
+}
+
+fn gr_replies(
+    f: &mut Fixture,
+    g: u32,
+    packets: &[(u32, u32, u32)],
+    fail: Option<usize>,
+    refusal: bool,
+) {
+    use nv_win_core::gpu::gsp_rpc::{RmAllocHeader, RmControlHeader};
     for (i, &(op, object, parent)) in packets.iter().enumerate() {
         let mut body = [0; 0x280];
         let (function, len) = if parent != 0 {
@@ -2576,36 +2569,35 @@ fn gr_construction(stop: usize, release: Option<usize>, pending: Option<usize>, 
                 parent,
                 object,
                 class: op,
-                status: if refusal && pending == Some(i) {
-                    0x56
-                } else {
-                    0
-                },
+                status: if refusal && fail == Some(i) { 0x56 } else { 0 },
                 params_size: 0,
             };
             // An allocation without a known outcome: a reply one byte
             // short of its header.
-            let short = usize::from(!refusal && pending == Some(i));
+            let short = usize::from(!refusal && fail == Some(i));
             (
                 func::GSP_RM_ALLOC,
                 h.encode(&[], &mut body).unwrap() - short,
             )
         } else {
-            let t = (0x4000_0000 | (object - g)).to_le_bytes();
+            let t;
             let p = match op {
                 PROMOTE => &[0; 0x230][..],
-                TOKEN => &t[..],
+                TOKEN => {
+                    t = (0x4000_0000 | (object - g)).to_le_bytes();
+                    &t[..]
+                }
                 ENABLE => &[1, 0, 0][..],
                 _ => unreachable!(),
             };
             let mut h = RmControlHeader::request(123, object, op, p.len() as u32, 0);
-            if i + 1 == packets.len() {
+            if fail == Some(i) {
                 h.status = 0x56;
             }
             (func::GSP_RM_CONTROL, h.encode(p, &mut body).unwrap())
         };
         let mut rpc = RpcHeader::request(function, len as u32, i as u32, 0);
-        rpc.rpc_result = if !refusal && pending == Some(i) && parent == 0 {
+        rpc.rpc_result = if !refusal && fail == Some(i) && parent == 0 {
             0x56
         } else {
             0
@@ -2620,8 +2612,10 @@ fn gr_construction(stop: usize, release: Option<usize>, pending: Option<usize>, 
         )
         .unwrap();
     }
-    f.bar.write32(NV_PGSP_QUEUE_TAIL_0, count);
-    let s = unsafe { &mut *f.session };
+}
+
+fn gr_setup(s: &mut GspRuntimeSession, hw: &mut crate::hw_exec::HwExecManager) {
+    use nv_win_core::rmapi::engines::EngineInventory;
     s.static_info.internal_client = 123;
     s.static_info.internal_device = 234;
     s.static_info.internal_subdevice = 999;
@@ -2642,6 +2636,67 @@ fn gr_construction(stop: usize, release: Option<usize>, pending: Option<usize>, 
     // gap before PATCH. Check every word, including that gap.
     hw.gr_global.main_size = 0x201000;
     hw.gr_global.patch_size = 4096;
+}
+
+fn gr_construction(stop: usize, release: Option<usize>, pending: Option<usize>, refusal: bool) {
+    use crate::hw_exec::HwExecManager;
+    use nv_win_core::gpu::gsp_rpc::{unpack_message_620, RmAllocHeader, RmControlHeader};
+    let mut f = Fixture::new();
+    let manager = unsafe { HwExecManager::alloc_uninit() };
+    assert!(!manager.is_null());
+    let hw = unsafe { &mut *manager };
+    let g = hw.next_rm_handle;
+    let default_layout = DEFAULT_LAYOUT.get();
+    crate::hw_exec::EXP_GIVEN.set(Some(if default_layout {
+        0
+    } else {
+        crate::hw_exec::EXP_OLD_LAYOUT
+    }));
+    // The default layout adds a share before the context channel
+    // and another before the first sibling on the direct queue.
+    let node = if default_layout { 3 } else { 0 };
+    let shares = u32::from(default_layout);
+    let a = g + 1 + shares;
+    let b = g + 7 + 2 * shares;
+    let c = g + 9 + 2 * shares;
+    let mut packets = graphics_group(g, a);
+    packets.extend([
+        (SHARE, a + 6, g),
+        (0xca6f, b, g),
+        (0xcec0, b + 1, b),
+        (PROMOTE, 999, 0),
+        (TOKEN, b, 0),
+        (0xca6f, c, g),
+        (0xcec0, c + 1, c),
+        (PROMOTE, 999, 0),
+        (TOKEN, c, 0),
+        (ENABLE, g, 0),
+    ]);
+    if !default_layout {
+        packets.retain(|p| p.0 != SHARE);
+    }
+    let first_promotion = packets.iter().position(|p| p.0 == PROMOTE).unwrap() as u32;
+    let cutoff = pending.unwrap_or_else(|| {
+        packets
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| matches!(p.0, TOKEN | ENABLE))
+            .nth(stop)
+            .unwrap()
+            .0
+    });
+    let packets = &packets[..=cutoff];
+    let count = packets.len() as u32;
+    gr_replies(
+        &mut f,
+        g,
+        packets,
+        Some(cutoff),
+        pending.is_none() || refusal,
+    );
+    f.bar.write32(NV_PGSP_QUEUE_TAIL_0, count);
+    let s = unsafe { &mut *f.session };
+    gr_setup(s, hw);
     let video = MAIN_IN_VIDEO.get();
     if video {
         // Video memory behind a BAR0 window, with the instance block
@@ -2904,6 +2959,97 @@ fn gr_construction(stop: usize, release: Option<usize>, pending: Option<usize>, 
     unsafe {
         core::ptr::drop_in_place(manager);
         ExFreePoolWithTag(manager.cast(), NVWIN_POOL_TAG);
+    }
+}
+
+#[test]
+fn lazy_group_starts_only_after_both_tokens() {
+    use crate::hw_exec::{HwExecManager, Materialized, EXP_GIVEN};
+    use nv_win_core::fifo::NV_VIRTUAL_FUNCTION_DOORBELL_BAR0 as BELL;
+    #[derive(PartialEq)]
+    enum Case {
+        Success,
+        DenySecond,
+        StaleSession,
+        FailedGuest,
+    }
+    use Case::*;
+    for case in [Success, DenySecond, StaleSession, FailedGuest] {
+        let before = crate::host::pool_balance();
+        let mut f = Fixture::with_bar(0x1000000);
+        let manager = unsafe { HwExecManager::alloc_uninit() };
+        assert!(!manager.is_null());
+        let hw = unsafe { &mut *manager };
+        let g = hw.next_rm_handle;
+        let mut packets = graphics_group(g, g + 2);
+        packets.push((ENABLE, g, 0));
+        let primary = packets.len();
+        packets.push((SHARE, g + 8, g));
+        packets.extend(graphics_channel(g, g + 9));
+        packets.extend(graphics_channel(g, g + 15));
+        let second_token = packets.len() - 1;
+        // Even an unexpected schedule gets a reply, so an extra send is visible.
+        packets.push((ENABLE, g, 0));
+        gr_replies(
+            &mut f,
+            g,
+            &packets,
+            (case == DenySecond).then_some(second_token),
+            true,
+        );
+        let s = unsafe { &mut *f.session };
+        gr_setup(s, hw);
+        let old = EXP_GIVEN.replace(Some(0));
+        crate::host::script_reply_tail(Some(packets.len() as u32));
+        assert_eq!(
+            unsafe { hw.ensure_channel_live(s, &mut f.bar, 11, 3, 0, 6) },
+            Some(0)
+        );
+        assert_eq!(f.bar.read32(NV_PGSP_QUEUE_HEAD_0), primary as u32);
+        assert_eq!(hw.channels[0].lazy_pending, 6);
+        match case {
+            StaleSession => s.static_info.internal_subdevice += 1,
+            FailedGuest => {
+                hw.quarantined_member_for_test(1, 0);
+                hw.channels[1].lazy_failed = 2;
+            }
+            _ => {}
+        }
+        f.bar.write32(BELL, 0);
+        let result = unsafe { hw.materialize_members(Some(s), &mut f.bar, 0, 6) };
+        crate::host::script_reply_tail(None);
+        EXP_GIVEN.set(old);
+        let ch = &hw.channels[0];
+        assert_eq!(ch.lazy_pending, 0);
+        let sent = f.bar.read32(NV_PGSP_QUEUE_HEAD_0) as usize;
+        if matches!(case, StaleSession | FailedGuest) {
+            assert_eq!(sent, primary);
+            assert_eq!(ch.siblings[0].chan_handle, 0);
+        } else {
+            assert_ne!(ch.siblings[0].work_submit_token, 0);
+            assert_ne!(ch.siblings[1].chan_handle, 0);
+            assert_eq!(ch.siblings[1].work_submit_token == 0, case == DenySecond);
+            assert_eq!(sent, packets.len() - usize::from(case == DenySecond));
+        }
+        if case != Success {
+            assert_eq!(result, Materialized::Failed);
+            assert_eq!(ch.lazy_failed, 6);
+            assert_eq!(f.bar.read32(BELL), 0);
+        } else {
+            assert_eq!(result, Materialized::Ready);
+            assert_eq!(ch.lazy_failed, 0);
+            assert_eq!(f.bar.read32(BELL), ch.siblings[1].work_submit_token);
+        }
+        for sib in &ch.siblings[..2] {
+            assert_eq!(sib.ready, case == Success);
+            assert_eq!(sib.gp_put, u32::from(case == Success));
+        }
+        unsafe {
+            core::ptr::drop_in_place(manager);
+            ExFreePoolWithTag(manager.cast(), NVWIN_POOL_TAG);
+        }
+        drop(f);
+        assert_eq!(crate::host::pool_balance(), before);
     }
 }
 

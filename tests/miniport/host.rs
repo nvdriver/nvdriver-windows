@@ -26,7 +26,7 @@ unsafe extern "system" fn KeQueryPerformanceCounter(frequency: *mut i64) -> i64 
     if !frequency.is_null() {
         unsafe { frequency.write(10_000_000) };
     }
-    TEST_TICKS.get()
+    TEST_TICKS.replace(TEST_TICKS.get().wrapping_add(QPC_STEP.get()))
 }
 
 pub type Event = (u8, usize, Kirql);
@@ -53,6 +53,7 @@ std::thread_local! {
     // Queue waits must advance only with reads from this fixture's thread.
     static INTERRUPT_TIME: core::cell::Cell<u64> = const {core::cell::Cell::new(0)};
     static TEST_TICKS: core::cell::Cell<i64> = const {core::cell::Cell::new(0)};
+    pub(crate) static QPC_STEP: core::cell::Cell<i64> = const {core::cell::Cell::new(0)};
     pub(crate) static QPC_READS: core::cell::Cell<u64> = const {core::cell::Cell::new(0)};
     static TEST_IRQL: core::cell::Cell<Kirql> = const {core::cell::Cell::new(0)};
     static FAIL_AT: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
@@ -282,6 +283,7 @@ extern "system" fn KeStallExecutionProcessor(_: u32) {}
 
 #[unsafe(no_mangle)]
 extern "system" fn KeDelayExecutionThread(_: i8, _: u8, _: *const i64) -> crate::nt::NtStatusRaw {
+    trace_event(9, QPC_READS.get() as usize);
     0
 }
 
