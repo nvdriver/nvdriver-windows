@@ -83,10 +83,32 @@ impl FalconUnit {
         }
         for _ in 0..max_polls.max(1) {
             let ctl = mmio.read32(self.base + FALCON_CPUCTL);
-            if (ctl & CPUCTL_HALTED) != 0 {
+            if ctl != u32::MAX && (ctl & CPUCTL_HALTED) != 0 {
                 return Ok(mmio.read32(self.base + FALCON_MAILBOX0));
             }
         }
         Err(NvStatus::TIMEOUT)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct DeadBusMmio;
+    impl MmioAccess for DeadBusMmio {
+        fn read32(&self, _offset: u32) -> u32 {
+            u32::MAX
+        }
+        fn write32(&mut self, _offset: u32, _value: u32) {}
+    }
+
+    #[test]
+    fn start_does_not_treat_all_ones_cpuctl_as_halted() {
+        let mut mmio = DeadBusMmio;
+        assert_eq!(
+            FalconUnit::SEC2.start(&mut mmio, 0, true, 4),
+            Err(NvStatus::TIMEOUT)
+        );
     }
 }
