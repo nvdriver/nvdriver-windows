@@ -1988,17 +1988,23 @@ pub fn fill_umdriver_private_with_cpu(
 }
 
 /// Local memory total and available (`+0xb968`, `+0xb970` and their low
-/// dwords at `+0xbcc4`, `+0xbcc8`) and the size entries of the cached FB info
-/// table, from the framebuffer length a chip's own firmware reported. Never
-/// used for GB202, whose bytes are the stock capture.
+/// dwords at `+0xbcc4`, `+0xbcc8`, in the 621 layout only) and the size
+/// entries of the cached FB info table (at `+0x11ab` in both full layouts),
+/// from the framebuffer length a chip's own firmware reported. Never used
+/// for GB202, whose bytes are the stock capture.
 fn write_reported_vram(identity: Option<ProbedIdentity>, bytes: u64, out: &mut [u8]) {
-    if out.len() != UMDRIVERPRIVATE_SIZE_621 {
+    if !matches!(
+        out.len(),
+        UMDRIVERPRIVATE_SIZE_621 | UMDRIVERPRIVATE_SIZE_582
+    ) {
         return;
     }
-    out[0xb968..0xb970].copy_from_slice(&bytes.to_le_bytes());
-    out[0xb970..0xb978].copy_from_slice(&bytes.to_le_bytes());
-    out[0xbcc4..0xbcc8].copy_from_slice(&(bytes as u32).to_le_bytes());
-    out[0xbcc8..0xbccc].copy_from_slice(&(bytes as u32).to_le_bytes());
+    if out.len() == UMDRIVERPRIVATE_SIZE_621 {
+        out[0xb968..0xb970].copy_from_slice(&bytes.to_le_bytes());
+        out[0xb970..0xb978].copy_from_slice(&bytes.to_le_bytes());
+        out[0xbcc4..0xbcc8].copy_from_slice(&(bytes as u32).to_le_bytes());
+        out[0xbcc8..0xbccc].copy_from_slice(&(bytes as u32).to_le_bytes());
+    }
     let kib = u32::try_from(bytes >> 10).unwrap_or(u32::MAX);
     for idx in [
         0x05u32, 0x07, 0x08, 0x09, 0x0a, 0x12, 0x16, 0x1d, 0x1f, 0x20,

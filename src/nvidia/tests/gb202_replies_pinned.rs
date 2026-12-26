@@ -363,6 +363,18 @@ fn firmware_framebuffer_length_replaces_the_row_on_other_chips_only() {
         "FBP count stays unreported"
     );
 
+    // The older full layout carries the same cached table at the same place.
+    let mut older_before = vec![0u8; UMDRIVERPRIVATE_SIZE_582];
+    RmServer::new()
+        .write_private(gb203, 1, &mut older_before)
+        .unwrap();
+    let mut older = vec![0u8; UMDRIVERPRIVATE_SIZE_582];
+    server.write_private(gb203, 1, &mut older).unwrap();
+    assert_eq!(cached(&older_before, FB_CACHE, 0x07), 0);
+    assert_eq!(cached(&older, FB_CACHE, 0x07), 16 << 20);
+    assert_eq!(cached(&older, FB_CACHE, 0x08), 16 << 20);
+    assert_eq!(cached(&older, FB_CACHE, 0x19), 0);
+
     let rtx5090 = Some(identity(0x1b2, 0x2b85, 0x1761_19da));
     let mut fresh = vec![0u8; UMDRIVERPRIVATE_SIZE_621];
     RmServer::new()
