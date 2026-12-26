@@ -7,6 +7,7 @@ pub mod channels;
 pub mod fifo;
 pub mod gpu;
 pub mod hardware;
+pub mod le;
 pub mod mmu;
 pub mod paging;
 pub mod rmapi;

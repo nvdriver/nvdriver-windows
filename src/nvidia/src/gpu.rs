@@ -41,6 +41,8 @@ pub mod rc_notify;
 pub mod rc_watchdog;
 pub mod registers;
 pub mod reply_wait;
+pub mod rom_bit;
+pub mod rom_validate;
 pub mod rtd3_pm;
 pub mod start_gate;
 pub mod startup;
