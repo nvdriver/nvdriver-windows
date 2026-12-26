@@ -65,10 +65,23 @@ construction) and `1419900c0`.
 - INFERRED from the two: the KMD does not write `HwQueueProgressFenceId`. No
   such write was found in `140e38be0`.
 
+## Present and kernel submissions
+
+- WDK (`DXGKDDI_PRESENTTOHWQUEUE`): copies from a source allocation into a
+  DMA buffer for the hardware queue; same `DXGKARG_PRESENT` as
+  `DxgkDdiPresent`. INFERRED: flips (`FlipOnVSyncMmIo`, `FlipCaps` 0x3b) go
+  through `DxgkDdiSetVidPnSourceAddress` and not through this callback.
+- READ `140e61790`: with `Flags & 3` (Paging, Present) clear, the private data
+  is parsed as user-mode data (`140e63580`); otherwise it is used directly as
+  the driver's record, whose type at +0 must be below 6.
+- WDK (`DXGKARG_SUBMITCOMMANDTOHWQUEUE`): for kernel submissions the driver
+  writes the progress fence in response to `DxgkDdiSignalMonitoredFence`.
+
 ## Not read
 
-- What `DxgkDdiPresentToHwQueue` (`14189b440`) does beyond its argument checks:
-  it calls through an object method pointer whose target was not resolved.
+- The blt methods of `DxgkDdiPresentToHwQueue` (`14189b440`): it calls through
+  object methods (vtable +0x378, then +0x48; `DxgkDdiPresent` at `14188357c`
+  uses +0x1d8 and +0x2a0) whose targets were not resolved.
 - Preemption and engine reset for hardware queues, and which progress value is
   reported as lost.
 - The capability (`0xB`) and WDDM version under which hardware queues are
