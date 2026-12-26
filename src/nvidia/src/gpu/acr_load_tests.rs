@@ -297,6 +297,7 @@ impl Services for Model {
         descriptor: usize,
         tag: u32,
     ) -> Result<Result<u64, NvStatus>, NvStatus> {
+        self.cut()?;
         let status = self.failing("allocate");
         let bytes = self.allocations[descriptor].bytes;
         if status != 0 {
@@ -320,6 +321,7 @@ impl Services for Model {
         Ok(Ok(address))
     }
     fn descriptor_free(&mut self, descriptor: usize) -> Result<(), NvStatus> {
+        self.cut()?;
         self.trace.push(format!("df:{}", self.place(descriptor)));
         Ok(())
     }
@@ -1437,4 +1439,50 @@ fn launch_stops_sec2_before_freeing_dma_on_timeout_and_retains_when_stop_fails()
     assert!(!io2.trace.iter().any(|e| e.starts_with("vu:")));
     assert!(!io2.trace.iter().any(|e| e == "vd"));
     assert!(!io2.trace.iter().any(|e| e.starts_with("df:")));
+}
+
+#[test]
+fn init_locked_cleans_up_on_outer_provider_error_and_returns_retained_handles() {
+    let request = Request {
+        id: 1,
+        bytes: 0x1000,
+        alignment: 0x2_0000,
+        masks: [3, 2],
+        external: false,
+    };
+
+    // Outer error on shadow `descriptor_allocate` (trace index 3: dc0, da0, dc1, da1):
+    // both primary (0) and shadow (1) descriptors must be freed and destroyed.
+    let mut io = model("fail=", "", "", &[PRIMARY, SHADOW]);
+    io.cut_at = Some(3);
+    let err = init_locked(&mut io, Some(request), Properties::GV100_CPU_COPY).unwrap_err();
+    assert_eq!(err.error, Error::Provider(CUT));
+    assert_eq!(err.retained, [None, None, None]);
+    assert_eq!(
+        io.trace.iter().filter(|e| e.starts_with("df:")).count(),
+        2,
+        "both primary and shadow descriptors must be freed: {:?}",
+        io.trace
+    );
+    assert_eq!(
+        io.trace.iter().filter(|e| e.starts_with("dd:")).count(),
+        2,
+        "both primary and shadow descriptors must be destroyed: {:?}",
+        io.trace
+    );
+
+    // If releasing primary fails during inner shadow-allocation failure, shadow is still
+    // released and the surviving primary handle is returned in `retained`.
+    let mut io2 = model("fail=allocate:2:2c", "", "", &[PRIMARY, SHADOW]);
+    // Trace before cleanup: dc0 (0), da0 (1), dc1 (2), da1-fail (3); cut at df0 (4).
+    io2.cut_at = Some(4);
+    let err2 = init_locked(&mut io2, Some(request), Properties::GV100_CPU_COPY).unwrap_err();
+    assert_eq!(err2.error, Error::Provider(CUT));
+    assert_eq!(err2.retained, [Some(0), None, None]);
+    assert_eq!(
+        io2.trace.iter().filter(|e| e.starts_with("dd:")).count(),
+        1,
+        "shadow descriptor must still be destroyed even when primary release failed: {:?}",
+        io2.trace
+    );
 }

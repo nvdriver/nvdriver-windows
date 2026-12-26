@@ -408,25 +408,39 @@ pub(super) fn release<S: Services>(
     Ok(())
 }
 
+/// Error returned by [`init_locked`] together with any descriptor handles whose
+/// cleanup (`descriptor_free` / `descriptor_destroy`) failed and must be retained
+/// by the caller for explicit recovery.
+#[derive(Debug, PartialEq, Eq)]
+pub struct InitLockedError<D> {
+    pub error: Error,
+    pub retained: [Option<D>; 3],
+}
+
 /// OBJACR InitLocked, _nv016955rm, for at most one registered request.
 /// `Ok(Ok(None))`: nothing was registered, no region exists.
 pub fn init_locked<S: Services>(
     io: &mut S,
     request: Option<Request>,
     properties: Properties,
-) -> Result<InitResult<S::Descriptor>, Error> {
+) -> Result<InitResult<S::Descriptor>, InitLockedError<S::Descriptor>> {
+    let err_only = |error: Error| InitLockedError {
+        error,
+        retained: [None; 3],
+    };
     let Some(request) = request else {
         return Ok(Ok(None));
     };
     let (bytes, alignment) = registered_bytes(request, properties);
     if alignment == 0 {
-        return Err(Error::Unsupported(Unsupported::Requests));
+        return Err(err_only(Error::Unsupported(Unsupported::Requests)));
     }
     // _nv016953rm rounds the record's size again.
     let bytes = bytes.wrapping_add(alignment).wrapping_sub(1) & alignment.wrapping_neg();
     let mut slots: [Option<(S::Descriptor, u64)>; 3] = [None; 3];
     let mut created: [Option<S::Descriptor>; 3] = [None; 3];
-    let mut failure = None;
+    let mut failure: Option<NvStatus> = None;
+    let mut provider_err: Option<Error> = None;
     for (index, tag) in [TAG_PRIMARY, TAG_SHADOW, TAG_BACKUP]
         .into_iter()
         .enumerate()
@@ -446,32 +460,57 @@ pub fn init_locked<S: Services>(
             space,
             cache: 1,
             flags: 4,
-        })? {
-            Ok(descriptor) => descriptor,
-            Err(status) => {
+        }) {
+            Ok(Ok(descriptor)) => descriptor,
+            Ok(Err(status)) => {
                 failure = Some(status);
+                break;
+            }
+            Err(err) => {
+                provider_err = Some(err.into());
                 break;
             }
         };
         created[index] = Some(descriptor);
-        match io.descriptor_allocate(descriptor, tag)? {
-            Ok(address) => slots[index] = Some((descriptor, address)),
-            Err(status) => {
+        match io.descriptor_allocate(descriptor, tag) {
+            Ok(Ok(address)) => slots[index] = Some((descriptor, address)),
+            Ok(Err(status)) => {
                 failure = Some(status);
+                break;
+            }
+            Err(err) => {
+                provider_err = Some(err.into());
                 break;
             }
         }
     }
-    if let Some(status) = failure {
-        for descriptor in created {
-            release(io, descriptor)?;
+    if provider_err.is_some() || failure.is_some() {
+        let mut retained: [Option<S::Descriptor>; 3] = [None; 3];
+        let mut cleanup_err: Option<Error> = None;
+        for (index, descriptor) in created.into_iter().enumerate() {
+            if let Some(handle) = descriptor {
+                if let Err(err) = release(io, Some(handle)) {
+                    retained[index] = Some(handle);
+                    if cleanup_err.is_none() {
+                        cleanup_err = Some(err);
+                    }
+                }
+            }
         }
-        return Ok(Err(status));
+        if let Some(error) = provider_err {
+            return Err(InitLockedError { error, retained });
+        }
+        if let Some(error) = cleanup_err {
+            return Err(InitLockedError { error, retained });
+        }
+        if let Some(status) = failure {
+            return Ok(Err(status));
+        }
     }
     if properties.backup {
         slots.swap(0, 2);
     }
-    let primary = slots[0].ok_or(Error::Layout)?;
+    let primary = slots[0].ok_or_else(|| err_only(Error::Layout))?;
     Ok(Ok(Some(Regions {
         primary,
         shadow: slots[1],
