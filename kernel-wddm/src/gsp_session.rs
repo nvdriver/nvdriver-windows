@@ -1936,6 +1936,7 @@ impl GspRuntimeSession {
             is_passthru: board.passthrough,
             link_cap: 0,
             host_page_size: 0x1000,
+            ..GspSystemInfo::default()
         };
         // R620 (`621.01` `0x1401b9d66` -> `0x1401272e6`) boots GSP-RM with `NVDM_TYPE_GMCAPI`
         // (`0x26`) `GMCAPI_CMD_GSP_INIT` (`0x0001_0001`, `max_response_size = 0xc000`) carrying

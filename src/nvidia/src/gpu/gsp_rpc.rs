@@ -1005,6 +1005,10 @@ fn copy_slice(dst: &mut [u8], src: &[u8]) {
     }
 }
 
+fn rd_u16(bytes: &[u8], off: usize) -> u16 {
+    u16::from_le_bytes([bytes[off], bytes[off + 1]])
+}
+
 fn rd_u32(bytes: &[u8], off: usize) -> u32 {
     u32::from_le_bytes([bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]])
 }
@@ -1022,6 +1026,11 @@ fn rd_u64(bytes: &[u8], off: usize) -> u64 {
     ])
 }
 
+fn wr_u16(out: &mut [u8], off: usize, v: u16) {
+    let b = v.to_le_bytes();
+    out[off..off + 2].copy_from_slice(&b);
+}
+
 fn wr_u32(out: &mut [u8], off: usize, v: u32) {
     let b = v.to_le_bytes();
     out[off..off + 4].copy_from_slice(&b);
@@ -1035,6 +1044,36 @@ fn wr_u64(out: &mut [u8], off: usize, v: u64) {
 /// Fixed payload byte size of `GSP_SET_SYSTEM_INFO` (`func::GSP_SET_SYSTEM_INFO = 0x48`, `_nv054780rm`).
 pub const GSP_SET_SYSTEM_INFO_BYTES: usize = 0x3a8;
 
+/// 9-byte PCI device identity block (`BUSINFO`, `fhbBusInfo` at `+0x8a` and `chipsetIDInfo` at `+0x94`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub struct PciBusInfo {
+    pub device_id: u16,
+    pub vendor_id: u16,
+    pub subdevice_id: u16,
+    pub subvendor_id: u16,
+    pub revision_id: u8,
+}
+
+impl PciBusInfo {
+    fn encode(&self, out: &mut [u8], off: usize) {
+        wr_u16(out, off, self.device_id);
+        wr_u16(out, off + 2, self.vendor_id);
+        wr_u16(out, off + 4, self.subdevice_id);
+        wr_u16(out, off + 6, self.subvendor_id);
+        out[off + 8] = self.revision_id;
+    }
+
+    fn decode(bytes: &[u8], off: usize) -> Self {
+        Self {
+            device_id: rd_u16(bytes, off),
+            vendor_id: rd_u16(bytes, off + 2),
+            subdevice_id: rd_u16(bytes, off + 4),
+            subvendor_id: rd_u16(bytes, off + 6),
+            revision_id: bytes[off + 8],
+        }
+    }
+}
+
 /// Exact wire layout of `GSP_SET_SYSTEM_INFO` (`0x3a8` bytes, matching `nvdriver/src/nvidia/src/gpu/ga10x_gsp.rs`
 /// `write_system_info` verified on real Turing/Ampere/Ada/Blackwell silicon).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -1044,22 +1083,87 @@ pub struct GspSystemInfo {
     pub gpu_phys_inst_addr: u64,        // +0x10 BAR2/BAR3 physical address
     pub gpu_phys_io_addr: u64,          // +0x18 PCI I/O BAR (0 on Blackwell)
     pub nv_domain_bus_device_func: u64, // +0x20 (domain << 32) | (bus << 8) | slot
+    pub console_mem_size: u64,          // +0x40 ReservedConsoleDispMemSize (0 under passthrough)
     pub max_user_va: u64,               // +0x48
     pub pci_config_mirror_base: u32,    // +0x50 (0 on Blackwell; 0x88000 TU..AD; 0x92000 GH100)
     pub pci_config_mirror_size: u32,    // +0x54 (0 on Blackwell; 0x1000 TU..GH100)
     pub pci_vendor_device_id: u32,      // +0x58 (device << 16) | vendor
     pub pci_sub_id: u32,                // +0x5c (subsys_dev << 16) | subsys_ven
     pub pci_rev_id: u32,                // +0x60 revision
+    pub oor_arch: u8,                   // +0x68 OOR_ARCH (0 = X86_64, 3 = AARCH64, 4 = NONE)
     pub cl_pdb_properties: u64,         // +0x70 bit 0 = PCIe root port / sysmem access
+    pub chipset: u32,                   // +0x78 clFindFHBAndGetChipsetInfoIndex chipset ID
     pub behind_bridge: bool,            // +0x7c bGpuBehindBridge
     pub flr_supported: bool,            // +0x7d bFlrSupported
     pub bar0_64b: bool,                 // +0x7e b64bBar0Supported
+    pub chipset_l1ss_enable: u32,       // +0x80 upstream L1SS control
+    pub upstream_l0s_unsupported: bool, // +0x84 bUpstreamL0sUnsupported
+    pub upstream_l1_unsupported: bool,  // +0x85 bUpstreamL1Unsupported
+    pub upstream_address_valid: bool,   // +0x89 upstreamAddressValid
+    pub fhb_bus_info: PciBusInfo,       // +0x8a FHBBusInfo (9 bytes)
+    pub chipset_id_info: PciBusInfo,    // +0x94 chipsetIDInfo (9 bytes)
+    pub hypervisor_type: u32,           // +0x344 HYPERVISOR_TYPE (4 = OS_HYPERVISOR_UNKNOWN)
     pub is_passthru: bool,              // +0x34a bIsPassthru
     pub link_cap: u32,                  // +0x384 PCI_EXP_LNKCAP
     pub host_page_size: u64,            // +0x398 host PAGE_SIZE (0x1000)
 }
 
 impl GspSystemInfo {
+    /// Populates R580 `clPdbProperties`, `chipset`, `chipsetL1ssEnable`, and `chipsetIDInfo`
+    /// matching stock 580.178.04 `clFindFHBAndGetChipsetInfoIndex` and `clSyncWithGsp`
+    /// (ported from `nvdriver/nvdriver` `1e84038f`, `#260`).
+    ///
+    /// Preserves the PCIe configuration access policy bit (`bit 0`). Upstream port L1 (`bit 13`)
+    /// and LTR (`bit 27`) capability bits are independent of OS ASPM state and chipset setup.
+    pub fn set_pcie_chipset(
+        &mut self,
+        upstream_l1: bool,
+        upstream_ltr: bool,
+        l1ss_control: u32,
+        mut bridge_subsystem: impl FnMut(u16, u16) -> Option<(u16, u16)>,
+    ) {
+        self.cl_pdb_properties =
+            1 | (u64::from(upstream_l1) << 13) | (u64::from(upstream_ltr) << 27);
+        self.chipset_l1ss_enable = l1ss_control;
+        let host = self.fhb_bus_info;
+        // The chipset copy of BUSINFO contains the four PCI IDs only.
+        self.chipset_id_info = PciBusInfo {
+            revision_id: 0,
+            ..host
+        };
+        self.chipset = 0;
+        if host.vendor_id != 0x1022 {
+            return;
+        }
+
+        // All AMD entries in the 580 chipset table, in exact table order (790e matches
+        // before 14d8 even if 14d8 has the lower BDF).
+        const ASPM_POR: u64 = 1 << 7;
+        const L1_DISABLED: u64 = 1 << 9;
+        const WAR_4802761: u64 = 1 << 10;
+        const WAR_AMD_5107271: u64 = 1 << 37;
+        for (device_id, chipset, flags) in [
+            (0x9601, 0x1041, ASPM_POR),                   // GX890
+            (0x9600, 0x1038, ASPM_POR | L1_DISABLED),     // RS780
+            (0x790e, 0x1042, ASPM_POR | WAR_AMD_5107271), // X370
+            (0x14d8, 0x106a, WAR_4802761),                // Raphael
+        ] {
+            if let Some((subvendor_id, subdevice_id)) = bridge_subsystem(host.vendor_id, device_id)
+            {
+                self.chipset_id_info = PciBusInfo {
+                    device_id,
+                    vendor_id: host.vendor_id,
+                    subdevice_id,
+                    subvendor_id,
+                    revision_id: 0,
+                };
+                self.chipset = chipset;
+                self.cl_pdb_properties |= flags;
+                break;
+            }
+        }
+    }
+
     pub fn encode(&self, out: &mut [u8]) -> Result<usize, Error> {
         if out.len() < GSP_SET_SYSTEM_INFO_BYTES {
             return Err(Error::BufferTooSmall);
@@ -1070,12 +1174,14 @@ impl GspSystemInfo {
         wr_u64(out, 0x10, self.gpu_phys_inst_addr);
         wr_u64(out, 0x18, self.gpu_phys_io_addr);
         wr_u64(out, 0x20, self.nv_domain_bus_device_func);
+        wr_u64(out, 0x40, self.console_mem_size);
         wr_u64(out, 0x48, self.max_user_va);
         wr_u32(out, 0x50, self.pci_config_mirror_base);
         wr_u32(out, 0x54, self.pci_config_mirror_size);
         wr_u32(out, 0x58, self.pci_vendor_device_id);
         wr_u32(out, 0x5c, self.pci_sub_id);
         wr_u32(out, 0x60, self.pci_rev_id);
+        out[0x68] = self.oor_arch;
         wr_u64(
             out,
             0x70,
@@ -1085,9 +1191,17 @@ impl GspSystemInfo {
                 1
             },
         );
+        wr_u32(out, 0x78, self.chipset);
         out[0x7c] = u8::from(self.behind_bridge);
         out[0x7d] = u8::from(self.flr_supported);
         out[0x7e] = u8::from(self.bar0_64b);
+        wr_u32(out, 0x80, self.chipset_l1ss_enable);
+        out[0x84] = u8::from(self.upstream_l0s_unsupported);
+        out[0x85] = u8::from(self.upstream_l1_unsupported);
+        out[0x89] = u8::from(self.upstream_address_valid);
+        self.fhb_bus_info.encode(out, 0x8a);
+        self.chipset_id_info.encode(out, 0x94);
+        wr_u32(out, 0x344, self.hypervisor_type);
         out[0x34a] = u8::from(self.is_passthru);
         wr_u32(out, 0x384, self.link_cap);
         wr_u64(
@@ -1208,16 +1322,26 @@ impl GspSystemInfo {
             gpu_phys_inst_addr: rd_u64(bytes, 0x10),
             gpu_phys_io_addr: rd_u64(bytes, 0x18),
             nv_domain_bus_device_func: rd_u64(bytes, 0x20),
+            console_mem_size: rd_u64(bytes, 0x40),
             max_user_va: rd_u64(bytes, 0x48),
             pci_config_mirror_base: rd_u32(bytes, 0x50),
             pci_config_mirror_size: rd_u32(bytes, 0x54),
             pci_vendor_device_id: rd_u32(bytes, 0x58),
             pci_sub_id: rd_u32(bytes, 0x5c),
             pci_rev_id: rd_u32(bytes, 0x60),
+            oor_arch: bytes[0x68],
             cl_pdb_properties: rd_u64(bytes, 0x70),
+            chipset: rd_u32(bytes, 0x78),
             behind_bridge: bytes[0x7c] != 0,
             flr_supported: bytes[0x7d] != 0,
             bar0_64b: bytes[0x7e] != 0,
+            chipset_l1ss_enable: rd_u32(bytes, 0x80),
+            upstream_l0s_unsupported: bytes[0x84] != 0,
+            upstream_l1_unsupported: bytes[0x85] != 0,
+            upstream_address_valid: bytes[0x89] != 0,
+            fhb_bus_info: PciBusInfo::decode(bytes, 0x8a),
+            chipset_id_info: PciBusInfo::decode(bytes, 0x94),
+            hypervisor_type: rd_u32(bytes, 0x344),
             is_passthru: bytes[0x34a] != 0,
             link_cap: rd_u32(bytes, 0x384),
             host_page_size: rd_u64(bytes, 0x398),
@@ -1969,5 +2093,76 @@ mod tests {
         let dec_rpc = RpcHeader::decode(raw).unwrap();
         assert_eq!(dec_rpc.length, (chunk.len() + RPC_HEADER_BYTES) as u32);
         assert_eq!(&raw[RPC_HEADER_BYTES..], &chunk);
+    }
+
+    #[test]
+    fn system_info_580_uses_amd_chipset_and_link_properties() {
+        // 580.178.04 _nv019449rm -> _nv000019rm -> _nv019483rm. The 790e
+        // LPC bridge takes precedence over a 14d8 host bridge (#260).
+        let mut s = GspSystemInfo {
+            fhb_bus_info: PciBusInfo {
+                device_id: 0x14d8,
+                vendor_id: 0x1022,
+                subdevice_id: 0x8809,
+                subvendor_id: 0x1043,
+                revision_id: 0x21,
+            },
+            upstream_address_valid: true,
+            host_page_size: 0x1000,
+            ..GspSystemInfo::default()
+        };
+        s.set_pcie_chipset(true, true, 0x2003_000a, |vendor, device| {
+            assert_eq!(vendor, 0x1022);
+            match device {
+                0x790e => Some((0x1043, 0x87c0)),
+                0x14d8 => Some((0x1043, 0x8809)),
+                _ => None,
+            }
+        });
+        let mut buf = [0u8; GSP_SET_SYSTEM_INFO_BYTES];
+        assert_eq!(s.encode(&mut buf).unwrap(), GSP_SET_SYSTEM_INFO_BYTES);
+        assert_eq!(rd_u64(&buf, 0x70), 0x0020_0800_2081);
+        assert_eq!(rd_u32(&buf, 0x78), 0x1042);
+        assert_eq!(buf[0x7c], 0);
+        assert_eq!(rd_u32(&buf, 0x80), 0x2003_000a);
+        assert_eq!(buf[0x89], 1);
+        assert_eq!(rd_u64(&buf, 0x8a), 0x1043_8809_1022_14d8);
+        assert_eq!(buf[0x92], 0x21);
+        assert_eq!(rd_u64(&buf, 0x94), 0x1043_87c0_1022_790e);
+        assert_eq!(buf[0x9c], 0);
+        assert_eq!(GspSystemInfo::decode(&buf).unwrap(), s);
+    }
+
+    #[test]
+    fn system_info_580_keeps_port_support_independent_of_chipset_setup() {
+        for (host, expected_class, expected_flags) in [
+            (0x9601, 0x1041, 0x81),
+            (0x9600, 0x1038, 0x281),
+            (0x14d8, 0x106a, 0x401),
+            (0x1480, 0, 1), // Unknown chipset falls back to the host IDs.
+        ] {
+            let mut s = GspSystemInfo::default();
+            s.fhb_bus_info.vendor_id = 0x1022;
+            s.fhb_bus_info.device_id = host;
+            for (l1, ltr, ports) in [
+                (false, false, 0),
+                (true, false, 0x2000),
+                (false, true, 0x0800_0000),
+                (true, true, 0x0800_2000),
+            ] {
+                s.set_pcie_chipset(l1, ltr, 0, |_, id| (id == host).then_some((0, 0)));
+                assert_eq!(s.chipset, expected_class);
+                assert_eq!(s.cl_pdb_properties, expected_flags | ports);
+                assert_eq!(s.chipset_id_info, s.fhb_bus_info);
+            }
+        }
+
+        // Hygon also has a 790e. Never apply the AMD setup by device ID alone.
+        let mut s = GspSystemInfo::default();
+        s.fhb_bus_info.vendor_id = 0x1d94;
+        s.fhb_bus_info.device_id = 0x790e;
+        s.set_pcie_chipset(false, false, 0, |_, _| unreachable!());
+        assert_eq!(s.cl_pdb_properties, 1);
+        assert_eq!(s.chipset, 0);
     }
 }
