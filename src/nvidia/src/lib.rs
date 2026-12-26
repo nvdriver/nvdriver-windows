@@ -3,17 +3,24 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
+pub mod backend_generation;
 pub mod channels;
+pub mod dma;
 pub mod fifo;
 pub mod gpu;
 pub mod hardware;
+pub mod hypervisor;
 pub mod le;
 pub mod mmu;
+pub mod note;
 pub mod paging;
+pub mod resources;
 pub mod rmapi;
 pub mod scheduler;
 pub mod segments;
 pub mod settings;
 pub mod surface;
+pub mod system_memory;
 pub mod uvm;
+pub mod vgpu_mediator;
 pub mod wddm_state;
