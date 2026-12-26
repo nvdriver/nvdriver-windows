@@ -200,7 +200,7 @@ pub fn patch_control_offsets_with_reset(
                     }
                 } else {
                     let khz = gpc.clamp_khz(i64::from(gpc_offset_mhz).saturating_mul(1000));
-                    if khz != 0 || force_gpc_zero {
+                    if khz != 0 || force_gpc_zero || gpc.min_khz != 0 || gpc.max_khz != 0 {
                         let _ = wr_u32(control, delta_off, khz as u32);
                         out.gpc_khz = khz;
                         out.patched_mask |= 1;
@@ -225,7 +225,7 @@ pub fn patch_control_offsets_with_reset(
                     }
                 } else {
                     let khz = mclk.clamp_khz(i64::from(mem_offset_mhz).saturating_mul(500));
-                    if khz != 0 || force_mem_zero {
+                    if khz != 0 || force_mem_zero || mclk.min_khz != 0 || mclk.max_khz != 0 {
                         let _ = wr_u32(control, delta_off, khz as u32);
                         out.mclk_khz = khz;
                         out.patched_mask |= 2;
@@ -315,6 +315,15 @@ pub fn perf_limits_gpc_max_action(params: &[u8]) -> ExternalCeilingAction {
         None => return ExternalCeilingAction::Disable,
     };
     if num_limits > 256 {
+        return ExternalCeilingAction::Disable;
+    }
+    let Some(needed) = num_limits
+        .checked_mul(PERF_LIMIT_ENTRY_STRIDE)
+        .and_then(|n| n.checked_add(8))
+    else {
+        return ExternalCeilingAction::Disable;
+    };
+    if params.len() < needed {
         return ExternalCeilingAction::Disable;
     }
     let mut action = ExternalCeilingAction::None;
@@ -712,6 +721,29 @@ mod tests {
         assert_eq!(refused.patched_mask, 0);
         assert_eq!(refused.gpc_khz, 50_000);
         assert_eq!(rd_u32(&ctrl, 0x0010), Some(50_000));
+        // One-sided range [0, 100_000]: a negative request clamps to 0 and clears an existing offset.
+        let one_sided = ProgDomains {
+            prog_mask: 3,
+            gpc: Some(DomainRange {
+                index: 0,
+                min_khz: 0,
+                max_khz: 100_000,
+            }),
+            mclk: Some(DomainRange {
+                index: 1,
+                min_khz: 0,
+                max_khz: 100_000,
+            }),
+        };
+        let mut os_ctrl = rtx4060_ctrl_fixture();
+        wr_u32(&mut os_ctrl, 0x0010, 50_000);
+        wr_u32(&mut os_ctrl, 0x0040, 50_000);
+        let cleared = patch_control_offsets(&one_sided, &mut os_ctrl, -50, -50);
+        assert_eq!(cleared.patched_mask, 3);
+        assert_eq!(cleared.gpc_khz, 0);
+        assert_eq!(cleared.mclk_khz, 0);
+        assert_eq!(rd_u32(&os_ctrl, 0x0010), Some(0));
+        assert_eq!(rd_u32(&os_ctrl, 0x0040), Some(0));
     }
 
     #[test]
@@ -754,9 +786,24 @@ mod tests {
             ExternalCeilingAction::Disable
         );
 
-        // Malformed payload fails safe to Disable.
+        // Malformed / truncated payloads fail safe to Disable.
         assert_eq!(
             perf_limits_gpc_max_action(&[0u8; 4]),
+            ExternalCeilingAction::Disable
+        );
+        let mut trunc_unrelated = [0u8; 12];
+        wr_u32(&mut trunc_unrelated, 0, 1);
+        wr_u32(&mut trunc_unrelated, 8, 0x10);
+        assert_eq!(
+            perf_limits_gpc_max_action(&trunc_unrelated),
+            ExternalCeilingAction::Disable
+        );
+        let mut trunc_active = [0u8; 16];
+        wr_u32(&mut trunc_active, 0, 1);
+        wr_u32(&mut trunc_active, 8, PERF_LIMIT_CLIENT_LOCKED_CLOCKS_MAX);
+        wr_u32(&mut trunc_active, 12, PERF_LIMIT_INPUT_TYPE_FREQ);
+        assert_eq!(
+            perf_limits_gpc_max_action(&trunc_active),
             ExternalCeilingAction::Disable
         );
 
