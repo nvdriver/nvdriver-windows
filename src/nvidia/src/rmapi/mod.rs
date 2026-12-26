@@ -3955,7 +3955,7 @@ pub fn dispatch_native_escape(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     extern crate std;
     use super::*;
 
@@ -4217,7 +4217,7 @@ mod tests {
         assert_eq!(&legacy[0x124..0x143], &[0; 31]);
     }
 
-    fn copy_inventory(ids: &[u32], partners: [u32; 2]) -> engines::EngineInventory {
+    pub(crate) fn copy_inventory(ids: &[u32], partners: [u32; 2]) -> engines::EngineInventory {
         let bits = ids.iter().fold(0u64, |b, &x| b | (1 << x));
         let mut inv = engines::EngineInventory::from_compact_mask([bits, 0]).unwrap();
         inv.discover_associations(|cmd, p| {

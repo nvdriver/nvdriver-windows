@@ -2888,6 +2888,9 @@ unsafe fn start_runtime(
                 });
             }
             gsp.r620_engines = Some(ctx.rm_server.engines);
+            if intr::on() {
+                unsafe { map_intr_vectors(gsp, &mut ctx.bar0_map, &ctx.gsp_lock.intr) };
+            }
             // 1400f6475, 1401b6db4 and 140564ee0. This physical
             // adapter's R620 client completed GSP_INIT. A PCI ID
             // or the presence of firmware alone is insufficient.
@@ -2958,6 +2961,46 @@ unsafe fn start_runtime(
         ctx.model.adapter(),
     );
     NtStatus::SUCCESS.raw()
+}
+
+/// Asks GSP-RM which engine each non-stall vector belongs to. Without a
+/// usable answer no vector stands for a node, and `set_hw_nodes` refuses.
+/// PASSIVE_LEVEL, StartDevice owns the GSP session.
+#[inline(never)]
+unsafe fn map_intr_vectors(gsp: &mut GspRuntimeSession, bar: &mut MappedBar0, state: &intr::State) {
+    use nv_win_core::gpu::intr_table;
+    let raw = unsafe { ExAllocatePool2(POOL_FLAG_NON_PAGED, intr_table::SIZE, NVWIN_POOL_TAG) };
+    if raw.is_null() {
+        return;
+    }
+    // SAFETY: ExAllocatePool2 returned SIZE zeroed bytes.
+    let table = unsafe { core::slice::from_raw_parts_mut(raw.cast::<u8>(), intr_table::SIZE) };
+    let status = gsp
+        .forward_rm_control_live(bar, intr_table::CMD, table)
+        .unwrap_or_else(|status| status);
+    let nodes = if status == nv_win_abi::NvStatus::OK {
+        gsp.r620_engines
+            .as_ref()
+            .and_then(|engines| intr_table::vector_nodes(table, engines))
+    } else {
+        None
+    };
+    unsafe { ExFreePoolWithTag(raw, NVWIN_POOL_TAG) };
+    // klog prints 32 bits per field. Keep the whole mask, including node 8.
+    // Always report vector zero so a failed read also leaves a record.
+    let masks = nodes.unwrap_or_default();
+    for (vector, &mask) in masks.iter().enumerate() {
+        if vector == 0 || mask != 0 {
+            klog::record(
+                b"IntrTable",
+                u64::from(status.0),
+                u64::from(nodes.is_some()),
+                vector as u64,
+                u64::from(mask),
+            );
+        }
+    }
+    state.map_vectors(&masks);
 }
 
 /// Kernel side of the StartDevice fail-closed refusal (`start_gate::admit_or_refuse`). Runs at
@@ -7535,6 +7578,24 @@ fn faulted_packet(fence: u32, node: u32, engine: u32) -> DxgkArgCbNotifyInterrup
     }
 }
 
+/// `DXGK_INTERRUPT_MONITORED_FENCE_SIGNALED`: a fence of a hardware queue on
+/// `node` was signaled. `MonitoredFenceSignaled` is `NodeOrdinal` at `+08h`
+/// and `EngineOrdinal` at `+0ch`; Dxgkrnl reads the fence values itself. This
+/// driver has one engine per node.
+fn monitored_fence_packet(node: u32) -> DxgkArgCbNotifyInterruptData {
+    DxgkArgCbNotifyInterruptData {
+        interrupt_type: 11,
+        _pad0: 0,
+        submission_fence_id: node,
+        node_ordinal: 0,
+        engine_ordinal: 0,
+        _pad1: 0,
+        payload_tail: [0; 6],
+        flags: 0,
+        _pad2: 0,
+    }
+}
+
 fn dec_queued(lane: &SchedulerLane) {
     loop {
         let cur = lane.queued.load(Ordering::Acquire);
@@ -8603,15 +8664,25 @@ unsafe extern "system" fn dxgk_ddi_interrupt_routine(
         return 0;
     }
     let mut bar = unsafe { crate::pci::RawBar0::of(&raw const (*adapter).bar0_map) };
-    if !state.service(&mut bar) {
-        return 0;
-    }
-    let (queue, handle) = unsafe {
+    let (notify, queue, handle) = unsafe {
         (
+            (&raw const (*adapter).dxgk_interface.dxgk_cb_notify_interrupt).read(),
             (&raw const (*adapter).dxgk_interface.dxgk_cb_queue_dpc).read(),
             (&raw const (*adapter).dxgk_interface.device_handle).read(),
         )
     };
+    let announce = |node| {
+        if let Some(notify) = notify {
+            let mut packet = monitored_fence_packet(node);
+            unsafe {
+                notify(handle, &mut packet);
+                (*adapter).dpc.published();
+            }
+        }
+    };
+    if !state.service(&mut bar, announce) {
+        return 0;
+    }
     if let Some(queue) = queue {
         unsafe { queue(handle) };
     }
