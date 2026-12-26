@@ -934,6 +934,7 @@ pub struct RdmaPageTable {
     pub page_count: usize,
     pub phys_pages: [u64; 32],
     pub dma_mapped: bool,
+    pub dma_os_page_size: u64,
     pub dma_addrs: [u64; 32],
     pub active: bool,
 }
@@ -958,6 +959,7 @@ impl GpuDirectRdmaRegistry {
             page_count: 0,
             phys_pages: [0; 32],
             dma_mapped: false,
+            dma_os_page_size: 0,
             dma_addrs: [0; 32],
             active: false,
         }; 8],
@@ -976,6 +978,7 @@ impl GpuDirectRdmaRegistry {
             table.page_count = 0;
             table.phys_pages.fill(0);
             table.dma_mapped = false;
+            table.dma_os_page_size = 0;
             table.dma_addrs.fill(0);
             table.active = false;
         }
@@ -1027,11 +1030,14 @@ impl GpuDirectRdmaRegistry {
             j += 1;
         }
         t.dma_mapped = false;
+        t.dma_os_page_size = 0;
         t.active = true;
         Ok(token)
     }
 
     /// Maps pinned RDMA pages for a peer PCIe device matching `rm_p2p_dma_map_pages` (`0x6ed8180`):
+    /// - Rejects already-mapped tables with `0x40` (`NV_ERR_INVALID_STATE`) so active DMA
+    ///   mappings are never overwritten without [`Self::dma_unmap_pages`].
     /// - Rejects `page_size < os_page_size` with `0x1f` (`NV_ERR_INVALID_ARGUMENT`).
     /// - Expands each `page_size` page into `pages_per_entry = page_size / os_page_size` OS pages,
     ///   maps each via `map_os_page`, verifies DMA contiguity within each `page_size` entry
@@ -1065,11 +1071,13 @@ impl GpuDirectRdmaRegistry {
             return Err(0x57); // NV_ERR_OBJECT_NOT_FOUND
         };
         let t = &mut self.tables[idx];
+        if t.dma_mapped {
+            return Err(0x40); // NV_ERR_INVALID_STATE (already mapped; call dma_unmap_pages first)
+        }
         if t.page_size < os_page_size {
             return Err(0x1f);
         }
         let sub_pages = t.page_size / os_page_size;
-        t.dma_mapped = false;
 
         let unwind = |dma_addrs: &mut [u64],
                       completed: usize,
@@ -1154,17 +1162,64 @@ impl GpuDirectRdmaRegistry {
             t.dma_addrs[p] = first_dma;
             p += 1;
         }
+        t.dma_os_page_size = os_page_size;
         t.dma_mapped = true;
         Ok(t.page_count)
     }
 
+    /// Unmaps all previously DMA-mapped OS pages in reverse order (`rm_p2p_dma_unmap_pages`)
+    /// and clears the table's DMA mapping state so it may be remapped or released via
+    /// [`Self::put_pages`].
+    pub fn dma_unmap_pages<U>(&mut self, token: u64, mut unmap_os_page: U) -> Result<(), u32>
+    where
+        U: FnMut(u64),
+    {
+        let mut found = None;
+        let mut i = 0usize;
+        while i < self.tables.len() {
+            if self.tables[i].active && self.tables[i].token == token {
+                found = Some(i);
+                break;
+            }
+            i += 1;
+        }
+        let Some(idx) = found else {
+            return Err(0x57); // NV_ERR_OBJECT_NOT_FOUND
+        };
+        let t = &mut self.tables[idx];
+        if !t.dma_mapped || t.dma_os_page_size == 0 {
+            return Err(0x40); // NV_ERR_INVALID_STATE (not mapped)
+        }
+        let os_page_size = t.dma_os_page_size;
+        let sub_pages = t.page_size / os_page_size;
+        let mut q = t.page_count;
+        while q > 0 {
+            q -= 1;
+            let base = t.dma_addrs[q];
+            let mut k = sub_pages;
+            while k > 0 {
+                k -= 1;
+                unmap_os_page(base + k * os_page_size);
+            }
+            t.dma_addrs[q] = 0;
+        }
+        t.dma_os_page_size = 0;
+        t.dma_mapped = false;
+        Ok(())
+    }
+
     /// Releases a pinned RDMA page table (`rm_p2p_put_pages` `0x6ed8d40`).
+    /// Rejects tables with active DMA mappings (`0x40` `NV_ERR_INVALID_STATE`) until
+    /// [`Self::dma_unmap_pages`] has been called.
     pub fn put_pages(&mut self, token: u64) -> Result<(), u32> {
         let mut i = 0usize;
         while i < self.tables.len() {
             if self.tables[i].active && self.tables[i].token == token {
+                if self.tables[i].dma_mapped {
+                    return Err(0x40); // NV_ERR_INVALID_STATE (unmap DMA pages first)
+                }
                 self.tables[i].active = false;
-                self.tables[i].dma_mapped = false;
+                self.tables[i].dma_os_page_size = 0;
                 self.tables[i].page_count = 0;
                 return Ok(());
             }
@@ -1384,11 +1439,35 @@ mod tests {
                 false,
             )
             .unwrap();
-        // Contiguous 64 KiB DMA mapping succeeds
+        // Contiguous 64 KiB DMA mapping succeeds (2 * 16 = 32 OS pages).
+        let mut initial_mapped = Vec::new();
         assert_eq!(
-            rdma.dma_map_pages(tok, 0x1000, |p| Ok(p + 0x8000_0000), |_| {}),
+            rdma.dma_map_pages(
+                tok,
+                0x1000,
+                |p| {
+                    let dma = p + 0x8000_0000;
+                    initial_mapped.push(dma);
+                    Ok(dma)
+                },
+                |_| {},
+            ),
             Ok(2)
         );
+        // Remapping or releasing while active DMA mappings exist must fail with INVALID_STATE.
+        assert_eq!(rdma.dma_map_pages(tok, 0x1000, Ok, |_| {}), Err(0x40));
+        assert_eq!(rdma.put_pages(tok), Err(0x40));
+        // Explicit dma_unmap_pages unwinds all 32 mapped OS pages in reverse order.
+        let mut initial_unmapped = Vec::new();
+        assert_eq!(
+            rdma.dma_unmap_pages(tok, |dma| initial_unmapped.push(dma)),
+            Ok(())
+        );
+        assert_eq!(initial_unmapped.len(), 32);
+        initial_mapped.reverse();
+        assert_eq!(initial_unmapped, initial_mapped);
+        assert_eq!(rdma.dma_unmap_pages(tok, |_| {}), Err(0x40));
+
         // Non-contiguous DMA mapping fails with 0x40 and unmaps every mapped OS page in reverse.
         let mut mapped = Vec::new();
         let mut unmapped = Vec::new();

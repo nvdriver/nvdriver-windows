@@ -118,13 +118,23 @@ pub struct VmmuGeometry {
     turing_registers: bool,
 }
 
-#[derive(Default)]
+#[derive(Clone, Copy)]
 struct BitmapWords {
     known: u32,
     words: [u32; VMMU_WORDS_PER_GFID],
 }
 
 impl BitmapWords {
+    const ZEROED: Self = Self {
+        known: 0,
+        words: [0; VMMU_WORDS_PER_GFID],
+    };
+
+    fn init_in_place(&mut self) {
+        self.known = 0;
+        self.words.fill(0);
+    }
+
     fn contains(&self, word: u32) -> bool {
         self.known & (1 << word) != 0
     }
@@ -151,7 +161,7 @@ impl BitmapWords {
     }
 }
 
-#[derive(Default)]
+#[derive(Clone, Copy)]
 struct VmmuSlotWords {
     key: u32,
     active: bool,
@@ -160,6 +170,20 @@ struct VmmuSlotWords {
 }
 
 impl VmmuSlotWords {
+    const ZEROED: Self = Self {
+        key: 0,
+        active: false,
+        table: BitmapWords::ZEROED,
+        valid: BitmapWords::ZEROED,
+    };
+
+    fn init_in_place(&mut self) {
+        self.key = 0;
+        self.active = false;
+        self.table.init_in_place();
+        self.valid.init_in_place();
+    }
+
     fn bind(&mut self, gfid: Gfid, words: u32, turing_registers: bool) -> Result<(), NvStatus> {
         let key = ((turing_registers as u32) << 31) | (gfid.get() << 16) | words;
         if self.key != key {
@@ -175,12 +199,27 @@ impl VmmuSlotWords {
 }
 
 /// PF-owned bitmap state indexed by GFID. Valid-word state survives retirement of each VF lease.
-#[derive(Default)]
+///
+/// This structure is ~8.7 KiB and must be allocated in caller-owned non-paged storage and
+/// initialized via [`Self::init_in_place`] rather than constructed by value on the kernel stack.
 pub struct VmmuOwnership {
     slots: PerGfid<VmmuSlotWords>,
 }
 
 impl VmmuOwnership {
+    /// All-zero inert ownership table suitable for static or zeroed non-paged pool storage
+    /// initialized via [`Self::init_in_place`].
+    pub const ZEROED: Self = Self {
+        slots: PerGfid::new([VmmuSlotWords::ZEROED; MAX_VF_VMMU_GFIDS]),
+    };
+
+    /// Initializes caller-owned non-paged storage in place without creating a large stack temporary.
+    pub fn init_in_place(&mut self) {
+        for slot in self.slots.0.iter_mut() {
+            slot.init_in_place();
+        }
+    }
+
     pub fn complete_retirement(&mut self, gfid: Gfid) {
         let slot = &mut self.slots[gfid];
         slot.active = false;
@@ -474,8 +513,15 @@ mod tests {
     extern crate std;
 
     use super::*;
+    use std::boxed::Box;
     use std::collections::BTreeMap;
     use std::vec::Vec;
+
+    fn new_vmmu_ownership() -> Box<VmmuOwnership> {
+        let mut ownership = Box::new(VmmuOwnership::ZEROED);
+        ownership.init_in_place();
+        ownership
+    }
 
     #[derive(Default)]
     struct Registers {
@@ -532,7 +578,7 @@ mod tests {
     #[test]
     fn ampere_vmmu_programs_only_the_selected_gfid_segments() {
         let mut io = Registers::default();
-        let mut ownership = VmmuOwnership::default();
+        let mut ownership = new_vmmu_ownership();
         io.values.insert(0x0010_0ef8, (64 << 22) | 1);
         io.values.insert(0x001f_0010, 1);
         let config = VmmuGeometry::read(&mut io, ArchFamily::Ampere).unwrap();
@@ -570,7 +616,7 @@ mod tests {
     #[test]
     fn vmmu_propagates_independent_access_failures() {
         let mut io = Registers::default();
-        let mut ownership = VmmuOwnership::default();
+        let mut ownership = new_vmmu_ownership();
         let ctl = REG_PFB_PRI_MMU_HYPERVISOR_CTL_TU102;
         let offset = REG_PFB_PRI_MMU_SRIOV_VMMU_TABLE_BASE + 4;
         io.values.insert(REG_PFB_PRI_MMU_VMMU_CFG0_TU102, 32 << 22);
@@ -631,7 +677,7 @@ mod tests {
     #[test]
     fn ampere_can_replace_and_clear_fully_owned_vmmu_words() {
         let mut io = Registers::default();
-        let mut ownership = VmmuOwnership::default();
+        let mut ownership = new_vmmu_ownership();
         io.values
             .insert(REG_PFB_PRI_MMU_VMMU_CFG0_TU102, (64 << 22) | 1);
         let config = VmmuGeometry::read(&mut io, ArchFamily::Ampere).unwrap();
@@ -665,7 +711,7 @@ mod tests {
     #[test]
     fn hopper_vmmu_programs_segment_valid_bits() {
         let mut io = Registers::default();
-        let mut ownership = VmmuOwnership::default();
+        let mut ownership = new_vmmu_ownership();
         io.values.insert(0x001f_a5f8, 64 << 16);
         let config = VmmuGeometry::read(&mut io, ArchFamily::Hopper).unwrap();
         assert_eq!(config.segment_bytes(), 32 << 20);
@@ -722,7 +768,7 @@ mod tests {
     #[test]
     fn hopper_does_not_import_an_ambiguous_bitmap_word() {
         let mut io = Registers::default();
-        let mut ownership = VmmuOwnership::default();
+        let mut ownership = new_vmmu_ownership();
         io.values.insert(REG_PFB_PRI_MMU_VMMU_CFG0_GH100, 32 << 16);
         io.values.insert(REG_PFB_PRI_MMU_HYPERVISOR_CTL_GH100, 1);
         let config = VmmuGeometry::read(&mut io, ArchFamily::Hopper).unwrap();

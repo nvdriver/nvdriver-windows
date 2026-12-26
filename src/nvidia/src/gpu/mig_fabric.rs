@@ -33,6 +33,18 @@ impl MigProfile {
         }
     }
 
+    /// Maximum simultaneous Compute Instances supported by this GPU Instance profile
+    /// (one per compute slice: 1/2/3/4/7).
+    pub const fn max_compute_instances(self) -> u8 {
+        match self {
+            Self::OneG => 1,
+            Self::TwoG => 2,
+            Self::ThreeG => 3,
+            Self::FourG => 4,
+            Self::SevenG => 7,
+        }
+    }
+
     /// Maps `(profile, slice_start)` to the Ampere/Hopper hardware `swizzId` (`0..=13`).
     /// Returns `None` when the hardware layout at `slice_start` lacks the GPCs required by `self`.
     pub const fn swizz_id_for_start(self, start: u8) -> Option<u8> {
@@ -139,7 +151,8 @@ impl MigManager {
         NvStatus(0x57) // NV_ERR_OBJECT_NOT_FOUND
     }
 
-    /// Creates a Compute Instance (`0xc638`) inside `swizz_id`.
+    /// Creates a Compute Instance (`0xc638`) inside `swizz_id`, enforcing the parent
+    /// GPU Instance's compute-slice capacity.
     pub fn create_compute_instance(&mut self, swizz_id: u8, ci_id: u8) -> NvStatus {
         if ci_id >= 8 {
             return NvStatus(0x1f);
@@ -150,6 +163,10 @@ impl MigManager {
                     let bit = 1u8 << ci_id;
                     if (gi.active_ci_mask & bit) != 0 {
                         return NvStatus(0x63);
+                    }
+                    if (gi.active_ci_mask.count_ones() as u8) >= gi.profile.max_compute_instances()
+                    {
+                        return NvStatus(0x1a); // NV_ERR_INSUFFICIENT_RESOURCES
                     }
                     gi.active_ci_mask |= bit;
                     return NvStatus::OK;
@@ -323,8 +340,19 @@ mod tests {
         let one0 = mig.create_gpu_instance(MigProfile::OneG).unwrap();
         let one1 = mig.create_gpu_instance(MigProfile::OneG).unwrap();
         assert_eq!((one0, one1), (7, 8));
+        // OneG has 1 compute slice: first CI succeeds, second is rejected until first is destroyed.
+        assert_eq!(mig.create_compute_instance(one0, 0), NvStatus::OK);
+        assert_eq!(mig.create_compute_instance(one0, 1), NvStatus(0x1a));
+        assert_eq!(mig.destroy_compute_instance(one0, 0), NvStatus::OK);
+        assert_eq!(mig.create_compute_instance(one0, 1), NvStatus::OK);
+        assert_eq!(mig.destroy_compute_instance(one0, 1), NvStatus::OK);
+
         let two = mig.create_gpu_instance(MigProfile::TwoG).unwrap();
         assert_eq!(two, 4); // slices 0..1 occupied, next aligned 2g window is slices 2..3 -> swizzId 4
+                            // TwoG has 2 compute slices: accepts 2 CIs, rejects a 3rd.
+        assert_eq!(mig.create_compute_instance(two, 0), NvStatus::OK);
+        assert_eq!(mig.create_compute_instance(two, 1), NvStatus::OK);
+        assert_eq!(mig.create_compute_instance(two, 2), NvStatus(0x1a));
 
         assert_eq!(
             imex.export_fabric_memory(0xdead_beef, 0x2000_0000_0000, 1 << 30),
