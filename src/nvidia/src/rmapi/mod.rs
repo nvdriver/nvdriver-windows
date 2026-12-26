@@ -3003,8 +3003,11 @@ pub fn fill_node_metadata(
         *dst = c;
     }
     if hw_queues {
-        data[0x44..0x48]
-            .copy_from_slice(&crate::scheduler::hw_queue::NODE_CONTEXT_SCHEDULING.to_le_bytes());
+        data[0x44..0x48].copy_from_slice(
+            &(crate::scheduler::hw_queue::NODE_CONTEXT_SCHEDULING
+                | crate::scheduler::hw_queue::NODE_MAX_IN_FLIGHT)
+                .to_le_bytes(),
+        );
     }
     data[0x48] = 1;
     Ok(())
@@ -6198,6 +6201,7 @@ pub(crate) mod tests {
             // Hardware queues change the flags word at +44h and nothing else.
             fill_node_metadata(i as u32, true, &mut actual).unwrap();
             expected[0x44] = 1;
+            expected[0x46] = 8;
             assert_eq!(actual, expected);
         }
         let mut guard = [0x55; 0x4a];

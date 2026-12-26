@@ -332,3 +332,92 @@ fn a_queue_channel_key_is_no_context_handle() {
     assert_eq!(channel_key(1), 0x4000_0001);
     assert_eq!(channel_key(u32::MAX), 0x7fff_ffff);
 }
+
+/// Channels that finish what `reached` says and take `room` submissions.
+struct Fake {
+    reached: u32,
+    room: usize,
+    gone: bool,
+    sent: std::vec::Vec<(u32, usize, u32)>,
+}
+
+impl run::Channels for Fake {
+    fn completed(&mut self, _key: u32) -> Option<u32> {
+        (!self.gone).then_some(self.reached)
+    }
+
+    fn submit(&mut self, key: u32, entries: &[u64], fence: u32) -> run::Sent {
+        if self.gone {
+            return run::Sent::Gone;
+        }
+        if self.room == 0 {
+            return run::Sent::Busy;
+        }
+        self.room -= 1;
+        self.sent.push((key, entries.len(), fence));
+        run::Sent::Yes
+    }
+}
+
+fn queued(table: &mut Table, ring: &mut run::Run, handle: u32, progress: u64) {
+    let key = table.accept(handle, progress).unwrap();
+    assert!(ring.push(handle, key, progress, 0x1_0000, 0x100));
+}
+
+#[test]
+fn submissions_leave_in_order_and_retire_at_the_semaphore() {
+    let mut table = Table::new();
+    let mut ring = unsafe { Box::<run::Run>::new_zeroed().assume_init() };
+    let a = table.create(1, 0).unwrap();
+    let b = table.create(1, 0).unwrap();
+    assert_eq!(table.bind(a, 7), nv_win_abi::NvStatus::OK);
+    assert_eq!(table.bind(b, 8), nv_win_abi::NvStatus::OK);
+    queued(&mut table, &mut ring, a, 1);
+    queued(&mut table, &mut ring, a, 2);
+    queued(&mut table, &mut ring, b, 5);
+    let mut gpu = Fake {
+        reached: 0,
+        room: 1,
+        gone: false,
+        sent: std::vec::Vec::new(),
+    };
+    // No room: the second of `a` and, in the same pass, `b` wait.
+    assert_eq!(ring.drain(&mut table, &mut gpu), 2);
+    assert_eq!(gpu.sent, [(7, 1, 1)]);
+    gpu.room = 2;
+    assert_eq!(ring.drain(&mut table, &mut gpu), 0);
+    assert_eq!(gpu.sent, [(7, 1, 1), (7, 1, 2), (8, 1, 1)]);
+    assert_eq!((table.in_flight(a), table.in_flight(b)), (2, 1));
+    gpu.reached = 1;
+    ring.drain(&mut table, &mut gpu);
+    assert_eq!((table.in_flight(a), table.in_flight(b)), (1, 0));
+    // A channel that went away takes its work with it, without a result.
+    gpu.gone = true;
+    ring.drain(&mut table, &mut gpu);
+    assert_eq!(table.in_flight(a), 1);
+    ring.forget(a);
+}
+
+#[test]
+fn a_range_is_split_into_gp_entries() {
+    assert_eq!(run::entries(0x1_0000, 0x100).map(|e| e.1), Some(1));
+    assert_eq!(run::entries(0x1_0000, 0x100_0000).map(|e| e.1), Some(3));
+    assert!(run::entries(0x1_0000, 0).is_none());
+    assert!(run::entries(0x1_0002, 0x100).is_none());
+    assert!(run::entries(0x1_0000, 0xffff_fffc).is_none());
+}
+
+#[test]
+fn private_data_with_its_own_ring_is_refused() {
+    let mut p = [0u8; 0x180];
+    assert!(!run::admits(&p));
+    p[..4].copy_from_slice(&nv_win_abi::wddm::NVL_ESC_SIGNATURE.to_le_bytes());
+    p[6] = 1;
+    p[0xc] = 0x10;
+    assert!(run::admits(&p[..0x10]));
+    p[0xc] = 0x30;
+    assert!(run::admits(&p));
+    assert!(!run::admits(&p[..0x100]));
+    p[0x178] = 4;
+    assert!(!run::admits(&p));
+}

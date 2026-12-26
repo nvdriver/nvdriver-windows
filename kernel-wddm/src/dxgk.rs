@@ -490,6 +490,8 @@ pub struct PendingD3dSub {
 #[repr(C)]
 pub struct WddmAdapterContext {
     pub physical_device_object: *mut DeviceObject,
+    /// Submissions of hardware queues (`Trial\HwQueues`); `state_lock`.
+    hwq_run: hwq::run::Run,
     pub dxgk_interface: DxgkInterface,
     reserve_range: Option<ReserveRange>,
     handles: allocation::Callbacks,
@@ -5323,6 +5325,9 @@ unsafe extern "system" fn hw_completion_poller(start_ctx: Pvoid) {
         let ctx = unsafe { &mut *ptr };
         let mut any_pending = fences_pending;
         any_pending |= unsafe { service_deferred_submissions_ex(ctx, run_retire) };
+        if hwq::tracking() {
+            any_pending |= drain_hw_queues(ctx);
+        }
         unsafe { watchdog.poll(ctx, cur_us) };
         unsafe { stuck_retry_tick(ctx, cur_us) };
         // Low-latency bounded spin (up to 50 us) when work is in flight or recently active
@@ -6032,6 +6037,7 @@ unsafe extern "system" fn dxgk_ddi_destroy_hw_queue(h_hw_queue: Pvoid) -> NtStat
             let wddm_state = unsafe { &mut *(&raw mut (*ctx).wddm_state) };
             if w.tracked {
                 use nv_win_core::scheduler::hw_queue::Destroyed;
+                unsafe { (*ctx).hwq_run.forget(w.handle) };
                 let (code, unfinished) = match wddm_state.hwq.destroy(w.handle) {
                     Ok(Destroyed::Idle { binding: b }) => {
                         binding = b;
@@ -6187,6 +6193,7 @@ unsafe fn drop_context_queues(ctx: &mut WddmAdapterContext, context: u32) {
     {
         let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
         ctx.wddm_state.hwq.drop_context(context, |queue, result| {
+            ctx.hwq_run.forget(queue);
             klog::record(b"HwQDrop", u64::from(queue), u64::from(context), 0, 0);
             if let Destroyed::Idle { binding } | Destroyed::Pending { binding, .. } = result
                 && binding != 0
@@ -6225,42 +6232,133 @@ unsafe fn release_queue_channels(ctx: &mut WddmAdapterContext, keys: &[u32]) {
     drop(retired);
 }
 
+/// The channels of the hardware queues, under `gsp_lock`.
+struct QueueChannels<'a> {
+    hw: &'a mut crate::hw_exec::HwExecManager,
+    bar0: &'a mut MappedBar0,
+}
+
+impl hwq::run::Channels for QueueChannels<'_> {
+    fn completed(&mut self, key: u32) -> Option<u32> {
+        let channel = &self.hw.channels[self.hw.find_channel(key)?];
+        let va = channel.sem_cpu_va.load(Ordering::Acquire);
+        // SAFETY: the semaphore of a ready channel, mapped while `gsp_lock`
+        // is held.
+        (va != 0).then(|| unsafe { core::ptr::read_volatile(va as *const u64) } as u32)
+    }
+
+    fn submit(&mut self, key: u32, entries: &[u64], fence: u32) -> hwq::run::Sent {
+        use hwq::run::Sent;
+        let Some(i) = self.hw.find_channel(key) else {
+            return Sent::Gone;
+        };
+        if unsafe { self.hw.legacy_readiness(i, fence, entries) }
+            != crate::hw_exec::Readiness::Ready
+        {
+            return Sent::Busy;
+        }
+        let node = self.hw.channels[i].node_ordinal;
+        crate::hw_exec::flush_for_submit_gb202(self.bar0);
+        // The result only says whether the work finished at once.
+        unsafe {
+            self.hw
+                .submit_async_ex(self.bar0, i, entries, fence, node, 0, None)
+        };
+        Sent::Yes
+    }
+}
+
+/// Retires finished hardware-queue work and submits what waits. True while
+/// something still waits. Never blocks: usable at DISPATCH_LEVEL.
+fn drain_hw_queues(ctx: &mut WddmAdapterContext) -> bool {
+    if ctx.hw_exec.is_null() {
+        return false;
+    }
+    let Some(_gsp_guard) = GspLockGuard::try_acquire(unsafe { &*(&raw const ctx.gsp_lock) }) else {
+        return true;
+    };
+    let _guard = unsafe { (&*(&raw const ctx.state_lock)).lock_raise_to_dpc() };
+    let mut channels = QueueChannels {
+        hw: unsafe { &mut *ctx.hw_exec },
+        bar0: &mut ctx.bar0_map,
+    };
+    ctx.hwq_run.drain(&mut ctx.wddm_state.hwq, &mut channels) != 0
+}
+
 /// `DxgkDdiSubmitCommandToHwQueue` for a queue of `WddmState::hwq`
-/// (`Trial\HwQueues`). The table checks the queue and the order of the
-/// progress values. Nothing is written to the GPU here.
-///
-/// BOUNDARY: no queue is bound to a channel, because the RM objects of a
-/// stock hardware queue and the way its progress fence is written are not
-/// read yet. `accept` therefore refuses with "not supported". Should a
-/// binding ever be present without the submission code, the accepted value
-/// is taken back, so the table never claims work that did not start.
+/// (`Trial\HwQueues`): the DMA buffer goes on the queue's channel, in the
+/// order of the progress values. Dxgkrnl learns of completion from the
+/// progress fence the buffer writes and the node's interrupt.
 unsafe fn submit_to_tracked_queue(
     ctx: *mut WddmAdapterContext,
     handle: u32,
     arg: &DxgkArgSubmitCommandToHwQueue,
 ) -> NtStatusRaw {
     static LOGGED: AtomicU32 = AtomicU32::new(0);
+    let ctx = unsafe { &mut *ctx };
     let progress = arg.hw_queue_progress_fence_id;
+    let private = unsafe {
+        core::slice::from_raw_parts(
+            arg.dma_buffer_private_data.cast::<u8>(),
+            arg.dma_buffer_private_data_size as usize,
+        )
+    };
+    let admitted = hwq::run::admits(private)
+        && hwq::run::entries(arg.dma_buffer_virtual_address, arg.dma_buffer_size).is_some();
+    // Make room first.
+    drain_hw_queues(ctx);
     let status = {
-        let _guard = unsafe { (&*(&raw const (*ctx).state_lock)).lock_raise_to_dpc() };
-        let table = unsafe { &mut (*(&raw mut (*ctx).wddm_state)).hwq };
+        let _guard = unsafe { (&*(&raw const ctx.state_lock)).lock_raise_to_dpc() };
+        let owner = ctx
+            .wddm_state
+            .hwq
+            .live()
+            .find(|q| q.0 == handle)
+            .map_or(0, |q| q.1);
+        let failed = ctx.wddm_state.context_failed(owner);
+        let table = &mut ctx.wddm_state.hwq;
         let previous = table.submitted(handle);
         match table.accept(handle, progress) {
-            Ok(_binding) => {
-                table.retract(handle, progress, previous);
-                nv_win_abi::NvStatus::NOT_SUPPORTED
+            Ok(key) => {
+                let refusal = if !admitted {
+                    Some(nv_win_abi::NvStatus::NOT_SUPPORTED)
+                } else if failed {
+                    Some(nv_win_abi::NvStatus::INVALID_ARGUMENT)
+                } else if !ctx.hwq_run.push(
+                    handle,
+                    key,
+                    progress,
+                    arg.dma_buffer_virtual_address,
+                    arg.dma_buffer_size,
+                ) {
+                    Some(nv_win_abi::NvStatus::INSUFFICIENT_RESOURCES)
+                } else {
+                    None
+                };
+                if refusal.is_some() {
+                    table.retract(handle, progress, previous);
+                }
+                refusal.unwrap_or(nv_win_abi::NvStatus::OK)
             }
             Err(e) => e,
         }
     };
     if LOGGED.fetch_add(1, Ordering::Relaxed) < 16 {
+        let word = |at: usize| {
+            private
+                .get(at..at + 4)
+                .map_or(0, |b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+        };
         klog::record(
             b"HwQSub",
             u64::from(handle) | u64::from(status.0) << 32,
             progress,
             u64::from(arg.dma_buffer_size) | u64::from(arg.dma_buffer_private_data_size) << 32,
-            arg.hw_queue_progress_fence_gpu_va,
+            u64::from(word(0xc)) | u64::from(word(0x178)) << 32,
         );
+    }
+    if status == nv_win_abi::NvStatus::OK && drain_hw_queues(ctx) {
+        ctx.gsp_lock.intr.wake();
     }
     NtStatus::from_nv_status(status).raw()
 }
