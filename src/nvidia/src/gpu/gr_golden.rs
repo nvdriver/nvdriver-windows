@@ -482,6 +482,21 @@ fn write_common_pagepool_and_bundle_cbs<I: Io>(io: &mut I, cb: &GlobalCtxBuffers
     (attrib_base, attrib_sz_word)
 }
 
+/// GV100 per-GPC 3-PPC TPC split (`PPC0` up to 3 TPCs, `PPC1`/`PPC2` up to 2 TPCs).
+/// Matches `[3, 2, 2]` on 7-TPC GPCs and `[2, 2, 2]` on 6-TPC GPCs in the stock V100 trace.
+const fn gv100_ppc_tpc_split(tpc_cnt: u8) -> [u32; 3] {
+    match tpc_cnt {
+        7 => [3, 2, 2],
+        6 => [2, 2, 2],
+        5 => [2, 2, 1],
+        4 => [2, 1, 1],
+        3 => [1, 1, 1],
+        2 => [1, 1, 0],
+        1 => [1, 0, 0],
+        _ => [0, 0, 0],
+    }
+}
+
 /// `_nv033774rm(..., 0)` + `_nv031689rm` (Rows 9-10 of `_nv033275rm`):
 /// programs global circular buffers (`PAGEPOOL`, `BUNDLE_CB`, `ATTRIBUTE_CB`) and
 /// per-PPC CB sizes directly into PGRAPH registers before `sw_bundle_init`.
@@ -496,6 +511,18 @@ pub fn program_global_ctx_buffers<I: Io>(
         Ok(true) => {}
         Err(st) => return st,
     }
+    if regions.gpc_count > 6 {
+        return NvStatus::INVALID_ARGUMENT;
+    }
+    let gpc_count = usize::from(regions.gpc_count);
+    let mut total_alpha_tpcs = 0u32;
+    for &tpc_cnt_u8 in regions.gpc_tpc_counts.iter().take(gpc_count) {
+        if tpc_cnt_u8 > 7 {
+            return NvStatus::INVALID_ARGUMENT;
+        }
+        total_alpha_tpcs += u32::from(tpc_cnt_u8);
+    }
+
     let (attrib_base, attrib_sz_word) = write_common_pagepool_and_bundle_cbs(io, cb);
     io.write32(0x40_64c8, 0x0180_1680);
     io.write32(0x41_8810, 0x8000_0000 | attrib_base);
@@ -508,16 +535,16 @@ pub fn program_global_ctx_buffers<I: Io>(
     io.write32(0x40_64c4, 0x0200_ffff);
 
     // `_nv031689rm` -> `_nv031699rm`: per-PPC CB offsets & sizes (3 PPCs per GPC on GV100).
-    let gpc_count = usize::from(regions.gpc_count).min(6);
-    let mut beta_off = 0x1_e000u32;
+    // Beta records start immediately after all active alpha records (`total_alpha_tpcs * 0xc00`),
+    // yielding `0x1_e000` on 40-TPC GV100 and `0x1_f800` on full 42-TPC GV100 without overlap.
+    let mut beta_off = total_alpha_tpcs.saturating_mul(0xc00);
     let mut alpha_off = 0u32;
     let mut ppc_global = 0u32;
     for (gpc, &tpc_cnt_u8) in regions.gpc_tpc_counts.iter().enumerate().take(gpc_count) {
         let gpc_base = GPC_UNICAST_BASE + (gpc as u32) * GPC_STRIDE;
-        let tpc_cnt = usize::from(tpc_cnt_u8);
-        for ppc in 0..3u32 {
-            let ppc_base = gpc_base + PPC_IN_GPC_BASE + ppc * PPC_STRIDE;
-            let ppc_tpcs = if ppc == 0 && tpc_cnt >= 7 { 3u32 } else { 2u32 };
+        let split = gv100_ppc_tpc_split(tpc_cnt_u8);
+        for (ppc, &ppc_tpcs) in split.iter().enumerate() {
+            let ppc_base = gpc_base + PPC_IN_GPC_BASE + (ppc as u32) * PPC_STRIDE;
             io.write32(ppc_base + 0xc0, 0x2730);
             io.write32(ppc_base + 0xf4, beta_off);
             io.write32(ppc_base + 0xf0, 0xd80);
@@ -3847,5 +3874,61 @@ mod tests {
         assert_eq!(out.step, 0);
         assert!(!out.unload_failed);
         assert!(bad_gr.writes.is_empty());
+    }
+
+    #[test]
+    fn gv100_program_global_ctx_buffers_42_tpc_avoids_alpha_beta_overlap_and_rejects_oversized() {
+        let mut gpc_tpc_counts = [0u8; 32];
+        gpc_tpc_counts[..6].copy_from_slice(&[7, 7, 7, 7, 7, 7]);
+        let regions = GoldenRegions {
+            gpc_count: 6,
+            tpc_count: 42,
+            gpc_tpc_counts,
+            ..GoldenRegions::default()
+        };
+        let cb = GlobalCtxBuffers {
+            bundle_cb_va: 0x1_0000_0000,
+            bundle_cb_size: 0x3000,
+            pagepool_va: 0x1_0010_0000,
+            attrib_cb_va: 0x1_0020_0000,
+            attrib_cb_size: 0x20_7c00,
+        };
+
+        let mut gr = FakeGr::new();
+        assert_eq!(
+            program_global_ctx_buffers(&mut gr, &regions, &cb),
+            NvStatus::OK
+        );
+
+        // First PPC's beta_off (`+0xf4`) must start at `42 * 0xc00 = 0x1_f800` (after all 42 alpha TPCs).
+        let ppc0_base = GPC_UNICAST_BASE + PPC_IN_GPC_BASE;
+        assert!(gr.writes.contains(&(ppc0_base + 0xf4, 0x1_f800)));
+        assert!(gr.writes.contains(&(ppc0_base + 0xe4, 3 * 0x800)));
+        assert!(gr.writes.contains(&(ppc0_base + 0xf8, 0x0)));
+        // Last PPC (GPC 5, PPC 2, 2 TPCs): alpha starts at `40 * 0xc00` and spans `2 * 0xc00` up to `0x1_f800`.
+        let last_ppc = GPC_UNICAST_BASE + 5 * GPC_STRIDE + PPC_IN_GPC_BASE + 2 * PPC_STRIDE;
+        assert!(gr.writes.contains(&(last_ppc + 0xe4, 2 * 0x800)));
+        assert!(gr.writes.contains(&(last_ppc + 0xf8, 40 * 0xc00)));
+
+        // Unsupported `gpc_count > 6` or `tpc_cnt > 7` fails cleanly before writing BAR0.
+        for bad in [
+            {
+                let mut r = regions;
+                r.gpc_count = 7;
+                r
+            },
+            {
+                let mut r = regions;
+                r.gpc_tpc_counts[2] = 8;
+                r
+            },
+        ] {
+            let mut bad_gr = FakeGr::new();
+            assert_eq!(
+                program_global_ctx_buffers(&mut bad_gr, &bad, &cb),
+                NvStatus::INVALID_ARGUMENT
+            );
+            assert!(bad_gr.writes.is_empty());
+        }
     }
 }

@@ -186,6 +186,12 @@ pub fn configure_pin<I: Io>(io: &mut I, entry: DcbGpioEntry) -> Result<Outcome, 
     };
     let register = GPIO_LINE_BASE + u32::from(entry.pin) * 4;
     let previous = io.read32(register)?;
+    // Reject PRI bus fault words (`0xbad0_0000..=0xbadf_ffff`) before masking and writing back.
+    // All-ones (`0xffff_ffff`) is exercised by the stock GM107 RMW oracle sweep (`gpio_vectors.rs`);
+    // an actual dead PCIe link is caught immediately by `is_pri_fault_word` on the trigger poll below.
+    if (previous & 0xfff0_0000) == 0xbad0_0000 {
+        return Err(Error::Service(crate::gpu::stage::GPU_IS_LOST));
+    }
     let mut output = previous & !(OUTPUT_DATA | OUTPUT_DISABLE);
     if data != 0 {
         output |= OUTPUT_DATA;
@@ -199,7 +205,11 @@ pub fn configure_pin<I: Io>(io: &mut I, entry: DcbGpioEntry) -> Result<Outcome, 
     io.write32(GPIO_OUTPUT_TRIGGER, TRIGGER_PENDING)?;
     let limit = io.begin_timeout()?;
     for _ in 0..limit.get() {
-        if io.read32(GPIO_OUTPUT_TRIGGER)? & TRIGGER_PENDING == 0 {
+        let trigger = io.read32(GPIO_OUTPUT_TRIGGER)?;
+        if crate::gpu::bar0_poll::is_pri_fault_word(trigger) {
+            return Err(Error::Service(crate::gpu::stage::GPU_IS_LOST));
+        }
+        if trigger & TRIGGER_PENDING == 0 {
             return Ok(Outcome::Latched);
         }
         if io.check_timeout(TRIGGER_CHECK_LINE)? == timeout::EXPIRED {
@@ -411,5 +421,45 @@ mod tests {
             Err(Error::Service(TRIGGER_FAILED))
         );
         assert!(io.events.is_empty());
+    }
+
+    #[test]
+    fn configure_pin_rejects_pri_fault_on_initial_and_trigger_reads() {
+        let mut io_initial = Trace {
+            events: &[Read(0xd610, 0xbadf_1100)],
+            limit: NonZeroU32::new(4).unwrap(),
+        };
+        assert_eq!(
+            configure_pin(&mut io_initial, entry(0, 0, 0, 0)),
+            Err(Error::Service(crate::gpu::stage::GPU_IS_LOST))
+        );
+        assert!(io_initial.events.is_empty());
+
+        for events in [
+            &[
+                Read(0xd610, 0),
+                Write(0xd610, 0x2000),
+                Write(0xd604, 1),
+                Begin,
+                Read(0xd604, 0xbadf_1100),
+            ][..],
+            &[
+                Read(0xd610, 0),
+                Write(0xd610, 0x2000),
+                Write(0xd604, 1),
+                Begin,
+                Read(0xd604, u32::MAX),
+            ][..],
+        ] {
+            let mut io_trigger = Trace {
+                events,
+                limit: NonZeroU32::new(4).unwrap(),
+            };
+            assert_eq!(
+                configure_pin(&mut io_trigger, entry(0, 0, 0, 0)),
+                Err(Error::Service(crate::gpu::stage::GPU_IS_LOST))
+            );
+            assert!(io_trigger.events.is_empty());
+        }
     }
 }

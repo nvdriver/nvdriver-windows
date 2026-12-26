@@ -39,6 +39,27 @@ impl Default for CbcBackingStore {
     }
 }
 
+/// Distinct failure modes for [`CbcBackingStore::bind_backing_store`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CbcBindError {
+    /// Invalid physical base address, alignment, or zero backing size; hardware untouched.
+    InvalidArgument,
+    /// Programming `NV_PLTCG_LTCS_LTSS_CBC_BASE` failed; cached binding state is unchanged.
+    BaseWriteFailed(NvStatus),
+    /// `CBC_BASE` was programmed and cached state updated, but the follow-up `CBC_CTRL_1`
+    /// clear write failed (`clear_count` was not incremented).
+    ClearFailed(NvStatus),
+}
+
+impl CbcBindError {
+    pub const fn status(self) -> NvStatus {
+        match self {
+            Self::InvalidArgument => NvStatus::INVALID_ARGUMENT,
+            Self::BaseWriteFailed(st) | Self::ClearFailed(st) => st,
+        }
+    }
+}
+
 impl CbcBackingStore {
     pub const fn gv100() -> Self {
         Self {
@@ -53,20 +74,26 @@ impl CbcBackingStore {
     }
 
     /// Programs `NV_PLTCG_LTCS_LTSS_CBC_BASE` (in 2 KiB units) and clears CBC tags if enabled.
+    ///
+    /// Cached `backing_phys_base` and `backing_size_bytes` are only updated after the
+    /// `CBC_BASE` register write succeeds; a subsequent `CBC_CTRL_1` clear failure returns
+    /// [`CbcBindError::ClearFailed`] with the new base preserved to match hardware.
     pub fn bind_backing_store(
         &mut self,
         io: &mut impl RegisterIo,
         phys_base: u64,
         size_bytes: u32,
-    ) -> Result<(), NvStatus> {
+    ) -> Result<(), CbcBindError> {
         if phys_base == 0 || (phys_base & 0x7ff) != 0 || size_bytes == 0 {
-            return Err(NvStatus(0x1f)); // NV_ERR_INVALID_ARGUMENT
+            return Err(CbcBindError::InvalidArgument);
         }
+        io.write32(NV_PLTCG_LTCS_LTSS_CBC_BASE, (phys_base >> 11) as u32)
+            .map_err(CbcBindError::BaseWriteFailed)?;
         self.backing_phys_base = phys_base;
         self.backing_size_bytes = size_bytes;
-        io.write32(NV_PLTCG_LTCS_LTSS_CBC_BASE, (phys_base >> 11) as u32)?;
         if self.clear_on_alloc {
-            io.write32(NV_PLTCG_LTCS_LTSS_CBC_CTRL_1, CBC_CTRL_1_CLEAR_BIT)?;
+            io.write32(NV_PLTCG_LTCS_LTSS_CBC_CTRL_1, CBC_CTRL_1_CLEAR_BIT)
+                .map_err(CbcBindError::ClearFailed)?;
             self.clear_count = self.clear_count.saturating_add(1);
         }
         Ok(())
@@ -125,6 +152,8 @@ mod tests {
     struct MockCbcRegs {
         base: u32,
         ctrl1: u32,
+        fail_base: Option<NvStatus>,
+        fail_clear: Option<NvStatus>,
     }
 
     impl RegisterIo for MockCbcRegs {
@@ -133,8 +162,18 @@ mod tests {
         }
         fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
             match offset {
-                NV_PLTCG_LTCS_LTSS_CBC_BASE => self.base = value,
-                NV_PLTCG_LTCS_LTSS_CBC_CTRL_1 => self.ctrl1 = value,
+                NV_PLTCG_LTCS_LTSS_CBC_BASE => {
+                    if let Some(err) = self.fail_base {
+                        return Err(err);
+                    }
+                    self.base = value;
+                }
+                NV_PLTCG_LTCS_LTSS_CBC_CTRL_1 => {
+                    if let Some(err) = self.fail_clear {
+                        return Err(err);
+                    }
+                    self.ctrl1 = value;
+                }
                 _ => {}
             }
             Ok(())
@@ -143,12 +182,39 @@ mod tests {
 
     #[test]
     fn cbc_binds_backing_store_clears_and_allocates_comptags() {
-        let mut regs = MockCbcRegs { base: 0, ctrl1: 0 };
+        let mut regs = MockCbcRegs {
+            base: 0,
+            ctrl1: 0,
+            fail_base: None,
+            fail_clear: None,
+        };
         let mut cbc = CbcBackingStore::gv100();
         cbc.bind_backing_store(&mut regs, 0x1_0000_0000, 16 * 1024 * 1024)
             .unwrap();
         assert_eq!(regs.base, (0x1_0000_0000u64 >> 11) as u32);
         assert_eq!(regs.ctrl1, CBC_CTRL_1_CLEAR_BIT);
+        assert_eq!(cbc.clear_count, 1);
+
+        // Failing CBC_BASE write preserves previous cached settings.
+        regs.fail_base = Some(NvStatus::TIMEOUT);
+        assert_eq!(
+            cbc.bind_backing_store(&mut regs, 0x2_0000_0000, 32 * 1024 * 1024),
+            Err(CbcBindError::BaseWriteFailed(NvStatus::TIMEOUT))
+        );
+        assert_eq!(cbc.backing_phys_base, 0x1_0000_0000);
+        assert_eq!(cbc.backing_size_bytes, 16 * 1024 * 1024);
+        assert_eq!(cbc.clear_count, 1);
+
+        // Failing CBC_CTRL_1 clear after CBC_BASE succeeds reports ClearFailed with new base committed.
+        regs.fail_base = None;
+        regs.fail_clear = Some(NvStatus::TIMEOUT);
+        assert_eq!(
+            cbc.bind_backing_store(&mut regs, 0x2_0000_0000, 32 * 1024 * 1024),
+            Err(CbcBindError::ClearFailed(NvStatus::TIMEOUT))
+        );
+        assert_eq!(cbc.backing_phys_base, 0x2_0000_0000);
+        assert_eq!(cbc.backing_size_bytes, 32 * 1024 * 1024);
+        assert_eq!(cbc.clear_count, 1);
 
         let t1 = cbc.alloc_tags(0xabc, 256).unwrap();
         assert_eq!(t1, 1);
