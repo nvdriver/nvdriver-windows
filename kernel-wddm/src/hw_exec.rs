@@ -1207,7 +1207,7 @@ fn zero_slice(buf: &mut [u8]) {
 }
 
 #[inline]
-fn now_us() -> u64 {
+pub(crate) fn now_us() -> u64 {
     unsafe { KeQueryUnbiasedInterruptTime() / 10 }
 }
 
@@ -4340,6 +4340,30 @@ impl HwExecManager {
         }
     }
 
+    /// `end_group` inside a bounded pass: nothing of the holder's release
+    /// is sent at or after `deadline_us` (microseconds of `now_us`). A
+    /// release cut short quarantines the holder; a later pass resumes it.
+    ///
+    /// # Safety
+    /// As `destroy_channel`.
+    pub(crate) unsafe fn end_group_until(
+        &mut self,
+        gsp: Option<&mut GspRuntimeSession>,
+        bar0: &mut MappedBar0,
+        retained: u64,
+        host: Option<usize>,
+        context_handle: u32,
+        deadline_us: u64,
+    ) {
+        if let Some(h) = host {
+            self.channels[h].pass_deadline_us = deadline_us;
+        }
+        unsafe { self.end_group(gsp, bar0, retained, host, context_handle) };
+        if let Some(h) = host {
+            self.channels[h].pass_deadline_us = 0;
+        }
+    }
+
     /// A release that did not finish (no reply, a refused free, or no
     /// firmware session to ask). The engine
     /// may still be running the channel, so nothing it can reach is freed
@@ -4522,7 +4546,19 @@ impl HwExecManager {
                     // one request of this call, and a missing reply ends
                     // the asking as any other does.
                     let before = host.is_some_and(|h| self.channels[h].stuck);
-                    unsafe { self.end_group(gsp.as_deref_mut(), bar0, retained, host, context) };
+                    // The holder's release runs under the same bound as the
+                    // member's: a release it cuts short quarantines the
+                    // holder, and a later pass resumes it.
+                    unsafe {
+                        self.end_group_until(
+                            gsp.as_deref_mut(),
+                            bar0,
+                            retained,
+                            host,
+                            context,
+                            deadline,
+                        )
+                    };
                     if let Some(h) = host
                         && !before
                         && self.channels[h].in_use

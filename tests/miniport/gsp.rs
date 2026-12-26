@@ -3120,6 +3120,9 @@ enum Hung {
     RefusedStops,
     /// The firmware answers the retry but refuses the channel free.
     RefusedFree,
+    /// The idle holder of a group is ended after its last member, inside a
+    /// bounded pass: its release is cut short by the same bound.
+    HolderOutOfTime,
     /// Two quarantined channels: the first asked about gets no reply, and
     /// the pass goes on to the second.
     SkippedSilent,
@@ -3308,6 +3311,43 @@ fn hung_release(
         let ch = &hw.channels[0];
         assert!(!ch.in_use && !ch.stuck && !ch.orphan && ch.userd_dma.is_none());
         assert_eq!(hw.stuck_channels(), 0);
+        return;
+    }
+    if case == Hung::HolderOutOfTime {
+        // DestroyContext of the owner while a member of another context is
+        // in the group: the idle holder stays.
+        let guest = 9;
+        let g = &mut hw.channels[guest];
+        g.in_use = true;
+        g.stuck = true;
+        g.node_ordinal = 4;
+        g.tsg_handle = group;
+        g.guest_of = 1;
+        unsafe { hw.destroy_channel(Some(s), &mut f.bar, u64::MAX, 11) };
+        assert!(hw.channels[0].orphan && !hw.channels[0].stuck);
+        // The member is gone. The pass that released it ends the holder
+        // under the pass's bound, as `recover_stuck_within` sets it; the
+        // firmware would answer every request.
+        hw.channels[guest].in_use = false;
+        hw.channels[guest].stuck = false;
+        hw.channels[guest].guest_of = 0;
+        let waiting = release_script(group, 0);
+        for (i, entry) in waiting.iter().enumerate() {
+            reply(f, first + i as u32, entry, 0);
+        }
+        crate::host::script_reply_tail(Some(first + waiting.len() as u32));
+        let deadline = crate::hw_exec::now_us() + OUT_OF_TIME_US;
+        unsafe { hw.end_group_until(Some(s), &mut f.bar, u64::MAX, Some(0), 11, deadline) };
+        // Cut short between two requests: the holder is quarantined, not
+        // released without a bound.
+        let sent = (f.bar.read32(NV_PGSP_QUEUE_HEAD_0) - first) as usize;
+        assert!(sent < waiting.len(), "sent {sent}");
+        let ch = &hw.channels[0];
+        assert!(ch.in_use && ch.stuck && ch.userd_dma.is_some());
+        assert_eq!(hw.stuck_channels(), 1);
+        crate::host::script_reply_tail(None);
+        // What is left is for later passes; teardown keeps the tree.
+        assert!(!unsafe { HwExecManager::teardown_and_free(manager, None, &mut f.bar) });
         return;
     }
     if case == Hung::RefusedStops {
@@ -3666,6 +3706,13 @@ fn a_quarantined_member_keeps_its_group_holder_until_it_is_released() {
     gr_token_failure(3, None);
     HUNG_RELEASE.set(None);
     assert_eq!(crate::host::pool_balance(), before);
+}
+
+#[test]
+fn a_holder_ended_inside_a_bounded_pass_is_cut_short_by_the_bound() {
+    HUNG_RELEASE.set(Some(Hung::HolderOutOfTime));
+    gr_token_failure(3, None);
+    HUNG_RELEASE.set(None);
 }
 
 #[test]
