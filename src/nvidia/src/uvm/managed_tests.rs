@@ -4056,6 +4056,7 @@ fn s6_fuzz_oversubscription_eviction_isolation_quarantine_and_thrashing() {
         let mut evictions = 0u32;
         let mut cross_owner_scrubs = 0u32;
         let mut thrash_events = 0u32;
+        let mut map_remote_writes = 0u32;
         let mut uvm_ch_valid = true;
 
         for step in 0..250u32 {
@@ -4087,8 +4088,92 @@ fn s6_fuzz_oversubscription_eviction_isolation_quarantine_and_thrashing() {
                 if newly {
                     thrash_events += 1;
                 }
-                if matches!(hint, ThrashingHint::MapRemote { .. }) {
-                    // Thrashing mitigation -> keep/move on CPU and verify data stays exact.
+                if let ThrashingHint::MapRemote { residency } = hint {
+                    // Thrashing mitigation -> pin/move on CPU, map GPU remotely via SYS PTEs,
+                    // verify data before and after the GPU remote write.
+                    assert_eq!(residency, ProcessorId::Cpu);
+                    plan_make_resident_cpu_into(
+                        &blocks[bi].block,
+                        &blocks[bi].live,
+                        &fmask,
+                        &blocks[bi].res,
+                        &CpuMigrateContext {
+                            uvm_ch_valid,
+                            map_cpu: false,
+                            account: true,
+                        },
+                        &mut masks,
+                        &mut plan,
+                    );
+                    if !uvm_ch_valid && blocks[bi].res.gpu_resident.test(p) {
+                        assert_eq!(plan.outcome(), PlanOutcome::Sigbus);
+                        continue;
+                    }
+                    if plan.outcome() == PlanOutcome::Planned {
+                        for &st in plan.steps() {
+                            match st {
+                                PlanStep::RevokeGpuVid { .. } => {
+                                    blocks[bi].res.apply_revoke_gpu_vid(&masks.gpu_revoke);
+                                }
+                                PlanStep::EnsureCpuChunk {
+                                    allocate,
+                                    zero_nowhere,
+                                    order9,
+                                    ..
+                                } => {
+                                    if allocate {
+                                        blocks[bi].cpu_data = [0; TEST_PAGES];
+                                        blocks[bi].res.apply_cpu_chunk(order9);
+                                    }
+                                    if zero_nowhere {
+                                        for (pg, word) in blocks[bi].cpu_data.iter_mut().enumerate()
+                                        {
+                                            if masks.zero_pages.test(pg) {
+                                                *word = 0;
+                                            }
+                                        }
+                                    }
+                                }
+                                PlanStep::CeCopyToCpuAndWait { .. } => {
+                                    let slab = blocks[bi].res.vram_chunk.unwrap().slab_id as usize;
+                                    for pg in 0..TEST_PAGES {
+                                        if masks.copy_pages.test(pg) {
+                                            blocks[bi].cpu_data[pg] = vram_mem[slab][pg];
+                                        }
+                                    }
+                                }
+                                PlanStep::UpdateResidencyCpu { .. } => {
+                                    blocks[bi].res.apply_residency_cpu(
+                                        &masks.residency_migrated,
+                                        None,
+                                        1,
+                                    );
+                                }
+                                other => {
+                                    panic!("unexpected MapRemote CPU residency step: {other:?}")
+                                }
+                            }
+                        }
+                        if blocks[bi].res.gpu_resident.is_empty()
+                            && let Some(c) = blocks[bi].res.vram_chunk
+                            && blocks[bi].lru_slot != VRAM_LRU_NONE
+                        {
+                            let _ = lru.mark_unused(blocks[bi].lru_slot, c.slab_id);
+                        }
+                    }
+                    blocks[bi].res.apply_map_gpu_sys(&fmask);
+                    assert!(blocks[bi].res.cpu_resident.test(p));
+                    assert!(blocks[bi].res.gpu_mapped_sys.test(p));
+                    assert_eq!(
+                        blocks[bi].cpu_data[p], blocks[bi].expected[p],
+                        "seed={seed} step={step} bi={bi} p={p}: MapRemote pre-write data mismatch!"
+                    );
+                    let new_val =
+                        ((blocks[bi].owner as u32) << 24) ^ 0x0040_0000 ^ (step << 8) ^ (p as u32);
+                    blocks[bi].cpu_data[p] = new_val;
+                    blocks[bi].expected[p] = new_val;
+                    assert_eq!(blocks[bi].cpu_data[p], blocks[bi].expected[p]);
+                    map_remote_writes += 1;
                     continue;
                 }
 
@@ -4411,7 +4496,14 @@ fn s6_fuzz_oversubscription_eviction_isolation_quarantine_and_thrashing() {
             cross_owner_scrubs > 0,
             "seed={seed}: expected cross-owner VRAM scrubs"
         );
-        let _ = thrash_events;
+        assert!(
+            thrash_events > 0,
+            "seed={seed}: expected thrashing mitigation events"
+        );
+        assert!(
+            map_remote_writes > 0,
+            "seed={seed}: expected MapRemote GPU writes to be exercised"
+        );
     }
 }
 
