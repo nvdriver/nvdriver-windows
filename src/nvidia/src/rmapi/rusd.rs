@@ -152,34 +152,93 @@ pub trait ShadowIo {
     fn store(&mut self, offset: usize, value: u64);
 }
 
-/// Copies updated R580 GSP-RM blocks from `SHADOW_GSP_OFFSET + src` into the R620 shadow at `dst`,
-/// maintaining `RusdReadData` seqlock consistency. Returns the number of newly published blocks.
-pub fn refresh_shadow(io: &mut impl ShadowIo) -> u32 {
-    let mut published = 0u32;
-    for &(src_off, dst, bytes) in &SHADOW_BLOCKS {
-        let src = SHADOW_GSP_OFFSET + src_off;
-        for _ in 0..SHADOW_COPY_ATTEMPTS {
-            let seq = io.load(src);
-            fence(Ordering::Acquire);
-            if !seq_valid(seq) || seq == io.load(dst) {
-                break;
-            }
-            io.store(dst, TIMESTAMP_WRITE_IN_PROGRESS);
-            fence(Ordering::Release);
-            let mut i = 8usize;
-            while i < bytes {
-                let v = io.load(src + i);
-                io.store(dst + i, v);
-                i += 8;
-            }
-            fence(Ordering::Acquire);
-            if io.load(src) == seq {
-                fence(Ordering::Release);
-                io.store(dst, seq);
-                published += 1;
-                break;
-            }
+/// `offsetof(NV00DE_SHARED_DATA, clkPublicDomainInfos)` in R580 (`2608` B) and R620 (`3184` B)
+/// (`cl00de.h`): R580 stores `{ targetClkMHz }`, R620 stores `{ targetClkMHz, actualClkKHz }`,
+/// four domains each (`GRAPHICS`, `MEMORY`, `VIDEO`, `SM`) following the 8-byte timestamp.
+pub const CLK_PUBLIC_DOMAIN_INFOS_580: usize = 72;
+pub const CLK_PUBLIC_DOMAIN_INFOS_620: usize = 72;
+pub const CLK_PUBLIC_DOMAIN_INFOS_BYTES_580: usize = 24;
+pub const CLK_PUBLIC_DOMAIN_INFOS_BYTES_620: usize = 40;
+/// `RUSD_CLK_PUBLIC_DOMAIN_MAX_TYPE`.
+pub const CLK_PUBLIC_DOMAINS: usize = 4;
+/// Sentinel `actualClkKHz` (`0xffff_ffff`) telling R620 NVML to fall back to `CLK_GET_INFO_V2`.
+pub const CLK_ACTUAL_UNAVAILABLE: u32 = u32::MAX;
+
+/// Widens one R580 `RUSD_CLK_PUBLIC_DOMAIN_INFO` (`targetClkMHz`) into the R620 64-bit word
+/// (`targetClkMHz` low 32 bits, `actualClkKHz` high 32 bits).
+///
+/// R580 GSP-RM publishes only `targetClkMHz`; `0`, `u32::MAX`, or any value overflowing
+/// `target_mhz * 1000` maps `actualClkKHz` to [`CLK_ACTUAL_UNAVAILABLE`] so R620 userspace
+/// falls back to `CLK_GET_INFO_V2` rather than displaying 0 MHz.
+pub const fn clk_public_domain_620(target_mhz: u32) -> u64 {
+    let actual_khz = match target_mhz {
+        0 | u32::MAX => CLK_ACTUAL_UNAVAILABLE,
+        mhz => match mhz.checked_mul(1000) {
+            Some(khz) => khz,
+            None => CLK_ACTUAL_UNAVAILABLE,
+        },
+    };
+    (target_mhz as u64) | ((actual_khz as u64) << 32)
+}
+
+fn publish_block<I: ShadowIo>(
+    io: &mut I,
+    src: usize,
+    dst: usize,
+    copy: impl Fn(&mut I, usize, usize),
+) -> bool {
+    for _ in 0..SHADOW_COPY_ATTEMPTS {
+        let seq = io.load(src);
+        fence(Ordering::Acquire);
+        if !seq_valid(seq) || seq == io.load(dst) {
+            return false;
         }
+        io.store(dst, TIMESTAMP_WRITE_IN_PROGRESS);
+        fence(Ordering::Release);
+        copy(io, src, dst);
+        fence(Ordering::Acquire);
+        if io.load(src) == seq {
+            fence(Ordering::Release);
+            io.store(dst, seq);
+            return true;
+        }
+    }
+    false
+}
+
+/// Copies updated R580 GSP-RM blocks from `SHADOW_GSP_OFFSET + src` into the R620 shadow at `dst`,
+/// maintaining `RusdReadData` seqlock consistency. Widens `clkPublicDomainInfos` via
+/// [`clk_public_domain_620`] and copies [`SHADOW_BLOCKS`] word for word. Returns the number of
+/// newly published blocks.
+pub fn refresh_shadow(io: &mut impl ShadowIo) -> u32 {
+    let mut published = u32::from(publish_block(
+        io,
+        SHADOW_GSP_OFFSET + CLK_PUBLIC_DOMAIN_INFOS_580,
+        CLK_PUBLIC_DOMAIN_INFOS_620,
+        |io, src, dst| {
+            let mut i = 0usize;
+            while i < CLK_PUBLIC_DOMAINS {
+                let pair = io.load(src + 8 + 8 * (i / 2));
+                let target_mhz = (pair >> (32 * (i % 2))) as u32;
+                io.store(dst + 8 + 8 * i, clk_public_domain_620(target_mhz));
+                i += 1;
+            }
+        },
+    ));
+    for &(src_off, dst, bytes) in &SHADOW_BLOCKS {
+        published += u32::from(publish_block(
+            io,
+            SHADOW_GSP_OFFSET + src_off,
+            dst,
+            |io, src, dst| {
+                let mut i = 8usize;
+                while i < bytes {
+                    let v = io.load(src + i);
+                    io.store(dst + i, v);
+                    i += 8;
+                }
+            },
+        ));
     }
     published
 }
@@ -813,6 +872,55 @@ mod tests {
         mem.bump_on_load = Some((SHADOW_GSP_OFFSET + 2296, 5));
         assert_eq!(refresh_shadow(&mut mem), 0);
         assert_eq!(mem.load(2312), TIMESTAMP_WRITE_IN_PROGRESS);
+    }
+
+    #[test]
+    fn refresh_shadow_widens_clk_public_domain_infos_580_to_620() {
+        assert_eq!(clk_public_domain_620(210), 210u64 | (210_000u64 << 32));
+        assert_eq!(
+            clk_public_domain_620(0),
+            u64::from(CLK_ACTUAL_UNAVAILABLE) << 32
+        );
+        assert_eq!(
+            clk_public_domain_620(u32::MAX),
+            u64::from(u32::MAX) | (u64::from(CLK_ACTUAL_UNAVAILABLE) << 32)
+        );
+        assert_eq!(
+            clk_public_domain_620(5_000_000),
+            5_000_000u64 | (u64::from(CLK_ACTUAL_UNAVAILABLE) << 32)
+        );
+
+        let mut mem = MemShadow::new(SHADOW_GSP_OFFSET + 0x1000);
+        let src = SHADOW_GSP_OFFSET + CLK_PUBLIC_DOMAIN_INFOS_580;
+        mem.put_u64(src, 300);
+        // R580 domains: GRAPHICS=210, MEMORY=405, VIDEO=0 (unavailable), SM=u32::MAX (unavailable).
+        mem.put_u32(src + 8, 210);
+        mem.put_u32(src + 12, 405);
+        mem.put_u32(src + 16, 0);
+        mem.put_u32(src + 20, u32::MAX);
+
+        assert_eq!(refresh_shadow(&mut mem), 1);
+        assert_eq!(mem.load(CLK_PUBLIC_DOMAIN_INFOS_620), 300);
+        assert_eq!(
+            mem.load(CLK_PUBLIC_DOMAIN_INFOS_620 + 8),
+            210u64 | (210_000u64 << 32)
+        );
+        assert_eq!(
+            mem.load(CLK_PUBLIC_DOMAIN_INFOS_620 + 16),
+            405u64 | (405_000u64 << 32)
+        );
+        assert_eq!(
+            mem.load(CLK_PUBLIC_DOMAIN_INFOS_620 + 24),
+            u64::from(CLK_ACTUAL_UNAVAILABLE) << 32
+        );
+        assert_eq!(
+            mem.load(CLK_PUBLIC_DOMAIN_INFOS_620 + 32),
+            u64::from(u32::MAX) | (u64::from(CLK_ACTUAL_UNAVAILABLE) << 32)
+        );
+        // Must not spill into clkThrottleInfo at R620 offset 112.
+        assert_eq!(mem.load(112), 0);
+        // Unchanged timestamp publishes 0 on second pass.
+        assert_eq!(refresh_shadow(&mut mem), 0);
     }
 
     #[test]
