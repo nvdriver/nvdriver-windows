@@ -5228,19 +5228,22 @@ fn rpc_event(f: &mut Fixture, slot: u32, function: u32, words: &[u32]) {
 /// capture names the channel it blamed and the fault block it carried.
 #[test]
 fn the_recovery_event_is_recorded_whole() {
-    let words: std::vec::Vec<u32> = (0..12).map(|i| 0x5c00_0100 + i).collect();
+    // 49 bytes more than a whole number of records: the last word is partial.
+    let words: std::vec::Vec<u32> = (0..13).map(|i| 0x5c00_0100 + i).collect();
     let expected = [
         "GspRc a=0x5c000100 b=0x5c000101 c=0x5c000104",
-        "GspRcA a=0x00000030 b=0x5c000100 c=0x5c000101 d=0x5c000102",
-        "GspRcB a=0x5c000103 b=0x5c000104 c=0x5c000105 d=0x5c000106",
-        "GspRcC a=0x5c000107 b=0x5c000108 c=0x5c000109 d=0x5c00010a",
+        "GspRcA a=0x00000034 b=0x5c000100 c=0x5c000101 d=0x5c000102",
+        "GspRcW a=0x00000003 b=0x5c000103 c=0x5c000104 d=0x5c000105",
+        "GspRcW a=0x00000006 b=0x5c000106 c=0x5c000107 d=0x5c000108",
+        "GspRcW a=0x00000009 b=0x5c000109 c=0x5c00010a d=0x5c00010b",
+        "GspRcW a=0x0000000c b=0x5c00010c c=0x00000000 d=0x00000000",
     ];
     let mut seen = false;
     for _ in 0..200 {
         let mut f = Fixture::new();
         rpc_event(&mut f, 0, event::RC_TRIGGERED, &words);
         f.bar.write32(NV_PGSP_QUEUE_TAIL_0, 1);
-        assert!(matches!(f.receive(), Ok(Some(Msg620::Rpc(_, 48)))));
+        assert!(matches!(f.receive(), Ok(Some(Msg620::Rpc(_, 52)))));
         assert_eq!(unsafe { &*f.session }.rc_events, 1);
         let log = klog_text();
         if expected.iter().all(|line| log.contains(line)) {

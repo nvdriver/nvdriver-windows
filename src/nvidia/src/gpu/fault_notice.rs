@@ -105,6 +105,10 @@ pub fn words<const N: usize>(payload: &[u8]) -> [u32; N] {
     words
 }
 
+/// Records of three words each that follow the first three words of a
+/// recovery event: 66 words (264 bytes) of payload in all.
+pub const RC_EXTRA_RECORDS: usize = 21;
+
 /// How long after a notice other firmware events are logged raw.
 pub const WINDOW_US: u64 = 10_000_000;
 /// How many events one notice lets through, so that a firmware that sends

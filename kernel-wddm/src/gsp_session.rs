@@ -823,9 +823,8 @@ impl GspRuntimeSession {
                             // The whole event, raw: which channel the
                             // firmware blamed, for which error, and the
                             // fault block where it carries one (issue 277).
-                            let w: [u32; 11] = fault_notice::words(
-                                &body[RPC_HEADER_BYTES..RPC_HEADER_BYTES + plen],
-                            );
+                            let payload = &body[RPC_HEADER_BYTES..RPC_HEADER_BYTES + plen];
+                            let w: [u32; 3] = fault_notice::words(payload);
                             klog::record(
                                 b"GspRcA",
                                 plen as u64,
@@ -833,20 +832,23 @@ impl GspRuntimeSession {
                                 u64::from(w[1]),
                                 u64::from(w[2]),
                             );
-                            klog::record(
-                                b"GspRcB",
-                                u64::from(w[3]),
-                                u64::from(w[4]),
-                                u64::from(w[5]),
-                                u64::from(w[6]),
-                            );
-                            klog::record(
-                                b"GspRcC",
-                                u64::from(w[7]),
-                                u64::from(w[8]),
-                                u64::from(w[9]),
-                                u64::from(w[10]),
-                            );
+                            // The rest, three words a record: `GspRcW`
+                            // with the index of its first word.
+                            for (n, chunk) in payload
+                                .chunks(12)
+                                .enumerate()
+                                .skip(1)
+                                .take(fault_notice::RC_EXTRA_RECORDS)
+                            {
+                                let w: [u32; 3] = fault_notice::words(chunk);
+                                klog::record(
+                                    b"GspRcW",
+                                    n as u64 * 3,
+                                    u64::from(w[0]),
+                                    u64::from(w[1]),
+                                    u64::from(w[2]),
+                                );
+                            }
                             if fault.exception == 31 {
                                 klog::record(
                                     b"GspFlt",

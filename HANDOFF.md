@@ -10,9 +10,9 @@ Branch `diag/gsp-rc-payload`. Diagnostic only: no consumer changes its course, n
 
 - MEASURED (main `a47e2fe`, build 20.0.16.2626, 11 `nowait` hangs): the fault notice has size 0; GET = PUT, one more per hang; the address / instance / info registers (`GspMmuA`, and c/d of `GspMmuR`) read 0x7_8c400000 / 0x7_efd70000 / 0x00100800 before the first hang of a boot and after every hang. They do not describe the fault. `GspRc` followed the notice by about 3.7 s in 8 of 9 rounds.
 - `GspMmuA` is dropped. `GspMmuR` stays (GET, PUT, status, info).
-- New records at `RC_TRIGGERED`: `GspRcA` (payload bytes, words 0 to 2), `GspRcB` (words 3 to 6), `GspRcC` (words 7 to 10), beside the existing `GspRc` (engine, channel, exception, sequence) and `GspFlt` (exception 31 only).
+- New records at `RC_TRIGGERED`: `GspRcA` (payload bytes, words 0 to 2) and `GspRcW` (index of its first word, three words) for the rest up to 66 words, beside the existing `GspRc` (engine, channel, exception, sequence) and `GspFlt` (exception 31 only).
 - For 10 s after a fault notice, at most 16 events: `GspEvRaw` (RPC event id, payload bytes, words 0 and 1) for an event no decoder reads (not the firmware print and record streams), `GspGmcRaw` (command, size, words 0 and 1) for any other unsolicited GMCAPI message.
-- [V] offline only. To read on the card after a `nowait` round: the channel and exception of `GspRc`/`GspRcA..C` against the test's compute channel, and whether any `GspEvRaw` / `GspGmcRaw` arrives between the notice and the recovery event.
+- [V] offline only. To read on the card after a `nowait` round: the channel and exception of `GspRc`/`GspRcA`/`GspRcW` against the test's compute channel, and whether any `GspEvRaw` / `GspGmcRaw` arrives between the notice and the recovery event.
 
 ## 2026-12-25 · Overclock watchdog: fixes after the first hardware run (build number stays 20.0.16.2605, host work only)
 
