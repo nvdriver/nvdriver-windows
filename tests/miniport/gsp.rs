@@ -5195,3 +5195,89 @@ fn recovery_action_escape_reports_live_gsp_recovery_flags_without_rpc() {
         "0x2080_01b2 must be answered locally with zero RPCs"
     );
 }
+
+/// `0x2080_123d` (`GR_GET_SM_ISSUE_THROTTLE_CTRL`) queries GSP-RM's internal static list
+/// (`0x2080_0b05`) on the internal subdevice: `NOT_SUPPORTED` leaves the caller buffer untouched,
+/// a populated reply serves GR0's entries (ignoring GR1), and wrong sizes return `0x3a` without RPC.
+#[test]
+fn sm_issue_throttle_ctrl_queries_internal_static_list() {
+    use nv_win_core::gpu::gsp_rpc::RM_CONTROL_HEADER_BYTES;
+    use nv_win_core::rmapi::kernel_graphics as kgr;
+
+    let run = |reply_status: u32,
+               gr0: &[(u32, u32)],
+               params: &mut [u8]|
+     -> (Result<NvStatus, NvStatus>, u32) {
+        let mut f = Fixture::new();
+        let s = unsafe { &mut *f.session };
+        s.ready = true;
+        s.static_info.internal_client = 0xc1d0_0001;
+        s.internal_subdevice = 0x2080_0001;
+
+        let total = RM_CONTROL_HEADER_BYTES + kgr::INTERNAL_STATIC_SM_ISSUE_THROTTLE_BYTES;
+        let mut reply = std::vec![0u8; total];
+        for (i, v) in [
+            s.static_info.internal_client,
+            s.internal_subdevice,
+            kgr::CMD_INTERNAL_STATIC_GET_SM_ISSUE_THROTTLE_CTRL,
+            reply_status,
+            kgr::INTERNAL_STATIC_SM_ISSUE_THROTTLE_BYTES as u32,
+            0,
+            0,
+            0,
+            0,
+            0,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            reply[4 * i..4 * i + 4].copy_from_slice(&v.to_le_bytes());
+        }
+        let body = &mut reply[RM_CONTROL_HEADER_BYTES..];
+        body[0..4].copy_from_slice(&(gr0.len() as u32).to_le_bytes());
+        for (i, &(idx, data)) in gr0.iter().enumerate() {
+            body[4 + 8 * i..8 + 8 * i].copy_from_slice(&idx.to_le_bytes());
+            body[8 + 8 * i..12 + 8 * i].copy_from_slice(&data.to_le_bytes());
+        }
+        // Populate GR1 with non-zero data to confirm only GR0 is read.
+        body[kgr::SM_ISSUE_THROTTLE_LIST_BYTES..kgr::SM_ISSUE_THROTTLE_LIST_BYTES + 4]
+            .copy_from_slice(&1u32.to_le_bytes());
+
+        let mut h = RpcHeader::request(func::GSP_RM_CONTROL, total as u32, 0, 0);
+        h.rpc_result = 0;
+        let mut pages = std::vec![0u8; 20 * 4096];
+        let (_, count) =
+            pack_message_620(&mut pages, NVDM_TYPE_RM_RPC, &h, &reply, false, None).unwrap();
+        for slot in 0..count {
+            let o = slot as usize * 4096;
+            f.page(slot).copy_from_slice(&pages[o..o + 4096]);
+        }
+        f.bar.write32(NV_PGSP_QUEUE_TAIL_0, count);
+
+        let res =
+            s.forward_rm_control_live(&mut f.bar, kgr::CMD_GET_SM_ISSUE_THROTTLE_CTRL, params);
+        (res, s.rpc_seq)
+    };
+
+    // Wrong size returns INVALID_PARAM_STRUCT (0x3a) without sending any RPC.
+    let mut short = [0xa5u8; 16];
+    let (res, seq) = run(0, &[], &mut short);
+    assert_eq!((res, seq), (Ok(NvStatus(0x3a)), 0));
+    assert!(short.iter().all(|&b| b == 0xa5));
+
+    // GSP-RM answers NOT_SUPPORTED (e.g., GA102): NOT_SUPPORTED with caller buffer untouched.
+    let mut untouched = std::vec![0xa5u8; kgr::SM_ISSUE_THROTTLE_LIST_BYTES];
+    let (res, seq) = run(NvStatus::NOT_SUPPORTED.0, &[], &mut untouched);
+    assert_eq!((res, seq), (Ok(NvStatus::NOT_SUPPORTED), 1));
+    assert!(untouched.iter().all(|&b| b == 0xa5));
+
+    // GSP-RM returns a GR0 list: size 0 copies GR0 out and ignores GR1.
+    let mut out = std::vec![0u8; kgr::SM_ISSUE_THROTTLE_LIST_BYTES];
+    let (res, seq) = run(0, &[(5, 0x55), (6, 0x66)], &mut out);
+    assert_eq!((res, seq), (Ok(NvStatus::OK), 1));
+    let rd = |off: usize| u32::from_le_bytes(out[off..off + 4].try_into().unwrap());
+    assert_eq!(
+        [rd(0), rd(4), rd(8), rd(12), rd(16), rd(20)],
+        [2, 5, 0x55, 6, 0x66, 0]
+    );
+}

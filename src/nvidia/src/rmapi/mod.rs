@@ -35,6 +35,7 @@ pub mod cpu;
 pub mod engines;
 pub mod escape_table;
 pub mod gpu_info;
+pub mod kernel_graphics;
 pub mod set_gate;
 pub mod stock_local;
 pub use controls::fill_gr_info_entries;

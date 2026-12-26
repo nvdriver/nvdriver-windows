@@ -2439,6 +2439,9 @@ impl GspRuntimeSession {
         if cmd == 0x2080_9004 && params.len() >= 8 {
             return self.query_clocks_9004_via_1037(bar0, params);
         }
+        if cmd == nv_win_core::rmapi::kernel_graphics::CMD_GET_SM_ISSUE_THROTTLE_CTRL {
+            return self.query_sm_issue_throttle_ctrl(bar0, params);
+        }
         let target_obj = match cmd >> 16 {
             0x0080 => self.static_info.internal_device,
             0x2080 => self.internal_subdevice,
@@ -2451,6 +2454,58 @@ impl GspRuntimeSession {
             cmd,
             params,
         )
+    }
+
+    /// `NV2080_CTRL_CMD_GR_GET_SM_ISSUE_THROTTLE_CTRL` (`0x2080_123d`, 2,044 B):
+    /// CPU-RM answers from the GR0 static list returned by internal GSP-RM control
+    /// `0x2080_0b05` (`kgraphicsLoadStaticInfo_KERNEL`, #209 / `nvdriver/nvdriver#2836`).
+    #[inline(never)]
+    fn query_sm_issue_throttle_ctrl(
+        &mut self,
+        bar0: &mut MappedBar0,
+        params: &mut [u8],
+    ) -> Result<NvStatus, NvStatus> {
+        use nv_win_core::rmapi::kernel_graphics as kgr;
+        if !self.ready || self.static_info.internal_client == 0 || self.internal_subdevice == 0 {
+            return Err(NvStatus::NOT_SUPPORTED);
+        }
+        if params.len() != kgr::SM_ISSUE_THROTTLE_LIST_BYTES {
+            return Ok(NvStatus(0x3a));
+        }
+        let raw = unsafe {
+            ExAllocatePool2(
+                POOL_FLAG_NON_PAGED,
+                kgr::INTERNAL_STATIC_SM_ISSUE_THROTTLE_BYTES,
+                NVWIN_POOL_TAG,
+            )
+        };
+        if raw.is_null() {
+            return Ok(NvStatus(0x51));
+        }
+        let table = unsafe {
+            core::slice::from_raw_parts_mut(
+                raw.cast::<u8>(),
+                kgr::INTERNAL_STATIC_SM_ISSUE_THROTTLE_BYTES,
+            )
+        };
+        zero_bytes(table);
+        let reply = self.forward_rm_control_obj_live(
+            bar0,
+            self.static_info.internal_client,
+            self.internal_subdevice,
+            kgr::CMD_INTERNAL_STATIC_GET_SM_ISSUE_THROTTLE_CTRL,
+            table,
+        );
+        let st = match reply {
+            Ok(NvStatus::OK) => {
+                let gr0 = &table[..kgr::SM_ISSUE_THROTTLE_LIST_BYTES];
+                kgr::sm_issue_throttle_ctrl(params, Some(gr0))
+            }
+            Ok(NvStatus::NOT_SUPPORTED) => kgr::sm_issue_throttle_ctrl(params, None),
+            _ => NvStatus(0x40),
+        };
+        unsafe { ExFreePoolWithTag(raw, NVWIN_POOL_TAG) };
+        Ok(st)
     }
 
     /// Translates `0x2080_9004` (`NV2080_CTRL_CMD_CLK_GET_INFO_V2`, stride `0x30`) to
