@@ -4,6 +4,7 @@
 //! Ported from `nvdriver/src/nvidia/src/mmu.rs`.
 
 pub mod activation;
+pub mod arena_tables;
 pub mod bar1;
 pub mod bar1_dynamic;
 pub mod bar1_setup;
@@ -18,12 +19,18 @@ pub mod fault_decode;
 pub mod fault_ring;
 pub mod fault_setup;
 pub mod flush;
+pub mod gp106;
+pub mod gp106_bar2_tables;
+pub mod gp106_bootstrap;
+pub mod gp106_sec2;
+pub mod gp106_sec2_remove;
 pub mod gr_fault;
 pub mod group_recovery;
 pub mod gv100;
 pub mod gv100_channel;
 pub mod host_aperture;
 pub mod init;
+pub mod instance;
 pub mod kepler_big_page;
 pub mod kepler_bus_aperture;
 pub mod kepler_dma_mapping;
@@ -37,6 +44,7 @@ pub mod kepler_pte;
 pub mod kepler_tlb;
 pub mod mmu_recovery;
 pub mod nbsi_prefix;
+pub mod page_table;
 pub mod placement;
 pub mod pramin;
 pub mod process;
@@ -46,11 +54,17 @@ pub mod rm_tlb;
 pub mod root;
 pub mod root_migration;
 pub mod system_os;
+pub mod table_store;
+pub mod transaction;
 pub mod update;
 pub mod v2_map;
 pub mod vram;
 pub mod wddm;
 pub mod window;
+
+#[cfg(test)]
+#[path = "mmu/tests.rs"]
+mod oracle_tests;
 
 use crate::gpu::chip_arch::ArchFamily;
 use crate::gpu::MmioAccess;
@@ -60,6 +74,32 @@ pub(crate) fn copy_slice<T: Copy>(dst: &mut [T], src: &[T]) {
     for (slot, &value) in dst.iter_mut().zip(src) {
         *slot = value;
     }
+}
+
+/// Element-wise fill matching `slice::fill`'s contract without lowering to `memset`.
+pub(crate) fn fill_slice<T: Copy>(dst: &mut [T], value: T) {
+    for slot in dst {
+        *slot = core::hint::black_box(value);
+    }
+}
+
+/// Shifts of the four interior levels of a 49-bit Volta tree, root first.
+///
+/// The leaf level is selected separately: shift 12 with a 9-bit index for
+/// 4 KiB pages, or shift 16 with a 5-bit index for 64 KiB pages.
+pub const LEVEL_SHIFTS: [u8; 4] = [47, 38, 29, 21];
+/// Index widths, in bits, of the four interior levels, root first.
+pub const LEVEL_WIDTHS: [u8; 4] = [2, 9, 9, 8];
+/// Index selected by `va` at interior `level` (0 = root).
+pub const fn level_index(va: u64, level: usize) -> u64 {
+    (va >> LEVEL_SHIFTS[level]) & ((1u64 << LEVEL_WIDTHS[level]) - 1)
+}
+/// Byte offset of the PDE that selects the next level down.
+///
+/// Level 3 stores dual 8-byte entries: the even half continues to a 64 KiB or
+/// 2 MiB mapping, and the odd half selects the 4 KiB leaf table.
+pub const fn level_entry_offset(va: u64, level: usize) -> u64 {
+    level_index(va, level) * if level == 3 { 16 } else { 8 } + if level == 3 { 8 } else { 0 }
 }
 
 /// Byte offset of the 4 KiB leaf PTE for `va` within its 4 KiB page table.
@@ -197,10 +237,12 @@ pub enum Error {
     InvalidAperture,
     InvalidEntry,
     NotMapped,
+    TableRead,
     Overflow,
     BufferTooSmall,
     Conflict,
     InvalidRange,
+    RollbackFailed,
 }
 
 const fn mask(bits: u8) -> u64 {
@@ -386,6 +428,278 @@ pub fn decode_pte(arch: Architecture, bits: u64, page: u64) -> Result<Pte, Error
         return Err(Error::InvalidEntry);
     }
     Ok(p)
+}
+
+/// Volta PDE with NO_ATS only at PDE1/UVM depth2. No peer tables are accepted.
+pub fn encode_volta_pde(address: u64, ap: Aperture, depth: u8, ats: bool) -> Result<u64, Error> {
+    if depth > 2 {
+        return Err(Error::InvalidRange);
+    }
+    let a = table_address(address, ap, 12)?;
+    Ok(a | if ats && depth == 2 { 32 } else { 0 })
+}
+
+fn table_address(address: u64, ap: Aperture, shift: u8) -> Result<u64, Error> {
+    if address & mask(shift) != 0 {
+        return Err(Error::Alignment);
+    }
+    let (bits, apbits) = match ap {
+        Aperture::Video => (37, 1),
+        Aperture::SystemCoherent => (58, 2),
+        _ => return Err(Error::InvalidAperture),
+    };
+    if address > mask(bits) {
+        return Err(Error::AddressWidth);
+    }
+    Ok(((address >> shift) << if shift == 8 { 4 } else { 8 }) | (apbits << 1) | 8)
+}
+
+pub fn encode_volta_dual(
+    big: Option<(u64, Aperture)>,
+    small: Option<(u64, Aperture)>,
+) -> Result<[u64; 2], Error> {
+    Ok([
+        match big {
+            Some((a, p)) => table_address(a, p, 8)?,
+            None => 0,
+        },
+        match small {
+            Some((a, p)) => table_address(a, p, 12)?,
+            None => 0,
+        },
+    ])
+}
+
+pub trait PageTableReader {
+    fn read_entry(&self, table_dma: u64, index: usize) -> Result<u64, Error>;
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Translation {
+    pub address: u64,
+    pub page_size: u64,
+    pub pte: Pte,
+}
+
+/// Explicit 4K/64K/2M Volta walk. A 4K request does not probe a potentially
+/// shadowing 64K entry: the caller must supply the installed page-size layout.
+pub fn walk_volta<R: PageTableReader>(
+    reader: &R,
+    root: u64,
+    va: u64,
+    page: u64,
+) -> Result<Translation, Error> {
+    if ![K4, K64, M2].contains(&page) {
+        return Err(Error::UnsupportedPage);
+    }
+    let high = va >> 49;
+    if high != 0 && (high != mask(15) || va & (1 << 48) == 0) {
+        return Err(Error::AddressWidth);
+    }
+    if root & (K4 - 1) != 0 {
+        return Err(Error::Alignment);
+    }
+    let va = va & mask(49);
+    let mut table = root;
+    for depth in 0..5 {
+        let index = if depth == 4 {
+            ((va >> if page == K64 { 16 } else { 12 }) & mask(if page == K64 { 5 } else { 9 }))
+                as usize
+        } else {
+            level_index(va, depth) as usize
+        };
+        let mut raw = reader.read_entry(table, if depth == 3 { index * 2 } else { index })?;
+        if depth == 4 || (depth == 3 && raw & 1 != 0) {
+            let actual = if depth == 3 { M2 } else { page };
+            if actual != page {
+                return Err(Error::Conflict);
+            }
+            let p = decode_pte(Architecture::Volta, raw, actual)?;
+            return Ok(Translation {
+                address: p.address + (va & (actual - 1)),
+                page_size: actual,
+                pte: p,
+            });
+        }
+        if depth == 3 && page == K4 {
+            raw = reader.read_entry(table, index * 2 + 1)?
+        }
+        if raw & 1 != 0 {
+            return Err(Error::InvalidEntry);
+        }
+        let ap = (raw >> 1) & 3;
+        if ap == 0 {
+            return Err(Error::NotMapped);
+        }
+        if ap != 1 && ap != 2 {
+            return Err(Error::InvalidAperture);
+        }
+        let shift = if depth == 3 && page == K64 { 8 } else { 12 };
+        let lo = if shift == 8 { 4 } else { 8 };
+        table = ((raw >> lo)
+            & mask(if ap == 1 {
+                if shift == 8 {
+                    29
+                } else {
+                    25
+                }
+            } else if shift == 8 {
+                50
+            } else {
+                46
+            }))
+            << shift;
+        let expected = if depth == 3 {
+            table_address(
+                table,
+                if ap == 1 {
+                    Aperture::Video
+                } else {
+                    Aperture::SystemCoherent
+                },
+                shift,
+            )?
+        } else {
+            encode_volta_pde(
+                table,
+                if ap == 1 {
+                    Aperture::Video
+                } else {
+                    Aperture::SystemCoherent
+                },
+                depth as u8,
+                raw & 32 != 0,
+            )?
+        };
+        if expected != raw {
+            return Err(Error::InvalidEntry);
+        }
+    }
+    Err(Error::NotMapped)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PageWrite {
+    pub va: u64,
+    pub old: u64,
+    pub new: u64,
+}
+
+/// Invalid big entries intentionally suppress fallback to 4K mappings, matching
+/// the actual UVM `unmapped_pte` callbacks. Zero is not interchangeable with them.
+pub fn unmapped_pte(arch: Architecture, page: u64) -> Result<u64, Error> {
+    if !arch.capability().page_sizes.contains(&page) {
+        return Err(Error::UnsupportedPage);
+    }
+    Ok(if arch == Architecture::Maxwell {
+        if page == K4 {
+            0
+        } else {
+            2
+        }
+    } else if page == K64 {
+        if arch.capability().format == 3 {
+            3 << 3
+        } else {
+            32
+        }
+    } else {
+        0
+    })
+}
+
+/// Software-only fixed slice map/unmap with all validation before mutation.
+/// Entries represent one known leaf table and cannot allocate missing tables.
+pub fn plan_leaf_update(
+    arch: Architecture,
+    entries: &[u64],
+    start_va: u64,
+    start_index: usize,
+    page: u64,
+    mapping: Option<Pte>,
+    journal: &mut [PageWrite],
+) -> Result<(), Error> {
+    if !arch.capability().page_sizes.contains(&page) {
+        return Err(Error::UnsupportedPage);
+    }
+    if journal.is_empty() {
+        return Err(Error::InvalidRange);
+    }
+    if start_va & (page - 1) != 0 {
+        return Err(Error::Alignment);
+    }
+    let last_va = start_va
+        .checked_add(
+            page.checked_mul(journal.len() as u64)
+                .ok_or(Error::Overflow)?
+                - 1,
+        )
+        .ok_or(Error::Overflow)?;
+    let bits = arch.capability().va_bits;
+    let valid_va =
+        |v: u64| v >> bits == 0 || (v >> bits == mask(64 - bits) && v & (1u64 << (bits - 1)) != 0);
+    if !valid_va(start_va) || !valid_va(last_va) {
+        return Err(Error::AddressWidth);
+    }
+    let end = start_index
+        .checked_add(journal.len())
+        .ok_or(Error::Overflow)?;
+    if end > entries.len() {
+        return Err(Error::BufferTooSmall);
+    }
+    let count = journal.len() as u64;
+    start_va
+        .checked_add(page.checked_mul(count).ok_or(Error::Overflow)?)
+        .ok_or(Error::Overflow)?;
+    for (i, slot) in journal.iter_mut().enumerate() {
+        let old = entries[start_index + i];
+        let new = match mapping {
+            Some(mut p) => {
+                if old != 0 && old != unmapped_pte(arch, page)? {
+                    return Err(Error::Conflict);
+                }
+                p.address = p
+                    .address
+                    .checked_add((i as u64).checked_mul(page).ok_or(Error::Overflow)?)
+                    .ok_or(Error::Overflow)?;
+                encode_pte(arch, p, page)?
+            }
+            None => unmapped_pte(arch, page)?,
+        };
+        *slot = PageWrite {
+            va: start_va + i as u64 * page,
+            old,
+            new,
+        };
+    }
+    Ok(())
+}
+
+pub trait LeafWriter {
+    fn replace(&mut self, va: u64, expected: u64, new: u64) -> Result<(), Error>;
+}
+
+/// Rolls back completed writes in reverse order; errors must mean no write took
+/// place. A rollback failure is surfaced and is never reported as atomic success.
+pub fn apply_plan<W: LeafWriter>(writer: &mut W, plan: &[PageWrite]) -> Result<(), Error> {
+    for (i, p) in plan.iter().enumerate() {
+        if let Err(e) = writer.replace(p.va, p.old, p.new) {
+            for done in plan[..i].iter().rev() {
+                if writer.replace(done.va, done.new, done.old).is_err() {
+                    return Err(Error::RollbackFailed);
+                }
+            }
+            return Err(e);
+        }
+    }
+    Ok(())
+}
+
+/// Publication/TLB operations deliberately remain separate from CPU encoding.
+/// Implementations require a real initialized address space, GPU semaphore and
+/// completion ordering; this module has no implementation that touches hardware.
+pub trait TranslationPublisher {
+    fn publish_and_invalidate(&mut self, start: u64, length: u64, page: u64) -> Result<(), Error>;
 }
 
 /// Encodes a GMMU Ver3 (Hopper/Blackwell) 4 KiB leaf PTE with explicit 4-bit `kind`
