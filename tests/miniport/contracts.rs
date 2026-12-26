@@ -1999,6 +1999,15 @@ fn rejected_channel_releases_head_without_advancing_reported_fences() {
 // faulted (type 9, the form of stock's 140e28260), never as completed.
 #[test]
 fn context_without_a_channel_faults_accepted_work_and_refuses_the_next() {
+    check_accepted_work_fault(false);
+}
+
+#[test]
+fn failed_lazy_sibling_faults_both_accepted_fences_and_refuses_the_next() {
+    check_accepted_work_fault(true);
+}
+
+fn check_accepted_work_fault(lazy_sibling: bool) {
     with_adapter(|ctx| {
         let mut trace = InterruptTrace::default();
         set_trace(ctx, &mut trace);
@@ -2020,13 +2029,30 @@ fn context_without_a_channel_faults_accepted_work_and_refuses_the_next() {
             a.submission_fence_id = fence;
             unsafe { dxgk_ddi_submit_command_virtual(from_mut(ctx).cast(), &a) }
         };
-        // Accepted while the context is not marked: there is no channel,
-        // so the dispatch cannot run it.
+        // Both submissions are accepted before the context is marked.
         assert_eq!(submit(ctx, &mut c, 1), 0);
         assert_eq!(submit(ctx, &mut c, 2), 0);
         assert!(!ctx.wddm_state.context_failed(c.handle));
+        if lazy_sibling {
+            // Both records need the same pending member. No GSP session
+            // exists, so the first build fails and the second sees it.
+            let ch = unsafe { &mut (*ctx.hw_exec).channels[0] };
+            ch.in_use = true;
+            ch.ready = true;
+            ch.context_handle = c.handle;
+            ch.num_siblings = 2;
+            ch.lazy_pending = 6;
+            for item in &mut ctx.d3d_q[..2] {
+                item.sub_n = 2;
+                item.sub_counts[1] = 1;
+            }
+        }
         unsafe {
             service_deferred_submissions(ctx);
+        }
+        if lazy_sibling {
+            let ch = unsafe { &(*ctx.hw_exec).channels[0] };
+            assert_eq!((ch.lazy_pending, ch.lazy_failed), (4, 2));
         }
         assert_eq!(ctx.d3d_q_head.load(Ordering::Acquire), 2);
         assert_eq!(ctx.lanes[0].queued.load(Ordering::Acquire), 0);

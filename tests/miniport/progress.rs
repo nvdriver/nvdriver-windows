@@ -250,6 +250,10 @@ fn routed_inline_list_waits_for_a_busy_sibling() {
     long[0] = 1;
     long[1] = 9;
     assert_eq!(check(hw, Some(&long), 10), Readiness::Ready);
+    // A failed batch still faults even if this member initialized first.
+    hw.channels[0].lazy_failed = 6;
+    assert_eq!(check(hw, Some(&long), 10), Readiness::Rejected);
+    hw.channels[0].lazy_failed = 0;
 
     // Subcontext 0 still owns the completion record this fence would
     // reuse: fence 5 is assigned and its semaphore has only reached 3.
