@@ -788,41 +788,51 @@ mod tests {
         assert_eq!(rd_u64(&wire, 0x10), Some(0x0040_2c01));
         assert_eq!(rd_u64(&wire, 0x18), Some(5));
 
-        let w0 = rd_u64(&wire, 0x20).unwrap();
-        assert_eq!(w0 & 1, 1);
-        assert_eq!((w0 >> 1) & 0xff, 3);
-        assert_eq!((w0 >> 9) & 1, 1);
-        assert_eq!((w0 >> 10) & 0xffff_ffff, 0);
-        assert_eq!((w0 >> 42) & 1, 1);
-        assert_eq!((w0 >> 43) & 0xffff, 0x56);
-        assert_eq!((w0 >> 59) & 1, 1);
-        assert_eq!((w0 >> 60) & 0xf, 3);
+        // Independently derived 88-byte FINN wire frame (4 header u64s + 7 bitstream u64s) for
+        // portId=3, flags=0, deviceAddress=0x56 (0x2b<<1), transType=3 (I2C_BUFFER_RW),
+        // bWrite=0, transFlags=0, registerAddress=0x80, messageLength=24, 24 zero payload bytes.
+        let golden_req_words: [u64; 11] = [
+            0x0000_0000_0000_0000,
+            0x0000_0000_0000_0058,
+            0x0000_0000_0040_2c01,
+            0x0000_0000_0000_0005,
+            0x3802_b400_0000_0207,
+            0x0000_0001_7000_0000,
+            0x4020_1800_0000_c602,
+            0x2010_0804_0201_0080,
+            0x1008_0402_0100_8040,
+            0x0804_0201_0080_4020,
+            0x0000_0000_0000_0000,
+        ];
+        let mut golden_req = [0u8; FINN_I2C_BUFFER_24_BYTES];
+        for (i, &w) in golden_req_words.iter().enumerate() {
+            golden_req[i * 8..(i + 1) * 8].copy_from_slice(&w.to_le_bytes());
+        }
+        assert_eq!(wire, golden_req);
 
+        // Independently derived 88-byte FINN reply wire frame carrying the 24 IT8915FN bytes
+        // below (crossing all 7 bitstream words including the 64-bit boundary into word 10).
         let expected: [u8; 24] = [
             0x2f, 0x44, 0x16, 0xa8, 0x2f, 0x3a, 0x17, 0x0c, 0x2f, 0x30, 0x17, 0x70, 0x2f, 0x26,
             0x17, 0xd4, 0x2f, 0x1c, 0x18, 0x38, 0x2f, 0x12, 0x18, 0x9c,
         ];
+        let golden_rsp_words: [u64; 11] = [
+            0x0000_0000_0000_0000,
+            0x0000_0000_0000_0058,
+            0x0000_0000_0040_2c01,
+            0x0000_0000_0000_0005,
+            0x3802_b400_0000_0207,
+            0x0000_0001_7000_0000,
+            0x5125_f800_0000_c602,
+            0x25f0_c8bc_ea5f_a88b,
+            0xfd48_bc9a_5f70_8bcc,
+            0xc8c4_4a5f_388c_4725,
+            0x0000_0000_0000_0009,
+        ];
         let mut reply = [0u8; FINN_I2C_BUFFER_24_BYTES];
-        wr_u64(&mut reply, 0x00, 0);
-        wr_u64(&mut reply, 0x08, 88);
-        wr_u64(&mut reply, 0x10, 0x0040_2c01);
-        wr_u64(&mut reply, 0x18, 5);
-        let mut w = FinnBitWriter::new(&mut reply);
-        assert!(w.write_present(3, 8));
-        assert!(w.write_present(0, 32));
-        assert!(w.write_present(0x56, 16));
-        assert!(w.write_present(3, 32));
-        assert!(w.write_bits(1, 1));
-        assert!(w.write_bits(1, 1));
-        assert!(w.write_present(0, 1));
-        assert!(w.write_present(0, 32));
-        assert!(w.write_present(0x80, 8));
-        assert!(w.write_present(24, 32));
-        assert!(w.write_bits(1, 1));
-        for &b in &expected {
-            assert!(w.write_present(u64::from(b), 8));
+        for (i, &w) in golden_rsp_words.iter().enumerate() {
+            reply[i * 8..(i + 1) * 8].copy_from_slice(&w.to_le_bytes());
         }
-        assert_eq!(w.finish(), Some(88));
 
         let mut decoded = [0u8; 24];
         assert_eq!(decode_i2c_buffer_read_finn(&reply, &mut decoded), Some(24));
