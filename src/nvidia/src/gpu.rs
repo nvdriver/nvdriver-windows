@@ -52,6 +52,8 @@ pub mod startup;
 pub mod sync_timeline;
 pub mod thermal_channels;
 pub mod thermal_sensor;
+pub mod vbios_voltage_map;
+pub mod vbios_voltage_map_eval;
 pub mod video_falcon;
 
 use crate::hardware;

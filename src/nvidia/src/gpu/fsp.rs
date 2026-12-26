@@ -402,6 +402,17 @@ pub fn write_cot_packet_with_frts_sysmem(
     )
 }
 
+/// Converts a normal-boot FSP Chain-of-Trust packet into a suspend/resume packet by zeroing
+/// both `frtsSysmemOffset/Size` (`+0x0c..+0x18`) and `frtsVidmemOffset/Size` (`+0x18..+0x24`):
+/// FRTS is preserved in the GSP-RM save area, so FSP must not recreate it (`kgspBootstrap_GH100`).
+pub fn cot_packet_for_resume(packet: &mut [u8]) -> Result<(), FspError> {
+    let payload = packet
+        .get_mut(8..COT_PACKET_BYTES)
+        .ok_or(FspError::Truncated)?;
+    payload[12..36].fill(0);
+    Ok(())
+}
+
 /// Writes the 88-byte R580 `GSP_FMC_BOOT_PARAMS` structure.
 pub fn write_fmc_args(out: &mut [u8], wpr_meta_dma: u64, libos_dma: u64) -> Result<(), FspError> {
     if out.len() < FMC_ARGS_BYTES {
@@ -669,6 +680,26 @@ mod tests {
         assert_eq!(
             u64::from_le_bytes(pkt[8 + 852..8 + 860].try_into().unwrap()),
             0x2_0000_0000
+        );
+
+        let mut resume_pkt = [0u8; COT_PACKET_BYTES];
+        write_cot_packet_with_frts_sysmem(
+            &mut resume_pkt,
+            &fmc,
+            0x1_0000_0000,
+            0x2_0000_0000,
+            0x22_0000,
+            0x5_0000_0000,
+        )
+        .unwrap();
+        let normal_pkt = resume_pkt;
+        cot_packet_for_resume(&mut resume_pkt).unwrap();
+        assert!(resume_pkt[8 + 12..8 + 36].iter().all(|&b| b == 0));
+        assert_eq!(resume_pkt[..8 + 12], normal_pkt[..8 + 12]);
+        assert_eq!(resume_pkt[8 + 36..], normal_pkt[8 + 36..]);
+        assert_eq!(
+            cot_packet_for_resume(&mut resume_pkt[..COT_PACKET_BYTES - 1]),
+            Err(FspError::Truncated)
         );
 
         let mut args = [0u8; FMC_ARGS_BYTES];
