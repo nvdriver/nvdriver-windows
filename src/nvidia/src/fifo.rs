@@ -3,6 +3,7 @@
 
 use crate::gpu::MmioAccess;
 use crate::mmu::Aperture;
+pub mod methods;
 pub mod runlist;
 
 /// Volta/legacy BAR0 user-mode work-submit doorbell (`NV_USERMODE_NOTIFY_CHANNEL_PENDING`).

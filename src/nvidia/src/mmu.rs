@@ -9,6 +9,7 @@ pub mod deadline;
 pub mod directory;
 pub mod flush;
 pub mod host_aperture;
+pub mod pramin;
 pub mod process;
 pub mod progress;
 pub mod root;
