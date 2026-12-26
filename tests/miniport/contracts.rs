@@ -8422,23 +8422,39 @@ fn get_pid_info_reports_live_wddm_resident_allocations() {
         assert_eq!(ctx.allocations.bytes.current, 0);
         assert_eq!(query_private_vram(ctx), 0);
 
-        // Re-resident, open on a WDDM device, and retire the allocation while the open handle
-        // still retains it: GET_PID_INFO must continue reporting its resident bytes until the
-        // last reference closes and finalizes the charge.
+        // Re-resident, open two allocations on a WDDM device, and retire both while the open
+        // handles still retain them: GET_PID_INFO must continue reporting both until destroy_device
+        // closes them in insertion order (exercising O(1) tail + head unlink on retired_resident).
+        let b = registered_surface(ctx, &mut private_allocation([1; 3]));
         let dev = create_owner_device(from_mut(ctx).cast(), null_mut(), 0).unwrap();
-        let mut open_priv = [[0u8; 0x24a]; 1];
-        let mut open_item = open_items(&mut open_priv);
+        let mut open_priv_a = [[0u8; 0x24a]; 1];
+        let mut open_item_a = open_items(&mut open_priv_a);
         resolve_to(ctx, a, 0);
-        assert_eq!(try_open(dev, &mut open_item, 0, 0), 0);
-        unsafe { allocation::account_transfer(ctx, &q, &tv_in) };
-        assert_eq!(query_private_vram(ctx), alloc_bytes);
+        assert_eq!(try_open(dev, &mut open_item_a, 0, 0), 0);
+        let mut open_priv_b = [[0u8; 0x24a]; 1];
+        let mut open_item_b = open_items(&mut open_priv_b);
+        resolve_to(ctx, b, 0);
+        assert_eq!(try_open(dev, &mut open_item_b, 0, 0), 0);
 
-        unsafe { allocation::retire(ctx, a) };
+        let tv_in_b = DxgkBuildPagingTransferVirtual {
+            h_allocation: b,
+            ..tv_in
+        };
+        unsafe {
+            allocation::account_transfer(ctx, &q, &tv_in);
+            allocation::account_transfer(ctx, &q, &tv_in_b);
+        }
+        assert_eq!(query_private_vram(ctx), alloc_bytes * 2);
+
+        unsafe {
+            allocation::retire(ctx, a);
+            allocation::retire(ctx, b);
+        }
         assert_eq!(ctx.allocations.count, 0);
-        assert_eq!(ctx.allocations.bytes.current, alloc_bytes);
-        assert_eq!(query_private_vram(ctx), alloc_bytes);
+        assert_eq!(ctx.allocations.bytes.current, alloc_bytes * 2);
+        assert_eq!(query_private_vram(ctx), alloc_bytes * 2);
 
-        // Destroying the device closes the last open handle and drops resident bytes to 0.
+        // Destroying the device closes both open handles and drops resident bytes to 0.
         assert_eq!(unsafe { dxgk_ddi_destroy_device(dev) }, 0);
         assert_eq!(ctx.allocations.bytes.current, 0);
         assert_eq!(query_private_vram(ctx), 0);

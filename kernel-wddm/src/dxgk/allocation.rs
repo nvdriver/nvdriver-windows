@@ -128,9 +128,10 @@ pub(super) struct Backing {
     /// 621.47 B+7c..7e and the 1400a6710 predicate. Written once before
     /// the allocation is published to VidMm.
     kinds: model::kinds::PteKinds,
-    // state_lock protects next. The resident mutex protects the
+    // state_lock protects next and retired_prev. The resident mutex protects the
     // per-allocation list and retirement against a pinned concurrent Open.
     next: *mut Backing,
+    retired_prev: *mut *mut Backing,
     mutex: crate::sync::DispatchMutex,
     retired: bool,
     first: *mut Opening,
@@ -307,13 +308,15 @@ impl Drop for Pin {
                 if (*self.0).charge.active {
                     let _guard = (*self.1).state_lock.lock_raise_to_dpc();
                     let store = &mut (*self.1).allocations;
-                    let mut pos = &mut store.retired_resident;
-                    while !(*pos).is_null() {
-                        if *pos == self.0 {
-                            *pos = (*self.0).next;
-                            break;
+                    let prev = (*self.0).retired_prev;
+                    if !prev.is_null() {
+                        let next = (*self.0).next;
+                        *prev = next;
+                        if !next.is_null() {
+                            (*next).retired_prev = prev;
                         }
-                        pos = &mut (**pos).next;
+                        (*self.0).retired_prev = null_mut();
+                        (*self.0).next = null_mut();
                     }
                     (*self.0)
                         .charge
@@ -558,10 +561,16 @@ pub(super) unsafe fn retire(ctx: *mut WddmAdapterContext, value: Pvoid) {
             }
             *pos = (*a).next;
             if (*a).charge.active {
-                (*a).next = store.retired_resident;
+                let head = store.retired_resident;
+                (*a).next = head;
+                (*a).retired_prev = &raw mut store.retired_resident;
+                if !head.is_null() {
+                    (*head).retired_prev = &raw mut (*a).next;
+                }
                 store.retired_resident = a;
             } else {
                 (*a).next = null_mut();
+                (*a).retired_prev = null_mut();
             }
             store.count -= 1;
         }
