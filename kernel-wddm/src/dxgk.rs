@@ -3744,6 +3744,10 @@ unsafe extern "system" fn dxgk_ddi_reset_engine(
     };
     // 140e7c23e waits for the adapter mutex; an owner is waited for.
     let _owner = unsafe { GspLockGuard::acquire_passive(&ctx.gsp_lock) };
+    if hwq::tracking() {
+        // Before the pending-DMA check: a hung queue channel is torn down here.
+        unsafe { reset_queue_channels(miniport_device_context.cast(), Some(node)) };
+    }
     let device_busy = pending_channel_dma(unsafe { ctx.hw_exec.as_ref() }, Some((node, engine)));
     let Some((_, descriptor_flags)) =
         nv_win_core::rmapi::context_descriptor(node, ctx.preemption_caps)
@@ -4924,6 +4928,12 @@ unsafe extern "system" fn dxgk_ddi_present_to_hw_queue(
 ) -> NtStatusRaw {
     if h_hw_queue.is_null() || args.is_null() {
         return NtStatus::INVALID_PARAMETER.raw();
+    }
+    // Presentation through a hardware queue is not implemented; a queue of
+    // `Trial\HwQueues` says so instead of claiming the present happened.
+    if unsafe { (*h_hw_queue.cast::<WddmHwQueueWrapper>()).tracked } {
+        klog::record(b"HwQPres", 0, 0, 0, 0);
+        return NtStatus::NOT_SUPPORTED.raw();
     }
     NtStatus::SUCCESS.raw()
 }
@@ -6265,6 +6275,57 @@ impl hwq::run::Channels for QueueChannels<'_> {
                 .submit_async_ex(self.bar0, i, entries, fence, node, 0, None)
         };
         Sent::Yes
+    }
+}
+
+/// An engine reset of `node`, or with `None` a timeout reset, takes the queues'
+/// channels away: of the node those with work in flight, else all. A queue
+/// that lost its channel refuses further work. Nothing is written to a
+/// progress fence: the lost values are never reported as reached.
+///
+/// # Safety
+/// The caller holds `gsp_lock` and not `state_lock`, at PASSIVE_LEVEL.
+unsafe fn reset_queue_channels(adapter: *mut WddmAdapterContext, node: Option<u32>) {
+    use nv_win_core::scheduler::hw_queue::CAPACITY;
+    // SAFETY: the adapter context of the calling DDI; the fields used here are
+    // the ones `gsp_lock` and `state_lock` guard.
+    let ctx = unsafe { &mut *adapter };
+    if ctx.hw_exec.is_null() {
+        return;
+    }
+    let mut lost = [(0u32, 0u32); CAPACITY];
+    let mut n = 0;
+    let retained = {
+        let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
+        let table = &ctx.wddm_state.hwq;
+        for (handle, _, on, binding) in table.live() {
+            let hit = node.is_none_or(|node| on == node && table.in_flight(handle) != 0);
+            if hit && binding != 0 && n < CAPACITY {
+                lost[n] = (handle, binding);
+                n += 1;
+            }
+        }
+        if n == 0 {
+            return;
+        }
+        retained_directories(&ctx.paging_batches, &ctx.tracking)
+    };
+    let hw = unsafe { &mut *ctx.hw_exec };
+    for &(_, key) in &lost[..n] {
+        let gsp = unsafe { ctx.gsp_session.as_mut() };
+        // A release the firmware does not finish quarantines the slot, so
+        // its memory stays while the GPU may still write it.
+        unsafe { hw.destroy_channel(gsp, &mut ctx.bar0_map, retained, key) };
+    }
+    {
+        let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
+        for &(handle, key) in &lost[..n] {
+            ctx.hwq_run.forget(handle);
+            let table = &mut ctx.wddm_state.hwq;
+            table.hold(key);
+            table.release_held(key);
+            klog::record(b"HwQLost", u64::from(handle), u64::from(key), 0, 0);
+        }
     }
 }
 
@@ -9776,6 +9837,9 @@ unsafe fn reset_from_timeout(miniport_device_context: Pvoid) -> NtStatusRaw {
         return NtStatus::UNSUCCESSFUL.raw();
     };
     let _owner = unsafe { GspLockGuard::acquire_passive(&ctx.gsp_lock) };
+    if hwq::tracking() {
+        unsafe { reset_queue_channels(miniport_device_context.cast(), None) };
+    }
     // A channel whose release did not finish (the stop of a really hung
     // engine gets no reply) is quarantined with its fences cleared, so the
     // pending test below cannot see it. Try its release again first; if the

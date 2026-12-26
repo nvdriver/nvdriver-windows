@@ -421,3 +421,38 @@ fn private_data_with_its_own_ring_is_refused() {
     p[0x178] = 4;
     assert!(!run::admits(&p));
 }
+
+#[test]
+fn a_reset_takes_the_channel_and_the_queue_refuses_work_after_it() {
+    with_adapter(Some(TRACK), |ctx| {
+        // No channel is live: only the bookkeeping is under test.
+        let mut hw = unsafe { Box::<crate::hw_exec::HwExecManager>::new_zeroed().assume_init() };
+        ctx.hw_exec = &raw mut *hw;
+        let busy = ctx.wddm_state.hwq.create(1, 0).unwrap();
+        let idle = ctx.wddm_state.hwq.create(1, 0).unwrap();
+        ctx.wddm_state.hwq.bind(busy, channel_key(busy));
+        ctx.wddm_state.hwq.bind(idle, channel_key(idle));
+        ctx.wddm_state.hwq.accept(busy, 1).unwrap();
+        unsafe { crate::dxgk::reset_queue_channels(ctx, Some(0)) };
+        assert_eq!(ctx.wddm_state.hwq.state(busy), State::Held);
+        assert_eq!(ctx.wddm_state.hwq.state(idle), State::Live);
+        assert!(ctx.wddm_state.hwq.accept(busy, 2).is_err());
+        unsafe { crate::dxgk::reset_queue_channels(ctx, None) };
+        assert_eq!(ctx.wddm_state.hwq.state(idle), State::Held);
+        ctx.hw_exec = core::ptr::null_mut();
+    });
+}
+
+#[test]
+fn present_on_a_tracked_queue_is_refused() {
+    with_adapter(Some(TRACK), |ctx| {
+        let mut c = context(ctx, 1, 0);
+        let queue = create(&mut c);
+        let mut args = 0u64;
+        let status = unsafe {
+            crate::dxgk::dxgk_ddi_present_to_hw_queue(queue.cast(), from_mut(&mut args).cast())
+        };
+        assert_eq!(status, NOT_SUPPORTED);
+        unsafe { dxgk_ddi_destroy_hw_queue(queue.cast()) };
+    });
+}
