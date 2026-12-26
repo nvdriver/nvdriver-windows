@@ -6416,6 +6416,152 @@ fn kernel_file_release_completes_teardown_on_unavailable_and_supports_in_place_r
     assert_eq!(kfile.release(&mut mock), Ok(()));
 }
 
+#[test]
+fn release_preserves_live_backing_when_stop_channel_returns_unavailable() {
+    let (mut file, mut mock) = ready();
+    mock.channels = vec![(0x60, Some(5), vec![resource(0, 0x1000, 0x2000, 0x1000)])];
+    assert_eq!(
+        register_channel(
+            &mut file,
+            &mut mock,
+            &UUID_A,
+            0x60,
+            0x2_0560_0000,
+            0x10_0000
+        ),
+        0
+    );
+    assert_eq!(pool(&mut file, &mut mock, 0x20_0000, 0x1000, &[], 0), 0);
+    mock.taken();
+
+    mock.unavailable = Some("stop_channel");
+    assert_eq!(file.release(&mut mock), Err(Unavailable("stop_channel")));
+    let log = mock.taken();
+    assert!(
+        log.iter().any(|l| l == "hold_gpu_va_space 101"),
+        "must hold GPU VA space on stop_channel Unavailable: {log:?}"
+    );
+    assert!(
+        log.iter().any(|l| l == "keep_gpu_va_space 101"),
+        "must keep GPU VA space on stop_channel Unavailable: {log:?}"
+    );
+    assert!(
+        log.iter().any(|l| l == "pool_disown 200000"),
+        "must disown rather than free pool mapped by unstopped GPU: {log:?}"
+    );
+    assert!(
+        !log.iter()
+            .any(|l| l.starts_with("pool_free") || l.starts_with("destroy_gpu_va_space")),
+        "must never free live pool or destroy unstopped GPU tree: {log:?}"
+    );
+    assert!(matches!(file, File::Uninitialized { .. }));
+    assert_eq!(mock.tables, 0);
+}
+
+#[test]
+fn uninitialized_file_accepts_tools_node_commands_and_mm_rejects_them() {
+    let mut file = TestFile::open();
+    let mut mock = Mock::default();
+
+    // Tools-node commands have needs_va_space = false and must work on an uninitialized File.
+    let mut thresh = [0u8; 8];
+    put32(&mut thresh, 0, 7);
+    put32(&mut thresh, 4, 0xdead_beef);
+    assert_eq!(
+        file.ioctl(
+            &ENV,
+            &mut mock,
+            ioctl::UVM_TOOLS_SET_NOTIFICATION_THRESHOLD,
+            &mut thresh,
+            MmTarget::NotUvm,
+        ),
+        Ok(0)
+    );
+    assert_eq!(ioctl::get32(&thresh, 4), status::OK.0);
+
+    let mut init_tracker = [0u8; 0x38];
+    put64(&mut init_tracker, 0, 0x2000);
+    put64(&mut init_tracker, 8, 0x1000);
+    assert_eq!(
+        file.ioctl(
+            &ENV,
+            &mut mock,
+            ioctl::UVM_TOOLS_INIT_EVENT_TRACKER,
+            &mut init_tracker,
+            MmTarget::NotUvm,
+        ),
+        Ok(0)
+    );
+    assert_eq!(ioctl::get32(&init_tracker, 0x30), status::OK.0);
+
+    // An Mm fd must reject tools-node commands with ILLEGAL_ACTION rather than Err(Unavailable).
+    let (mut va_file, mut mm_mock) = ready();
+    let mut mm_file = TestFile::open();
+    let mut mm_blk = [0u8; 8];
+    assert_eq!(
+        mm_file.ioctl(
+            &MM_ENV,
+            &mut mm_mock,
+            ioctl::UVM_MM_INITIALIZE,
+            &mut mm_blk,
+            MmTarget::Other(&mut va_file),
+        ),
+        Ok(0)
+    );
+    assert!(matches!(mm_file, File::Mm));
+    let mut mm_thresh = [0u8; 8];
+    put32(&mut mm_thresh, 0, 3);
+    assert_eq!(
+        mm_file.ioctl(
+            &MM_ENV,
+            &mut mm_mock,
+            ioctl::UVM_TOOLS_SET_NOTIFICATION_THRESHOLD,
+            &mut mm_thresh,
+            MmTarget::NotUvm,
+        ),
+        Ok(0)
+    );
+    assert_eq!(ioctl::get32(&mm_thresh, 4), status::ILLEGAL_ACTION.0);
+}
+
+#[test]
+fn uvm_map_external_sparse_returns_not_supported_without_changing_mappings() {
+    let (mut file, mut mock) = ready();
+    let base = 0x20_0000u64;
+    let len = 0x2_0000u64;
+    assert_eq!(
+        range(
+            &mut file,
+            &mut mock,
+            ioctl::UVM_CREATE_EXTERNAL_RANGE,
+            base,
+            len
+        ),
+        0
+    );
+    let attrs = [attributes(&UUID_A, [0; 5])];
+    assert_eq!(map(&mut file, &mut mock, base, len, &attrs, 1), 0);
+    mock.taken();
+
+    let mut sparse = [0u8; 0x28];
+    put64(&mut sparse, 0, base);
+    put64(&mut sparse, 8, len);
+    sparse[16..32].copy_from_slice(&UUID_A);
+    assert_eq!(
+        file.ioctl(
+            &ENV,
+            &mut mock,
+            ioctl::UVM_MAP_EXTERNAL_SPARSE,
+            &mut sparse,
+            MmTarget::NotUvm,
+        ),
+        Ok(0)
+    );
+    assert_eq!(ioctl::get32(&sparse, 0x20), status::NOT_SUPPORTED.0);
+    assert!(mock.taken().is_empty());
+    assert!(file.external_object(base, len).is_some());
+}
+
 /// Issue #412: the kernel file holds more than 4,096 external mappings, and still fits the
 /// adapter's 4 MiB `kvmalloc` cap (`uvm_node.c` `nv_rs_uvm_open`).
 #[test]
@@ -10221,7 +10367,7 @@ fn expanded_rm_lock_free_uvm_opcodes_never_invoke_rm_or_gpu_backend() {
         0
     );
 
-    // 0x4a UVM_MAP_EXTERNAL_SPARSE
+    // 0x4a UVM_MAP_EXTERNAL_SPARSE (validated, returns NOT_SUPPORTED until sparse PTE mapping exists)
     let mut sparse = vec![0u8; 0x28];
     put64(&mut sparse, 0, ext_base);
     put64(&mut sparse, 8, 0x1_0000);
@@ -10233,7 +10379,7 @@ fn expanded_rm_lock_free_uvm_opcodes_never_invoke_rm_or_gpu_backend() {
             ioctl::UVM_MAP_EXTERNAL_SPARSE,
             &mut sparse
         ),
-        0
+        status::NOT_SUPPORTED.0
     );
 
     // 0x17 UVM_CREATE_RANGE_GROUP, 0x28 PREVENT, 0x29 ALLOW, 0x18 DESTROY

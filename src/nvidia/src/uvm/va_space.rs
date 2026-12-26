@@ -2361,23 +2361,52 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
 
     /// `gpu_va_space_stop_all_channels` and `remove_gpu_va_space` with its deferred frees.
     /// When a channel of the GPU VA space was not confirmed stopped, now or before
-    /// (`unstopped_gpus`), the bookkeeping goes the same way but nothing is unmapped,
-    /// released or destroyed: the GPU VA space is kept whole (`Backend::keep_gpu_va_space`).
+    /// (`unstopped_gpus`), or `stop_channel` returned `Err(Unavailable)`, the bookkeeping goes
+    /// the same way, the GPU VA space is held (`hold_unstopped`) and kept whole
+    /// (`Backend::keep_gpu_va_space`), and nothing is unmapped, released, or destroyed.
     fn remove_gpu_va_space(
         &mut self,
         backend: &mut impl Backend,
         gpu: u8,
     ) -> Result<(), Unavailable> {
+        self.remove_gpu_va_space_inner(backend, gpu).0
+    }
+
+    /// Returns `(first_error, backing_safe)` where `backing_safe` is true only if this GPU's
+    /// page tree was either confirmed destroyed or confirmed held+kept so the backend will
+    /// disown (not free) live backing pages.
+    fn remove_gpu_va_space_inner(
+        &mut self,
+        backend: &mut impl Backend,
+        gpu: u8,
+    ) -> (Result<(), Unavailable>, bool) {
         let Some(token) = self.gpu_va_space(gpu) else {
-            return Ok(());
+            return (Ok(()), true);
         };
-        let keep = self.stop_gpu_channels(backend, gpu)?;
+        let mut first_err: Result<(), Unavailable> = Ok(());
+        let mut note = |step: Result<(), Unavailable>| {
+            if first_err.is_ok() {
+                first_err = step;
+            }
+        };
+        let mut hold_ok = true;
+        for index in 0..self.channels.len() {
+            if let Err(error) = self.stop_channel_at(backend, gpu, index) {
+                note(Err(error));
+                let held = self.hold_unstopped(backend, gpu);
+                if held.is_err() {
+                    hold_ok = false;
+                }
+                note(held);
+            }
+        }
+        let keep = self.unstopped_gpus >> gpu & 1 != 0;
         for index in 0..self.channels.len() {
             if self.channels[index]
                 .as_ref()
                 .is_some_and(|channel| channel.gpu == gpu)
             {
-                self.detach_channel(backend, index, keep)?;
+                note(self.detach_channel(backend, index, keep));
             }
         }
         // A kept tree may still be walked: its mappings keep their memory.
@@ -2385,45 +2414,52 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
         // neither a pre-unmap split failure nor an unconfirmed invalidate stops teardown.
         // When `!keep` and per-mapping unmap aborted (`PreUnmapFailed`), hand the remaining pins
         // to the GPU VA space so they stay held until tree destruction confirms retirement.
-        if matches!(
-            self.unmap_maps_within(backend, gpu, (!keep).then_some(token), !keep, 0, u64::MAX)?,
-            UnmapOutcome::PreUnmapFailed(_)
-        ) {
-            let (first, last) = self.maps_within(gpu, 0, u64::MAX);
-            if !keep {
-                for map in &self.maps[first..last] {
-                    backend.defer_external_pin_on_va_space_destroy(token, map.pin)?;
+        match self.unmap_maps_within(backend, gpu, (!keep).then_some(token), !keep, 0, u64::MAX) {
+            Ok(UnmapOutcome::PreUnmapFailed(_)) => {
+                let (first, last) = self.maps_within(gpu, 0, u64::MAX);
+                if !keep {
+                    for map in &self.maps[first..last] {
+                        note(backend.defer_external_pin_on_va_space_destroy(token, map.pin));
+                    }
                 }
+                self.remove_maps(first, last);
             }
-            self.remove_maps(first, last);
+            Ok(_) => {}
+            Err(error) => note(Err(error)),
         }
         for range in self.ranges[..self.range_count].iter_mut().flatten() {
             let length = range.end - range.start + 1;
             match &mut range.kind {
                 RangeKind::SkedReflected { gpu: owner } if *owner == Some(gpu) => {
                     if !keep {
-                        backend.unmap_sked_reflected(token, range.start, length)?;
+                        note(backend.unmap_sked_reflected(token, range.start, length));
                     }
                     *owner = None;
                 }
                 RangeKind::SemaphorePool { .. } | RangeKind::RetiringSemaphorePool { .. }
                     if !keep =>
                 {
-                    backend.semaphore_pool_unmap_user(range.start, token)?;
+                    note(backend.semaphore_pool_unmap_user(range.start, token));
                 }
                 _ => {}
             }
         }
-        if keep {
+        let backing_safe = if keep {
             self.unstopped_gpus &= !(1 << gpu);
-            backend.keep_gpu_va_space(token)?;
+            let kept = backend.keep_gpu_va_space(token);
+            let safe = hold_ok && kept.is_ok();
+            note(kept);
+            safe
         } else {
-            backend.destroy_gpu_va_space(token)?;
-        }
+            let destroyed = backend.destroy_gpu_va_space(token);
+            let safe = destroyed.is_ok();
+            note(destroyed);
+            safe
+        };
         if let Some(entry) = &mut self.gpus[usize::from(gpu)] {
             entry.va_space = None;
         }
-        Ok(())
+        (first_err, backing_safe)
     }
 
     /// `uvm_api_unregister_gpu_va_space`.
@@ -4707,31 +4743,37 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
     /// `uvm_va_space_destroy`.
     fn destroy(&mut self, backend: &mut impl Backend) -> Result<(), Unavailable> {
         let mut first_err: Result<(), Unavailable> = Ok(());
+        let mut backing_safe = true;
         for gpu in 0..MAX_GPUS as u8 {
-            if let Err(err) = self.remove_gpu_va_space(backend, gpu)
-                && first_err.is_ok()
-            {
-                first_err = Err(err);
-            }
-        }
-        for entry in self.ranges[..self.range_count].iter_mut() {
-            let res = match *entry {
-                Some(Range {
-                    start,
-                    kind: RangeKind::SemaphorePool { .. } | RangeKind::RetiringSemaphorePool { .. },
-                    ..
-                }) => backend.semaphore_pool_free(start).map(|_| ()),
-                Some(Range {
-                    start,
-                    kind: RangeKind::Managed { vma_base, .. },
-                    ..
-                }) if start == vma_base => backend.managed_unmap(vma_base),
-                _ => Ok(()),
-            };
+            let (res, gpu_backing_safe) = self.remove_gpu_va_space_inner(backend, gpu);
             if let Err(err) = res
                 && first_err.is_ok()
             {
                 first_err = Err(err);
+            }
+            backing_safe &= gpu_backing_safe;
+        }
+        for entry in self.ranges[..self.range_count].iter_mut() {
+            if backing_safe {
+                let res = match *entry {
+                    Some(Range {
+                        start,
+                        kind:
+                            RangeKind::SemaphorePool { .. } | RangeKind::RetiringSemaphorePool { .. },
+                        ..
+                    }) => backend.semaphore_pool_free(start).map(|_| ()),
+                    Some(Range {
+                        start,
+                        kind: RangeKind::Managed { vma_base, .. },
+                        ..
+                    }) if start == vma_base => backend.managed_unmap(vma_base),
+                    _ => Ok(()),
+                };
+                if let Err(err) = res
+                    && first_err.is_ok()
+                {
+                    first_err = Err(err);
+                }
             }
             *entry = None;
         }
@@ -4845,6 +4887,75 @@ pub enum MmTarget<'a, const R: usize, const C: usize> {
     Other(&'a mut File<R, C>),
 }
 
+/// Per-file tools-node state used by `needs_va_space == false` tools commands
+/// (`UVM_TOOLS_INIT_EVENT_TRACKER(_V2)`, `UVM_TOOLS_SET_NOTIFICATION_THRESHOLD`,
+/// `UVM_TOOLS_EVENT_QUEUE_{ENABLE,DISABLE}_EVENTS`, `UVM_TOOLS_{ENABLE,DISABLE}_COUNTERS`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ToolsNodeState {
+    event_mask: u64,
+    counter_mask: u64,
+    notification_threshold: u32,
+    tracker_initialized: bool,
+}
+
+impl ToolsNodeState {
+    const EMPTY: Self = Self {
+        event_mask: 0,
+        counter_mask: 0,
+        notification_threshold: 1,
+        tracker_initialized: false,
+    };
+
+    const fn is_tools_node_command(command: u32) -> bool {
+        matches!(
+            command,
+            ioctl::UVM_TOOLS_INIT_EVENT_TRACKER
+                | ioctl::UVM_TOOLS_INIT_EVENT_TRACKER_V2
+                | ioctl::UVM_TOOLS_SET_NOTIFICATION_THRESHOLD
+                | ioctl::UVM_TOOLS_EVENT_QUEUE_ENABLE_EVENTS
+                | ioctl::UVM_TOOLS_EVENT_QUEUE_DISABLE_EVENTS
+                | ioctl::UVM_TOOLS_ENABLE_COUNTERS
+                | ioctl::UVM_TOOLS_DISABLE_COUNTERS
+        )
+    }
+
+    fn handle_ioctl(&mut self, command: u32, block: &[u8]) -> Option<NvStatus> {
+        Some(match command {
+            ioctl::UVM_TOOLS_INIT_EVENT_TRACKER | ioctl::UVM_TOOLS_INIT_EVENT_TRACKER_V2 => {
+                let queue_buf = get64(block, 0);
+                let queue_size = get64(block, 8);
+                if queue_buf == 0 || queue_size == 0 {
+                    status::INVALID_ARGUMENT
+                } else {
+                    self.tracker_initialized = true;
+                    status::OK
+                }
+            }
+            ioctl::UVM_TOOLS_SET_NOTIFICATION_THRESHOLD => {
+                self.notification_threshold = get32(block, 0);
+                status::OK
+            }
+            ioctl::UVM_TOOLS_EVENT_QUEUE_ENABLE_EVENTS => {
+                self.event_mask |= get64(block, 0);
+                status::OK
+            }
+            ioctl::UVM_TOOLS_EVENT_QUEUE_DISABLE_EVENTS => {
+                self.event_mask &= !get64(block, 0);
+                status::OK
+            }
+            ioctl::UVM_TOOLS_ENABLE_COUNTERS => {
+                self.counter_mask |= get64(block, 0);
+                status::OK
+            }
+            ioctl::UVM_TOOLS_DISABLE_COUNTERS => {
+                self.counter_mask &= !get64(block, 0);
+                status::OK
+            }
+            _ => return None,
+        })
+    }
+}
+
 /// `filp->private_data` of a `/dev/nvidia-uvm` file (`uvm_fd_type_t`). The VA space lives
 /// in the file object because this crate has no heap; the adapter allocates one `File`
 /// per open.
@@ -4852,11 +4963,13 @@ pub enum MmTarget<'a, const R: usize, const C: usize> {
 #[derive(Debug)]
 pub enum File<const R: usize, const C: usize> {
     /// The per-file latches set at open, which `UVM_INITIALIZE` hands to the VA space:
-    /// `r615_uvm_free` ([`File::set_r615_uvm_free`]) and `init_flags_mask`
-    /// ([`File::latch_init_flags_mask`]), which `UVM_INITIALIZE` checks the flags against.
+    /// `r615_uvm_free` ([`File::set_r615_uvm_free`]), `init_flags_mask`
+    /// ([`File::latch_init_flags_mask`]), and tools-node state for `needs_va_space == false`
+    /// commands issued before `UVM_INITIALIZE`.
     Uninitialized {
         r615_uvm_free: bool,
         init_flags_mask: u64,
+        tools: ToolsNodeState,
     },
     VaSpace(VaSpace<R, C>),
     /// A file that `UVM_MM_INITIALIZE` turned into the holder of an mm reference.
@@ -4931,6 +5044,7 @@ impl<const R: usize, const C: usize> File<R, C> {
         Self::Uninitialized {
             r615_uvm_free: false,
             init_flags_mask: ioctl::INIT_FLAGS_MASK,
+            tools: ToolsNodeState::EMPTY,
         }
     }
 
@@ -5000,8 +5114,10 @@ impl<const R: usize, const C: usize> File<R, C> {
             Self::Uninitialized {
                 r615_uvm_free,
                 init_flags_mask,
+                tools,
             } => {
-                let (r615_uvm_free, init_flags_mask) = (*r615_uvm_free, *init_flags_mask);
+                let (r615_uvm_free, init_flags_mask, tools) =
+                    (*r615_uvm_free, *init_flags_mask, *tools);
                 // uvm_va_space_create.
                 if flags & !init_flags_mask != 0 {
                     return status::INVALID_ARGUMENT;
@@ -5009,6 +5125,10 @@ impl<const R: usize, const C: usize> File<R, C> {
                 let mut va_space = VaSpace::new(flags);
                 va_space.r615_uvm_free = r615_uvm_free;
                 va_space.init_flags_mask = init_flags_mask;
+                va_space.tools_event_mask = tools.event_mask;
+                va_space.tools_counter_mask = tools.counter_mask;
+                va_space.tools_notification_threshold = tools.notification_threshold;
+                va_space.tools_tracker_initialized = tools.tracker_initialized;
                 *self = Self::VaSpace(va_space);
                 status::OK
             }
@@ -5044,7 +5164,7 @@ impl<const R: usize, const C: usize> File<R, C> {
     }
 
     /// `uvm_ioctl`: `block` is the parameter block the adapter copied in, exactly
-    /// `ioctl::route_active(command).size` bytes, and is copied back whatever the status.
+    /// `ioctl::route_in(environment.abi, command).size` bytes, and is copied back whatever the status.
     /// `mm_target` is consulted by `UVM_MM_INITIALIZE` only (the file named by the `uvmFd`
     /// word at offset 0). Returns what the system call returns: 0 or a negative errno.
     pub fn ioctl(
@@ -5068,12 +5188,18 @@ impl<const R: usize, const C: usize> File<R, C> {
             result = match command {
                 ioctl::UVM_INITIALIZE => self.initialize(get64(block, 0)),
                 ioctl::UVM_MM_INITIALIZE => self.mm_initialize(environment, mm_target),
-                _ => {
-                    let Self::VaSpace(va_space) = self else {
-                        return Err(Unavailable("handler without a VA space"));
-                    };
-                    va_space.handle(environment, backend, command, block)?
-                }
+                _ => match self {
+                    Self::VaSpace(va_space) => {
+                        va_space.handle(environment, backend, command, block)?
+                    }
+                    Self::Uninitialized { tools, .. } => tools
+                        .handle_ioctl(command, block)
+                        .ok_or(Unavailable("handler without a VA space"))?,
+                    Self::Mm if ToolsNodeState::is_tools_node_command(command) => {
+                        status::ILLEGAL_ACTION
+                    }
+                    Self::Mm => return Err(Unavailable("handler without a VA space")),
+                },
             };
         }
         put32(block, route.status, result.0);
@@ -5446,6 +5572,9 @@ impl<const R: usize, const C: usize> KernelFile<R, C> {
                         status::INVALID_ARGUMENT
                     }
                 }
+                _ if self.kind == 2 && ToolsNodeState::is_tools_node_command(command) => {
+                    status::ILLEGAL_ACTION
+                }
                 _ => self.va_space.handle(environment, backend, command, block)?,
             };
         }
@@ -5764,7 +5893,7 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
                     } else if self.gpu_with_va_space(&uuid(block, 16)).is_none() {
                         status::INVALID_DEVICE
                     } else {
-                        status::OK
+                        status::NOT_SUPPORTED
                     }
                 }
             }
