@@ -21,6 +21,7 @@ pub mod gsp_pointer_controls;
 pub mod gsp_queue;
 pub mod gsp_rpc;
 pub mod gsp_sequencer;
+pub mod gsp_sleep;
 pub mod gsp_split_turing;
 pub mod gsp_transport;
 pub mod gsp_transport_r580;
