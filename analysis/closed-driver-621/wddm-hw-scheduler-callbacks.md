@@ -67,5 +67,41 @@ what it is given (stock only traces nonzero values there).
 
 None of these four is a plain success stub in stock. Priority bands, focus
 and context properties reach a scheduler object when its mode is on, and the
-log buffer expects the driver to write entries afterwards. Not read: the two
-scheduler objects, the writer of the log entries, and the engine flag bits.
+log buffer expects the driver to write entries afterwards. The writer of the
+log entries and the engine flag bits remain unread.
+
+## Scheduler objects: initial dispatch mapping [A]
+
+`1419b5ae0` constructs the two objects on the object returned by adapter slot
+`+0x188`. Its field `+0xe3c8` comes from `14191e7d0`: allocation size `0x998`,
+constructor `14191e8c0`, vtable `0x140ec3508`. Its field `+0xe3d0` comes from
+`14191e850`: allocation size `0xaf0`, constructor `141920990`, vtable
+`0x140ec3838`. Creation is gated by capability and scheduler predicates; a
+null allocation is possible. This is static mapping, not proof either object
+is used in the measured mode-0 workload.
+
+The vtable targets establish these additional effects:
+
+| Object and slot | Target | Observed effect |
+| --- | --- | --- |
+| `+0xe3c8`, `+0x50` | `140e3ecc0` | Reads the performance counter; when elapsed time exceeds 7999 in the helper's units, updates a 64-entry timing ring and returns true. |
+| `+0xe3c8`, `+0x88` | `140e3f240` | Iterates node/engine objects, takes each object's queued spinlock, sets bit `0x80` at `+0x1dc`, stores three band fields at `+0x418..+0x428`, and invokes its slot `+0x90`. |
+| `+0xe3d0`, `+0x50` | `140e3f930` | Reads the performance counter and, when a per-object threshold is met, updates a timing ring and may write a dword through the pointer at `+0x988`. |
+| `+0xe3d0`, `+0x30` | `140e402a0` | Iterates engine records and builds scheduler messages for engine flag bit 25; the full configuration and dispatch remain unread. |
+| `+0xe3d0`, `+0x90` | `141922490` | Looks up the node/engine record, calls `141920970` with log buffer pointers, count and threshold, and may send a type-5 scheduler message. A missing record returns `0xc000009a`. |
+
+`141920970` copies the three qwords of its argument into the selected
+node/engine record at `+0x30`, `+0x38` and `+0x40`. No lock or wait appears
+in that helper itself. The caller's type-5 message and the lifetime of those
+pointers still require analysis.
+
+`141922490` sends the type-5 message through `140e3fb40`. That helper passes
+control `0xcbcb0101` to `140e59ff0`, which builds a request and calls
+`140e5a820`. A failed transport returns `0xc00000bb`; for a type-5 response,
+a zero response status produces `0xc0000001`. The eventual recipient and its
+ordering with respect to buffer writes remain unread.
+
+These are only entry points and effects. The message recipient, log-buffer
+writer and synchronization needed before unmapping the old buffer remain
+unresolved; these notes do not justify registering a callback or enabling
+hardware queues.

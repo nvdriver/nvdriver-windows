@@ -1,0 +1,339 @@
+use super::*;
+use crate::gpu::chip_arch::BootId;
+
+#[test]
+fn profiles_are_ordered_and_selectable() {
+    assert!(!PROFILES.is_empty());
+    for pair in PROFILES.windows(2) {
+        assert!(
+            pair[0].version < pair[1].version || pair[0].version.len() < pair[1].version.len(),
+            "{} before {}",
+            pair[0].version,
+            pair[1].version
+        );
+    }
+    assert_eq!(request(b"580"), Request::R580);
+    assert_eq!(request(b""), Request::R580);
+    assert_eq!(request(b"auto\n"), Request::Auto);
+    assert_eq!(request(b"615.71.09"), Request::Profile(0));
+    assert_eq!(request(b"615"), Request::Profile(0));
+    assert_eq!(request(b"61"), Request::Unknown);
+    assert_eq!(request(b"999.1.2"), Request::Unknown);
+    set_thread_override(Some(None));
+    assert!(active().is_none());
+    set_thread_override(Some(Some(PROFILES[0])));
+    assert_eq!(active().map(|p| p.version), Some("615.71.09"));
+    set_thread_override(None);
+}
+
+#[test]
+fn every_profile_is_consistent() {
+    for p in PROFILES {
+        assert_eq!(&p.version_z[..p.version.len()], p.version.as_bytes());
+        assert_eq!(p.version_z.last(), Some(&0));
+        assert_eq!(p.identity.driver_version, p.version.as_bytes());
+        assert!(p.firmware.gsp_ga10x.ends_with(b"/gsp_ga10x.bin\0"));
+        assert!(p.firmware.ucodes_ga10x.ends_with(b"/ucodes_ga10x.bin\0"));
+        // GB20x boot files: both of the release's own, or neither
+        if p.firmware.gsp_fmc_gb20x.is_empty() {
+            assert!(p.firmware.gsp_bootloader_gb20x.is_empty(), "{}", p.version);
+        } else {
+            let name =
+                |file| std::format!("nvidia/gb202/gsp/{file}-{}.bin\0", p.version).into_bytes();
+            assert_eq!(p.firmware.gsp_fmc_gb20x, name("fmc"));
+            assert_eq!(p.firmware.gsp_bootloader_gb20x, name("bootloader"));
+        }
+        // the tables are sorted by (class, id) and the resource list names each class once
+        for pair in p.tables.methods.windows(2) {
+            assert!((pair[0].class, pair[0].id) < (pair[1].class, pair[1].id));
+        }
+        for (i, r) in p.tables.resources.iter().enumerate() {
+            assert!(p.tables.resources[..i].iter().all(|q| q.class != r.class));
+        }
+        let l = &p.layout;
+        assert!(l.rm.channel_alloc.user_end <= l.rm.channel_alloc.bytes);
+        assert!(l.rm.gr_get_info_v2_route < l.rm.gr_get_info_v2_bytes);
+        assert!(l.queue.element_size_min <= l.queue.element_size_max);
+        assert!(!p.class_db.is_empty());
+        assert!(p.uvm.routes.iter().all(|r| r.status + 4 <= r.size));
+        assert!(p.major() >= 615, "{}", p.version);
+        assert_eq!(p.open_items, 0, "{}", p.version);
+    }
+}
+
+/// The 615.71.09 profile carries exactly the values the 615 port had as hand-checked constants before the profiles
+/// (oracle-checked then by `tools/oracle_gsp_615.py`; now extracted by `tools/gmc_facts.py`).
+#[test]
+fn the_615_profile_equals_the_former_constants() {
+    let p = PROFILES
+        .iter()
+        .find(|p| p.version == "615.71.09")
+        .expect("615.71.09 profile");
+    let l = &p.layout;
+    assert_eq!(
+        (
+            l.queue.element_hdr_bytes,
+            l.queue.element_size_min,
+            l.queue.element_size_max,
+            l.queue.header_align,
+            l.queue.element_align,
+            l.queue.command_queue_bytes,
+            l.queue.status_queue_bytes
+        ),
+        (0x18, 4096, 0x1_0000, 4, 12, 0x4_0000, 0x4_0000)
+    );
+    let a = &l.rm_args;
+    assert_eq!(
+        [
+            a.bytes,
+            a.magic,
+            a.size,
+            a.flags,
+            a.mq_flags,
+            a.mq_shared_mem_pa,
+            a.mq_cmd_queue_offset,
+            a.mq_stat_queue_offset,
+            a.mq_element_hdr_size,
+            a.mq_element_size_min,
+            a.mq_element_size_max,
+            a.mq_header_align,
+            a.mq_element_align,
+            a.mq_pte_count,
+            a.sr_init,
+            a.gpu_instance,
+            a.profiler,
+            a.sysmem_heap,
+            a.rm_state_monitor,
+            a.bindata,
+            a.vbios_override
+        ],
+        [184, 0, 4, 8, 16, 24, 32, 40, 48, 52, 56, 60, 64, 68, 80, 100, 104, 120, 136, 152, 168]
+    );
+    assert_eq!(
+        (
+            a.magic_value,
+            a.flag_in_pm_transition,
+            a.flag_stack_in_dmem,
+            a.mq_flag_encryption
+        ),
+        (0x2050_5347, 1, 2, 1)
+    );
+    let g = &l.gmc;
+    assert_eq!(
+        [
+            g.max_rpc_size,
+            g.gsp_init_max_response,
+            g.err_invalid_command_id,
+            g.err_request_size_too_large,
+            g.err_request_size_too_small,
+            g.err_max_response_size_too_small,
+            g.err_internal_rm_error
+        ],
+        [0x10000 - 0x18, 48 * 1024, 0x92, 0x93, 0x94, 0x95, 0x9e]
+    );
+    let h = &l.hs;
+    assert_eq!(
+        [
+            h.bytes,
+            h.imem_phys_addr,
+            h.dmem_phys_addr,
+            h.ucode_imem_va,
+            h.ucode_imem_pa,
+            h.ucode_imem_size,
+            h.ucode_dmem_va,
+            h.ucode_dmem_pa,
+            h.ucode_dmem_size,
+            h.hs_sig_dmem_addr,
+            h.engine_id_mask,
+            h.ucode_id,
+            h.dmem_va_invalid
+        ],
+        [80, 0, 8, 32, 36, 40, 44, 48, 52, 56, 60, 64, 0xffff_ffff]
+    );
+    let r = &l.rm;
+    assert_eq!(
+        [
+            r.kgr_get_info_bytes,
+            r.gr_info_index_max_subcontext_count,
+            r.device_info_table_bytes,
+            r.device_info_entries,
+            r.device_info_entry_bytes,
+            r.engine_info_type_rm_engine_type,
+            r.engine_info_type_runlist,
+            r.gr_get_info_v2_bytes,
+            r.gr_get_info_v2_route,
+            r.gr_info_max_size,
+            r.channel_group_alloc_bytes
+        ],
+        [4032, 0x2c, 3340, 12, 104, 2, 3, 528, 512, 63, 28]
+    );
+    let c = &r.channel_alloc;
+    assert_eq!(
+        [
+            c.bytes,
+            c.user_end,
+            c.h_userd_memory,
+            c.userd_offset,
+            c.engine_type,
+            c.cid,
+            c.sub_device_id,
+            c.instance_mem,
+            c.userd_mem,
+            c.ramfc_mem,
+            c.mthdbuf_mem,
+            c.h_phys_channel_group,
+            c.internal_flags,
+            c.error_notifier_mem,
+            c.process_id
+        ],
+        [
+            0x178, 0x98, 0x24, 0x48, 0x88, 0x8c, 0x90, 0x98, 0xb0, 0xc8, 0xe0, 0xf8, 0xfc, 0x100,
+            0x130
+        ]
+    );
+    let u = &p.rusd;
+    assert_eq!(
+        [
+            u.shared_data_bytes,
+            u.cmd_init,
+            u.cmd_set_data_poll,
+            u.cmd_get_supported_features,
+            u.poll_interval_default_ms,
+            u.poll_interval_tesla_ms,
+            u.poll_interval_min_ms
+        ],
+        [3184, 0x2080_0afe, 0x2080_0aff, 0x2080_01ea, 500, 100, 100]
+    );
+    assert_eq!(p.defaults.imex_channel_count, 2048);
+    assert_eq!(p.driver_changelist, 38_888_698);
+    assert_eq!(
+        p.identity,
+        crate::rmapi::abi::Identity {
+            driver_version: b"615.71.09",
+            driver_version_z: b"615.71.09\0",
+            version: b"rel/gpu_drv/r615/r616_69-202",
+            version_z: b"rel/gpu_drv/r615/r616_69-202\0",
+            branch: b"r616_69",
+            title: b"Private r616_69 rel/gpu_drv/r615/r616_69-202 unknown",
+            title_z: b"Private r616_69 rel/gpu_drv/r615/r616_69-202 unknown\0",
+            changelist: 0,
+            official_changelist: 0x0251_64fa,
+        }
+    );
+    assert_eq!(p.firmware.gsp_ga10x, b"nvidia/615.71.09/gsp_ga10x.bin\0");
+    assert_eq!(
+        p.firmware.ucodes_ga10x,
+        b"nvidia/615.71.09/ucodes_ga10x.bin\0"
+    );
+    assert!(p.firmware.gsp_fmc_gb20x.is_empty());
+    assert!(p.firmware.gsp_bootloader_gb20x.is_empty());
+}
+
+/// `PMC_BOOT_42` of a GB202 and a GR100 (architecture `0x1b`/`0x1c`, implementation 2/0).
+const GB202: BootId = BootId::decode(0, 0x1b2 << 20);
+const GR100: BootId = BootId::decode(0, 0x1c0 << 20);
+
+/// GB20x boots under every profile, with or without GB20x names of its own (the 580 files stand in).
+#[test]
+fn every_profile_boots_gb20x() {
+    use crate::gpu::gsp_boot::GspFirmwareChipFamily as F;
+    // GR100 shares the GB20x firmware family but not its heap base: refused
+    assert_eq!(F::from_boot_id(&GR100), F::Gb20x);
+    for p in PROFILES {
+        assert!(p.boots(&GB202), "{}", p.version);
+        assert!(p.boots(&BootId::decode(0, 0x192 << 20)), "{}", p.version); // AD102
+        assert!(!p.boots(&GR100), "{}", p.version);
+    }
+}
+
+#[allow(dead_code)]
+pub(super) enum GmcStep {
+    Event {
+        command: u32,
+        size: usize,
+    },
+    Request {
+        command: u32,
+        sequence: u32,
+        size: u32,
+        max_response: u32,
+        status: u32,
+        answer_size: u32,
+    },
+    Drain {
+        nvdm_type: u8,
+        word: u32,
+        sequence: u32,
+        expected_func: u32,
+        expected_sequence: u32,
+    },
+}
+
+/// Ensures every per-release oracle vector table (`gmcapi`, `hs_binary`, `static_info`,
+/// `sysinfo`) is compiled and validated via `with_profiles!`; `nvkv`, `msgq`, and
+/// `msgq_elem` are replayed end-to-end in `gpu::nvkv_tests` and `gpu::msgq_gmc_tests`.
+#[test]
+fn all_profiles_gmc_vectors_are_included_and_consistent() {
+    macro_rules! check_profile_gmc_vectors {
+        ($($m:ident),* $(,)?) => {
+            $(
+                {
+                    let profile = &$m::PROFILE;
+                    mod gmcapi_v {
+                        use super::GmcStep;
+                        include!(concat!("profile/", stringify!($m), "/vectors/gmcapi.rs"));
+                    }
+                    assert!(!gmcapi_v::SCRIPT.is_empty(), "{} gmcapi script", profile.version);
+                    assert!(!gmcapi_v::TRACE.is_empty(), "{} gmcapi trace", profile.version);
+
+                    mod hs_v {
+                        include!(concat!("profile/", stringify!($m), "/vectors/hs_binary.rs"));
+                    }
+                    assert!(!hs_v::CASES.is_empty(), "{} hs_binary cases", profile.version);
+                    assert!(!hs_v::TRACE.is_empty(), "{} hs_binary trace", profile.version);
+                    for (name, _desc, _fail, _pat) in hs_v::CASES {
+                        assert!(!name.is_empty(), "{} hs_binary name", profile.version);
+                    }
+
+                    mod static_v {
+                        include!(concat!("profile/", stringify!($m), "/vectors/static_info.rs"));
+                    }
+                    assert!(!static_v::CASES.is_empty(), "{} static_info cases", profile.version);
+                    for &(name, words, expected_status, _fields) in static_v::CASES {
+                        assert!(!name.is_empty(), "{} static_info name", profile.version);
+                        let bytes: std::vec::Vec<u8> =
+                            words.iter().flat_map(|w| w.to_le_bytes()).collect();
+                        let mut decoded_items = 0usize;
+                        let r = crate::gpu::nvkv::decode(&bytes, words.len() as u64, |_| {
+                            decoded_items += 1;
+                            true
+                        });
+                        if expected_status == 0 {
+                            assert!(
+                                r.is_ok(),
+                                "{} static_info case {name}: expected clean NVKV decode, got {r:?}",
+                                profile.version
+                            );
+                        }
+                    }
+
+                    mod sysinfo_v {
+                        include!(concat!("profile/", stringify!($m), "/vectors/sysinfo.rs"));
+                    }
+                    assert!(
+                        !sysinfo_v::SYSINFO_CALLS.is_empty(),
+                        "{} sysinfo calls",
+                        profile.version
+                    );
+                    for &(opcode, _key, count) in sysinfo_v::SYSINFO_CALLS {
+                        assert!(opcode <= 5, "{} invalid NVKV opcode {opcode}", profile.version);
+                        if let Some(c) = count {
+                            assert!(c > 0, "{} zero sysinfo count", profile.version);
+                        }
+                    }
+                }
+            )*
+        };
+    }
+    with_profiles!(check_profile_gmc_vectors);
+}

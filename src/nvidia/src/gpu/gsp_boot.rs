@@ -466,6 +466,98 @@ pub enum LibosMemoryRegionLoc {
     Fb = 2,
 }
 
+/// Exact `nv_firmware_chip_family_t` enum from `common/inc/nv-firmware.h`.
+#[repr(u32)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GspFirmwareChipFamily {
+    Null = 0,
+    Tu10x = 1,
+    Tu11x = 2,
+    Ga100 = 3,
+    Ga10x = 4,
+    Ad10x = 5,
+    Gh100 = 6,
+    Gb10x = 8,
+    Gb20x = 9,
+    Gb10y = 11,
+    Gb20y = 12,
+}
+
+/// Hardware boot mechanism used by a GSP-RM chip family.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GspBootMode {
+    /// VBIOS PROM FWSEC-FRTS + SEC2 Booter Load + RISC-V bootloader (Turing, Ampere, Ada).
+    FwsecBooter,
+    /// Direct RISC-V FMC BootROM handshake (Hopper, Blackwell).
+    Fmc,
+}
+
+impl GspFirmwareChipFamily {
+    /// Returns the hardware boot mechanism for this GSP-RM family, or `None` for `Null`.
+    pub const fn boot_mode(self) -> Option<GspBootMode> {
+        match self {
+            Self::Null => None,
+            Self::Tu10x | Self::Tu11x | Self::Ga100 | Self::Ga10x | Self::Ad10x => {
+                Some(GspBootMode::FwsecBooter)
+            }
+            Self::Gh100 | Self::Gb10x | Self::Gb20x | Self::Gb10y | Self::Gb20y => {
+                Some(GspBootMode::Fmc)
+            }
+        }
+    }
+
+    /// GH100+ base RM size arm of `fwHeapParamBaseSize`.
+    pub const fn hopper_plus(self) -> bool {
+        matches!(
+            self,
+            Self::Gh100 | Self::Gb10x | Self::Gb20x | Self::Gb10y | Self::Gb20y
+        )
+    }
+
+    /// `bScrubberUcodeSupported` (`g_kernel_gsp_nvoc.c`): AD102–AD107 only in 580/615/620.
+    pub const fn scrubber_ucode(self) -> bool {
+        matches!(self, Self::Ad10x)
+    }
+
+    /// Resolves `nv_firmware_chip_family_t` from a decoded [`super::chip_arch::BootId`].
+    pub const fn from_boot_id(boot: &super::chip_arch::BootId) -> Self {
+        use super::chip_arch::ArchFamily;
+        let Some(family) = boot.arch_family() else {
+            return Self::Null;
+        };
+        match (family, boot.implementation) {
+            (ArchFamily::Turing, 7 | 8) => Self::Tu11x,
+            (ArchFamily::Turing, _) => Self::Tu10x,
+            (ArchFamily::Ampere, 0) => Self::Ga100,
+            (ArchFamily::Ampere, _) => Self::Ga10x,
+            (ArchFamily::Ada, _) => Self::Ad10x,
+            (ArchFamily::Hopper, _) => Self::Gh100,
+            (ArchFamily::Blackwell1, 0xb) => Self::Gb10y,
+            (ArchFamily::Blackwell1, _) => Self::Gb10x,
+            (ArchFamily::Blackwell2, 0xb | 0xc) => Self::Gb20y,
+            (ArchFamily::Blackwell2 | ArchFamily::Rubin, _) => Self::Gb20x,
+            _ => Self::Null,
+        }
+    }
+
+    /// Matches `nv_firmware_chip_family_to_string()` in `nv-firmware.h`.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Null => "",
+            Self::Tu10x => "tu10x",
+            Self::Tu11x => "tu11x",
+            Self::Ga100 => "ga100",
+            Self::Ga10x => "ga10x",
+            Self::Ad10x => "ad10x",
+            Self::Gh100 => "gh100",
+            Self::Gb10x => "gb10x",
+            Self::Gb20x => "gb20x",
+            Self::Gb10y => "gb10y",
+            Self::Gb20y => "gb20y",
+        }
+    }
+}
+
 /// 32-byte `LibosMemoryRegionInitArgument` passed to GSP LIBOS at boot.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

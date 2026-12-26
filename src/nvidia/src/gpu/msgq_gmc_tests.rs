@@ -70,15 +70,14 @@ fn offset(o: Option<u32>) -> String {
     o.map_or_else(|| String::from("null"), |v| format!("{v}"))
 }
 
-#[test]
-fn msgq_matches_reference_trace() {
+fn replay_msgq_vectors(script: &[Step], trace: &[&str], label: &str) {
     let mut regs = LogRegs {
         values: [0; 0x100],
         log: Vec::new(),
     };
     let mut store = [[0u8; 256]; 2];
     let mut q = [Msgq::new(), Msgq::new()];
-    for step in vectors::SCRIPT {
+    for step in script {
         match *step {
             Step::TxCreate {
                 ep,
@@ -149,10 +148,33 @@ fn msgq_matches_reference_trace() {
             Step::Poke32(ep, off, v) => store[ep][off..off + 4].copy_from_slice(&v.to_le_bytes()),
         }
     }
-    assert_eq!(regs.log.len(), vectors::TRACE.len(), "trace length");
-    for (i, (got, want)) in regs.log.iter().zip(vectors::TRACE.iter()).enumerate() {
-        assert_eq!(got, want, "trace line {i}");
+    assert_eq!(regs.log.len(), trace.len(), "{label}: trace length");
+    for (i, (got, want)) in regs.log.iter().zip(trace.iter()).enumerate() {
+        assert_eq!(got, want, "{label}: trace line {i}");
     }
+}
+
+#[test]
+fn msgq_matches_reference_trace() {
+    replay_msgq_vectors(vectors::SCRIPT, vectors::TRACE, "standalone");
+}
+
+#[test]
+fn all_profiles_msgq_vectors_match_reference() {
+    macro_rules! check_profile_msgq {
+        ($($m:ident),* $(,)?) => {
+            $(
+                {
+                    mod v {
+                        use super::Step;
+                        include!(concat!("../profile/", stringify!($m), "/vectors/msgq.rs"));
+                    }
+                    replay_msgq_vectors(v::SCRIPT, v::TRACE, stringify!($m));
+                }
+            )*
+        };
+    }
+    crate::profile::with_profiles!(check_profile_msgq);
 }
 
 #[test]
@@ -252,21 +274,25 @@ fn status_of<T>(r: &Result<T, QueueError>) -> u32 {
     r.as_ref().map_or_else(|e| e.nv_status(), |_| 0)
 }
 
-#[test]
-fn element_framing_matches_reference_trace() {
-    use elem_vectors::{CMD_SIZE, SCRIPT, STAT_SIZE, TRACE};
+fn replay_elem_vectors(
+    cmd_size: u32,
+    stat_size: u32,
+    script: &[ElemStep],
+    trace: &[&str],
+    label: &str,
+) {
     let mut regs = LogRegs {
         values: [0; 0x100],
         log: Vec::new(),
     };
     let mut st = Stores {
-        a: std::vec![0u8; CMD_SIZE as usize],
-        b: std::vec![0u8; STAT_SIZE as usize],
+        a: std::vec![0u8; cmd_size as usize],
+        b: std::vec![0u8; stat_size as usize],
     };
     let (mut cpu, mut gsp) = (Msgq::new(), Msgq::new());
     let r = cpu.tx_create(
         &mut regs,
-        CMD_SIZE,
+        cmd_size,
         0x1000,
         4,
         12,
@@ -280,7 +306,7 @@ fn element_framing_matches_reference_trace() {
     regs.log.push(format!("setup {r}"));
     let r = gsp.tx_create(
         &mut regs,
-        STAT_SIZE,
+        stat_size,
         0x1000,
         4,
         12,
@@ -295,7 +321,7 @@ fn element_framing_matches_reference_trace() {
     let r = cpu.rx_link(
         &mut regs,
         &TxHeader::from_bytes(&st.b).unwrap(),
-        STAT_SIZE,
+        stat_size,
         0x1000,
         gsp_msgq_head(0),
         gsp_msgq_tail(0),
@@ -304,7 +330,7 @@ fn element_framing_matches_reference_trace() {
     let r = gsp.rx_link(
         &mut regs,
         &TxHeader::from_bytes(&st.a).unwrap(),
-        CMD_SIZE,
+        cmd_size,
         0x1000,
         gsp_queue_head(0),
         gsp_queue_tail(0),
@@ -313,7 +339,7 @@ fn element_framing_matches_reference_trace() {
     regs.log.push(format!("hdr {ELEMENT_HDR_BYTES}"));
     let mut staging = std::vec![0u8; ELEMENT_SIZE_MAX as usize];
     let mut gbuf = std::vec![0u8; ELEMENT_SIZE_MAX as usize];
-    for step in SCRIPT {
+    for step in script {
         match *step {
             ElemStep::Send {
                 nvdm_type,
@@ -402,10 +428,39 @@ fn element_framing_matches_reference_trace() {
             }
         }
     }
-    assert_eq!(regs.log.len(), TRACE.len(), "trace length");
-    for (i, (got, want)) in regs.log.iter().zip(TRACE.iter()).enumerate() {
-        assert_eq!(got, want, "trace line {i}");
+    assert_eq!(regs.log.len(), trace.len(), "{label}: trace length");
+    for (i, (got, want)) in regs.log.iter().zip(trace.iter()).enumerate() {
+        assert_eq!(got, want, "{label}: trace line {i}");
     }
+}
+
+#[test]
+fn element_framing_matches_reference_trace() {
+    replay_elem_vectors(
+        elem_vectors::CMD_SIZE,
+        elem_vectors::STAT_SIZE,
+        elem_vectors::SCRIPT,
+        elem_vectors::TRACE,
+        "standalone",
+    );
+}
+
+#[test]
+fn all_profiles_element_framing_vectors_match_reference() {
+    macro_rules! check_profile_elem {
+        ($($m:ident),* $(,)?) => {
+            $(
+                {
+                    mod v {
+                        use super::ElemStep;
+                        include!(concat!("../profile/", stringify!($m), "/vectors/msgq_elem.rs"));
+                    }
+                    replay_elem_vectors(v::CMD_SIZE, v::STAT_SIZE, v::SCRIPT, v::TRACE, stringify!($m));
+                }
+            )*
+        };
+    }
+    crate::profile::with_profiles!(check_profile_elem);
 }
 
 /// Register accesses during a send interleave with the timeout checks; both go to one ordered log.

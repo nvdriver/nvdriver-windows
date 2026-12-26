@@ -2,6 +2,7 @@
 //! core `NV0000`/`NV0080`/`NV2080` RM controls, and `KMTQAITYPE_UMDRIVERPRIVATE` serializer.
 //! Mirrors `nvdriver/src/nvidia/src/rmapi/` with zero unsafe code.
 
+pub mod abi;
 mod allocation;
 #[cfg(test)]
 mod allocation_tests;

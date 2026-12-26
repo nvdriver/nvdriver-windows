@@ -15,6 +15,7 @@ pub mod mmu;
 pub mod note;
 pub mod nvkms;
 pub mod paging;
+pub mod profile;
 pub mod resources;
 pub mod rmapi;
 pub mod scheduler;
