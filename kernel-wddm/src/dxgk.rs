@@ -7,6 +7,8 @@
 mod allocation;
 #[path = "dxgk/clock.rs"]
 mod clock;
+#[path = "dxgk/hwq.rs"]
+pub(crate) mod hwq;
 #[path = "dxgk/intr.rs"]
 pub(crate) mod intr;
 #[path = "dxgk/oc.rs"]
@@ -488,6 +490,8 @@ pub struct PendingD3dSub {
 #[repr(C)]
 pub struct WddmAdapterContext {
     pub physical_device_object: *mut DeviceObject,
+    /// Submissions of hardware queues (`Trial\HwQueues`); `state_lock`.
+    hwq_run: hwq::run::Run,
     pub dxgk_interface: DxgkInterface,
     reserve_range: Option<ReserveRange>,
     handles: allocation::Callbacks,
@@ -611,6 +615,9 @@ struct WddmHwQueueWrapper {
     owner: usize,
     fence_cpu_va: AtomicU64,
     fence_gpu_va: AtomicU64,
+    /// `handle` is a handle of `WddmState::hwq` (`Trial\HwQueues`), not of
+    /// the old queue model. Fixed at creation.
+    tracked: bool,
 }
 
 /// Subset of WDDM `DXGK_START_INFO` handed to `DxgkDdiStartDevice`.
@@ -2589,6 +2596,15 @@ unsafe extern "system" fn dxgk_ddi_start_device(
     let intr_mode = unsafe { driver_settings::trial_dword("IntrCompletion") }.unwrap_or(0);
     intr::MODE.store(intr_mode, Ordering::Relaxed);
     klog::record(b"TrialIntr", u64::from(intr_mode), 0, 0, 0);
+    // Hardware queues (issue #153); absent on an installed system.
+    let hwq_mode = hwq::configure(unsafe { driver_settings::trial_dword("HwQueues") });
+    klog::record(
+        b"TrialHwQ",
+        u64::from(hwq_mode),
+        u64::from(hwq::advertised(hwq::NODE)),
+        0,
+        0,
+    );
     let initialized = unsafe { start_runtime(&mut *ptr, dxgk_interface) };
     unsafe {
         finish_start(
@@ -2953,6 +2969,10 @@ unsafe fn start_runtime(
             gsp.r620_engines = Some(ctx.rm_server.engines);
             if intr::on() {
                 unsafe { map_intr_vectors(gsp, &mut ctx.bar0_map, &ctx.gsp_lock.intr) };
+            }
+            if hwq::advertised(hwq::NODE) {
+                let marked = hwq::opt_in(true, &ctx.gsp_lock.intr);
+                klog::record(b"HwQIntr", u64::from(hwq::NODE), u64::from(marked), 0, 0);
             }
             // 1400f6475, 1401b6db4 and 140564ee0. This physical
             // adapter's R620 client completed GSP_INIT. A PCI ID
@@ -3768,6 +3788,10 @@ unsafe extern "system" fn dxgk_ddi_reset_engine(
     };
     // 140e7c23e waits for the adapter mutex; an owner is waited for.
     let _owner = unsafe { GspLockGuard::acquire_passive(&ctx.gsp_lock) };
+    if hwq::tracking() {
+        // Before the pending-DMA check: a hung queue channel is torn down here.
+        unsafe { reset_queue_channels(miniport_device_context.cast(), Some(node)) };
+    }
     let device_busy = pending_channel_dma(unsafe { ctx.hw_exec.as_ref() }, Some((node, engine)));
     let Some((_, descriptor_flags)) =
         nv_win_core::rmapi::context_descriptor(node, ctx.preemption_caps)
@@ -3813,6 +3837,12 @@ unsafe extern "system" fn dxgk_ddi_reset_engine(
     // group cancellation, RM control and release have all succeeded.
     if payload.intervention || out.channel != 0 {
         return NtStatus::UNSUCCESSFUL.raw();
+    }
+    // Only after a reset that succeeded; a failed one escalates to the
+    // adapter reset. `state_lock` is still held.
+    if hwq::tracking() {
+        let lost = hwq::engine_lost(&mut ctx.wddm_state.hwq, node);
+        klog::record(b"HwQRst", u64::from(node), lost as u64, 0, 0);
     }
     NtStatus::SUCCESS.raw()
 }
@@ -4943,6 +4973,26 @@ unsafe extern "system" fn dxgk_ddi_present_to_hw_queue(
     if h_hw_queue.is_null() || args.is_null() {
         return NtStatus::INVALID_PARAMETER.raw();
     }
+    // By the WDK contract this only writes the copy of a blt present into the
+    // DMA buffer, which Dxgkrnl then submits to the queue; flips do not come
+    // here. As `DxgkDdiPresent` it writes nothing (blt contents are not
+    // copied on either path); the progress fence is appended by the following
+    // `DxgkDdiSignalMonitoredFence`, so the buffer is not empty.
+    static LOGGED: AtomicU32 = AtomicU32::new(0);
+    if LOGGED.fetch_add(1, Ordering::Relaxed) < 8 {
+        // `DXGKARG_PRESENT`: DMA buffer, size, flags.
+        let p = args.cast::<u8>();
+        let dma = unsafe { core::ptr::read_unaligned(p.cast::<u64>()) };
+        let size = unsafe { core::ptr::read_unaligned(p.add(0x08).cast::<u32>()) };
+        let flags = unsafe { core::ptr::read_unaligned(p.add(0x6c).cast::<u32>()) };
+        klog::record(
+            b"HwQPres",
+            h_hw_queue as u64,
+            u64::from(flags),
+            dma,
+            u64::from(size),
+        );
+    }
     NtStatus::SUCCESS.raw()
 }
 
@@ -5298,7 +5348,7 @@ unsafe extern "system" fn hw_completion_poller(start_ctx: Pvoid) {
             continue;
         }
         let state = unsafe { &(*ptr).gsp_lock.intr };
-        if intr::on() != enabled && !state.closed() {
+        if (intr::on() || state.has_hw_queues()) != enabled && !state.closed() {
             if enabled {
                 unsafe { intr_switch(ptr, IntrSwitch::Mask) };
             } else {
@@ -5343,6 +5393,9 @@ unsafe extern "system" fn hw_completion_poller(start_ctx: Pvoid) {
         let ctx = unsafe { &mut *ptr };
         let mut any_pending = fences_pending;
         any_pending |= unsafe { service_deferred_submissions_ex(ctx, run_retire) };
+        if hwq::tracking() {
+            any_pending |= drain_hw_queues(ctx);
+        }
         unsafe { watchdog.poll(ctx, cur_us) };
         unsafe { stuck_retry_tick(ctx, cur_us) };
         // Low-latency bounded spin (up to 50 us) when work is in flight or recently active
@@ -5957,7 +6010,7 @@ unsafe extern "system" fn dxgk_ddi_set_root_page_table(
         );
         return;
     }
-    let _gsp_guard = GspLockGuard::acquire(&ctx.gsp_lock);
+    let _gsp_guard = GspLockGuard::acquire(unsafe { &*(&raw const ctx.gsp_lock) });
     let hw = unsafe { &mut *ctx.hw_exec };
     let gsp = unsafe { &mut *ctx.gsp_session };
     // PageTableSegmentId is zero at all four levels on this adapter.
@@ -5997,6 +6050,9 @@ unsafe extern "system" fn dxgk_ddi_set_root_page_table(
             .publish_installed(ctx_h, installed)
             .then_some(ch)
     });
+    if ready.is_some() && hwq::tracking() {
+        unsafe { bind_hw_queues(ctx, ctx_h) };
+    }
     if ready.is_none() {
         // 621.01 0x14188903d..65 marks the context on failed dispatch.
         // The void DDI must not leave an older channel eligible for work.
@@ -6215,14 +6271,30 @@ unsafe extern "system" fn dxgk_ddi_create_hw_queue(
     // The runtime handle is an input, never a valid output on failure.
     // 621.01 1419093DF-3F9 writes the constructor result even when null.
     arg.h_hw_queue = core::ptr::null_mut();
+    let tracked = hwq::tracking();
     let handle = {
         let _guard = unsafe { (&*(&raw const (*ctx).state_lock)).lock_raise_to_dpc() };
         let wddm_state = unsafe { &mut *(&raw mut (*ctx).wddm_state) };
-        match wddm_state.create_hw_queue(cw.handle, arg.hw_queue_progress_fence_gpu_va) {
+        let created = if tracked {
+            wddm_state.hwq.create(cw.handle, cw.node_ordinal)
+        } else {
+            wddm_state.create_hw_queue(cw.handle, arg.hw_queue_progress_fence_gpu_va)
+        };
+        match created {
             Ok(h) => h,
             Err(e) => return NtStatus::from_nv_status(e).raw(),
         }
     };
+    if tracked {
+        // What Dxgkrnl passes for a queue, for the comparison with stock.
+        klog::record(
+            b"HwQNew",
+            u64::from(handle) | u64::from(cw.node_ordinal) << 32,
+            u64::from(arg.flags) | u64::from(arg.private_driver_data_size) << 32,
+            arg.hw_queue_progress_fence_gpu_va,
+            arg.hw_queue_progress_fence_cpu_va as u64,
+        );
+    }
     let raw = unsafe {
         ExAllocatePool2(
             POOL_FLAG_NON_PAGED,
@@ -6233,8 +6305,17 @@ unsafe extern "system" fn dxgk_ddi_create_hw_queue(
     if raw.is_null() {
         let _guard = unsafe { (&*(&raw const (*ctx).state_lock)).lock_raise_to_dpc() };
         let wddm_state = unsafe { &mut *(&raw mut (*ctx).wddm_state) };
-        let _ = wddm_state.destroy_hw_queue(handle);
+        let _ = if tracked {
+            wddm_state.hwq.destroy(handle).err()
+        } else {
+            Some(wddm_state.destroy_hw_queue(handle))
+        };
         return NtStatus::INSUFFICIENT_RESOURCES.raw();
+    }
+    if tracked {
+        let ctx = unsafe { &mut *ctx };
+        let _gsp_guard = GspLockGuard::acquire(unsafe { &*(&raw const ctx.gsp_lock) });
+        unsafe { bind_hw_queue(ctx, handle, cw.handle, cw.node_ordinal) };
     }
     unsafe {
         let w = raw.cast::<WddmHwQueueWrapper>();
@@ -6244,6 +6325,7 @@ unsafe extern "system" fn dxgk_ddi_create_hw_queue(
         (*w).owner = h_context as usize;
         (*w).fence_cpu_va = AtomicU64::new(0);
         (*w).fence_gpu_va = AtomicU64::new(0);
+        (*w).tracked = tracked;
         arg.h_hw_queue = raw;
     }
     NtStatus::SUCCESS.raw()
@@ -6256,9 +6338,44 @@ unsafe extern "system" fn dxgk_ddi_destroy_hw_queue(h_hw_queue: Pvoid) -> NtStat
     let w = unsafe { &*h_hw_queue.cast::<WddmHwQueueWrapper>() };
     if !w.adapter.is_null() {
         let ctx = w.adapter;
-        let _guard = unsafe { (&*(&raw const (*ctx).state_lock)).lock_raise_to_dpc() };
-        let wddm_state = unsafe { &mut *(&raw mut (*ctx).wddm_state) };
-        let _ = wddm_state.destroy_hw_queue(w.handle);
+        let mut binding = 0;
+        {
+            let _guard = unsafe { (&*(&raw const (*ctx).state_lock)).lock_raise_to_dpc() };
+            let wddm_state = unsafe { &mut *(&raw mut (*ctx).wddm_state) };
+            if w.tracked {
+                use nv_win_core::scheduler::hw_queue::Destroyed;
+                unsafe { (*ctx).hwq_run.forget(w.handle) };
+                let (code, unfinished) = match wddm_state.hwq.destroy(w.handle) {
+                    Ok(Destroyed::Idle { binding: b }) => {
+                        binding = b;
+                        (0, 0)
+                    }
+                    Ok(Destroyed::Pending {
+                        binding: b,
+                        unfinished,
+                    }) => {
+                        binding = b;
+                        (1, unfinished)
+                    }
+                    Ok(Destroyed::Kept) => (2, 0),
+                    Err(_) => (3, 0),
+                };
+                klog::record(
+                    b"HwQDel",
+                    u64::from(w.handle),
+                    code,
+                    u64::from(unfinished),
+                    wddm_state.hwq.in_use() as u64,
+                );
+            } else {
+                let _ = wddm_state.destroy_hw_queue(w.handle);
+            }
+        }
+        if binding != 0 {
+            // Releasing the channel stops it before its memory is freed;
+            // a release the firmware does not finish quarantines the slot.
+            unsafe { release_queue_channels(&mut *ctx, &[binding]) };
+        }
     }
     unsafe { ExFreePoolWithTag(h_hw_queue, NVWIN_POOL_TAG) };
     NtStatus::SUCCESS.raw()
@@ -6287,6 +6404,9 @@ unsafe extern "system" fn dxgk_ddi_submit_command_to_hw_queue(
         return NtStatus::INVALID_PARAMETER.raw();
     }
     let hwq_h = hwq.handle;
+    if hwq.tracked {
+        return unsafe { submit_to_tracked_queue(ctx, hwq_h, arg) };
+    }
     let family = unsafe { (&raw const (*ctx).adapter.identity).read() }
         .map_or(ArchFamily::Blackwell2, |id| id.arch_family);
     let _guard = unsafe { (&*(&raw const (*ctx).state_lock)).lock_raise_to_dpc() };
@@ -6307,6 +6427,348 @@ unsafe extern "system" fn dxgk_ddi_submit_command_to_hw_queue(
         Ok(_) => NtStatus::SUCCESS.raw(),
         Err(e) => NtStatus::from_nv_status(e).raw(),
     }
+}
+
+/// Gives the queue `handle` of `context` a channel of its own, in the address
+/// space of the context's channel. Without a channel there (no root page table
+/// yet) the queue stays unbound until `DxgkDdiSetRootPageTable`.
+///
+/// # Safety
+/// The caller holds `gsp_lock`, at PASSIVE_LEVEL.
+unsafe fn bind_hw_queue(ctx: &mut WddmAdapterContext, handle: u32, context: u32, node: u32) {
+    if ctx.hw_exec.is_null() || ctx.gsp_session.is_null() {
+        return;
+    }
+    let hw = unsafe { &mut *ctx.hw_exec };
+    let gsp = unsafe { &mut *ctx.gsp_session };
+    let Some(parent) = hw.find_channel(context) else {
+        return;
+    };
+    let (va, pid) = (
+        hw.channels[parent].vaspace_idx,
+        hw.channels[parent].owner_pid,
+    );
+    // Queue creation and `DxgkDdiSetRootPageTable` may both come here; under
+    // `gsp_lock` the second finds the queue bound and leaves it alone.
+    let bound = {
+        let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
+        ctx.wddm_state.hwq.binding(handle).is_some()
+    };
+    if bound {
+        return;
+    }
+    let key = hwq::channel_key(handle);
+    let Some(ch) = (unsafe { hw.ensure_channel_live(gsp, &mut ctx.bar0_map, key, node, va, 0) })
+    else {
+        klog::record(b"HwQBind", u64::from(handle), u64::from(node), 0, 0);
+        // A setup that stopped half way still owns a slot and memory.
+        unsafe { drop_queue_channel(ctx, key) };
+        return;
+    };
+    hw.channels[ch].owner_pid = pid;
+    let status = {
+        let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
+        ctx.wddm_state.hwq.bind(handle, key)
+    };
+    klog::record(
+        b"HwQBind",
+        u64::from(handle),
+        u64::from(node),
+        1,
+        u64::from(status.0),
+    );
+    if status != nv_win_abi::NvStatus::OK {
+        unsafe { drop_queue_channel(ctx, key) };
+    }
+}
+
+/// Releases whatever channel `key` has, bound to a queue or not.
+///
+/// # Safety
+/// As [`bind_hw_queue`].
+unsafe fn drop_queue_channel(ctx: &mut WddmAdapterContext, key: u32) {
+    let retained = {
+        let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
+        retained_directories(&ctx.paging_batches, &ctx.tracking)
+    };
+    let hw = unsafe { &mut *ctx.hw_exec };
+    let gsp = unsafe { ctx.gsp_session.as_mut() };
+    unsafe { hw.destroy_channel(gsp, &mut ctx.bar0_map, retained, key) };
+}
+
+/// Binds every unbound queue of `context`.
+///
+/// # Safety
+/// As [`bind_hw_queue`].
+unsafe fn bind_hw_queues(ctx: &mut WddmAdapterContext, context: u32) {
+    let mut unbound = [(0u32, 0u32); nv_win_core::scheduler::hw_queue::CAPACITY];
+    let mut n = 0;
+    {
+        let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
+        for (handle, owner, node, binding) in ctx.wddm_state.hwq.live() {
+            if owner == context && binding == 0 && n < unbound.len() {
+                unbound[n] = (handle, node);
+                n += 1;
+            }
+        }
+    }
+    for &(handle, node) in &unbound[..n] {
+        unsafe { bind_hw_queue(ctx, handle, context, node) };
+    }
+}
+
+/// Destroys the queues Dxgkrnl left in `context` and releases their channels.
+///
+/// # Safety
+/// As [`release_queue_channels`].
+unsafe fn drop_context_queues(ctx: &mut WddmAdapterContext, context: u32) {
+    use nv_win_core::scheduler::hw_queue::{Destroyed, CAPACITY};
+    let mut keys = [0u32; CAPACITY];
+    let mut n = 0;
+    {
+        let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
+        ctx.wddm_state.hwq.drop_context(context, |queue, result| {
+            ctx.hwq_run.forget(queue);
+            klog::record(b"HwQDrop", u64::from(queue), u64::from(context), 0, 0);
+            if let Destroyed::Idle { binding } | Destroyed::Pending { binding, .. } = result
+                && binding != 0
+                && n < CAPACITY
+            {
+                keys[n] = binding;
+                n += 1;
+            }
+        });
+    }
+    if n != 0 {
+        unsafe { release_queue_channels(ctx, &keys[..n]) };
+    }
+}
+
+/// Releases the channels of destroyed or lost queues.
+///
+/// # Safety
+/// PASSIVE_LEVEL, with neither `gsp_lock` nor `state_lock` held.
+unsafe fn release_queue_channels(ctx: &mut WddmAdapterContext, keys: &[u32]) {
+    if ctx.hw_exec.is_null() {
+        return;
+    }
+    let _gsp_guard = GspLockGuard::acquire(&ctx.gsp_lock);
+    let retained = {
+        let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
+        retained_directories(&ctx.paging_batches, &ctx.tracking)
+    };
+    let hw = unsafe { &mut *ctx.hw_exec };
+    for &key in keys {
+        let gsp = unsafe { ctx.gsp_session.as_mut() };
+        unsafe { hw.destroy_channel(gsp, &mut ctx.bar0_map, retained, key) };
+    }
+    let retired = hw.take_retired_queue();
+    drop(_gsp_guard);
+    drop(retired);
+}
+
+/// The channels of the hardware queues, under `gsp_lock`.
+struct QueueChannels<'a> {
+    hw: &'a mut crate::hw_exec::HwExecManager,
+    bar0: &'a mut MappedBar0,
+    /// The overclock watchdog asked that no more client work be started.
+    stopped: bool,
+}
+
+impl hwq::run::Channels for QueueChannels<'_> {
+    fn completed(&mut self, key: u32) -> Option<u32> {
+        let channel = &self.hw.channels[self.hw.find_channel(key)?];
+        let va = channel.sem_cpu_va.load(Ordering::Acquire);
+        // SAFETY: the semaphore of a ready channel, mapped while `gsp_lock`
+        // is held.
+        (va != 0).then(|| unsafe { core::ptr::read_volatile(va as *const u64) } as u32)
+    }
+
+    fn submit(&mut self, key: u32, entries: &[u64], fence: u32) -> hwq::run::Sent {
+        use hwq::run::Sent;
+        let Some(i) = self.hw.find_channel(key) else {
+            return Sent::Gone;
+        };
+        if self.stopped {
+            return Sent::Busy;
+        }
+        if unsafe { self.hw.legacy_readiness(i, fence, entries) }
+            != crate::hw_exec::Readiness::Ready
+        {
+            return Sent::Busy;
+        }
+        crate::hw_exec::flush_for_submit_gb202(self.bar0);
+        // The result only says whether the work finished at once.
+        unsafe {
+            self.hw
+                .submit_async_ex(self.bar0, i, entries, fence, 0, 0, None)
+        };
+        Sent::Yes
+    }
+}
+
+/// An engine reset of `node`, or with `None` a timeout reset, takes the queues'
+/// channels away: of the node those with work in flight, else all. A queue
+/// that lost its channel refuses further work. Nothing is written to a
+/// progress fence: the lost values are never reported as reached.
+///
+/// # Safety
+/// The caller holds `gsp_lock` and not `state_lock`, at PASSIVE_LEVEL.
+unsafe fn reset_queue_channels(adapter: *mut WddmAdapterContext, node: Option<u32>) {
+    use nv_win_core::scheduler::hw_queue::CAPACITY;
+    // SAFETY: the adapter context of the calling DDI; the fields used here are
+    // the ones `gsp_lock` and `state_lock` guard.
+    let ctx = unsafe { &mut *adapter };
+    if ctx.hw_exec.is_null() {
+        return;
+    }
+    let mut lost = [(0u32, 0u32); CAPACITY];
+    let mut n = 0;
+    let retained = {
+        let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
+        let table = &ctx.wddm_state.hwq;
+        for (handle, _, on, binding) in table.live() {
+            let hit = node.is_none_or(|node| on == node && table.in_flight(handle) != 0);
+            if hit && binding != 0 && n < CAPACITY {
+                lost[n] = (handle, binding);
+                n += 1;
+            }
+        }
+        if n == 0 {
+            return;
+        }
+        retained_directories(&ctx.paging_batches, &ctx.tracking)
+    };
+    let hw = unsafe { &mut *ctx.hw_exec };
+    for &(_, key) in &lost[..n] {
+        // A channel under reset cannot go idle: its release does not wait,
+        // and missing replies are not counted against GSP-RM.
+        if let Some(i) = hw.find_channel(key) {
+            hw.channels[i].hung_logged.store(1, Ordering::Release);
+        }
+        let gsp = unsafe { ctx.gsp_session.as_mut() };
+        // A release the firmware does not finish quarantines the slot, so
+        // its memory stays while the GPU may still write it.
+        unsafe { hw.destroy_channel(gsp, &mut ctx.bar0_map, retained, key) };
+    }
+    {
+        let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
+        for &(handle, key) in &lost[..n] {
+            ctx.hwq_run.forget(handle);
+            let table = &mut ctx.wddm_state.hwq;
+            table.hold(key);
+            table.release_held(key);
+            klog::record(b"HwQLost", u64::from(handle), u64::from(key), 0, 0);
+        }
+    }
+}
+
+/// Retires finished hardware-queue work and submits what waits. True while
+/// something still waits. Never blocks: usable at DISPATCH_LEVEL.
+fn drain_hw_queues(ctx: &mut WddmAdapterContext) -> bool {
+    if ctx.hw_exec.is_null() {
+        return false;
+    }
+    let Some(_gsp_guard) = GspLockGuard::try_acquire(unsafe { &*(&raw const ctx.gsp_lock) }) else {
+        return true;
+    };
+    let _guard = unsafe { (&*(&raw const ctx.state_lock)).lock_raise_to_dpc() };
+    // A context that failed since its work was accepted starts nothing more.
+    for (handle, owner, _, _) in ctx.wddm_state.hwq.live() {
+        if ctx.wddm_state.context_failed(owner) {
+            ctx.hwq_run.drop_waiting(handle);
+        }
+    }
+    let mut channels = QueueChannels {
+        hw: unsafe { &mut *ctx.hw_exec },
+        bar0: &mut ctx.bar0_map,
+        stopped: ctx.oc.blocked(),
+    };
+    ctx.hwq_run.drain(&mut ctx.wddm_state.hwq, &mut channels) != 0
+}
+
+/// `DxgkDdiSubmitCommandToHwQueue` for a queue of `WddmState::hwq`
+/// (`Trial\HwQueues`): the DMA buffer goes on the queue's channel, in the
+/// order of the progress values. Dxgkrnl learns of completion from the
+/// progress fence the buffer writes and the node's interrupt.
+unsafe fn submit_to_tracked_queue(
+    ctx: *mut WddmAdapterContext,
+    handle: u32,
+    arg: &DxgkArgSubmitCommandToHwQueue,
+) -> NtStatusRaw {
+    static LOGGED: AtomicU32 = AtomicU32::new(0);
+    let ctx = unsafe { &mut *ctx };
+    let progress = arg.hw_queue_progress_fence_id;
+    let private = unsafe {
+        core::slice::from_raw_parts(
+            arg.dma_buffer_private_data.cast::<u8>(),
+            arg.dma_buffer_private_data_size as usize,
+        )
+    };
+    // Stock `140e61790`: with the paging or present flag the private data is
+    // the driver's own record, not the user-mode driver's.
+    let admitted = if arg.flags & 3 != 0 {
+        hwq::run::admits_kernel(private)
+    } else {
+        hwq::run::admits(private)
+    } && hwq::run::entries(arg.dma_buffer_virtual_address, arg.dma_buffer_size)
+        .is_some();
+    // Make room first.
+    drain_hw_queues(ctx);
+    let status = {
+        let _guard = unsafe { (&*(&raw const ctx.state_lock)).lock_raise_to_dpc() };
+        let owner = ctx
+            .wddm_state
+            .hwq
+            .live()
+            .find(|q| q.0 == handle)
+            .map_or(0, |q| q.1);
+        let failed = ctx.wddm_state.context_failed(owner);
+        let table = &mut ctx.wddm_state.hwq;
+        let previous = table.submitted(handle);
+        match table.accept(handle, progress) {
+            Ok(key) => {
+                let refusal = if !admitted {
+                    Some(nv_win_abi::NvStatus::NOT_SUPPORTED)
+                } else if failed {
+                    Some(nv_win_abi::NvStatus::INVALID_ARGUMENT)
+                } else if !ctx.hwq_run.push(
+                    handle,
+                    key,
+                    progress,
+                    arg.dma_buffer_virtual_address,
+                    arg.dma_buffer_size,
+                ) {
+                    Some(nv_win_abi::NvStatus::INSUFFICIENT_RESOURCES)
+                } else {
+                    None
+                };
+                if refusal.is_some() {
+                    table.retract(handle, progress, previous);
+                }
+                refusal.unwrap_or(nv_win_abi::NvStatus::OK)
+            }
+            Err(e) => e,
+        }
+    };
+    if LOGGED.fetch_add(1, Ordering::Relaxed) < 16 {
+        let word = |at: usize| {
+            private
+                .get(at..at + 4)
+                .map_or(0, |b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+        };
+        klog::record(
+            b"HwQSub",
+            u64::from(handle) | u64::from(status.0) << 32,
+            progress,
+            u64::from(arg.dma_buffer_size) | u64::from(arg.dma_buffer_private_data_size) << 32,
+            u64::from(word(0xc)) | u64::from(word(0x178)) << 32,
+        );
+    }
+    if status == nv_win_abi::NvStatus::OK && drain_hw_queues(ctx) {
+        ctx.gsp_lock.intr.wake();
+    }
+    NtStatus::from_nv_status(status).raw()
 }
 
 // 14190dce9..dda1. Type 0 enters the paging manager directly, without
@@ -6743,6 +7205,9 @@ unsafe extern "system" fn dxgk_ddi_destroy_context(h_context: Pvoid) -> NtStatus
                 u64::from(ctx.lanes[lane].submitted.load(Ordering::Acquire)),
                 u64::from(ctx.lanes[lane].completed.load(Ordering::Acquire)),
             );
+        }
+        if hwq::tracking() {
+            unsafe { drop_context_queues(ctx, w.handle) };
         }
         if !ctx.hw_exec.is_null() {
             let _gsp_guard = GspLockGuard::acquire(&ctx.gsp_lock);
@@ -9791,6 +10256,9 @@ unsafe fn reset_from_timeout(miniport_device_context: Pvoid) -> NtStatusRaw {
         return NtStatus::UNSUCCESSFUL.raw();
     };
     let _owner = unsafe { GspLockGuard::acquire_passive(&ctx.gsp_lock) };
+    if hwq::tracking() {
+        unsafe { reset_queue_channels(miniport_device_context.cast(), None) };
+    }
     // A channel whose release did not finish (the stop of a really hung
     // engine gets no reply) is quarantined with its fences cleared, so the
     // pending test below cannot see it. Try its release again first; if the
@@ -9853,6 +10321,10 @@ unsafe fn reset_from_timeout(miniport_device_context: Pvoid) -> NtStatusRaw {
         lane.submitted
             .store(records.cursors().issued_fence, Ordering::Release);
         lane.preemption.reset_engine();
+    }
+    if hwq::tracking() {
+        let lost = ctx.wddm_state.hwq.adapter_reset();
+        klog::record(b"HwQRst", u64::from(u32::MAX), lost as u64, 0, 0);
     }
     NtStatus::from_nv_status(ctx.wddm_state.reset_from_timeout()).raw()
 }
@@ -10083,7 +10555,7 @@ unsafe extern "system" fn dxgk_ddi_notify_surprise_removal(
 }
 
 unsafe extern "system" fn dxgk_ddi_get_node_metadata(
-    _adapter: Pvoid,
+    adapter: Pvoid,
     node_ordinal_and_adapter_index: u32,
     node_metadata: Pvoid,
 ) -> NtStatusRaw {
@@ -10093,7 +10565,12 @@ unsafe extern "system" fn dxgk_ddi_get_node_metadata(
     // Exact x64 WDK `sizeof(DXGK_NODEMETADATA) == 0x4a`.
     let out = unsafe { core::slice::from_raw_parts_mut(node_metadata.cast::<u8>(), 0x4a) };
     let node_ordinal = node_ordinal_and_adapter_index & 0xffff;
-    let st = match fill_node_metadata(node_ordinal, out) {
+    let hw_queues = !adapter.is_null() && {
+        // SAFETY: the adapter context Dxgkrnl was given; the state is atomics.
+        let state = unsafe { &(*adapter.cast::<WddmAdapterContext>()).gsp_lock.intr };
+        hwq::reported(hwq::advertised(node_ordinal), state, node_ordinal)
+    };
+    let st = match fill_node_metadata(node_ordinal, hw_queues, out) {
         Ok(()) => NtStatus::SUCCESS.raw(),
         Err(nv_err) => NtStatus::from_nv_status(nv_err).raw(),
     };
@@ -10177,6 +10654,14 @@ unsafe extern "system" fn dxgk_ddi_destroy_hw_context(h_hw_context: Pvoid) -> Nt
     let cw = unsafe { &*h_hw_context.cast::<WddmContextWrapper>() };
     if !cw.adapter.is_null() {
         let ctx = unsafe { &mut *cw.adapter };
+        if hwq::tracking() {
+            // The queues' channels, then the one `DxgkDdiSetRootPageTable`
+            // made for the context itself.
+            unsafe {
+                drop_context_queues(ctx, cw.handle);
+                release_queue_channels(ctx, &[cw.handle]);
+            }
+        }
         let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
         let _ = ctx.wddm_state.destroy_context(cw.handle);
     }

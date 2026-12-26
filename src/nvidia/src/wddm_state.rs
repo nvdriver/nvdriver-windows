@@ -2039,6 +2039,8 @@ pub struct WddmState {
     contexts: [WddmContextEntry; MAX_WDDM_CONTEXTS],
     processes: [VaSpace; MAX_WDDM_PROCESSES],
     hw_queues: [WddmHwQueueEntry; MAX_WDDM_HW_QUEUES],
+    /// Queues of `Trial\HwQueues` (issue #153). Empty unless that is set.
+    pub hwq: crate::scheduler::hw_queue::Table,
     /// Bytes programmed into the CPU host aperture, adapter `+D018h`.
     host_aperture_bytes: u64,
     pending_fences: [PendingFenceInterrupt; MAX_PENDING_FENCES],
@@ -2076,6 +2078,7 @@ impl WddmState {
             contexts: [WddmContextEntry::empty(); MAX_WDDM_CONTEXTS],
             processes: [VaSpace::empty(); MAX_WDDM_PROCESSES],
             hw_queues: [WddmHwQueueEntry::empty(); MAX_WDDM_HW_QUEUES],
+            hwq: crate::scheduler::hw_queue::Table::new(),
             host_aperture_bytes: 0,
             pending_fences: [PendingFenceInterrupt::empty(); MAX_PENDING_FENCES],
         }
