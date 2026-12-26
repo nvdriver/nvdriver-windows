@@ -57,6 +57,8 @@ mod pde0_split_tests;
 #[cfg(test)]
 mod r620_faults_tests;
 #[cfg(test)]
+mod r620_irq_tests;
+#[cfg(test)]
 mod r620_nonreplay_tests;
 #[cfg(test)]
 mod r620_poll_tests;

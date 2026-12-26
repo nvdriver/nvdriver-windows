@@ -963,3 +963,68 @@ fn freed_channel_line_names_the_process_its_allocation_captured() {
     let long = process(1, b"0123456789abcdef");
     assert_eq!(long.owner().unwrap().name, b"0123456789abcdef");
 }
+
+#[test]
+fn vf_rc_does_not_pair_with_or_suppress_pf_error_log() {
+    // 1. PF empty error log queued for (Xid 31, ChID 8), then a VF RC (gfid=1) arrives with the
+    //    same (Xid 31, ChID 8): the VF RC must NOT overwrite the PF log or clear its `has_channel`.
+    let mut q = XidQueue::new();
+    let empty_pf_log = OsErrorLog {
+        xid: 31,
+        chid: 8,
+        runlist: 0,
+        prev_xid: 13,
+        text: b"",
+    };
+    assert_eq!(q.push_os_error_log(&empty_pf_log), LogPush::Queued);
+    let vf_rc = RcTriggered {
+        xid: 31,
+        chid: 8,
+        gfid: 1,
+        engine: 2,
+        fault_va: 0xdead_beef_0000,
+    };
+    assert!(q.push_rc_triggered(&vf_rc));
+    // Both entries are queued separately: PF empty log at index 0, VF RC at index 1.
+    assert_eq!(q.count, 2);
+    let pf_rc = RcTriggered {
+        xid: 31,
+        chid: 8,
+        gfid: 0,
+        engine: 1,
+        fault_va: 0x1234_5000,
+    };
+    // The real PF RC still pairs into the PF empty log (queue stays count 2, keeps prev_xid=13).
+    assert!(q.push_rc_triggered(&pf_rc));
+    assert_eq!(q.count, 2);
+    let pf_line = front_line(&mut q, Some(process(100, b"pf-proc")));
+    assert!(
+        pf_line.starts_with(
+            b"NVRM: Xid (PCI:0000:01:00): 31, pid=100, name=pf-proc, channel 0x00000008"
+        ),
+        "got: {:?}",
+        core::str::from_utf8(&pf_line)
+    );
+    let vf_line = front_line(&mut q, Some(process(100, b"pf-proc")));
+    assert!(
+        !vf_line.windows(b"pid=".len()).any(|w| w == b"pid="),
+        "VF line must not carry PF channel owner: {:?}",
+        core::str::from_utf8(&vf_line)
+    );
+
+    // 2. PF texted error log must NOT be suppressed by an intervening VF RC, and the subsequent
+    //    PF RC still suppresses cleanly.
+    let mut q2 = XidQueue::new();
+    let texted_pf_log = OsErrorLog {
+        xid: 31,
+        chid: 8,
+        runlist: 0,
+        prev_xid: 0,
+        text: b"MMU Fault",
+    };
+    assert_eq!(q2.push_os_error_log(&texted_pf_log), LogPush::Queued);
+    assert!(q2.push_rc_triggered(&vf_rc));
+    assert_eq!(q2.count, 2);
+    assert!(!q2.push_rc_triggered(&pf_rc));
+    assert_eq!(q2.count, 2);
+}

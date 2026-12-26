@@ -413,12 +413,22 @@ impl XidQueue {
     /// or last held the ChID, the RC is that error's and adds no line: the empty log's line is the one stock prints
     /// for the error. It holds back one RC; the next RC still prints.
     pub fn push_rc_triggered(&mut self, rc: &RcTriggered) -> bool {
-        let texted = self.texted && self.texted_xid == rc.xid && self.texted_chid == rc.chid;
-        self.texted = false;
-        if texted || rc.xid == XID_FAST_PATH || self.log_printed.take(rc.xid, rc.chid) {
+        if rc.xid == XID_FAST_PATH {
+            self.texted = false;
             return false;
         }
-        let empty_log = self.queued(rc.xid, rc.chid, |r| !r.from_rc && r.text_len == 0);
+        let empty_log = if rc.gfid == 0 {
+            let texted = self.texted && self.texted_xid == rc.xid && self.texted_chid == rc.chid;
+            self.texted = false;
+            if texted || self.log_printed.take(rc.xid, rc.chid) {
+                return false;
+            }
+            self.queued(rc.xid, rc.chid, |r| !r.from_rc && r.text_len == 0)
+        } else {
+            // VF RC records (`gfid != 0`) carry no PF channel identity and must never pair with
+            // or suppress a PF error log that happens to share the same `(xid, chid)`.
+            None
+        };
         let Some(i) = empty_log.or_else(|| self.alloc()) else {
             return false;
         };

@@ -156,8 +156,77 @@ impl MergedDwordTable {
             }
             i += 1;
         }
-        let _ = self.upsert(name, value, false, PREC_ENFORCED);
+        while !self.upsert(name, value, false, PREC_ENFORCED) {
+            if !self.evict_lowest_user() {
+                break;
+            }
+        }
         None
+    }
+
+    /// Evicts the last user-supplied entry (`from_user != 0`) with the lowest precedence
+    /// (`PREC_GLOBAL` before `PREC_PER_DEVICE`, never evicting driver built-ins), compacting
+    /// `entries` and `names` in place and incrementing `skipped`.
+    fn evict_lowest_user(&mut self) -> bool {
+        let mut victim: Option<(usize, u8)> = None;
+        let mut i = 0usize;
+        while i < self.len {
+            let slot = self.entries[i];
+            if slot.from_user != 0 && slot.precedence < PREC_ENFORCED {
+                match victim {
+                    None => victim = Some((i, slot.precedence)),
+                    Some((_, best_prec)) if slot.precedence <= best_prec => {
+                        victim = Some((i, slot.precedence));
+                    }
+                    _ => {}
+                }
+            }
+            i += 1;
+        }
+        let Some((idx, _)) = victim else {
+            return false;
+        };
+        let removed = self.entries[idx];
+        self.skipped += 1;
+        let rem_off = removed.off as usize;
+        let rem_len = removed.len as usize;
+        let rem_end = rem_off + rem_len;
+        if rem_end < self.name_used {
+            let mut pos = rem_off;
+            let shift_len = self.name_used - rem_end;
+            let mut k = 0usize;
+            while k < shift_len {
+                self.names[pos + k] = self.names[rem_end + k];
+                k += 1;
+            }
+            pos += shift_len;
+            while pos < self.name_used {
+                self.names[pos] = 0;
+                pos += 1;
+            }
+        } else {
+            let mut pos = rem_off;
+            while pos < self.name_used {
+                self.names[pos] = 0;
+                pos += 1;
+            }
+        }
+        self.name_used -= rem_len;
+        let mut j = idx;
+        while j + 1 < self.len {
+            self.entries[j] = self.entries[j + 1];
+            j += 1;
+        }
+        self.entries[self.len - 1] = MergedSlot::ZERO;
+        self.len -= 1;
+        let mut m = 0usize;
+        while m < self.len {
+            if (self.entries[m].off as usize) > rem_off {
+                self.entries[m].off -= removed.len;
+            }
+            m += 1;
+        }
+        true
     }
 
     /// Applies global `NVreg_RegistryDwords` and BDF-matched `NVreg_RegistryDwordsPerDevice`
@@ -683,5 +752,47 @@ mod tests {
         assert_eq!(table.skipped(), 0);
         assert_eq!(table.user_entries(), 0);
         assert_eq!(table.packed_size(), 8);
+    }
+
+    #[test]
+    fn enforce_builtin_evicts_user_entries_when_table_or_arena_is_full() {
+        // 1. Table full (MAX_MERGED_ENTRIES): built-in + per-device + global user options.
+        let mut t = MergedDwordTable::new();
+        assert!(t.push_builtin(b"RMSecBusResetEnable\0", 1));
+        let mut global = std::vec::Vec::new();
+        for i in 0..MAX_MERGED_ENTRIES {
+            global.extend_from_slice(std::format!("UserKey{i:02}={i};").as_bytes());
+        }
+        t.apply_user_options(&global, b"pci=1a:0;PerDevKey=7", DEV);
+        assert_eq!(t.len(), MAX_MERGED_ENTRIES);
+
+        assert_eq!(t.enforce_builtin(b"RMEnableEcc\0", 0), None);
+        assert_eq!(t.len(), MAX_MERGED_ENTRIES);
+        // Enforced key, built-in key, and higher-priority per-device key all survive.
+        let entries: std::vec::Vec<(&[u8], u32)> =
+            (0..t.len()).map(|i| (t.name_nul(i), t.value(i))).collect();
+        assert!(entries.contains(&(b"RMEnableEcc\0".as_slice(), 0)));
+        assert!(entries.contains(&(b"RMSecBusResetEnable\0".as_slice(), 1)));
+        assert!(entries.contains(&(b"PerDevKey\0".as_slice(), 7)));
+
+        // 2. Name arena full (MERGED_NAME_ARENA_BYTES) with long user keys.
+        let mut t2 = MergedDwordTable::new();
+        assert!(t2.push_builtin(b"RMSecBusResetEnable\0", 1));
+        let mut long_global = std::vec::Vec::new();
+        for i in 0..32 {
+            let mut key = std::format!("LongUserKey{i:02}_");
+            while key.len() < 120 {
+                key.push('x');
+            }
+            long_global.extend_from_slice(std::format!("{key}={i};").as_bytes());
+        }
+        t2.apply_user_options(&long_global, b"", DEV);
+        assert!(t2.len() < MAX_MERGED_ENTRIES);
+        assert_eq!(t2.enforce_builtin(b"RMEnableEcc\0", 0), None);
+        let entries2: std::vec::Vec<(&[u8], u32)> = (0..t2.len())
+            .map(|i| (t2.name_nul(i), t2.value(i)))
+            .collect();
+        assert!(entries2.contains(&(b"RMEnableEcc\0".as_slice(), 0)));
+        assert!(entries2.contains(&(b"RMSecBusResetEnable\0".as_slice(), 1)));
     }
 }
