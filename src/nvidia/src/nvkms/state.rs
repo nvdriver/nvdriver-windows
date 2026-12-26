@@ -1259,6 +1259,7 @@ impl SwapGroupRegistry {
         }
         for a in &self.acquires {
             if a.in_use
+                && a.pending_token == 0
                 && a.acquirer_file_id == file_id
                 && a.acquirer_device_handle == device_handle
                 && a.acquirer_handle == handle
@@ -1507,6 +1508,7 @@ impl SwapGroupRegistry {
         handle: u32,
         pending_token: u64,
     ) {
+        let mut removed_gid = None;
         for ac in &mut self.acquires {
             if ac.in_use
                 && ac.pending_token == pending_token
@@ -1514,9 +1516,22 @@ impl SwapGroupRegistry {
                 && ac.acquirer_device_handle == device_handle
                 && ac.acquirer_handle == handle
             {
+                removed_gid = Some(ac.group_id);
                 ac.in_use = false;
                 ac.pending_token = 0;
                 break;
+            }
+        }
+        if let Some(gid) = removed_gid {
+            for m in &mut self.members {
+                if m.in_use
+                    && m.group_id == gid
+                    && m.file_id == acquirer_file_id
+                    && m.device_handle == device_handle
+                    && m.handle == handle
+                {
+                    m.in_use = false;
+                }
             }
         }
         for gr in &mut self.grants {
@@ -3641,5 +3656,25 @@ mod tests {
         let (_, tok_fl) = p.acquire(4, 40, 0, 822, &mut out).unwrap();
         assert!(p.commit_acquire(822, tok_fl));
         assert!(!p.has_head_layer_permission(4, 0, 0, 0, 0x02, 0));
+    }
+
+    #[test]
+    fn swap_group_pending_acquire_rejected_until_commit_and_rollback_leaves_no_members() {
+        let mut sg = SwapGroupRegistry::new();
+        let owner_h = sg.alloc(1, 10, 0, &[1, 0, 0, 0, 0, 0, 0, 0], 1, 4).unwrap();
+        sg.grant(1, 10, owner_h, 777).unwrap();
+
+        // Repeatedly acquire -> attempt join before commit -> rollback must reject join
+        // and never fill the 64-entry member table.
+        for i in 0..(MAX_SWAP_GROUP_MEMBERS as u32 + 5) {
+            let (acq_h, tok) = sg.acquire(2, 20, 0, 777).unwrap();
+            assert_eq!(sg.join_is_new(2, 20, acq_h, 100 + i), Err(EINVAL));
+            sg.rollback_acquire(777, 2, 20, acq_h, tok);
+        }
+
+        // Once committed, joining succeeds normally and all member slots remain available.
+        let (acq_h, tok) = sg.acquire(2, 20, 0, 777).unwrap();
+        sg.commit_acquire(777, tok);
+        assert_eq!(sg.join_is_new(2, 20, acq_h, 42), Ok(true));
     }
 }

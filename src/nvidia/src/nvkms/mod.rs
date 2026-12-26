@@ -502,11 +502,15 @@ impl SurfaceRegistry {
         let s = &mut self.surfaces[idx];
         if s.in_use && s.orphaned && s.acquire_count == 0 && s.grant_count == 0 {
             let tok = s.backing_token;
-            *s = SurfaceEntry::default();
-            if tok != 0 && self.reaped_len < MAX_SURFACES {
+            if tok != 0 {
+                if self.reaped_len >= MAX_SURFACES {
+                    // Retain the orphaned entry until pop_reaped_backing frees queue space.
+                    return;
+                }
                 self.reaped_tokens[self.reaped_len] = tok;
                 self.reaped_len += 1;
             }
+            *s = SurfaceEntry::default();
         }
     }
 
@@ -520,6 +524,18 @@ impl SurfaceRegistry {
         self.reaped_len -= 1;
         let tok = self.reaped_tokens[self.reaped_len];
         self.reaped_tokens[self.reaped_len] = 0;
+        // If any orphaned backed surface was held waiting for queue space, reap it now.
+        let mut i = 0;
+        while i < MAX_SURFACES && self.reaped_len < MAX_SURFACES {
+            if self.surfaces[i].in_use
+                && self.surfaces[i].orphaned
+                && self.surfaces[i].acquire_count == 0
+                && self.surfaces[i].grant_count == 0
+            {
+                self.reap_if_unused(i);
+            }
+            i += 1;
+        }
         tok
     }
 
@@ -598,13 +614,22 @@ impl SurfaceRegistry {
             return Err(EINVAL);
         }
         let mut free_idx = None;
+        let mut backed_in_use = 0usize;
         let mut i = 0;
         while i < MAX_SURFACES {
             if !self.surfaces[i].in_use {
-                free_idx = Some(i);
-                break;
+                if free_idx.is_none() {
+                    free_idx = Some(i);
+                }
+            } else if self.surfaces[i].backing_token != 0 {
+                backed_in_use += 1;
             }
             i += 1;
+        }
+        // Guarantee every accepted backed surface has a reserved reaped_tokens slot
+        // so unregistering/reaping can never lose a backing token.
+        if backing_token != 0 && backed_in_use + self.reaped_len >= MAX_SURFACES {
+            return Err(ENOSPC);
         }
         let idx = match free_idx {
             Some(v) => v,
@@ -2649,5 +2674,44 @@ mod tests {
         assert_eq!(validate_vrr_semaphore_request(0x1000, 12, 1), Ok(()));
         assert_eq!(validate_vrr_semaphore_request(0x1000, 12, 0), Err(EINVAL));
         assert_eq!(validate_vrr_semaphore_request(0x1000, 16, 1), Err(EINVAL));
+    }
+
+    #[test]
+    fn surface_registry_never_drops_backing_tokens_when_reaped_queue_fills() {
+        let mut reg = SurfaceRegistry::new();
+        // Register and unregister MAX_SURFACES (64) backed surfaces without draining pop_reaped_backing.
+        for i in 1..=(MAX_SURFACES as u64) {
+            let h = reg
+                .register_with_backing(1, 10, 0, true, 3, 0, 256, 4096, 16, 1, 1, 0, 0x1000 + i)
+                .unwrap();
+            reg.unregister(1, 10, h, false).unwrap();
+        }
+        // A 65th backed surface must fail with ENOSPC instead of accepting and later dropping its token.
+        assert_eq!(
+            reg.register_with_backing(1, 10, 0, true, 3, 0, 256, 4096, 16, 1, 1, 0, 0x9999),
+            Err(ENOSPC)
+        );
+        // Draining one token immediately frees one slot and all 64 + 1 tokens are accounted for.
+        let popped = reg.pop_reaped_backing();
+        assert!(popped > 0x1000 && popped <= 0x1000 + MAX_SURFACES as u64);
+        let h65 = reg
+            .register_with_backing(1, 10, 0, true, 3, 0, 256, 4096, 16, 1, 1, 0, 0x9999)
+            .unwrap();
+        reg.unregister(1, 10, h65, false).unwrap();
+
+        let mut total_drained = 1usize;
+        let mut saw_65 = false;
+        loop {
+            let tok = reg.pop_reaped_backing();
+            if tok == 0 {
+                break;
+            }
+            if tok == 0x9999 {
+                saw_65 = true;
+            }
+            total_drained += 1;
+        }
+        assert_eq!(total_drained, MAX_SURFACES + 1);
+        assert!(saw_65);
     }
 }
