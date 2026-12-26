@@ -425,7 +425,7 @@ pub struct ClkDomainTracker {
     pub applied_khz: i32,
     pub uncertain: bool,
     overflow: bool,
-    external_uncertain: bool,
+    external_raised_uncertain: bool,
     attempt_len: u8,
     attempts_khz: [i32; 4],
     suppressed_valid: bool,
@@ -440,9 +440,9 @@ impl ClkDomainTracker {
     }
 
     /// True when the domain is confirmed raised (`> 0`) or has an uncertain state that may have
-    /// raised the clock (`> 0` candidate, external ambiguity, or candidate overflow). Confirmed
-    /// negative underclocks whose uncertain attempts are all `<= 0` return `false` so thermal
-    /// back-off never raises an underclock.
+    /// raised the clock (`> 0` host candidate, positive/unknown external ambiguity, or candidate
+    /// overflow). Confirmed negative underclocks whose uncertain host and external attempts are
+    /// all `<= 0` return `false` so thermal back-off never raises an underclock.
     #[inline]
     pub const fn may_be_raised(&self) -> bool {
         if self.applied_mhz > 0 || self.applied_khz > 0 {
@@ -451,7 +451,7 @@ impl ClkDomainTracker {
         if !self.uncertain {
             return false;
         }
-        if self.overflow || self.external_uncertain || self.attempt_len == 0 {
+        if self.overflow || self.external_raised_uncertain {
             return true;
         }
         let len = self.attempt_len as usize;
@@ -497,7 +497,7 @@ impl ClkDomainTracker {
         self.applied_khz = khz;
         self.uncertain = false;
         self.overflow = false;
-        self.external_uncertain = false;
+        self.external_raised_uncertain = false;
         self.attempt_len = 0;
         self.suppressed_valid = false;
     }
@@ -531,18 +531,29 @@ impl ClkDomainTracker {
     pub fn clear_uncertain(&mut self) {
         self.uncertain = false;
         self.overflow = false;
-        self.external_uncertain = false;
+        self.external_raised_uncertain = false;
         self.attempt_len = 0;
     }
 
-    /// Handles an ambiguous external write targeting this domain: preserves host ownership and
-    /// candidate values so a subsequent clear-to-zero still resets the old offset if GSP-RM
-    /// never executed the external request.
+    /// Handles an ambiguous external write with unknown delta targeting this domain: preserves
+    /// host ownership and conservatively marks the domain as possibly raised.
     #[inline]
     pub fn mark_external_ambiguous(&mut self) {
         if self.is_owned() {
             self.uncertain = true;
-            self.external_uncertain = true;
+            self.external_raised_uncertain = true;
+        }
+    }
+
+    /// Handles an ambiguous external write whose requested `delta_khz` is known: preserves host
+    /// ownership, and marks the domain as possibly raised only when `delta_khz > 0`.
+    #[inline]
+    pub fn mark_external_ambiguous_delta(&mut self, delta_khz: i32) {
+        if self.is_owned() {
+            self.uncertain = true;
+            if delta_khz > 0 {
+                self.external_raised_uncertain = true;
+            }
         }
     }
 
@@ -553,7 +564,7 @@ impl ClkDomainTracker {
         self.applied_khz = 0;
         self.uncertain = false;
         self.overflow = false;
-        self.external_uncertain = false;
+        self.external_raised_uncertain = false;
         self.attempt_len = 0;
     }
 
@@ -898,14 +909,26 @@ mod tests {
         assert!(!t.may_be_raised());
         t.record_confirmed(-200, -100_000);
         assert!(!t.may_be_raised());
-        // Ambiguous move between two negative offsets cannot have raised the clock.
+        // Ambiguous retry of the same negative offset or move to another negative offset
+        // cannot have raised the clock.
+        t.record_ambiguous(-100_000);
+        assert!(!t.may_be_raised());
         t.record_ambiguous(-150_000);
         assert!(t.uncertain);
         assert!(!t.may_be_raised());
-        // An ambiguous positive raise MUST trigger restore.
+        // A negative external ambiguous write still leaves only underclocked states.
+        t.mark_external_ambiguous_delta(-200_000);
+        assert!(t.uncertain);
+        assert!(!t.may_be_raised());
+        // A positive external ambiguous write MUST trigger restore even with prior negative attempts.
+        t.mark_external_ambiguous_delta(50_000);
+        assert!(t.may_be_raised());
+        t.clear_uncertain();
+        assert!(!t.may_be_raised());
+        // An ambiguous positive host raise MUST trigger restore.
         t.record_ambiguous(50_000);
         assert!(t.may_be_raised());
-        // External ambiguity after a negative candidate MUST still trigger restore.
+        // Unknown-delta external ambiguity after a negative candidate conservatively triggers restore.
         let mut ext = ClkDomainTracker::default();
         ext.record_confirmed(-200, -100_000);
         ext.record_ambiguous(-150_000);

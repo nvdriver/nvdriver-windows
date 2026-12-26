@@ -3618,7 +3618,7 @@ impl GspRuntimeSession {
                         match self.clk_gpc_tracker.classify_external_delta(khz, 0) {
                             ExternalDeltaMatch::Changed => self.clk_gpc_tracker.yield_ownership(),
                             ExternalDeltaMatch::Inconclusive => {
-                                self.clk_gpc_tracker.mark_external_ambiguous();
+                                self.clk_gpc_tracker.mark_external_ambiguous_delta(khz);
                             }
                             ExternalDeltaMatch::Unchanged => {}
                         }
@@ -3627,7 +3627,7 @@ impl GspRuntimeSession {
                         match self.clk_mem_tracker.classify_external_delta(khz, 0) {
                             ExternalDeltaMatch::Changed => self.clk_mem_tracker.yield_ownership(),
                             ExternalDeltaMatch::Inconclusive => {
-                                self.clk_mem_tracker.mark_external_ambiguous();
+                                self.clk_mem_tracker.mark_external_ambiguous_delta(khz);
                             }
                             ExternalDeltaMatch::Unchanged => {}
                         }
@@ -3635,11 +3635,11 @@ impl GspRuntimeSession {
                 }
                 Ok(_) => {}
                 Err(_) if published => {
-                    if gpc_delta.is_some() {
-                        self.clk_gpc_tracker.mark_external_ambiguous();
+                    if let Some(khz) = gpc_delta {
+                        self.clk_gpc_tracker.mark_external_ambiguous_delta(khz);
                     }
-                    if mem_delta.is_some() {
-                        self.clk_mem_tracker.mark_external_ambiguous();
+                    if let Some(khz) = mem_delta {
+                        self.clk_mem_tracker.mark_external_ambiguous_delta(khz);
                     }
                 }
                 Err(_) => {}
