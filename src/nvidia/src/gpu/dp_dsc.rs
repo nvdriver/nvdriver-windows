@@ -1190,17 +1190,21 @@ const fn peak_throughput_mps(idx: u32) -> u32 {
     }
 }
 
-const fn align_down_bpp(bpp_x16: u32, step_x16: u32) -> u32 {
-    let s = match step_x16 {
+const fn normalize_bpp_step(step_x16: u32) -> u32 {
+    match step_x16 {
         1 | 2 | 4 | 8 | 16 => step_x16,
         _ => 16,
-    };
+    }
+}
+
+const fn align_down_bpp(bpp_x16: u32, step_x16: u32) -> u32 {
+    let s = normalize_bpp_step(step_x16);
     bpp_x16 & !(s - 1)
 }
 
 fn min_slice_count_for_mode(
     pic_width: u32,
-    pclk_mhz: u32,
+    pclk_hz: u64,
     max_slice_width: u32,
     throughput_mps: u32,
     max_slice_count: u32,
@@ -1213,7 +1217,9 @@ fn min_slice_count_for_mode(
         return Err(DscError::InvalidPeakThroughput);
     }
     let by_w = pic_width.div_ceil(max_slice_width);
-    let by_tp = pclk_mhz.div_ceil(throughput_mps);
+    let tp_hz = u64::from(throughput_mps) * 1_000_000;
+    let by_tp =
+        u32::try_from(div_ceil_u64(pclk_hz, tp_hz)).map_err(|_| DscError::InvalidPeakThroughput)?;
     let mut min_sc = if by_w >= by_tp { by_w } else { by_tp };
     if max_slice_count < min_sc {
         return Err(DscError::NoCommonSliceCount);
@@ -1645,8 +1651,9 @@ fn generate_pps_single(
     {
         return Err(DscError::InvalidParameter);
     }
-    let pclk_mhz =
-        u32::try_from(mode.pclk_hz / 1_000_000).map_err(|_| DscError::InvalidParameter)?;
+    if u32::try_from(mode.pclk_hz / 1_000_000).is_err() {
+        return Err(DscError::InvalidParameter);
+    }
     if mode.bpc != 8 && mode.bpc != 10 && mode.bpc != 12 {
         return Err(DscError::UnsupportedBpc);
     }
@@ -1779,10 +1786,17 @@ fn generate_pps_single(
     if bpp_x16 > upper_bpp {
         bpp_x16 = upper_bpp;
     }
-    bpp_x16 = align_down_bpp(bpp_x16, sink.bpp_precision_step_x16);
+    let gpu_step = normalize_bpp_step(gpu.bpp_precision_step_x16);
+    let sink_step = normalize_bpp_step(sink.bpp_precision_step_x16);
+    let bpp_step_x16 = if gpu_step > sink_step {
+        gpu_step
+    } else {
+        sink_step
+    };
+    bpp_x16 = align_down_bpp(bpp_x16, bpp_step_x16);
 
     if mode.override_bpp_x16 != 0 {
-        let req = align_down_bpp(mode.override_bpp_x16, sink.bpp_precision_step_x16);
+        let req = align_down_bpp(mode.override_bpp_x16, bpp_step_x16);
         if req > bpp_x16 {
             return Err(DscError::InvalidBpp);
         }
@@ -1802,7 +1816,7 @@ fn generate_pps_single(
             bpp_x16 = 128;
         }
         if sink.max_bpp_x16 != 0 && bpp_x16 > sink.max_bpp_x16 {
-            bpp_x16 = align_down_bpp(sink.max_bpp_x16, sink.bpp_precision_step_x16);
+            bpp_x16 = align_down_bpp(sink.max_bpp_x16, bpp_step_x16);
         }
     }
 
@@ -1827,7 +1841,7 @@ fn generate_pps_single(
     let slice_num = if forced_slice_count == 0 {
         min_slice_count_for_mode(
             mode.active_width,
-            pclk_mhz,
+            mode.pclk_hz,
             max_slice_width,
             tp_mps,
             max_slice_num,
@@ -1844,7 +1858,10 @@ fn generate_pps_single(
     if slice_width > max_slice_width || slice_width < 32 {
         return Err(DscError::InvalidSliceWidth);
     }
-    if (pclk_mhz / slice_num) > tp_mps {
+    let max_pclk_hz = u64::from(tp_mps)
+        .saturating_mul(u64::from(slice_num))
+        .saturating_mul(1_000_000);
+    if mode.pclk_hz > max_pclk_hz {
         return Err(DscError::InvalidPeakThroughput);
     }
 
@@ -1993,11 +2010,12 @@ pub fn generate_pps_with_slice_mask(
     if !matches!(rate_10m, 162 | 270 | 540 | 810) || !matches!(lanes, 1 | 2 | 4) {
         return Err(DscError::InvalidParameter);
     }
-    let pclk_mhz =
-        u32::try_from(mode.pclk_hz / 1_000_000).map_err(|_| DscError::InvalidParameter)?;
+    if u32::try_from(mode.pclk_hz / 1_000_000).is_err() {
+        return Err(DscError::InvalidParameter);
+    }
     let min_sc = min_slice_count_for_mode(
         mode.active_width,
-        pclk_mhz,
+        mode.pclk_hz,
         max_slice_width,
         tp_mps,
         max_slice_count,
@@ -3305,5 +3323,105 @@ mod tests {
             ),
             Err(DscError::InvalidParameter)
         );
+    }
+
+    #[test]
+    fn gpu_coarser_bpp_precision_step_governs_auto_override_and_sink_limit() {
+        // Sink supports 1/16 BPP steps (step=1), while GPU requires whole-BPP steps (step=16).
+        let mut gpu = rtx4090_gpu_caps();
+        gpu.bpp_precision_step_x16 = 16;
+        let (mut dpcd, fec) = aw3225qf_sink_dpcd(6);
+        let sink = DpSinkDscCaps::parse_dpcd(&dpcd, fec)
+            .unwrap()
+            .with_link_caps(0x1e, 0x84)
+            .unwrap();
+        assert_eq!(sink.bpp_precision_step_x16, 1);
+
+        // 4K240 mode where raw link-budget BPP is ~170/16 (10.625 BPP): must align down to 160 (10.0 BPP).
+        let mode_4k240 = DscModeConfig {
+            active_width: 3840,
+            active_height: 2160,
+            htotal: 4000,
+            pclk_hz: 2_332_800_000,
+            bpc: 10,
+            convert_rgb: true,
+            dual_mode: false,
+            override_bpp_x16: 0,
+            forced_slice_count: 0,
+        };
+        let mut plan = DpDscPlan::default();
+        plan_dp14_dsc(&gpu, &sink, 0xc77d, &mode_4k240, &mut plan).unwrap();
+        assert_eq!(plan.bpp_x16 % 16, 0);
+        assert_eq!(plan.bpp_x16, 160);
+
+        // Unaligned override (155/16) must also align down to GPU's coarser whole-BPP step (144/16).
+        let mut mode_override = mode_4k240;
+        mode_override.override_bpp_x16 = 155;
+        plan_dp14_dsc(&gpu, &sink, 0xc77d, &mode_override, &mut plan).unwrap();
+        assert_eq!(plan.bpp_x16, 144);
+
+        // Sink max_bpp_x16 = 193 (12 + 1/16 BPP) with GPU whole-BPP step must round down to 192.
+        dpcd[0x7] = 193;
+        dpcd[0x8] = 0;
+        let sink_capped = DpSinkDscCaps::parse_dpcd(&dpcd, fec)
+            .unwrap()
+            .with_link_caps(0x1e, 0x84)
+            .unwrap();
+        assert_eq!(sink_capped.bpp_precision_step_x16, 1);
+        let mode_1ghz = DscModeConfig {
+            active_width: 3840,
+            active_height: 2160,
+            htotal: 4000,
+            pclk_hz: 1_000_000_000,
+            bpc: 8,
+            convert_rgb: true,
+            dual_mode: false,
+            override_bpp_x16: 0,
+            forced_slice_count: 0,
+        };
+        plan_dp14_dsc(&gpu, &sink_capped, 0xc77d, &mode_1ghz, &mut plan).unwrap();
+        assert_eq!(plan.bpp_x16, 192);
+    }
+
+    #[test]
+    fn exact_hz_throughput_check_rejects_fractional_mhz_excess_and_bumps_auto_slices() {
+        let gpu = rtx4090_gpu_caps();
+        // peak_throughput_mode0 = 6 -> 600 Mps per slice.
+        let (dpcd, fec) = aw3225qf_sink_dpcd(6);
+        let sink = DpSinkDscCaps::parse_dpcd(&dpcd, fec)
+            .unwrap()
+            .with_link_caps(0x1e, 0x84)
+            .unwrap();
+        assert_eq!(peak_throughput_mps(sink.peak_throughput_mode0), 600);
+
+        // 1,200.5 MHz requires 600.25 Mps/slice with 2 slices -> exceeds 600 Mps limit.
+        let mode_over_2 = DscModeConfig {
+            active_width: 3840,
+            active_height: 2160,
+            htotal: 4000,
+            pclk_hz: 1_200_500_000,
+            bpc: 8,
+            convert_rgb: true,
+            dual_mode: false,
+            override_bpp_x16: 0,
+            forced_slice_count: 2,
+        };
+        let mut plan = DpDscPlan::default();
+        assert_eq!(
+            plan_dp14_dsc(&gpu, &sink, 0xc77d, &mode_over_2, &mut plan),
+            Err(DscError::InvalidPeakThroughput)
+        );
+
+        // Automatic slice selection for 1,200.5 MHz must bump above 2 slices (chooses 4).
+        let mut mode_auto = mode_over_2;
+        mode_auto.forced_slice_count = 0;
+        plan_dp14_dsc(&gpu, &sink, 0xc77d, &mode_auto, &mut plan).unwrap();
+        assert_eq!(plan.slice_count, 4);
+
+        // Exact 1,200.0 MHz fits 2 slices at exactly 600 Mps/slice.
+        let mut mode_exact = mode_over_2;
+        mode_exact.pclk_hz = 1_200_000_000;
+        plan_dp14_dsc(&gpu, &sink, 0xc77d, &mode_exact, &mut plan).unwrap();
+        assert_eq!(plan.slice_count, 2);
     }
 }
