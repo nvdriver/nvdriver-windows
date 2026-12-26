@@ -103,6 +103,15 @@ pub(crate) fn admits(private: &[u8]) -> bool {
         }
 }
 
+/// Whether the private data of a kernel submission (paging or present flag)
+/// is a driver record: stock `140e61790` takes a record type below 6 at `+0`.
+/// `DxgkDdiSignalMonitoredFence` writes type 5 there.
+pub(crate) fn admits_kernel(private: &[u8]) -> bool {
+    private
+        .get(..4)
+        .is_some_and(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]) < 6)
+}
+
 impl Run {
     /// Appends a submission; false when the ring is full.
     pub(crate) fn push(
