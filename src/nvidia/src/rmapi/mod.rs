@@ -233,6 +233,8 @@ pub struct RmServer {
     /// Elapsed time in nanoseconds from a clock that setting the system time does not
     /// move, and its reading when it was set.
     elapsed_source: Option<(fn() -> u64, u64)>,
+    pid_vram_ctx: usize,
+    pid_vram_source: Option<pid_info::PidVramSource>,
     /// Current `NV2080_CTRL_GPU_RECOVERY_ACTION_*` derived from GSP-RM `RECOVERY_ACTION` events.
     recovery_action: u32,
     clocks: Option<ClockTelemetry>,
@@ -279,6 +281,8 @@ impl RmServer {
             time_source: None,
             load_unix_ns: None,
             elapsed_source: None,
+            pid_vram_ctx: 0,
+            pid_vram_source: None,
             recovery_action: 0,
             clocks: None,
             wide_memory: None,
@@ -314,12 +318,21 @@ impl RmServer {
         self.zcull_info = None;
         self.vram_used = 0;
         self.resident_bytes = 0;
+        self.pid_vram_ctx = 0;
+        self.pid_vram_source = None;
         self.recovery_action = 0;
         self.registration = identity::Registration::EMPTY;
         self.clocks = None;
         self.wide_memory = None;
         self.base_private = None;
         self.process_policy = None;
+    }
+
+    /// Registers an OS-managed per-PID resident VRAM enumerator (such as the WDDM
+    /// VidMm allocation store) queried by `NV2080_CTRL_CMD_GPU_GET_PID_INFO`.
+    pub fn set_pid_vram_source(&mut self, ctx: usize, source: Option<pid_info::PidVramSource>) {
+        self.pid_vram_ctx = if source.is_some() { ctx } else { 0 };
+        self.pid_vram_source = source;
     }
 
     /// Set once for the lifetime of a kernel owner, outside control dispatch.
@@ -1082,6 +1095,13 @@ impl RmServer {
                 continue;
             }
             pid_info::pid_info_add(params, count, pid, bytes, || self.memory_share(idx, key));
+        }
+        if let Some(source) = self.pid_vram_source {
+            source(self.pid_vram_ctx, &mut |pid, bytes, share| {
+                if pid != 0 && bytes != 0 {
+                    pid_info::pid_info_add(params, count, pid, bytes, || share);
+                }
+            });
         }
         NvStatus::OK
     }

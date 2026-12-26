@@ -8291,3 +8291,142 @@ fn gpu_version_reports_live_prom_vbios_when_probed() {
         assert_eq!(out[expected.len() * 2 + 1], 0);
     });
 }
+
+#[test]
+fn get_pid_info_reports_live_wddm_resident_allocations() {
+    use nv_win_abi::wddm::{
+        esc_id, NvlEscapeHeader, RmAlloc21, NVL_ESC_CLIENT_SIGNATURE, NVL_ESC_HEADER_BYTES,
+        NVL_ESC_SIGNATURE, NVL_ESC_VERSION_1_2,
+    };
+    use nv_win_abi::{NvStatus, Wire};
+    use nv_win_core::rmapi::{pid_info, rm_class};
+    use std::vec;
+
+    let alloc = |rm: &mut nv_win_core::rmapi::RmServer,
+                 h_root: u32,
+                 h_parent: u32,
+                 h_new: u32,
+                 class: u32|
+     -> u32 {
+        let mut buf = [0u8; NVL_ESC_HEADER_BYTES + RmAlloc21::SIZE];
+        NvlEscapeHeader {
+            signature: NVL_ESC_SIGNATURE,
+            version: NVL_ESC_VERSION_1_2,
+            size: buf.len() as u32,
+            client_signature: NVL_ESC_CLIENT_SIGNATURE,
+            escape_id: esc_id::RM_ALLOC_NVOS21,
+            reserved0: [0; 3],
+            context_id: 0,
+            reserved1: [0; 3],
+        }
+        .encode(&mut buf[..NVL_ESC_HEADER_BYTES])
+        .unwrap();
+        RmAlloc21 {
+            h_root,
+            h_parent,
+            h_new,
+            class,
+            params: 0,
+            status: 0,
+            _pad: 0,
+        }
+        .encode(&mut buf[NVL_ESC_HEADER_BYTES..])
+        .unwrap();
+        rm.dispatch_nvl_escape(None, &mut buf).unwrap();
+        let out = RmAlloc21::decode(&buf[NVL_ESC_HEADER_BYTES..]).unwrap();
+        assert_eq!(out.status, NvStatus::OK.0);
+        out.h_new
+    };
+
+    with_adapter(|ctx| {
+        ctx.access.bind();
+        let pid = crate::process_exit::current_process() as u32;
+        assert_ne!(pid, 0);
+
+        // Allocate an RM client + device + subdevice for the current process.
+        let (client, sub) = ctx.rm_server.with_caller(u64::from(pid), |srv| {
+            let c = alloc(srv, 0, 0, 0, rm_class::NV01_ROOT_CLIENT);
+            let d = alloc(srv, c, c, 0x0080_0001, rm_class::NV01_DEVICE_0);
+            let s = alloc(srv, c, d, 0x2080_0001, rm_class::NV20_SUBDEVICE_0);
+            (c, s)
+        });
+
+        // Verify GET_PIDS reports the live process ID.
+        {
+            let mut pids = vec![0u8; pid_info::GET_PIDS_PARAMS];
+            pids[0..4].copy_from_slice(&0u32.to_le_bytes());
+            pids[4..8].copy_from_slice(&rm_class::NV20_SUBDEVICE_0.to_le_bytes());
+            let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
+            assert_eq!(
+                ctx.rm_server.dispatch_control_params(
+                    ctx.adapter.identity,
+                    client,
+                    sub,
+                    pid_info::CMD_GET_PIDS,
+                    &mut pids,
+                ),
+                NvStatus::OK
+            );
+            assert_eq!(u32::from_le_bytes(pids[8..12].try_into().unwrap()), 1);
+            assert_eq!(u32::from_le_bytes(pids[12..16].try_into().unwrap()), pid);
+        }
+
+        // Register a live WDDM allocation owned by the current process.
+        let a = registered_surface(ctx, &mut private_allocation([1; 3]));
+        let alloc_bytes = unsafe { (*(a as *const allocation::Backing)).entry.size };
+        assert!(alloc_bytes > 0);
+
+        let query_private_vram = |ctx: &mut WddmAdapterContext| -> u64 {
+            let mut info = vec![0u8; pid_info::GET_PID_INFO_PARAMS];
+            info[0..4].copy_from_slice(&1u32.to_le_bytes());
+            info[8..12].copy_from_slice(&pid.to_le_bytes());
+            let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
+            let st = ctx.rm_server.dispatch_control_params(
+                ctx.adapter.identity,
+                client,
+                sub,
+                pid_info::CMD_GET_PID_INFO,
+                &mut info,
+            );
+            assert_eq!(st, NvStatus::OK);
+            assert_eq!(u32::from_le_bytes(info[16..20].try_into().unwrap()), 0);
+            u64::from_le_bytes(info[24..32].try_into().unwrap())
+        };
+
+        // Before residency transfer: not resident yet -> 0 bytes.
+        assert_eq!(query_private_vram(ctx), 0);
+
+        // Transfer incoming (resident in VRAM) -> GET_PID_INFO reports exact resident bytes.
+        let q: DxgkArgBuildPagingBuffer = unsafe { core::mem::zeroed() };
+        let tv_in = DxgkBuildPagingTransferVirtual {
+            h_allocation: a,
+            allocation_offset_in_bytes: 0,
+            transfer_size_in_bytes: alloc_bytes,
+            source_virtual_address: 0,
+            destination_virtual_address: 0,
+            source_page_table: 0,
+            transfer_direction: 1, // Incoming
+            flags: 0,
+            destination_page_table: 0,
+        };
+        unsafe { allocation::account_transfer(ctx, &q, &tv_in) };
+        assert_eq!(ctx.allocations.bytes.current, alloc_bytes);
+        assert_eq!(query_private_vram(ctx), alloc_bytes);
+
+        // Evict (Outgoing) -> GET_PID_INFO drops back to 0 bytes.
+        let tv_out = DxgkBuildPagingTransferVirtual {
+            transfer_direction: 0, // Outgoing
+            ..tv_in
+        };
+        unsafe { allocation::account_transfer(ctx, &q, &tv_out) };
+        assert_eq!(ctx.allocations.bytes.current, 0);
+        assert_eq!(query_private_vram(ctx), 0);
+
+        // Re-resident then drain -> clears pid_vram_source and releases all pool cleanly.
+        unsafe { allocation::account_transfer(ctx, &q, &tv_in) };
+        assert_eq!(query_private_vram(ctx), alloc_bytes);
+        unsafe { allocation::drain(ctx) };
+        assert_eq!(query_private_vram(ctx), 0);
+        assert_eq!((ctx.allocations.count, crate::host::pool_balance()), (0, 0));
+    });
+}

@@ -51,6 +51,10 @@ pub enum VideoShare {
     Duped,
 }
 
+/// Optional host callback enumerating live OS-managed resident VRAM allocations
+/// (`(pid, bytes, share)`) alongside RM-owned heap objects during `GET_PID_INFO`.
+pub type PidVramSource = fn(ctx: usize, visit: &mut dyn FnMut(u32, u64, VideoShare));
+
 /// Which clients `GET_PIDS` requests.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PidQuery {
