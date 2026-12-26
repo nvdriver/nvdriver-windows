@@ -146,6 +146,16 @@ impl Registration {
         (self.attached() && self.uuid != [0; UUID_BYTES]).then_some(&self.uuid)
     }
 
+    /// Decodes `(domain, bus, device)` from the registered PCI key, matching
+    /// `NV0000_CTRL_CMD_GPU_GET_PCI_INFO`.
+    pub(super) const fn pci_bdf(&self) -> (u32, u16, u16) {
+        (
+            (self.key >> 32) as u32,
+            ((self.key >> 8) & 0xff) as u16,
+            (self.key & 0xff) as u16,
+        )
+    }
+
     /// Exact output widths come from the 621.01 RM command tables.
     pub(super) fn size(op: u32) -> Option<usize> {
         Some(match op {

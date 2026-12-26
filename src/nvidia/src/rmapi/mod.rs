@@ -1374,6 +1374,13 @@ impl RmServer {
         }
         // Host answers of stock 621.47 (see `stock_local`). Only the time queries read the clock.
         if identity.is_none_or(|id| id.gsp_abi == crate::gpu::gsp_rpc::GspAbiVersion::R620) {
+            let (pci_domain, pci_bus, pci_device) = self.registration.pci_bdf();
+            let pci_dev = controls::chip_specs(identity).pci_device_id;
+            let pci_device_id = if pci_dev != 0 {
+                (u32::from(pci_dev) << 16) | 0x10de
+            } else {
+                0
+            };
             let host = stock_local::Host {
                 now_unix_ns: match cmd {
                     stock_local::TIMER_GET_TIME => self.time_source.map(|now| now()),
@@ -1383,6 +1390,10 @@ impl RmServer {
                 gb202: capabilities::gb202(identity),
                 hcc_capable: identity.is_none_or(|id| id.arch_family.requires_gsp()),
                 recovery_action: self.recovery_action,
+                pci_domain,
+                pci_bus,
+                pci_device,
+                pci_device_id,
             };
             if let Some(status) = stock_local::answer_with(cmd, params, host) {
                 return status;

@@ -41,6 +41,16 @@ pub const FABRIC_PROBE_INFO_SIZE: usize = 0x140;
 /// `0x56`. Answered here for GB202 only; other chips keep their path (#280, #233).
 pub const NVLINK_CAPS: u32 = 0x2080_3001;
 pub const NVLINK_CAPS_SIZE_620: usize = 0x40;
+/// `NV2080_CTRL_CMD_NVLINK_GET_LOCAL_DEVICE_INFO` (`0x2080_3088`, 56 B = `0x38` B).
+/// Host-RM control (`flags = 0x8`, never routed to GSP-RM; `kernel_nvlinkapi.c:475-520`):
+/// fills `localDeviceInfo` with PCI BDF, `pciDeviceId`, `deviceType = GPU (2)`,
+/// `deviceIdFlags = PCI (1)` when `pciDeviceId != 0`, and `fabricRecoveryStatusMask = 0`,
+/// then returns `NV_ERR_NOT_SUPPORTED` (`0x56`) when `pKernelNvlink == NULL`.
+/// MEASURED on GB202 with 621.47 (`#297`): returns `0x56` with the reply populated.
+pub const NVLINK_LOCAL_DEVICE_INFO: u32 = 0x2080_3088;
+pub const NVLINK_LOCAL_DEVICE_INFO_SIZE: usize = 0x38;
+pub const NVLINK_DEVICE_ID_FLAGS_PCI: u32 = 1;
+pub const NVLINK_DEVICE_TYPE_GPU: u64 = 2;
 /// Licence query of class `0x2081`, 0x560 bytes. MEASURED on 621.47 with an all-zero
 /// request: OK, all zero. Sent by NVML on every start (44 times in the capture) (#280).
 pub const LICENSE_QUERY: u32 = 0x2081_0108;
@@ -128,6 +138,7 @@ pub fn keeps_local(cmd: u32) -> bool {
             | TIMER_GET_TIME
             | GPU_RECOVERY_ACTION
             | FABRIC_PROBE_INFO
+            | NVLINK_LOCAL_DEVICE_INFO
             | CONF_COMPUTE_GET_CAPS
             | CONF_COMPUTE_GET_GPUS_STATE
             | super::pid_info::CMD_GET_PIDS
@@ -170,6 +181,14 @@ pub struct Host {
     pub hcc_capable: bool,
     /// Current `NV2080_CTRL_GPU_RECOVERY_ACTION_*` derived from firmware `RECOVERY_ACTION` events.
     pub recovery_action: u32,
+    /// PCI domain (segment) number for host-RM local device queries (`0x2080_3088`).
+    pub pci_domain: u32,
+    /// PCI bus number (`0..=255`).
+    pub pci_bus: u16,
+    /// PCI device (slot) number (`0..=31`).
+    pub pci_device: u16,
+    /// PCI config dword 0 (`(device_id << 16) | vendor_id`), or `0` when unknown.
+    pub pci_device_id: u32,
 }
 
 /// 100 ns intervals between 1601-01-01 and 1970-01-01.
@@ -230,6 +249,24 @@ pub fn answer_with(cmd: u32, params: &mut [u8], host: Host) -> Option<NvStatus> 
             params.fill(0);
             NvStatus::OK
         }
+        (NVLINK_LOCAL_DEVICE_INFO, NVLINK_LOCAL_DEVICE_INFO_SIZE) => {
+            // `subdeviceCtrlCmdNvlinkGetLocalDeviceInfo_IMPL` (`kernel_nvlinkapi.c:475-520`):
+            // fills PCI BDF, `pciDeviceId`, `deviceType = GPU`, `deviceIdFlags = PCI` when
+            // `pciDeviceId != 0`, and `fabricRecoveryStatusMask = 0`, then returns
+            // `NV_ERR_NOT_SUPPORTED` (`0x56`) when `pKernelNvlink == NULL` (#297).
+            if host.pci_device_id != 0 {
+                params[0x00..0x04].copy_from_slice(&NVLINK_DEVICE_ID_FLAGS_PCI.to_le_bytes());
+            }
+            params[0x04..0x08].copy_from_slice(&host.pci_domain.to_le_bytes());
+            params[0x08..0x0a].copy_from_slice(&host.pci_bus.to_le_bytes());
+            params[0x0a..0x0c].copy_from_slice(&host.pci_device.to_le_bytes());
+            params[0x0c..0x0e].copy_from_slice(&0u16.to_le_bytes());
+            params[0x10..0x14].copy_from_slice(&host.pci_device_id.to_le_bytes());
+            params[0x18..0x20].copy_from_slice(&NVLINK_DEVICE_TYPE_GPU.to_le_bytes());
+            params[0x30..0x34].copy_from_slice(&0u32.to_le_bytes());
+            NvStatus::NOT_SUPPORTED
+        }
+        (NVLINK_LOCAL_DEVICE_INFO, _) => INVALID_PARAM_STRUCT,
         (CONF_COMPUTE_GET_CAPS, CONF_COMPUTE_GET_CAPS_SIZE) => {
             params.fill(0);
             if host.hcc_capable {
@@ -742,5 +779,109 @@ mod tests {
             inforom_out,
             [0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]
         );
+    }
+
+    #[test]
+    fn nvlink_local_device_info_fills_reply_while_returning_not_supported() {
+        // Host-RM control: never forwarded flat to GSP-RM on R620.
+        assert!(keeps_local(NVLINK_LOCAL_DEVICE_INFO));
+        assert!(!forwards_flat(
+            GspAbiVersion::R620,
+            NVLINK_LOCAL_DEVICE_INFO
+        ));
+
+        // Direct answer_with check: fills PCI BDF, pciDeviceId, deviceType = GPU (2),
+        // deviceIdFlags = PCI (1), fabricRecoveryStatusMask = 0, and leaves UUID & padding intact.
+        let host = Host {
+            pci_domain: 0x0001_0002,
+            pci_bus: 0x07,
+            pci_device: 0x03,
+            pci_device_id: 0x2b85_10de,
+            ..Host::default()
+        };
+        let mut out = [0xaau8; NVLINK_LOCAL_DEVICE_INFO_SIZE];
+        assert_eq!(
+            answer_with(NVLINK_LOCAL_DEVICE_INFO, &mut out, host),
+            Some(NvStatus::NOT_SUPPORTED)
+        );
+        assert_eq!(
+            u32::from_le_bytes(out[0x00..0x04].try_into().unwrap()),
+            NVLINK_DEVICE_ID_FLAGS_PCI
+        );
+        assert_eq!(
+            u32::from_le_bytes(out[0x04..0x08].try_into().unwrap()),
+            0x0001_0002
+        );
+        assert_eq!(
+            u16::from_le_bytes(out[0x08..0x0a].try_into().unwrap()),
+            0x07
+        );
+        assert_eq!(
+            u16::from_le_bytes(out[0x0a..0x0c].try_into().unwrap()),
+            0x03
+        );
+        assert_eq!(u16::from_le_bytes(out[0x0c..0x0e].try_into().unwrap()), 0);
+        assert_eq!(&out[0x0e..0x10], &[0xaa; 2]);
+        assert_eq!(
+            u32::from_le_bytes(out[0x10..0x14].try_into().unwrap()),
+            0x2b85_10de
+        );
+        assert_eq!(&out[0x14..0x18], &[0xaa; 4]);
+        assert_eq!(
+            u64::from_le_bytes(out[0x18..0x20].try_into().unwrap()),
+            NVLINK_DEVICE_TYPE_GPU
+        );
+        assert_eq!(&out[0x20..0x30], &[0xaa; 16]);
+        assert_eq!(u32::from_le_bytes(out[0x30..0x34].try_into().unwrap()), 0);
+        assert_eq!(&out[0x34..0x38], &[0xaa; 4]);
+
+        // Zero pci_device_id leaves deviceIdFlags untouched (stock `if (PCIDeviceID != 0)`).
+        let mut no_pci = [0x55u8; NVLINK_LOCAL_DEVICE_INFO_SIZE];
+        assert_eq!(
+            answer_with(NVLINK_LOCAL_DEVICE_INFO, &mut no_pci, Host::default()),
+            Some(NvStatus::NOT_SUPPORTED)
+        );
+        assert_eq!(
+            u32::from_le_bytes(no_pci[0x00..0x04].try_into().unwrap()),
+            0x5555_5555
+        );
+        assert_eq!(
+            u32::from_le_bytes(no_pci[0x10..0x14].try_into().unwrap()),
+            0
+        );
+
+        // Wrong parameter size returns NV_ERR_INVALID_PARAM_STRUCT (0x3a).
+        assert_eq!(
+            answer_with(NVLINK_LOCAL_DEVICE_INFO, &mut [0u8; 32], host),
+            Some(INVALID_PARAM_STRUCT)
+        );
+
+        // End-to-end RmServer dispatch populates default GB202 PCI ID (0x2b85_10de) and bus 1.
+        let mut server = super::super::RmServer::new();
+        let client = server.alloc_root(0).unwrap();
+        let dev = server.alloc_object(client, client, 0x80, 0x0080).unwrap();
+        let sub = server.alloc_object(client, dev, 0x2080, 0x2080).unwrap();
+        let mut reply = [0u8; NVLINK_LOCAL_DEVICE_INFO_SIZE];
+        assert_eq!(
+            server.dispatch_control_params(None, client, sub, NVLINK_LOCAL_DEVICE_INFO, &mut reply),
+            NvStatus::NOT_SUPPORTED
+        );
+        assert_eq!(
+            u32::from_le_bytes(reply[0x00..0x04].try_into().unwrap()),
+            NVLINK_DEVICE_ID_FLAGS_PCI
+        );
+        assert_eq!(u32::from_le_bytes(reply[0x04..0x08].try_into().unwrap()), 0);
+        assert_eq!(u16::from_le_bytes(reply[0x08..0x0a].try_into().unwrap()), 1);
+        assert_eq!(u16::from_le_bytes(reply[0x0a..0x0c].try_into().unwrap()), 0);
+        assert_eq!(u16::from_le_bytes(reply[0x0c..0x0e].try_into().unwrap()), 0);
+        assert_eq!(
+            u32::from_le_bytes(reply[0x10..0x14].try_into().unwrap()),
+            0x2b85_10de
+        );
+        assert_eq!(
+            u64::from_le_bytes(reply[0x18..0x20].try_into().unwrap()),
+            NVLINK_DEVICE_TYPE_GPU
+        );
+        assert_eq!(u32::from_le_bytes(reply[0x30..0x34].try_into().unwrap()), 0);
     }
 }
