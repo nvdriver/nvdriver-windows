@@ -6,6 +6,7 @@ pub mod chip_arch;
 pub mod clock;
 pub mod display;
 pub mod fan_cooler;
+pub mod fault_notice;
 pub mod firmware_pack;
 pub mod fsp;
 pub mod ga10x_gsp;
@@ -86,7 +87,11 @@ impl ProbedIdentity {
             return name;
         }
         match self.arch_family {
-            ArchFamily::Blackwell2 => "NVIDIA GeForce RTX 5090",
+            // Only GB202 is the RTX 5090. Another Blackwell2 die without a
+            // probed PCI ID has no known product name.
+            ArchFamily::Blackwell2 if self.boot_id.chip_id == 0x1b2 => "NVIDIA GeForce RTX 5090",
+            ArchFamily::Blackwell2 if self.boot_id.chip_id == 0x1b6 => "NVIDIA GeForce RTX 5060",
+            ArchFamily::Blackwell2 => "NVIDIA Graphics Device",
             ArchFamily::Blackwell1 => "NVIDIA B200",
             ArchFamily::Hopper => "NVIDIA H100",
             ArchFamily::Ada => "NVIDIA GeForce RTX 4090",

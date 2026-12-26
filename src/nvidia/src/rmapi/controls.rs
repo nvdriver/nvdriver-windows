@@ -145,18 +145,77 @@ pub(super) struct ChipSpecs {
     pub(super) pcie_gen: u32,
     pub(super) pcie_lanes: u32,
     pub(super) uses_gsp: bool,
-    /// True only for the `ArchFamily::Blackwell2` row (the captured GB202
-    /// values), which is also the row used when no identity is given. The
-    /// handlers whose replies are per-row constants (BAR0 size, clocks,
-    /// power) test this, never `pci_device_id`: that field carries the probed
-    /// PCI ID, so an RTX 5090 D (`10de:2b87`) or a GB203/205/206/207 card,
-    /// which use this row, would otherwise drop to the other branch.
+    /// True only for the captured GB202 row: chip `0x1b2` (RTX 5090, RTX 5090 D
+    /// and the other GB202 boards), and the missing identity the offline RM
+    /// server uses for the default 5090. The handlers whose replies are
+    /// captured constants (clocks, power, litter counts) test this, never
+    /// `pci_device_id`: that field carries the probed PCI ID, so an RTX 5090 D
+    /// (`10de:2b87`) would otherwise drop to the other branch. Every other
+    /// Blackwell2 die (GB203/205/206/207) has its own row and never this flag.
     pub(super) gb202_row: bool,
+    /// Captured or observed `(graphics, memory)` rated clocks in kHz and
+    /// `(draw, limit)` power in mW for the rows that have them; zero where
+    /// nothing was measured.
+    pub(super) clocks_khz: (u32, u32),
+    pub(super) power_mw: (u32, u32),
+    /// BAR0 size in MiB.
+    pub(super) bar0_mb: u32,
 }
 
 pub(super) fn chip_specs(identity: Option<ProbedIdentity>) -> ChipSpecs {
     let family = identity.map_or(ArchFamily::Blackwell2, |id| id.arch_family);
     let mut specs = match family {
+        ArchFamily::Blackwell2 if identity.is_some_and(|id| id.boot_id.chip_id == 0x1b6) => {
+            // [O] GB206 on a retail RTX 5060 (10de:2d05) under stock 621.47 (#141, #142):
+            // SM count, bus width, compute capability, PCIe link capability, BAR0 size,
+            // rated clocks, light-load draw and default power limit. The RTX 5060 Ti is
+            // also GB206: its name comes from the probed PCI ID below, and its VRAM comes
+            // from the firmware on a started adapter. `max_threads_per_sm` is the family
+            // value and was not observed on GB206. Board partners can differ in clocks.
+            ChipSpecs {
+                name: b"NVIDIA GeForce RTX 5060\0",
+                short_name: b"GB206-A\0",
+                pci_device_id: 0x2d05,
+                vram_mb: 8 * 1024,
+                bus_width_bits: 128,
+                sm_count: 30,
+                max_threads_per_sm: 1536,
+                cc_major: 12,
+                pcie_gen: 5,
+                pcie_lanes: 16,
+                uses_gsp: true,
+                gb202_row: false,
+                clocks_khz: (2_550_000, 14_001_000),
+                power_mw: (27_900, 145_000),
+                bar0_mb: 64,
+            }
+        }
+        ArchFamily::Blackwell2 if identity.is_some_and(|id| id.boot_id.chip_id != 0x1b2) => {
+            // GB203 / GB205 / GB207: no stock capture in this repository. Nothing of
+            // the GB202 row is inherited: the name comes from the probed PCI ID, VRAM
+            // from the firmware on a started adapter, and every count, clock and power
+            // figure reads zero (not reported) until a capture supplies it. The compute
+            // capability and threads per SM are the family values; the 64 MiB BAR0 is
+            // the Blackwell2 size seen on both measured dies (GB202, GB206) and is
+            // unverified on these three.
+            ChipSpecs {
+                name: b"NVIDIA Graphics Device\0",
+                short_name: b"GB20x\0",
+                pci_device_id: 0,
+                vram_mb: 0,
+                bus_width_bits: 0,
+                sm_count: 0,
+                max_threads_per_sm: 1536,
+                cc_major: 12,
+                pcie_gen: 0,
+                pcie_lanes: 0,
+                uses_gsp: true,
+                gb202_row: false,
+                clocks_khz: (0, 0),
+                power_mw: (0, 0),
+                bar0_mb: 64,
+            }
+        }
         ArchFamily::Blackwell2 => ChipSpecs {
             name: b"NVIDIA GeForce RTX 5090\0",
             short_name: b"GB202-A\0",
@@ -170,6 +229,9 @@ pub(super) fn chip_specs(identity: Option<ProbedIdentity>) -> ChipSpecs {
             pcie_lanes: 16,
             uses_gsp: true,
             gb202_row: true,
+            clocks_khz: (2_407_000, 14_000_000),
+            power_mw: (42_000, 575_000),
+            bar0_mb: 64,
         },
         ArchFamily::Volta => ChipSpecs {
             name: b"NVIDIA Tesla V100-SXM2-32GB\0",
@@ -184,6 +246,9 @@ pub(super) fn chip_specs(identity: Option<ProbedIdentity>) -> ChipSpecs {
             pcie_lanes: 16,
             uses_gsp: false,
             gb202_row: false,
+            clocks_khz: (1_530_000, 877_000),
+            power_mw: (38_000, 300_000),
+            bar0_mb: 16,
         },
         ArchFamily::Hopper => ChipSpecs {
             name: b"NVIDIA H100\0",
@@ -198,6 +263,9 @@ pub(super) fn chip_specs(identity: Option<ProbedIdentity>) -> ChipSpecs {
             pcie_lanes: 16,
             uses_gsp: true,
             gb202_row: false,
+            clocks_khz: (1_530_000, 877_000),
+            power_mw: (38_000, 300_000),
+            bar0_mb: 16,
         },
         ArchFamily::Blackwell1 => ChipSpecs {
             name: b"NVIDIA B200\0",
@@ -212,6 +280,9 @@ pub(super) fn chip_specs(identity: Option<ProbedIdentity>) -> ChipSpecs {
             pcie_lanes: 16,
             uses_gsp: true,
             gb202_row: false,
+            clocks_khz: (1_530_000, 877_000),
+            power_mw: (38_000, 300_000),
+            bar0_mb: 16,
         },
         ArchFamily::Ada => ChipSpecs {
             name: b"NVIDIA GeForce RTX 4090\0",
@@ -226,6 +297,9 @@ pub(super) fn chip_specs(identity: Option<ProbedIdentity>) -> ChipSpecs {
             pcie_lanes: 16,
             uses_gsp: true,
             gb202_row: false,
+            clocks_khz: (1_530_000, 877_000),
+            power_mw: (38_000, 300_000),
+            bar0_mb: 16,
         },
         ArchFamily::Ampere if identity.is_some_and(|id| id.boot_id.implementation == 0) => {
             // Linux nvdriver PR #654: GA100 (A100 PCIe 40GB HBM2e, cc 8.0, 108 SMs, 5120-bit)
@@ -242,6 +316,9 @@ pub(super) fn chip_specs(identity: Option<ProbedIdentity>) -> ChipSpecs {
                 pcie_lanes: 16,
                 uses_gsp: true,
                 gb202_row: false,
+                clocks_khz: (1_530_000, 877_000),
+                power_mw: (38_000, 300_000),
+                bar0_mb: 16,
             }
         }
         ArchFamily::Ampere if identity.is_some_and(|id| id.boot_id.implementation == 4) => {
@@ -260,6 +337,9 @@ pub(super) fn chip_specs(identity: Option<ProbedIdentity>) -> ChipSpecs {
                 pcie_lanes: 16,
                 uses_gsp: true,
                 gb202_row: false,
+                clocks_khz: (1_530_000, 877_000),
+                power_mw: (38_000, 300_000),
+                bar0_mb: 16,
             }
         }
         ArchFamily::Ampere if identity.is_some_and(|id| id.boot_id.implementation == 6) => {
@@ -278,6 +358,9 @@ pub(super) fn chip_specs(identity: Option<ProbedIdentity>) -> ChipSpecs {
                 pcie_lanes: 16,
                 uses_gsp: true,
                 gb202_row: false,
+                clocks_khz: (1_530_000, 877_000),
+                power_mw: (38_000, 300_000),
+                bar0_mb: 16,
             }
         }
         ArchFamily::Ampere if identity.is_some_and(|id| id.boot_id.implementation == 7) => {
@@ -296,6 +379,9 @@ pub(super) fn chip_specs(identity: Option<ProbedIdentity>) -> ChipSpecs {
                 pcie_lanes: 8,
                 uses_gsp: true,
                 gb202_row: false,
+                clocks_khz: (1_530_000, 877_000),
+                power_mw: (38_000, 300_000),
+                bar0_mb: 16,
             }
         }
         ArchFamily::Ampere => ChipSpecs {
@@ -311,6 +397,9 @@ pub(super) fn chip_specs(identity: Option<ProbedIdentity>) -> ChipSpecs {
             pcie_lanes: 16,
             uses_gsp: true,
             gb202_row: false,
+            clocks_khz: (1_530_000, 877_000),
+            power_mw: (38_000, 300_000),
+            bar0_mb: 16,
         },
         ArchFamily::Turing => ChipSpecs {
             name: b"NVIDIA GeForce RTX 2080 Ti\0",
@@ -325,6 +414,9 @@ pub(super) fn chip_specs(identity: Option<ProbedIdentity>) -> ChipSpecs {
             pcie_lanes: 16,
             uses_gsp: true,
             gb202_row: false,
+            clocks_khz: (1_530_000, 877_000),
+            power_mw: (38_000, 300_000),
+            bar0_mb: 16,
         },
         ArchFamily::Pascal if identity.is_some_and(|id| id.boot_id.implementation == 4) => {
             // Linux nvdriver PR #809: GP104 (Tesla P4, cc 6.1, 20 SMs, 256-bit GDDR5)
@@ -341,6 +433,9 @@ pub(super) fn chip_specs(identity: Option<ProbedIdentity>) -> ChipSpecs {
                 pcie_lanes: 16,
                 uses_gsp: false,
                 gb202_row: false,
+                clocks_khz: (1_530_000, 877_000),
+                power_mw: (38_000, 300_000),
+                bar0_mb: 16,
             }
         }
         ArchFamily::Pascal => ChipSpecs {
@@ -356,6 +451,9 @@ pub(super) fn chip_specs(identity: Option<ProbedIdentity>) -> ChipSpecs {
             pcie_lanes: 16,
             uses_gsp: false,
             gb202_row: false,
+            clocks_khz: (1_530_000, 877_000),
+            power_mw: (38_000, 300_000),
+            bar0_mb: 16,
         },
         ArchFamily::Maxwell1 | ArchFamily::Maxwell2 => ChipSpecs {
             name: b"NVIDIA GeForce GTX 980 Ti\0",
@@ -370,6 +468,9 @@ pub(super) fn chip_specs(identity: Option<ProbedIdentity>) -> ChipSpecs {
             pcie_lanes: 16,
             uses_gsp: false,
             gb202_row: false,
+            clocks_khz: (1_530_000, 877_000),
+            power_mw: (38_000, 300_000),
+            bar0_mb: 16,
         },
         ArchFamily::Rubin => ChipSpecs {
             name: b"NVIDIA Rubin GR100\0",
@@ -384,6 +485,9 @@ pub(super) fn chip_specs(identity: Option<ProbedIdentity>) -> ChipSpecs {
             pcie_lanes: 16,
             uses_gsp: true,
             gb202_row: false,
+            clocks_khz: (1_530_000, 877_000),
+            power_mw: (38_000, 300_000),
+            bar0_mb: 16,
         },
     };
     if let Some(id) = identity {
@@ -575,6 +679,33 @@ fn handle_fb_info_v2(specs: &ChipSpecs, params: &mut [u8]) -> NvStatus {
     NvStatus::OK
 }
 
+/// PCI subsystem word `(device << 16) | vendor`. The probed value when there
+/// is one. `0x1761:19da` is the board the GB202 capture was taken on: it stays
+/// the answer for a GB202 whose subsystem was not probed and for the missing
+/// identity, and no other chip inherits it (zero: not known).
+pub(super) fn pci_subsys_id(identity: Option<ProbedIdentity>) -> u32 {
+    match identity {
+        Some(id) if id.pci_subsys_id != 0 => id.pci_subsys_id,
+        _ if specs_are_gb202(identity) => 0x1761_19da,
+        _ => 0,
+    }
+}
+
+/// PCI revision byte as the chip reports it (`major << 4 | minor`). `0xa1`
+/// (A1) is the captured GB202 and the missing identity.
+pub(super) fn pci_revision(identity: Option<ProbedIdentity>) -> u32 {
+    identity.map_or(0xa1, |id| {
+        (id.boot_id.major_rev << 4) | (id.boot_id.minor_rev & 0xf)
+    })
+}
+
+/// Chip `0x1b2`, or the missing identity of the default 5090. Chip facts do
+/// not depend on the firmware ABI, so unlike `capabilities::gb202` this does
+/// not look at it.
+pub(super) fn specs_are_gb202(identity: Option<ProbedIdentity>) -> bool {
+    identity.is_none_or(|id| id.boot_id.chip_id == 0x1b2)
+}
+
 #[inline(never)]
 fn handle_mc_arch_info(identity: Option<ProbedIdentity>, params: &mut [u8]) -> NvStatus {
     if params.len() < 12 {
@@ -598,14 +729,18 @@ fn handle_mc_arch_info(identity: Option<ProbedIdentity>, params: &mut [u8]) -> N
 }
 
 #[inline(never)]
-fn handle_bus_pci_info(specs: &ChipSpecs, params: &mut [u8]) -> NvStatus {
+fn handle_bus_pci_info(
+    identity: Option<ProbedIdentity>,
+    specs: &ChipSpecs,
+    params: &mut [u8],
+) -> NvStatus {
     if params.len() < 16 {
         return NvStatus::INVALID_ARGUMENT;
     }
     let pci_dev_id = (u32::from(specs.pci_device_id) << 16) | 0x10de;
     wr32(params, 0x00, pci_dev_id);
-    wr32(params, 0x04, 0x1761_19da); // subsys
-    wr32(params, 0x08, 0xa1); // rev
+    wr32(params, 0x04, pci_subsys_id(identity)); // subsys
+    wr32(params, 0x08, pci_revision(identity)); // rev
     wr32(params, 0x0c, u32::from(specs.pci_device_id)); // pciExtDeviceId (live-verified [O])
     NvStatus::OK
 }
@@ -620,7 +755,7 @@ fn handle_bus_pci_bar_info(specs: &ChipSpecs, params: &mut [u8]) -> NvStatus {
     // 4 BARs matching live RTX 5090: BAR0 64 MiB, BAR1 full ReBAR VRAM, BAR2 32 MiB, BAR3 IO
     wr32(params, 0x00, 4);
     // Each entry is 24 bytes starting at +0x08: [flags:u32, barSizeMB:u32, barSizeBytes:u64, barOffset:u64]
-    let bar0_mb: u32 = if specs.gb202_row { 64 } else { 16 };
+    let bar0_mb: u32 = specs.bar0_mb;
     let bar0_bytes = u64::from(bar0_mb) << 20;
     let bar1_mb = specs.vram_mb;
     let bar1_bytes = u64::from(bar1_mb) << 20;
@@ -680,10 +815,30 @@ fn fill_gr_info_entries_specs(specs: &ChipSpecs, entries: &mut [u8]) {
         7 => 0x0700,
         8 => 0x0809,
         9 => 0x0900,
-        _ => 0x0a04, // GB202 (stock 621.01 qai_ump_stock.bin +0x024F)
+        // GB202 (stock 621.01 qai_ump_stock.bin +0x024F) and GB206 ([O] #141):
+        // the Blackwell2 compute capability 12.x rows.
+        12 => 0x0a04,
+        // Pascal, Maxwell, Blackwell1 and Rubin rows: not measured, and they do
+        // not inherit the Blackwell2 word.
+        _ => 0,
     };
-    let gpc_count: u32 = if specs.sm_count >= 160 { 11 } else { 8 };
-    let tpc_count: u32 = (specs.sm_count / 2).max(1);
+    // 11 GPCs is the captured GB202 (12 in the litter, one floorswept). The
+    // other rows keep the estimate of 8 they had; a row without an SM count
+    // reports none.
+    let gpc_count: u32 = match specs.sm_count {
+        0 => 0,
+        _ if specs.gb202_row => 11,
+        _ => 8,
+    };
+    let tpc_count: u32 = if specs.sm_count == 0 {
+        0
+    } else {
+        (specs.sm_count / 2).max(1)
+    };
+    // Indices 0x14..=0x19 are the per-chip litter counts of the GB202 capture
+    // (GPCs 12, FBPs 8, ZCULL banks 4, TPCs per GPC 8 and the two FBP words).
+    // They are physical counts of that die, so no other row reports them.
+    let litter = |v: u32| if specs.gb202_row { v } else { 0 };
     let total_lanes: u32 = specs.sm_count.saturating_mul(128);
     // Exact NV2080_CTRL_GR_INFO_INDEX_* values verified against stock nvlddmkm.sys (621.01) on RTX 5090 / GB202.
     for i in 0..count {
@@ -706,12 +861,12 @@ fn fill_gr_info_entries_specs(specs: &ChipSpecs, entries: &mut [u8]) {
             0x10 => 0x00a0,
             0x11 => 0x0020,
             0x12 => 0x0020,
-            0x14 => 0x000c, // LITTER_NUM_GPCS (12)
-            0x15 => 0x0008, // LITTER_NUM_TPC_PER_GPC (8)
-            0x16 => 0x0004, // LITTER_NUM_ZCULL_BANKS_PER_GPC (4)
-            0x17 => 0x0008,
-            0x18 => 0x0001,
-            0x19 => 0x0008,
+            0x14 => litter(0x000c), // LITTER_NUM_GPCS (12)
+            0x15 => litter(0x0008), // LITTER_NUM_TPC_PER_GPC (8)
+            0x16 => litter(0x0004), // LITTER_NUM_ZCULL_BANKS_PER_GPC (4)
+            0x17 => litter(0x0008),
+            0x18 => litter(0x0001),
+            0x19 => litter(0x0008),
             0x1a => 0x0001,
             0x1b => 0x0008,
             0x1c => 0x0004,
@@ -773,6 +928,32 @@ fn handle_gr_info_v2(specs: &ChipSpecs, params: &mut [u8]) -> NvStatus {
     NvStatus::OK
 }
 
+/// `NV2080_CTRL_CMD_GR_GET_ZCULL_INFO` (40 B = 10 dwords), verified live on GB202.
+pub(super) const GB202_ZCULL_INFO: [u32; 10] = [
+    0x550, 0x20, 0x2a80, 0x1400, 0x160, 0x180, 0x900, 0x10, 0x550, 0x40,
+];
+
+/// Rated `(graphics, memory, video)` clocks in kHz for the replies that carry
+/// all three. 2407 / 14001 / 1950 MHz is the captured GB202 triple (the
+/// missing identity keeps it); Volta, Hopper and Ada have their own. GB206
+/// has the two observed clocks of its row and no video clock; every other
+/// row is unmeasured and reads zero.
+pub(super) fn rated_clocks_khz(identity: Option<ProbedIdentity>) -> (u32, u32, u32) {
+    if specs_are_gb202(identity) {
+        return (2_407_000, 14_001_000, 1_950_000);
+    }
+    match identity.map(|id| id.arch_family) {
+        Some(ArchFamily::Volta) => (1_530_000, 877_000, 1_350_000),
+        Some(ArchFamily::Hopper) => (1_980_000, 2_619_000, 1_650_000),
+        Some(ArchFamily::Ada) => (2_520_000, 10_501_000, 1_950_000),
+        Some(ArchFamily::Blackwell2) => {
+            let (gr, mem) = chip_specs(identity).clocks_khz;
+            (gr, mem, 0)
+        }
+        _ => (0, 0, 0),
+    }
+}
+
 #[inline(never)]
 fn handle_fifo_info(params: &mut [u8]) -> NvStatus {
     if params.len() < 12 {
@@ -811,12 +992,7 @@ fn handle_clk_info(specs: &ChipSpecs, params: &mut [u8]) -> NvStatus {
     if params.len() < 12 {
         return NvStatus::INVALID_ARGUMENT;
     }
-    let sm_khz = if specs.gb202_row {
-        2_407_000
-    } else {
-        1_530_000
-    };
-    let mem_khz = if specs.gb202_row { 14_000_000 } else { 877_000 };
+    let (sm_khz, mem_khz) = specs.clocks_khz;
     // Preserve params[0x04..0x10] (clkInfoListSize + NvP64 clkInfoList) when called as
     // pointer-bearing NV2080_CTRL_CMD_CLK_GET_INFO (0x2080_1002); admin.rs marshals entries.
     if params.len() == 16 && rd32(params, 0x04) > 0 && rd32(params, 0x04) <= 32 {
@@ -833,11 +1009,7 @@ fn handle_pmgr_power(specs: &ChipSpecs, params: &mut [u8]) -> NvStatus {
     if params.len() < 12 {
         return NvStatus::INVALID_ARGUMENT;
     }
-    let (draw_mw, limit_mw) = if specs.gb202_row {
-        (42_000, 575_000)
-    } else {
-        (38_000, 300_000)
-    };
+    let (draw_mw, limit_mw) = specs.power_mw;
     wr32(params, 0x00, draw_mw);
     wr32(params, 0x04, limit_mw);
     wr32(params, 0x08, limit_mw);
@@ -1085,7 +1257,7 @@ pub(super) fn dispatch_registered(
         }
         cmd::NV2080_CTRL_CMD_FB_GET_INFO_V2 => handle_fb_info_v2(&specs, params),
         cmd::NV2080_CTRL_CMD_MC_GET_ARCH_INFO => handle_mc_arch_info(identity, params),
-        cmd::NV2080_CTRL_CMD_BUS_GET_PCI_INFO => handle_bus_pci_info(&specs, params),
+        cmd::NV2080_CTRL_CMD_BUS_GET_PCI_INFO => handle_bus_pci_info(identity, &specs, params),
         cmd::NV2080_CTRL_CMD_BUS_GET_PCI_BAR_INFO => handle_bus_pci_bar_info(&specs, params),
         cmd::NV2080_CTRL_CMD_BUS_GET_INFO_V2 => handle_bus_info_v2(&specs, params),
         cmd::NV2080_CTRL_CMD_BUS_GET_C2C_INFO | 0x2080_012f | 0x2080_2a03 => {
@@ -1183,7 +1355,10 @@ pub(super) fn dispatch_registered(
             }
             let phys_gpc_id = rd32(params, 0);
             let active_gpc_mask: u32 = match identity.map(|id| id.arch_family) {
-                Some(ArchFamily::Blackwell2) => 0x07ff, // GB202: 11 active GPCs (GPC11 floorswept)
+                // GB202: 11 active GPCs (GPC11 floorswept). The other Blackwell2
+                // dies have no capture: every physical GPC reads as absent.
+                Some(ArchFamily::Blackwell2) if specs.gb202_row => 0x07ff,
+                Some(ArchFamily::Blackwell2) => 0,
                 Some(ArchFamily::Ada | ArchFamily::Hopper) => 0x0fff,
                 _ => 0x003f,
             };
@@ -1203,9 +1378,12 @@ pub(super) fn dispatch_registered(
             if params.len() < 40 {
                 return NvStatus::INVALID_ARGUMENT;
             }
-            const GB202_ZCULL_INFO: [u32; 10] = [
-                0x550, 0x20, 0x2a80, 0x1400, 0x160, 0x180, 0x900, 0x10, 0x550, 0x40,
-            ];
+            // The geometry was captured on GB202 and nowhere else, so only that
+            // chip gets it. A started adapter of another chip sends
+            // this control to its firmware and never reaches this table.
+            if !specs.gb202_row {
+                return NvStatus::NOT_SUPPORTED;
+            }
             for (i, &v) in GB202_ZCULL_INFO.iter().enumerate() {
                 wr32(params, i * 4, v);
             }
@@ -1250,12 +1428,7 @@ pub(super) fn dispatch_registered(
                 return NvStatus::INVALID_ARGUMENT;
             }
             let count = rd32(params, 4).min(32) as usize;
-            let (gr_khz, mem_khz, vid_khz) = match identity.map(|id| id.arch_family) {
-                Some(ArchFamily::Volta) => (1_530_000u32, 877_000u32, 1_350_000u32),
-                Some(ArchFamily::Hopper) => (1_980_000u32, 2_619_000u32, 1_650_000u32),
-                Some(ArchFamily::Ada) => (2_520_000u32, 10_501_000u32, 1_950_000u32),
-                _ => (2_407_000u32, 14_001_000u32, 1_950_000u32),
-            };
+            let (gr_khz, mem_khz, vid_khz) = rated_clocks_khz(identity);
             for i in 0..count {
                 let base = 8 + i * 0x30;
                 if base + 0x30 > params.len() {
@@ -1368,12 +1541,7 @@ pub(super) fn dispatch_registered(
                 return NvStatus::INVALID_ARGUMENT;
             }
             let vpstate_id = rd32(params, 0);
-            let boost_khz = match identity.map(|id| id.arch_family) {
-                Some(ArchFamily::Volta) => 1_530_000u32,
-                Some(ArchFamily::Hopper) => 1_980_000u32,
-                Some(ArchFamily::Ada) => 2_520_000u32,
-                _ => 2_407_000u32,
-            };
+            let boost_khz = rated_clocks_khz(identity).0;
             let freq = if vpstate_id == 0x400 || vpstate_id == 0x100 {
                 boost_khz
             } else {
