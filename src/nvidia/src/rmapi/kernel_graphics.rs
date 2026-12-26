@@ -52,7 +52,7 @@ pub const fn needs_gr_scrubber(boot_id: BootId) -> bool {
 }
 
 /// Lifecycle tracker for NVIDIA's TU10x Bug 4208224 GR scrubber channel (`#246`).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Debug, Default, PartialEq, Eq)]
 pub struct GrScrubberWar {
     active: bool,
 }
