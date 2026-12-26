@@ -960,7 +960,7 @@ pub(crate) unsafe fn handle_admin_rm_control_nvos54(
             let keep_local_first = matches!(req.cmd, 0x2080_0406 | 0x0080_0289 | 0x2080_0142);
             let can_gsp = !keep_local_first
                 && !gsp_ptr.is_null()
-                && matches!(req.cmd >> 16, 0x0080 | 0x2080)
+                && matches!(req.cmd >> 16, 0x0073 | 0x0080 | 0x2080)
                 && nv_win_core::gpu::gsp_pointer_controls::forwards_flat(
                     nv_win_core::gpu::gsp_rpc::GspAbiVersion::R620,
                     req.cmd,

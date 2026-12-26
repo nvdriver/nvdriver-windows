@@ -8464,3 +8464,217 @@ fn get_pid_info_reports_live_wddm_resident_allocations() {
         assert_eq!((ctx.allocations.count, crate::host::pool_balance()), (0, 0));
     });
 }
+
+#[test]
+fn admin_rm_control_forwards_flat_0073_and_blocks_pointer_0073() {
+    use crate::dma::{DmaAllocation, DEFAULT_DMA_MAX_PHYS};
+    use nv_win_abi::wddm::{
+        esc_id, NvAdminIoctlHeader, NvlEscapeHeader, PciResourceBar, RmAlloc21,
+        NVL_ESC_CLIENT_SIGNATURE, NVL_ESC_HEADER_BYTES, NVL_ESC_SIGNATURE, NVL_ESC_STATUS_SUCCESS,
+        NVL_ESC_VERSION_1_2,
+    };
+    use nv_win_abi::{NvStatus, RmControl, Wire};
+    use nv_win_core::gpu::gsp_rpc::{
+        func, pack_message_620, RmAllocHeader, RpcHeader, MSG_PAGE_BYTES, NVDM_TYPE_RM_RPC,
+        NV_PGSP_QUEUE_TAIL_0, RM_ALLOC_HEADER_BYTES, RM_CONTROL_HEADER_BYTES,
+    };
+    use nv_win_core::rmapi::{rm_class, RmServer};
+
+    let alloc = |rm: &mut RmServer, h_root: u32, h_parent: u32, h_new: u32, class: u32| -> u32 {
+        let mut buf = [0u8; NVL_ESC_HEADER_BYTES + RmAlloc21::SIZE];
+        NvlEscapeHeader {
+            signature: NVL_ESC_SIGNATURE,
+            version: NVL_ESC_VERSION_1_2,
+            size: buf.len() as u32,
+            client_signature: NVL_ESC_CLIENT_SIGNATURE,
+            escape_id: esc_id::RM_ALLOC_NVOS21,
+            reserved0: [0; 3],
+            context_id: 0,
+            reserved1: [0; 3],
+        }
+        .encode(&mut buf[..NVL_ESC_HEADER_BYTES])
+        .unwrap();
+        RmAlloc21 {
+            h_root,
+            h_parent,
+            h_new,
+            class,
+            params: 0,
+            status: 0,
+            _pad: 0,
+        }
+        .encode(&mut buf[NVL_ESC_HEADER_BYTES..])
+        .unwrap();
+        rm.dispatch_nvl_escape(None, &mut buf).unwrap();
+        let out = RmAlloc21::decode(&buf[NVL_ESC_HEADER_BYTES..]).unwrap();
+        assert_eq!(out.status, NvStatus::OK.0);
+        out.h_new
+    };
+
+    with_adapter(|ctx| {
+        ctx.bar0_map = unsafe {
+            MappedBar0::map(PciResourceBar {
+                bar_index: 0,
+                flags: 0,
+                physical_address: 0x1000,
+                size: 0x112000,
+            })
+        }
+        .unwrap();
+        ctx.gsp_session = unsafe { GspRuntimeSession::alloc_uninit() };
+        assert!(!ctx.gsp_session.is_null());
+        let gsp = unsafe { &mut *ctx.gsp_session };
+        gsp.shm_dma = unsafe {
+            DmaAllocation::alloc_coherent(gsp.queues.total_bytes() as usize, DEFAULT_DMA_MAX_PHYS)
+        };
+        assert!(gsp.shm_dma.is_some());
+        gsp.ready = true;
+        gsp.static_info.internal_client = 0xc1d0_0001;
+        gsp.static_info.internal_device = 0x0080_0001;
+        gsp.internal_subdevice = 0x2080_0001;
+
+        let client = alloc(&mut ctx.rm_server, 0, 0, 0, rm_class::NV01_ROOT_CLIENT);
+        let dev = alloc(
+            &mut ctx.rm_server,
+            client,
+            client,
+            0x0080_0001,
+            rm_class::NV01_DEVICE_0,
+        );
+        let disp = alloc(&mut ctx.rm_server, client, dev, 0x0073_0009, 0x0073);
+
+        // Pre-populate GSP replies for lazy NV04_DISPLAY_COMMON alloc (seq 0) and
+        // NV0073_CTRL_CMD_SYSTEM_GET_NUM_HEADS (0x0073_0102, seq 1).
+        {
+            let mut body = [0u8; RM_ALLOC_HEADER_BYTES];
+            RmAllocHeader {
+                client: 0xc1d0_0001,
+                parent: 0x0080_0001,
+                object: GspRuntimeSession::INTERNAL_DISP_COMMON_HANDLE,
+                class: GspRuntimeSession::INTERNAL_DISP_COMMON_CLASS,
+                status: 0,
+                params_size: 0,
+            }
+            .encode(&[], &mut body)
+            .unwrap();
+            let mut rpc = RpcHeader::request(func::GSP_RM_ALLOC, body.len() as u32, 0, 0);
+            rpc.rpc_result = 0;
+            let mut page = [0u8; MSG_PAGE_BYTES];
+            pack_message_620(&mut page, NVDM_TYPE_RM_RPC, &rpc, &body, false, None).unwrap();
+            let off = gsp.queues.msgq_entry(0) as usize;
+            let mem = unsafe { gsp.shm_dma.as_mut().unwrap().as_bytes_mut() };
+            mem[off..off + MSG_PAGE_BYTES].copy_from_slice(&page);
+        }
+        {
+            let total = RM_CONTROL_HEADER_BYTES + 12;
+            let mut body = std::vec![0u8; total];
+            for (i, v) in [
+                0xc1d0_0001u32,
+                GspRuntimeSession::INTERNAL_DISP_COMMON_HANDLE,
+                0x0073_0102,
+                0,
+                12,
+                0,
+                0,
+                0,
+                0,
+                0,
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                body[4 * i..4 * i + 4].copy_from_slice(&v.to_le_bytes());
+            }
+            body[RM_CONTROL_HEADER_BYTES + 8..RM_CONTROL_HEADER_BYTES + 12]
+                .copy_from_slice(&4u32.to_le_bytes());
+            let mut rpc = RpcHeader::request(func::GSP_RM_CONTROL, total as u32, 1, 0);
+            rpc.rpc_result = 0;
+            let mut page = [0u8; MSG_PAGE_BYTES];
+            pack_message_620(&mut page, NVDM_TYPE_RM_RPC, &rpc, &body, false, None).unwrap();
+            let off = gsp.queues.msgq_entry(1) as usize;
+            let mem = unsafe { gsp.shm_dma.as_mut().unwrap().as_bytes_mut() };
+            mem[off..off + MSG_PAGE_BYTES].copy_from_slice(&page);
+        }
+        ctx.bar0_map.write32(NV_PGSP_QUEUE_TAIL_0, 2);
+
+        const ESC_LEN: usize = NVL_ESC_HEADER_BYTES + RmControl::SIZE;
+        const PAYLOAD_OFF: usize = NvAdminIoctlHeader::SIZE + NVL_ESC_HEADER_BYTES;
+        const TOTAL: usize = NvAdminIoctlHeader::SIZE + ESC_LEN;
+        let build_buf = |cmd: u32, params_ptr: u64, params_size: u32| -> [u8; TOTAL] {
+            let mut buf = [0u8; TOTAL];
+            NvAdminIoctlHeader {
+                adapter_id: 0,
+                flags: 0,
+                escape_size: ESC_LEN as u32,
+            }
+            .encode(&mut buf[..NvAdminIoctlHeader::SIZE])
+            .unwrap();
+            NvlEscapeHeader {
+                signature: NVL_ESC_SIGNATURE,
+                version: NVL_ESC_VERSION_1_2,
+                size: ESC_LEN as u32,
+                client_signature: NVL_ESC_CLIENT_SIGNATURE,
+                escape_id: esc_id::RM_CONTROL,
+                reserved0: [0; 3],
+                context_id: 0,
+                reserved1: [0; 3],
+            }
+            .encode(&mut buf[NvAdminIoctlHeader::SIZE..PAYLOAD_OFF])
+            .unwrap();
+            RmControl {
+                h_client: client,
+                h_object: disp,
+                cmd,
+                flags: 0,
+                params: params_ptr,
+                params_size,
+                status: 0x1234_5678,
+            }
+            .encode(&mut buf[PAYLOAD_OFF..PAYLOAD_OFF + RmControl::SIZE])
+            .unwrap();
+            buf
+        };
+
+        let ctx_ptr = core::ptr::from_mut(ctx);
+        // Flat 0x0073_0102 routes through NvAdminDevice -> lazy NV04_DISPLAY_COMMON alloc -> GSP.
+        let mut heads = std::boxed::Box::new([0u8; 12]);
+        assert!((heads.as_ptr() as u64) < 0x0000_7fff_ffff_0000);
+        let mut ok_buf = build_buf(0x0073_0102, heads.as_mut_ptr() as u64, 12);
+        assert_eq!(
+            unsafe { crate::admin::handle_admin_rm_control_nvos54(ctx_ptr, &mut ok_buf) },
+            Ok(TOTAL)
+        );
+        assert_eq!(
+            u32::from_le_bytes(
+                ok_buf[NvAdminIoctlHeader::SIZE + 0x2c..NvAdminIoctlHeader::SIZE + 0x30]
+                    .try_into()
+                    .unwrap()
+            ),
+            NVL_ESC_STATUS_SUCCESS
+        );
+        let decoded_ok =
+            RmControl::decode(&ok_buf[PAYLOAD_OFF..PAYLOAD_OFF + RmControl::SIZE]).unwrap();
+        assert_eq!(decoded_ok.status, NvStatus::OK.0);
+        assert_eq!(u32::from_le_bytes(heads[8..12].try_into().unwrap()), 4);
+        assert_eq!(unsafe { (*ctx.gsp_session).rpc_seq }, 2);
+
+        // Pointer-bearing 0x0073_0120 must remain excluded by forwards_flat and send zero GSP RPCs.
+        let mut acpi = std::boxed::Box::new([0u8; 16]);
+        assert!((acpi.as_ptr() as u64) < 0x0000_7fff_ffff_0000);
+        let mut ptr_buf = build_buf(0x0073_0120, acpi.as_mut_ptr() as u64, 16);
+        assert_eq!(
+            unsafe { crate::admin::handle_admin_rm_control_nvos54(ctx_ptr, &mut ptr_buf) },
+            Ok(TOTAL)
+        );
+        let decoded_ptr =
+            RmControl::decode(&ptr_buf[PAYLOAD_OFF..PAYLOAD_OFF + RmControl::SIZE]).unwrap();
+        assert_eq!(decoded_ptr.status, NvStatus::NOT_SUPPORTED.0);
+        assert_eq!(unsafe { (*ctx.gsp_session).rpc_seq }, 2);
+
+        unsafe {
+            GspRuntimeSession::destroy(ctx.gsp_session);
+            ctx.gsp_session = core::ptr::null_mut();
+            ctx.bar0_map.unmap();
+        }
+    });
+}
