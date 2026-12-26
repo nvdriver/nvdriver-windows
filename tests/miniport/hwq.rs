@@ -444,17 +444,34 @@ fn a_reset_takes_the_channel_and_the_queue_refuses_work_after_it() {
 }
 
 #[test]
-fn present_on_a_tracked_queue_is_refused() {
+fn present_on_a_tracked_queue_succeeds_and_writes_nothing() {
     with_adapter(Some(TRACK), |ctx| {
         let mut c = context(ctx, 1, 0);
         let queue = create(&mut c);
-        let mut args = 0u64;
+        // `DXGKARG_PRESENT` up to its flags.
+        let mut args = [0u64; 16];
+        args[0] = 0x1234_0000;
+        args[1] = 0x1000;
+        let before = args;
         let status = unsafe {
-            crate::dxgk::dxgk_ddi_present_to_hw_queue(queue.cast(), from_mut(&mut args).cast())
+            crate::dxgk::dxgk_ddi_present_to_hw_queue(queue.cast(), args.as_mut_ptr().cast())
         };
-        assert_eq!(status, NOT_SUPPORTED);
+        assert_eq!(status, 0);
+        assert_eq!(args, before);
         unsafe { dxgk_ddi_destroy_hw_queue(queue.cast()) };
     });
+}
+
+/// The path of a present: `DxgkDdiSignalMonitoredFence` writes the record and
+/// the release into the buffer, and the queue submission takes that record.
+#[test]
+fn a_present_buffer_with_the_signal_record_is_admitted() {
+    let mut private = [0xffu8; nv_win_core::scheduler::monitored_fence::PRIVATE_BYTES];
+    assert!(!run::admits_kernel(&private));
+    nv_win_core::scheduler::monitored_fence::initialize_private(&mut private, 0x1000, 0x2000, 1, 2);
+    assert!(run::admits_kernel(&private));
+    // As a user-mode record it has no header.
+    assert!(!run::admits(&private));
 }
 
 #[test]
@@ -475,3 +492,56 @@ fn waiting_work_of_a_queue_can_be_dropped_and_is_not_finished() {
     assert!(gpu.sent.is_empty());
     assert_eq!(table.in_flight(a), 1);
 }
+
+/// End to end: what `DxgkDdiSignalMonitoredFence` leaves in the buffer of a
+/// present is accepted by the submit callback with the present flag only.
+#[test]
+fn a_signalled_present_buffer_is_submitted_with_the_present_flag() {
+    with_adapter(Some(TRACK), |ctx| {
+        let mut c = context(ctx, 1, 0);
+        let queue = create(&mut c);
+        let h = unsafe { (*queue).handle };
+        ctx.wddm_state.hwq.bind(h, channel_key(h));
+        let mut dma = Box::new(Page([0; 0x1000]));
+        let mut private = [0u64; 0x100];
+        let mut signal: crate::dxgk::DxgkArgSignalMonitoredFence = unsafe { core::mem::zeroed() };
+        signal.kernel_submission_type = 1;
+        signal.p_dma_buffer = dma.0.as_mut_ptr().cast();
+        signal.dma_buffer_gpu_va = 0x10_0000;
+        signal.dma_size = 0x1000;
+        signal.p_dma_buffer_private_data = private.as_mut_ptr().cast();
+        signal.dma_buffer_private_data_size = 0x800;
+        signal.monitored_fence_gpu_va = 0x20000;
+        signal.monitored_fence_value = 1;
+        signal.h_hw_queue = queue.cast();
+        let status = unsafe {
+            crate::dxgk::dxgk_ddi_signal_monitored_fence(from_mut(&mut *c).cast(), &mut signal)
+        };
+        assert_eq!(status, 0);
+        let written = 0x1000 - signal.dma_size;
+        assert_ne!(written, 0);
+        let mut a: DxgkArgSubmitCommandToHwQueue = unsafe { core::mem::zeroed() };
+        a.h_hw_queue = queue.cast();
+        a.hw_queue_progress_fence_id = 1;
+        a.dma_buffer_virtual_address = 0x10_0000;
+        a.dma_buffer_size = written;
+        a.dma_buffer_private_data = private.as_mut_ptr().cast();
+        a.dma_buffer_private_data_size = 0x800;
+        let adapter: Pvoid = from_mut(ctx).cast();
+        // Without the flag it is read as user-mode data, which it is not.
+        assert_eq!(
+            unsafe { dxgk_ddi_submit_command_to_hw_queue(adapter, &a) },
+            NOT_SUPPORTED
+        );
+        a.flags = 2;
+        assert_eq!(
+            unsafe { dxgk_ddi_submit_command_to_hw_queue(adapter, &a) },
+            0
+        );
+        assert_eq!(ctx.wddm_state.hwq.in_flight(h), 1);
+        unsafe { dxgk_ddi_destroy_hw_queue(queue.cast()) };
+    });
+}
+
+#[repr(C, align(4096))]
+struct Page([u8; 0x1000]);
