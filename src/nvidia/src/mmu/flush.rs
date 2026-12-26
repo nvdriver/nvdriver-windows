@@ -131,6 +131,7 @@ mod tests {
             || clock.get(),
             || {
                 pauses += 1;
+                assert!(pauses <= 200, "fb_flush_wait exceeded bounded pause count");
                 clock.set(clock.get() + 1_000_000);
             },
         );
@@ -138,8 +139,28 @@ mod tests {
     }
 
     #[test]
-    fn fb_flush_wait_completes_fast_and_stops_at_once_on_bus_loss() {
+    fn fb_flush_wait_completes_fast_timed_times_out_and_stops_on_bus_loss() {
+        // Fast-path completion before consulting the clock.
         assert_eq!(run_fb_flush_wait(2, 0b10), (true, 3, 0));
+
+        // Timed completion after exceeding FB_FLUSH_FAST_READS (reaches pause()).
+        let fast = u64::from(FB_FLUSH_FAST_READS);
+        assert_eq!(run_fb_flush_wait(fast + 5, 0b01), (true, fast + 6, 5));
+
+        // Still busy past the 100 ms timeout returns false (101 pauses at 1 ms/pause,
+        // plus one final post-expiry read).
+        let (ok, reads, pauses) = run_fb_flush_wait(u64::MAX, 0b01);
+        assert!(!ok);
+        assert_eq!(pauses, 101);
+        assert_eq!(reads, fast + 101 + 2);
+
+        // Late completion on the final read right after the deadline returns true.
+        assert_eq!(
+            run_fb_flush_wait(fast + 101 + 1, 0b01),
+            (true, fast + 101 + 2, 101)
+        );
+
+        // Immediate bus loss on first read.
         assert_eq!(run_fb_flush_wait(u64::MAX, u32::MAX), (false, 1, 0));
 
         // Bus lost after transitioning into the timed wait loop.
