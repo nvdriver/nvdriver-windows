@@ -222,6 +222,11 @@ pub fn forwards_flat(abi: GspAbiVersion, cmd: u32) -> bool {
     {
         return false;
     }
+    // Stock 621.47 answers these in host RM: the timer queries, and the test-only
+    // controls with status 0x7e (issues #216, #243). Measured on GB202.
+    if abi == GspAbiVersion::R620 && crate::rmapi::stock_local::keeps_local(cmd) {
+        return false;
+    }
     !holds_user_pointer(abi, cmd)
 }
 
