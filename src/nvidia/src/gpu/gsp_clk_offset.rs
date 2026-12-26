@@ -425,6 +425,7 @@ pub struct ClkDomainTracker {
     pub applied_khz: i32,
     pub uncertain: bool,
     overflow: bool,
+    external_uncertain: bool,
     attempt_len: u8,
     attempts_khz: [i32; 4],
     suppressed_valid: bool,
@@ -450,7 +451,7 @@ impl ClkDomainTracker {
         if !self.uncertain {
             return false;
         }
-        if self.overflow || self.attempt_len == 0 {
+        if self.overflow || self.external_uncertain || self.attempt_len == 0 {
             return true;
         }
         let len = self.attempt_len as usize;
@@ -496,6 +497,7 @@ impl ClkDomainTracker {
         self.applied_khz = khz;
         self.uncertain = false;
         self.overflow = false;
+        self.external_uncertain = false;
         self.attempt_len = 0;
         self.suppressed_valid = false;
     }
@@ -529,6 +531,7 @@ impl ClkDomainTracker {
     pub fn clear_uncertain(&mut self) {
         self.uncertain = false;
         self.overflow = false;
+        self.external_uncertain = false;
         self.attempt_len = 0;
     }
 
@@ -539,6 +542,7 @@ impl ClkDomainTracker {
     pub fn mark_external_ambiguous(&mut self) {
         if self.is_owned() {
             self.uncertain = true;
+            self.external_uncertain = true;
         }
     }
 
@@ -549,6 +553,7 @@ impl ClkDomainTracker {
         self.applied_khz = 0;
         self.uncertain = false;
         self.overflow = false;
+        self.external_uncertain = false;
         self.attempt_len = 0;
     }
 
@@ -900,10 +905,14 @@ mod tests {
         // An ambiguous positive raise MUST trigger restore.
         t.record_ambiguous(50_000);
         assert!(t.may_be_raised());
-        // External ambiguity with no host candidate list conservatively triggers restore.
+        // External ambiguity after a negative candidate MUST still trigger restore.
         let mut ext = ClkDomainTracker::default();
         ext.record_confirmed(-200, -100_000);
+        ext.record_ambiguous(-150_000);
+        assert!(!ext.may_be_raised());
         ext.mark_external_ambiguous();
         assert!(ext.may_be_raised());
+        ext.clear_uncertain();
+        assert!(!ext.may_be_raised());
     }
 }
