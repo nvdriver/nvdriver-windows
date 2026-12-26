@@ -466,15 +466,21 @@ impl Wire for RmDupObject {
     }
 }
 
-/// 24-byte `NVOS57_PARAMETERS` (`RM_SHARE = 0x0500002C`) payload at `+0x30`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// 24-byte `NVOS57_PARAMETERS` (`RM_SHARE = 0x0500002C`) payload at `+0x30`:
+/// `hClient` (+0x00), `hObject` (+0x04), inline 12-byte `RS_SHARE_POLICY`
+/// (`target` +0x08, `accessMask` +0x0c, `type` +0x10, `action` +0x12, pad +0x13),
+/// and `status` (+0x14).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[repr(C)]
 pub struct RmShare {
     pub h_client: u32,
     pub h_object: u32,
-    pub share_policy: u64,
+    pub target: u32,
+    pub access_mask: u32,
+    pub share_type: u16,
+    pub action: u8,
+    pub _pad: u8,
     pub status: u32,
-    pub _pad: u32,
 }
 
 impl Wire for RmShare {
@@ -485,9 +491,12 @@ impl Wire for RmShare {
         Ok(Self {
             h_client: u32::from_le_bytes(bytes[0..4].try_into().unwrap()),
             h_object: u32::from_le_bytes(bytes[4..8].try_into().unwrap()),
-            share_policy: u64::from_le_bytes(bytes[8..16].try_into().unwrap()),
-            status: u32::from_le_bytes(bytes[16..20].try_into().unwrap()),
-            _pad: u32::from_le_bytes(bytes[20..24].try_into().unwrap()),
+            target: u32::from_le_bytes(bytes[8..12].try_into().unwrap()),
+            access_mask: u32::from_le_bytes(bytes[12..16].try_into().unwrap()),
+            share_type: u16::from_le_bytes(bytes[16..18].try_into().unwrap()),
+            action: bytes[18],
+            _pad: bytes[19],
+            status: u32::from_le_bytes(bytes[20..24].try_into().unwrap()),
         })
     }
 
@@ -496,9 +505,12 @@ impl Wire for RmShare {
         bytes.fill(0);
         bytes[0..4].copy_from_slice(&self.h_client.to_le_bytes());
         bytes[4..8].copy_from_slice(&self.h_object.to_le_bytes());
-        bytes[8..16].copy_from_slice(&self.share_policy.to_le_bytes());
-        bytes[16..20].copy_from_slice(&self.status.to_le_bytes());
-        bytes[20..24].copy_from_slice(&self._pad.to_le_bytes());
+        bytes[8..12].copy_from_slice(&self.target.to_le_bytes());
+        bytes[12..16].copy_from_slice(&self.access_mask.to_le_bytes());
+        bytes[16..18].copy_from_slice(&self.share_type.to_le_bytes());
+        bytes[18] = self.action;
+        bytes[19] = self._pad;
+        bytes[20..24].copy_from_slice(&self.status.to_le_bytes());
         Ok(())
     }
 }
@@ -1660,6 +1672,30 @@ mod tests {
         let mut b64 = [0u8; RmMapMemoryDma::SIZE];
         dma.encode(&mut b64).unwrap();
         assert_eq!(RmMapMemoryDma::decode(&b64).unwrap(), dma);
+
+        assert_eq!(size_of::<RmShare>(), 24);
+        assert_eq!(offset_of!(RmShare, h_client), 0x00);
+        assert_eq!(offset_of!(RmShare, h_object), 0x04);
+        assert_eq!(offset_of!(RmShare, target), 0x08);
+        assert_eq!(offset_of!(RmShare, access_mask), 0x0c);
+        assert_eq!(offset_of!(RmShare, share_type), 0x10);
+        assert_eq!(offset_of!(RmShare, action), 0x12);
+        assert_eq!(offset_of!(RmShare, status), 0x14);
+
+        let share = RmShare {
+            h_client: 0xc1d0_0001,
+            h_object: 0x3001,
+            target: 0xc1d0_0002,
+            access_mask: 1,
+            share_type: 3,
+            action: 4,
+            _pad: 0,
+            status: 0x1f,
+        };
+        let mut b24 = [0u8; RmShare::SIZE];
+        share.encode(&mut b24).unwrap();
+        assert_eq!(RmShare::decode(&b24).unwrap(), share);
+        assert_eq!(u32::from_le_bytes(b24[20..24].try_into().unwrap()), 0x1f);
 
         let inline_ctrl = RmControlInlineHeader {
             h_client: 0xc1d0_0001,

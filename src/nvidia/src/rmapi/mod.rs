@@ -35,6 +35,7 @@ pub mod cpu;
 pub mod engines;
 pub mod escape_table;
 pub mod gpu_info;
+pub mod kernel_graphics;
 pub mod set_gate;
 pub mod stock_local;
 pub use controls::fill_gr_info_entries;
@@ -223,6 +224,8 @@ pub struct RmServer {
     /// Elapsed time in nanoseconds from a clock that setting the system time does not
     /// move, and its reading when it was set.
     elapsed_source: Option<(fn() -> u64, u64)>,
+    /// Current `NV2080_CTRL_GPU_RECOVERY_ACTION_*` derived from GSP-RM `RECOVERY_ACTION` events.
+    recovery_action: u32,
     clocks: Option<ClockTelemetry>,
     wide_memory: Option<WideMemoryFields>,
     base_private: Option<BasePrivateFields>,
@@ -266,6 +269,7 @@ impl RmServer {
             time_source: None,
             load_unix_ns: None,
             elapsed_source: None,
+            recovery_action: 0,
             clocks: None,
             wide_memory: None,
             base_private: None,
@@ -275,6 +279,12 @@ impl RmServer {
             heap_owners: [const { None }; MAX_OBJECTS],
             spaces: va::Spaces::new(),
         }
+    }
+
+    /// Updates the current `NV2080_CTRL_GPU_RECOVERY_ACTION_*` value mirrored from
+    /// firmware `RECOVERY_ACTION` events for host-side `0x2080_01b2` queries (#208).
+    pub fn set_recovery_action(&mut self, action: u32) {
+        self.recovery_action = action;
     }
 
     /// Initializes a zero-filled `RmServer` in-place with zero stack allocation.
@@ -293,6 +303,7 @@ impl RmServer {
         self.zcull_info = None;
         self.vram_used = 0;
         self.resident_bytes = 0;
+        self.recovery_action = 0;
         self.registration = identity::Registration::EMPTY;
         self.clocks = None;
         self.wide_memory = None;
@@ -1132,6 +1143,7 @@ impl RmServer {
                 },
                 load_unix_us: self.load_unix_ns.map(|ns| ns / 1_000),
                 gb202: capabilities::gb202(identity),
+                recovery_action: self.recovery_action,
             };
             if let Some(status) = stock_local::answer_with(cmd, params, host) {
                 return status;
@@ -1648,13 +1660,46 @@ impl RmServer {
         Ok(NVL_ESC_STATUS_SUCCESS)
     }
 
+    const SHARE_TYPE_CLIENT: u16 = 3;
+    const SHARE_TYPE_MAX: u16 = 8;
+    const SHARE_ACTION_REVOKE: u8 = 1 << 0;
+    const SHARE_ACTION_VALID_MASK: u8 = 0x7;
+
+    fn share_needs_client_target(share_type: u16, action: u8) -> bool {
+        share_type == Self::SHARE_TYPE_CLIENT && (action & Self::SHARE_ACTION_REVOKE) == 0
+    }
+
+    /// Validates `RM_SHARE` (`NVOS57_PARAMETERS`) policy arguments (`action`, `share_type`,
+    /// and zero non-revoke `RS_SHARE_TYPE_CLIENT` target) before inspecting handle existence.
+    fn validate_share_args(target: u32, share_type: u16, action: u8) -> NvStatus {
+        // rs_access.h: RS_SHARE_ACTION_FLAG_REVOKE (bit 0), _REQUIRE (bit 1), _COMPOSE (bit 2).
+        if action & !Self::SHARE_ACTION_VALID_MASK != 0 {
+            return NvStatus::INVALID_ARGUMENT;
+        }
+        // `serverShareResourceAccess` (rs_server.c): share_type must be below RS_SHARE_TYPE_MAX.
+        if share_type >= Self::SHARE_TYPE_MAX {
+            return NvStatus::INVALID_ARGUMENT;
+        }
+        if Self::share_needs_client_target(share_type, action) && target == 0 {
+            return NvStatus::INVALID_ARGUMENT;
+        }
+        NvStatus::OK
+    }
+
     #[inline(never)]
     fn handle_share(&self, payload: &mut [u8]) -> Result<(), NvStatus> {
         let mut req = RmShare::decode(payload).map_err(|_| NvStatus::INVALID_ARGUMENT)?;
+        let arg_status = Self::validate_share_args(req.target, req.share_type, req.action);
         req.status = if !self.has_client(req.h_client) {
             NvStatus::INVALID_CLIENT.0
+        } else if arg_status != NvStatus::OK {
+            arg_status.0
         } else if !self.has_object(req.h_client, req.h_object) {
             NvStatus::OBJECT_NOT_FOUND.0
+        } else if Self::share_needs_client_target(req.share_type, req.action)
+            && !self.has_client(req.target)
+        {
+            NvStatus::INVALID_OBJECT_HANDLE.0
         } else {
             NvStatus::OK.0
         };
@@ -4530,9 +4575,12 @@ pub(crate) mod tests {
         RmShare {
             h_client,
             h_object: 0x3001,
-            share_policy: 1,
-            status: 0,
+            target: 0,
+            access_mask: 1,
+            share_type: 1,
+            action: 0,
             _pad: 0,
+            status: 0,
         }
         .encode(&mut share_buf[0x30..0x48])
         .unwrap();
@@ -4540,6 +4588,199 @@ pub(crate) mod tests {
             .unwrap();
         assert_eq!(
             RmShare::decode(&share_buf[0x30..0x48]).unwrap().status,
+            NvStatus::OK.0
+        );
+    }
+
+    #[test]
+    fn rm_share_validates_policy_args_before_object_lookup() {
+        let mut srv = RmServer::new();
+        let gb202_boot42 = (0x1b2 << 20) | (0xa << 16) | (0x1 << 12);
+        let gb202 = ProbedIdentity {
+            boot0: 0,
+            boot42: gb202_boot42,
+            boot_id: BootId::decode(0, gb202_boot42),
+            arch_family: ArchFamily::Blackwell2,
+            gsp_abi: GspAbiVersion::R620,
+            gsp_firmware: Some("gsp_ga10x.bin"),
+            pci_device_id: 0,
+            pci_subsys_id: 0,
+        };
+        let c1 = srv
+            .alloc_object(0, 0, 0, rm_class::NV01_ROOT_CLIENT)
+            .unwrap();
+        let c2 = srv
+            .alloc_object(0, 0, 0, rm_class::NV01_ROOT_CLIENT)
+            .unwrap();
+        let dev = srv
+            .alloc_object(c1, c1, 0x3001, rm_class::NV01_DEVICE_0)
+            .unwrap();
+        let missing = 0xdead_beef;
+
+        let run_share = |srv: &mut RmServer, req: RmShare| -> u32 {
+            let mut buf = [0u8; 0x48];
+            make_nvl_hdr(esc_id::RM_SHARE, 0x48)
+                .encode(&mut buf[..0x30])
+                .unwrap();
+            req.encode(&mut buf[0x30..0x48]).unwrap();
+            srv.dispatch_nvl_escape(Some(gb202), &mut buf).unwrap();
+            RmShare::decode(&buf[0x30..0x48]).unwrap().status
+        };
+
+        // Invalid client still takes precedence over policy args and object lookup.
+        assert_eq!(
+            run_share(
+                &mut srv,
+                RmShare {
+                    h_client: 0xc1d0_9999,
+                    h_object: missing,
+                    share_type: 99,
+                    action: 0x8,
+                    access_mask: 1,
+                    ..Default::default()
+                }
+            ),
+            NvStatus::INVALID_CLIENT.0
+        );
+
+        // Invalid action bits, share_type >= SHARE_TYPE_MAX, and zero non-revoke CLIENT target
+        // return INVALID_ARGUMENT even when the object handle does not exist.
+        assert_eq!(
+            run_share(
+                &mut srv,
+                RmShare {
+                    h_client: c1,
+                    h_object: missing,
+                    share_type: 1,
+                    action: 0x8,
+                    access_mask: 1,
+                    ..Default::default()
+                }
+            ),
+            NvStatus::INVALID_ARGUMENT.0
+        );
+        assert_eq!(
+            run_share(
+                &mut srv,
+                RmShare {
+                    h_client: c1,
+                    h_object: missing,
+                    share_type: RmServer::SHARE_TYPE_MAX,
+                    action: 0,
+                    access_mask: 1,
+                    ..Default::default()
+                }
+            ),
+            NvStatus::INVALID_ARGUMENT.0
+        );
+        assert_eq!(
+            run_share(
+                &mut srv,
+                RmShare {
+                    h_client: c1,
+                    h_object: missing,
+                    share_type: 99,
+                    action: 0,
+                    access_mask: 1,
+                    ..Default::default()
+                }
+            ),
+            NvStatus::INVALID_ARGUMENT.0
+        );
+        assert_eq!(
+            run_share(
+                &mut srv,
+                RmShare {
+                    h_client: c1,
+                    h_object: missing,
+                    target: 0,
+                    share_type: RmServer::SHARE_TYPE_CLIENT,
+                    action: 0,
+                    access_mask: 1,
+                    ..Default::default()
+                }
+            ),
+            NvStatus::INVALID_ARGUMENT.0
+        );
+
+        // Valid args on an absent handle report OBJECT_NOT_FOUND (including a nonzero
+        // nonexistent CLIENT target and a CLIENT revoke with target 0).
+        assert_eq!(
+            run_share(
+                &mut srv,
+                RmShare {
+                    h_client: c1,
+                    h_object: missing,
+                    target: 0xc1d0_9999,
+                    share_type: RmServer::SHARE_TYPE_CLIENT,
+                    action: 0,
+                    access_mask: 1,
+                    ..Default::default()
+                }
+            ),
+            NvStatus::OBJECT_NOT_FOUND.0
+        );
+        assert_eq!(
+            run_share(
+                &mut srv,
+                RmShare {
+                    h_client: c1,
+                    h_object: missing,
+                    target: 0,
+                    share_type: RmServer::SHARE_TYPE_CLIENT,
+                    action: RmServer::SHARE_ACTION_REVOKE,
+                    access_mask: 1,
+                    ..Default::default()
+                }
+            ),
+            NvStatus::OBJECT_NOT_FOUND.0
+        );
+
+        // Existing handle: nonzero nonexistent CLIENT target returns INVALID_OBJECT_HANDLE;
+        // live CLIENT target and CLIENT revoke with target 0 succeed.
+        assert_eq!(
+            run_share(
+                &mut srv,
+                RmShare {
+                    h_client: c1,
+                    h_object: dev,
+                    target: 0xc1d0_9999,
+                    share_type: RmServer::SHARE_TYPE_CLIENT,
+                    action: 0,
+                    access_mask: 1,
+                    ..Default::default()
+                }
+            ),
+            NvStatus::INVALID_OBJECT_HANDLE.0
+        );
+        assert_eq!(
+            run_share(
+                &mut srv,
+                RmShare {
+                    h_client: c1,
+                    h_object: dev,
+                    target: c2,
+                    share_type: RmServer::SHARE_TYPE_CLIENT,
+                    action: 0,
+                    access_mask: 1,
+                    ..Default::default()
+                }
+            ),
+            NvStatus::OK.0
+        );
+        assert_eq!(
+            run_share(
+                &mut srv,
+                RmShare {
+                    h_client: c1,
+                    h_object: c1,
+                    target: 0,
+                    share_type: RmServer::SHARE_TYPE_CLIENT,
+                    action: RmServer::SHARE_ACTION_REVOKE,
+                    access_mask: 1,
+                    ..Default::default()
+                }
+            ),
             NvStatus::OK.0
         );
     }

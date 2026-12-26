@@ -67,6 +67,7 @@ impl NtStatus {
     pub const INVALID_PARAMETER: Self = Self(0xC000_000D_u32 as i32);
     pub const NO_SUCH_DEVICE: Self = Self(0xC000_000E_u32 as i32);
     pub const INVALID_DEVICE_REQUEST: Self = Self(0xC000_0010_u32 as i32);
+    pub const ACCESS_DENIED: Self = Self(0xC000_0022_u32 as i32);
     pub const NO_MEMORY: Self = Self(0xC000_0017_u32 as i32);
     pub const ILLEGAL_INSTRUCTION: Self = Self(0xC000_001D_u32 as i32);
     pub const PRIVILEGED_INSTRUCTION: Self = Self(0xC000_0096_u32 as i32);

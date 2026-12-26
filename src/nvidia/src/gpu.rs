@@ -24,6 +24,7 @@ pub mod interrupts;
 pub mod intr_table;
 pub mod inventory;
 pub mod nvlink;
+pub mod oc_watchdog;
 pub mod ofa_nvjpg;
 pub mod pci_cfg;
 pub mod pci_inventory;
@@ -35,6 +36,7 @@ pub mod rtd3_pm;
 pub mod start_gate;
 pub mod startup;
 pub mod sync_timeline;
+pub mod thermal_channels;
 pub mod video_falcon;
 
 use crate::hardware;

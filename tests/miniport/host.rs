@@ -379,12 +379,20 @@ unsafe extern "system" fn KeWaitForSingleObject(
     timeout: *const i64,
 ) -> i32 {
     debug_assert_eq!((reason, mode, alert), (0, 0, 0));
-    debug_assert!(timeout.is_null());
     if let Some(status) = worker::try_join(m) {
         return status;
     }
     trace_event(1, m as usize);
     let word = unsafe { AtomicUsize::from_ptr(m.cast()) };
+    if !timeout.is_null() {
+        // A timed wait on the fixture: one attempt, then STATUS_TIMEOUT.
+        debug_assert!(unsafe { timeout.read() } <= 0);
+        return if word.swap(1, Ordering::Acquire) == 0 {
+            0
+        } else {
+            0x102
+        };
+    }
     while word.swap(1, Ordering::Acquire) != 0 {
         std::thread::yield_now();
     }

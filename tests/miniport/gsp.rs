@@ -2441,39 +2441,14 @@ std::thread_local! {
     static DEFAULT_LAYOUT: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
 }
 
-fn gr_construction(stop: usize, release: Option<usize>, pending: Option<usize>, refusal: bool) {
-    use crate::hw_exec::HwExecManager;
-    use nv_win_core::gpu::gsp_rpc::{unpack_message_620, RmAllocHeader, RmControlHeader};
-    use nv_win_core::rmapi::engines::EngineInventory;
-    let mut f = Fixture::new();
-    let manager = unsafe { HwExecManager::alloc_uninit() };
-    assert!(!manager.is_null());
-    let hw = unsafe { &mut *manager };
-    let g = hw.next_rm_handle;
-    let default_layout = DEFAULT_LAYOUT.get();
-    crate::hw_exec::EXP_GIVEN.set(Some(if default_layout {
-        0
-    } else {
-        crate::hw_exec::EXP_OLD_LAYOUT
-    }));
-    // Handles are given in the order of the requests; the default layout
-    // asks for a share (class 9067h) under the group before the context
-    // channel and for another before the first sibling channel.
-    // The layout applies to the direct queue of an address space (node 3).
-    let node = if default_layout { 3 } else { 0 };
-    let shares = u32::from(default_layout);
-    let a = g + 1 + shares;
-    let b = g + 7 + 2 * shares;
-    let c = g + 9 + 2 * shares;
-    const PROMOTE: u32 = 0x2080_012b;
-    const TOKEN: u32 = 0xc36f_0108;
-    const ENABLE: u32 = 0xa06c_0101;
-    const SHARE: u32 = 0x9067;
-    let mut packets = std::vec![
-        (0xa06c, g, 234),
-        (SHARE, g + 1, g),
+const PROMOTE: u32 = 0x2080_012b;
+const TOKEN: u32 = 0xc36f_0108;
+const ENABLE: u32 = 0xa06c_0101;
+const SHARE: u32 = 0x9067;
+
+fn graphics_channel(g: u32, a: u32) -> [(u32, u32, u32); 8] {
+    [
         (0xca6f, a, g),
-        (PROMOTE, 999, 0),
         (0xcab5, a + 1, a),
         (0xcd40, a + 2, a),
         (0x902d, a + 3, a),
@@ -2481,32 +2456,25 @@ fn gr_construction(stop: usize, release: Option<usize>, pending: Option<usize>, 
         (0xcec0, a + 5, a),
         (PROMOTE, 999, 0),
         (TOKEN, a, 0),
-        (SHARE, a + 6, g),
-        (0xca6f, b, g),
-        (0xcec0, b + 1, b),
-        (PROMOTE, 999, 0),
-        (TOKEN, b, 0),
-        (0xca6f, c, g),
-        (0xcec0, c + 1, c),
-        (PROMOTE, 999, 0),
-        (TOKEN, c, 0),
-        (ENABLE, g, 0),
-    ];
-    if !default_layout {
-        packets.retain(|p| p.0 != SHARE);
-    }
-    let first_promotion = packets.iter().position(|p| p.0 == PROMOTE).unwrap() as u32;
-    let cutoff = pending.unwrap_or_else(|| {
-        packets
-            .iter()
-            .enumerate()
-            .filter(|(_, p)| matches!(p.0, TOKEN | ENABLE))
-            .nth(stop)
-            .unwrap()
-            .0
-    });
-    let packets = &packets[..=cutoff];
-    let count = packets.len() as u32;
+    ]
+}
+
+fn graphics_group(g: u32, a: u32) -> std::vec::Vec<(u32, u32, u32)> {
+    let mut packets = std::vec![(0xa06c, g, 234), (SHARE, g + 1, g)];
+    packets.extend(graphics_channel(g, a));
+    // The primary channel also creates the group's context images.
+    packets.insert(3, (PROMOTE, 999, 0));
+    packets
+}
+
+fn gr_replies(
+    f: &mut Fixture,
+    g: u32,
+    packets: &[(u32, u32, u32)],
+    fail: Option<usize>,
+    refusal: bool,
+) {
+    use nv_win_core::gpu::gsp_rpc::{RmAllocHeader, RmControlHeader};
     for (i, &(op, object, parent)) in packets.iter().enumerate() {
         let mut body = [0; 0x280];
         let (function, len) = if parent != 0 {
@@ -2515,36 +2483,35 @@ fn gr_construction(stop: usize, release: Option<usize>, pending: Option<usize>, 
                 parent,
                 object,
                 class: op,
-                status: if refusal && pending == Some(i) {
-                    0x56
-                } else {
-                    0
-                },
+                status: if refusal && fail == Some(i) { 0x56 } else { 0 },
                 params_size: 0,
             };
             // An allocation without a known outcome: a reply one byte
             // short of its header.
-            let short = usize::from(!refusal && pending == Some(i));
+            let short = usize::from(!refusal && fail == Some(i));
             (
                 func::GSP_RM_ALLOC,
                 h.encode(&[], &mut body).unwrap() - short,
             )
         } else {
-            let t = (0x4000_0000 | (object - g)).to_le_bytes();
+            let t;
             let p = match op {
                 PROMOTE => &[0; 0x230][..],
-                TOKEN => &t[..],
+                TOKEN => {
+                    t = (0x4000_0000 | (object - g)).to_le_bytes();
+                    &t[..]
+                }
                 ENABLE => &[1, 0, 0][..],
                 _ => unreachable!(),
             };
             let mut h = RmControlHeader::request(123, object, op, p.len() as u32, 0);
-            if i + 1 == packets.len() {
+            if fail == Some(i) {
                 h.status = 0x56;
             }
             (func::GSP_RM_CONTROL, h.encode(p, &mut body).unwrap())
         };
         let mut rpc = RpcHeader::request(function, len as u32, i as u32, 0);
-        rpc.rpc_result = if !refusal && pending == Some(i) && parent == 0 {
+        rpc.rpc_result = if !refusal && fail == Some(i) && parent == 0 {
             0x56
         } else {
             0
@@ -2559,8 +2526,10 @@ fn gr_construction(stop: usize, release: Option<usize>, pending: Option<usize>, 
         )
         .unwrap();
     }
-    f.bar.write32(NV_PGSP_QUEUE_TAIL_0, count);
-    let s = unsafe { &mut *f.session };
+}
+
+fn gr_setup(s: &mut GspRuntimeSession, hw: &mut crate::hw_exec::HwExecManager) {
+    use nv_win_core::rmapi::engines::EngineInventory;
     s.static_info.internal_client = 123;
     s.static_info.internal_device = 234;
     s.static_info.internal_subdevice = 999;
@@ -2581,6 +2550,67 @@ fn gr_construction(stop: usize, release: Option<usize>, pending: Option<usize>, 
     // gap before PATCH. Check every word, including that gap.
     hw.gr_global.main_size = 0x201000;
     hw.gr_global.patch_size = 4096;
+}
+
+fn gr_construction(stop: usize, release: Option<usize>, pending: Option<usize>, refusal: bool) {
+    use crate::hw_exec::HwExecManager;
+    use nv_win_core::gpu::gsp_rpc::{unpack_message_620, RmAllocHeader, RmControlHeader};
+    let mut f = Fixture::new();
+    let manager = unsafe { HwExecManager::alloc_uninit() };
+    assert!(!manager.is_null());
+    let hw = unsafe { &mut *manager };
+    let g = hw.next_rm_handle;
+    let default_layout = DEFAULT_LAYOUT.get();
+    crate::hw_exec::EXP_GIVEN.set(Some(if default_layout {
+        0
+    } else {
+        crate::hw_exec::EXP_OLD_LAYOUT
+    }));
+    // The default layout adds a share before the context channel
+    // and another before the first sibling on the direct queue.
+    let node = if default_layout { 3 } else { 0 };
+    let shares = u32::from(default_layout);
+    let a = g + 1 + shares;
+    let b = g + 7 + 2 * shares;
+    let c = g + 9 + 2 * shares;
+    let mut packets = graphics_group(g, a);
+    packets.extend([
+        (SHARE, a + 6, g),
+        (0xca6f, b, g),
+        (0xcec0, b + 1, b),
+        (PROMOTE, 999, 0),
+        (TOKEN, b, 0),
+        (0xca6f, c, g),
+        (0xcec0, c + 1, c),
+        (PROMOTE, 999, 0),
+        (TOKEN, c, 0),
+        (ENABLE, g, 0),
+    ]);
+    if !default_layout {
+        packets.retain(|p| p.0 != SHARE);
+    }
+    let first_promotion = packets.iter().position(|p| p.0 == PROMOTE).unwrap() as u32;
+    let cutoff = pending.unwrap_or_else(|| {
+        packets
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| matches!(p.0, TOKEN | ENABLE))
+            .nth(stop)
+            .unwrap()
+            .0
+    });
+    let packets = &packets[..=cutoff];
+    let count = packets.len() as u32;
+    gr_replies(
+        &mut f,
+        g,
+        packets,
+        Some(cutoff),
+        pending.is_none() || refusal,
+    );
+    f.bar.write32(NV_PGSP_QUEUE_TAIL_0, count);
+    let s = unsafe { &mut *f.session };
+    gr_setup(s, hw);
     let video = MAIN_IN_VIDEO.get();
     if video {
         // Video memory behind a BAR0 window, with the instance block
@@ -2843,6 +2873,97 @@ fn gr_construction(stop: usize, release: Option<usize>, pending: Option<usize>, 
     unsafe {
         core::ptr::drop_in_place(manager);
         ExFreePoolWithTag(manager.cast(), NVWIN_POOL_TAG);
+    }
+}
+
+#[test]
+fn lazy_group_starts_only_after_both_tokens() {
+    use crate::hw_exec::{HwExecManager, Materialized, EXP_GIVEN};
+    use nv_win_core::fifo::NV_VIRTUAL_FUNCTION_DOORBELL_BAR0 as BELL;
+    #[derive(PartialEq)]
+    enum Case {
+        Success,
+        DenySecond,
+        StaleSession,
+        FailedGuest,
+    }
+    use Case::*;
+    for case in [Success, DenySecond, StaleSession, FailedGuest] {
+        let before = crate::host::pool_balance();
+        let mut f = Fixture::with_bar(0x1000000);
+        let manager = unsafe { HwExecManager::alloc_uninit() };
+        assert!(!manager.is_null());
+        let hw = unsafe { &mut *manager };
+        let g = hw.next_rm_handle;
+        let mut packets = graphics_group(g, g + 2);
+        packets.push((ENABLE, g, 0));
+        let primary = packets.len();
+        packets.push((SHARE, g + 8, g));
+        packets.extend(graphics_channel(g, g + 9));
+        packets.extend(graphics_channel(g, g + 15));
+        let second_token = packets.len() - 1;
+        // Even an unexpected schedule gets a reply, so an extra send is visible.
+        packets.push((ENABLE, g, 0));
+        gr_replies(
+            &mut f,
+            g,
+            &packets,
+            (case == DenySecond).then_some(second_token),
+            true,
+        );
+        let s = unsafe { &mut *f.session };
+        gr_setup(s, hw);
+        let old = EXP_GIVEN.replace(Some(0));
+        crate::host::script_reply_tail(Some(packets.len() as u32));
+        assert_eq!(
+            unsafe { hw.ensure_channel_live(s, &mut f.bar, 11, 3, 0, 6) },
+            Some(0)
+        );
+        assert_eq!(f.bar.read32(NV_PGSP_QUEUE_HEAD_0), primary as u32);
+        assert_eq!(hw.channels[0].lazy_pending, 6);
+        match case {
+            StaleSession => s.static_info.internal_subdevice += 1,
+            FailedGuest => {
+                hw.quarantined_member_for_test(1, 0);
+                hw.channels[1].lazy_failed = 2;
+            }
+            _ => {}
+        }
+        f.bar.write32(BELL, 0);
+        let result = unsafe { hw.materialize_members(Some(s), &mut f.bar, 0, 6) };
+        crate::host::script_reply_tail(None);
+        EXP_GIVEN.set(old);
+        let ch = &hw.channels[0];
+        assert_eq!(ch.lazy_pending, 0);
+        let sent = f.bar.read32(NV_PGSP_QUEUE_HEAD_0) as usize;
+        if matches!(case, StaleSession | FailedGuest) {
+            assert_eq!(sent, primary);
+            assert_eq!(ch.siblings[0].chan_handle, 0);
+        } else {
+            assert_ne!(ch.siblings[0].work_submit_token, 0);
+            assert_ne!(ch.siblings[1].chan_handle, 0);
+            assert_eq!(ch.siblings[1].work_submit_token == 0, case == DenySecond);
+            assert_eq!(sent, packets.len() - usize::from(case == DenySecond));
+        }
+        if case != Success {
+            assert_eq!(result, Materialized::Failed);
+            assert_eq!(ch.lazy_failed, 6);
+            assert_eq!(f.bar.read32(BELL), 0);
+        } else {
+            assert_eq!(result, Materialized::Ready);
+            assert_eq!(ch.lazy_failed, 0);
+            assert_eq!(f.bar.read32(BELL), ch.siblings[1].work_submit_token);
+        }
+        for sib in &ch.siblings[..2] {
+            assert_eq!(sib.ready, case == Success);
+            assert_eq!(sib.gp_put, u32::from(case == Success));
+        }
+        unsafe {
+            core::ptr::drop_in_place(manager);
+            ExFreePoolWithTag(manager.cast(), NVWIN_POOL_TAG);
+        }
+        drop(f);
+        assert_eq!(crate::host::pool_balance(), before);
     }
 }
 
@@ -4400,6 +4521,147 @@ fn private_slot_returns_after_a_completed_invalidate() {
     assert_eq!(crate::host::pool_balance(), before);
 }
 
+#[test]
+fn a_spent_control_budget_sends_nothing() {
+    let mut f = Fixture::new();
+    let s = unsafe { &mut *f.session };
+    s.ready = true;
+    while now_us() < 2 {}
+    s.control_deadline_us = 1;
+    let mut arg = [0x5a; 16];
+    let status = s.forward_rm_control_obj_live(&mut f.bar, 11, 22, 0x2080_852b, &mut arg);
+    assert_eq!(status, Err(NvStatus::TIMEOUT));
+    assert_eq!(arg, [0x5a; 16]);
+    let start = s.queues.cmdq_entry(0) as usize;
+    let mem = unsafe { s.shm_dma.as_mut().unwrap().as_bytes_mut() };
+    assert!(mem[start..start + 0x80].iter().all(|&b| b == 0));
+}
+
+#[test]
+fn a_control_budget_ends_the_reply_wait_early() {
+    let mut f = Fixture::new();
+    let s = unsafe { &mut *f.session };
+    s.ready = true;
+    let start = now_us();
+    s.control_deadline_us = start + 20_000;
+    let mut arg = [0u8; 16];
+    // No reply is scripted: the wait ends at the budget, not at the 500 ms of a request.
+    let status = s.forward_rm_control_obj_live(&mut f.bar, 11, 22, 0x2080_852b, &mut arg);
+    assert_eq!(status, Err(NvStatus::TIMEOUT));
+    assert!(now_us() - start < 100_000, "{}", now_us() - start);
+}
+
+#[test]
+fn a_silent_firmware_costs_one_thermal_poll_its_budget_and_no_verdict_on_the_channels() {
+    let mut f = Fixture::new();
+    let s = unsafe { &mut *f.session };
+    s.ready = true;
+    s.static_info.internal_client = 11;
+    s.internal_subdevice = 22;
+    let mut buf = std::vec![0u8; ThermalSource::BUFFER];
+    for poll in 1..=3u8 {
+        let start = now_us();
+        let sample = unsafe { s.poll_thermal(&mut f.bar, &mut buf) };
+        let spent = now_us() - start;
+        assert!(sample.reading.gpu_mc.is_none());
+        assert_eq!(sample.source, 0);
+        // One budget for all requests of the poll, not 500 ms for each.
+        assert!(
+            spent < ThermalSource::POLL_BUDGET_US + 50_000,
+            "poll {poll}: {spent}"
+        );
+        assert_eq!(s.control_deadline_us, 0);
+        // A probe cut short by the budget decides nothing, three times at most.
+        assert_eq!(
+            matches!(s.thermal, ThermalSource::Unprobed),
+            poll < 3,
+            "poll {poll}"
+        );
+    }
+    assert!(matches!(s.thermal, ThermalSource::Single));
+    // The longest poll is kept for the state report, and forgotten with the session.
+    let longest = u64::from(s.thermal_poll_max_us());
+    assert!(
+        (ThermalSource::POLL_BUDGET_US / 2..ThermalSource::POLL_BUDGET_US + 50_000)
+            .contains(&longest),
+        "{longest}"
+    );
+    s.forget_session_facts();
+    assert_eq!(s.thermal_poll_max_us(), 0);
+}
+
+/// Measured on the RTX 5090: a back off restored 575 W over the user's 500 W, the card
+/// heated and the workload was stopped. A back off never raises a limit.
+#[test]
+fn a_power_limit_at_or_below_the_default_is_not_restored() {
+    use nv_win_core::gpu::oc_watchdog::Restored;
+    use nv_win_core::rmapi::set_gate;
+    let mut f = Fixture::new();
+    let s = unsafe { &mut *f.session };
+    s.ready = true;
+    s.static_info.internal_client = 11;
+    s.internal_subdevice = 22;
+    let mut table = std::vec![0u8; set_gate::POWER_POLICY_TABLE_SIZE];
+    for (at, mw) in [(0x8f4, 400_000u32), (0x8f8, 575_000), (0x8fc, 600_000)] {
+        table[at..at + 4].copy_from_slice(&mw.to_le_bytes());
+    }
+    s.power_range = set_gate::PowerRange::from_table(&table);
+    s.power_default_mw = set_gate::power_default_in_table(&table);
+    assert_eq!(s.power_default(), (Some(575_000), false, false));
+
+    let sent = |s: &mut GspRuntimeSession| {
+        let start = s.queues.cmdq_entry(0) as usize;
+        let mem = unsafe { s.shm_dma.as_mut().unwrap().as_bytes_mut() };
+        mem[start..start + 0x80].iter().any(|&b| b != 0)
+    };
+    // A set as the dispatchers make it: the range check, then the outcome of the forward.
+    let set = |s: &mut GspRuntimeSession, bar: &mut MappedBar0, mw, sent| {
+        let request = set_gate::power_limit_request(mw);
+        let vetted = s.vet_set_control(bar, set_gate::POWER_LIMIT_SET, &request);
+        s.note_set_result(set_gate::POWER_LIMIT_SET, &vetted.and(sent));
+        vetted
+    };
+    for mw in [500_000, 575_000] {
+        assert_eq!(set(s, &mut f.bar, mw, Ok(NvStatus::OK)), Ok(()));
+        assert_eq!(s.power_default(), (Some(575_000), true, false), "{mw}");
+        assert_eq!(
+            s.restore_power_default(&mut f.bar),
+            Restored::NothingToRestore
+        );
+        assert!(!sent(s), "{mw}: nothing goes to the firmware");
+    }
+    // A set the range check refuses (above the maximum) raises nothing either.
+    assert!(set(s, &mut f.bar, 650_000, Ok(NvStatus::OK)).is_err());
+    assert_eq!(s.power_default(), (Some(575_000), true, false));
+    // Raised and then lowered again: the firmware accepted 500 W, so nothing is owed.
+    assert_eq!(set(s, &mut f.bar, 600_000, Ok(NvStatus::OK)), Ok(()));
+    assert_eq!(s.power_default(), (Some(575_000), true, true));
+    assert_eq!(set(s, &mut f.bar, 500_000, Ok(NvStatus::OK)), Ok(()));
+    assert_eq!(s.power_default(), (Some(575_000), true, false));
+    assert_eq!(
+        s.restore_power_default(&mut f.bar),
+        Restored::NothingToRestore
+    );
+    assert!(!sent(s));
+    // A lowering the firmware did not accept leaves the raise in place.
+    assert_eq!(set(s, &mut f.bar, 600_000, Ok(NvStatus::OK)), Ok(()));
+    for refused in [Ok(NvStatus::INVALID_ARGUMENT), Err(NvStatus::TIMEOUT)] {
+        assert_eq!(set(s, &mut f.bar, 500_000, refused), Ok(()));
+        assert_eq!(s.power_default(), (Some(575_000), true, true));
+    }
+    // A raise that went unanswered may have taken effect.
+    s.power_raised = false;
+    assert_eq!(set(s, &mut f.bar, 600_000, Err(NvStatus::TIMEOUT)), Ok(()));
+    assert_eq!(s.power_default(), (Some(575_000), true, true));
+    // A set above the default is taken back; with a silent firmware the restore fails
+    // and stays owed.
+    s.control_deadline_us = now_us() + 20_000;
+    assert_eq!(s.restore_power_default(&mut f.bar), Restored::Failed);
+    s.control_deadline_us = 0;
+    assert!(sent(s));
+    assert_eq!(s.power_default(), (Some(575_000), true, true));
+}
+
 // The fatal state, the unanswered count, the ECC acknowledgement and the
 // shutdown unload, on the same fake ring.
 fn fake_now() -> u64 {
@@ -4865,4 +5127,157 @@ fn another_gmc_event_leaves_no_fault_record() {
     f.bar.write32(NV_PGSP_QUEUE_TAIL_0, 1);
     assert!(matches!(f.receive(), Ok(Some(Msg620::GmcApi(_, 4)))));
     assert!(!klog_text().contains("b=0x5a5a1234"));
+}
+
+/// `0x2080_01b2` (`GPU_GET_RECOVERY_ACTION`) answers from the live `GspRuntimeSession::recovery`
+/// flags derived from `RECOVERY_ACTION` events without sending an RPC to GSP-RM (#208).
+#[test]
+fn recovery_action_escape_reports_live_gsp_recovery_flags_without_rpc() {
+    use nv_win_abi::wddm::{
+        esc_id, NvlEscapeHeader, RmControlInlineHeader, NVL_ESC_CLIENT_SIGNATURE,
+        NVL_ESC_HEADER_BYTES, NVL_ESC_SIGNATURE, NVL_ESC_STATUS_SUCCESS, NVL_ESC_VERSION_1_2,
+    };
+    use nv_win_abi::Wire;
+
+    let mut f = Fixture::new();
+    let s = unsafe { &mut *f.session };
+    s.ready = true;
+    // `inject_legacy_event` payload starts with dwords (4, 3): type 4 (bus reset), true -> action 6.
+    f.inject_legacy_event(0, event::RECOVERY_ACTION, 0);
+    f.bar.write32(NV_PGSP_QUEUE_TAIL_0, 1);
+    assert!(matches!(f.receive(), Ok(Some(Msg620::Rpc(_, _)))));
+    let s = unsafe { &mut *f.session };
+    assert_eq!(s.recovery.action(), 6);
+
+    let mut rm = std::boxed::Box::new(RmServer::new());
+    let total = NVL_ESC_HEADER_BYTES + RmControlInlineHeader::SIZE + 4;
+    let mut buf = std::vec![0u8; total];
+    NvlEscapeHeader {
+        signature: NVL_ESC_SIGNATURE,
+        version: NVL_ESC_VERSION_1_2,
+        size: total as u32,
+        client_signature: NVL_ESC_CLIENT_SIGNATURE,
+        escape_id: esc_id::RM_CONTROL_INLINE,
+        reserved0: [0; 3],
+        context_id: 0,
+        reserved1: [0; 3],
+    }
+    .encode(&mut buf[..NVL_ESC_HEADER_BYTES])
+    .unwrap();
+    RmControlInlineHeader {
+        h_client: 0,
+        h_object: 0,
+        cmd: nv_win_core::rmapi::stock_local::GPU_RECOVERY_ACTION,
+        params_size: 4,
+        status: 0,
+    }
+    .encode(&mut buf[NVL_ESC_HEADER_BYTES..NVL_ESC_HEADER_BYTES + RmControlInlineHeader::SIZE])
+    .unwrap();
+    buf[total - 4..total].fill(0xa5);
+
+    let written = unsafe { s.dispatch_escape(&mut f.bar, &mut rm, None, &mut buf) }.unwrap();
+    assert_eq!(written, total);
+    assert_eq!(
+        u32::from_le_bytes(buf[0x2c..0x30].try_into().unwrap()),
+        NVL_ESC_STATUS_SUCCESS
+    );
+    let ch = RmControlInlineHeader::decode(
+        &buf[NVL_ESC_HEADER_BYTES..NVL_ESC_HEADER_BYTES + RmControlInlineHeader::SIZE],
+    )
+    .unwrap();
+    assert_eq!(ch.status, NvStatus::OK.0);
+    assert_eq!(
+        u32::from_le_bytes(buf[total - 4..total].try_into().unwrap()),
+        6
+    );
+    assert_eq!(
+        s.rpc_seq, 0,
+        "0x2080_01b2 must be answered locally with zero RPCs"
+    );
+}
+
+/// `0x2080_123d` (`GR_GET_SM_ISSUE_THROTTLE_CTRL`) queries GSP-RM's internal static list
+/// (`0x2080_0b05`) on the internal subdevice: `NOT_SUPPORTED` leaves the caller buffer untouched,
+/// a populated reply serves GR0's entries (ignoring GR1), and wrong sizes return `0x3a` without RPC.
+#[test]
+fn sm_issue_throttle_ctrl_queries_internal_static_list() {
+    use nv_win_core::gpu::gsp_rpc::RM_CONTROL_HEADER_BYTES;
+    use nv_win_core::rmapi::kernel_graphics as kgr;
+
+    let run = |reply_status: u32,
+               gr0: &[(u32, u32)],
+               params: &mut [u8]|
+     -> (Result<NvStatus, NvStatus>, u32) {
+        let mut f = Fixture::new();
+        let s = unsafe { &mut *f.session };
+        s.ready = true;
+        s.static_info.internal_client = 0xc1d0_0001;
+        s.internal_subdevice = 0x2080_0001;
+
+        let total = RM_CONTROL_HEADER_BYTES + kgr::INTERNAL_STATIC_SM_ISSUE_THROTTLE_BYTES;
+        let mut reply = std::vec![0u8; total];
+        for (i, v) in [
+            s.static_info.internal_client,
+            s.internal_subdevice,
+            kgr::CMD_INTERNAL_STATIC_GET_SM_ISSUE_THROTTLE_CTRL,
+            reply_status,
+            kgr::INTERNAL_STATIC_SM_ISSUE_THROTTLE_BYTES as u32,
+            0,
+            0,
+            0,
+            0,
+            0,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            reply[4 * i..4 * i + 4].copy_from_slice(&v.to_le_bytes());
+        }
+        let body = &mut reply[RM_CONTROL_HEADER_BYTES..];
+        body[0..4].copy_from_slice(&(gr0.len() as u32).to_le_bytes());
+        for (i, &(idx, data)) in gr0.iter().enumerate() {
+            body[4 + 8 * i..8 + 8 * i].copy_from_slice(&idx.to_le_bytes());
+            body[8 + 8 * i..12 + 8 * i].copy_from_slice(&data.to_le_bytes());
+        }
+        // Populate GR1 with non-zero data to confirm only GR0 is read.
+        body[kgr::SM_ISSUE_THROTTLE_LIST_BYTES..kgr::SM_ISSUE_THROTTLE_LIST_BYTES + 4]
+            .copy_from_slice(&1u32.to_le_bytes());
+
+        let mut h = RpcHeader::request(func::GSP_RM_CONTROL, total as u32, 0, 0);
+        h.rpc_result = 0;
+        let mut pages = std::vec![0u8; 20 * 4096];
+        let (_, count) =
+            pack_message_620(&mut pages, NVDM_TYPE_RM_RPC, &h, &reply, false, None).unwrap();
+        for slot in 0..count {
+            let o = slot as usize * 4096;
+            f.page(slot).copy_from_slice(&pages[o..o + 4096]);
+        }
+        f.bar.write32(NV_PGSP_QUEUE_TAIL_0, count);
+
+        let res =
+            s.forward_rm_control_live(&mut f.bar, kgr::CMD_GET_SM_ISSUE_THROTTLE_CTRL, params);
+        (res, s.rpc_seq)
+    };
+
+    // Wrong size returns INVALID_PARAM_STRUCT (0x3a) without sending any RPC.
+    let mut short = [0xa5u8; 16];
+    let (res, seq) = run(0, &[], &mut short);
+    assert_eq!((res, seq), (Ok(NvStatus(0x3a)), 0));
+    assert!(short.iter().all(|&b| b == 0xa5));
+
+    // GSP-RM answers NOT_SUPPORTED (e.g., GA102): NOT_SUPPORTED with caller buffer untouched.
+    let mut untouched = std::vec![0xa5u8; kgr::SM_ISSUE_THROTTLE_LIST_BYTES];
+    let (res, seq) = run(NvStatus::NOT_SUPPORTED.0, &[], &mut untouched);
+    assert_eq!((res, seq), (Ok(NvStatus::NOT_SUPPORTED), 1));
+    assert!(untouched.iter().all(|&b| b == 0xa5));
+
+    // GSP-RM returns a GR0 list: size 0 copies GR0 out and ignores GR1.
+    let mut out = std::vec![0u8; kgr::SM_ISSUE_THROTTLE_LIST_BYTES];
+    let (res, seq) = run(0, &[(5, 0x55), (6, 0x66)], &mut out);
+    assert_eq!((res, seq), (Ok(NvStatus::OK), 1));
+    let rd = |off: usize| u32::from_le_bytes(out[off..off + 4].try_into().unwrap());
+    assert_eq!(
+        [rd(0), rd(4), rd(8), rd(12), rd(16), rd(20)],
+        [2, 5, 0x55, 6, 0x66, 0]
+    );
 }

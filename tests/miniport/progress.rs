@@ -250,6 +250,10 @@ fn routed_inline_list_waits_for_a_busy_sibling() {
     long[0] = 1;
     long[1] = 9;
     assert_eq!(check(hw, Some(&long), 10), Readiness::Ready);
+    // A failed batch still faults even if this member initialized first.
+    hw.channels[0].lazy_failed = 6;
+    assert_eq!(check(hw, Some(&long), 10), Readiness::Rejected);
+    hw.channels[0].lazy_failed = 0;
 
     // Subcontext 0 still owns the completion record this fence would
     // reuse: fence 5 is assigned and its semaphore has only reached 3.
@@ -545,4 +549,237 @@ fn a_lost_preemption_bind_reply_is_not_a_refusal() {
         gfxp_bind_outcome(Err(NvStatus::NOT_SUPPORTED)),
         GfxpBind::Unknown
     );
+}
+
+/// Which sibling channels wait for their first use (issue #279): all of a
+/// context without the indexed producer, none of a context with it, and
+/// none under the eager bit or while the release test refuses the first
+/// sibling at creation.
+#[test]
+fn only_a_context_without_the_producer_leaves_its_siblings_for_first_use() {
+    use super::{lazy_members, EXP_EAGER_SIBLINGS, EXP_REFUSE_SIBLING};
+    use nv_win_core::wddm_state::{effective_exp, EXP_DEFAULT_LAYOUT, EXP_OLD_LAYOUT};
+
+    // A D3D12 queue: two auxiliary descriptors, no producer.
+    assert_eq!(lazy_members(6, effective_exp(0)), 6);
+    assert_eq!(lazy_members(0xffff_fffe, effective_exp(0)), 0xffff_fffe);
+    assert_eq!(lazy_members(0, effective_exp(0)), 0);
+    // The indexed producer (bit 0) is written by every submission.
+    assert_eq!(lazy_members(1, effective_exp(0)), 0);
+    assert_eq!(lazy_members(0x8003, effective_exp(0)), 0);
+    // The switches that keep the creation of builds up to 2613.
+    assert_eq!(lazy_members(6, effective_exp(EXP_EAGER_SIBLINGS)), 0);
+    assert_eq!(lazy_members(6, effective_exp(EXP_REFUSE_SIBLING)), 0);
+    // The bit is free: none of the layout bits, not the old-layout bit,
+    // none of the bits other open changes use.
+    assert_eq!(
+        EXP_EAGER_SIBLINGS
+            & (EXP_DEFAULT_LAYOUT
+                | EXP_OLD_LAYOUT
+                | 0xf_ffff
+                | 0x100_0000
+                | 0x400_0000
+                | 0x800_0000),
+        0
+    );
+    // The old layout does not change it.
+    assert_eq!(lazy_members(6, effective_exp(EXP_OLD_LAYOUT)), 6);
+}
+
+/// A submission asks only for the pending siblings it writes to: by its
+/// subcontext counts, by a routed inline list, or (legacy) by the
+/// pushbuffer ring of its entry. Work for the channel itself asks for
+/// none, and neither does a channel that is not ready.
+#[test]
+fn a_submission_asks_for_the_pending_siblings_it_writes_to() {
+    use super::{HwExecManager, INLINE_ROUTES};
+    use crate::nt;
+
+    let m = unsafe { HwExecManager::alloc_uninit() };
+    assert!(!m.is_null());
+    let hw = unsafe { &mut *m };
+    let c = &mut hw.channels[4];
+    c.in_use = true;
+    c.ready = true;
+    c.node_ordinal = 0;
+    c.num_siblings = 2;
+    c.lazy_pending = 6;
+    assert!(
+        c.has_subcontexts(),
+        "pending siblings are part of the layout"
+    );
+    assert!(c.sibling_unbuilt(0) && c.sibling_unbuilt(1) && !c.sibling_unbuilt(2));
+
+    // Counts: [channel, sibling 0, sibling 1].
+    assert_eq!(c.lazy_need(0, false, &[], None), 0);
+    assert_eq!(c.lazy_need(3, false, &[7], None), 0);
+    assert_eq!(c.lazy_need(0, false, &[7, 0, 2], None), 4);
+    assert_eq!(c.lazy_need(0, false, &[0, 1, 0], None), 2);
+    assert_eq!(c.lazy_need(0, false, &[1, 1, 1, 1], None), 6);
+    // A routed inline list names its own count per channel.
+    let mut routes = [0u16; INLINE_ROUTES];
+    routes[0] = 5;
+    assert_eq!(c.lazy_need(5, false, &[0, 9, 9], Some(&routes)), 0);
+    routes[2] = 1;
+    assert_eq!(c.lazy_need(6, false, &[], Some(&routes)), 4);
+
+    // The ring of a legacy entry selects a pending sibling as it selects
+    // a built one; outside the layout the entry stays on the channel.
+    c.pb0_ring_base = 0x2_0060_0000;
+    let entry = |slot: u64| 0x2_0060_0000u64 + (slot << 22) + 0x100;
+    assert_eq!(hw.ring_routes(4, &[entry(0)]), None);
+    let r1 = hw.ring_routes(4, &[entry(1)]).expect("pending sibling 0");
+    let r2 = hw.ring_routes(4, &[entry(2)]).expect("pending sibling 1");
+    assert_eq!((r1[1], r2[2]), (1, 1));
+    assert_eq!(hw.ring_routes(4, &[entry(3)]), None);
+    assert_eq!(hw.channels[4].lazy_need(1, false, &[], Some(&r1)), 2);
+    assert_eq!(hw.channels[4].lazy_need(1, false, &[], Some(&r2)), 4);
+
+    // Built: nothing left to ask for, and the route is the same.
+    let c = &mut hw.channels[4];
+    c.lazy_pending = 4;
+    c.siblings[0].ready = true;
+    assert_eq!(c.lazy_need(0, false, &[1, 1, 1], None), 4);
+    assert_eq!(hw.ring_routes(4, &[entry(1)]), Some(r1));
+
+    // Not ready (released, withdrawn): nothing is built for it.
+    let c = &mut hw.channels[4];
+    c.ready = false;
+    assert_eq!(c.lazy_need(0, false, &[1, 1, 1], None), 0);
+    c.in_use = false;
+    unsafe { nt::ExFreePoolWithTag(m.cast(), nt::NVWIN_POOL_TAG) };
+}
+
+/// First use with two submissions queued for the same sibling: the
+/// dispatcher serves them one after the other under one guard, the first
+/// asks for the channel, and whatever came of it the second does not ask
+/// again. Here nothing can be built (no session, then a session that is
+/// not ready), so the member moves from pending to failed exactly once,
+/// its entry still selects it (and is rejected there instead of being
+/// written to the channel itself), and the other sibling is untouched.
+#[test]
+fn a_sibling_is_asked_for_once_however_many_submissions_wait_for_it() {
+    use super::{HwExecManager, Materialized};
+    use crate::{gsp_session::GspRuntimeSession, nt, pci::MappedBar0};
+
+    let m = unsafe { HwExecManager::alloc_uninit() };
+    assert!(!m.is_null());
+    let hw = unsafe { &mut *m };
+    let mut bar = MappedBar0::unmapped();
+    let c = &mut hw.channels[1];
+    c.in_use = true;
+    c.ready = true;
+    c.node_ordinal = 0;
+    c.tsg_handle = 0x700;
+    c.chan_handle = 0x701;
+    c.num_siblings = 2;
+    c.lazy_pending = 6;
+    c.pb0_ring_base = 0x2_0060_0000;
+    let counts = [1u32, 1, 0];
+
+    // Nothing asked for, or nothing pending in what is asked for.
+    assert_eq!(
+        unsafe { hw.materialize_members(None, &mut bar, 1, 0) },
+        Materialized::Ready
+    );
+    assert_eq!(
+        unsafe { hw.materialize_members(None, &mut bar, 1, 0x10) },
+        Materialized::Ready
+    );
+    assert_eq!(hw.channels[1].lazy_pending, 6);
+
+    // First submission for sibling 0.
+    let need = hw.channels[1].lazy_need(0, false, &counts, None);
+    assert_eq!(need, 2);
+    assert_eq!(
+        unsafe { hw.materialize_members(None, &mut bar, 1, need) },
+        Materialized::Failed
+    );
+    let c = &hw.channels[1];
+    assert_eq!((c.lazy_pending, c.lazy_failed), (4, 2));
+    assert!(c.ready, "the channel itself is as it was");
+    assert_eq!(c.siblings[0].chan_handle, 0, "no request was made");
+
+    // The dispatcher reports the fence of this work as faulted: it is for
+    // a sibling that will never exist. Work for the channel itself or for
+    // the sibling still pending is not.
+    assert!(hw.channels[1].lazy_dead(0, false, &counts, None));
+    assert!(!hw.channels[1].lazy_dead(4, false, &[9], None));
+    assert!(!hw.channels[1].lazy_dead(0, false, &[1, 0, 1], None));
+
+    // Second submission for the same sibling: no second attempt, and the
+    // same faulted report.
+    assert_eq!(hw.channels[1].lazy_need(0, false, &counts, None), 0);
+    assert!(hw.channels[1].lazy_dead(0, false, &counts, None));
+    assert_eq!(
+        unsafe { hw.materialize_members(None, &mut bar, 1, 2) },
+        Materialized::Failed
+    );
+    assert_eq!(hw.channels[1].lazy_failed, 2);
+    let entry = 0x2_0060_0000u64 + (1 << 22) + 0x40;
+    let route = hw.ring_routes(1, &[entry]).expect("still its channel");
+    assert_eq!(route[1], 1);
+    assert!(hw.channels[1].lazy_dead(1, false, &[], Some(&route)));
+    assert!(!hw.channels[1].siblings[0].ready);
+
+    // The other sibling is still there to ask for; a session that is not
+    // ready builds nothing either.
+    let session = unsafe { GspRuntimeSession::alloc_uninit() };
+    assert!(!session.is_null());
+    assert!(!unsafe { &*session }.ready);
+    assert_eq!(hw.channels[1].lazy_need(0, false, &[0, 1, 1], None), 4);
+    assert_eq!(
+        unsafe { hw.materialize_members(session.as_mut(), &mut bar, 1, 4) },
+        Materialized::Failed
+    );
+    assert_eq!(
+        (hw.channels[1].lazy_pending, hw.channels[1].lazy_failed),
+        (0, 6)
+    );
+    // An out-of-range slot is refused.
+    assert_eq!(
+        unsafe { hw.materialize_members(None, &mut bar, super::MAX_HW_CHANNELS, 2) },
+        Materialized::Failed
+    );
+    unsafe { GspRuntimeSession::destroy(session) };
+    hw.channels[1].in_use = false;
+    unsafe { nt::ExFreePoolWithTag(m.cast(), nt::NVWIN_POOL_TAG) };
+}
+
+/// A built sibling: the first of two queued submissions found it pending
+/// and built it; the second finds nothing pending and goes straight to
+/// the readiness check. (What the build leaves: pending clear, not
+/// failed, the sibling ready.)
+#[test]
+fn the_second_submission_finds_the_sibling_the_first_one_built() {
+    use super::{HwExecManager, Materialized};
+    use crate::{nt, pci::MappedBar0};
+
+    let m = unsafe { HwExecManager::alloc_uninit() };
+    assert!(!m.is_null());
+    let hw = unsafe { &mut *m };
+    let mut bar = MappedBar0::unmapped();
+    let c = &mut hw.channels[0];
+    c.in_use = true;
+    c.ready = true;
+    c.node_ordinal = 4;
+    c.num_siblings = 2;
+    c.lazy_pending = 4;
+    c.siblings[0].ready = true;
+    c.siblings[0].chan_handle = 0x810;
+    c.siblings[0].work_submit_token = 0x55;
+    assert!(!c.sibling_unbuilt(0) && c.sibling_unbuilt(1));
+    assert_eq!(c.lazy_need(0, false, &[1, 3, 0], None), 0);
+    assert!(!c.lazy_dead(0, false, &[1, 3, 0], None));
+    assert_eq!(
+        unsafe { hw.materialize_members(None, &mut bar, 0, 2) },
+        Materialized::Ready
+    );
+    assert_eq!(
+        (hw.channels[0].lazy_pending, hw.channels[0].lazy_failed),
+        (4, 0)
+    );
+    assert_eq!(hw.channels[0].siblings[0].chan_handle, 0x810);
+    hw.channels[0].in_use = false;
+    unsafe { nt::ExFreePoolWithTag(m.cast(), nt::NVWIN_POOL_TAG) };
 }

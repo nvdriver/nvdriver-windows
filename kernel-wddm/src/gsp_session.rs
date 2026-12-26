@@ -226,6 +226,42 @@ impl PageWait for SlotTimer {
     }
 }
 
+/// Where the temperatures of a firmware session come from.
+#[derive(Clone, Copy)]
+pub enum ThermalSource {
+    /// Not decided yet.
+    Unprobed,
+    Channels(nv_win_core::gpu::thermal_channels::ThermalChannelMap),
+    /// The single read only.
+    Single,
+}
+
+impl ThermalSource {
+    /// The firmware this driver starts on the supported cards is the 620 one.
+    const LAYOUT: nv_win_core::gpu::thermal_channels::ChannelLayout =
+        nv_win_core::gpu::thermal_channels::ChannelLayout::R620;
+    /// Size of the buffer [`GspRuntimeSession::poll_thermal`] needs.
+    pub const BUFFER: usize = Self::LAYOUT.buffer_size();
+    /// Time all requests of one [`GspRuntimeSession::poll_thermal`] may take together.
+    /// Half of the 500 ms after which the watchdog counts the sensor as lost, so that a
+    /// silent firmware is seen as missing readings and not as a stalled thread. The time
+    /// a healthy firmware takes for the channel requests is not measured yet.
+    pub const POLL_BUDGET_US: u64 = 250_000;
+}
+
+/// One poll of the temperatures.
+#[derive(Clone, Copy, Default)]
+pub struct ThermalSample {
+    pub reading: nv_win_core::gpu::thermal_channels::ThermalReading,
+    /// [`Self::CHANNELS`], [`Self::SINGLE`] or 0 when nothing could be read.
+    pub source: u8,
+}
+
+impl ThermalSample {
+    pub const CHANNELS: u8 = 1;
+    pub const SINGLE: u8 = 2;
+}
+
 /// Volatile zero-fill (avoids SIMD/CRT memset).
 #[inline(never)]
 fn zero_bytes(buf: &mut [u8]) {
@@ -365,6 +401,28 @@ pub struct GspRuntimeSession {
     pub rc_events: u32,
     /// Power limit range the firmware reported, once a query of the policy table succeeded.
     power_range: Option<nv_win_core::rmapi::set_gate::PowerRange>,
+    /// The default power limit the policy table of this firmware session reports (the
+    /// table's value does not follow a set: measured on the RTX 5090).
+    power_default_mw: Option<u32>,
+    /// A power limit set passed the range check since the start of the firmware.
+    power_set_seen: bool,
+    /// The power limit may be above the default: the last set the firmware accepted was,
+    /// or a set above it went unanswered since. Only then does a back off send the
+    /// default: it never raises a limit.
+    power_raised: bool,
+    /// Whether the power limit set that passed the range check last, and whose outcome has
+    /// not been noted yet, asks for more than the default.
+    power_pending_raises: Option<bool>,
+    /// Longest time one thermal poll took in this firmware session, in microseconds.
+    thermal_poll_max_us: u32,
+    /// Where the temperatures of this firmware session come from.
+    thermal: ThermalSource,
+    thermal_misses: u8,
+    /// While non-zero: no live control waits for its reply past this time (microseconds
+    /// of unbiased interrupt time), and none is sent after it. Set only for the span of
+    /// one thermal poll, so that a firmware that stopped answering cannot hold the
+    /// completion thread for a full reply wait per request.
+    control_deadline_us: u64,
     pub shm_dma: Option<DmaAllocation>,
     pub rmargs_dma: Option<DmaAllocation>,
     pub rmargs_shared_page_dma: Option<DmaAllocation>,
@@ -466,6 +524,14 @@ impl GspRuntimeSession {
             (*ptr).phase = BootPhase::Reset;
             (*ptr).r620_engines = None;
             (*ptr).power_range = None;
+            (*ptr).power_default_mw = None;
+            (*ptr).power_set_seen = false;
+            (*ptr).power_raised = false;
+            (*ptr).power_pending_raises = None;
+            (*ptr).thermal_poll_max_us = 0;
+            (*ptr).thermal = ThermalSource::Unprobed;
+            (*ptr).thermal_misses = 0;
+            (*ptr).control_deadline_us = 0;
             let queues = Queues::r620(R620QueueConfig::default());
             (*ptr).queues = queues;
             (*ptr).commands = CommandQueue::new(queues.command_count);
@@ -1214,7 +1280,7 @@ impl GspRuntimeSession {
     #[inline(never)]
     fn release_dma(&mut self) {
         self.ready = false;
-        self.power_range = None;
+        self.forget_session_facts();
         self.fsp_sent = false;
         self.phase = BootPhase::Reset;
         self.static_info = GspStaticConfigInfo::default();
@@ -2135,7 +2201,7 @@ impl GspRuntimeSession {
         timeout_us: u64,
     ) -> Result<(), NvStatus> {
         self.ready = false;
-        self.power_range = None;
+        self.forget_session_facts();
         let deadline = now_us().saturating_add(timeout_us);
         let mut nocat = 0u64;
         loop {
@@ -2206,7 +2272,7 @@ impl GspRuntimeSession {
         self.internal_subdevice = self.static_info.internal_subdevice;
         self.phase = BootPhase::Ready;
         // Bounds of an earlier start are not trusted: read them from this firmware instance.
-        self.power_range = None;
+        self.forget_session_facts();
         self.ready = true;
         self.release_ucodes_dma();
         klog::record(
@@ -2342,12 +2408,20 @@ impl GspRuntimeSession {
         if total > self.wire_buf.len() {
             return Err(NvStatus::INVALID_ARGUMENT);
         }
+        // A caller's budget that is already spent: nothing is sent.
+        let budget = self.control_deadline_us;
+        if budget != 0 && now_us() >= budget {
+            return Err(NvStatus::TIMEOUT);
+        }
         let req_hdr = RmControlHeader::request(client, object, cmd, params.len() as u32, 0);
         let encoded_len = req_hdr
             .encode(params, &mut self.wire_buf)
             .map_err(|_| NvStatus::INVALID_ARGUMENT)?;
         let seq = self.push_wire_rpc(Some(bar0), func::GSP_RM_CONTROL, encoded_len)?;
-        let dl = now_us().saturating_add(500_000);
+        let mut dl = now_us().saturating_add(500_000);
+        if budget != 0 {
+            dl = dl.min(budget);
+        }
         use nv_win_core::gpu::gsp_rpc::{rpc_status, ContinuationAssembler, RPC_MAX_LENGTH_620};
         let fragmented = total > RPC_MAX_LENGTH_620 - RPC_HEADER_BYTES;
         let mut parts = ContinuationAssembler::new(func::GSP_RM_CONTROL, seq, total);
@@ -2417,6 +2491,9 @@ impl GspRuntimeSession {
         if cmd == 0x2080_9004 && params.len() >= 8 {
             return self.query_clocks_9004_via_1037(bar0, params);
         }
+        if cmd == nv_win_core::rmapi::kernel_graphics::CMD_GET_SM_ISSUE_THROTTLE_CTRL {
+            return self.query_sm_issue_throttle_ctrl(bar0, params);
+        }
         let target_obj = match cmd >> 16 {
             0x0080 => self.static_info.internal_device,
             0x2080 => self.internal_subdevice,
@@ -2429,6 +2506,58 @@ impl GspRuntimeSession {
             cmd,
             params,
         )
+    }
+
+    /// `NV2080_CTRL_CMD_GR_GET_SM_ISSUE_THROTTLE_CTRL` (`0x2080_123d`, 2,044 B):
+    /// CPU-RM answers from the GR0 static list returned by internal GSP-RM control
+    /// `0x2080_0b05` (`kgraphicsLoadStaticInfo_KERNEL`, #209 / `nvdriver/nvdriver#2836`).
+    #[inline(never)]
+    fn query_sm_issue_throttle_ctrl(
+        &mut self,
+        bar0: &mut MappedBar0,
+        params: &mut [u8],
+    ) -> Result<NvStatus, NvStatus> {
+        use nv_win_core::rmapi::kernel_graphics as kgr;
+        if !self.ready || self.static_info.internal_client == 0 || self.internal_subdevice == 0 {
+            return Err(NvStatus::NOT_SUPPORTED);
+        }
+        if params.len() != kgr::SM_ISSUE_THROTTLE_LIST_BYTES {
+            return Ok(NvStatus(0x3a));
+        }
+        let raw = unsafe {
+            ExAllocatePool2(
+                POOL_FLAG_NON_PAGED,
+                kgr::INTERNAL_STATIC_SM_ISSUE_THROTTLE_BYTES,
+                NVWIN_POOL_TAG,
+            )
+        };
+        if raw.is_null() {
+            return Ok(NvStatus(0x51));
+        }
+        let table = unsafe {
+            core::slice::from_raw_parts_mut(
+                raw.cast::<u8>(),
+                kgr::INTERNAL_STATIC_SM_ISSUE_THROTTLE_BYTES,
+            )
+        };
+        zero_bytes(table);
+        let reply = self.forward_rm_control_obj_live(
+            bar0,
+            self.static_info.internal_client,
+            self.internal_subdevice,
+            kgr::CMD_INTERNAL_STATIC_GET_SM_ISSUE_THROTTLE_CTRL,
+            table,
+        );
+        let st = match reply {
+            Ok(NvStatus::OK) => {
+                let gr0 = &table[..kgr::SM_ISSUE_THROTTLE_LIST_BYTES];
+                kgr::sm_issue_throttle_ctrl(params, Some(gr0))
+            }
+            Ok(NvStatus::NOT_SUPPORTED) => kgr::sm_issue_throttle_ctrl(params, None),
+            _ => NvStatus(0x40),
+        };
+        unsafe { ExFreePoolWithTag(raw, NVWIN_POOL_TAG) };
+        Ok(st)
     }
 
     /// Translates `0x2080_9004` (`NV2080_CTRL_CMD_CLK_GET_INFO_V2`, stride `0x30`) to
@@ -2666,6 +2795,238 @@ impl GspRuntimeSession {
         }
     }
 
+    /// What is known only for one start of the firmware: the power limit range and default,
+    /// and the thermal channel map.
+    fn forget_session_facts(&mut self) {
+        self.power_range = None;
+        self.power_default_mw = None;
+        self.power_set_seen = false;
+        self.power_raised = false;
+        self.power_pending_raises = None;
+        self.thermal_poll_max_us = 0;
+        self.thermal = ThermalSource::Unprobed;
+        self.thermal_misses = 0;
+    }
+
+    /// The default power limit, whether a set was forwarded since the start of the
+    /// firmware, and whether the limit may be above the default now.
+    pub fn power_default(&self) -> (Option<u32>, bool, bool) {
+        (
+            self.power_default_mw,
+            self.power_set_seen,
+            self.power_raised,
+        )
+    }
+
+    /// Longest time one [`Self::poll_thermal`] took in this firmware session, microseconds.
+    pub fn thermal_poll_max_us(&self) -> u32 {
+        self.thermal_poll_max_us
+    }
+
+    /// GPU, hotspot and memory junction temperature in one request (`0x2080_853b`), or the
+    /// single read (`0x2080_852b`) when the firmware refuses the channels, their list does not
+    /// have the known layout, or the GPU channel disagrees with the single read.
+    ///
+    /// The record layout of `0x2080_853b` on this firmware is INFERRED (see
+    /// `nv_win_core::gpu::thermal_channels`). The channels are therefore used only after their
+    /// GPU temperature agreed with the single read once (klog `ThermMap`, `ThermRaw`), and are
+    /// given up after three replies in a row without a plausible GPU temperature (`ThermSrc`).
+    ///
+    /// All requests of one poll share one deadline of [`ThermalSource::POLL_BUDGET_US`]: a
+    /// request is not sent after it and no reply is awaited past it, so a firmware that
+    /// stopped answering costs the caller at most that long per poll and the reading is
+    /// reported missing (klog `ThermSlow`: time spent in microseconds, source state).
+    ///
+    /// `buf` is non-paged and at least `ThermalSource::BUFFER` bytes. PASSIVE_LEVEL, GSP owner held.
+    #[inline(never)]
+    pub unsafe fn poll_thermal(&mut self, bar0: &mut MappedBar0, buf: &mut [u8]) -> ThermalSample {
+        if !self.ready || buf.len() < ThermalSource::BUFFER {
+            return ThermalSample::default();
+        }
+        let start = now_us();
+        self.control_deadline_us = start.saturating_add(ThermalSource::POLL_BUDGET_US).max(1);
+        let sample = unsafe { self.poll_thermal_within(bar0, buf) };
+        let end = self.control_deadline_us;
+        self.control_deadline_us = 0;
+        let now = now_us();
+        let spent = u32::try_from(now.saturating_sub(start)).unwrap_or(u32::MAX);
+        self.thermal_poll_max_us = self.thermal_poll_max_us.max(spent);
+        if sample.reading.gpu_mc.is_none() && now >= end {
+            klog::record(
+                b"ThermSlow",
+                now.saturating_sub(start),
+                u64::from(matches!(self.thermal, ThermalSource::Channels(_))),
+                0,
+                0,
+            );
+        }
+        sample
+    }
+
+    /// The requests of [`Self::poll_thermal`], under the deadline it set.
+    #[inline(never)]
+    unsafe fn poll_thermal_within(
+        &mut self,
+        bar0: &mut MappedBar0,
+        buf: &mut [u8],
+    ) -> ThermalSample {
+        let mut sample = ThermalSample::default();
+        if matches!(self.thermal, ThermalSource::Unprobed) {
+            let verdict = unsafe { self.probe_thermal_channels(bar0, buf) };
+            if now_us() >= self.control_deadline_us {
+                // The budget ended inside the probe: its verdict says nothing about the
+                // channels. Ask again on the next poll, three times at most, then keep
+                // to the single read (klog `ThermSrc` 3).
+                self.thermal_misses = self.thermal_misses.saturating_add(1);
+                if self.thermal_misses >= 3 {
+                    self.thermal = ThermalSource::Single;
+                    self.thermal_misses = 0;
+                    klog::record(b"ThermSrc", 3, 0, 0, 0);
+                }
+                return sample;
+            }
+            self.thermal = verdict;
+            self.thermal_misses = 0;
+        }
+        if let ThermalSource::Channels(map) = self.thermal {
+            let reading = self.read_thermal_channels(bar0, &map, buf);
+            if reading.gpu_mc.is_some() {
+                self.thermal_misses = 0;
+                sample.reading = reading;
+                sample.source = ThermalSample::CHANNELS;
+                return sample;
+            }
+            self.thermal_misses = self.thermal_misses.saturating_add(1);
+            if self.thermal_misses >= 3 {
+                self.thermal = ThermalSource::Single;
+                klog::record(b"ThermSrc", 2, u64::from(self.thermal_misses), 0, 0);
+            }
+        }
+        if let Some(deci_c) = unsafe { self.query_live_temp_deci_c(bar0, buf) } {
+            sample.reading.gpu_mc = Some(deci_c as i32 * 100);
+            sample.source = ThermalSample::SINGLE;
+        }
+        sample
+    }
+
+    #[inline(never)]
+    fn read_thermal_channels(
+        &mut self,
+        bar0: &mut MappedBar0,
+        map: &nv_win_core::gpu::thermal_channels::ThermalChannelMap,
+        buf: &mut [u8],
+    ) -> nv_win_core::gpu::thermal_channels::ThermalReading {
+        use nv_win_core::gpu::thermal_channels as tc;
+        if !map.encode_status_request(&ThermalSource::LAYOUT, buf) {
+            return tc::ThermalReading::default();
+        }
+        let request = &mut buf[..ThermalSource::LAYOUT.status_size];
+        match self.forward_rm_control_live(bar0, tc::CMD_THERMAL_CHANNEL_GET_STATUS, request) {
+            Ok(NvStatus::OK) => map.decode_status(&ThermalSource::LAYOUT, request),
+            _ => tc::ThermalReading::default(),
+        }
+    }
+
+    /// Decides once per firmware session whether the channels can be trusted.
+    /// klog `ThermMap`: verdict (1 channels, 2 single read) and the step that decided
+    /// (1 list refused, 2 list not understood, 3 no GPU temperature, 4 no single read,
+    /// 5 disagreement, 0 agreed); channel indices (`0xff` absent); GPU temperature of the
+    /// channel and of the single read in millidegrees. `ThermRaw`: the GPU status record.
+    #[inline(never)]
+    unsafe fn probe_thermal_channels(
+        &mut self,
+        bar0: &mut MappedBar0,
+        buf: &mut [u8],
+    ) -> ThermalSource {
+        use nv_win_core::gpu::thermal_channels as tc;
+        let layout = &ThermalSource::LAYOUT;
+        let single = |why: u64, indices: u64, gpu: Option<i32>, other: Option<i32>| {
+            klog::record(
+                b"ThermMap",
+                2 | why << 8,
+                indices,
+                gpu.map_or(u64::MAX, |mc| mc as u32 as u64),
+                other.map_or(u64::MAX, |mc| mc as u32 as u64),
+            );
+            ThermalSource::Single
+        };
+        let list = &mut buf[..layout.info_size];
+        zero_bytes(list);
+        if self.forward_rm_control_live(bar0, tc::CMD_THERMAL_CHANNEL_GET_INFO, list)
+            != Ok(NvStatus::OK)
+        {
+            return single(1, 0, None, None);
+        }
+        let Some(map) = tc::ThermalChannelMap::from_info(layout, list) else {
+            return single(2, 0, None, None);
+        };
+        let index = |ch: Option<tc::Channel>| ch.map_or(0xff, |ch| u64::from(ch.index));
+        let indices = index(Some(map.gpu)) | index(map.hotspot) << 8 | index(map.memory) << 16;
+        let reading = self.read_thermal_channels(bar0, &map, buf);
+        if let Some(raw) = map.gpu_record(layout, buf) {
+            klog::record(
+                b"ThermRaw",
+                u64::from(raw[0]),
+                u64::from(raw[1]),
+                u64::from(raw[2]),
+                u64::from(raw[3]),
+            );
+        }
+        let Some(gpu_mc) = reading.gpu_mc else {
+            return single(3, indices, None, None);
+        };
+        let Some(deci_c) = (unsafe { self.query_live_temp_deci_c(bar0, buf) }) else {
+            return single(4, indices, Some(gpu_mc), None);
+        };
+        let other_mc = deci_c as i32 * 100;
+        if !tc::agrees(gpu_mc, other_mc) {
+            return single(5, indices, Some(gpu_mc), Some(other_mc));
+        }
+        klog::record(
+            b"ThermMap",
+            1,
+            indices,
+            u64::from(gpu_mc as u32),
+            u64::from(other_mc as u32),
+        );
+        ThermalSource::Channels(map)
+    }
+
+    /// Restores the power limit to the default of this firmware session through the same
+    /// range check as any other set. Nothing is sent unless the limit may be ABOVE the
+    /// default ([`Self::note_set_result`]): a limit the user lowered stays where it is, because a back off must never raise a limit (measured on
+    /// the RTX 5090: 500 W restored to 575 W heated the card into a stop).
+    /// klog `OcPwrDef`: milliwatts, status.
+    /// PASSIVE_LEVEL, GSP owner held.
+    #[inline(never)]
+    pub fn restore_power_default(
+        &mut self,
+        bar0: &mut MappedBar0,
+    ) -> nv_win_core::gpu::oc_watchdog::Restored {
+        use nv_win_core::gpu::oc_watchdog::Restored;
+        use nv_win_core::rmapi::set_gate;
+        let (Some(mw), true) = (self.power_default_mw, self.power_raised) else {
+            return Restored::NothingToRestore;
+        };
+        let mut request = set_gate::power_limit_request(mw);
+        let sent = self
+            .vet_set_control(bar0, set_gate::POWER_LIMIT_SET, &request)
+            .and_then(|()| {
+                self.forward_rm_control_live(bar0, set_gate::POWER_LIMIT_SET, &mut request)
+            });
+        // The request is the default, so an accepted one clears `power_raised`.
+        self.note_set_result(set_gate::POWER_LIMIT_SET, &sent);
+        let status = match sent {
+            Ok(st) | Err(st) => st,
+        };
+        klog::record(b"OcPwrDef", u64::from(mw), u64::from(status.0), 0, 0);
+        if sent == Ok(NvStatus::OK) {
+            Restored::Done
+        } else {
+            Restored::Failed
+        }
+    }
+
     /// Drains any pending asynchronous GSP-RM events from `msgq` and logs them to `klog`
     /// (exposes `MMU_FAULT_QUEUED 0x1005`, `RC_TRIGGERED 0x1004`, `OS_ERROR_LOG 0x1006`).
     #[inline(never)]
@@ -2741,6 +3102,27 @@ impl GspRuntimeSession {
         }
     }
 
+    /// The outcome of forwarding a set that [`Self::vet_set_control`] admitted; call it after
+    /// every such forward. Tracks whether the power limit may be above its default:
+    ///
+    /// - accepted by the firmware: the limit is what was asked for, so a lower request after
+    ///   a raised one leaves nothing to take back;
+    /// - refused or unanswered: a request above the default may have taken effect, a request
+    ///   at or below it changes nothing that is known.
+    pub fn note_set_result(&mut self, cmd: u32, sent: &Result<NvStatus, NvStatus>) {
+        if cmd != nv_win_core::rmapi::set_gate::POWER_LIMIT_SET {
+            return;
+        }
+        let Some(raises) = self.power_pending_raises.take() else {
+            return;
+        };
+        if *sent == Ok(NvStatus::OK) {
+            self.power_raised = raises;
+        } else {
+            self.power_raised |= raises;
+        }
+    }
+
     /// Host half of `GPU_GET_INFO_V2` (`1404ad0d0`): the final status when host RM answers
     /// the whole list, `None` when the list has to go to the firmware (its entries are then
     /// marked) or names a case that is not derived. Shared by the KMT escape and the
@@ -2790,12 +3172,18 @@ impl GspRuntimeSession {
                     == Ok(NvStatus::OK)
                 {
                     self.power_range = set_gate::PowerRange::from_table(table);
+                    self.power_default_mw = set_gate::power_default_in_table(table);
                 }
                 // SAFETY: allocated above with the same tag.
                 unsafe { ExFreePoolWithTag(raw, NVWIN_POOL_TAG) };
             }
         }
         let vetted = set_gate::check_power_limit(params, self.power_range);
+        self.power_set_seen |= vetted.is_ok();
+        // Judged here, before the request is sent: the reply may overwrite the block.
+        self.power_pending_raises = vetted
+            .is_ok()
+            .then(|| set_gate::power_limit_raises(params, self.power_default_mw));
         if let Err(st) = vetted {
             let mw = params
                 .get(4..8)
@@ -2876,9 +3264,10 @@ impl GspRuntimeSession {
                             let params = &mut payload[RmControlInlineHeader::SIZE..need];
                             nv_win_core::rmapi::stock_local::prepare_forward(ch.cmd, params);
                             let vetted = self.vet_set_control(bar0, ch.cmd, params);
-                            match vetted
-                                .and_then(|()| self.forward_rm_control_live(bar0, ch.cmd, params))
-                            {
+                            let sent = vetted
+                                .and_then(|()| self.forward_rm_control_live(bar0, ch.cmd, params));
+                            self.note_set_result(ch.cmd, &sent);
+                            match sent {
                                 Ok(st) => {
                                     let st = if ch.cmd == 0x2080_1823 {
                                         nv_win_core::rmapi::controls::finish_bus_info(
@@ -2909,6 +3298,7 @@ impl GspRuntimeSession {
                 }
             }
         }
+        rm_server.set_recovery_action(self.recovery.action());
         dispatch_escape_with_gsp(rm_server, identity, None, buf)
     }
 }
