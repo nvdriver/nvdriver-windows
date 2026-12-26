@@ -35,6 +35,7 @@ pub mod pci_cfg;
 pub mod pci_inventory;
 pub mod pre_gsp;
 pub mod prom_vbios;
+pub mod rc_notify;
 pub mod rc_watchdog;
 pub mod registers;
 pub mod reply_wait;
