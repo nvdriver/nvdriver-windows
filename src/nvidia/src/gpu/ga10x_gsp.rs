@@ -82,7 +82,10 @@ impl LibosInitArgsTable {
         }
     }
 
-    pub fn push(&mut self, entry: LibosMemoryRegionInitArgument) -> Result<(), LayoutError> {
+    pub fn push(
+        &mut self,
+        entry: LibosMemoryRegionInitArgument,
+    ) -> core::result::Result<(), LayoutError> {
         if self.count >= self.entries.len() {
             return Err(LayoutError::BadLayout);
         }
@@ -92,7 +95,7 @@ impl LibosInitArgsTable {
     }
 
     /// Serializes all populated `LibosMemoryRegionInitArgument` entries (`32` bytes each) into `out`.
-    pub fn write_le_bytes(&self, out: &mut [u8]) -> Result<usize, LayoutError> {
+    pub fn write_le_bytes(&self, out: &mut [u8]) -> core::result::Result<usize, LayoutError> {
         let total = self.count * 32;
         if out.len() < total {
             return Err(LayoutError::Truncated);
@@ -254,7 +257,7 @@ pub struct LibosR620InitArgs {
 pub fn write_libos3_rmargs_r620_full(
     out: &mut [u8],
     a: &LibosR620InitArgs,
-) -> Result<usize, LayoutError> {
+) -> core::result::Result<usize, LayoutError> {
     let entries: [([u8; 8], u64, u64); 10] = [
         (*b"LOGINIT\0", a.log_init_pa, a.log_size),
         (*b"LOGINTR\0", a.log_intr_pa, a.log_size),
@@ -292,7 +295,7 @@ pub fn write_libos3_rmargs_r620_full(
 
 /// Populates a LibOS3 log buffer header: first u64 is the put pointer (0), followed by the
 /// 4 KiB page physical addresses of the log buffer itself (`write_log_ptes`).
-pub fn write_log_ptes(buf: &mut [u8], dma: u64, len: u64) -> Result<(), LayoutError> {
+pub fn write_log_ptes(buf: &mut [u8], dma: u64, len: u64) -> core::result::Result<(), LayoutError> {
     let pages = len / GSP_PAGE;
     let needed = (8 + pages * 8) as usize;
     if buf.len() < needed || (dma & 0xfff) != 0 {
@@ -434,7 +437,7 @@ impl Queues {
     }
 
     /// Writes the `shm` PTE array and `cmdq` `msgqTxHeader` into the head of `shm` (R580 V0 layout).
-    pub fn write_headers(&self, shm: &mut [u8], dma: u64) -> Result<(), LayoutError> {
+    pub fn write_headers(&self, shm: &mut [u8], dma: u64) -> core::result::Result<(), LayoutError> {
         let need = (self.cmdq + GSP_PAGE) as usize;
         if shm.len() < need || (dma & 0xfff) != 0 {
             return Err(LayoutError::Truncated);
@@ -459,7 +462,11 @@ impl Queues {
     /// `cmdq` `msgqTxHeader` (`version=2, size, msgSize, msgCount, entryOff=0x1000`) into `shm`.
     /// Under R620 Version 2, head/tail pointers are monotonic `u32` BAR0 MMIO registers
     /// (`NV_PGSP_QUEUE_HEAD/TAIL`, verified in `621.01` `0x140284780` & live RTX 5090 `[H]`).
-    pub fn write_headers_r620(&self, shm: &mut [u8], dma: u64) -> Result<(), LayoutError> {
+    pub fn write_headers_r620(
+        &self,
+        shm: &mut [u8],
+        dma: u64,
+    ) -> core::result::Result<(), LayoutError> {
         let need = (self.cmdq + GSP_PAGE) as usize;
         if shm.len() < need || (dma & 0xfff) != 0 {
             return Err(LayoutError::Truncated);
@@ -479,7 +486,11 @@ impl Queues {
     }
 
     /// Writes `GSP_ARGUMENTS_CACHED` (`RMARGS`) into a 4 KiB page (R580 legacy layout).
-    pub fn write_rm_args(&self, page: &mut [u8], shm_dma: u64) -> Result<(), LayoutError> {
+    pub fn write_rm_args(
+        &self,
+        page: &mut [u8],
+        shm_dma: u64,
+    ) -> core::result::Result<(), LayoutError> {
         if page.len() < 0x38 {
             return Err(LayoutError::Truncated);
         }
@@ -492,7 +503,11 @@ impl Queues {
     }
 
     /// Ordinary fresh R620 arguments without optional backing.
-    pub fn write_rm_args_r620(&self, page: &mut [u8], shm_dma: u64) -> Result<(), LayoutError> {
+    pub fn write_rm_args_r620(
+        &self,
+        page: &mut [u8],
+        shm_dma: u64,
+    ) -> core::result::Result<(), LayoutError> {
         self.write_rm_args_r620_ext(page, shm_dma, 0, 0, 0, 0)
     }
 
@@ -507,7 +522,7 @@ impl Queues {
         shared_page_size: u64,
         ucodes_radix3_pa: u64,
         ucodes_size: u64,
-    ) -> Result<(), LayoutError> {
+    ) -> core::result::Result<(), LayoutError> {
         use crate::gpu::gsp_boot::arguments::{Region, RmBoot, RmBuffers, RmQueues};
         let supplied =
             |source, bytes| (source != 0 && bytes != 0).then_some(Region { source, bytes });
@@ -528,11 +543,13 @@ impl Queues {
 
 /// Parses an external GSP RISC-V bootloader firmware blob (`nvfw_bin_hdr` + `RM_RISCV_UCODE_DESC`
 /// container or flat RISC-V image), returning `(image, code_offset, data_offset, manifest_offset)`.
-pub fn parse_riscv_bootloader(bytes: &[u8]) -> Result<(&[u8], u32, u32, u32), LayoutError> {
+pub fn parse_riscv_bootloader(
+    bytes: &[u8],
+) -> core::result::Result<(&[u8], u32, u32, u32), LayoutError> {
     if bytes.is_empty() {
         return Err(LayoutError::Truncated);
     }
-    let rd32 = |o: usize| -> Result<u32, LayoutError> {
+    let rd32 = |o: usize| -> core::result::Result<u32, LayoutError> {
         let end = o.checked_add(4).ok_or(LayoutError::Truncated)?;
         let s = bytes.get(o..end).ok_or(LayoutError::Truncated)?;
         Ok(u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
@@ -573,7 +590,7 @@ pub fn parse_riscv_bootloader(bytes: &[u8]) -> Result<(&[u8], u32, u32, u32), La
 }
 
 /// Locates the PCI expansion ROM signature (`0xAA55`) and BIT (`"BIT\0"`) header in a VBIOS slice.
-pub fn find_vbios_bit_offset(vbios: &[u8]) -> Result<usize, LayoutError> {
+pub fn find_vbios_bit_offset(vbios: &[u8]) -> core::result::Result<usize, LayoutError> {
     if vbios.len() < 0x100 || vbios[0] != 0x55 || vbios[1] != 0xAA {
         return Err(LayoutError::BadMagic);
     }
@@ -592,6 +609,141 @@ pub fn find_vbios_bit_offset(vbios: &[u8]) -> Result<usize, LayoutError> {
         i += 1;
     }
     Err(LayoutError::NotFound)
+}
+
+/// Bounds-checked codec errors for GA10x/GSP-RM wire structures.
+pub type Error = LayoutError;
+
+pub type Result<T> = core::result::Result<T, Error>;
+
+pub fn rd8(b: &[u8], off: usize) -> Result<u8> {
+    b.get(off).copied().ok_or(Error::Truncated)
+}
+
+pub fn rd32(b: &[u8], off: usize) -> Result<u32> {
+    crate::le::get::u32(b, off).ok_or(Error::Truncated)
+}
+
+pub fn rd64(b: &[u8], off: usize) -> Result<u64> {
+    crate::le::get::u64(b, off).ok_or(Error::Truncated)
+}
+
+pub fn wr8(b: &mut [u8], off: usize, v: u8) -> Result<()> {
+    *b.get_mut(off).ok_or(Error::Truncated)? = v;
+    Ok(())
+}
+
+pub fn wr16(b: &mut [u8], off: usize, v: u16) -> Result<()> {
+    let end = off.checked_add(2).ok_or(Error::Truncated)?;
+    let s = b.get_mut(off..end).ok_or(Error::Truncated)?;
+    let v = v.to_le_bytes();
+    s[0] = v[0];
+    s[1] = v[1];
+    Ok(())
+}
+
+pub fn wr32(b: &mut [u8], off: usize, v: u32) -> Result<()> {
+    let end = off.checked_add(4).ok_or(Error::Truncated)?;
+    let s = b.get_mut(off..end).ok_or(Error::Truncated)?;
+    let v = v.to_le_bytes();
+    s[0] = v[0];
+    s[1] = v[1];
+    s[2] = v[2];
+    s[3] = v[3];
+    Ok(())
+}
+
+pub fn wr64(b: &mut [u8], off: usize, v: u64) -> Result<()> {
+    wr32(b, off, v as u32)?;
+    wr32(
+        b,
+        off.checked_add(4).ok_or(Error::Truncated)?,
+        (v >> 32) as u32,
+    )
+}
+
+pub fn span(b: &[u8], off: usize, len: usize) -> Result<&[u8]> {
+    b.get(off..off.checked_add(len).ok_or(Error::Truncated)?)
+        .ok_or(Error::Truncated)
+}
+
+pub fn span_mut(b: &mut [u8], off: usize, len: usize) -> Result<&mut [u8]> {
+    b.get_mut(off..off.checked_add(len).ok_or(Error::Truncated)?)
+        .ok_or(Error::Truncated)
+}
+
+pub use crate::le::idx::{copy, zero};
+
+/// Maps an `NV2080_ENGINE_TYPE_*` value to an internal `RM_ENGINE_TYPE_*` index.
+pub const fn nv2080_to_rm_engine_type(nv2080: u32) -> Option<usize> {
+    let rm = match nv2080 {
+        0x00..=0x12 => nv2080,                 // NULL, GR0..7, COPY0..9
+        0x13..=0x1a => nv2080 + 0x0a,          // NVDEC0..7 -> 0x1d..0x24
+        0x1b..=0x1d => nv2080 + 0x0a,          // NVENC0..2 -> 0x25..0x27
+        0x1e..=0x2a => nv2080 + 0x0b,          // VP..FBFLCN -> 0x29..0x35
+        0x2b..=0x32 => nv2080 + 0x0b,          // NVJPEG0..7 -> 0x36..0x3d
+        0x33 => 0x3e,                          // OFA0
+        0x34..=0x3d => nv2080 - 0x21,          // COPY10..19 -> 0x13..0x1c
+        0x3e => 0x3f,                          // OFA1
+        0x3f => 0x28,                          // NVENC3
+        0x40..=0x53 => (nv2080 - 0x40) + 0x09, // COMP_DECOMP_COPY0..19 -> COPY0..19
+        _ => return None,
+    };
+    Some(rm as usize)
+}
+
+/// Default packed registry keys sent to GSP-RM at init.
+pub const REGISTRY: [(&[u8], u32); 3] = [
+    (b"RMSecBusResetEnable\0", 1),
+    (b"RMForcePcieConfigSave\0", 1),
+    (b"RMDevidCheckIgnore\0", 1),
+];
+
+pub const LOGON_RC: (&[u8], u32) = (b"RmLogonRC\0", 1);
+
+/// Stock 580 `osRmInitRm` registry keys enabled when PCIe relaxed ordering mode is requested.
+pub const PCIE_RELAXED_ORDERING_REGISTRY: [(&[u8], u32); 2] = [
+    (b"EnablePCIERelaxedOrderingMode\0", 1),
+    (b"RmSetPCIERelaxedOrdering\0", 1),
+];
+
+/// Decoded static GPU configuration reported by GSP-RM (`GET_GSP_STATIC_INFO` / `GMCAPI_CMD_GSP_INIT`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct StaticInfo {
+    pub fb_length: u64,
+    pub bar1_pde: u64,
+    pub bar2_pde: u64,
+    pub split_vas: bool,
+    pub client: u32,
+    pub device: u32,
+    pub subdevice: u32,
+    pub engine_caps: [u32; 3],
+    pub uuid: Option<[u8; 16]>,
+    pub heap_base: u64,
+    pub heap_limit: u64,
+    pub pma: crate::gpu::fb_heap_gmc::PmaRegions,
+    pub is_tesla: bool,
+    pub is_mobile: bool,
+    pub gcx: GcxSupport,
+    pub mig_supported: bool,
+}
+
+/// `PDB_PROP_GPU_RTD3_GC6_SUPPORTED`, `_RTD3_GCOFF_SUPPORTED`, and `_LEGACY_GCOFF_SUPPORTED`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct GcxSupport {
+    pub gc6_rtd3: bool,
+    pub gcoff_rtd3: bool,
+    pub gcoff_legacy: bool,
+}
+
+impl GcxSupport {
+    pub const fn gc6(self) -> bool {
+        self.gc6_rtd3
+    }
+
+    pub const fn gcoff(self) -> bool {
+        self.gcoff_rtd3 || self.gcoff_legacy
+    }
 }
 
 #[cfg(test)]
