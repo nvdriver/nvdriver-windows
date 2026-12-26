@@ -1003,3 +1003,141 @@ fn what_is_not_reproduced_is_refused() {
     // An emptied space can be used again from the start.
     assert_eq!(space.map_begin(&mut io, &plan), Ok(Ok(VA_START)));
 }
+
+#[test]
+fn retries_after_flush_unbind_and_level_setup_failures_preserve_exact_accounting() {
+    let plan = v100_plan();
+
+    // 1. Flush failure in map_finish (after entries() wrote the leaf PTE): retrying
+    //    must not double-count Table.used, so unmap frees the page table and all 5 levels cleanly.
+    struct FailEntriesFlushOnce {
+        inner: Quiet,
+        copies: u32,
+        fail_after_copies: Option<u32>,
+        failed_once: bool,
+    }
+    impl bar2_setup::Io for FailEntriesFlushOnce {
+        fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+            self.inner.read32(offset)
+        }
+        fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+            self.inner.write32(offset, value)
+        }
+        fn bar2_read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+            if self
+                .fail_after_copies
+                .is_some_and(|threshold| self.copies >= threshold)
+            {
+                self.fail_after_copies = None;
+                self.failed_once = true;
+                return Err(REMOVAL_ERROR);
+            }
+            self.inner.bar2_read32(offset)
+        }
+        fn bar2_write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+            self.inner.bar2_write32(offset, value)
+        }
+        fn write_combine_flush(&mut self) {
+            self.inner.write_combine_flush();
+        }
+        fn timeout_start(&mut self, w: Wait) {
+            self.inner.timeout_start(w);
+        }
+        fn timeout_check(&mut self, w: Wait) -> NvStatus {
+            self.inner.timeout_check(w)
+        }
+        fn l2_invalidate_evict(&mut self, v: u32) -> Result<(), NvStatus> {
+            self.inner.l2_invalidate_evict(v)
+        }
+    }
+    impl Io for FailEntriesFlushOnce {
+        fn bar2_copy_to(&mut self, at: u32, data: &[u8]) -> Result<(), NvStatus> {
+            self.copies += 1;
+            self.inner.bar2_copy_to(at, data)
+        }
+        fn bar2_fill(&mut self, at: u32, byte: u8, len: u32) -> Result<(), NvStatus> {
+            self.inner.bar2_fill(at, byte, len)
+        }
+        fn bar2_write64(&mut self, at: u32, value: u64) -> Result<(), NvStatus> {
+            self.inner.bar2_write64(at, value)
+        }
+        fn allocate_level(&mut self) -> Result<Result<u64, NvStatus>, NvStatus> {
+            self.inner.allocate_level()
+        }
+        fn release_level(&mut self, addr: u64) -> Result<(), NvStatus> {
+            self.inner.release_level(addr)
+        }
+        fn unbind(&mut self) -> Result<NvStatus, NvStatus> {
+            self.inner.unbind()
+        }
+    }
+
+    let mut io = FailEntriesFlushOnce {
+        inner: Quiet::new(),
+        copies: 0,
+        fail_after_copies: None,
+        failed_once: false,
+    };
+    let mut space = Space::new(0x2000, 2);
+    space.instance_block_zero(&mut io, &plan, 0x5000).unwrap();
+    space
+        .surface_zero(&mut io, &plan, 0x100_0000, 0x1000)
+        .unwrap();
+    assert_eq!(space.map_begin(&mut io, &plan), Ok(Ok(VA_START)));
+    assert_eq!(space.instance_block_init(&mut io, &plan), Ok(NvStatus::OK));
+    // Fail flush_page_read inside entries() right after 3 dir copies + 1 pt copy + 1 PTE copy.
+    io.fail_after_copies = Some(5);
+    assert_eq!(space.map_finish(&mut io, &plan), Err(REMOVAL_ERROR));
+    assert!(io.failed_once);
+    assert_eq!(space.map_finish(&mut io, &plan), Ok(NvStatus::OK));
+    // Retrying must not have leaked or double-allocated levels, and unmap must free all 5 levels.
+    assert_eq!(io.inner.allocated, 5);
+    assert_eq!(space.unmap(&mut io, &plan, VA_START), Ok(NvStatus::OK));
+    assert_eq!(
+        (io.inner.allocated, io.inner.released, io.inner.unbound),
+        (5, 5, 1)
+    );
+    assert_eq!(space.release(), Ok(()));
+
+    // 2. One-time unbind failure on the last mapping: retrying unmap(VA_START)
+    //    must resume unbinding, free the root, and allow release() to succeed.
+    let mut io = Quiet::new();
+    let mut space = Space::new(0x2000, 2);
+    space.instance_block_zero(&mut io, &plan, 0x5000).unwrap();
+    space
+        .surface_zero(&mut io, &plan, 0x100_0000, 0x1000)
+        .unwrap();
+    assert_eq!(space.map_begin(&mut io, &plan), Ok(Ok(VA_START)));
+    assert_eq!(space.map_finish(&mut io, &plan), Ok(NvStatus::OK));
+    io.fail_removal = Some(Removal::Unbind);
+    assert_eq!(space.unmap(&mut io, &plan, VA_START), Err(REMOVAL_ERROR));
+    // Root is still live and range is retained so retry can complete teardown.
+    assert!(space.root().is_some());
+    assert_eq!(space.release(), Err(NvStatus::NOT_SUPPORTED));
+    io.fail_removal = None;
+    assert_eq!(space.unmap(&mut io, &plan, VA_START), Ok(NvStatus::OK));
+    assert_eq!((io.allocated, io.released, io.unbound), (5, 5, 1));
+    assert_eq!(space.release(), Ok(()));
+
+    // 3. Level setup failure (bar2_fill fails right after allocate_level):
+    //    the allocated page is retained in Space so retrying reuses it without
+    //    allocating another page, and abandoning via release_unmapped_levels frees it.
+    let mut io = Quiet::new();
+    let mut space = Space::new(0x2000, 2);
+    space.instance_block_zero(&mut io, &plan, 0x5000).unwrap();
+    space
+        .surface_zero(&mut io, &plan, 0x100_0000, 0x1000)
+        .unwrap();
+    io.fail_removal = Some(Removal::Fill);
+    assert_eq!(space.map_begin(&mut io, &plan), Err(REMOVAL_ERROR));
+    assert_eq!(io.allocated, 1);
+    assert!(space.root().is_some());
+    // Retrying reuses the retained root allocation instead of leaking a second page.
+    io.fail_removal = None;
+    assert_eq!(space.map_begin(&mut io, &plan), Ok(Ok(VA_START)));
+    assert_eq!(io.allocated, 1);
+    // Abandoning setup before map_finish releases the retained root cleanly.
+    assert_eq!(space.release_unmapped_levels(&mut io), Ok(()));
+    assert_eq!((io.allocated, io.released), (1, 1));
+    assert_eq!(space.release(), Ok(()));
+}

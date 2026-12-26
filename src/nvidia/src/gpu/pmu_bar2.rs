@@ -112,13 +112,17 @@ pub trait Io: bar2_setup::Io {
     fn unbind(&mut self) -> Result<NvStatus, NvStatus>;
 }
 
+const LEVEL_MAPPED: u8 = 1 << 0;
+const LEVEL_ZEROED: u8 = 1 << 1;
+const LEVEL_LINKED: u8 = 1 << 2;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Level {
     address: u64,
     /// BAR2 offset of its mapping.
     bar2: u32,
-    /// True once this level's pointer has been written into its parent directory.
-    linked: bool,
+    /// Progress bitmask (`LEVEL_MAPPED`, `LEVEL_ZEROED`, `LEVEL_LINKED`).
+    flags: u8,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -141,6 +145,8 @@ pub enum Memory {
 struct Range {
     va: u64,
     pages: u64,
+    /// True once PTE clears and `Table.used` decrements for this range have completed.
+    entries_cleared: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -193,6 +199,8 @@ pub struct Space {
     /// A piece of the surface while it is filled.
     piece: Option<(u32, u32)>,
     removed: bool,
+    /// True once the final unmap has completed `io.unbind()` and only needs root release / flush.
+    root_unbound: bool,
     failed: bool,
 }
 
@@ -238,6 +246,7 @@ impl Space {
             pending: None,
             piece: None,
             removed: false,
+            root_unbound: false,
             failed: false,
         }
     }
@@ -376,7 +385,7 @@ impl Space {
         self.instance = Some(Level {
             address,
             bar2,
-            linked: false,
+            flags: LEVEL_MAPPED,
         });
         io.bar2_fill(bar2, 0, PAGE as u32)?;
         Self::unmap_kept(io, plan)
@@ -411,28 +420,108 @@ impl Space {
         Ok(())
     }
 
-    /// A zeroed page level, mapped and left mapped.
-    fn level<I: Io>(
+    /// Finishes mapping and zeroing an already-retained page level so a transient
+    /// device error never leaks the allocated framebuffer page.
+    fn prepare_level<I: Io>(io: &mut I, plan: &Plan, level: &mut Level) -> Result<(), NvStatus> {
+        if level.flags & LEVEL_MAPPED == 0 {
+            Self::bar2_map(io, plan, level.bar2, level.address, 1)?;
+            level.flags |= LEVEL_MAPPED;
+        }
+        if level.flags & LEVEL_ZEROED == 0 {
+            io.bar2_fill(level.bar2, 0, PAGE as u32)?;
+            Self::unmap_kept(io, plan)?;
+            level.flags |= LEVEL_ZEROED;
+        }
+        Ok(())
+    }
+
+    /// Allocates (if absent) and retains `self.upper[index]` before any fallible
+    /// BAR2 map/zero access, then finishes mapping and zeroing it.
+    fn ensure_upper_level<I: Io>(
         &mut self,
+        index: usize,
         io: &mut I,
         plan: &Plan,
     ) -> Result<Result<Level, NvStatus>, NvStatus> {
-        let address = match io.allocate_level()? {
-            Ok(address) => address,
-            Err(status) => {
-                self.failed = true;
-                return Ok(Err(status));
+        if self.upper[index].is_none() {
+            let address = match io.allocate_level()? {
+                Ok(address) => address,
+                Err(status) => {
+                    self.failed = true;
+                    return Ok(Err(status));
+                }
+            };
+            let bar2 = self.lowest_free(PAGE as u32);
+            self.upper[index] = Some(Level {
+                address,
+                bar2,
+                flags: 0,
+            });
+        }
+        let mut level = self.upper[index].ok_or(NvStatus::INVALID_ARGUMENT)?;
+        let res = Self::prepare_level(io, plan, &mut level);
+        self.upper[index] = Some(level);
+        res?;
+        Ok(Ok(level))
+    }
+
+    /// Allocates (if absent) and retains `self.tables[table]` before any fallible
+    /// BAR2 map/zero access, then finishes mapping and zeroing it.
+    fn ensure_table_level<I: Io>(
+        &mut self,
+        table: usize,
+        io: &mut I,
+        plan: &Plan,
+    ) -> Result<Result<Level, NvStatus>, NvStatus> {
+        if self.tables[table].is_none() {
+            let address = match io.allocate_level()? {
+                Ok(address) => address,
+                Err(status) => {
+                    self.failed = true;
+                    return Ok(Err(status));
+                }
+            };
+            let bar2 = self.lowest_free(PAGE as u32);
+            self.tables[table] = Some(Table {
+                level: Level {
+                    address,
+                    bar2,
+                    flags: 0,
+                },
+                used: 0,
+            });
+        }
+        let mut entry = self.table(table)?;
+        let res = Self::prepare_level(io, plan, &mut entry.level);
+        self.set_table(table, Some(entry));
+        res?;
+        Ok(Ok(entry.level))
+    }
+
+    /// Releases any allocated page levels from an abandoned setup attempt when no
+    /// active mappings exist, so the caller can call [`Self::release`] cleanly.
+    pub fn release_unmapped_levels<I: Io>(&mut self, io: &mut I) -> Result<(), NvStatus> {
+        if self.in_use() {
+            return Err(NvStatus::NOT_SUPPORTED);
+        }
+        for index in (0..TABLES).rev() {
+            if let Some(table) = self.tables[index] {
+                if table.used != 0 {
+                    return Err(NvStatus::NOT_SUPPORTED);
+                }
+                io.release_level(table.level.address)?;
+                self.tables[index] = None;
             }
-        };
-        let bar2 = self.lowest_free(PAGE as u32);
-        Self::bar2_map(io, plan, bar2, address, 1)?;
-        io.bar2_fill(bar2, 0, PAGE as u32)?;
-        Self::unmap_kept(io, plan)?;
-        Ok(Ok(Level {
-            address,
-            bar2,
-            linked: false,
-        }))
+        }
+        for index in (0..UPPER).rev() {
+            if let Some(level) = self.upper[index] {
+                io.release_level(level.address)?;
+                self.upper[index] = None;
+            }
+        }
+        self.pending = None;
+        self.root_unbound = false;
+        Ok(())
     }
 
     fn table(&self, index: usize) -> Result<Table, NvStatus> {
@@ -487,19 +576,21 @@ impl Space {
         let (address, bytes) = self.surface.ok_or(NvStatus::INVALID_ARGUMENT)?;
         if self.pending.is_some()
             || self.in_use()
-            || self.upper[0].is_some()
+            || self.upper[0].is_some_and(|root| root.flags & LEVEL_LINKED != 0)
             || self.instance.is_none()
         {
             return Err(NvStatus::INVALID_ARGUMENT);
         }
         let va = self.place(pages(bytes))?;
-        let root = match self.level(io, plan)? {
+        let root = match self.ensure_upper_level(0, io, plan)? {
             Ok(root) => root,
             Err(status) => return Ok(Err(status)),
         };
         io.bar2_fill(root.bar2, 0, 32)?;
         Self::unmap_kept(io, plan)?;
-        self.upper[0] = Some(root);
+        if let Some(slot) = self.upper[0].as_mut() {
+            slot.flags |= LEVEL_LINKED;
+        }
         self.pending = Some(Pending { address, bytes, va });
         Ok(Ok(va))
     }
@@ -548,17 +639,12 @@ impl Space {
         count: u64,
     ) -> Result<Result<(), NvStatus>, NvStatus> {
         for index in 1..UPPER {
-            let level = match self.upper[index] {
-                Some(level) if level.linked => continue,
-                Some(level) => level,
-                None => {
-                    let level = match self.level(io, plan)? {
-                        Ok(level) => level,
-                        Err(status) => return Ok(Err(status)),
-                    };
-                    self.upper[index] = Some(level);
-                    level
-                }
+            if self.upper[index].is_some_and(|level| level.flags & LEVEL_LINKED != 0) {
+                continue;
+            }
+            let level = match self.ensure_upper_level(index, io, plan)? {
+                Ok(level) => level,
+                Err(status) => return Ok(Err(status)),
             };
             let parent = self.upper[index - 1].ok_or(NvStatus::INVALID_ARGUMENT)?;
             io.bar2_copy_to(
@@ -567,22 +653,17 @@ impl Space {
             )?;
             Self::unmap_kept(io, plan)?;
             if let Some(entry) = self.upper[index].as_mut() {
-                entry.linked = true;
+                entry.flags |= LEVEL_LINKED;
             }
         }
         let directory = self.upper[UPPER - 1].ok_or(NvStatus::INVALID_ARGUMENT)?;
         for table in Self::table_of(va)..=Self::table_of(va + count * PAGE - 1) {
-            let level = match self.tables[table] {
-                Some(existing) if existing.level.linked => continue,
-                Some(existing) => existing.level,
-                None => {
-                    let level = match self.level(io, plan)? {
-                        Ok(level) => level,
-                        Err(status) => return Ok(Err(status)),
-                    };
-                    self.tables[table] = Some(Table { level, used: 0 });
-                    level
-                }
+            if self.tables[table].is_some_and(|existing| existing.level.flags & LEVEL_LINKED != 0) {
+                continue;
+            }
+            let level = match self.ensure_table_level(table, io, plan)? {
+                Ok(level) => level,
+                Err(status) => return Ok(Err(status)),
             };
             // A dual entry: no big-page table, then the 4 KiB page table.
             let mut entry = [0u8; 16];
@@ -594,14 +675,15 @@ impl Space {
             io.bar2_copy_to(directory.bar2 + entry_offset(UPPER - 1, first), &entry)?;
             Self::unmap_kept(io, plan)?;
             if let Some(slot) = self.tables[table].as_mut() {
-                slot.level.linked = true;
+                slot.level.flags |= LEVEL_LINKED;
             }
         }
         Ok(Ok(()))
     }
 
     /// The page entries of a mapping, table by table, then the bus flush and
-    /// the invalidate of the space.
+    /// the invalidate of the space. Does not mutate `Table.used`, so retrying
+    /// after a flush or invalidation error never double-counts pages.
     fn entries<I: Io>(
         &mut self,
         io: &mut I,
@@ -614,21 +696,35 @@ impl Space {
         let mut page = 0;
         while page < count {
             let index = Self::table_of(va + page * PAGE);
-            let mut table = self.table(index)?;
+            let table = self.table(index)?;
             while page < count && Self::table_of(va + page * PAGE) == index {
                 let entry = page_entry(memory, address + page * PAGE)?;
                 io.bar2_copy_to(
                     table.level.bar2 + entry_offset(UPPER, va + page * PAGE),
                     &entry.to_le_bytes(),
                 )?;
-                table.used += 1;
                 page += 1;
             }
-            self.set_table(index, Some(table));
             Self::unmap_kept(io, plan)?;
         }
         bar2_setup::flush_page_read(io, plan).map_err(status)?;
         self.invalidate(io)
+    }
+
+    /// Increments `Table.used` for `[va, va + count * PAGE)` exactly once after
+    /// PTE writes, flush, and invalidation have all succeeded.
+    fn account_pages(&mut self, va: u64, count: u64) -> Result<(), NvStatus> {
+        let mut page = 0;
+        while page < count {
+            let index = Self::table_of(va + page * PAGE);
+            let mut table = self.table(index)?;
+            while page < count && Self::table_of(va + page * PAGE) == index {
+                table.used += 1;
+                page += 1;
+            }
+            self.set_table(index, Some(table));
+        }
+        Ok(())
     }
 
     fn invalidate<I: Io>(&self, io: &mut I) -> Result<(), NvStatus> {
@@ -644,7 +740,11 @@ impl Space {
             .iter()
             .position(Option::is_none)
             .ok_or(NvStatus::NOT_SUPPORTED)?;
-        self.ranges[slot] = Some(Range { va, pages: count });
+        self.ranges[slot] = Some(Range {
+            va,
+            pages: count,
+            entries_cleared: false,
+        });
         Ok(())
     }
 
@@ -668,6 +768,7 @@ impl Space {
             pending.va,
             count,
         )?;
+        self.account_pages(pending.va, count)?;
         self.record(pending.va, count)?;
         self.pending = None;
         Ok(NvStatus::OK)
@@ -702,6 +803,7 @@ impl Space {
             return Ok(Err(status));
         }
         self.entries(io, plan, Memory::System, address, va, count)?;
+        self.account_pages(va, count)?;
         self.record(va, count)?;
         Ok(Ok(va))
     }
@@ -769,6 +871,10 @@ impl Space {
     /// directories are released the same way, the instance block is written
     /// again, `Io::unbind` runs and the root directory is released; nothing
     /// is invalidated then.
+    ///
+    /// Teardown progress is tracked on the range slot and `root_unbound` so
+    /// retrying `unmap(va)` after a transient flush, `drop_level`, `unbind`,
+    /// or `release_level` failure resumes cleanly without losing the range.
     pub fn unmap<I: Io>(&mut self, io: &mut I, plan: &Plan, va: u64) -> Result<NvStatus, NvStatus> {
         self.usable()?;
         if self.pending.is_some() {
@@ -795,61 +901,85 @@ impl Space {
             let end = (va + range.pages * PAGE).min(VA_START + ((index as u64 + 1) << 21));
             (start, (end - start) / PAGE)
         };
-        for _ in 0..2 {
-            for index in first..=last {
-                let table = self.table(index)?;
-                let (start, count) = part(index);
-                io.bar2_fill(
-                    table.level.bar2 + entry_offset(UPPER, start),
-                    0,
-                    (count * 8) as u32,
-                )?;
-                Self::unmap_kept(io, plan)?;
+        if !range.entries_cleared {
+            for _ in 0..2 {
+                for index in first..=last {
+                    let table = self.table(index)?;
+                    let (start, count) = part(index);
+                    io.bar2_fill(
+                        table.level.bar2 + entry_offset(UPPER, start),
+                        0,
+                        (count * 8) as u32,
+                    )?;
+                    Self::unmap_kept(io, plan)?;
+                }
             }
-        }
-        let directory = self.upper[UPPER - 1].ok_or(NvStatus::INVALID_ARGUMENT)?;
-        for index in first..=last {
-            let mut table = self.table(index)?;
-            let (start, count) = part(index);
-            table.used = table.used.saturating_sub(count as u32);
-            if table.used == 0 {
-                Self::drop_level(
-                    io,
-                    plan,
-                    directory,
-                    entry_offset(UPPER - 1, start),
-                    16,
-                    table.level,
-                )?;
-                self.set_table(index, None);
-            } else {
+            for index in first..=last {
+                let mut table = self.table(index)?;
+                let (_, count) = part(index);
+                table.used = table.used.saturating_sub(count as u32);
                 self.set_table(index, Some(table));
             }
+            if let Some(entry) = self.ranges[slot].as_mut() {
+                entry.entries_cleared = true;
+            }
         }
-        self.ranges[slot] = None;
-        self.removed = true;
-        if self.in_use() {
+        if let Some(directory) = self.upper[UPPER - 1] {
+            for index in first..=last {
+                let Some(table) = self.tables.get(index).copied().flatten() else {
+                    continue;
+                };
+                if table.used == 0 {
+                    let (start, _) = part(index);
+                    Self::drop_level(
+                        io,
+                        plan,
+                        directory,
+                        entry_offset(UPPER - 1, start),
+                        16,
+                        table.level,
+                    )?;
+                    self.set_table(index, None);
+                }
+            }
+        }
+        let has_other_ranges = self
+            .ranges
+            .iter()
+            .enumerate()
+            .any(|(i, other)| i != slot && other.is_some());
+        if has_other_ranges {
             bar2_setup::flush_page_read(io, plan).map_err(status)?;
             self.invalidate(io)?;
+            self.ranges[slot] = None;
+            self.removed = true;
             return Ok(NvStatus::OK);
         }
         // The space is empty: the directories, the root update, the root.
         for index in (1..UPPER).rev() {
-            let level = self.upper[index].ok_or(NvStatus::INVALID_ARGUMENT)?;
+            let Some(level) = self.upper[index] else {
+                continue;
+            };
             let parent = self.upper[index - 1].ok_or(NvStatus::INVALID_ARGUMENT)?;
             Self::drop_level(io, plan, parent, entry_offset(index - 1, va), 8, level)?;
             self.upper[index] = None;
         }
-        self.instance_block_init(io, plan)?;
-        bus_flush(io, plan)?;
-        let unbound = io.unbind()?;
-        let root = self.upper[0].ok_or(NvStatus::INVALID_ARGUMENT)?;
-        io.release_level(root.address)?;
-        self.upper[0] = None;
-        self.removed = false;
+        if !self.root_unbound {
+            self.instance_block_init(io, plan)?;
+            bus_flush(io, plan)?;
+            let unbound = io.unbind()?;
+            // The original's unmap does not pass the root update's status on.
+            let _ = unbound;
+            self.root_unbound = true;
+        }
+        if let Some(root) = self.upper[0] {
+            io.release_level(root.address)?;
+            self.upper[0] = None;
+        }
         bar2_setup::flush_page_read(io, plan).map_err(status)?;
-        // The original's unmap does not pass the root update's status on.
-        let _ = unbound;
+        self.ranges[slot] = None;
+        self.removed = false;
+        self.root_unbound = false;
         Ok(NvStatus::OK)
     }
 
@@ -859,13 +989,18 @@ impl Space {
     /// surface and the instance block to its allocator. Refused while a
     /// mapping or a page level exists.
     pub fn release(&mut self) -> Result<(), NvStatus> {
-        if self.in_use() || self.pending.is_some() || self.upper.iter().any(Option::is_some) {
+        if self.in_use()
+            || self.pending.is_some()
+            || self.upper.iter().any(Option::is_some)
+            || self.tables.iter().any(Option::is_some)
+        {
             return Err(NvStatus::NOT_SUPPORTED);
         }
         self.surface = None;
         self.surface_cpu = None;
         self.surface_access = SurfaceAccess::Unclaimed;
         self.instance = None;
+        self.root_unbound = false;
         Ok(())
     }
 }
