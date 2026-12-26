@@ -205,6 +205,12 @@ pub struct RmServer {
     caller: u64,
     next_gpu_va: u64,
     vram_total: u64,
+    /// The firmware reported `vram_total` (`set_vram_total`); until then it is
+    /// the GB202 default.
+    vram_reported: bool,
+    /// `NV2080_CTRL_CMD_GR_GET_ZCULL_INFO` as this adapter's firmware answered
+    /// it at start. Not queried on GB202, whose slot is the stock capture.
+    zcull_info: Option<[u32; 10]>,
     vram_used: u64,
     /// Bytes of WDDM allocations now in video memory, `+0x4928` in 621.47.
     resident_bytes: u64,
@@ -212,6 +218,11 @@ pub struct RmServer {
     control_storage: Option<ControlStorage>,
     /// System time in nanoseconds since 1970, from the kernel owner.
     time_source: Option<fn() -> u64>,
+    /// Reading of the time source when it was set: the load time of this RM.
+    load_unix_ns: Option<u64>,
+    /// Elapsed time in nanoseconds from a clock that setting the system time does not
+    /// move, and its reading when it was set.
+    elapsed_source: Option<(fn() -> u64, u64)>,
     clocks: Option<ClockTelemetry>,
     wide_memory: Option<WideMemoryFields>,
     base_private: Option<BasePrivateFields>,
@@ -246,11 +257,15 @@ impl RmServer {
             caller: 0,
             next_gpu_va: GPU_VA_BASE,
             vram_total: DEFAULT_VRAM_BYTES,
+            vram_reported: false,
+            zcull_info: None,
             vram_used: 0,
             resident_bytes: 0,
             registration: identity::Registration::active(0x0100),
             control_storage: Some(Self::standalone_storage),
             time_source: None,
+            load_unix_ns: None,
+            elapsed_source: None,
             clocks: None,
             wide_memory: None,
             base_private: None,
@@ -274,6 +289,8 @@ impl RmServer {
         self.caller = 0;
         self.next_gpu_va = GPU_VA_BASE;
         self.vram_total = DEFAULT_VRAM_BYTES;
+        self.vram_reported = false;
+        self.zcull_info = None;
         self.vram_used = 0;
         self.resident_bytes = 0;
         self.registration = identity::Registration::EMPTY;
@@ -291,6 +308,21 @@ impl RmServer {
     /// Set once for the lifetime of a kernel owner. Answers `TIMER_GET_TIME` on the host.
     pub fn set_time_source(&mut self, now_unix_ns: fn() -> u64) {
         self.time_source = Some(now_unix_ns);
+        self.load_unix_ns = Some(now_unix_ns());
+    }
+
+    /// Set once when the kernel owner starts the adapter. `elapsed_ns` must not follow
+    /// changes of the system clock.
+    pub fn set_elapsed_source(&mut self, elapsed_ns: fn() -> u64) {
+        self.elapsed_source = Some((elapsed_ns, elapsed_ns()));
+    }
+
+    /// Whole seconds since the elapsed-time source was set, which the kernel owner does
+    /// when it starts the adapter. `GPU_UPTIME` of `GPU_GET_INFO_V2` (#235). 0 without one.
+    pub fn uptime_seconds(&self) -> u32 {
+        self.elapsed_source.map_or(0, |(now, started)| {
+            u32::try_from(now().saturating_sub(started) / 1_000_000_000).unwrap_or(u32::MAX)
+        })
     }
 
     /// Supply a standalone active identity for wire-only callers.
@@ -399,6 +431,16 @@ impl RmServer {
             self.system_memory_bytes,
             out,
         )?;
+        // GB202 keeps its captured sizes. Any other chip has no capture: once
+        // its firmware has reported the framebuffer length, that is the size.
+        if !controls::specs_are_gb202(identity) {
+            if self.vram_reported {
+                write_reported_vram(identity, self.vram_total, out);
+            }
+            if let Some(words) = self.zcull_info {
+                write_reported_zcull(words, out);
+            }
+        }
         self.host_bridge.write_private(out);
         policy.publish(out);
         // 621.01 VFIO. 275h and 2080014ah raw bytes occur exactly once
@@ -480,7 +522,14 @@ impl RmServer {
     pub fn set_vram_total(&mut self, bytes: u64) {
         if bytes != 0 {
             self.vram_total = bytes;
+            self.vram_reported = true;
         }
+    }
+
+    /// Records the firmware's `NV2080_CTRL_CMD_GR_GET_ZCULL_INFO` reply (ten
+    /// little-endian dwords) for the private reply of a chip that is not GB202.
+    pub fn set_zcull_info(&mut self, reply: Option<[u32; 10]>) {
+        self.zcull_info = reply;
     }
 
     pub const fn vram_total(&self) -> u64 {
@@ -1074,15 +1123,17 @@ impl RmServer {
         if h_client != 0 && !self.has_object(h_client, h_object) {
             return NvStatus::OBJECT_NOT_FOUND;
         }
-        // Host answers measured on stock 621.47 (accounting, timer, test-only controls).
-        if identity.is_none_or(|id| id.gsp_abi == crate::gpu::gsp_rpc::GspAbiVersion::R620)
-            && (stock_local::keeps_local(cmd) || cmd >> 16 == 0)
-        {
-            let now = match cmd {
-                stock_local::TIMER_GET_TIME => self.time_source.map(|now| now()),
-                _ => None,
+        // Host answers of stock 621.47 (see `stock_local`). Only the time queries read the clock.
+        if identity.is_none_or(|id| id.gsp_abi == crate::gpu::gsp_rpc::GspAbiVersion::R620) {
+            let host = stock_local::Host {
+                now_unix_ns: match cmd {
+                    stock_local::TIMER_GET_TIME => self.time_source.map(|now| now()),
+                    _ => None,
+                },
+                load_unix_us: self.load_unix_ns.map(|ns| ns / 1_000),
+                gb202: capabilities::gb202(identity),
             };
-            if let Some(status) = stock_local::answer(cmd, params, now) {
+            if let Some(status) = stock_local::answer_with(cmd, params, host) {
                 return status;
             }
         }
@@ -1960,6 +2011,45 @@ pub fn fill_umdriver_private_with_cpu(
     )
 }
 
+/// Local memory total and available (`+0xb968`, `+0xb970` and their low
+/// dwords at `+0xbcc4`, `+0xbcc8`, in the 621 layout only) and the size
+/// entries of the cached FB info table (at `+0x11ab` in both full layouts),
+/// from the framebuffer length a chip's own firmware reported. Never used
+/// for GB202, whose bytes are the stock capture.
+fn write_reported_vram(identity: Option<ProbedIdentity>, bytes: u64, out: &mut [u8]) {
+    if !matches!(
+        out.len(),
+        UMDRIVERPRIVATE_SIZE_621 | UMDRIVERPRIVATE_SIZE_582
+    ) {
+        return;
+    }
+    if out.len() == UMDRIVERPRIVATE_SIZE_621 {
+        out[0xb968..0xb970].copy_from_slice(&bytes.to_le_bytes());
+        out[0xb970..0xb978].copy_from_slice(&bytes.to_le_bytes());
+        out[0xbcc4..0xbcc8].copy_from_slice(&(bytes as u32).to_le_bytes());
+        out[0xbcc8..0xbccc].copy_from_slice(&(bytes as u32).to_le_bytes());
+    }
+    let kib = u32::try_from(bytes >> 10).unwrap_or(u32::MAX);
+    for idx in [
+        0x05u32, 0x07, 0x08, 0x09, 0x0a, 0x12, 0x16, 0x1d, 0x1f, 0x20,
+    ] {
+        let off = 0x11ab + (idx as usize) * 8 + 4;
+        let val = capabilities::fb_entry_for_chip(idx, identity, kib);
+        out[off..off + 4].copy_from_slice(&val.to_le_bytes());
+    }
+}
+
+/// Slot 0 of the cached ZCULL table, from the chip's own firmware reply.
+fn write_reported_zcull(words: [u32; 10], out: &mut [u8]) {
+    if out.len() < GrZcullSection::END {
+        return;
+    }
+    for (w, val) in words.iter().enumerate() {
+        let off = GrZcullSection::SLOTS_START + w * 4;
+        out[off..off + 4].copy_from_slice(&val.to_le_bytes());
+    }
+}
+
 pub fn fill_umdriver_private_with_inventory(
     identity: Option<ProbedIdentity>,
     adapter_id: u32,
@@ -1977,35 +2067,16 @@ pub fn fill_umdriver_private_with_inventory(
         return Err(NvStatus::INVALID_ARGUMENT);
     }
 
-    let (arch_id, impl_id, rev_id, pci_dev_id, pci_subsys_id) = match identity {
-        Some(id) => {
-            let dev = if id.pci_device_id != 0 {
-                u32::from(id.pci_device_id)
-            } else {
-                match id.arch_family {
-                    crate::gpu::chip_arch::ArchFamily::Volta => 0x1db5u32,
-                    crate::gpu::chip_arch::ArchFamily::Hopper => 0x2330u32,
-                    crate::gpu::chip_arch::ArchFamily::Ada => 0x2684u32,
-                    crate::gpu::chip_arch::ArchFamily::Ampere => 0x2204u32,
-                    crate::gpu::chip_arch::ArchFamily::Turing => 0x1e04u32,
-                    _ => 0x2b85u32,
-                }
-            };
-            let subsys = if id.pci_subsys_id != 0 {
-                id.pci_subsys_id
-            } else {
-                0x1761_19dau32
-            };
-            (
-                id.boot_id.architecture,
-                id.boot_id.implementation,
-                (id.boot_id.major_rev << 4) | (id.boot_id.minor_rev & 0xf),
-                dev,
-                subsys,
-            )
-        }
-        None => (0x1b0, 0x2, 0xa1, 0x2b85, 0x1761_19dau32),
+    // The device and subsystem words are the probed ones. Without a probed
+    // device ID the row's representative is used; `0x2b85` and `0x1761:19da`
+    // are the captured RTX 5090 and stay on GB202 and the missing identity.
+    let (arch_id, impl_id) = match identity {
+        Some(id) => (id.boot_id.architecture, id.boot_id.implementation),
+        None => (0x1b0, 0x2),
     };
+    let rev_id = controls::pci_revision(identity);
+    let pci_dev_id = u32::from(controls::chip_specs(identity).pci_device_id);
+    let pci_subsys_id = controls::pci_subsys_id(identity);
 
     // Live-verified [O] compact 0x040D format does not require an NVDA/NV** input header.
     if out.len() == UMDRIVERPRIVATE_COMPACT_SIZE {
@@ -2134,10 +2205,7 @@ pub fn fill_umdriver_private_with_inventory(
             Some(crate::gpu::chip_arch::ArchFamily::Ada) => {
                 (2_520_000u32, 10_501_000u32, 1_950_000u32)
             }
-            Some(crate::gpu::chip_arch::ArchFamily::Blackwell2) | None => {
-                (2_407_000u32, 14_001_000u32, 1_950_000u32)
-            }
-            Some(_) => (0, 0, 0),
+            _ => controls::rated_clocks_khz(identity),
         };
         out[0x00a8..0x00ac].copy_from_slice(&gr_khz.to_le_bytes());
         out[0x00ac..0x00b0].copy_from_slice(&mem_khz.to_le_bytes());
@@ -2185,11 +2253,13 @@ pub fn fill_umdriver_private_with_inventory(
                     }
                 }
             }
-            let vram_kb: u32 = match identity.map(|id| id.arch_family) {
-                Some(crate::gpu::chip_arch::ArchFamily::Blackwell2) | None => {
-                    capabilities::GB202_RAM_KIB
-                }
-                _ => specs.vram_mb * 1024,
+            // `GB202_RAM_KIB` is the captured GB202 size. Another chip uses its
+            // own row; `RmServer::write_private` replaces that with the size the
+            // firmware reported once the adapter has started.
+            let vram_kb: u32 = if controls::specs_are_gb202(identity) {
+                capabilities::GB202_RAM_KIB
+            } else {
+                specs.vram_mb.saturating_mul(1024)
             };
             for i in 0..FB_CACHE_COUNT {
                 let off = FB_CACHE_OFF + i * 8;
@@ -2249,24 +2319,25 @@ pub fn fill_umdriver_private_with_inventory(
         if out.len() >= GrZcullSection::END && graphics {
             // Exact NV2080_CTRL_GR_GET_ZCULL_INFO_PARAMS order verified in nvwgf2umx.dll (+0xac6d2b)
             // and live on GB202 (controls.rs GB202_ZCULL_INFO):
-            const GB202_ZCULL_SLOT0: [u32; 10] = [
-                0x0550, // widthAlignPixels (1360)
-                0x0020, // heightAlignPixels (32)
-                0x2a80, // pixelSquaresByAliquots (10880)
-                0x1400, // aliquotTotal (5120)
-                0x0160, // zcullRegionByteMultiplier (352)
-                0x0180, // zcullRegionHeaderSize (384)
-                0x0900, // zcullSubregionHeaderSize (2304)
-                0x0010, // subregionCount (16)
-                0x0550, // subregionWidthAlignPixels (1360)
-                0x0040, // subregionHeightAlignPixels (64)
-            ];
+            // widthAlignPixels 1360, heightAlignPixels 32, pixelSquaresByAliquots
+            // 10880, aliquotTotal 5120, zcullRegionByteMultiplier 352,
+            // zcullRegionHeaderSize 384, zcullSubregionHeaderSize 2304,
+            // subregionCount 16, subregionWidthAlignPixels 1360,
+            // subregionHeightAlignPixels 64: the GB202 capture.
+            //
+            // Stock fills this slot from the chip's own 0x2080_1206 reply. For a
+            // chip that is not GB202, `RmServer::write_private` replaces the slot
+            // with the reply its firmware gave at start (`set_zcull_info`). Until
+            // then the capture stays as a placeholder for every chip, as it was:
+            // an empty slot leaves the alignment words at zero, and the user-mode
+            // driver divides by them.
+            let zcull_slot0 = Some(controls::GB202_ZCULL_INFO);
             let _ = GrZcullSection {
                 header_3b40: 0,
                 header_3b44: 0,
                 subdevice_count: 1,
             }
-            .write(out, |i| (i == 0).then_some(GB202_ZCULL_SLOT0));
+            .write(out, |i| if i == 0 { zcull_slot0 } else { None });
         }
         if out.len() >= 0x7803 {
             write_node_table(&mut out[0x7327..0x7803]);
@@ -2274,11 +2345,10 @@ pub fn fill_umdriver_private_with_inventory(
     }
     if out.len() >= UMDRIVERPRIVATE_SIZE_621 {
         // Total local VRAM in bytes at `+0xb968` (`nvdxgdmal64.dll` `0x180004095` -> `cuDeviceTotalMem_v2`).
-        let vram_bytes: u64 = match identity.map(|id| id.arch_family) {
-            Some(crate::gpu::chip_arch::ArchFamily::Blackwell2) | None => {
-                32_607u64 * 1024 * 1024 // 32607 MiB matching live RTX 5090 usable VRAM
-            }
-            _ => u64::from(controls::chip_specs(identity).vram_mb) << 20,
+        let vram_bytes: u64 = if controls::specs_are_gb202(identity) {
+            32_607u64 * 1024 * 1024 // 32607 MiB matching live RTX 5090 usable VRAM
+        } else {
+            u64::from(controls::chip_specs(identity).vram_mb) << 20
         };
         let sysmem_budget = if single_gb202 && capabilities::gb202(identity) {
             system_aperture_budget(system_memory_bytes).unwrap_or(0)
@@ -2327,7 +2397,13 @@ pub fn fill_umdriver_private_with_inventory(
             Some(crate::gpu::chip_arch::ArchFamily::Ada) => {
                 &[0xc9c0, 0xc997, 0xc8b5, 0xc86f, 0x90f1, 0x2080, 0x0080]
             }
-            _ => classes::GB202,
+            // The class IDs are a property of the Blackwell2 family, so every
+            // Blackwell2 die and the missing identity use the captured list.
+            Some(crate::gpu::chip_arch::ArchFamily::Blackwell2) | None => classes::GB202,
+            // Pascal, Maxwell, Blackwell1 and Rubin: no class list for them is in
+            // this repository and they do not inherit the Blackwell2 IDs. These
+            // three are on every list.
+            Some(_) => &[0x90f1, 0x2080, 0x0080],
         };
         let status = classes::write_list(classes, &mut out[0xb998..0xbcbc]);
         if status != NvStatus::OK {
@@ -2350,13 +2426,16 @@ pub fn fill_umdriver_private_with_inventory(
             }
             Some(crate::gpu::chip_arch::ArchFamily::Ada) => 0x9000,
             Some(crate::gpu::chip_arch::ArchFamily::Hopper) => 0x9001,
-            _ => 0x9004,
+            // The ISA follows the family: every Blackwell2 die, and the missing identity.
+            Some(crate::gpu::chip_arch::ArchFamily::Blackwell2) | None => 0x9004,
+            // Pascal, Maxwell, Blackwell1 and Rubin: not known, not the Blackwell2 word.
+            Some(_) => 0,
         };
         // Cached `NV2080_CTRL_BUS_INFO` table (`0x34` = 52 entries of `(index: u32, data: u32)`)
         // at `+0x13d3..+0x1573`, exact values verified against stock nvlddmkm.sys (621.01).
         for idx in 0u32..52u32 {
             let off = 0x13d3 + (idx as usize) * 8;
-            let val = capabilities::bus_entry(idx, gpu_id);
+            let val = capabilities::bus_entry_for_chip(idx, identity, gpu_id);
             out[off..off + 4].copy_from_slice(&idx.to_le_bytes());
             out[off + 4..off + 8].copy_from_slice(&val.to_le_bytes());
         }
@@ -6057,7 +6136,17 @@ pub(crate) mod tests {
         };
         let captured = (2_407_000u32, 14_001_000u32, 1_950_000u32);
         assert_eq!(clocks(None), captured);
-        assert_eq!(clocks(Some(mk(ArchFamily::Blackwell2))), captured);
+        // The capture belongs to chip 0x1b2, not to the Blackwell2 family.
+        let chip = |chip_id: u32| {
+            let boot42 = (chip_id << 20) | (0xa << 16) | (0x1 << 12);
+            ProbedIdentity {
+                boot42,
+                boot_id: BootId::decode(0, boot42),
+                ..mk(ArchFamily::Blackwell2)
+            }
+        };
+        assert_eq!(clocks(Some(chip(0x1b2))), captured);
+        assert_eq!(clocks(Some(chip(0x1b3))), (0, 0, 0));
         assert_eq!(
             clocks(Some(mk(ArchFamily::Volta))),
             (1_530_000, 877_000, 1_350_000)

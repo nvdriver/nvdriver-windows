@@ -22,6 +22,8 @@ pub(super) fn local_storage(size: usize, visit: &mut dyn FnMut(&mut [u8]) -> NvS
 const VACANT: u32 = u32::MAX;
 const NOT_READY: NvStatus = NvStatus(0x40);
 const UUID_BYTES: usize = 16;
+/// `GPU-` and the dashed hexadecimal UUID with its terminator.
+const UUID_TEXT_BYTES: usize = 41;
 
 #[derive(Clone, Copy)]
 pub(super) struct Registration {
@@ -158,6 +160,7 @@ impl Registration {
             | NV0000_CTRL_CMD_GPU_ASYNC_ATTACH_ID
             | NV0000_CTRL_CMD_GPU_WAIT_ATTACH_ID => 4,
             NV0000_CTRL_CMD_GPU_GET_UUID_FROM_GPU_ID | NV2080_CTRL_CMD_GPU_GET_GID_INFO => 268,
+            NV0000_CTRL_CMD_GPU_GET_UUID_INFO => 272,
             _ => return None,
         })
     }
@@ -257,6 +260,7 @@ impl Registration {
                 }
                 return self.write_uuid(b, 8, 264);
             }
+            NV0000_CTRL_CMD_GPU_GET_UUID_INFO => return self.uuid_info(b),
             NV2080_CTRL_CMD_GPU_GET_GID_INFO => {
                 // 1404aace0. An indexed UUID has a distinct provider and
                 // never aliases the physical GPU's ordinary UUID.
@@ -325,24 +329,63 @@ impl Registration {
             b[data..data + UUID_BYTES].copy_from_slice(raw);
             put(b, length, UUID_BYTES as u32);
         } else {
-            const HEX: &[u8; 16] = b"0123456789abcdef";
-            let text = &mut b[data..data + 41];
-            text[..4].copy_from_slice(b"GPU-");
-            let mut pos = 4;
-            for (i, &v) in raw.iter().enumerate() {
-                if matches!(i, 4 | 6 | 8 | 10) {
-                    text[pos] = b'-';
-                    pos += 1;
-                }
-                text[pos] = HEX[usize::from(v >> 4)];
-                text[pos + 1] = HEX[usize::from(v & 15)];
-                pos += 2;
-            }
-            text[pos] = 0;
-            put(b, length, 41);
+            b[data..data + UUID_TEXT_BYTES].copy_from_slice(&uuid_text(raw));
+            put(b, length, UUID_TEXT_BYTES as u32);
         }
         NvStatus::OK
     }
+
+    /// `NV0000_CTRL_CMD_GPU_GET_UUID_INFO` (272 bytes): `gpuUuid[256]` and `flags`
+    /// (`+0x100`) in; GPU id (`+0x104`), device instance (`+0x108`) and subdevice
+    /// instance (`+0x10c`) out.
+    ///
+    /// READ in the 620 source (`cliresCtrlCmdGpuGetUuidInfo`, `gpumgrGetGpuFromUuid`):
+    /// the attached GPUs are asked for their UUID in the caller's format, a SHA-256
+    /// request (flags bit 2) is refused by that query and ends the search with nothing
+    /// found. Binary format compares 16 bytes, the text format the 41 bytes with the
+    /// terminator. Nothing found is `0x57` with the outputs untouched. Not measured on
+    /// Windows: no client in the stock capture sends it (#211).
+    #[inline(never)]
+    fn uuid_info(&self, b: &mut [u8]) -> NvStatus {
+        let flags = get(b, 0x100);
+        let device = self.groups.device();
+        let Some(raw) = self
+            .uuid()
+            .filter(|_| flags & 4 == 0 && device != NO_DEVICE)
+        else {
+            return NvStatus::OBJECT_NOT_FOUND;
+        };
+        let matches = if flags & 3 == 2 {
+            b[..UUID_BYTES] == raw[..]
+        } else {
+            b[..UUID_TEXT_BYTES] == uuid_text(raw)
+        };
+        if !matches {
+            return NvStatus::OBJECT_NOT_FOUND;
+        }
+        put(b, 0x104, self.id);
+        put(b, 0x108, device);
+        put(b, 0x10c, self.properties.subdevice);
+        NvStatus::OK
+    }
+}
+
+/// `GPU-xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx` with its terminator (1400ed270).
+fn uuid_text(raw: &[u8; UUID_BYTES]) -> [u8; UUID_TEXT_BYTES] {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut text = [0u8; UUID_TEXT_BYTES];
+    text[..4].copy_from_slice(b"GPU-");
+    let mut pos = 4;
+    for (i, &v) in raw.iter().enumerate() {
+        if matches!(i, 4 | 6 | 8 | 10) {
+            text[pos] = b'-';
+            pos += 1;
+        }
+        text[pos] = HEX[usize::from(v >> 4)];
+        text[pos + 1] = HEX[usize::from(v & 15)];
+        pos += 2;
+    }
+    text
 }
 fn get(b: &[u8], at: usize) -> u32 {
     u32::from_le_bytes([b[at], b[at + 1], b[at + 2], b[at + 3]])
