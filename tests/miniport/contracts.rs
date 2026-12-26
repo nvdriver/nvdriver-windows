@@ -8006,5 +8006,24 @@ fn admin_gpu_get_engines_v1_copies_list_and_enforces_bounds_and_handles() {
             ],
             [1, 9, 27]
         );
+
+        // User-copy failure returns INVALID_ARGUMENT and leaves params untouched.
+        let mut copy_fail = [0u8; 16];
+        copy_fail[0..4].copy_from_slice(&4u32.to_le_bytes());
+        copy_fail[8..16].copy_from_slice(&0x20000u64.to_le_bytes());
+        let before = copy_fail;
+        assert_eq!(
+            unsafe {
+                crate::admin::admin_gpu_get_engines_v1(
+                    ctx_ptr,
+                    client_a,
+                    sub_a,
+                    &mut copy_fail,
+                    |_, _| false,
+                )
+            },
+            NvStatus::INVALID_ARGUMENT
+        );
+        assert_eq!(copy_fail, before);
     });
 }

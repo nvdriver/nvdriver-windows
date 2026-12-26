@@ -864,9 +864,10 @@ unsafe fn handle_admin_rm_control_nvos54(
         }
         unsafe { ExFreePoolWithTag(bounce_raw, NVWIN_POOL_TAG) };
         req.status = st_eng.0;
-        let _ = req.encode(&mut buf[NVL_ESC_HEADER_BYTES..NVL_ESC_HEADER_BYTES + 0x20]);
-        buf[0x2c..0x30].copy_from_slice(&NVL_ESC_STATUS_SUCCESS.to_le_bytes());
-        return Ok(hdr.size as usize);
+        let _ = req.encode(&mut buf[payload_off..payload_off + RmControl::SIZE]);
+        buf[NvAdminIoctlHeader::SIZE + 0x2c..NvAdminIoctlHeader::SIZE + 0x30]
+            .copy_from_slice(&NVL_ESC_STATUS_SUCCESS.to_le_bytes());
+        return Ok(total);
     }
     let mut clk_v2_raw: *mut core::ffi::c_void = core::ptr::null_mut();
     let mut clk_v2_len: usize = 0;
