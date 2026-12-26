@@ -200,6 +200,18 @@ pub struct Bar1PteOp {
     pub mapped_bytes: u64,
     pub page_size: Bar1PageSize,
     pub read_only: bool,
+    /// Activation generation that produced this operation.
+    pub generation: u32,
+    /// Unique span identity within `generation`.
+    pub span_id: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PendingUnmap {
+    generation: u32,
+    span_id: u64,
+    bar1_va: u64,
+    va_bytes: u64,
 }
 
 #[inline]
@@ -265,6 +277,8 @@ pub struct DynamicBar1Allocator<A: RmAlloc = DefaultAlloc> {
     free_ranges: DynVec<VaRange, A>,
     spans: DynVec<Bar1Span, A>,
     cookies: DynVec<CookieEntry, A>,
+    /// Exact in-flight unmaps emitted by `begin_unmap` awaiting `finish_unmap_va`.
+    pending_unmaps: DynVec<PendingUnmap, A>,
 }
 
 impl<A: RmAlloc> DynamicBar1Allocator<A> {
@@ -282,6 +296,7 @@ impl<A: RmAlloc> DynamicBar1Allocator<A> {
             free_ranges: DynVec::new(),
             spans: DynVec::new(),
             cookies: DynVec::new(),
+            pending_unmaps: DynVec::new(),
         }
     }
 
@@ -346,6 +361,7 @@ impl<A: RmAlloc> DynamicBar1Allocator<A> {
         self.free_ranges.clear_and_free();
         self.spans.clear_and_free();
         self.cookies.clear_and_free();
+        self.pending_unmaps.clear_and_free();
     }
 
     #[inline]
@@ -552,8 +568,14 @@ impl<A: RmAlloc> DynamicBar1Allocator<A> {
                 swap_remove(&mut self.cookies, i);
                 if let Some(op) = self.dec_span_ref(span_id) {
                     let pushed = out_unmap.try_push(op);
-                    debug_assert!(pushed);
-                    if pushed {
+                    let recorded = self.pending_unmaps.try_push(PendingUnmap {
+                        generation: op.generation,
+                        span_id: op.span_id,
+                        bar1_va: op.bar1_va,
+                        va_bytes: op.va_bytes,
+                    });
+                    debug_assert!(pushed && recorded);
+                    if pushed && recorded {
                         self.in_flight_unmaps = self.in_flight_unmaps.saturating_add(1);
                     }
                 }
@@ -566,33 +588,64 @@ impl<A: RmAlloc> DynamicBar1Allocator<A> {
 
     /// Returns the VA ranges of hardware-unmapped and TLB-invalidated spans back to the
     /// coalescing free list.
+    ///
+    /// Rejects stale operations from earlier activation generations and duplicate completions
+    /// whose pending unmap record was already consumed, preventing live reused VAs from being
+    /// returned to the free list.
     pub fn finish_unmap_va(&mut self, unmapped: &[Bar1PteOp]) {
-        if !self.active {
+        if !self.active || self.generation == 0 {
             return;
         }
         for op in unmapped {
+            if op.generation != self.generation || op.span_id == 0 {
+                continue;
+            }
+            let mut matched = None;
+            let mut i = 0usize;
+            while i < self.pending_unmaps.len() {
+                let p = self.pending_unmaps.as_slice()[i];
+                if p.generation == op.generation
+                    && p.span_id == op.span_id
+                    && p.bar1_va == op.bar1_va
+                    && p.va_bytes == op.va_bytes
+                {
+                    matched = Some(i);
+                    break;
+                }
+                i += 1;
+            }
+            let Some(idx) = matched else {
+                continue;
+            };
+            swap_remove(&mut self.pending_unmaps, idx);
             if self.release_va_range(op.bar1_va, op.va_bytes) {
                 self.in_flight_unmaps = self.in_flight_unmaps.saturating_sub(1);
             }
         }
     }
 
-    /// Guarantees free-list capacity upfront so releasing any active or in-flight/quarantined
-    /// span later (even between two live mappings under host memory pressure) never needs to
-    /// grow `free_ranges`. Because each new span adds at most one split free entry and one span
-    /// entry while releasing a span turns one active/in-flight entry into at most one free entry,
-    /// maintaining `free_ranges.capacity() >= free_ranges.len() + spans.len() + in_flight_unmaps + 2`
-    /// keeps `free_ranges.len() + spans.len() + in_flight_unmaps <= free_ranges.capacity()`
-    /// across every reserve, rollback, quarantine, and release sequence.
+    /// Guarantees free-list and pending-unmap capacity upfront so releasing any active or
+    /// in-flight/quarantined span later (even between two live mappings under host memory
+    /// pressure) never needs to grow `free_ranges` or `pending_unmaps`. Because each new span
+    /// adds at most one split free entry and one span entry while releasing a span turns one
+    /// active/in-flight entry into at most one free entry (and moves at most one active span
+    /// into `pending_unmaps`), maintaining both capacity bounds keeps every reserve, rollback,
+    /// quarantine, and release sequence allocation-free on the unmap path.
     #[inline]
     fn ensure_free_list_cap(&mut self) -> bool {
-        let needed = self
+        let free_needed = self
             .free_ranges
             .len()
             .saturating_add(self.spans.len())
             .saturating_add(self.in_flight_unmaps)
             .saturating_add(2);
-        self.free_ranges.reserve_total(needed)
+        let pending_needed = self
+            .pending_unmaps
+            .len()
+            .saturating_add(self.spans.len())
+            .saturating_add(1);
+        self.free_ranges.reserve_total(free_needed)
+            && self.pending_unmaps.reserve_total(pending_needed)
     }
 
     fn alloc_cookie(&mut self) -> Result<u64, NvStatus> {
@@ -853,6 +906,8 @@ impl<A: RmAlloc> DynamicBar1Allocator<A> {
             mapped_bytes,
             page_size,
             read_only,
+            generation: self.generation,
+            span_id,
         };
         if !out_new_spans.try_push(op) {
             let c_last = self.cookies.len() - 1;
@@ -911,6 +966,8 @@ impl<A: RmAlloc> DynamicBar1Allocator<A> {
                     mapped_bytes: removed.mapped_bytes,
                     page_size: removed.page_size,
                     read_only: removed.read_only,
+                    generation: self.generation,
+                    span_id: removed.span_id,
                 });
             }
             i += 1;
@@ -1798,5 +1855,103 @@ mod tests {
         alloc.finish_unmap_va(unmap.as_slice());
         assert_eq!(alloc.avail_bytes(), expected_total);
         assert_eq!(alloc.max_contiguous_avail_bytes(), expected_total);
+    }
+
+    #[test]
+    fn stale_and_duplicate_finish_unmap_va_cannot_free_live_reused_va() {
+        let mut alloc: DynamicBar1Allocator = DynamicBar1Allocator::new();
+        alloc.init(16 * 1024 * 1024, true).unwrap();
+
+        let mut chunks: DynVec<Bar1Chunk> = DynVec::new();
+        let mut ops: DynVec<Bar1PteOp> = DynVec::new();
+        let mut old_unmap: DynVec<Bar1PteOp> = DynVec::new();
+
+        // 1. Stale completion retained across clear_and_free + init must not free the new live VA.
+        let c_old = alloc
+            .reserve(
+                &[(0x100_0000, 0x20_0000)],
+                false,
+                false,
+                &mut chunks,
+                &mut ops,
+            )
+            .unwrap();
+        let old_va = ops.as_slice()[0].bar1_va;
+        assert_eq!(alloc.begin_unmap(c_old, &mut old_unmap), Ok(true));
+        assert_eq!(old_unmap.len(), 1);
+
+        alloc.clear_and_free();
+        alloc.init(16 * 1024 * 1024, true).unwrap();
+
+        let c_live1 = alloc
+            .reserve(
+                &[(0x200_0000, 0x20_0000)],
+                false,
+                false,
+                &mut chunks,
+                &mut ops,
+            )
+            .unwrap();
+        assert_eq!(ops.as_slice()[0].bar1_va, old_va);
+        let avail_with_live1 = alloc.avail_bytes();
+
+        // Delivering the stale op from the previous activation must be ignored completely.
+        alloc.finish_unmap_va(old_unmap.as_slice());
+        assert_eq!(alloc.avail_bytes(), avail_with_live1);
+
+        // Next reservation must NOT collide with `c_live1`'s VA.
+        let c_live2 = alloc
+            .reserve(
+                &[(0x300_0000, 0x20_0000)],
+                false,
+                false,
+                &mut chunks,
+                &mut ops,
+            )
+            .unwrap();
+        assert_ne!(ops.as_slice()[0].bar1_va, old_va);
+
+        // 2. Duplicate completion after VA reuse in the same activation must not free the reused VA.
+        let mut unmap1: DynVec<Bar1PteOp> = DynVec::new();
+        assert_eq!(alloc.begin_unmap(c_live1, &mut unmap1), Ok(true));
+        assert_eq!(unmap1.len(), 1);
+        alloc.finish_unmap_va(unmap1.as_slice());
+
+        // Reallocate the exact same VA to a new live span.
+        let c_reused = alloc
+            .reserve(
+                &[(0x400_0000, 0x20_0000)],
+                false,
+                false,
+                &mut chunks,
+                &mut ops,
+            )
+            .unwrap();
+        assert_eq!(ops.as_slice()[0].bar1_va, old_va);
+        let avail_with_reused = alloc.avail_bytes();
+
+        // Replaying the already-consumed completion must NOT return `c_reused`'s VA to the free list.
+        alloc.finish_unmap_va(unmap1.as_slice());
+        assert_eq!(alloc.avail_bytes(), avail_with_reused);
+
+        let c_next = alloc
+            .reserve(
+                &[(0x500_0000, 0x20_0000)],
+                false,
+                false,
+                &mut chunks,
+                &mut ops,
+            )
+            .unwrap();
+        assert_ne!(ops.as_slice()[0].bar1_va, old_va);
+
+        // Clean teardown of all remaining live reservations recovers 100% of the aperture.
+        for c in [c_live2, c_reused, c_next] {
+            let mut u: DynVec<Bar1PteOp> = DynVec::new();
+            assert_eq!(alloc.begin_unmap(c, &mut u), Ok(true));
+            alloc.finish_unmap_va(u.as_slice());
+        }
+        assert_eq!(alloc.active_span_count(), 0);
+        assert_eq!(alloc.in_flight_unmaps, 0);
     }
 }
