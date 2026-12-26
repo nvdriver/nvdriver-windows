@@ -46,6 +46,9 @@ pub(crate) const FORCE_SENSOR_LOST: u32 = 1;
 pub(crate) const FORCE_FAULT: u32 = 2;
 /// Step 2 is carried out and then reported as failed, so that steps 3 to 5 follow.
 pub(crate) const FORCE_STEP2_FAILS: u32 = 4;
+/// Step 1 leaves submissions unblocked until step 2 begins so that step 2
+/// (`stop_channels`) finds live pending client work on hardware (#347).
+pub(crate) const FORCE_SKIP_STEP1_BLOCK: u32 = 8;
 
 static TEST_BACK_OFF_C: AtomicU32 = AtomicU32::new(0);
 static TEST_STOP_C: AtomicU32 = AtomicU32::new(0);
@@ -349,10 +352,16 @@ impl Runtime {
             Action::None => StepResult::Done,
             Action::RestoreDefaults => unsafe { restore(ctx) },
             Action::BlockSubmissions => {
-                ctx.oc.blocked.store(1, Ordering::Release);
+                if force & FORCE_SKIP_STEP1_BLOCK == 0 {
+                    ctx.oc.blocked.store(1, Ordering::Release);
+                }
                 StepResult::Done
             }
             Action::PreemptChannels => {
+                // Ensure submissions are blocked before tearing down channels, including
+                // when step 1 deferred blocking under `FORCE_SKIP_STEP1_BLOCK` (even if
+                // `Trial\OcForce` changed between step 1 and step 2).
+                ctx.oc.blocked.store(1, Ordering::Release);
                 let stopped = unsafe { stop_channels(ctx) };
                 if stopped == StepResult::Done && force & FORCE_STEP2_FAILS != 0 {
                     StepResult::Failed

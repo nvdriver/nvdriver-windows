@@ -284,3 +284,65 @@ fn a_quarantined_channel_is_not_a_confirmed_stop() {
         ctx.hw_exec = core::ptr::null_mut();
     });
 }
+
+#[test]
+fn forced_skip_step_one_block_defers_blocking_until_step_two() {
+    with_adapter(|ctx| {
+        let mut rt = Runtime::new();
+        let arming_skip = test_arming(FORCE_SENSOR_LOST | FORCE_SKIP_STEP1_BLOCK);
+        let mut t = 1000;
+        // 500 ms without a reading -> restore fails without firmware -> State::Blocking.
+        for _ in 0..6 {
+            unsafe { rt.tick(ctx, t, &arming_skip) };
+            t += 100;
+        }
+        assert_eq!(report(ctx)[W_STATE], State::Blocking as u32);
+        assert!(!ctx.oc.blocked());
+
+        // Step 1 (BlockSubmissions): FORCE_SKIP_STEP1_BLOCK leaves submissions unblocked so
+        // live client channels retain pending work into step 2 (#347).
+        unsafe { rt.tick(ctx, t, &arming_skip) };
+        let words = report(ctx);
+        assert_eq!(words[W_STATE], State::Preempting as u32);
+        assert_eq!(words[W_LAST_ACTION], Action::BlockSubmissions as u32);
+        assert_eq!(words[W_BLOCKED], 0);
+        assert!(!ctx.oc.blocked());
+
+        // Step 2 (PreemptChannels): even if OcForce was cleared between step 1 and step 2,
+        // step 2 unconditionally blocks submissions before tearing down channels.
+        t += 100;
+        let arming_cleared = test_arming(FORCE_SENSOR_LOST);
+        unsafe { rt.tick(ctx, t, &arming_cleared) };
+        let words = report(ctx);
+        assert_eq!(words[W_STATE], State::Stopped as u32);
+        assert_eq!(words[W_DEEPEST_STEP], 2);
+        assert_eq!(words[W_BLOCKED], 1);
+        assert!(ctx.oc.blocked());
+        unsafe { rt.release() };
+    });
+
+    // Combined FORCE_SKIP_STEP1_BLOCK | FORCE_STEP2_FAILS defers step 1, then blocks at step 2
+    // and escalates through steps 3-5 with submissions blocked.
+    with_adapter(|ctx| {
+        let mut rt = Runtime::new();
+        let arming = test_arming(FORCE_SENSOR_LOST | FORCE_SKIP_STEP1_BLOCK | FORCE_STEP2_FAILS);
+        let mut t = 1000;
+        for _ in 0..7 {
+            unsafe { rt.tick(ctx, t, &arming) };
+            t += 100;
+        }
+        assert_eq!(report(ctx)[W_STATE], State::Preempting as u32);
+        assert!(!ctx.oc.blocked());
+        for _ in 0..6 {
+            unsafe { rt.tick(ctx, t, &arming) };
+            t += 100;
+        }
+        let words = report(ctx);
+        assert_eq!(words[W_STATE], State::Unknown as u32);
+        assert_eq!(words[W_REASON], Reason::ResetFailed as u32);
+        assert_eq!(words[W_DEEPEST_STEP], 5);
+        assert_eq!(words[W_BLOCKED], 1);
+        assert!(ctx.oc.blocked());
+        unsafe { rt.release() };
+    });
+}

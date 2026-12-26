@@ -164,7 +164,8 @@ request's number) are covered by host tests only. The watchdog runs only with th
 - **Test switch**: bit `0x4000000` of `Trial\Exp` makes the watchdog run as if a setting were away from its
   default. `Trial\OcBackOffC` and `Trial\OcStopC` lower the thresholds (whole degrees; a value above the
   default is ignored). `Trial\OcForce` injects faults: 1 drops the sensor reading, 2 reports a fault, 4 reports
-  step 2 as failed after carrying it out. Without the test bit the watchdog does not run, because no interface
+  step 2 as failed after carrying it out, 8 defers step 1's submission block until step 2 begins so channel
+  teardown sees live pending work. Without the test bit the watchdog does not run, because no interface
   of this build moves a setting above its default. Replacing the mask at run time (`IOCTL_NV_ADMIN_TRIAL`) needs
   administrator rights; the real arming of work order step 3 must not depend on a bit at all.
 - **Open, found while implementing**: the range check of issue #204 accepts a power limit up to the firmware's
