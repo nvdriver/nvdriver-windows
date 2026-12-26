@@ -239,6 +239,18 @@ pub fn write_pma_memory_info(io: &mut impl ShadowIo, info: PmaMemoryInfo) -> boo
 }
 
 /// Ordered access to a GPU's RUSD buffer for [`read_section`].
+///
+/// Implementations must preserve the seqlock read order for the underlying mapped memory
+/// (coherent DMA or MMIO):
+/// 1. The opening [`SectionAccess::timestamp`] load must complete before any payload byte is read
+///    by [`SectionAccess::copy`].
+/// 2. All payload reads inside [`SectionAccess::copy`] must complete before the closing
+///    [`SectionAccess::timestamp`] load.
+///
+/// [`read_section`] emits [`Ordering::Acquire`] fences between these phases, but implementations
+/// over non-atomic or device-mapped memory must still perform volatile reads and any additional
+/// bus/DMA read barriers required so neither the compiler nor hardware reorders timestamp and
+/// payload loads across each other.
 pub trait SectionAccess {
     /// Aligned 64-bit load of a section's `lastModifiedTimestamp`.
     fn timestamp(&mut self, offset: u64) -> Result<u64, NvStatus>;
@@ -249,7 +261,8 @@ pub trait SectionAccess {
 /// Lockless `RusdReadData` (`cl00de.h`) reader over one RUSD section.
 ///
 /// Fills `out` from a consistent snapshot whose opening and closing timestamps match and satisfy
-/// [`seq_valid`]. Returns `false` for buffers shorter than 8 bytes, unwritten sections
+/// [`seq_valid`], emitting acquire fences between the opening timestamp, payload copy, and closing
+/// timestamp. Returns `false` for buffers shorter than 8 bytes, unwritten sections
 /// (`TIMESTAMP_INVALID`), persistent write contention beyond [`READ_ATTEMPTS`], or access failures.
 pub fn read_section(buf: &mut impl SectionAccess, ts_offset: u64, out: &mut [u8]) -> bool {
     if out.len() < 8 {
@@ -270,9 +283,11 @@ pub fn read_section(buf: &mut impl SectionAccess, ts_offset: u64, out: &mut [u8]
             }
             continue;
         }
+        fence(Ordering::Acquire);
         if buf.copy(ts_offset, out) != NvStatus::OK {
             return false;
         }
+        fence(Ordering::Acquire);
         match buf.timestamp(ts_offset) {
             Ok(ts) => second = ts,
             Err(_) => return false,
