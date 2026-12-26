@@ -241,3 +241,7 @@ pub fn schedule<I: Io>(
         ignored_time_status: Some(sample.status.status()),
     })
 }
+
+#[cfg(test)]
+#[path = "alarm_tests.rs"]
+mod tests;
