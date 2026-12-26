@@ -73,6 +73,7 @@ pub mod rm_class {
     pub const NV01_DEVICE_0: u32 = 0x0000_0080;
     pub const NV20_SUBDEVICE_0: u32 = 0x0000_2080;
     pub const FERMI_VASPACE_A: u32 = 0x0000_90f1;
+    pub const NVA0BC_NVENC_SW_SESSION: u32 = 0x0000_a0bc;
 }
 
 const MAX_CLIENTS: usize = 128;
@@ -1382,6 +1383,11 @@ impl RmServer {
             } else {
                 0
             };
+            let has_active_nvenc_session = cmd == stock_local::NVENC_SW_SESSION_INFO
+                && self
+                    .objects
+                    .iter()
+                    .any(|e| e.in_use && e.class_id == rm_class::NVA0BC_NVENC_SW_SESSION);
             let host = stock_local::Host {
                 now_unix_ns: match cmd {
                     stock_local::TIMER_GET_TIME => self.time_source.map(|now| now()),
@@ -1395,6 +1401,8 @@ impl RmServer {
                 pci_bus,
                 pci_device,
                 pci_device_id,
+                user_caller: h_client != 0,
+                has_active_nvenc_session,
             };
             if let Some(status) = stock_local::answer_with(cmd, params, host) {
                 return status;
