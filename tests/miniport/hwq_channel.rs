@@ -121,6 +121,29 @@ fn a_queue_gets_a_channel_of_its_own_once() {
 }
 
 #[test]
+fn a_colliding_queue_key_cannot_take_or_release_an_existing_channel() {
+    with_firmware(None, |ctx, gsp| {
+        let (queue, h) = gr_queue(ctx);
+        let key = channel_key(h);
+        let i = unsafe { &*gsp.hw }.find_channel(key).unwrap();
+        let before = sent(ctx);
+        // A later handle can have the same low 30 bits. It disappears before bind.
+        let other = h ^ 0x4000_0000;
+        assert_eq!(channel_key(other), key);
+        for ready in [true, false] {
+            unsafe { (*gsp.hw).channels[i].ready = ready };
+            unsafe { bind_hw_queue_inner(ctx, other, CONTEXT, GR_NODE) };
+            assert_eq!(sent(ctx), before);
+            assert!(owns_channel(unsafe { &*gsp.hw }, key));
+            assert_eq!(ctx.wddm_state.hwq.binding(h), Some(key));
+        }
+        unsafe { (*gsp.hw).channels[i].ready = true };
+        assert_eq!(unsafe { &*gsp.hw }.find_channel(key), Some(i));
+        unsafe { dxgk_ddi_destroy_hw_queue(queue.cast()) };
+    });
+}
+
+#[test]
 fn a_channel_setup_that_fails_half_way_is_released() {
     // The submit token of the channel is refused: the slot, the group and
     // the channel exist by then.

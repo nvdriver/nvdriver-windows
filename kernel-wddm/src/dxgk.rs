@@ -6476,6 +6476,11 @@ unsafe fn bind_hw_queue_inner(ctx: &mut WddmAdapterContext, handle: u32, context
         return;
     }
     let key = hwq::channel_key(handle);
+    // The key keeps only 30 handle bits. Never reuse or roll back another
+    // owner's slot, even if its channel is not ready yet.
+    if context_channel_allocated(Some(hw), key) {
+        return;
+    }
     let Some(ch) = (unsafe { hw.ensure_channel_live(gsp, &mut ctx.bar0_map, key, node, va, 0) })
     else {
         klog::record(b"HwQBind", u64::from(handle), u64::from(node), 0, 0);
