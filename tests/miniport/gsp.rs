@@ -6705,13 +6705,26 @@ fn clock_offsets_discover_apply_restore_and_preserve_underclock() {
     ctrl[0..4].copy_from_slice(&0x11u32.to_le_bytes());
     ctrl[4..8].copy_from_slice(&0x11u32.to_le_bytes());
 
+    // After the initial apply (+150 MHz GPC, -200 MHz effective MCLK), firmware reports
+    // +150_000 kHz on slot 0 and -100_000 kHz on slot 4 in GET_CONTROL.
+    let mut ctrl_applied = ctrl;
+    ctrl_applied[8 + 0 * 48 + 8..8 + 0 * 48 + 12].copy_from_slice(&150_000i32.to_le_bytes());
+    ctrl_applied[8 + 4 * 48 + 8..8 + 4 * 48 + 12].copy_from_slice(&(-100_000i32).to_le_bytes());
+
     let mut next_slot = 0u32;
     // 1) Initial apply (+150 MHz GPC, -200 MHz effective MCLK): GET_INFO (seq 0), GET_CONTROL (seq 1), SET_CONTROL (seq 2).
     next_slot = push_reply(&mut f, next_slot, 0, CMD_CLK_DOMAINS_GET_INFO, 0, &info);
     next_slot = push_reply(&mut f, next_slot, 1, CMD_CLK_DOMAINS_GET_CONTROL, 0, &ctrl);
     next_slot = push_reply(&mut f, next_slot, 2, CMD_CLK_DOMAINS_SET_CONTROL, 0, &ctrl);
-    // 2) Watchdog restore_clocks_default: cached GET_INFO reused, so GET_CONTROL (seq 3), SET_CONTROL (seq 4).
-    next_slot = push_reply(&mut f, next_slot, 3, CMD_CLK_DOMAINS_GET_CONTROL, 0, &ctrl);
+    // 2) Watchdog restore_clocks_default: cached GET_INFO reused, GET_CONTROL (seq 3) returns applied deltas, SET_CONTROL (seq 4).
+    next_slot = push_reply(
+        &mut f,
+        next_slot,
+        3,
+        CMD_CLK_DOMAINS_GET_CONTROL,
+        0,
+        &ctrl_applied,
+    );
     next_slot = push_reply(&mut f, next_slot, 4, CMD_CLK_DOMAINS_SET_CONTROL, 0, &ctrl);
     // 3) External 0x2080_d031 changing MCLK delta (seq 5).
     next_slot = push_reply(&mut f, next_slot, 5, CMD_CLK_DOMAINS_SET_CONTROL, 0, &ctrl);
@@ -6734,6 +6747,21 @@ fn clock_offsets_discover_apply_restore_and_preserve_underclock() {
     assert_eq!(s.restore_clocks_default(&mut f.bar), Restored::Done);
     assert_eq!(s.clock_override_state(), (0, -200, 0));
     assert_eq!(s.rpc_seq, 5);
+    // Verify the outgoing restore SET_CONTROL (cmdq slot 4) zeroed GPCCLK and kept MCLK = -100_000 kHz.
+    let restore_start = s.queues.cmdq_entry(4) as usize
+        + MSG_ELEM_HDR_620_NO_ENC
+        + RPC_HEADER_BYTES
+        + RM_CONTROL_HEADER_BYTES;
+    let mem = unsafe { s.shm_dma.as_ref().unwrap().as_bytes() };
+    let restore_ctrl = &mem[restore_start..restore_start + CONTROL_BYTES];
+    assert_eq!(
+        nv_win_core::gpu::gsp_clk_offset::read_control_domain_delta_khz(restore_ctrl, 0),
+        Some(0)
+    );
+    assert_eq!(
+        nv_win_core::gpu::gsp_clk_offset::read_control_domain_delta_khz(restore_ctrl, 4),
+        Some(-100_000)
+    );
 
     // Second restore sees no raised or uncertain domain -> NothingToRestore with zero RPCs.
     assert_eq!(
@@ -6750,6 +6778,114 @@ fn clock_offsets_discover_apply_restore_and_preserve_underclock() {
         Ok(NvStatus::OK)
     );
     assert_eq!(s.clock_override_state(), (0, 0, 0));
+}
+
+#[test]
+fn full_cmdq_underclock_send_failure_does_not_mark_uncertain_or_clear_underclock() {
+    use nv_win_core::gpu::gsp_clk_offset::{
+        CLK_DOMAIN_GPCCLK, CLK_DOMAIN_MCLK, CMD_CLK_DOMAINS_GET_CONTROL, CMD_CLK_DOMAINS_GET_INFO,
+        CMD_CLK_DOMAINS_SET_CONTROL, CONTROL_BYTES, GET_INFO_BYTES,
+    };
+    use nv_win_core::gpu::gsp_rpc::{
+        func, pack_message_620, RmControlHeader, RpcHeader, NVDM_TYPE_RM_RPC,
+        RM_CONTROL_HEADER_BYTES,
+    };
+    use nv_win_core::gpu::oc_watchdog::Restored;
+
+    let mut f = Fixture::new();
+    let s = unsafe { &mut *f.session };
+    s.ready = true;
+    s.static_info.internal_client = 0xc1d0_0001;
+    s.internal_subdevice = 0x2080_0001;
+
+    let push_reply =
+        |f: &mut Fixture, slot: u32, seq: u32, cmd: u32, status: u32, payload: &[u8]| {
+            let mut body = std::vec![0u8; RM_CONTROL_HEADER_BYTES + payload.len()];
+            RmControlHeader {
+                client: 0xc1d0_0001,
+                object: 0x2080_0001,
+                cmd,
+                status,
+                params_size: payload.len() as u32,
+                flags: 0,
+                metadata: [0, 0],
+            }
+            .encode(payload, &mut body)
+            .unwrap();
+            let mut rpc = RpcHeader::request(func::GSP_RM_CONTROL, body.len() as u32, seq, 0);
+            rpc.rpc_result = 0;
+            let mut pages = std::vec![0u8; 4096 * 2];
+            let (_, count) =
+                pack_message_620(&mut pages, NVDM_TYPE_RM_RPC, &rpc, &body, false, None).unwrap();
+            for k in 0..count {
+                f.page(slot + k)
+                    .copy_from_slice(&pages[k as usize * 4096..(k as usize + 1) * 4096]);
+            }
+            slot + count
+        };
+
+    let mut info = [0u8; GET_INFO_BYTES];
+    info[0..4].copy_from_slice(&0x11u32.to_le_bytes());
+    info[4..8].copy_from_slice(&0x11u32.to_le_bytes());
+    for (idx, domain, min_khz, max_khz) in [
+        (0usize, CLK_DOMAIN_GPCCLK, -500_000i32, 300_000i32),
+        (4usize, CLK_DOMAIN_MCLK, -1_000_000i32, 1_500_000i32),
+    ] {
+        let off = 8 + idx * 28;
+        info[off..off + 4].copy_from_slice(&0x03u32.to_le_bytes());
+        info[off + 4..off + 8].copy_from_slice(&domain.to_le_bytes());
+        info[off + 16..off + 20].copy_from_slice(&(max_khz as u32).to_le_bytes());
+        info[off + 20..off + 24].copy_from_slice(&(min_khz as u32).to_le_bytes());
+    }
+    let mut ctrl = [0u8; CONTROL_BYTES];
+    ctrl[0..4].copy_from_slice(&0x11u32.to_le_bytes());
+    ctrl[4..8].copy_from_slice(&0x11u32.to_le_bytes());
+
+    let mut next_slot = 0u32;
+    next_slot = push_reply(&mut f, next_slot, 0, CMD_CLK_DOMAINS_GET_INFO, 0, &info);
+    next_slot = push_reply(&mut f, next_slot, 1, CMD_CLK_DOMAINS_GET_CONTROL, 0, &ctrl);
+    next_slot = push_reply(&mut f, next_slot, 2, CMD_CLK_DOMAINS_SET_CONTROL, 0, &ctrl);
+    f.bar.write32(NV_PGSP_QUEUE_TAIL_0, next_slot);
+
+    // Establish confirmed negative MCLK underclock (-200 MHz effective).
+    let applied = s.apply_clock_offsets_live(&mut f.bar, 0, -200).unwrap();
+    assert_eq!(applied.mclk_khz, -100_000);
+    assert_eq!(s.clock_override_state(), (0, -200, 0));
+
+    // Fill all remaining cmdq slots so the next SET_CONTROL (after GET_CONTROL) hits a full ring.
+    // Leave exactly 1 free slot for GET_CONTROL so SET_CONTROL fails inside push_wire_rpc!
+    let cap = s.queues.command_count;
+    let already_used = s.commands.cursor().position();
+    for i in already_used..cap - 1 {
+        let _ = s.push_rpc(Some(&mut f.bar), func::GSP_RM_CONTROL, &[i as u8]);
+    }
+    let get_ctrl_seq = s.rpc_seq;
+    next_slot = push_reply(
+        &mut f,
+        next_slot,
+        get_ctrl_seq,
+        CMD_CLK_DOMAINS_GET_CONTROL,
+        0,
+        &ctrl,
+    );
+    f.bar.write32(NV_PGSP_QUEUE_TAIL_0, next_slot);
+    // Make CMDQ_TAIL unreadable/bus-fault so the full-ring check fails immediately without waiting.
+    f.bar.write32(NV_PGSP_CMDQ_TAIL_0, 0xffffeeee);
+
+    let seq_before_fail = s.rpc_seq;
+    assert_eq!(
+        s.apply_clock_offsets_live(&mut f.bar, 0, -300),
+        Err(NvStatus(0xffff))
+    );
+    // rpc_seq advanced for GET_CONTROL (+1) and the failed SET_CONTROL (+1), yet SET_CONTROL
+    // never published; confirmed underclock must remain clean and untouched by thermal back-off.
+    assert_eq!(s.rpc_seq, seq_before_fail + 2);
+    assert_eq!(s.clock_override_state(), (0, -200, 0));
+    assert!(!s.clk_mem_tracker.uncertain);
+    assert_eq!(
+        s.restore_clocks_default(&mut f.bar),
+        Restored::NothingToRestore
+    );
 }
 
 #[test]
@@ -6886,4 +7022,130 @@ fn gpc_clk_max_ceiling_applies_segmented_e0af_and_clears_with_206f() {
         Ok(NvStatus::OK)
     );
     assert_eq!(s.clock_override_state(), (0, 0, 0));
+}
+
+#[test]
+fn gpc_clk_max_failed_companion_reset_remains_retryable() {
+    use nv_win_core::gpu::gsp_clk_offset::{
+        CMD_PERF_LIMITS_SET_STATUS_V2, CMD_PERF_LOCKED_CLOCKS_RESET,
+        PERF_LIMITS_SET_STATUS_V2_BYTES, PERF_LOCKED_CLOCKS_RESET_BYTES,
+    };
+    use nv_win_core::gpu::gsp_rpc::{
+        func, pack_message_620, RmControlHeader, RpcHeader, NVDM_TYPE_RM_RPC,
+        RM_CONTROL_HEADER_BYTES, RPC_HEADER_BYTES, RPC_MAX_LENGTH_620,
+    };
+
+    let mut f = Fixture::new();
+    let s = unsafe { &mut *f.session };
+    s.ready = true;
+    s.static_info.internal_client = 0xc1d0_0001;
+    s.internal_subdevice = 0x2080_0001;
+
+    let push_segmented_reply =
+        |f: &mut Fixture, mut slot: u32, seq: u32, cmd: u32, status: u32, len: usize| {
+            let mut body = std::vec![0u8; RM_CONTROL_HEADER_BYTES + len];
+            let payload = std::vec![0u8; len];
+            RmControlHeader {
+                client: 0xc1d0_0001,
+                object: 0x2080_0001,
+                cmd,
+                status,
+                params_size: len as u32,
+                flags: 0,
+                metadata: [0, 0],
+            }
+            .encode(&payload, &mut body)
+            .unwrap();
+            let max_chunk = RPC_MAX_LENGTH_620 - RPC_HEADER_BYTES;
+            let mut off = 0usize;
+            let mut cur_seq = seq;
+            while off < body.len() {
+                let take = (body.len() - off).min(max_chunk);
+                let op = if off == 0 {
+                    func::GSP_RM_CONTROL
+                } else {
+                    func::CONTINUATION_RECORD
+                };
+                let mut rpc = RpcHeader::request(op, take as u32, cur_seq, 0);
+                rpc.rpc_result = 0;
+                cur_seq = cur_seq.wrapping_add(1);
+                let mut pages = std::vec![0u8; 4096 * 16];
+                let (_, count) = pack_message_620(
+                    &mut pages,
+                    NVDM_TYPE_RM_RPC,
+                    &rpc,
+                    &body[off..off + take],
+                    false,
+                    None,
+                )
+                .unwrap();
+                for k in 0..count {
+                    f.page(slot + k)
+                        .copy_from_slice(&pages[k as usize * 4096..(k as usize + 1) * 4096]);
+                }
+                slot += count;
+                off += take;
+            }
+            slot
+        };
+
+    let mut next_slot = 0u32;
+    // Seq 0..1: apply 2400 MHz ceiling.
+    next_slot = push_segmented_reply(
+        &mut f,
+        next_slot,
+        0,
+        CMD_PERF_LIMITS_SET_STATUS_V2,
+        0,
+        PERF_LIMITS_SET_STATUS_V2_BYTES,
+    );
+    // Seq 2..3: clear ceiling to 0 via 0x2080_e0af succeeds.
+    next_slot = push_segmented_reply(
+        &mut f,
+        next_slot,
+        2,
+        CMD_PERF_LIMITS_SET_STATUS_V2,
+        0,
+        PERF_LIMITS_SET_STATUS_V2_BYTES,
+    );
+    // Seq 4: companion 0x2080_206f fails with NV_ERR_GENERIC (0x40).
+    next_slot = push_segmented_reply(
+        &mut f,
+        next_slot,
+        4,
+        CMD_PERF_LOCKED_CLOCKS_RESET,
+        0x40,
+        PERF_LOCKED_CLOCKS_RESET_BYTES,
+    );
+    // Seq 5..6 + 7: retry clear-to-0 succeeds on both 0x2080_e0af and companion 0x2080_206f.
+    next_slot = push_segmented_reply(
+        &mut f,
+        next_slot,
+        5,
+        CMD_PERF_LIMITS_SET_STATUS_V2,
+        0,
+        PERF_LIMITS_SET_STATUS_V2_BYTES,
+    );
+    next_slot = push_segmented_reply(
+        &mut f,
+        next_slot,
+        7,
+        CMD_PERF_LOCKED_CLOCKS_RESET,
+        0,
+        PERF_LOCKED_CLOCKS_RESET_BYTES,
+    );
+    f.bar.write32(NV_PGSP_QUEUE_TAIL_0, next_slot);
+
+    assert_eq!(s.apply_gpc_clk_max_live(&mut f.bar, 2400), Ok(2_400_000));
+    assert_eq!(s.apply_gpc_clk_max_live(&mut f.bar, 0), Err(NvStatus(0x40)));
+    assert!(s.gpc_max_uncertain);
+    assert_eq!(s.clock_override_state(), (0, 0, 2400));
+
+    // Advance CMDQ tail so the 63-slot ring has room for the retry 20-page 0x2080_e0af.
+    f.bar
+        .write32(NV_PGSP_CMDQ_TAIL_0, s.commands.cursor().position());
+    assert_eq!(s.apply_gpc_clk_max_live(&mut f.bar, 0), Ok(0));
+    assert!(!s.gpc_max_uncertain);
+    assert_eq!(s.clock_override_state(), (0, 0, 0));
+    assert_eq!(s.rpc_seq, 8);
 }

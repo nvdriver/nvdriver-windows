@@ -438,6 +438,32 @@ impl ClkDomainTracker {
         self.applied_mhz != 0 || self.uncertain
     }
 
+    /// True when the domain is confirmed raised (`> 0`) or has an uncertain state that may have
+    /// raised the clock (`> 0` candidate, external ambiguity, or candidate overflow). Confirmed
+    /// negative underclocks whose uncertain attempts are all `<= 0` return `false` so thermal
+    /// back-off never raises an underclock.
+    #[inline]
+    pub const fn may_be_raised(&self) -> bool {
+        if self.applied_mhz > 0 || self.applied_khz > 0 {
+            return true;
+        }
+        if !self.uncertain {
+            return false;
+        }
+        if self.overflow || self.attempt_len == 0 {
+            return true;
+        }
+        let len = self.attempt_len as usize;
+        let mut i = 0usize;
+        while i < len {
+            if self.attempts_khz[i] > 0 {
+                return true;
+            }
+            i += 1;
+        }
+        false
+    }
+
     /// True when a host sync needs to write `target_mhz` to this domain (respecting per-domain
     /// target suppression latched by a confirmed external write).
     #[inline]
@@ -859,5 +885,25 @@ mod tests {
         assert!(t.needs_sync(200));
         t.clear_suppression_if_target_changed(200);
         assert!(!t.suppresses_target(150));
+    }
+
+    #[test]
+    fn domain_tracker_may_be_raised_preserves_underclock_attempts() {
+        let mut t = ClkDomainTracker::default();
+        assert!(!t.may_be_raised());
+        t.record_confirmed(-200, -100_000);
+        assert!(!t.may_be_raised());
+        // Ambiguous move between two negative offsets cannot have raised the clock.
+        t.record_ambiguous(-150_000);
+        assert!(t.uncertain);
+        assert!(!t.may_be_raised());
+        // An ambiguous positive raise MUST trigger restore.
+        t.record_ambiguous(50_000);
+        assert!(t.may_be_raised());
+        // External ambiguity with no host candidate list conservatively triggers restore.
+        let mut ext = ClkDomainTracker::default();
+        ext.record_confirmed(-200, -100_000);
+        ext.mark_external_ambiguous();
+        assert!(ext.may_be_raised());
     }
 }

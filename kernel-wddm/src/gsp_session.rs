@@ -473,6 +473,10 @@ pub struct GspRuntimeSession {
     applied_gpc_max_mhz: u32,
     /// Set when a `0x2080_e0af`/`0x2080_206f` RPC ended ambiguously so clear-to-zero retries.
     gpc_max_uncertain: bool,
+    /// Monotonic count of RPC chunks actually published into the device-visible `cmdq` ring.
+    /// Unlike `rpc_seq` (which increments before enqueue), this only advances on `Ok(())` from
+    /// `enqueue_scratch_cmdq_timed`.
+    cmdq_published_chunks: u64,
     /// Longest time one thermal poll took in this firmware session, in microseconds.
     thermal_poll_max_us: u32,
     /// Where the temperatures of this firmware session come from.
@@ -606,6 +610,7 @@ impl GspRuntimeSession {
                 .write(nv_win_core::gpu::gsp_clk_offset::ClkDomainTracker::default());
             (*ptr).applied_gpc_max_mhz = 0;
             (*ptr).gpc_max_uncertain = false;
+            (*ptr).cmdq_published_chunks = 0;
             let queues = Queues::r620(R620QueueConfig::default());
             (*ptr).queues = queues;
             (*ptr).commands = CommandQueue::new(queues.command_count);
@@ -664,6 +669,7 @@ impl GspRuntimeSession {
     ) -> Result<(), NvStatus> {
         // A failed send or a one-way ECC acknowledgement cannot renew this wait.
         self.enqueue_scratch_cmdq_timed(bar0, total, pages, true)?;
+        self.cmdq_published_chunks = self.cmdq_published_chunks.wrapping_add(1);
         self.reply_spin = crate::hw_exec::wait_trial(crate::hw_exec::EXP_REPLY_SPIN);
         self.reply_spin_until_us = if self.reply_spin {
             nv_win_core::gpu::reply_wait::spin_until(
@@ -2625,7 +2631,7 @@ impl GspRuntimeSession {
             _ => return Err(NvStatus::NOT_SUPPORTED),
         };
         let ext_clock = self.classify_external_clock_control(cmd, params);
-        let seq_before = self.rpc_seq;
+        let published_before = self.cmdq_published_chunks;
         let res = self.forward_rm_control_obj_live(
             bar0,
             self.static_info.internal_client,
@@ -2633,7 +2639,11 @@ impl GspRuntimeSession {
             cmd,
             params,
         );
-        self.reconcile_external_clock_control(ext_clock, &res, self.rpc_seq != seq_before);
+        self.reconcile_external_clock_control(
+            ext_clock,
+            &res,
+            self.cmdq_published_chunks != published_before,
+        );
         res
     }
 
@@ -3648,6 +3658,18 @@ impl GspRuntimeSession {
         gpc_mhz: i32,
         mem_mhz: i32,
     ) -> Result<nv_win_core::gpu::gsp_clk_offset::AppliedOffsets, NvStatus> {
+        self.apply_clock_offsets_filtered(bar0, gpc_mhz, mem_mhz, true, true)
+    }
+
+    #[inline(never)]
+    fn apply_clock_offsets_filtered(
+        &mut self,
+        bar0: &mut MappedBar0,
+        gpc_mhz: i32,
+        mem_mhz: i32,
+        allow_gpc: bool,
+        allow_mem: bool,
+    ) -> Result<nv_win_core::gpu::gsp_clk_offset::AppliedOffsets, NvStatus> {
         use nv_win_core::gpu::gsp_clk_offset as co;
 
         if !self.ready || self.static_info.internal_client == 0 || self.internal_subdevice == 0 {
@@ -3656,12 +3678,16 @@ impl GspRuntimeSession {
         if let Some(status) = self.refusal() {
             return Err(status);
         }
-        self.clk_gpc_tracker
-            .clear_suppression_if_target_changed(gpc_mhz);
-        self.clk_mem_tracker
-            .clear_suppression_if_target_changed(mem_mhz);
-        let need_gpc = self.clk_gpc_tracker.needs_sync(gpc_mhz);
-        let need_mem = self.clk_mem_tracker.needs_sync(mem_mhz);
+        if allow_gpc {
+            self.clk_gpc_tracker
+                .clear_suppression_if_target_changed(gpc_mhz);
+        }
+        if allow_mem {
+            self.clk_mem_tracker
+                .clear_suppression_if_target_changed(mem_mhz);
+        }
+        let need_gpc = allow_gpc && self.clk_gpc_tracker.needs_sync(gpc_mhz);
+        let need_mem = allow_mem && self.clk_mem_tracker.needs_sync(mem_mhz);
         if !need_gpc && !need_mem {
             return Ok(co::AppliedOffsets::default());
         }
@@ -3744,7 +3770,7 @@ impl GspRuntimeSession {
                 return Ok(applied);
             }
 
-            let seq_before = self.rpc_seq;
+            let published_before = self.cmdq_published_chunks;
             let set_res = self.forward_rm_control_obj_live(
                 bar0,
                 client,
@@ -3782,7 +3808,7 @@ impl GspRuntimeSession {
                     Err(rm_err)
                 }
                 Err(transport_err) => {
-                    if self.rpc_seq != seq_before {
+                    if self.cmdq_published_chunks != published_before {
                         if (applied.patched_mask & 1) != 0 {
                             self.clk_gpc_tracker.record_ambiguous(applied.gpc_khz);
                         }
@@ -3840,7 +3866,7 @@ impl GspRuntimeSession {
         };
         let client = self.static_info.internal_client;
         let subdev = self.internal_subdevice;
-        let seq_before = self.rpc_seq;
+        let published_before = self.cmdq_published_chunks;
         let res = self.forward_rm_control_obj_live(
             bar0,
             client,
@@ -3852,29 +3878,44 @@ impl GspRuntimeSession {
 
         match res {
             Ok(NvStatus::OK) => {
-                let mut reset_st = 0u32;
                 if target == 0 {
                     let mut rst = [0u8; co::PERF_LOCKED_CLOCKS_RESET_BYTES];
                     co::encode_gpc_clk_lock_reset(&mut rst);
-                    reset_st = match self.forward_rm_control_obj_live(
+                    match self.forward_rm_control_obj_live(
                         bar0,
                         client,
                         subdev,
                         co::CMD_PERF_LOCKED_CLOCKS_RESET,
                         &mut rst,
                     ) {
-                        Ok(st) | Err(st) => st.0,
-                    };
+                        Ok(NvStatus::OK) => {}
+                        Ok(rm_err) => {
+                            self.gpc_max_uncertain = true;
+                            klog::record(
+                                b"OcClkMax",
+                                u64::from(target),
+                                u64::from(freq_khz),
+                                0,
+                                u64::from(rm_err.0),
+                            );
+                            return Err(rm_err);
+                        }
+                        Err(transport_err) => {
+                            self.gpc_max_uncertain = true;
+                            klog::record(
+                                b"OcClkMax",
+                                u64::from(target),
+                                u64::from(freq_khz),
+                                0,
+                                u64::from(transport_err.0),
+                            );
+                            return Err(transport_err);
+                        }
+                    }
                 }
                 self.applied_gpc_max_mhz = target;
                 self.gpc_max_uncertain = false;
-                klog::record(
-                    b"OcClkMax",
-                    u64::from(target),
-                    u64::from(freq_khz),
-                    0,
-                    u64::from(reset_st),
-                );
+                klog::record(b"OcClkMax", u64::from(target), u64::from(freq_khz), 0, 0);
                 Ok(freq_khz)
             }
             Ok(rm_err) => {
@@ -3888,7 +3929,7 @@ impl GspRuntimeSession {
                 Err(rm_err)
             }
             Err(transport_err) => {
-                if self.rpc_seq != seq_before {
+                if self.cmdq_published_chunks != published_before {
                     self.gpc_max_uncertain = true;
                 }
                 Err(transport_err)
@@ -3896,9 +3937,9 @@ impl GspRuntimeSession {
         }
     }
 
-    /// Restores raised or uncertain host clock offsets back to `0` during a watchdog back-off.
-    /// Never raises a confirmed negative underclock or clears a lowered GPC frequency ceiling
-    /// (matching `docs/OVERCLOCK_DESIGN.md` 4.1 "a back off never raises anything").
+    /// Restores raised or possibly-raised host clock offsets back to `0` during a watchdog
+    /// back-off. Never raises a confirmed negative underclock or clears a lowered GPC frequency
+    /// ceiling (matching `docs/OVERCLOCK_DESIGN.md` 4.1 "a back off never raises anything").
     /// `PASSIVE_LEVEL`, GSP owner held.
     #[inline(never)]
     pub fn restore_clocks_default(
@@ -3907,30 +3948,18 @@ impl GspRuntimeSession {
     ) -> nv_win_core::gpu::oc_watchdog::Restored {
         use nv_win_core::gpu::oc_watchdog::Restored;
 
-        let need_gpc = self.clk_gpc_tracker.applied_mhz > 0 || self.clk_gpc_tracker.uncertain;
-        let need_mem = self.clk_mem_tracker.applied_mhz > 0 || self.clk_mem_tracker.uncertain;
+        let need_gpc = self.clk_gpc_tracker.may_be_raised();
+        let need_mem = self.clk_mem_tracker.may_be_raised();
         if !need_gpc && !need_mem {
             return Restored::NothingToRestore;
         }
-        let target_gpc = if need_gpc {
-            0
-        } else {
-            self.clk_gpc_tracker.applied_mhz
-        };
-        let target_mem = if need_mem {
-            0
-        } else {
-            self.clk_mem_tracker.applied_mhz
-        };
-        let res = self.apply_clock_offsets_live(bar0, target_gpc, target_mem);
+        let res = self.apply_clock_offsets_filtered(bar0, 0, 0, need_gpc, need_mem);
         let status = match res {
             Ok(_) => NvStatus::OK,
             Err(st) => st,
         };
-        let still_raised = self.clk_gpc_tracker.applied_mhz > 0
-            || self.clk_gpc_tracker.uncertain
-            || self.clk_mem_tracker.applied_mhz > 0
-            || self.clk_mem_tracker.uncertain;
+        let still_raised =
+            self.clk_gpc_tracker.may_be_raised() || self.clk_mem_tracker.may_be_raised();
         klog::record(
             b"OcClkDef",
             u64::from(need_gpc) | (u64::from(need_mem) << 1),
