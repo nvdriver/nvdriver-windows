@@ -34,16 +34,28 @@ mod virtualization_tests;
 pub const WDDM_VERSION: u32 = 0x2600;
 
 pub mod brand_caps;
+pub mod build_versions;
+pub mod cache;
+pub mod clock_log;
+pub mod control_access;
+pub mod control_lookup;
+pub mod control_table;
 pub mod controls;
 pub mod cpu;
 pub mod engines;
+pub mod escape;
 pub mod escape_table;
+pub mod event;
 pub mod gpu_info;
 pub mod hdmi_frl;
 pub mod kernel_graphics;
 pub mod l2_layout;
+pub mod mem_mapper;
+pub mod power_log;
 pub mod r620_translate;
 pub mod set_gate;
+pub mod slab;
+pub mod status;
 pub mod stock_local;
 pub use controls::fill_gr_info_entries;
 

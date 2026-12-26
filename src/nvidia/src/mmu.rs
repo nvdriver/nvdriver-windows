@@ -5,6 +5,7 @@
 
 pub mod activation;
 pub mod bar1;
+pub mod bar1_dynamic;
 pub mod bar1_setup;
 pub mod bar2;
 pub mod bar2_setup;
@@ -19,6 +20,7 @@ pub mod fault_setup;
 pub mod flush;
 pub mod gr_fault;
 pub mod group_recovery;
+pub mod gv100;
 pub mod gv100_channel;
 pub mod host_aperture;
 pub mod init;
