@@ -19,6 +19,7 @@ mod packet;
 pub mod process;
 pub mod recovery;
 pub mod runlist;
+pub mod rusd;
 pub use packet::{check_admin_escape, check_kmt_escape, EscapeHandles};
 mod va;
 #[cfg(test)]
