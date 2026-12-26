@@ -3026,3 +3026,135 @@ fn checked_teardown_keeps_ownership_until_piece_bar2_drop_succeeds() {
     assert!(!space.needs_destroy());
     assert_eq!(io.heap.free_ranges(), untouched.free_ranges());
 }
+
+#[test]
+fn failed_small_map_parent_write_retains_table_for_destroy_checked_and_retry() {
+    let plan = v100_plan();
+    let (_, untouched) = heap_at_post_load();
+
+    // Case 1: parent dual-entry write fails after small table allocation; destroy_checked
+    // must still release the allocated table and return every page to the untouched heap.
+    let mut io = Recorder::new(untouched);
+    let (mut space, _) = huge_space_fixture(&mut io, &plan);
+    // Warm up the lowest directory with a Big mapping covering the rest of slot 0 after the
+    // 512 KiB mailbox so small_req lands cleanly in slot 1 (Slot::Sparse, zero reserve copies).
+    // Copy #0 is publish_bar2_entry inside self.level; copy #1 is map_span's parent dual-entry write.
+    let big_va = space
+        .map(
+            &mut io,
+            &plan,
+            Mapping {
+                address: 0,
+                bytes: SLOT - MAILBOX_BYTES,
+                page: PageSize::Big,
+                downward: false,
+                read_only: false,
+            },
+        )
+        .unwrap()
+        .unwrap();
+    let small_req = Mapping {
+        address: 0x20_0000,
+        bytes: GROUP,
+        page: PageSize::Small,
+        downward: false,
+        read_only: false,
+    };
+    let levels_before = io.levels.len();
+    io.fail_bar2_copy_at = Some(io.bar2_copy_calls + 1);
+    assert_eq!(
+        space.map(&mut io, &plan, small_req),
+        Err(NvStatus::INVALID_ARGUMENT)
+    );
+    io.fail_bar2_copy_at = None;
+    let levels_after_fail = io.levels.len();
+    assert_eq!(
+        levels_after_fail,
+        levels_before + 1,
+        "small page table must have been allocated before parent dual-entry write failed"
+    );
+
+    // Retry must reuse the saved small table without allocating a second page table.
+    let small_va = space.map(&mut io, &plan, small_req).unwrap().unwrap();
+    assert_eq!(io.levels.len(), levels_after_fail);
+    assert_eq!(
+        space.unmap_checked(&mut io, &plan, small_va),
+        Ok(NvStatus::OK)
+    );
+    assert_eq!(
+        space.unmap_checked(&mut io, &plan, big_va),
+        Ok(NvStatus::OK)
+    );
+    space.destroy_checked(&mut io, &plan).unwrap();
+    assert_eq!(io.heap.free_ranges(), untouched.free_ranges());
+
+    // Case 2: destroy_checked directly after parent-write failure (no retry) must release
+    // the saved small table and leave the heap completely untouched.
+    let mut io2 = Recorder::new(untouched);
+    let (mut space2, _) = huge_space_fixture(&mut io2, &plan);
+    let _ = space2
+        .map(
+            &mut io2,
+            &plan,
+            Mapping {
+                address: 0,
+                bytes: SLOT - MAILBOX_BYTES,
+                page: PageSize::Big,
+                downward: false,
+                read_only: false,
+            },
+        )
+        .unwrap()
+        .unwrap();
+    let levels_before2 = io2.levels.len();
+    io2.fail_bar2_copy_at = Some(io2.bar2_copy_calls + 1);
+    assert_eq!(
+        space2.map(&mut io2, &plan, small_req),
+        Err(NvStatus::INVALID_ARGUMENT)
+    );
+    assert_eq!(io2.levels.len(), levels_before2 + 1);
+    io2.fail_bar2_copy_at = None;
+    space2.destroy_checked(&mut io2, &plan).unwrap();
+    assert_eq!(io2.heap.free_ranges(), untouched.free_ranges());
+}
+
+#[test]
+fn checked_unmap_rejects_pri_fault_word_on_mmu_control_without_releasing_table() {
+    let plan = v100_plan();
+    let (_, untouched) = heap_at_post_load();
+    let mut io = Recorder::new(untouched);
+    let (mut space, _) = huge_space_fixture(&mut io, &plan);
+    let va = space
+        .map(
+            &mut io,
+            &plan,
+            Mapping {
+                address: 0,
+                bytes: GROUP,
+                page: PageSize::Small,
+                downward: false,
+                read_only: false,
+            },
+        )
+        .unwrap()
+        .unwrap();
+    let released_before = io.released.len();
+
+    // Inject bus-loss 0xffff_ffff on the post-trigger MMU_CONTROL acknowledge poll.
+    io.mmu_control_after_invalidate = Some(u32::MAX);
+    assert_eq!(
+        space.unmap_checked(&mut io, &plan, va),
+        Err(crate::gpu::stage::INVALID_STATE)
+    );
+    assert_eq!(
+        io.released.len(),
+        released_before,
+        "must not release page table when MMU_CONTROL returns bus-loss fault word"
+    );
+
+    // Once MMU_CONTROL recovers, retry succeeds and full checked teardown cleans everything.
+    io.mmu_control = 0x20_8001;
+    assert_eq!(space.unmap_checked(&mut io, &plan, va), Ok(NvStatus::OK));
+    space.destroy_checked(&mut io, &plan).unwrap();
+    assert_eq!(io.heap.free_ranges(), untouched.free_ranges());
+}

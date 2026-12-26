@@ -1228,3 +1228,59 @@ fn gv100_hidden_bar2_method_buffer_ptes_fit_inside_rm_aperture() {
     // Past the final 2 MiB hidden page table must be rejected rather than aliasing another table.
     assert!(plan.entry_offset((hidden_limit | 0x1f_ffff) + 1).is_err());
 }
+
+#[test]
+fn invalidate_space_checked_rejects_pri_fault_and_bus_loss_on_both_polls() {
+    struct CtrlIo {
+        reads: VecDeque<u32>,
+        writes: Vec<(u32, u32)>,
+    }
+    impl Io for CtrlIo {
+        fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+            assert_eq!(offset, MMU_CONTROL);
+            Ok(self.reads.pop_front().unwrap_or(0x20_8001))
+        }
+        fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+            self.writes.push((offset, value));
+            Ok(())
+        }
+        fn bar2_write32(&mut self, _: u32, _: u32) -> Result<(), NvStatus> {
+            Ok(())
+        }
+        fn bar2_read32(&mut self, _: u32) -> Result<u32, NvStatus> {
+            Ok(0)
+        }
+        fn write_combine_flush(&mut self) {}
+        fn l2_invalidate_evict(&mut self, _: u32) -> Result<(), NvStatus> {
+            Ok(())
+        }
+        fn timeout_start(&mut self, _: Wait) {}
+        fn timeout_check(&mut self, _: Wait) -> NvStatus {
+            TIMEOUT
+        }
+    }
+
+    for fault in [u32::MAX, 0xbadf_1100, 0xbadf_ffff] {
+        // Fault on initial FIFO-space poll must fail before writing MMU_INVALIDATE.
+        let mut io = CtrlIo {
+            reads: [fault].into(),
+            writes: Vec::new(),
+        };
+        assert_eq!(
+            invalidate_space_checked(&mut io, 0x10_0000, INVALIDATE_BAR),
+            Err(Error::Register(crate::gpu::stage::INVALID_STATE))
+        );
+        assert!(io.writes.is_empty());
+
+        // Fault on post-trigger acknowledge poll must fail instead of returning Ok(()).
+        let mut io = CtrlIo {
+            reads: [0x20_0000, fault].into(),
+            writes: Vec::new(),
+        };
+        assert_eq!(
+            invalidate_space_checked(&mut io, 0x10_0000, INVALIDATE_BAR),
+            Err(Error::Register(crate::gpu::stage::INVALID_STATE))
+        );
+        assert_eq!(io.writes.len(), 3);
+    }
+}

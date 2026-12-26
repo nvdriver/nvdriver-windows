@@ -867,7 +867,11 @@ impl Space {
         policy: Invalidate,
     ) -> Result<(), NvStatus> {
         let root = self.root().ok_or(NvStatus::INVALID_ARGUMENT)?;
-        policy.complete(bar2_setup::invalidate_space(io, root, command))
+        let outcome = match policy {
+            Invalidate::Stock => bar2_setup::invalidate_space(io, root, command),
+            Invalidate::Checked => bar2_setup::invalidate_space_checked(io, root, command),
+        };
+        policy.complete(outcome)
     }
 
     /// The end of every change of entries: flush read, invalidate, two bus
@@ -1681,8 +1685,11 @@ impl Space {
             };
             let mut tables = self.tables_at(number)?;
             if mapping.page == PageSize::Big {
-                let big = match tables.big() {
-                    Some(piece) => self.piece_level(piece)?,
+                let (big, write_parent) = match tables.big() {
+                    Some(piece) => (
+                        self.piece_level(piece)?,
+                        tables.big_mapped == 0 && tables.big_sparse == 0,
+                    ),
                     None => {
                         // The slot has a table of 4 KiB pages only: a new
                         // piece, and both tables in the directory entry.
@@ -1690,22 +1697,21 @@ impl Space {
                             Ok(piece) => piece,
                             Err(status) => return Ok(Err(status)),
                         };
-                        let big = self.piece_level(piece)?;
-                        Self::copy_run(
-                            io,
-                            plan,
-                            level.bar2 + (slot * 16) as u32,
-                            &dual_entry(
-                                Some(big.address),
-                                tables.small().map(|small| small.address),
-                            ),
-                            1,
-                        )?;
                         tables.has_big = true;
                         tables.big = piece;
-                        big
+                        self.put_tables(number, tables);
+                        (self.piece_level(piece)?, true)
                     }
                 };
+                if write_parent {
+                    Self::copy_run(
+                        io,
+                        plan,
+                        level.bar2 + (slot * 16) as u32,
+                        &dual_entry(Some(big.address), tables.small().map(|small| small.address)),
+                        1,
+                    )?;
+                }
                 if let Some(small) = tables.small() {
                     Self::fill_run(
                         io,
@@ -1730,8 +1736,8 @@ impl Space {
                 Some(piece) => Some(self.piece_level(piece)?),
                 None => None,
             };
-            let small = match tables.small() {
-                Some(small) => small,
+            let (small, write_parent) = match tables.small() {
+                Some(small) => (small, tables.small_mapped == 0 && tables.small_sparse == 0),
                 None => {
                     if tables.small_detached_by.is_some() {
                         return Err(NvStatus::INVALID_ARGUMENT);
@@ -1743,29 +1749,35 @@ impl Space {
                             return Ok(Err(status));
                         }
                     };
+                    // Persist ownership before any fallible BAR2/parent-entry write so
+                    // retries reuse the table and destroy/destroy_checked always release it.
+                    tables.has_small = true;
+                    tables.small = small;
+                    self.put_tables(number, tables);
+                    (small, true)
+                }
+            };
+            if write_parent {
+                Self::copy_run(
+                    io,
+                    plan,
+                    level.bar2 + (slot * 16) as u32,
+                    &dual_entry(big.map(|big| big.address), Some(small.address)),
+                    1,
+                )?;
+                if big.is_none() && before == Slot::Sparse {
+                    Self::copy_run(io, plan, small.bar2, &word64(SPARSE), first * 16)?;
                     Self::copy_run(
                         io,
                         plan,
-                        level.bar2 + (slot * 16) as u32,
-                        &dual_entry(big.map(|big| big.address), Some(small.address)),
-                        1,
+                        small.bar2 + ((first + count) * 0x80) as u32,
+                        &word64(SPARSE),
+                        (GROUPS - first - count) * 16,
                     )?;
-                    if big.is_none() && before == Slot::Sparse {
-                        Self::copy_run(io, plan, small.bar2, &word64(SPARSE), first * 16)?;
-                        Self::copy_run(
-                            io,
-                            plan,
-                            small.bar2 + ((first + count) * 0x80) as u32,
-                            &word64(SPARSE),
-                            (GROUPS - first - count) * 16,
-                        )?;
-                        tables.small_sparse = !set;
-                    }
-                    tables.has_small = true;
-                    tables.small = small;
-                    small
+                    tables.small_sparse = !set;
+                    self.put_tables(number, tables);
                 }
-            };
+            }
             if let Some(big) = big {
                 Self::fill_run(io, plan, big.bar2 + (first * 8) as u32, (count * 8) as u32)?;
                 tables.big_sparse &= !set;

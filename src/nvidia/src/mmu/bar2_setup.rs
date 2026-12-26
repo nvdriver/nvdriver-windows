@@ -697,8 +697,32 @@ fn invalidate<I: Io>(io: &mut I, plan: &Plan) -> Result<(), Error> {
 /// The invalidate of 040843 for the address space whose root directory is at
 /// `root`, with the caller's command word (0x80000005 for the BAR space).
 pub fn invalidate_space<I: Io>(io: &mut I, root: u64, command: u32) -> Result<(), Error> {
+    invalidate_space_with(io, root, command, false)
+}
+
+/// Checked variant of [`invalidate_space`] that rejects PCIe bus-loss (`0xffff_ffff`) and
+/// NVIDIA PRI error (`0xbad0_0000..=0xbadf_ffff`) readbacks from `MMU_CONTROL` as
+/// `Error::Register(INVALID_STATE)` instead of treating them as available FIFO space or
+/// completed invalidation.
+pub fn invalidate_space_checked<I: Io>(io: &mut I, root: u64, command: u32) -> Result<(), Error> {
+    invalidate_space_with(io, root, command, true)
+}
+
+fn invalidate_space_with<I: Io>(
+    io: &mut I,
+    root: u64,
+    command: u32,
+    reject_pri_error: bool,
+) -> Result<(), Error> {
     io.timeout_start(Wait::InvalidateQueue);
-    while io.read32(MMU_CONTROL).map_err(Error::Register)? & 0xff_0000 == 0 {
+    loop {
+        let ctrl = io.read32(MMU_CONTROL).map_err(Error::Register)?;
+        if reject_pri_error && is_pri_error(ctrl) {
+            return Err(Error::Register(INVALID_STATE));
+        }
+        if ctrl & 0xff_0000 != 0 {
+            break;
+        }
         let status = io.timeout_check(Wait::InvalidateQueue);
         if status != NvStatus::OK {
             return Err(Error::Wait(Wait::InvalidateQueue, status));
@@ -710,7 +734,14 @@ pub fn invalidate_space<I: Io>(io: &mut I, root: u64, command: u32) -> Result<()
         .map_err(Error::Register)?;
     io.write32(MMU_INVALIDATE, command)
         .map_err(Error::Register)?;
-    while io.read32(MMU_CONTROL).map_err(Error::Register)? & 0x8000 == 0 {
+    loop {
+        let ctrl = io.read32(MMU_CONTROL).map_err(Error::Register)?;
+        if reject_pri_error && is_pri_error(ctrl) {
+            return Err(Error::Register(INVALID_STATE));
+        }
+        if ctrl & 0x8000 != 0 {
+            break;
+        }
         let status = io.timeout_check(Wait::InvalidateAck);
         if status != NvStatus::OK {
             return Err(Error::Wait(Wait::InvalidateAck, status));
