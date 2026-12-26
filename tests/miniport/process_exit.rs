@@ -224,7 +224,7 @@ fn exit_synchronously_drains_cuda_limit_disable_on_exiting_thread() {
         let p = from_mut(ctx);
         add_adapter(p);
         notify(CUDA_PID, null_mut());
-        assert_eq!(DRAIN_USERS.load(Ordering::SeqCst), 0);
+        assert_eq!(ctx.cuda_limit_drain_users.load(Ordering::SeqCst), 0);
         assert!(!ctx.rm_server.has_pending_cuda_limit_disables());
         assert!(!ctx.rm_server.has_active_cuda_limit());
         assert!(!ctx.cuda_limit_disable_pending.load(Ordering::Acquire));
@@ -240,6 +240,7 @@ fn exit_synchronously_drains_cuda_limit_disable_on_exiting_thread() {
         }
 
         remove_adapter(p);
+        assert_eq!(unsafe { crate::dxgk::stop_cuda_limit_retry_worker(p) }, 0);
         unsafe {
             GspRuntimeSession::destroy(ctx.gsp_session);
             ctx.gsp_session = null_mut();
@@ -293,6 +294,7 @@ fn exit_fallback_retry_worker_finishes_after_immediate_limit_exhausted() {
 
     WddmAdapterContext::with_test_adapter(|ctx| {
         const CUDA_PID: u64 = 0x3_0000_0099;
+        let _ = crate::host::worker::calls();
         ctx.bar0_map = unsafe {
             MappedBar0::map(PciResourceBar {
                 bar_index: 0,
@@ -374,18 +376,63 @@ fn exit_fallback_retry_worker_finishes_after_immediate_limit_exhausted() {
         let p = from_mut(ctx);
         add_adapter(p);
         notify(CUDA_PID, null_mut());
-        assert_eq!(DRAIN_USERS.load(Ordering::SeqCst), 0);
-        assert!(!ctx.cuda_limit_retry_active.load(Ordering::Acquire));
-        assert!(!ctx.cuda_limit_disable_pending.load(Ordering::Acquire));
+        assert_eq!(ctx.cuda_limit_drain_users.load(Ordering::SeqCst), 0);
+
+        // Wait for the real background retry worker thread to finish draining slot 11.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while ctx.cuda_limit_disable_pending.load(Ordering::Acquire) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "fallback CUDA-limit retry worker did not finish draining"
+            );
+            std::thread::yield_now();
+        }
         assert!(!ctx.rm_server.has_pending_cuda_limit_disables());
         assert!(!ctx.rm_server.has_active_cuda_limit());
         assert_eq!(gsp.rpc_seq, 12);
 
+        // Stop joins the executive thread object BEFORE closing its handle (no unload race).
         remove_adapter(p);
+        assert_eq!(unsafe { crate::dxgk::stop_cuda_limit_retry_worker(p) }, 0);
+        assert_eq!(
+            crate::host::worker::calls(),
+            ["create", "wait", "ready", "join", "close"]
+        );
         unsafe {
             GspRuntimeSession::destroy(ctx.gsp_session);
             ctx.gsp_session = null_mut();
             ctx.bar0_map.unmap();
         }
+    });
+}
+
+#[test]
+fn remove_adapter_waits_only_for_its_own_drain_users() {
+    WddmAdapterContext::with_test_adapter(|ctx_a| {
+        let addr_a = from_mut(ctx_a) as usize;
+        WddmAdapterContext::with_test_adapter(move |ctx_b| {
+            let ptr_a = addr_a as *mut WddmAdapterContext;
+            let ptr_b = from_mut(ctx_b);
+            add_adapter(ptr_a);
+            add_adapter(ptr_b);
+
+            // Simulate an in-flight PASSIVE_LEVEL drain pinned on adapter B.
+            unsafe { pin_drain_user(ptr_b) };
+            assert_eq!(
+                unsafe { (*ptr_a).cuda_limit_drain_users.load(Ordering::SeqCst) },
+                0
+            );
+            assert_eq!(ctx_b.cuda_limit_drain_users.load(Ordering::SeqCst), 1);
+
+            // Stopping adapter A must return immediately without waiting on adapter B.
+            remove_adapter(ptr_a);
+            assert!(unsafe { (*ptr_a).cuda_limit_retry_stop.load(Ordering::SeqCst) });
+            assert!(!ctx_b.cuda_limit_retry_stop.load(Ordering::SeqCst));
+            assert_eq!(ctx_b.cuda_limit_drain_users.load(Ordering::SeqCst), 1);
+
+            unsafe { unpin_drain_user(ptr_b) };
+            remove_adapter(ptr_b);
+            assert_eq!(ctx_b.cuda_limit_drain_users.load(Ordering::SeqCst), 0);
+        });
     });
 }

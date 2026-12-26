@@ -15,7 +15,7 @@
 use crate::dxgk::WddmAdapterContext;
 use crate::nt::{Handle, PsGetCurrentProcessId, PsSetCreateProcessNotifyRoutineEx, Pvoid};
 use crate::sync::SpinLock;
-use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
 use nv_win_abi::NtStatus;
 
 /// Adapters beyond this count work as usual, but their clients outlive the process.
@@ -26,17 +26,15 @@ static REGISTERED: AtomicBool = AtomicBool::new(false);
 static ADAPTERS_LOCK: SpinLock = SpinLock::uninit();
 static ADAPTERS: [AtomicPtr<WddmAdapterContext>; MAX_ADAPTERS] =
     [const { AtomicPtr::new(core::ptr::null_mut()) }; MAX_ADAPTERS];
-/// Count of `on_process_notify` threads currently draining queued CUDA Force-P2 disables on a
-/// live adapter at `PASSIVE_LEVEL` after releasing `ADAPTERS_LOCK`. Incremented while holding
-/// `ADAPTERS_LOCK` so `remove_adapter` always observes it and waits before `StopDevice` tears
-/// down `gsp_session` or unmaps BAR0.
-static DRAIN_USERS: AtomicU32 = AtomicU32::new(0);
 
 struct DrainGuard(*mut WddmAdapterContext);
 
 impl Drop for DrainGuard {
     fn drop(&mut self) {
-        DRAIN_USERS.fetch_sub(1, Ordering::SeqCst);
+        // SAFETY: `self.0` was pinned via `cuda_limit_drain_users` under `ADAPTERS_LOCK` so
+        // `remove_adapter(self.0)` / `stop_runtime_for(self.0)` cannot tear down or free `self.0`
+        // until this decrement completes.
+        unsafe { unpin_drain_user(self.0) };
     }
 }
 
@@ -85,25 +83,37 @@ pub fn add_adapter(ctx: *mut WddmAdapterContext) {
     }
 }
 
-/// Pins `DRAIN_USERS` so `remove_adapter` waits before `StopDevice` tears down `gsp_session` or
-/// BAR0. Callers must only invoke this while already holding `ADAPTERS_LOCK`, a [`DrainGuard`],
-/// or `admin::AdapterUse`, and must pair every call with [`unpin_drain_user`].
+/// Pins `(*ctx).cuda_limit_drain_users` so `remove_adapter(ctx)` and `stop_runtime_for(ctx)` wait
+/// before `StopDevice` tears down `ctx`'s `gsp_session` or BAR0 (without blocking other adapters).
+/// Callers must only invoke this while `ctx` is already pinned (e.g., holding `ADAPTERS_LOCK`, a
+/// [`DrainGuard`], or `admin::AdapterUse`), and must pair every call with [`unpin_drain_user`].
 #[inline]
-pub(crate) fn pin_drain_user() {
-    DRAIN_USERS.fetch_add(1, Ordering::SeqCst);
+pub(crate) unsafe fn pin_drain_user(ctx: *mut WddmAdapterContext) {
+    if !ctx.is_null() {
+        unsafe {
+            (*ctx).cuda_limit_drain_users.fetch_add(1, Ordering::SeqCst);
+        }
+    }
 }
 
-/// Releases a pin acquired via [`pin_drain_user`].
+/// Releases a per-adapter pin acquired via [`pin_drain_user`].
 #[inline]
-pub(crate) fn unpin_drain_user() {
-    DRAIN_USERS.fetch_sub(1, Ordering::SeqCst);
+pub(crate) unsafe fn unpin_drain_user(ctx: *mut WddmAdapterContext) {
+    if !ctx.is_null() {
+        unsafe {
+            (*ctx).cuda_limit_drain_users.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
 }
 
-/// Waits at `PASSIVE_LEVEL` until all in-flight `on_process_notify` drains and fallback
-/// CUDA-limit retry threads have released their `DRAIN_USERS` pins.
-pub(crate) fn wait_for_drain_users() {
+/// Waits at `PASSIVE_LEVEL` until all in-flight `on_process_notify` drains and
+/// `schedule_cuda_limit_retry` callers for `ctx` have released their per-adapter pins.
+pub(crate) fn wait_for_drain_users(ctx: *mut WddmAdapterContext) {
+    if ctx.is_null() {
+        return;
+    }
     let interval: i64 = -10_000;
-    while DRAIN_USERS.load(Ordering::SeqCst) != 0 {
+    while unsafe { (*ctx).cuda_limit_drain_users.load(Ordering::SeqCst) } != 0 {
         if crate::sync::SpinLock::current_irql() != crate::nt::PASSIVE_LEVEL {
             core::hint::spin_loop();
             continue;
@@ -112,10 +122,10 @@ pub(crate) fn wait_for_drain_users() {
     }
 }
 
-/// Hides an adapter from the callback and waits for any in-flight `PASSIVE_LEVEL` CUDA-limit
-/// teardown drain or fallback retry thread to finish. On return the callback no longer uses `ctx`.
+/// Hides `ctx` from the callback and waits for any in-flight `PASSIVE_LEVEL` CUDA-limit teardown
+/// drain on `ctx` to finish. On return the callback no longer uses `ctx`.
 pub fn remove_adapter(ctx: *mut WddmAdapterContext) {
-    // Signal any sleeping fallback CUDA-limit retry thread to exit immediately.
+    // Signal any sleeping fallback CUDA-limit retry worker on this adapter to exit immediately.
     if !ctx.is_null() {
         unsafe {
             (*ctx).cuda_limit_retry_stop.store(true, Ordering::SeqCst);
@@ -130,18 +140,18 @@ pub fn remove_adapter(ctx: *mut WddmAdapterContext) {
             }
         }
     }
-    // Wait until any `on_process_notify` thread or fallback retry worker that pinned the adapter
-    // has finished its `0x0080_2004` drain before `StopDevice` stops GSP or unmaps BAR0.
-    wait_for_drain_users();
+    // Wait until any `on_process_notify` thread that pinned THIS adapter has finished its
+    // `0x0080_2004` drain before `StopDevice` stops GSP or unmaps BAR0.
+    wait_for_drain_users(ctx);
 }
 
 /// Frees one client of `pid` on the adapter in `slot`. The locks are dropped between clients so
 /// that a process with many of them does not keep the processor at `DISPATCH_LEVEL`.
 ///
 /// When `pin_for_drain` is `true` and freeing this client queued a pending `0x0080_2004` CUDA
-/// Force-P2 disable, increments `DRAIN_USERS` while still holding `ADAPTERS_LOCK` and returns
-/// a [`DrainGuard`] so the caller can run the GSP-RM RPC at `PASSIVE_LEVEL` after releasing both
-/// spinlocks.
+/// Force-P2 disable, increments `(*ctx).cuda_limit_drain_users` while still holding `ADAPTERS_LOCK`
+/// and returns a [`DrainGuard`] so the caller can run the GSP-RM RPC at `PASSIVE_LEVEL` after
+/// releasing both spinlocks.
 fn release_adapter_client(
     slot: &AtomicPtr<WddmAdapterContext>,
     pid: u64,
@@ -162,7 +172,7 @@ fn release_adapter_client(
                 .cuda_limit_disable_pending
                 .store(true, Ordering::Release);
             if pin_for_drain {
-                DRAIN_USERS.fetch_add(1, Ordering::SeqCst);
+                pin_drain_user(ctx);
                 Some(DrainGuard(ctx))
             } else {
                 None

@@ -555,10 +555,21 @@ pub struct WddmAdapterContext {
     /// Set when a freed or exited caller `0x0080` device queued a `0x0080_2004`
     /// CUDA Force-P2 disable (`#253`).
     pub(crate) cuda_limit_disable_pending: AtomicBool,
-    /// Ensures at most one fallback `PASSIVE_LEVEL` CUDA-limit retry worker runs per adapter.
-    pub(crate) cuda_limit_retry_active: AtomicBool,
-    /// Set on `StopDevice`/`remove_adapter` so any sleeping fallback retry worker exits promptly.
+    /// Count of active `PASSIVE_LEVEL` CUDA-limit drain callers (`on_process_notify` or
+    /// `schedule_cuda_limit_retry`) pinning this adapter so `remove_adapter`/`stop_runtime_for`
+    /// wait only for this adapter and never block another GPU's stop.
+    pub(crate) cuda_limit_drain_users: AtomicU32,
+    /// Set on `StopDevice`/`remove_adapter` so the fallback retry worker exits promptly and no
+    /// new retry worker starts during teardown.
     pub(crate) cuda_limit_retry_stop: AtomicBool,
+    /// Ensures at most one fallback retry worker is started per `StartDevice`..`StopDevice` cycle.
+    cuda_limit_retry_started: AtomicBool,
+    /// Notification event signaled whenever fallback retry work is queued for this adapter.
+    cuda_limit_retry_wake: core::cell::UnsafeCell<KEvent>,
+    /// Lifecycle-managed system thread (`PsCreateSystemThread` + `KeWaitForSingleObject` join +
+    /// `ZwClose`) for prolonged `NV_ERR_BUSY_RETRY` disables so the worker cannot outlive
+    /// `StopDevice` or driver unload.
+    cuda_limit_retry_worker: poller::Worker,
 }
 
 /// NonPagedPool wrapper handed back to `dxgkrnl` as `hDevice` from `DxgkDdiCreateDevice`.
@@ -2184,6 +2195,7 @@ unsafe extern "system" fn dxgk_ddi_add_device(
         (&raw mut c.bar1).write(crate::bar1::Bar1::new());
         c.bar1_mutex.init();
         c.paging_events.init();
+        KeInitializeEvent(c.cuda_limit_retry_wake.get(), 0, 0);
         c.bar0_map = MappedBar0::unmapped();
         c.resources = DeviceResources::empty();
         c.bar1_pa = 0;
@@ -2627,6 +2639,10 @@ unsafe fn finish_start(
         *number_of_children = 1;
         (*ptr).access.bind();
         (*ptr).cuda_limit_retry_stop.store(false, Ordering::Release);
+        (*ptr)
+            .cuda_limit_retry_started
+            .store(false, Ordering::Release);
+        KeInitializeEvent((*ptr).cuda_limit_retry_wake.get(), 0, 0);
     }
     set_active_adapter_ctx(ptr);
     unsafe { klog::flush_to_file() };
@@ -3168,7 +3184,10 @@ unsafe fn stop_runtime_for(ctx_ptr: *mut WddmAdapterContext, kind: StopKind) -> 
     // Requests of the control device that read the context before it was
     // withdrawn finish before BAR0 is unmapped or the context is freed.
     unsafe { crate::admin::drain_adapter_users() };
-    crate::process_exit::wait_for_drain_users();
+    crate::process_exit::wait_for_drain_users(ctx_ptr);
+    // Join any fallback CUDA-limit retry worker via `KeWaitForSingleObject(thread)` before
+    // `ZwClose(handle)` so the thread cannot outlive `StopDevice` or driver unload.
+    let retry_status = unsafe { stop_cuda_limit_retry_worker(ctx_ptr) };
     let status = unsafe { (*ctx_ptr).poller.stop() };
     // Only the completion thread enables the interrupt tree, so the mask
     // comes after its join: a thread that had passed the publication check
@@ -3184,6 +3203,9 @@ unsafe fn stop_runtime_for(ctx_ptr: *mut WddmAdapterContext, kind: StopKind) -> 
     }
     if status != 0 {
         return status;
+    }
+    if retry_status != 0 {
+        return retry_status;
     }
     let ctx = unsafe { &mut *ctx_ptr };
     // Preserve the queried progress until StartDevice resets this adapter.
@@ -5522,23 +5544,45 @@ pub(crate) unsafe fn drain_pending_cuda_limit_disables_with_retry(ptr: *mut Wddm
     unsafe { schedule_cuda_limit_retry(ptr) };
 }
 
+/// Joins and closes the adapter's fallback CUDA-limit retry worker thread via
+/// `KeWaitForSingleObject(thread)` before `ZwClose(handle)` (`PASSIVE_LEVEL`).
+/// Must be called after `cuda_limit_retry_stop` is set and `wait_for_drain_users(ptr)` returns.
+#[inline(never)]
+pub(crate) unsafe fn stop_cuda_limit_retry_worker(ptr: *mut WddmAdapterContext) -> NtStatusRaw {
+    let status = unsafe { (*ptr).cuda_limit_retry_worker.stop() };
+    if status == 0 {
+        unsafe {
+            (*ptr)
+                .cuda_limit_retry_started
+                .store(false, Ordering::Release);
+        }
+    }
+    status
+}
+
 /// Body of the dedicated `PASSIVE_LEVEL` fallback retry worker for queued `0x0080_2004` disables.
-/// Owns one `process_exit::pin_drain_user()` pin and releases both `cuda_limit_retry_active` and
-/// the pin before returning (`#253`).
+/// Managed by `WddmAdapterContext::cuda_limit_retry_worker` (`poller::Worker`), which keeps the
+/// executive thread handle open until `stop_runtime_for` joins the thread (`#253`).
 #[inline(never)]
 unsafe fn cuda_limit_retry_thread_body(ptr: *mut WddmAdapterContext) {
-    const CHUNK_DELAY_100NS: i64 = -50_000; // 5 ms chunk so StopDevice never waits > 5 ms
+    const CHUNK_DELAY_100NS: i64 = -50_000; // 5 ms chunk so StopDevice wakes quickly
     const CHUNKS_PER_ATTEMPT: u32 = 10; // 50 ms cadence
-    #[cfg(test)]
-    let mut test_steps: u32 = 0;
+    let should_stop = || unsafe {
+        (*ptr).cuda_limit_retry_worker.stopping()
+            || (*ptr).cuda_limit_retry_stop.load(Ordering::Acquire)
+    };
 
-    loop {
-        while unsafe { (*ptr).cuda_limit_disable_pending.load(Ordering::Acquire) }
-            && !unsafe { (*ptr).cuda_limit_retry_stop.load(Ordering::Acquire) }
+    while !should_stop() {
+        // Clear the wake event BEFORE reading `cuda_limit_disable_pending` so a concurrent
+        // `schedule_cuda_limit_retry` that sets pending + signals `wake` never loses a wakeup.
+        unsafe { crate::nt::KeClearEvent((*ptr).cuda_limit_retry_wake.get()) };
+        core::sync::atomic::fence(Ordering::SeqCst);
+
+        while unsafe { (*ptr).cuda_limit_disable_pending.load(Ordering::Acquire) } && !should_stop()
         {
             for _ in 0..CHUNKS_PER_ATTEMPT {
                 if !unsafe { (*ptr).cuda_limit_disable_pending.load(Ordering::Acquire) }
-                    || unsafe { (*ptr).cuda_limit_retry_stop.load(Ordering::Acquire) }
+                    || should_stop()
                 {
                     break;
                 }
@@ -5550,7 +5594,7 @@ unsafe fn cuda_limit_retry_thread_body(ptr: *mut WddmAdapterContext) {
                 }
             }
             if !unsafe { (*ptr).cuda_limit_disable_pending.load(Ordering::Acquire) }
-                || unsafe { (*ptr).cuda_limit_retry_stop.load(Ordering::Acquire) }
+                || should_stop()
             {
                 break;
             }
@@ -5558,91 +5602,69 @@ unsafe fn cuda_limit_retry_thread_body(ptr: *mut WddmAdapterContext) {
                 let _gsp = GspLockGuard::acquire(unsafe { &*(&raw const (*ptr).gsp_lock) });
                 unsafe { drain_pending_cuda_limit_disables_locked(ptr) };
             }
-            #[cfg(test)]
-            {
-                test_steps = test_steps.saturating_add(1);
-                if test_steps >= 32 {
-                    break;
-                }
-            }
         }
-        unsafe {
-            (*ptr)
-                .cuda_limit_retry_active
-                .store(false, Ordering::Release);
+
+        if should_stop() {
+            break;
         }
-        // Re-check for a disable queued right before clearing `active` so no wakeup is lost.
-        let needs_recheck = unsafe { (*ptr).cuda_limit_disable_pending.load(Ordering::Acquire) }
-            && !unsafe { (*ptr).cuda_limit_retry_stop.load(Ordering::Acquire) };
-        #[cfg(test)]
-        let needs_recheck = needs_recheck && test_steps < 32;
-        if needs_recheck && !unsafe { (*ptr).cuda_limit_retry_active.swap(true, Ordering::AcqRel) }
-        {
+        if unsafe { (*ptr).cuda_limit_disable_pending.load(Ordering::Acquire) } {
             continue;
         }
-        break;
+        // Park at zero CPU until `Worker::stop` sets `stop` or `schedule_cuda_limit_retry`
+        // sets `cuda_limit_retry_wake`.
+        if unsafe {
+            (*ptr)
+                .cuda_limit_retry_worker
+                .wait_stop_or_wake((*ptr).cuda_limit_retry_wake.get())
+        } {
+            break;
+        }
     }
-    crate::process_exit::unpin_drain_user();
 }
 
-#[cfg(not(test))]
 unsafe extern "system" fn cuda_limit_retry_thread(arg: Pvoid) {
-    unsafe { cuda_limit_retry_thread_body(arg.cast::<WddmAdapterContext>()) };
+    let ptr = arg.cast::<WddmAdapterContext>();
+    // Publish `PsGetCurrentThread()` and signal `ready` so `Worker::start` completes and
+    // `Worker::stop` can always join this thread via `KeWaitForSingleObject`.
+    unsafe { (*ptr).cuda_limit_retry_worker.arrive(true) };
+    unsafe { cuda_limit_retry_thread_body(ptr) };
     unsafe { PsTerminateSystemThread(0) };
 }
 
-/// Schedules at most one `PASSIVE_LEVEL` fallback retry worker for `ptr`, pinned via
-/// `process_exit::pin_drain_user()` so `remove_adapter` waits for it before `StopDevice` tears
-/// down `gsp_session` or BAR0.
+/// Wakes (and lazily starts at most once per `StartDevice`..`StopDevice` lifecycle) the
+/// per-adapter `PASSIVE_LEVEL` fallback retry worker for `ptr`. Pins `(*ptr).cuda_limit_drain_users`
+/// across worker creation so `stop_runtime_for(ptr)` waits for `Worker::start` to finish before
+/// calling `Worker::stop` to join the thread and close its handle.
 #[inline(never)]
 unsafe fn schedule_cuda_limit_retry(ptr: *mut WddmAdapterContext) {
     if unsafe { (*ptr).cuda_limit_retry_stop.load(Ordering::SeqCst) } {
         return;
     }
-    if unsafe { (*ptr).cuda_limit_retry_active.swap(true, Ordering::AcqRel) } {
-        return;
-    }
-    crate::process_exit::pin_drain_user();
+    unsafe { crate::process_exit::pin_drain_user(ptr) };
     if unsafe { (*ptr).cuda_limit_retry_stop.load(Ordering::SeqCst) } {
-        unsafe {
-            (*ptr)
-                .cuda_limit_retry_active
-                .store(false, Ordering::Release);
-        }
-        crate::process_exit::unpin_drain_user();
+        unsafe { crate::process_exit::unpin_drain_user(ptr) };
         return;
     }
-    #[cfg(not(test))]
-    {
-        let mut handle: crate::nt::Handle = core::ptr::null_mut();
-        let st = unsafe {
-            crate::nt::PsCreateSystemThread(
-                &mut handle,
-                0,
-                core::ptr::null_mut(),
-                core::ptr::null_mut(),
-                core::ptr::null_mut(),
-                cuda_limit_retry_thread,
-                ptr.cast(),
-            )
+    core::sync::atomic::fence(Ordering::SeqCst);
+    unsafe { crate::nt::KeSetEvent((*ptr).cuda_limit_retry_wake.get(), 0, 0) };
+    if !unsafe { (*ptr).cuda_limit_retry_started.swap(true, Ordering::AcqRel) } {
+        let status = unsafe {
+            (*ptr)
+                .cuda_limit_retry_worker
+                .start(ptr.cast(), cuda_limit_retry_thread)
         };
-        if NtStatus(st).is_success() {
-            if !handle.is_null() {
-                unsafe { crate::nt::ZwClose(handle) };
-            }
-        } else {
+        // If `PsCreateSystemThread` itself failed (no handle stored), allow a future retry
+        // attempt to start the worker. If a handle was stored, keep `started == true` so
+        // `stop_runtime_for` always calls `Worker::stop()` to join and close it.
+        if status < 0 && !unsafe { (*ptr).cuda_limit_retry_worker.owned() } {
             unsafe {
                 (*ptr)
-                    .cuda_limit_retry_active
+                    .cuda_limit_retry_started
                     .store(false, Ordering::Release);
             }
-            crate::process_exit::unpin_drain_user();
         }
     }
-    #[cfg(test)]
-    unsafe {
-        cuda_limit_retry_thread_body(ptr);
-    }
+    unsafe { crate::process_exit::unpin_drain_user(ptr) };
 }
 
 /// One read-side interval per pass. 140E00760 and 1418B2390

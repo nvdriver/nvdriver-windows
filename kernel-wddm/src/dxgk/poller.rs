@@ -129,4 +129,20 @@ impl Worker {
         self.handle.store(null_mut(), Ordering::Release);
         NtStatus::SUCCESS.raw()
     }
+
+    /// Parks the worker thread at `PASSIVE_LEVEL` until either `self.stop` or `wake` is signaled.
+    /// Returns `true` when `self.stop` is signaled (or `self.stopping()` is set).
+    pub(super) unsafe fn wait_stop_or_wake(&self, wake: *mut KEvent) -> bool {
+        if self.stopping() {
+            return true;
+        }
+        let mut events = [self.stop.get().cast(), wake.cast()];
+        let status = unsafe {
+            KeWaitForMultipleObjects(2, events.as_mut_ptr(), 1, 0, 0, 0, null(), null_mut())
+        };
+        status == 0
+            || status < 0
+            || self.stopping()
+            || unsafe { KeReadStateEvent(self.stop.get()) } != 0
+    }
 }
