@@ -54,8 +54,6 @@ pub const MAX_OBJECTS: usize = 16;
 pub const IMG_SIZE: usize = 64;
 /// `INFOROM_OBD_OBJECT_V1_XX_PACKED_SIZE`.
 pub const OBD_SIZE: usize = 128;
-/// Most chunks one object may have (OBD has two on the P100).
-const MAX_CHUNKS: usize = 8;
 
 /// Version of one object, from its 8-byte object header.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -360,69 +358,9 @@ fn area_bounds_valid(base: u32, size: u32) -> bool {
         && base.checked_add(size).is_some_and(|end| end <= PROM_WINDOW)
 }
 
-/// Picks the newest current chunk per offset for `tag`, keeping only blocks that
-/// `read_block` accepts. `None` on a read error.
-fn pick_chunks<F: FnMut(u64) -> Option<u32>>(
-    prom: &mut Prom<F>,
-    base: u32,
-    size: u32,
-    tag: &[u8; 3],
-    out: &mut [Option<Chunk>; MAX_CHUNKS],
-) -> Option<()> {
-    pick_chunks_in_range(prom, base, size, tag, 0, u16::MAX, out)
-}
-
-/// [`pick_chunks`] for the offsets from `min_offset` up to, not including, `max_offset`. Two blocks at
-/// one offset are compared in every object, and overlapping ones at different offsets are both kept
-/// (stock divergence SD-104).
-fn pick_chunks_in_range<F: FnMut(u64) -> Option<u32>>(
-    prom: &mut Prom<F>,
-    base: u32,
-    size: u32,
-    tag: &[u8; 3],
-    min_offset: u16,
-    max_offset: u16,
-    out: &mut [Option<Chunk>; MAX_CHUNKS],
-) -> Option<()> {
-    let mut block = base + BLOCK;
-    while block < base + size {
-        let h = prom.header(block)?;
-        if h.current()
-            && h.tag[0] == tag[0]
-            && h.tag[1] == tag[1]
-            && h.tag[2] == tag[2]
-            && h.offset >= min_offset
-            && h.offset < max_offset
-            && u32::from(h.len) <= BLOCK - BLOCK_HEADER
-        {
-            let chunk = Chunk {
-                offset: h.offset,
-                len: h.len,
-                seq: h.seq,
-                block,
-                words: h.words,
-            };
-            let slot = out
-                .iter()
-                .position(|c| matches!(c, Some(c) if c.offset == h.offset))
-                .or_else(|| out.iter().position(Option::is_none));
-            if let Some(slot) = slot {
-                let replace = match out[slot] {
-                    Some(old) => newer(h.seq, old.seq),
-                    None => true,
-                };
-                if replace && prom.read_block(block, h.words)? {
-                    out[slot] = Some(chunk);
-                }
-            }
-        }
-        block += BLOCK;
-    }
-    Some(())
-}
-
-/// Joins the chunks of `tag` into `buf`. The object must fill `buf` exactly, with
-/// no gap, and its header must name `tag` with the size `buf.len()`.
+/// Joins the chunks of `tag` into `buf` iteratively by byte offset so objects split into more
+/// than eight short chunks are reassembled completely. The object must fill `buf` with no gap,
+/// and its header must name `tag` with the size `buf.len()`.
 fn assemble<F: FnMut(u64) -> Option<u32>>(
     prom: &mut Prom<F>,
     base: u32,
@@ -430,30 +368,21 @@ fn assemble<F: FnMut(u64) -> Option<u32>>(
     tag: &[u8; 3],
     buf: &mut [u8],
 ) -> Option<bool> {
-    let mut chunks = [None; MAX_CHUNKS];
-    pick_chunks(prom, base, size, tag, &mut chunks)?;
     if buf.len() < 8 || buf.len() > 128 {
         return Some(false);
     }
-    // One bit per object byte: [0] for bytes 0..64, [1] for 64..128.
-    let mut covered = [0u64; 2];
-    for chunk in chunks.iter().flatten() {
+    let mut pos = 0usize;
+    while pos < buf.len() {
+        let Some(chunk) = pick_chunk_covering(prom, base, size, tag, pos as u16)? else {
+            return Some(false);
+        };
         let start = usize::from(chunk.offset);
-        let end = start + usize::from(chunk.len);
-        if end > buf.len() || !prom.read_block(chunk.block, chunk.words)? {
+        let end = start.saturating_add(usize::from(chunk.len));
+        if end <= pos || end > buf.len() || !prom.read_block(chunk.block, chunk.words)? {
             return Some(false);
         }
-        copy(&mut buf[start..end], prom.payload());
-        for at in start..end {
-            covered[at / 64] |= 1u64 << (at % 64);
-        }
-    }
-    let mut at = 0;
-    while at < buf.len() {
-        if covered[at / 64] & (1u64 << (at % 64)) == 0 {
-            return Some(false);
-        }
-        at += 1;
+        copy(&mut buf[pos..end], &prom.payload()[pos - start..]);
+        pos = end;
     }
     let size_ok = usize::from(u16::from_le_bytes([buf[5], buf[6]])) == buf.len();
     Some(size_ok && buf[0] == tag[0] && buf[1] == tag[1] && buf[2] == tag[2])
@@ -1551,5 +1480,37 @@ mod tests {
             )
         );
         assert_eq!(parts[1], [0, 0, 0, 0, 7, 2, 0, 0]);
+    }
+
+    #[test]
+    fn read_into_reassembles_objects_split_into_more_than_eight_short_chunks() {
+        let mut im = Image::new(0x2_0000);
+        let o = obd();
+        // 128-byte OBD split into 16 eight-byte chunks.
+        for off in (0..o.len()).step_by(8) {
+            im.block(0x02, b"OBD", off as u16, 1, &o[off..off + 8]);
+        }
+        let i = img();
+        // 64-byte IMG split into 16 four-byte chunks (except chunk 0 must be >=5 bytes for collect_versions).
+        im.block(0x02, b"IMG", 0, 1, &i[..8]);
+        for off in (8..i.len()).step_by(4) {
+            im.block(0x02, b"IMG", off as u16, 1, &i[off..off + 4]);
+        }
+        let mut een = object(b"EEN", 1, 0, 112);
+        een[12..16].copy_from_slice(&0b111u32.to_le_bytes()); // odd parity -> ECC requested
+                                                              // 112-byte EEN split into 14 eight-byte chunks.
+        for off in (0..een.len()).step_by(8) {
+            im.block(0x02, b"EEN", off as u16, 1, &een[off..off + 8]);
+        }
+
+        let ir = im.read();
+        assert!(ir.found);
+        assert_eq!(ir.obd().map(|b| b.as_slice()), Some(o.as_slice()));
+        assert_eq!(ir.img().map(|b| b.as_slice()), Some(i.as_slice()));
+        assert!(ir.een_valid);
+        assert_eq!(ir.een_on, Some(true));
+        assert_eq!(ir.object_version(b"OBD"), Some((1, 1)));
+        assert_eq!(ir.object_version(b"IMG"), Some((1, 0)));
+        assert_eq!(ir.object_version(b"EEN"), Some((1, 0)));
     }
 }
