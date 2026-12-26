@@ -505,6 +505,9 @@ fn power_cap_uw(mw: u32) -> Option<u64> {
 }
 
 fn clock_mhz(khz: u32) -> Option<u32> {
+    if khz == CLK_ACTUAL_UNAVAILABLE {
+        return None;
+    }
     let mhz = khz / 1000;
     (mhz > 0).then_some(mhz)
 }
@@ -921,6 +924,56 @@ mod tests {
         assert_eq!(mem.load(112), 0);
         // Unchanged timestamp publishes 0 on second pass.
         assert_eq!(refresh_shadow(&mut mem), 0);
+
+        // Decode a widened R620 shadow through sample_from_rusd: valid graphics clock (210 MHz)
+        // is reported, while an unavailable memory clock (0 or u32::MAX -> CLK_ACTUAL_UNAVAILABLE)
+        // must NOT set VALID_MEM_CLK.
+        let mut acc = MemAccess::new(SHARED_DATA_BYTES_620);
+        let mut fresh = RusdFreshness::new();
+        let max_age_ns = 2_000_000_000u64;
+        // First snapshot establishes baseline freshness; second advances the sequence.
+        acc.bytes[..SHARED_DATA_BYTES_620].copy_from_slice(&mem.bytes[..SHARED_DATA_BYTES_620]);
+        let _ = sample_from_rusd(
+            &mut acc,
+            &RusdTelemetryLayout::R620,
+            &mut fresh,
+            1_000,
+            max_age_ns,
+        );
+
+        mem.put_u64(src, 302);
+        mem.put_u32(src + 8, 210); // GRAPHICS valid
+        mem.put_u32(src + 12, 0); // MEMORY unavailable -> actualClkKHz = u32::MAX
+        assert_eq!(refresh_shadow(&mut mem), 1);
+        acc.bytes[..SHARED_DATA_BYTES_620].copy_from_slice(&mem.bytes[..SHARED_DATA_BYTES_620]);
+        let s = sample_from_rusd(
+            &mut acc,
+            &RusdTelemetryLayout::R620,
+            &mut fresh,
+            2_000,
+            max_age_ns,
+        );
+        assert_eq!(s.valid_mask & VALID_GPC_CLK, VALID_GPC_CLK);
+        assert_eq!(s.gpc_mhz, 210);
+        assert_eq!(s.valid_mask & VALID_MEM_CLK, 0);
+        assert_eq!(s.mem_mhz, 0);
+
+        mem.put_u64(src, 304);
+        mem.put_u32(src + 8, u32::MAX); // GRAPHICS unavailable -> actualClkKHz = u32::MAX
+        mem.put_u32(src + 12, 405); // MEMORY valid
+        assert_eq!(refresh_shadow(&mut mem), 1);
+        acc.bytes[..SHARED_DATA_BYTES_620].copy_from_slice(&mem.bytes[..SHARED_DATA_BYTES_620]);
+        let s2 = sample_from_rusd(
+            &mut acc,
+            &RusdTelemetryLayout::R620,
+            &mut fresh,
+            3_000,
+            max_age_ns,
+        );
+        assert_eq!(s2.valid_mask & VALID_GPC_CLK, 0);
+        assert_eq!(s2.gpc_mhz, 0);
+        assert_eq!(s2.valid_mask & VALID_MEM_CLK, VALID_MEM_CLK);
+        assert_eq!(s2.mem_mhz, 405);
     }
 
     #[test]
