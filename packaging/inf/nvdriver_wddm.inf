@@ -101,7 +101,7 @@ ServiceBinary  = %13%\nvdriver_wddm.sys
 [Strings]
 ProviderName      = "nvdriver-windows (Open Source)"
 DiskName          = "nvdriver-windows Installation Media"
-ServiceDesc       = "nvdriver-windows Pure-Rust WDDM 3.3 Miniport Driver"
+ServiceDesc       = "nvdriver-windows Pure-Rust WDDM Miniport Driver"
 AdapterDesc       = "nvdriver-windows Open-Source GPU Adapter"
 ChipDesc          = "NVIDIA Discrete GPU (nvdriver-windows)"
 NV_RTX5090_DESC   = "NVIDIA GeForce RTX 5090 (nvdriver-windows)"

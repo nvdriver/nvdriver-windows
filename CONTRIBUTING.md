@@ -60,3 +60,9 @@ powershell -NoProfile -ExecutionPolicy Bypass -File tools\install_driver.ps1 -Pa
 - **Add unit tests:** Every bug fix or new subsystem behavior should include host unit tests (`cargo test`) that fail without the fix and pass with it.
 - **WDK & Windows compatibility:** Read [docs/WDK_COMPAT.md](docs/WDK_COMPAT.md) before adding OS-version checks or WDDM DDI bindings.
 - **Automated review gate:** All PRs with code changes require a completed CodeRabbit review (or Greptile review if CodeRabbit is rate-limited) on the latest commit with all actionable findings resolved before merge (see [AGENTS.md](AGENTS.md)).
+
+## Commit attribution
+
+Use a human commit author. Human `Co-authored-by:` trailers are welcome, but do not attribute authorship to AI tools or vendors in commits or PR titles and descriptions. Human sign-offs remain separate from co-author trailers. The `attribution-policy` check inspects every PR commit and the PR title and body; maintainers must also review any manually edited merge message.
+
+The workflow reads the policy from the PR base commit (or merge-group base); on its introduction, when the base has no policy yet, it uses the introducing workflow. A normal `pull_request` workflow is itself PR-controlled: this check is not tamper-proof until an administrator requires a trusted workflow from a protected source with suitable rules that contributors cannot bypass. A required check name alone or an existing PR-controlled gate is not sufficient. Re-run checks on existing PRs after deployment. Review manually edited merge messages separately.

@@ -824,7 +824,8 @@ fn handle_mc_arch_info(identity: Option<ProbedIdentity>, params: &mut [u8]) -> N
     wr32(params, 0x04, impl_id);
     wr32(params, 0x08, rev);
     if params.len() >= 16 {
-        wr32(params, 0x0c, 1); // subRevision (live-verified [O] on GB202 A1)
+        // The captured GB202 subrevision is not a default for other chips.
+        wr32(params, 0x0c, u32::from(specs_are_gb202(identity)));
     }
     NvStatus::OK
 }

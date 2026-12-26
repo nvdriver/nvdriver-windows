@@ -5690,7 +5690,7 @@ pub(crate) mod tests {
         assert_eq!(u32::from_le_bytes(feat), SYSTEM_FEATURES_UNLOCKED_MASK);
 
         // 2. GB202 (RTX 5090): Arch, GR (170 SMs, CC 12.0), FB (32 GiB + ReBAR), GPU_INFO (unlimited NVENC + unpriv profiling), GSP=1
-        let mut arch = [0u8; 12];
+        let mut arch = [0u8; 16];
         run_ctrl(
             &mut srv,
             gb202,
@@ -5699,6 +5699,14 @@ pub(crate) mod tests {
         );
         assert_eq!(u32::from_le_bytes(arch[0..4].try_into().unwrap()), 0x1b0);
         assert_eq!(u32::from_le_bytes(arch[4..8].try_into().unwrap()), 0x2);
+        assert_eq!(u32::from_le_bytes(arch[12..16].try_into().unwrap()), 1);
+        run_ctrl(
+            &mut srv,
+            gv100,
+            cmd::NV2080_CTRL_CMD_MC_GET_ARCH_INFO,
+            &mut arch,
+        );
+        assert_eq!(u32::from_le_bytes(arch[12..16].try_into().unwrap()), 0);
 
         let mut gr = [0u8; 4 + 3 * 8];
         gr[0..4].copy_from_slice(&3u32.to_le_bytes());

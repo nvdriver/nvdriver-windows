@@ -1,6 +1,7 @@
-# WDDM 3.3 VidPn Display, MPO3 & VSync DDI Surface (`621.47`)
+# WDDM VidPn Display, MPO3 & VSync DDI Surface (`621.47`)
 
-**Reference Binary:** `C:\Users\Eric\nvdriver-ref\621.47\Display.Driver\nvlddmkm.sys` (R620 WDDM 3.3, `0x11007`)  
+**Reference Binary:** `nvlddmkm.sys` 621.47 (R620, [registration interface `0x11007`](wddm-kmd-umd-boundary.md))
+
 **Evidence Tag:** `[A]` Static disassembly (`0x1461f2e10` trampoline assignments & `0x1461f3f70` alphabetical `PAGE_K`/`_KTEXT` backing table).
 
 ---

@@ -58,7 +58,7 @@ Evidence tag: `[A]` Static REA inspection (`inspect_pe_imports`, `inspect_native
 - `DriverEntry` OS floor (`0x1461f0129`): requires Windows 10 (`dwMajorVersion >= 10`, `dwBuildNumber >= 0x42ad` = 17069), else returns `STATUS_NOT_SUPPORTED` (`0xC00000BB`).
 - `DRIVER_INITIALIZATION_DATA` (`0x1461f055d..0x1461f05a5`):
   - Exact size: **`0x608` (1,544) bytes**.
-  - Version: **`0x11007`** (observed interface value in this binary).
+  - Version: **`0x11007`** (observed interface value in this binary). Microsoft names it `DXGKDDI_INTERFACE_VERSION_WDDM3_2` in the [26100 SDK header](https://github.com/microsoft/win32metadata/blob/1bfb76db1c360653bdcb56512af0fdf987aceab8/generation/WinSDK/RecompiledIdlHeaders/shared/d3dukmdt.h). The [28000 SDK header](https://github.com/microsoft/win32metadata/blob/c16762d41f1bd641ff8c4389ebf16ee50747129f/generation/WinSDK/RecompiledIdlHeaders/shared/d3dukmdt.h) uses `0x11008` for the same macro.
   - Populated by `0x1461f2e10` (trampolines) and `0x1461f3f70` (backing table at `0x1413e11c8`).
   - Verified callback offsets: `+0x08` `DxgkDdiAddDevice` (`0x1419873b0`), `+0x10` `DxgkDdiStartDevice` (`0x14198a420`), `+0x18` `DxgkDdiStopDevice` (`0x14198a820`), `+0x20` `DxgkDdiRemoveDevice` (`0x141989c40`), `+0x28` `DxgkDdiDispatchIoRequest` (`0x1419876e0`), `+0x30` `DxgkDdiInterruptRoutine` (`0x1400bddd0`, non-paged), `+0x38` `DxgkDdiDpcRoutine` (non-paged), `+0x68` `DxgkDdiResetDevice` (non-paged), `+0x70` `DxgkDdiUnload`, `+0x88` `DxgkDdiQueryAdapterInfo` (`0x141890db0`), `+0x100` `DxgkDdiResetFromTimeout`, `+0x108` `DxgkDdiRestartFromTimeout`, `+0x110` `DxgkDdiEscape` (`0x14188d3b0`).
 - `displib!DxgkInitialize` (`0x1400e2b1c`):
@@ -94,7 +94,9 @@ Evidence tag: `[A]` Static REA inspection (`inspect_pe_imports`, `inspect_native
 - Verified `DxgkDdiQueryAdapterInfo` (`nvlddmkm.sys` `0x14195f0e0` + `nvcuda64.dll` `0x180494d81`):
   - `Type = 0` (`KMTQAITYPE_UMDRIVERPRIVATE`): full buffer **`0xCDF8`** (52,728) bytes (compact legacy `0x040D`), header `0x4E564441` / `0x00010004` / `0xCDF8` / `0x4E562A2A` / `1`, returning `+0x1c` adapter/chip ID, `+0x3df8` linked GPU count, and `+0x3e04 + i*4` RM GPU IDs.
   - `Type = 1` (`DXGKQAITYPE_DRIVERCAPS`): WDDM 3.x caps populated via `0x14195e160`.
-  - `Type = 29` (`0x1d`): 4-byte WDDM DDI version negotiation (`0x3300` for WDDM 3.3).
+  - `Type = 29` (`0x1d`): Microsoft defines this as [`DXGKQAITYPE_WDDMDEVICECAPS`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/d3dkmddi/ne-d3dkmddi-_dxgk_queryadapterinfotype), a capabilities query. The recorded `0x3300` at `0x14195f175` does not establish a driver-model version.
+
+The OS-reported driver model is a separate `D3DKMTQueryAdapterInfo` query (`KMTQAITYPE_DRIVERVERSION`). The [SDK enum](https://github.com/microsoft/win32metadata/blob/c16762d41f1bd641ff8c4389ebf16ee50747129f/generation/WinSDK/RecompiledIdlHeaders/shared/d3dkmthk.h) uses decimal `3200` for WDDM 3.2 and `2600` for WDDM 2.6. The paired sweep measured [3200 on stock 621.47](../../docs/capsweep/2026-12-23/stock_621.47.md) and [2600 on nvdriver build 2534](../../docs/capsweep/2026-12-23/nvdriver_2534.md).
 
 ## 5. Next REA Targets
 
