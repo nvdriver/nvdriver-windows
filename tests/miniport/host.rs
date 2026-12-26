@@ -6,6 +6,27 @@ use core::sync::atomic::{AtomicUsize, Ordering};
 // SAFETY: these names match the extern declarations in nt.rs. The test
 // executable does not link ntoskrnl or hal. Each lock points to a valid,
 // aligned, zero-initialized usize accessed atomically while the tests run.
+// Linked, never run: a test builds the whole DDI table, which keeps every
+// callback alive for the linker.
+#[unsafe(no_mangle)]
+unsafe extern "system" fn KeQueryActiveProcessorCountEx(_: u16) -> u32 {
+    unreachable!()
+}
+#[unsafe(no_mangle)]
+unsafe extern "C" fn DbgPrintEx(_: u32, _: u32, _: *const u8) -> crate::nt::NtStatusRaw {
+    unreachable!()
+}
+#[unsafe(no_mangle)]
+unsafe extern "system" fn IoDeleteSymbolicLink(
+    _: *const crate::nt::UnicodeString,
+) -> crate::nt::NtStatusRaw {
+    unreachable!()
+}
+#[unsafe(no_mangle)]
+unsafe extern "system" fn IoDeleteDevice(_: *mut crate::nt::DeviceObject) {
+    unreachable!()
+}
+
 #[unsafe(no_mangle)]
 unsafe extern "system" fn KeAcquireSpinLockRaiseToDpc(lock: *mut KSpinLock) -> Kirql {
     let lock = unsafe { AtomicUsize::from_ptr(lock) };

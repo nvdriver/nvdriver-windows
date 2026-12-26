@@ -161,6 +161,24 @@ fn vsync_v3_checks_mappings_and_preserves_other_sources() {
 }
 
 #[test]
+fn the_table_leaves_control_interrupt3_empty_at_either_version() {
+    use nv_win_abi::wddm::registration_version;
+    for (trial, version) in [(None, 0xb004), (Some(0x2700), 0xc004)] {
+        let mut table = Box::<DriverInitializationData>::new_uninit();
+        let table = unsafe {
+            DriverInitializationData::init_in_place(
+                table.as_mut_ptr(),
+                registration_version(trial),
+            );
+            table.assume_init()
+        };
+        assert_eq!(table.version, version);
+        assert!(table.dxgk_ddi_control_interrupt2.is_some());
+        assert!(table.dxgk_ddi_control_interrupt3.is_none());
+    }
+}
+
+#[test]
 fn non_vsync_does_not_alias_the_vsync_mask() {
     with_adapter(|ctx| {
         let a = DxgkArgControlInterrupt2 {

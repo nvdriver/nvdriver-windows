@@ -4,6 +4,16 @@ Running engineering log for `nvdriver-windows` (latest status at the top). Updat
 
 ---
 
+## 2026-12-26 · 152 · WDDM 2.7 registration behind `Trial\Wddm` (nothing run on hardware)
+
+Branch `feat/wddm-ver-trial`. Default unchanged: interface `0xB004` (WDDM 2.6).
+
+- `HKLM\SYSTEM\CurrentControlSet\Services\nvdriver_wddm\Trial`, DWORD `Wddm` = `0x2700`, read once in `DriverEntry`, registers `0xC004`. Any other value keeps 2.6. klog `TrialWddm` (value, version) and `DxgkInit` (version, status).
+- `DxgkDdiControlInterrupt3` is no longer put in the table: 2.7 is the first version that reads the slot, and leaving it empty keeps the OS on `ControlInterrupt2`.
+- This does not turn on hardware scheduling. Do not combine it with `Trial\HwQueues` bit 1 yet: `DxgkDdiSuspendContext`, `DxgkDdiResumeContext` and the other scheduler callbacks stock fills are missing.
+- First run in a VM only, with a snapshot. The switch takes effect when the driver is loaded again (device disable and enable for a volatile key, reboot otherwise).
+- Recovery if it does not boot: with a volatile key, reboot. With a saved key, boot Safe Mode and delete the value, or from WinRE: `reg load HKLM\off C:\Windows\System32\config\SYSTEM`, `reg delete HKLM\off\ControlSet001\Services\nvdriver_wddm\Trial /v Wddm /f`, `reg unload HKLM\off` (check `HKLM\off\Select` `Current` if the machine uses another control set).
+
 ## 2026-12-25 · Overclock watchdog: fixes after the first hardware run (build number stays 20.0.16.2605, host work only)
 
 Branch `feat/oc-watchdog`, merged with main `068c667`. Hardware run of head `a8313f7`: `docs/OVERCLOCK_DESIGN.md` 4.1.2.
