@@ -287,6 +287,9 @@ fn read_status_element(
         }
         if i == 0 {
             elem_count = rd32(staging, 0x28);
+            if elem_count == 0 {
+                return Ok(StatusRead::Unstaged);
+            }
         }
         i += 1;
     }
@@ -486,8 +489,74 @@ pub fn send_rpc_fragmented_580(
     Ok((start_seq, packets))
 }
 
+/// Advances reassembly of an R580 RPC reply + `CONTINUATION_RECORD` (`0x47`) frames using a
+/// caller-owned [`ContinuationAssembler`], dropping unmatched frames as stock
+/// `_kgspRpcDrainOneEvent` does.
+///
+/// Returns `Ok(Some((status, bytes)))` once complete, or `Ok(None)` if the status queue is
+/// currently empty so the caller can poll again without losing progress.
+#[allow(clippy::too_many_arguments)]
+pub fn recv_rpc_reassembled_step_580(
+    io: &mut impl R580QueueHost,
+    indices: &mut R580RingIndices,
+    queue_id: u32,
+    msgq_ring: &mut [u8],
+    scratch: &mut [u8],
+    asm: &mut ContinuationAssembler,
+    out_payload: &mut [u8],
+) -> Result<Option<(NvStatus, usize)>, NvStatus> {
+    while !asm.is_complete() {
+        let Some(rec) = recv_rpc_580(io, indices, queue_id, msgq_ring, scratch)? else {
+            return Ok(None);
+        };
+        if !asm.matches(&rec.rpc) {
+            continue;
+        }
+        asm.push(&rec.rpc, rec.payload, out_payload)
+            .map_err(|_| INVALID_DATA)?;
+    }
+    Ok(Some((asm.result(), asm.received_bytes())))
+}
+
 /// Receives and reassembles an R580 RPC reply + zero or more `CONTINUATION_RECORD` (`0x47`)
-/// frames into `out_payload`, dropping unmatched frames as stock `_kgspRpcDrainOneEvent` does.
+/// frames into `out_payload`, waiting up to `timeout_us` via `io.delay_us` when records arrive
+/// across multiple polls.
+#[allow(clippy::too_many_arguments)]
+pub fn recv_rpc_reassembled_580_timeout(
+    io: &mut impl R580QueueHost,
+    indices: &mut R580RingIndices,
+    queue_id: u32,
+    msgq_ring: &mut [u8],
+    scratch: &mut [u8],
+    expected_func: u32,
+    start_seq: u32,
+    out_payload: &mut [u8],
+    timeout_us: u32,
+) -> Result<(NvStatus, usize), NvStatus> {
+    let mut asm = ContinuationAssembler::new(expected_func, start_seq, out_payload.len());
+    let mut waited_us = 0u32;
+    loop {
+        if let Some(done) = recv_rpc_reassembled_step_580(
+            io,
+            indices,
+            queue_id,
+            msgq_ring,
+            scratch,
+            &mut asm,
+            out_payload,
+        )? {
+            return Ok(done);
+        }
+        if waited_us >= timeout_us {
+            return Err(TIMEOUT);
+        }
+        io.delay_us(GSP_CMDQ_SPACE_POLL_US);
+        waited_us = waited_us.saturating_add(GSP_CMDQ_SPACE_POLL_US);
+    }
+}
+
+/// Receives and reassembles an R580 RPC reply + zero or more `CONTINUATION_RECORD` (`0x47`)
+/// frames into `out_payload`, waiting up to [`GSP_CMDQ_SPACE_TIMEOUT_US`] across polls.
 #[allow(clippy::too_many_arguments)]
 pub fn recv_rpc_reassembled_580(
     io: &mut impl R580QueueHost,
@@ -499,18 +568,17 @@ pub fn recv_rpc_reassembled_580(
     start_seq: u32,
     out_payload: &mut [u8],
 ) -> Result<(NvStatus, usize), NvStatus> {
-    let mut asm = ContinuationAssembler::new(expected_func, start_seq, out_payload.len());
-    while !asm.is_complete() {
-        let Some(rec) = recv_rpc_580(io, indices, queue_id, msgq_ring, scratch)? else {
-            return Err(TIMEOUT);
-        };
-        if !asm.matches(&rec.rpc) {
-            continue;
-        }
-        asm.push(&rec.rpc, rec.payload, out_payload)
-            .map_err(|_| INVALID_DATA)?;
-    }
-    Ok((asm.result(), asm.received_bytes()))
+    recv_rpc_reassembled_580_timeout(
+        io,
+        indices,
+        queue_id,
+        msgq_ring,
+        scratch,
+        expected_func,
+        start_seq,
+        out_payload,
+        GSP_CMDQ_SPACE_TIMEOUT_US,
+    )
 }
 
 #[cfg(test)]
@@ -885,5 +953,98 @@ mod tests {
         assert_eq!(st, NvStatus::OK);
         assert_eq!(n, 11);
         assert_eq!(&out, b"hello world");
+    }
+
+    #[test]
+    fn recv_rejects_malformed_zero_elem_count_without_advancing_rx_seq() {
+        let ring_pages = 4u32;
+        let mut msgq = vec![0u8; ring_pages as usize * MSG_PAGE_BYTES];
+        let mut scratch = vec![0u8; MSG_ELEM_MAX_BYTES];
+        let mut idx = R580RingIndices::new(ring_pages);
+        let mut host = MockHost::new();
+
+        // Malformed status page with elem_count == 0 at +0x28.
+        let mut bad = vec![0u8; MSG_PAGE_BYTES];
+        bad[0x24..0x28].copy_from_slice(&0u32.to_le_bytes());
+        bad[0x28..0x2c].copy_from_slice(&0u32.to_le_bytes());
+        host.push_raw_msg(&mut msgq, ring_pages, &bad);
+
+        assert_eq!(
+            recv_rpc_580(&mut host, &mut idx, 0, &mut msgq, &mut scratch),
+            Err(INVALID_LOCK_STATE)
+        );
+        assert_eq!(idx.rx_seq, 0);
+        assert_eq!(idx.rx_tail, 0);
+    }
+
+    #[test]
+    fn reassembly_preserves_progress_across_empty_polls_and_times_out_cleanly() {
+        let ring_pages = 8u32;
+        let mut msgq = vec![0u8; ring_pages as usize * MSG_PAGE_BYTES];
+        let mut scratch = vec![0u8; MSG_ELEM_MAX_BYTES];
+        let mut idx = R580RingIndices::new(ring_pages);
+        let mut host = MockHost::new();
+
+        // Poll 1: only primary record is queued -> step returns Ok(None) while keeping progress.
+        let mut p1 = RpcHeader::request(func::GSP_RM_CONTROL, 6, 40, 0);
+        p1.rpc_result = 0;
+        host.push_msg(&mut msgq, ring_pages, 0, &p1, b"hello ");
+
+        let mut asm = ContinuationAssembler::new(func::GSP_RM_CONTROL, 40, 11);
+        let mut out = [0u8; 11];
+        assert_eq!(
+            recv_rpc_reassembled_step_580(
+                &mut host,
+                &mut idx,
+                0,
+                &mut msgq,
+                &mut scratch,
+                &mut asm,
+                &mut out,
+            ),
+            Ok(None)
+        );
+        assert_eq!(asm.received_bytes(), 6);
+        assert_eq!(&out[..6], b"hello ");
+
+        // Poll 2: continuation arrives later -> step finishes with full 11-byte reply.
+        let mut p2 = RpcHeader::request(func::CONTINUATION_RECORD, 5, 41, 0);
+        p2.rpc_result = 0;
+        host.push_msg(&mut msgq, ring_pages, 1, &p2, b"world");
+        assert_eq!(
+            recv_rpc_reassembled_step_580(
+                &mut host,
+                &mut idx,
+                0,
+                &mut msgq,
+                &mut scratch,
+                &mut asm,
+                &mut out,
+            ),
+            Ok(Some((NvStatus::OK, 11)))
+        );
+        assert_eq!(&out, b"hello world");
+
+        // Timeout helper returns TIMEOUT after waiting when continuation never arrives.
+        let mut p3 = RpcHeader::request(func::GSP_RM_CONTROL, 4, 50, 0);
+        p3.rpc_result = 0;
+        host.push_msg(&mut msgq, ring_pages, 2, &p3, b"part");
+        let mut incomplete = [0u8; 8];
+        host.delayed_us = 0;
+        assert_eq!(
+            recv_rpc_reassembled_580_timeout(
+                &mut host,
+                &mut idx,
+                0,
+                &mut msgq,
+                &mut scratch,
+                func::GSP_RM_CONTROL,
+                50,
+                &mut incomplete,
+                30,
+            ),
+            Err(TIMEOUT)
+        );
+        assert_eq!(host.delayed_us, 30);
     }
 }
