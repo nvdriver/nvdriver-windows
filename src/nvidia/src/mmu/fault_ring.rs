@@ -4,14 +4,8 @@
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use nv_win_abi::NvStatus;
 
-/// Runtime RM deployment variant (`nvdriver/nvdriver` `gpu::RuntimeVariant`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[repr(u32)]
-pub enum RuntimeVariant {
-    Vf = 1,
-    PfKernelOnly = 2,
-    PfMonolithic = 3,
-}
+/// Runtime RM deployment variant (`crate::gpu::RuntimeVariant`).
+pub use crate::gpu::RuntimeVariant;
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

@@ -3,8 +3,7 @@ use super::fault_decode::Parsed;
 use nv_win_abi::NvStatus;
 
 /// Adapter identifier carried by GR fault channel/context state.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct GpuId(pub u32);
+pub use crate::gpu::timeout::GpuId;
 /// _nv040797rm, the selected KernelGmmu+0x428 packet-to-fault-info projection.
 /// Replayable-enable bit is not copied; replayable bit7 is copied separately.
 pub fn fault_info(p: &Parsed) -> u32 {
