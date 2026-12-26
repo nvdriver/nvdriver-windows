@@ -35,12 +35,15 @@ pub struct PreGspBootReceipt {
     pub compute_channel_ready: bool,
 }
 
-/// Runs the full Pre-GSP native engine boot pipeline for Maxwell, Pascal, or Volta.
-pub fn boot_pre_gsp_gpu(
+/// Runs the full Pre-GSP native engine boot pipeline for Maxwell, Pascal, or Volta using
+/// caller-supplied microsecond clock and pause callbacks for the 4 s HS ACR halt wait.
+pub fn boot_pre_gsp_gpu_timed(
     mmio: &mut impl MmioAccess,
     family: ArchFamily,
     acr_cfg: &AcrWprConfig,
     pmu_init_frame: &[u8],
+    now_us: impl FnMut() -> u64,
+    pause: impl FnMut(),
 ) -> Result<PreGspBootReceipt, NvStatus> {
     if !family.is_pre_gsp() {
         return Err(NvStatus::NOT_SUPPORTED);
@@ -48,7 +51,7 @@ pub fn boot_pre_gsp_gpu(
 
     let devinit_ran_cold_post = ensure_devinit_posted(mmio)?;
     let mc = reset_and_enable_engines(mmio, PMC_ENABLE_CORE_MASK)?;
-    let acr = bootstrap_acr(mmio, family, acr_cfg)?;
+    let acr = bootstrap_acr(mmio, family, acr_cfg, now_us, pause)?;
     let pmu = boot_and_parse_pmu_init(mmio, pmu_init_frame)?;
     let gr = start_gr_fecs_and_discover_context(mmio)?;
 
@@ -61,6 +64,25 @@ pub fn boot_pre_gsp_gpu(
         gr,
         compute_channel_ready: acr.ls_falcons_authorized && pmu.acknowledged && gr.fecs_ready,
     })
+}
+
+/// Runs the full Pre-GSP native engine boot pipeline for Maxwell, Pascal, or Volta with a
+/// synthetic 1 ms-per-poll clock (for offline callers without a hardware timer).
+pub fn boot_pre_gsp_gpu(
+    mmio: &mut impl MmioAccess,
+    family: ArchFamily,
+    acr_cfg: &AcrWprConfig,
+    pmu_init_frame: &[u8],
+) -> Result<PreGspBootReceipt, NvStatus> {
+    let clock = core::cell::Cell::new(0u64);
+    boot_pre_gsp_gpu_timed(
+        mmio,
+        family,
+        acr_cfg,
+        pmu_init_frame,
+        || clock.get(),
+        || clock.set(clock.get().saturating_add(1_000)),
+    )
 }
 
 #[cfg(test)]
