@@ -4,8 +4,9 @@ Static analysis and headers only. Binary: `nvlddmkm.sys` of 621.47, SHA-256
 `65d6a3f5d8af3955a3e7026fe650343c9c3101b94c14224164a9d27af6e03774`,
 image base `0x140000000`. Headers: WDK and SDK 10.0.28000.
 
-READ: seen in the disassembly, decompilation or a header. DOC: Microsoft
-documentation. INFERRED: a conclusion neither states. Nothing here ran.
+READ: seen in read-only Ghidra disassembly/decompilation or a header, not
+verified through the REA tool. DOC: Microsoft documentation. INFERRED: a
+conclusion neither states. Nothing here ran.
 
 ## What stock registers and answers (READ)
 
@@ -38,7 +39,7 @@ version. "Required" is only stated where a source says it.
 | Version | Table | New DDIs | Other additions | nvdriver | Required |
 |---|---|---|---|---|---|
 | 2.6 `0xB004` | `0x4C8` | (today) | | registered | |
-| 2.7 `0xC004` | `0x4D0` | `ControlInterrupt3` | `IndependentVidPnVSyncControl`, `IoMmuSecureModeRequired`, GPU-P copy engine fields, `Hdr10MetadataSupport` | DDI written, not registered in the trial | all optional (DOC for `ControlInterrupt3`: opting out is allowed, cap must then be 0) |
+| 2.7 `0xC004` | `0x4D0` | `ControlInterrupt3` | `IndependentVidPnVSyncControl`, `IoMmuSecureModeRequired`, GPU-P copy engine fields, `Hdr10MetadataSupport` | DDI written, not registered | `ControlInterrupt3` optional with independent VSync cap 0; remaining contracts not established |
 | 2.8 `0xD001` | `0x4D0` | none | `NoHybridDiscreteDListDllSupport` | cap 0 | optional |
 | 2.9 `0xE003` | `0x4F0` | `SetFlipQueueLogBuffer`, `UpdateFlipQueueLog`, `CancelQueuedFlips`, `SetInterruptTargetPresentId` | query types 34, 35; `MaxHwQueuedFlips`; aperture caps | no DDI; query types handled | INFERRED: flip queue DDIs only with hardware flip queue |
 | 3.0 `0xF003` | `0x510` | `SetAllocationBackingStore`, `CreateCpuEvent`, `DestroyCpuEvent`, `CancelFlips` | `DisplayableSupport`, backing-store and CPU-event caps | no DDI | not established; stock fills all four |
@@ -54,8 +55,12 @@ What `dxgkrnl` does when something is missing was not read: no Windows
 
 ## Hardware queues need more than the version
 
-- INFERRED: the OS uses hardware queues only at 2.7 or higher, the version
-  that introduced hardware scheduling.
+- DOC: [D3DKMT_WDDM_2_7_CAPS](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/d3dkmdt/ns-d3dkmdt-d3dkmt_wddm_2_7_caps)
+  describes hardware-scheduling caps as introduced in 2.7, while the
+  [WDDM overview](https://learn.microsoft.com/en-us/windows-hardware/drivers/display/windows-vista-display-driver-model-design-guide)
+  lists hardware-accelerated GPU scheduling under 2.6. The minimum interface
+  for HAGS is therefore not established from these sources alone. Ordinary
+  hardware-queue DDIs existed earlier still.
 - The queue DDIs, context suspend and resume and the scheduling log arrived in
   headers 2.2 to 2.5, so a 2.6 table already has room for them. nvdriver
   registers the queue DDIs but none of `SuspendContext`, `ResumeContext`,
@@ -69,8 +74,8 @@ What `dxgkrnl` does when something is missing was not read: no Windows
 
 ## Node roles 16h, 17h, 18h (#175)
 
-READ: `0x1419515e0` names them `Compute_0`, `Graphics_1`, `Compute_1`. They are
-engine nodes of their own. None of the version steps above depends on them.
+READ: `0x1419515e0` names them `Compute_0`, `Graphics_1`, `Compute_1`.
+Whether they are required for hardware scheduling is not established.
 
 ## Open
 
