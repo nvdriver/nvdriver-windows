@@ -257,6 +257,26 @@ impl Copy {
         // Whatever was drawn before is in memory when the engine reads it.
         m.put(WAIT_FOR_IDLE, &[0]);
         m.put(INVALIDATE_TEXTURE_DATA_CACHE, &[L1_AND_L2]);
+        self.write_copy_state(&mut m);
+        let step = self.steps();
+        let ([dx, dx_whole], [dy, dy_whole]) = (low_high(step[0]), low_high(step[1]));
+        m.put(SET_DU_DX, &[dx, dx_whole, dy, dy_whole]);
+        let limits = self.to_rect.clip(&self.to.bounds());
+        let mut next = first;
+        while next < parts.len() && m.free() >= PART_WORDS + END_WORDS {
+            let part = parts[next].clip(&limits);
+            next += 1;
+            if part.is_empty() {
+                continue;
+            }
+            self.write_part(part, step, &mut m);
+        }
+        m.put(WAIT_FOR_IDLE, &[0]);
+        (m.used, next)
+    }
+
+    // 1419d89eb..1419d8aca with a fresh 2D cache (1419d8060) and SRCCOPY.
+    fn write_copy_state(&self, m: &mut Methods<'_>) {
         m.put(SET_CORRAL_SIZE, &[0]);
         let (from, to) = (&self.from, &self.to);
         let halves = |n: u64| [(n >> 32) as u32, n as u32];
@@ -297,21 +317,6 @@ impl Copy {
         };
         m.put(SET_SAMPLE_MODE, &[ORIGIN_CORNER | filter]);
         m.put(SET_SAFE_OVERLAP, &[0]);
-        let step = self.steps();
-        let ([dx, dx_whole], [dy, dy_whole]) = (low_high(step[0]), low_high(step[1]));
-        m.put(SET_DU_DX, &[dx, dx_whole, dy, dy_whole]);
-        let limits = self.to_rect.clip(&to.bounds());
-        let mut next = first;
-        while next < parts.len() && m.free() >= PART_WORDS + END_WORDS {
-            let part = parts[next].clip(&limits);
-            next += 1;
-            if part.is_empty() {
-                continue;
-            }
-            self.write_part(part, step, &mut m);
-        }
-        m.put(WAIT_FOR_IDLE, &[0]);
-        (m.used, next)
     }
 
     // Samples of the source for a sample of the target, with 32 bits after the point.
@@ -351,9 +356,46 @@ impl Copy {
         multipass: &mut u32,
         words: &mut [u32],
     ) -> Option<(usize, bool)> {
+        self.queue_packets(parts, multipass, words, false)
+    }
+
+    /// Full 2D packets for the first copy after cache initialization.
+    /// As for `write_queue_rectangles`, the caller must have selected SRCCOPY,
+    /// distinct non-aliasing allocations and no optional state. For tiled images
+    /// the pitch must describe the selected GOB row (1418dae80).
+    pub fn write_queue_blt(
+        &self,
+        parts: &[Rect],
+        multipass: &mut u32,
+        words: &mut [u32],
+    ) -> Option<(usize, bool)> {
+        // 1419d8684 checks for strictly more than 60 dwords before setup.
+        if words.len() <= 60 {
+            return Some((0, false));
+        }
+        if self.from_address == self.to_address
+            || [self.from, self.to]
+                .iter()
+                .any(|p| p.tiled && (p.pitch & 63 != 0 || p.pitch / 64 > u16::MAX as u32))
+        {
+            return None;
+        }
+        self.queue_packets(parts, multipass, words, true)
+    }
+
+    fn queue_packets(
+        &self,
+        parts: &[Rect],
+        multipass: &mut u32,
+        words: &mut [u32],
+        setup: bool,
+    ) -> Option<(usize, bool)> {
         const INDEX: u32 = 0x1_ffff;
+        // Corral, source, destination, operation, sample mode and overlap.
+        const STATE_WORDS: usize = 2 + 14 + 15 + 6 + 4;
+        let header = 6 + if setup { STATE_WORDS } else { 0 };
         let first = (*multipass & INDEX) as usize;
-        if words.len() < 6
+        if words.len() < header
             || parts.len() > INDEX as usize + 1
             || first > parts.len()
             || self.from.samples != [1, 1]
@@ -364,13 +406,18 @@ impl Copy {
             return None;
         }
         // 1419d8c2b: exactly ten free words still require a retry.
-        let count = (parts.len() - first).min((words.len() - 6).saturating_sub(1) / PART_WORDS);
+        let count =
+            (parts.len() - first).min((words.len() - header).saturating_sub(1) / PART_WORDS);
         let next = first + count;
         let batch = &parts[first..next];
         if batch.iter().any(|r| r.is_empty() || !self.to_rect.holds(r)) {
             return None;
         }
         let mut m = Methods { words, used: 0 };
+        if setup {
+            self.write_copy_state(&mut m);
+            debug_assert_eq!(m.used, STATE_WORDS);
+        }
         let step = self.steps();
         m.put(SET_DU_DX, &low_high(step[0]));
         m.put(SET_DV_DY, &low_high(step[1]));
@@ -521,6 +568,119 @@ mod tests {
         let (order, copies) = run(&words[..n]);
         assert!(order.contains(&(0x8c0, 1 << 31)) && order.contains(&(0x8c4, 0)));
         assert_eq!(copies, [[0, 0, 160, 160, (40 << 32) + (1 << 30), HALF]]);
+    }
+
+    #[test]
+    fn fresh_queue_copy_checks_space_before_emitting_the_surface_state() {
+        let c = copy();
+        let parts = [c.to_rect; 2];
+        let mut words = [0xdead_beef; 69];
+        let mut pass = 0x1248_0000;
+        assert_eq!(
+            c.write_queue_blt(&parts, &mut pass, &mut words[..60]),
+            Some((0, false))
+        );
+        assert_eq!(pass, 0x1248_0000);
+        assert_eq!(words, [0xdead_beef; 69]);
+        for room in [61, 67, 68] {
+            words.fill(0xdead_beef);
+            pass = 0x1248_0000;
+            let complete = room == 68;
+            let n = if complete { 67 } else { 57 };
+            assert_eq!(
+                c.write_queue_blt(&parts, &mut pass, &mut words[..room]),
+                Some((n, complete))
+            );
+            assert_eq!(pass, 0x1248_0000 | u32::from(!complete));
+            assert_eq!(
+                words[..41],
+                [
+                    0x2001_6221,
+                    0,
+                    0x2001_608c,
+                    0xcf,
+                    0x2001_608f,
+                    1,
+                    0x2001_608d,
+                    0,
+                    0x2001_608e,
+                    0x20,
+                    0x2002_6092,
+                    160,
+                    160,
+                    0x2002_6094,
+                    1,
+                    0x2345_6000,
+                    0x2001_6080,
+                    0xe6,
+                    0x2002_6083,
+                    1,
+                    0,
+                    0x2001_6081,
+                    1,
+                    0x2001_6085,
+                    640,
+                    0x2002_6086,
+                    160,
+                    160,
+                    0x2002_6088,
+                    2,
+                    0x80,
+                    0x2001_60a4,
+                    0,
+                    0x2001_60a7,
+                    0,
+                    0x2001_60ab,
+                    3,
+                    0x2001_6223,
+                    1,
+                    0x2001_6222,
+                    0,
+                ]
+            );
+            assert_eq!(words[41..47], [0x2002_6230, 0, 1, 0x2002_6232, 0, 1]);
+            assert!(words[n..].iter().all(|&word| word == 0xdead_beef));
+        }
+    }
+
+    #[test]
+    fn rejected_queue_copy_leaves_no_surface_packets() {
+        let c = copy();
+        let mut words = [0xdead_beef; 68];
+        let mut pass = 0;
+        for bad in [
+            Copy {
+                to_address: c.from_address,
+                ..c
+            },
+            Copy {
+                from: Picture::new(&Shape {
+                    pitch: 644,
+                    ..SHAPE
+                })
+                .unwrap(),
+                ..c
+            },
+            Copy {
+                from: Picture::new(&Shape {
+                    pitch: 1 << 22,
+                    ..SHAPE
+                })
+                .unwrap(),
+                ..c
+            },
+        ] {
+            assert_eq!(
+                bad.write_queue_blt(&[c.to_rect], &mut pass, &mut words),
+                None
+            );
+        }
+        assert_eq!(
+            c.write_queue_blt(&[c.to_rect, Rect::default()], &mut pass, &mut words),
+            None
+        );
+        assert_eq!(pass, 0);
+        assert_eq!(words, [0xdead_beef; 68]);
     }
 
     #[test]
