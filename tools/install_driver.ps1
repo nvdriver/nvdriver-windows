@@ -20,6 +20,11 @@ param(
     [switch]$BuildFromSource,
     [switch]$EnableTestSigning,
     [switch]$SkipTestSigningCheck,
+    # Accept that no GPU listed in the INF is present (for example an eGPU enclosure that is
+    # switched off): the package is staged, Windows binds it when the GPU is connected, and the
+    # script ends with a warning instead of an error. A GPU that is present but does not bind or
+    # start is still an error.
+    [switch]$AllowAbsentGpu,
     [string]$PackageDir = ""
 )
 
@@ -226,7 +231,24 @@ $probeBoundDevices = {
     return $found
 }
 
-$installState = Wait-NvDriverBindState -Probe $probeBoundDevices -PnpExit $pnpExit -MaxAttempts 5 -DelaySeconds 1
+# -AllowAbsentGpu: when no device the INF binds is present at all, there is nothing to wait for.
+$absentGpu = $false
+if ($AllowAbsentGpu) {
+    $presentIds = if (Get-Command Get-PnpDevice -ErrorAction SilentlyContinue) {
+        @(Get-PnpDevice -PresentOnly -ErrorAction SilentlyContinue | ForEach-Object InstanceId)
+    } else {
+        @(Get-CimInstance -ClassName Win32_PnPEntity -Filter "Present=TRUE" -ErrorAction SilentlyContinue | ForEach-Object PNPDeviceID)
+    }
+    $infIds = Get-NvInfDeviceIds -InfText (Get-Content -Raw -LiteralPath $InfPath)
+    $absentGpu = (@(Find-NvPresentInfDevices -PresentInstanceIds $presentIds -InfDeviceIds $infIds)).Count -eq 0
+}
+
+if ($absentGpu) {
+    $installState = [pscustomobject]@{ Outcome = 'Absent'; BoundDevices = @(); StartedDevices = @(); RebootDevices = @(); FailedDevices = @() }
+    Write-Warning "No GPU listed in nvdriver_wddm.inf is present (-AllowAbsentGpu). The package is staged in the DriverStore; Windows binds it when the GPU is connected. If it does not start then, run this script again with the GPU connected."
+} else {
+    $installState = Wait-NvDriverBindState -Probe $probeBoundDevices -PnpExit $pnpExit -MaxAttempts 5 -DelaySeconds 1
+}
 if ($installState.Outcome -eq 'NoBoundDevice' -or $installState.Outcome -eq 'Failed') {
     Write-Host ""
     Write-Host "==> Diagnostics: Win32_VideoController" -ForegroundColor Yellow
@@ -281,7 +303,9 @@ if ($nvSmi -and $installState.Outcome -eq 'Started') {
     Write-Host "==> Verification: nvidia-smi" -ForegroundColor Green
     & $nvSmi.Source
 }
-if ($installState.Outcome -eq 'Started') {
+if ($installState.Outcome -eq 'Absent') {
+    Write-Host "Installation staged; no listed GPU is present (pnputil exit $pnpExit). Windows binds nvdriver_wddm when the GPU is connected. To roll back cleanly at any time, run: .\install_driver.ps1 -Uninstall" -ForegroundColor Yellow
+} elseif ($installState.Outcome -eq 'Started') {
     Write-Host "Installation complete ($($installState.StartedDevices.Count) GPU(s) started). To roll back cleanly at any time, run: .\install_driver.ps1 -Uninstall" -ForegroundColor Green
 } else {
     Write-Host "Installation staged and bound ($($installState.BoundDevices.Count) GPU(s) pending reboot; pnputil exit $pnpExit). Reboot Windows to start nvdriver_wddm. To roll back cleanly at any time, run: .\install_driver.ps1 -Uninstall" -ForegroundColor Yellow

@@ -113,4 +113,31 @@ Assert-Eq $r.Outcome 'Failed' 'wait-persistent-code43'
 Assert-Eq $script:calls 4 'wait-persistent-calls'
 Assert-Eq $script:sleeps 3 'wait-persistent-sleeps'
 
-Write-Host 'PASS install_driver bind/start decision and retry tests (10 cases)'
+# 11. Get-NvInfDeviceIds: NVIDIA device ids of the INF, upper case, once each.
+$inf = @"
+[NVIDIA.NTamd64.10.0...22000]
+%NVIDIA_DEV.2B85% = nvdriver_wddm, PCI\VEN_10DE&DEV_2B85
+%NVIDIA_DEV.2b87% = nvdriver_wddm, PCI\VEN_10DE&DEV_2b87&SUBSYS_00001458
+%NVIDIA_DEV.2B85.ALT% = nvdriver_wddm, PCI\VEN_10DE&DEV_2B85&REV_A1
+"@
+$ids = @(Get-NvInfDeviceIds -InfText $inf)
+Assert-Eq $ids.Count 2 'inf-ids-count'
+Assert-Eq ($ids -contains 'VEN_10DE&DEV_2B85') $true 'inf-ids-2b85'
+Assert-Eq ($ids -contains 'VEN_10DE&DEV_2B87') $true 'inf-ids-2b87-upper'
+Assert-Eq (@(Get-NvInfDeviceIds -InfText '')).Count 0 'inf-ids-empty'
+
+# 12. Find-NvPresentInfDevices: an eGPU enclosure that is switched off leaves no listed GPU
+# present (other NVIDIA functions and other GPUs do not count); a present listed GPU does.
+$off = @('PCI\VEN_1002&DEV_13C0&SUBSYS_00000000\0', 'PCI\VEN_1002&DEV_7550\4&1', 'USB\VID_046D&PID_C52B\5')
+Assert-Eq (@(Find-NvPresentInfDevices -PresentInstanceIds $off -InfDeviceIds $ids)).Count 0 'absent-enclosure-off'
+$audio = @('PCI\VEN_10DE&DEV_22E8&SUBSYS_41B61458\6&1')
+Assert-Eq (@(Find-NvPresentInfDevices -PresentInstanceIds ($off + $audio) -InfDeviceIds $ids)).Count 0 'absent-other-nvidia-function'
+$on = $off + @('PCI\VEN_10DE&DEV_2B85&SUBSYS_41B61458&REV_A1\6&2')
+$hit = @(Find-NvPresentInfDevices -PresentInstanceIds $on -InfDeviceIds $ids)
+Assert-Eq $hit.Count 1 'present-enclosure-on'
+Assert-Eq $hit[0] 'PCI\VEN_10DE&DEV_2B85&SUBSYS_41B61458&REV_A1\6&2' 'present-instance-id'
+Assert-Eq (@(Find-NvPresentInfDevices -PresentInstanceIds $null -InfDeviceIds $ids)).Count 0 'present-null'
+Assert-Eq (@(Find-NvPresentInfDevices -PresentInstanceIds $on -InfDeviceIds @())).Count 0 'present-no-inf-ids'
+
+Write-Host 'PASS install_driver bind/start decision, retry and absent-GPU tests (12 cases)'
+

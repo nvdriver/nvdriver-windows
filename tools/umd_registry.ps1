@@ -194,6 +194,36 @@ function Test-NvDriverInstallState {
     }
 }
 
+# NVIDIA device ids (`VEN_10DE&DEV_xxxx`, upper case, once each) that an INF binds.
+function Get-NvInfDeviceIds {
+    [CmdletBinding()]
+    param([AllowEmptyString()][string]$InfText = '')
+
+    $ids = foreach ($m in [regex]::Matches($InfText, '(?i)PCI\\VEN_10DE&DEV_([0-9A-F]{4})')) {
+        'VEN_10DE&DEV_' + $m.Groups[1].Value.ToUpperInvariant()
+    }
+    return @($ids | Select-Object -Unique)
+}
+
+# The present device instance ids that belong to a device id the INF binds. Used by
+# install_driver.ps1 -AllowAbsentGpu to tell "no such GPU is connected" (an eGPU enclosure
+# that is switched off) from "a GPU is connected but did not bind or start".
+function Find-NvPresentInfDevices {
+    [CmdletBinding()]
+    param(
+        [AllowEmptyCollection()][AllowNull()][string[]]$PresentInstanceIds = @(),
+        [AllowEmptyCollection()][AllowNull()][string[]]$InfDeviceIds = @()
+    )
+
+    $wanted = @($InfDeviceIds | Where-Object { $_ } | ForEach-Object { $_.ToUpperInvariant() })
+    if ($wanted.Count -eq 0) { return @() }
+    $found = foreach ($id in @($PresentInstanceIds | Where-Object { $_ })) {
+        $m = [regex]::Match($id, '(?i)^PCI\\(VEN_10DE&DEV_[0-9A-F]{4})')
+        if ($m.Success -and $wanted -contains $m.Groups[1].Value.ToUpperInvariant()) { $id }
+    }
+    return @($found)
+}
+
 # Polls $Probe up to $MaxAttempts times when pnputil has just returned so transient PnP start
 # states settle before failing install_driver.ps1 / switch_driver.ps1 / bootguard.ps1.
 # Returns immediately on the first attempt when Outcome is Started or RebootRequired.
