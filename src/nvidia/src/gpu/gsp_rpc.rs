@@ -469,6 +469,37 @@ pub struct SessionHealth {
     /// (measured 1.2 to 1.7 s after the send on GB202, with every later
     /// request answered), so its silence says nothing about GSP-RM.
     silence_expected: bool,
+    /// What made it fatal.
+    cause: FatalCause,
+    /// Functions of the waits that expired, newest first; as many as
+    /// `unanswered` are of the current run.
+    expired: [u32; UNANSWERED_LIMIT as usize],
+}
+
+/// Why requests are refused (`SessionHealth::cause`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum FatalCause {
+    /// Not fatal.
+    #[default]
+    None,
+    /// The firmware's own event said so (its function number).
+    Event(u32),
+    /// `UNANSWERED_LIMIT` requests in a row went unanswered: their
+    /// function numbers, newest first.
+    Unanswered([u32; UNANSWERED_LIMIT as usize]),
+}
+
+impl FatalCause {
+    /// Four words for a report: kind (0 none, 1 event, 2 unanswered) and
+    /// the function numbers, newest first.
+    #[must_use]
+    pub const fn words(self) -> [u32; 4] {
+        match self {
+            Self::None => [0; 4],
+            Self::Event(function) => [1, function, 0, 0],
+            Self::Unanswered(f) => [2, f[0], f[1], f[2]],
+        }
+    }
 }
 
 impl SessionHealth {
@@ -477,7 +508,14 @@ impl SessionHealth {
             unanswered: 0,
             fatal: false,
             silence_expected: false,
+            cause: FatalCause::None,
+            expired: [0; UNANSWERED_LIMIT as usize],
         }
+    }
+
+    /// What made the state fatal; the first cause stays.
+    pub const fn cause(&self) -> FatalCause {
+        self.cause
     }
 
     /// Set around a request to a channel known hung, cleared after it. A
@@ -499,6 +537,14 @@ impl SessionHealth {
     }
 
     pub fn set_fatal(&mut self) {
+        self.set_fatal_by(0);
+    }
+
+    /// The firmware event `function` declared the state fatal.
+    pub fn set_fatal_by(&mut self, function: u32) {
+        if !self.fatal {
+            self.cause = FatalCause::Event(function);
+        }
         self.fatal = true;
     }
 
@@ -509,12 +555,20 @@ impl SessionHealth {
 
     /// A wait ran to its deadline. True when this one made the state fatal.
     pub fn timed_out(&mut self) -> bool {
+        self.timed_out_at(0)
+    }
+
+    /// As `timed_out`, for a wait on a reply to `function`.
+    pub fn timed_out_at(&mut self, function: u32) -> bool {
         if self.silence_expected {
             return false;
         }
         self.unanswered = self.unanswered.saturating_add(1);
+        self.expired.rotate_right(1);
+        self.expired[0] = function;
         if self.unanswered >= UNANSWERED_LIMIT && !self.fatal {
             self.fatal = true;
+            self.cause = FatalCause::Unanswered(self.expired);
             return true;
         }
         false
@@ -1986,6 +2040,32 @@ mod tests {
         // A fatal state is not undone by expecting silence.
         h.expect_silence(true);
         assert!(h.gate().is_err());
+    }
+
+    #[test]
+    fn the_fatal_cause_names_the_event_or_the_three_functions() {
+        let mut h = SessionHealth::new();
+        assert_eq!(h.cause().words(), [0; 4]);
+        assert!(!h.timed_out_at(0x67));
+        h.answered();
+        assert!(!h.timed_out_at(0x4c));
+        assert!(!h.timed_out_at(0x68));
+        // Not counted, so not part of the run.
+        h.expect_silence(true);
+        assert!(!h.timed_out_at(0x99));
+        h.expect_silence(false);
+        assert!(h.timed_out_at(0x4b));
+        assert_eq!(h.cause(), FatalCause::Unanswered([0x4b, 0x68, 0x4c]));
+        assert_eq!(h.cause().words(), [2, 0x4b, 0x68, 0x4c]);
+        // The first cause stays.
+        h.set_fatal_by(0x1002);
+        assert!(!h.timed_out_at(0x11));
+        assert_eq!(h.cause().words(), [2, 0x4b, 0x68, 0x4c]);
+
+        let mut h = SessionHealth::new();
+        h.set_fatal_by(0x1002);
+        assert_eq!(h.cause(), FatalCause::Event(0x1002));
+        assert_eq!(h.cause().words(), [1, 0x1002, 0, 0]);
     }
 
     #[test]

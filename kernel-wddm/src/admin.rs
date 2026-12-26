@@ -77,6 +77,13 @@ pub const IOCTL_NV_ADMIN_CHANNELS: u32 = 0x08DE_00E8;
 /// are the kernel log's, `klog.rs`.)
 pub const IOCTL_NV_ADMIN_OC_STATE: u32 = 0x08DE_00F8;
 
+/// Read-only counters of the graphics stall vector (issue #277) and the cause of a fatal
+/// GSP-RM: no input, the reply is `dxgk::gr_exc::STATE_WORDS` 32-bit words (named at
+/// `gr_exc::State::report`). They do not pass through the kernel log, so they survive its
+/// wrap. It changes nothing and takes no lock, so it answers while GSP-RM is fatal and
+/// any caller that can open the control device may read it. `tools/gr_state.py` prints it.
+pub const IOCTL_NV_ADMIN_GR_STATE: u32 = 0x08DE_00FC;
+
 /// Experiment switch and diagnostic counters. Request: empty, or
 /// `{ u32 mask }` or `{ u32 mask, u32 interrupt_mode }` to replace the
 /// experiment mask (and the completion mode), which is refused unless
@@ -288,6 +295,7 @@ mod trial_tests {
             ("READ_KLOG", IOCTL_NV_ADMIN_READ_KLOG),
             ("CLEAR_KLOG", IOCTL_NV_ADMIN_CLEAR_KLOG),
             ("OC_STATE", IOCTL_NV_ADMIN_OC_STATE),
+            ("GR_STATE", IOCTL_NV_ADMIN_GR_STATE),
         ];
         for (i, (name, number)) in numbers.iter().enumerate() {
             // METHOD_BUFFERED, as the dispatch routine requires.
@@ -297,6 +305,7 @@ mod trial_tests {
             }
         }
         assert_eq!(IOCTL_NV_ADMIN_OC_STATE, 0x08DE_00F8);
+        assert_eq!(IOCTL_NV_ADMIN_GR_STATE, 0x08DE_00FC);
     }
 }
 
@@ -325,6 +334,28 @@ fn handle_oc_state(out: &mut [u8]) -> Result<usize, NtStatus> {
     // report is atomics only.
     let ctx = unsafe { &*adapter.0 };
     ctx.oc.report(out).ok_or(NtStatus::BUFFER_TOO_SMALL)
+}
+
+fn handle_gr_state(out: &mut [u8]) -> Result<usize, NtStatus> {
+    let Some(adapter) = AdapterUse::enter() else {
+        return Err(NtStatus::NO_SUCH_DEVICE);
+    };
+    // SAFETY: StopDevice waits for the counted use before it destroys the session and
+    // frees the context. The session pointer is written once per device start; its words
+    // and the report are atomics, read without the GSP lock so that a request stuck
+    // under it does not hide them.
+    let ctx = adapter.0;
+    let session = unsafe { core::ptr::addr_of!((*ctx).gsp_session).read_volatile() };
+    let fatal = if session.is_null() {
+        [0; 6]
+    } else {
+        // Only the atomic words are referenced: the session itself may be
+        // borrowed exclusively by a request in progress.
+        unsafe { crate::gsp_session::GspRuntimeSession::read_fatal_words(session) }
+    };
+    unsafe { &(*ctx).gsp_lock.gr_exc }
+        .report(out, fatal)
+        .ok_or(NtStatus::BUFFER_TOO_SMALL)
 }
 
 fn handle_force_hang(buf: &[u8], in_len: usize) -> Result<usize, NtStatus> {
@@ -1322,7 +1353,8 @@ unsafe fn handle_admin_device_control(irp: *mut Irp) -> NtStatusRaw {
         || ioctl == IOCTL_NV_ADMIN_TRIAL
         || ioctl == IOCTL_NV_ADMIN_FORCE_HANG
         || ioctl == IOCTL_NV_ADMIN_FORCE_NO_ROOT
-        || ioctl == IOCTL_NV_ADMIN_OC_STATE;
+        || ioctl == IOCTL_NV_ADMIN_OC_STATE
+        || ioctl == IOCTL_NV_ADMIN_GR_STATE;
     if (ioctl & 0x3) != 0 || !supported_ioctl {
         klog::record(b"AdmUn", u64::from(ioctl), in_len as u64, out_len as u64, 0);
         return unsafe { complete_irp(irp, NtStatus::INVALID_DEVICE_REQUEST, 0) };
@@ -1357,6 +1389,16 @@ unsafe fn handle_admin_device_control(irp: *mut Irp) -> NtStatusRaw {
         }
         let out = unsafe { core::slice::from_raw_parts_mut(sys_buf.cast::<u8>(), out_len) };
         return match handle_oc_state(out) {
+            Ok(written) => unsafe { complete_irp(irp, NtStatus::SUCCESS, written) },
+            Err(status) => unsafe { complete_irp(irp, status, 0) },
+        };
+    }
+    if ioctl == IOCTL_NV_ADMIN_GR_STATE {
+        if sys_buf.is_null() || out_len == 0 {
+            return unsafe { complete_irp(irp, NtStatus::INVALID_PARAMETER, 0) };
+        }
+        let out = unsafe { core::slice::from_raw_parts_mut(sys_buf.cast::<u8>(), out_len) };
+        return match handle_gr_state(out) {
             Ok(written) => unsafe { complete_irp(irp, NtStatus::SUCCESS, written) },
             Err(status) => unsafe { complete_irp(irp, status, 0) },
         };

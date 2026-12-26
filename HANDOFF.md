@@ -4,6 +4,34 @@ Running engineering log for `nvdriver-windows` (latest status at the top). Updat
 
 ---
 
+## 2026-12-26 · Graphics exception: stock's service in four traces, unit scan behind `Trial\GrException` bit 1 (issue #277, trial build 20.0.16.2639, host work only)
+
+Branch `fix/gr-exception-service`. Follows the two entries below.
+
+- MEASURED on the card (build 20.0.16.2637, value 1): session healthy (methods 59, other methods 5, fatal no, d3d12 16/16, cuda 6/6); one `nowait` round: `GrExc` 453 ms before `GspMmuQ`, vector held, `HwHung`, `GrExcOn` +4287 ms, `RstEngine` +4467 ms.
+- Four stock exception services aligned (`perf/traces/2026-12-26-stock-nowait-gr-exception/README.md`, "The exception service in four traces"): the same sequence in all four and the same value in every engine write. It handles all 170 SMs (enable bit out, stop request, poll that runs into a half-second limit), clears `400100h`, captures state (85 times stop context switching, 512 reads, start), and sets the engine up again as after a reset.
+- Not implemented, and why: four things the traces do not explain (every fifth SM's control word written back; what ends the poll; `8F7560h`/`8F7564h`; whether a reset precedes the set-up). A part of the sequence leaves SMs stopped and the TPC enables changed, so no write of it is made.
+- Change: value 3 (bits 0 and 1) makes the completion thread walk the units at an exception as stock does, reads only (`gr_exception::scan`), klog `GrExcU`, and the report (now 50 words, version 2) carries scans, duration, GPCs/TPCs/SMs, the first SM in error and its words, and the first 8 other methods with their data. Value 1 is unchanged. The hang detector and the quarantine path are untouched.
+- [V] offline only. On the card with value 3: one `nowait` round, then `gr_state.py`: expect `scans=1`, `scan_gpcs_tpcs=000b0055`, `scan_sms_err=00aa00aa`, `scan_error=08xx0017` (stock's values); other values say this driver's fault state differs from stock's before any service is attempted.
+
+## 2026-12-26 · Graphics stall vector: stock's method service, and counters that outlive the log (issue #277, trial build 20.0.16.2637, host work only)
+
+Branch `fix/gr-exception-service`, merged with main `dab2982`. Follows the entry below.
+
+- MEASURED (RTX 5090, build 20.0.16.2635 = `3738ce6` + #343 + #416, `Trial\GrException` = 1): the route took (`400154h` = `800000C0h`, `B81218h` = 1, `B81608h` = 8), and within about 3 minutes of desktop use GSP-RM was fatal: `SetRootPT`, `HwVaAl` b = `62h`, `RootFail`, D3D12 device creation `887A0005h` in every process; no bugcheck. Without the value, same build: none of it, d3d12 16/16, cuda 6/6. The klog ring had wrapped over the cause.
+- INFERRED: the engine stops at methods it leaves to the driver (`400100h` = `10h`; three in the stock round, each `400704h` = `10B0h`, `400708h` = 1). With the route on the host and the vector masked after the first, nothing answered them.
+- Change: `400100h` = `10h` alone gets stock's service in the interrupt routine, the 36 traced accesses in order (`nv_win_core::gpu::gr_exception::service_method`; table in `perf/traces/2026-12-26-stock-nowait-gr-exception/README.md`), and the vector stays enabled. Another method or other data: the same without `423D0Ch` <- `00040000h` (INFERRED choice: acknowledged without effect rather than left standing), counted apart, klog `GrMthd`. Exceptions and any other value: held off and reported as before. More than 64 interrupts in 100 ms: held off, the thread answers one per 100 ms.
+- Evidence without the log: `IOCTL_NV_ADMIN_GR_STATE` (`0x08DE00FC`, read-only, no lock, answers while GSP-RM is fatal), 26 words, `python tools\gr_state.py [count [interval_s]]`: start and route, interrupts, methods, other methods, exceptions, unknown values, holds, re-enables, bursts, last `400100h` / `400108h`, last method and data, and why GSP-RM is fatal (`fatal` 1 = its own event with the function, 2 = three requests unanswered with the three functions newest first, the sequence number, expired waits). `GspFatal` kind 2 now carries the two earlier functions in d.
+- [V] offline only: core and miniport tests. Not run on the card. First run: `GrException` = 1, `gr_state.py 600 1` to a file from logon; expect `start=routed route_after=800000c0`, `methods` rising by a few, `holds=0`, `fatal=no` over 10 minutes of desktop use, then d3d12 16/16 and cuda 6/6. If `methods_other` or `unknown` is not 0, `last_method` / `last_data` / `last_unknown` say what to look up in stock next.
+
+## 2026-12-26 · Graphics exception on the host: route and report, behind `Trial\GrException` (issue #277, trial build 20.0.16.2633, host work only)
+
+Branch `fix/gr-exception-service` on main `66fe970`. Facts: `perf/traces/2026-12-26-stock-nowait-gr-exception/README.md`.
+
+- MEASURED (RTX 5090, VFIO guest): stock has `400154h` = `800000C0h` and takes leaf 6 bit 0 of the CPU tree when pending compute work faults in `ctxorder.py nowait`; it handles the exception in the host (one service of 96,982 register accesses, 1.27 s) and the test passes without an engine timeout. This driver has `400154h` = `400000C0h`, no leaf enable, no host interrupt during the fault; the channel stops and Dxgkrnl's timeout recovers it.
+- Change, only with `Trial\GrException` bit 0 (absent: no register write changes): the completion thread moves the route to the host and enables that one vector (`GrExcRt` a = 1 routed, 2 write refused, 3 no route, b / c = the word before / after). The interrupt routine acknowledges the leaf bit, reads `400100h`, `400108h`, `400118h`, `409B00h` and masks the vector. The thread logs `GrExc` (those four words) and `GrExcP` (`400704h`, `400708h`, `40070Ch`, count) and enables the vector again when `400100h` shows no exception (`GrExcOn`). The stop puts the route back.
+- Not done, marked in `kernel-wddm/src/dxgk/gr_exc.rs`: stock's service itself, `400500h`, the fault vector (leaf 4 bit 4, GET write), and the report of the faulting channel to Dxgkrnl. Recovery is still the timeout path; the switch only shows whether and when the host sees the exception.
+- [V] offline only: core and miniport tests. Not run on the card. First run: one `nowait` round with `GrException` = 1 and a 100 ms klog capture: `GrExcRt` a=1 c=`800000c0`; a `GrExc` record at the fault with a = `00200000`; time from `GrExc` to `HwHung`; `GrExcOn` after the reset; the suite once for no change.
 ## 2026-12-26 · GPU PDI: `GPU_GET_INFO_V2` indices 0x23 / 0x24 from the GB202 register pair (issue #157, trial build 20.0.16.2633, host work only)
 
 - **Symptom [T]:** `nvidia-smi -q` prints "GPU PDI: Invalid Argument" on nvdriver; the firmware answers the whole control with 0x1f when the list names 0x23 / 0x24. Stock returns `0x876bb717` / `0x4396bf1b` on this card.

@@ -409,6 +409,11 @@ pub struct GspRuntimeSession {
     pub health: nv_win_core::gpu::gsp_rpc::SessionHealth,
     /// Set by the surprise-removal notification, read by every wait.
     pub gone: core::sync::atomic::AtomicBool,
+    /// `health`'s cause (`FatalCause::words`), the sequence number of the
+    /// request or event that made it fatal, and the waits that expired
+    /// since the firmware started: a copy that is read without the lock
+    /// (`dxgk::gr_exc::report`, the state request of the control device).
+    pub fatal_words: [core::sync::atomic::AtomicU32; 6],
     /// ECC acknowledgements not yet published: the command ring was full
     /// when the event arrived. Sent, without a wait, from the next receive.
     pub ecc_acks_owed: u8,
@@ -558,6 +563,16 @@ impl GspRuntimeSession {
         gone.store(true, core::sync::atomic::Ordering::Release);
     }
 
+    /// The fatal cause words, read without the lock and without a
+    /// reference to the session, which another thread may hold exclusively.
+    ///
+    /// # Safety
+    /// `session` points to a live session.
+    pub(crate) unsafe fn read_fatal_words(session: *const Self) -> [u32; 6] {
+        let words = unsafe { &*core::ptr::addr_of!((*session).fatal_words) };
+        core::array::from_fn(|i| words[i].load(core::sync::atomic::Ordering::Acquire))
+    }
+
     /// A request went unanswered. The third in a row marks GSP-RM fatal,
     /// except for requests to a channel known hung (`expect_silence`),
     /// which are recorded with d = 1 and not counted.
@@ -571,10 +586,41 @@ impl GspRuntimeSession {
             u64::from(self.health.unanswered()) + u64::from(!expected),
             u64::from(expected),
         );
-        if self.health.timed_out() {
-            klog::record(b"GspFatal", 2, u64::from(function), u64::from(sequence), 0);
+        if !expected {
+            self.fatal_words[5].fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        }
+        if self.health.timed_out_at(function) {
+            // d: the two requests before it that went unanswered.
+            let w = self.health.cause().words();
+            klog::record(
+                b"GspFatal",
+                2,
+                u64::from(function),
+                u64::from(sequence),
+                u64::from(w[2]) << 32 | u64::from(w[3]),
+            );
+            self.publish_fatal(sequence);
         }
         NvStatus::TIMEOUT
+    }
+
+    /// Copies the fatal cause to the words that are read without the lock.
+    fn publish_fatal(&self, sequence: u32) {
+        use core::sync::atomic::Ordering;
+        let w = self.health.cause().words();
+        for (slot, word) in self.fatal_words[1..4].iter().zip(&w[1..]) {
+            slot.store(*word, Ordering::Relaxed);
+        }
+        self.fatal_words[4].store(sequence, Ordering::Relaxed);
+        self.fatal_words[0].store(w[0], Ordering::Release);
+    }
+
+    /// A firmware that starts again begins a new count.
+    fn new_health(&mut self) {
+        self.health = nv_win_core::gpu::gsp_rpc::SessionHealth::new();
+        for word in &self.fatal_words {
+            word.store(0, core::sync::atomic::Ordering::Relaxed);
+        }
     }
 
     /// Allocates and zero-initializes a `GspRuntimeSession` in NonPagedPool.
@@ -1003,7 +1049,11 @@ impl GspRuntimeSession {
                                     0,
                                 );
                             }
-                            self.health.set_fatal();
+                            let first = !self.health.fatal();
+                            self.health.set_fatal_by(rpc.function);
+                            if first {
+                                self.publish_fatal(rpc.sequence);
+                            }
                             Msg620::Rpc(rpc, plen)
                         }
                         EventAction::AckEcc => {
@@ -1334,7 +1384,7 @@ impl GspRuntimeSession {
             // The next start boots GSP-RM again and begins a new count.
             // A processor that did not stop is still the same firmware:
             // its fatal state stays, so nothing more is sent to it.
-            self.health = nv_win_core::gpu::gsp_rpc::SessionHealth::new();
+            self.new_health();
             self.recovery = nv_win_core::gpu::gsp_event::RecoveryFlags::new();
             self.lockdown = false;
             fsp::program_sysmem_flush(bar0, 0);
@@ -1564,7 +1614,7 @@ impl GspRuntimeSession {
             return Err(NvStatus::STATE_IN_USE);
         }
         self.release_dma();
-        self.health = nv_win_core::gpu::gsp_rpc::SessionHealth::new();
+        self.new_health();
         self.reply_spin = false;
         self.reply_spin_until_us = 0;
         self.ecc_acks_owed = 0;

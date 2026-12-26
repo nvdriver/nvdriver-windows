@@ -25,6 +25,7 @@ pub mod fsp;
 pub mod ga10x_gsp;
 pub mod gp100_inforom;
 pub mod gp102_nonstall;
+pub mod gr_exception;
 pub mod gsp_boot;
 pub mod gsp_clk_offset;
 pub mod gsp_event;
