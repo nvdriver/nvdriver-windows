@@ -10,6 +10,15 @@
 //! Nothing here acts on the fault. The decoder and the register list exist
 //! so that a capture on the card records which channel faulted, at which
 //! address and with which type, before a service path is written.
+//!
+//! Measured on the RTX 5090 (build 20.0.16.2626, 11 hangs): the notice
+//! carries no payload (size 0), GET and PUT are already equal when the host
+//! reads them and advance by one per fault, and the address, instance and
+//! info registers hold the same values before the first fault of a boot and
+//! after every later one. So the snapshot registers do not describe the
+//! fault and are no longer logged. What can name the blamed channel is the
+//! recovery event the firmware sends afterwards (`RC_TRIGGERED`), which the
+//! session logs whole, and any other event inside [`EventWindow`].
 #![forbid(unsafe_code)]
 
 /// GMCAPI `MMU_FAULT_QUEUED` command id on R620.
@@ -75,7 +84,15 @@ pub fn decode(command: u32, response: bool, size: u32, payload: &[u8]) -> Option
     if response || command != GMC_MMU_FAULT_QUEUED {
         return None;
     }
-    let mut words = [0u32; 7];
+    Some(Notice {
+        size,
+        words: words(payload),
+    })
+}
+
+/// The first `N` little-endian words of a payload, zero where it is shorter.
+pub fn words<const N: usize>(payload: &[u8]) -> [u32; N] {
+    let mut words = [0u32; N];
     for (i, word) in words.iter_mut().enumerate() {
         let mut bytes = [0u8; 4];
         let start = i * 4;
@@ -85,7 +102,52 @@ pub fn decode(command: u32, response: bool, size: u32, payload: &[u8]) -> Option
         }
         *word = u32::from_le_bytes(bytes);
     }
-    Some(Notice { size, words })
+    words
+}
+
+/// How long after a notice other firmware events are logged raw.
+pub const WINDOW_US: u64 = 10_000_000;
+/// How many events one notice lets through, so that a firmware that sends
+/// many cannot fill the log.
+pub const WINDOW_EVENTS: u8 = 16;
+
+/// The time after a fault notice in which firmware events that have no
+/// decoder of their own are logged with their first words. Zero-valid: all
+/// zero is closed.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct EventWindow {
+    until_us: u64,
+    left: u8,
+}
+
+impl EventWindow {
+    /// A notice arrived at `now_us`.
+    pub fn open(&mut self, now_us: u64) {
+        self.until_us = now_us.saturating_add(WINDOW_US);
+        self.left = WINDOW_EVENTS;
+    }
+
+    /// Whether an event received at `now_us` is to be logged; counts it.
+    pub fn take(&mut self, now_us: u64) -> bool {
+        if self.left == 0 || now_us >= self.until_us {
+            self.left = 0;
+            return false;
+        }
+        self.left -= 1;
+        true
+    }
+}
+
+/// Whether an RPC event without a decoder is worth a raw record inside the
+/// window. The firmware's print and record streams are not: they are
+/// frequent and are written to their own logs.
+pub const fn raw_worthy(function: u32) -> bool {
+    use crate::gpu::gsp_rpc::event;
+    function >= event::FIRST_EVENT
+        && !matches!(
+            function,
+            event::UCODE_LIBOS_PRINT | event::GSP_POST_NOCAT_RECORD
+        )
 }
 
 #[cfg(test)]
@@ -121,6 +183,50 @@ mod tests {
         }
         let notice = decode(GMC_MMU_FAULT_QUEUED, false, 80, &payload).unwrap();
         assert_eq!(notice.words[6], 0x1b1a_1918);
+    }
+
+    #[test]
+    fn the_window_is_closed_until_a_notice_and_bounded_in_time_and_count() {
+        let mut w = EventWindow::default();
+        assert!(!w.take(0));
+        assert!(!w.take(5));
+        w.open(1_000);
+        assert!(w.take(1_000));
+        assert!(w.take(1_000 + WINDOW_US - 1));
+        assert!(!w.take(1_000 + WINDOW_US));
+        // Past its time it stays closed, also for an earlier clock value.
+        assert!(!w.take(1_001));
+        w.open(2_000);
+        for _ in 0..WINDOW_EVENTS {
+            assert!(w.take(2_001));
+        }
+        assert!(!w.take(2_002));
+        // A new notice opens it again.
+        w.open(3_000);
+        assert!(w.take(3_001));
+        let mut w = EventWindow::default();
+        w.open(u64::MAX - 1);
+        assert!(w.take(u64::MAX - 1));
+    }
+
+    #[test]
+    fn replies_and_the_print_streams_are_not_logged_raw() {
+        use crate::gpu::gsp_rpc::event;
+        assert!(!raw_worthy(0x4c));
+        assert!(!raw_worthy(event::FIRST_EVENT - 1));
+        assert!(!raw_worthy(event::UCODE_LIBOS_PRINT));
+        assert!(!raw_worthy(event::GSP_POST_NOCAT_RECORD));
+        assert!(raw_worthy(event::POST_EVENT));
+        assert!(raw_worthy(event::BIND_BAR2));
+        assert!(raw_worthy(0x1030));
+    }
+
+    #[test]
+    fn words_of_any_count_are_zero_extended() {
+        let payload = [1u8, 0, 0, 0, 2, 0, 0, 0, 3];
+        assert_eq!(words::<4>(&payload), [1, 2, 3, 0]);
+        assert_eq!(words::<1>(&payload), [1]);
+        assert_eq!(words::<2>(&[]), [0, 0]);
     }
 
     #[test]

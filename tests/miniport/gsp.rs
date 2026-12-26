@@ -5183,7 +5183,6 @@ fn the_fault_notice_is_recorded_and_changes_nothing() {
         "GspMmuQ a=0x0000001c b=0x66000000 c=0x66000001 d=0x66000002",
         "GspMmuQ2 a=0x66000003 b=0x66000004 c=0x66000005 d=0x66000006",
         "GspMmuR a=0x77110001 b=0x77110002 c=0x77110003 d=0x77110004",
-        "GspMmuA a=0x77110005 b=0x77110006 c=0x77110007 d=0x77110008",
     ];
     let mut seen = false;
     for _ in 0..200 {
@@ -5211,7 +5210,96 @@ fn the_fault_notice_is_recorded_and_changes_nothing() {
         }
         std::thread::yield_now();
     }
-    assert!(seen, "the four fault records never appeared together");
+    assert!(seen, "the three fault records never appeared together");
+    // The address and instance registers are a constant on the card: not logged.
+    assert!(!klog_text().contains("GspMmuA a=0x77110005"));
+}
+
+fn rpc_event(f: &mut Fixture, slot: u32, function: u32, words: &[u32]) {
+    let payload = words
+        .iter()
+        .flat_map(|w| w.to_le_bytes())
+        .collect::<std::vec::Vec<_>>();
+    let rpc = RpcHeader::request(function, payload.len() as u32, 41, 0);
+    pack_message_620(f.page(slot), NVDM_TYPE_RM_RPC, &rpc, &payload, false, None).unwrap();
+}
+
+/// Issue 277: the firmware's recovery event is recorded whole, so that a
+/// capture names the channel it blamed and the fault block it carried.
+#[test]
+fn the_recovery_event_is_recorded_whole() {
+    let words: std::vec::Vec<u32> = (0..12).map(|i| 0x5c00_0100 + i).collect();
+    let expected = [
+        "GspRc a=0x5c000100 b=0x5c000101 c=0x5c000104",
+        "GspRcA a=0x00000030 b=0x5c000100 c=0x5c000101 d=0x5c000102",
+        "GspRcB a=0x5c000103 b=0x5c000104 c=0x5c000105 d=0x5c000106",
+        "GspRcC a=0x5c000107 b=0x5c000108 c=0x5c000109 d=0x5c00010a",
+    ];
+    let mut seen = false;
+    for _ in 0..200 {
+        let mut f = Fixture::new();
+        rpc_event(&mut f, 0, event::RC_TRIGGERED, &words);
+        f.bar.write32(NV_PGSP_QUEUE_TAIL_0, 1);
+        assert!(matches!(f.receive(), Ok(Some(Msg620::Rpc(_, 48)))));
+        assert_eq!(unsafe { &*f.session }.rc_events, 1);
+        let log = klog_text();
+        if expected.iter().all(|line| log.contains(line)) {
+            seen = true;
+            break;
+        }
+        std::thread::yield_now();
+    }
+    assert!(seen, "the recovery records never appeared together");
+}
+
+/// Issue 277: an event without a decoder is recorded raw only after a fault
+/// notice, and the print stream never is.
+#[test]
+fn undecoded_events_are_recorded_only_after_a_fault_notice() {
+    use nv_win_core::gpu::fault_notice::GMC_MMU_FAULT_QUEUED;
+    const BEFORE: &str = "c=0x5e000001 d=0x5e000002";
+    const AFTER: &str = "GspEvRaw a=0x00001003 b=0x0000000c c=0x5e000011 d=0x5e000012";
+    const PRINT: &str = "c=0x5e000021 d=0x5e000022";
+    const GMC: &str = "GspGmcRaw a=0x00040002 b=0x00000004 c=0x5e000031";
+    let mut seen = false;
+    for _ in 0..200 {
+        let mut f = Fixture::with_bar(0x00c0_0000);
+        rpc_event(
+            &mut f,
+            0,
+            event::POST_EVENT,
+            &[0x5e00_0001, 0x5e00_0002, 0x5e00_0003],
+        );
+        let hdr = GmcApiHeader::request(GMC_MMU_FAULT_QUEUED, 0, 0, 0);
+        pack_gmcapi_620(f.page(1), &hdr, &[]).unwrap();
+        rpc_event(
+            &mut f,
+            2,
+            event::POST_EVENT,
+            &[0x5e00_0011, 0x5e00_0012, 0x5e00_0013],
+        );
+        rpc_event(
+            &mut f,
+            3,
+            event::UCODE_LIBOS_PRINT,
+            &[0x5e00_0021, 0x5e00_0022, 0x5e00_0023],
+        );
+        let hdr = GmcApiHeader::request(0x0004_0002, 4, 0, 0);
+        pack_gmcapi_620(f.page(4), &hdr, &0x5e00_0031u32.to_le_bytes()).unwrap();
+        f.bar.write32(NV_PGSP_QUEUE_TAIL_0, 5);
+        for _ in 0..5 {
+            assert!(matches!(f.receive(), Ok(Some(_))));
+        }
+        let log = klog_text();
+        assert!(!log.contains(BEFORE));
+        assert!(!log.contains(PRINT));
+        if log.contains(AFTER) && log.contains(GMC) {
+            seen = true;
+            break;
+        }
+        std::thread::yield_now();
+    }
+    assert!(seen, "the raw records never appeared together");
 }
 
 /// Any other GMCAPI event leaves no fault record.
