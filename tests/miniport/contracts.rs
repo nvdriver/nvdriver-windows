@@ -7710,3 +7710,132 @@ fn a_stop_finishes_when_the_firmware_can_no_longer_release_channels() {
     assert_eq!(stop_teardown(false, false), StopTeardown::Held);
     assert_eq!(stop_teardown(false, true), StopTeardown::Abandoned);
 }
+
+#[test]
+fn admin_gr_get_info_enforces_client_handle_scoping() {
+    use nv_win_abi::wddm::{
+        esc_id, NvlEscapeHeader, RmAlloc21, NVL_ESC_CLIENT_SIGNATURE, NVL_ESC_HEADER_BYTES,
+        NVL_ESC_SIGNATURE, NVL_ESC_VERSION_1_2,
+    };
+    use nv_win_abi::{NvStatus, Wire};
+    use nv_win_core::rmapi::{rm_class, RmServer};
+
+    let alloc = |rm: &mut RmServer, h_root: u32, h_parent: u32, h_new: u32, class: u32| -> u32 {
+        let total = NVL_ESC_HEADER_BYTES + RmAlloc21::SIZE;
+        let mut buf = std::vec![0u8; total];
+        NvlEscapeHeader {
+            signature: NVL_ESC_SIGNATURE,
+            version: NVL_ESC_VERSION_1_2,
+            size: total as u32,
+            client_signature: NVL_ESC_CLIENT_SIGNATURE,
+            escape_id: esc_id::RM_ALLOC_NVOS21,
+            reserved0: [0; 3],
+            context_id: 0,
+            reserved1: [0; 3],
+        }
+        .encode(&mut buf[..NVL_ESC_HEADER_BYTES])
+        .unwrap();
+        RmAlloc21 {
+            h_root,
+            h_parent,
+            h_new,
+            class,
+            params: 0,
+            status: 0,
+            _pad: 0,
+        }
+        .encode(&mut buf[NVL_ESC_HEADER_BYTES..])
+        .unwrap();
+        rm.dispatch_nvl_escape(None, &mut buf).unwrap();
+        let out = RmAlloc21::decode(&buf[NVL_ESC_HEADER_BYTES..]).unwrap();
+        assert_eq!(out.status, NvStatus::OK.0);
+        out.h_new
+    };
+
+    with_adapter(|ctx| {
+        let client_a = alloc(&mut ctx.rm_server, 0, 0, 0, rm_class::NV01_ROOT_CLIENT);
+        let dev_a = alloc(
+            &mut ctx.rm_server,
+            client_a,
+            client_a,
+            0x0080_0001,
+            rm_class::NV01_DEVICE_0,
+        );
+        let sub_a = alloc(
+            &mut ctx.rm_server,
+            client_a,
+            dev_a,
+            0x2080_0001,
+            rm_class::NV20_SUBDEVICE_0,
+        );
+        let client_b = alloc(&mut ctx.rm_server, 0, 0, 0, rm_class::NV01_ROOT_CLIENT);
+
+        let ctx_ptr = core::ptr::from_mut(ctx);
+        // Cross-client 0x2080_1201 must fail with OBJECT_NOT_FOUND (0x57) without touching user memory.
+        let (mut copied_in, mut copied_out) = (false, false);
+        let st = unsafe {
+            crate::admin::admin_gr_get_info(
+                ctx_ptr,
+                client_b,
+                sub_a,
+                1,
+                0x20000,
+                |_, _| {
+                    copied_in = true;
+                    true
+                },
+                |_, _| {
+                    copied_out = true;
+                    true
+                },
+            )
+        };
+        assert_eq!(st, NvStatus::OBJECT_NOT_FOUND);
+        assert!(!copied_in && !copied_out);
+
+        // Unknown client must fail with INVALID_CLIENT (0x22) without touching user memory.
+        let st = unsafe {
+            crate::admin::admin_gr_get_info(
+                ctx_ptr,
+                0xdead_beef,
+                sub_a,
+                1,
+                0x20000,
+                |_, _| {
+                    copied_in = true;
+                    true
+                },
+                |_, _| {
+                    copied_out = true;
+                    true
+                },
+            )
+        };
+        assert_eq!(st, NvStatus::INVALID_CLIENT);
+        assert!(!copied_in && !copied_out);
+
+        // Owning client succeeds and populates the GR entry.
+        let mut in_entry = [0u8; 8];
+        in_entry[0..4].copy_from_slice(&0x10u32.to_le_bytes()); // GR_INFO_INDEX_SHADERCORE_COUNT
+        let mut out_entry = [0u8; 8];
+        let st = unsafe {
+            crate::admin::admin_gr_get_info(
+                ctx_ptr,
+                client_a,
+                sub_a,
+                1,
+                0x20000,
+                |_, dst| {
+                    dst.copy_from_slice(&in_entry);
+                    true
+                },
+                |_, src| {
+                    out_entry.copy_from_slice(src);
+                    true
+                },
+            )
+        };
+        assert_eq!(st, NvStatus::OK);
+        assert_eq!(&out_entry[0..4], &0x10u32.to_le_bytes());
+    });
+}

@@ -645,6 +645,59 @@ unsafe fn complete_irp(irp: *mut Irp, status: NtStatus, info: usize) -> NtStatus
     status.raw()
 }
 
+/// Validates `(h_client, h_object)` ownership and answers `NV2080_CTRL_CMD_GR_GET_INFO`
+/// (`0x2080_1201`) over `\Device\NvAdmin` using caller-provided user-copy closures (#278).
+#[inline(never)]
+pub(crate) unsafe fn admin_gr_get_info(
+    ctx_ptr: *mut WddmAdapterContext,
+    h_client: u32,
+    h_object: u32,
+    cnt: usize,
+    ptr: u64,
+    copy_in: impl FnOnce(u64, &mut [u8]) -> bool,
+    copy_out: impl FnOnce(u64, &[u8]) -> bool,
+) -> NvStatus {
+    let (handle_check, identity) = if !ctx_ptr.is_null() {
+        let identity = unsafe { (&raw const (*ctx_ptr).adapter.identity).read() };
+        let _state_guard = unsafe { (&*(&raw const (*ctx_ptr).state_lock)).lock_raise_to_dpc() };
+        let rm_server = unsafe { &*(&raw const (*ctx_ptr).rm_server) };
+        (
+            rm_server.check_control_handles(h_client, h_object),
+            identity,
+        )
+    } else {
+        let srv_ptr = ADMIN_RM_SERVER.load(Ordering::Acquire);
+        if srv_ptr.is_null() {
+            (Err(NvStatus::INVALID_CLIENT), None)
+        } else {
+            let _guard = unsafe { ADMIN_LOCK.lock_raise_to_dpc() };
+            let srv = unsafe { &*srv_ptr };
+            (srv.check_control_handles(h_client, h_object), None)
+        }
+    };
+    if let Err(st) = handle_check {
+        return st;
+    }
+    if !(1..=64).contains(&cnt) || ptr == 0 {
+        return NvStatus::INVALID_ARGUMENT;
+    }
+    let bytes = cnt * 8;
+    let ep = unsafe { ExAllocatePool2(POOL_FLAG_NON_PAGED, bytes, NVWIN_POOL_TAG) };
+    if ep.is_null() {
+        return NvStatus::INVALID_ARGUMENT;
+    }
+    let mut st_gr = NvStatus::INVALID_ARGUMENT;
+    let eslice = unsafe { core::slice::from_raw_parts_mut(ep.cast::<u8>(), bytes) };
+    if copy_in(ptr, eslice) {
+        nv_win_core::rmapi::fill_gr_info_entries(identity, eslice);
+        if copy_out(ptr, eslice) {
+            st_gr = NvStatus::OK;
+        }
+    }
+    unsafe { ExFreePoolWithTag(ep, NVWIN_POOL_TAG) };
+    st_gr
+}
+
 /// Marshals `NVOS54_PARAMETERS` (`RM_CONTROL = 0x05000024`) over `\\.\NvAdminDevice` at
 /// `PASSIVE_LEVEL`, safely copying user-mode `params` in/out via `MmCopyVirtualMemory` outside
 /// any spinlock so `nvml.dll` / `nvidia-smi` controls execute without IRQL or SEH hazards.
@@ -728,26 +781,17 @@ unsafe fn handle_admin_rm_control_nvos54(
         let bslice = unsafe { core::slice::from_raw_parts(bounce_raw.cast::<u8>(), psize) };
         let cnt = u32::from_le_bytes(bslice[0x00..0x04].try_into().unwrap()) as usize;
         let ptr = u64::from_le_bytes(bslice[0x08..0x10].try_into().unwrap());
-        let identity = if !ctx_ptr.is_null() {
-            unsafe { (*ctx_ptr).adapter.identity }
-        } else {
-            None
+        let st_gr = unsafe {
+            admin_gr_get_info(
+                ctx_ptr,
+                req.h_client,
+                req.h_object,
+                cnt,
+                ptr,
+                |va, dst| copy_from_user(va, dst),
+                |va, src| copy_to_user(va, src),
+            )
         };
-        let mut st_gr = NvStatus::INVALID_ARGUMENT;
-        if cnt > 0 && cnt <= 64 && ptr != 0 {
-            let bytes = cnt * 8;
-            let ep = unsafe { ExAllocatePool2(POOL_FLAG_NON_PAGED, bytes, NVWIN_POOL_TAG) };
-            if !ep.is_null() {
-                let eslice = unsafe { core::slice::from_raw_parts_mut(ep.cast::<u8>(), bytes) };
-                if unsafe { copy_from_user(ptr, eslice) } {
-                    nv_win_core::rmapi::fill_gr_info_entries(identity, eslice);
-                    if unsafe { copy_to_user(ptr, eslice) } {
-                        st_gr = NvStatus::OK;
-                    }
-                }
-                unsafe { ExFreePoolWithTag(ep, NVWIN_POOL_TAG) };
-            }
-        }
         unsafe { ExFreePoolWithTag(bounce_raw, NVWIN_POOL_TAG) };
         req.status = st_gr.0;
         let _ = req.encode(&mut buf[NVL_ESC_HEADER_BYTES..NVL_ESC_HEADER_BYTES + 0x20]);
