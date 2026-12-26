@@ -5894,4 +5894,66 @@ fn register_hotplug_event_live_allocates_enables_and_tracks_post_event() {
         assert!(s.hotplug_registered);
         assert_eq!(s.rpc_seq, 3);
     }
+
+    // 4. Unresolved event alloc (mismatched reply tuple -> AllocReceipt::Unresolved) blocks
+    //    subsequent retries (neither another alloc nor SET_NOTIFICATION is sent), and starting
+    //    a fresh firmware session (forget_session_facts) clears the unresolved guard.
+    {
+        let mut f = Fixture::new();
+        let s = unsafe { &mut *f.session };
+        s.ready = true;
+        s.static_info.internal_client = 0xc1d0_0001;
+        s.internal_subdevice = 0x2080_0001;
+
+        push_alloc_reply(
+            &mut f,
+            0,
+            0,
+            0xc1d0_0001,
+            0x2080_0001,
+            0xdead_007e, // mismatched object handle -> INVALID_DATA -> AllocReceipt::Unresolved
+            0,
+        );
+        f.bar.write32(NV_PGSP_QUEUE_TAIL_0, 1);
+
+        assert_eq!(
+            s.register_hotplug_event_live(&mut f.bar),
+            Err(NvStatus::INVALID_DATA)
+        );
+        assert!(!s.hotplug_registered);
+        assert_eq!(s.hotplug_event_handle, 0);
+        assert_eq!(s.rpc_seq, 1);
+
+        // Retrying on the same session must send neither another alloc nor SET_NOTIFICATION.
+        assert_eq!(
+            s.register_hotplug_event_live(&mut f.bar),
+            Err(NvStatus(0x40))
+        );
+        assert_eq!(
+            s.rpc_seq, 1,
+            "unresolved hotplug alloc must block both re-alloc and SET_NOTIFICATION"
+        );
+
+        // A fresh firmware session clears the guard and allows registration to succeed.
+        s.forget_session_facts();
+        push_alloc_reply(
+            &mut f,
+            1,
+            1,
+            0xc1d0_0001,
+            0x2080_0001,
+            GspRuntimeSession::INTERNAL_HOTPLUG_EVENT_HANDLE,
+            0,
+        );
+        push_notify_reply(&mut f, 2, 2, 0xc1d0_0001, 0x2080_0001, 0);
+        f.bar.write32(NV_PGSP_QUEUE_TAIL_0, 3);
+
+        assert_eq!(s.register_hotplug_event_live(&mut f.bar), Ok(NvStatus::OK));
+        assert!(s.hotplug_registered);
+        assert_eq!(
+            s.hotplug_event_handle,
+            GspRuntimeSession::INTERNAL_HOTPLUG_EVENT_HANDLE
+        );
+        assert_eq!(s.rpc_seq, 3);
+    }
 }
