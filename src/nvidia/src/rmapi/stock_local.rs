@@ -130,6 +130,8 @@ pub fn keeps_local(cmd: u32) -> bool {
             | FABRIC_PROBE_INFO
             | CONF_COMPUTE_GET_CAPS
             | CONF_COMPUTE_GET_GPUS_STATE
+            | super::pid_info::CMD_GET_PIDS
+            | super::pid_info::CMD_GET_PID_INFO
     ) || is_test_only(cmd)
 }
 

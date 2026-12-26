@@ -16,6 +16,7 @@ mod identity;
 pub mod memory;
 pub use identity::ControlStorage;
 mod packet;
+pub mod pid_info;
 pub mod process;
 pub mod recovery;
 pub mod runlist;
@@ -114,6 +115,7 @@ struct RmObjectEntry {
     device: va::Device,
     va: Option<va::Reference>,
     memory: Option<memory::objects::Reference>,
+    memory_duped: bool,
 }
 
 impl RmObjectEntry {
@@ -132,6 +134,7 @@ impl RmObjectEntry {
             device: va::Device::EMPTY,
             va: None,
             memory: None,
+            memory_duped: false,
         }
     }
 }
@@ -934,6 +937,7 @@ impl RmServer {
             }
         }
         self.objects[dst].memory = self.objects[src].memory;
+        self.objects[dst].memory_duped = self.objects[src].memory.is_some();
         self.objects[dst].device = self.objects[src].device;
         match self.finish_object(dst) {
             Ok(h) => {
@@ -976,6 +980,110 @@ impl RmServer {
             return NvStatus::INVALID_CLIENT;
         }
         NvStatus::NOT_SUPPORTED
+    }
+
+    fn client_pid(&self, h_client: u32) -> u32 {
+        if h_client == 0 {
+            return 0;
+        }
+        self.clients
+            .iter()
+            .find(|c| c.handle == h_client)
+            .and_then(|c| u32::try_from(c.owner).ok())
+            .unwrap_or(0)
+    }
+
+    fn client_has_class(&self, h_client: u32, class_id: u32) -> bool {
+        self.objects
+            .iter()
+            .any(|o| o.in_use && o.h_client == h_client && o.class_id == class_id)
+    }
+
+    fn client_matches_pid_query(&self, h_client: u32, query: pid_info::PidQuery) -> bool {
+        match query {
+            pid_info::PidQuery::Nothing => false,
+            pid_info::PidQuery::Subdevice => {
+                self.client_has_class(h_client, rm_class::NV20_SUBDEVICE_0)
+            }
+            pid_info::PidQuery::MpsCompute => {
+                self.client_has_class(h_client, 0x900e)
+                    && self.client_has_class(h_client, rm_class::NV20_SUBDEVICE_0)
+            }
+            pid_info::PidQuery::ChannelObject(class_id) => self.objects.iter().any(|o| {
+                o.in_use
+                    && o.h_client == h_client
+                    && o.class_id == class_id
+                    && self.objects.iter().any(|p| {
+                        p.in_use
+                            && p.h_client == h_client
+                            && p.h_object == o.h_parent
+                            && allocation::family(p.class_id) == 0x906f
+                    })
+            }),
+        }
+    }
+
+    fn memory_share(&self, idx: usize, key: memory::objects::Reference) -> pid_info::VideoShare {
+        let refs = self
+            .objects
+            .iter()
+            .filter(|o| o.in_use && o.memory == Some(key))
+            .count();
+        if refs <= 1 {
+            pid_info::VideoShare::Private
+        } else if self.objects[idx].memory_duped {
+            pid_info::VideoShare::Duped
+        } else {
+            pid_info::VideoShare::Owned
+        }
+    }
+
+    #[inline(never)]
+    fn handle_gpu_get_pids(&self, params: &mut [u8]) -> NvStatus {
+        let query = match pid_info::pid_query(params) {
+            Ok(q) => q,
+            Err(st) => return st,
+        };
+        let mut count = 0usize;
+        for c in &self.clients {
+            if c.handle == 0 || c.owner == 0 {
+                continue;
+            }
+            let Ok(pid) = u32::try_from(c.owner) else {
+                continue;
+            };
+            if self.client_matches_pid_query(c.handle, query) {
+                count = pid_info::pids_add(params, count, pid);
+            }
+        }
+        pid_info::pids_finish(params, count);
+        NvStatus::OK
+    }
+
+    #[inline(never)]
+    fn handle_gpu_get_pid_info(&self, params: &mut [u8]) -> NvStatus {
+        let count = match pid_info::pid_info_begin(params) {
+            Ok(n) => n,
+            Err(st) => return st,
+        };
+        for (idx, obj) in self.objects.iter().enumerate() {
+            if !obj.in_use {
+                continue;
+            }
+            let Some(key) = obj.memory else {
+                continue;
+            };
+            let pid = self.client_pid(obj.h_client);
+            if pid == 0 {
+                continue;
+            }
+            let bytes = self.memory_resident(key);
+            if bytes == 0 {
+                continue;
+            }
+            pid_info::pid_info_add(params, count, pid, bytes, || self.memory_share(idx, key));
+        }
+        NvStatus::OK
     }
 
     #[inline(never)]
@@ -1258,6 +1366,12 @@ impl RmServer {
             if let Some(status) = stock_local::answer_with(cmd, params, host) {
                 return status;
             }
+        }
+        if cmd == pid_info::CMD_GET_PIDS {
+            return self.handle_gpu_get_pids(params);
+        }
+        if cmd == pid_info::CMD_GET_PID_INFO {
+            return self.handle_gpu_get_pid_info(params);
         }
         if cmd == controls::cmd::NV2080_CTRL_CMD_FB_GET_INFO_V2
             && capabilities::gb202(identity)
@@ -7831,6 +7945,183 @@ pub(crate) mod tests {
         };
         assert_eq!(srv.dup_object(&mut dup_same), NvStatus::INVALID_ARGUMENT);
         assert!(!srv.has_object(client_a, 0x0080_0098));
+    }
+
+    #[test]
+    fn gpu_get_pids_and_pid_info_track_processes_and_vram_sharing() {
+        use core::sync::atomic::{AtomicUsize, Ordering};
+        static RELEASED: AtomicUsize = AtomicUsize::new(0);
+        fn release_stub(_token: usize) {
+            RELEASED.fetch_add(1, Ordering::Relaxed);
+        }
+
+        let mut srv = RmServer::new();
+        srv.attach_gpu();
+
+        // Kernel client (owner == 0) holding a subdevice must never appear in GET_PIDS.
+        let (k_client, k_sub) = srv.with_caller(0, |srv| {
+            let k_client = srv
+                .alloc_object(0, 0, 0, rm_class::NV01_ROOT_CLIENT)
+                .unwrap();
+            let k_dev = srv
+                .alloc_object(k_client, k_client, 0x0080_0001, rm_class::NV01_DEVICE_0)
+                .unwrap();
+            let k_sub = srv
+                .alloc_object(k_client, k_dev, 0x2080_0001, rm_class::NV20_SUBDEVICE_0)
+                .unwrap();
+            (k_client, k_sub)
+        });
+
+        // Process 4100: two clients (tests deduplication), one holds a Blackwell channel + compute.
+        let (c1, d1, s1) = srv.with_caller(4100, |srv| {
+            let c1 = srv
+                .alloc_object(0, 0, 0, rm_class::NV01_ROOT_CLIENT)
+                .unwrap();
+            let d1 = srv
+                .alloc_object(c1, c1, 0x0080_0001, rm_class::NV01_DEVICE_0)
+                .unwrap();
+            let s1 = srv
+                .alloc_object(c1, d1, 0x2080_0001, rm_class::NV20_SUBDEVICE_0)
+                .unwrap();
+            let ch1 = srv.alloc_object(c1, d1, 0xca6f_0001, 0xca6f).unwrap();
+            let _comp1 = srv.alloc_object(c1, ch1, 0xcbc0_0001, 0xcbc0).unwrap();
+            let c1_dup = srv
+                .alloc_object(0, 0, 0, rm_class::NV01_ROOT_CLIENT)
+                .unwrap();
+            let d1_dup = srv
+                .alloc_object(c1_dup, c1_dup, 0x0080_0001, rm_class::NV01_DEVICE_0)
+                .unwrap();
+            let _s1_dup = srv
+                .alloc_object(c1_dup, d1_dup, 0x2080_0001, rm_class::NV20_SUBDEVICE_0)
+                .unwrap();
+            (c1, d1, s1)
+        });
+
+        // Process 4200: subdevice + MPS_COMPUTE (0x900e), no compute channel.
+        let (c2, d2) = srv.with_caller(4200, |srv| {
+            let c2 = srv
+                .alloc_object(0, 0, 0, rm_class::NV01_ROOT_CLIENT)
+                .unwrap();
+            let d2 = srv
+                .alloc_object(c2, c2, 0x0080_0001, rm_class::NV01_DEVICE_0)
+                .unwrap();
+            let _s2 = srv
+                .alloc_object(c2, d2, 0x2080_0001, rm_class::NV20_SUBDEVICE_0)
+                .unwrap();
+            let _mps2 = srv.alloc_object(c2, c2, 0x900e_0001, 0x900e).unwrap();
+            (c2, d2)
+        });
+
+        // Query Subdevice PIDs: returns [4100, 4200] deduplicated, excluding kernel owner 0.
+        let mut p = vec![0u8; pid_info::GET_PIDS_PARAMS];
+        p[0..4].copy_from_slice(&0u32.to_le_bytes());
+        p[4..8].copy_from_slice(&rm_class::NV20_SUBDEVICE_0.to_le_bytes());
+        assert_eq!(
+            srv.dispatch_control_params(None, k_client, k_sub, pid_info::CMD_GET_PIDS, &mut p),
+            NvStatus::OK
+        );
+        assert_eq!(u32::from_le_bytes(p[8..12].try_into().unwrap()), 2);
+        assert_eq!(u32::from_le_bytes(p[12..16].try_into().unwrap()), 4100);
+        assert_eq!(u32::from_le_bytes(p[16..20].try_into().unwrap()), 4200);
+
+        // Query compute class (0xcbc0) on channel: only process 4100 matches.
+        p.fill(0);
+        p[0..4].copy_from_slice(&0u32.to_le_bytes());
+        p[4..8].copy_from_slice(&0xcbc0u32.to_le_bytes());
+        assert_eq!(
+            srv.dispatch_control_params(None, c1, s1, pid_info::CMD_GET_PIDS, &mut p),
+            NvStatus::OK
+        );
+        assert_eq!(u32::from_le_bytes(p[8..12].try_into().unwrap()), 1);
+        assert_eq!(u32::from_le_bytes(p[12..16].try_into().unwrap()), 4100);
+
+        // Query MPS_COMPUTE (0x900e): only process 4200 matches.
+        p.fill(0);
+        p[0..4].copy_from_slice(&0u32.to_le_bytes());
+        p[4..8].copy_from_slice(&0x900eu32.to_le_bytes());
+        assert_eq!(
+            srv.dispatch_control_params(None, c1, s1, pid_info::CMD_GET_PIDS, &mut p),
+            NvStatus::OK
+        );
+        assert_eq!(u32::from_le_bytes(p[8..12].try_into().unwrap()), 1);
+        assert_eq!(u32::from_le_bytes(p[12..16].try_into().unwrap()), 4200);
+
+        // Query vGPU guest idType == 1: returns 0 PIDs.
+        p.fill(0);
+        p[0..4].copy_from_slice(&1u32.to_le_bytes());
+        p[4..8].copy_from_slice(&0xcbc0u32.to_le_bytes());
+        assert_eq!(
+            srv.dispatch_control_params(None, c1, s1, pid_info::CMD_GET_PIDS, &mut p),
+            NvStatus::OK
+        );
+        assert_eq!(u32::from_le_bytes(p[8..12].try_into().unwrap()), 0);
+
+        // Allocate resident video memory on c1:
+        //   mem_priv: 4 MiB private to process 4100
+        //   mem_shared: 8 MiB owned by process 4100, duped into process 4200
+        let mut mem_priv = 0x0040_0001u32;
+        assert_eq!(
+            srv.owned_allocation(c1, d1, &mut mem_priv, 0x0040, |_, _| {
+                Ok(memory::objects::Owner::new(1, 4 << 20, release_stub))
+            }),
+            NvStatus::OK
+        );
+        let mut mem_shared = 0x0040_0002u32;
+        assert_eq!(
+            srv.owned_allocation(c1, d1, &mut mem_shared, 0x0040, |_, _| {
+                Ok(memory::objects::Owner::new(2, 8 << 20, release_stub))
+            }),
+            NvStatus::OK
+        );
+        let mut dup = RmDupObject {
+            h_client: c2,
+            h_parent: d2,
+            h_object: 0x0040_0009,
+            h_client_src: c1,
+            h_object_src: mem_shared,
+            flags: 0,
+            status: 0,
+        };
+        assert_eq!(srv.dup_object(&mut dup), NvStatus::OK);
+
+        // Query GET_PID_INFO for PIDs 4100 and 4200.
+        let mut info = vec![0u8; pid_info::GET_PID_INFO_PARAMS];
+        info[0..4].copy_from_slice(&2u32.to_le_bytes());
+        info[8..12].copy_from_slice(&4100u32.to_le_bytes());
+        info[80..84].copy_from_slice(&4200u32.to_le_bytes());
+        assert_eq!(
+            srv.dispatch_control_params(None, c1, s1, pid_info::CMD_GET_PID_INFO, &mut info),
+            NvStatus::OK
+        );
+        let rd64 = |b: &[u8], o: usize| u64::from_le_bytes(b[o..o + 8].try_into().unwrap());
+        // Process 4100: 4 MiB private, 8 MiB owned, 0 duped.
+        assert_eq!(u32::from_le_bytes(info[16..20].try_into().unwrap()), 0);
+        assert_eq!(rd64(&info, 24), 4 << 20);
+        assert_eq!(rd64(&info, 32), 8 << 20);
+        assert_eq!(rd64(&info, 40), 0);
+        // Process 4200: 0 private, 0 owned, 8 MiB duped.
+        assert_eq!(u32::from_le_bytes(info[88..92].try_into().unwrap()), 0);
+        assert_eq!(rd64(&info, 96), 0);
+        assert_eq!(rd64(&info, 104), 0);
+        assert_eq!(rd64(&info, 112), 8 << 20);
+
+        // After process 4100 frees its handle to mem_shared, process 4200 is the sole
+        // remaining reference and the 8 MiB is now counted as Private.
+        assert_eq!(srv.free_object(c1, mem_shared), NvStatus::OK);
+        info.fill(0);
+        info[0..4].copy_from_slice(&2u32.to_le_bytes());
+        info[8..12].copy_from_slice(&4100u32.to_le_bytes());
+        info[80..84].copy_from_slice(&4200u32.to_le_bytes());
+        assert_eq!(
+            srv.dispatch_control_params(None, c1, s1, pid_info::CMD_GET_PID_INFO, &mut info),
+            NvStatus::OK
+        );
+        assert_eq!(rd64(&info, 24), 4 << 20);
+        assert_eq!(rd64(&info, 32), 0);
+        assert_eq!(rd64(&info, 40), 0);
+        assert_eq!(rd64(&info, 96), 8 << 20);
+        assert_eq!(rd64(&info, 104), 0);
+        assert_eq!(rd64(&info, 112), 0);
     }
 }
 

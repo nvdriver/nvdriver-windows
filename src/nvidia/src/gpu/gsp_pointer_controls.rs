@@ -222,6 +222,14 @@ pub fn forwards_flat(abi: GspAbiVersion, cmd: u32) -> bool {
     {
         return false;
     }
+    // Host-RM process/VRAM queries (0x2080_018d / 0x2080_018e): GSP-RM has no host OS PID
+    // table and rejects both with NV_ERR_NOT_SUPPORTED on both R580 and R620 (#280).
+    if matches!(
+        cmd,
+        crate::rmapi::pid_info::CMD_GET_PIDS | crate::rmapi::pid_info::CMD_GET_PID_INFO
+    ) {
+        return false;
+    }
     // Stock 621.47 answers these in host RM: the timer queries, and the test-only
     // controls with status 0x7e (issues #216, #243). Measured on GB202.
     if abi == GspAbiVersion::R620 && crate::rmapi::stock_local::keeps_local(cmd) {

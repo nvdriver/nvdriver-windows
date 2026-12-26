@@ -41,6 +41,10 @@ impl Owner {
             release,
         }
     }
+
+    pub(in crate::rmapi) fn resident(&self) -> u64 {
+        self.resident
+    }
 }
 
 impl Drop for Owner {
@@ -64,6 +68,12 @@ impl RmServer {
     pub(in crate::rmapi) fn heap_source(&self) -> Option<(u32, Constructor)> {
         let gpu = &self.registration;
         gpu.attached().then_some((gpu.id, gpu.heap_constructor?))
+    }
+
+    pub(in crate::rmapi) fn memory_resident(&self, key: Reference) -> u64 {
+        self.heap_owners[usize::from(key.0.get()) - 1]
+            .as_ref()
+            .map_or(0, Owner::resident)
     }
 
     pub(in crate::rmapi) fn memory_owner(&self, client: u32, handle: u32) -> Option<&Owner> {
@@ -124,7 +134,7 @@ impl RmServer {
         })
     }
 
-    pub(super) fn owned_allocation(
+    pub(in crate::rmapi) fn owned_allocation(
         &mut self,
         client: u32,
         device: u32,
