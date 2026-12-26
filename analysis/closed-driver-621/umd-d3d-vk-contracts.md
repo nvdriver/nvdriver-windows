@@ -37,7 +37,7 @@ Key verified fields:
 | `PHYSICALADAPTERCAPS` | `15` | Node count (3D, Compute, Copy, Video Encode, Video Decode), paging node |
 | `DRIVERCAPS_EXT` | `25` | WDDM 2.4+ hardware scheduling / monitored fence / virtual addressing flags |
 | `WDDM_2_7_CAPS` / `3_0` / `3_2` | `26`, `27`, `34` | Hardware-accelerated GPU scheduling, WSL/CUDA paravirt, Work Graphs / Mesh Shaders |
-| `DDI_VERSION` | `29` | Negotiated `0x3300` (WDDM 3.3, verified `nvlddmkm.sys` `0x14195f175`) |
+| `WDDMDEVICECAPS` | `29` | Capabilities query; the recorded `0x3300` does not establish a [driver-model version](wddm-kmd-umd-boundary.md) |
 | `NODEMETADATA` | `46` | Engine type (`3D`, `Compute`, `Copy`, `VideoEncode`, `VideoDecode`) + friendly name |
 
 ---

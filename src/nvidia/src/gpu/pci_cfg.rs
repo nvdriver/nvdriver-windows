@@ -15,6 +15,15 @@
 //! Command at `+0x04` (bit 1 Memory Space Enable), Header Type at `+0x0e`,
 //! Base Address Registers at `+0x10..+0x28`.
 
+/// PCI function address (`domain:bus:slot.function`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PciAddress {
+    pub domain: u32,
+    pub bus: u8,
+    pub slot: u8,
+    pub function: u8,
+}
+
 /// PCI Command register bit 1: Memory Space Enable (MMIO BAR decoding).
 pub const PCI_COMMAND_MEMORY_SPACE: u16 = 0x0002;
 /// Value read from config space when the function does not answer.

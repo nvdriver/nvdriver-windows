@@ -57,17 +57,7 @@ const PT_SPAN_SHIFT: u32 = 21;
 const PT_ENTRY: u64 = 8;
 
 /// One framebuffer region entry from GSP-RM's region table (`GspFbRegionInfo`).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct FbRegion {
-    pub base: u64,
-    pub limit: u64,
-    pub reserved: u64,
-    pub performance: u32,
-    pub tag: u32,
-    pub support_compressed: bool,
-    pub support_iso: bool,
-    pub protected: bool,
-}
+pub use super::gsp_gmc::FbRegion;
 
 const fn round_up(x: u64, a: u64) -> u64 {
     x.div_ceil(a).saturating_mul(a)

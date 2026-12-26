@@ -228,7 +228,7 @@ Notes:
 flowchart TD
     UM["Windows User-Mode Clients<br/>(Desktop / DWM · Direct3D 11/12 · DirectML · Vulkan · OpenGL · CUDA / AI)"]
     UMD["User-Mode Driver Layer (UMD)<br/>(WDDM Graphics UMD · Vulkan ICD · OpenGL · CUDA / NVENC / NVDEC)"]
-    DXG["Windows Graphics Kernel<br/>(dxgkrnl.sys - WDDM 3.3)"]
+    DXG["Windows Graphics Kernel<br/>(dxgkrnl.sys)"]
     KMD["nvdriver_wddm.sys - Pure #![no_std] Rust<br/>(WDDM Miniport: PCIe/DMA/MSI-X, VidPn, VidMm/VidSch, NvAdminDevice)"]
     CORE["Pure #![no_std] Rust GPU Core (#![forbid(unsafe_code)])<br/>(HALs, MMU, FIFO/Runlists, GSP-RM & Pre-GSP, NVENC/NVDEC, Telemetry)"]
     HW["NVIDIA Discrete PCIe GPUs<br/>(Maxwell · Pascal · Volta · Turing · Ampere · Ada · Hopper · Blackwell · Rubin)"]

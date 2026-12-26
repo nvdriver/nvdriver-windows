@@ -98,6 +98,15 @@ pub mod gmcapi_cmd {
     pub const UNLOAD_SHUTDOWN: u64 = 8;
     pub const GSP_SUSPEND: u32 = 0x0001_0004;
     pub const GSP_RESUME_DONE: u32 = 0x0001_0005;
+    // Category 0x03: SCHED
+    pub const SCHED_CONTROL: u32 = 0x0003_0001;
+    pub const SCHED_RC_DONE: u32 = 0x0003_0002;
+    pub const SCHED_RC_RECOVER_RUNLIST: u32 = 0x0003_0003;
+    // Category 0x04: MEMORY_MGMT
+    pub const MMU_FAULT_QUEUED: u32 = 0x0004_0001;
+    // Category 0x05: GR (620+)
+    pub const GR_GET_GOLDEN_CTX_IMAGE_INFO: u32 = 0x0005_0001;
+    pub const GR_COPY_GOLDEN_CTX_IMAGE: u32 = 0x0005_0002;
 }
 
 #[inline]
@@ -430,6 +439,7 @@ pub mod event {
     pub const GSP_LOAD_EXEC_HS_BINARY: u32 = 0x1027;
     pub const PMU_HALTED: u32 = 0x1029;
     pub const ECC_POSSIBLE_ERR_FAST_PATH: u32 = 0x102a;
+    pub const NVLINK_ABM_FABRIC_HEALTH_MASK_UPDATE: u32 = 0x102d;
     pub const NUM_EVENTS_620: u32 = 0x102e;
 }
 

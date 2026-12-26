@@ -29,6 +29,7 @@ pub mod pde0_split;
 pub mod perf_heuristics;
 pub mod pushbuffer;
 pub mod r620_faults;
+pub mod r620_irq;
 pub mod r620_nonreplay;
 pub mod r620_poll;
 pub mod r620_service;
@@ -55,6 +56,8 @@ mod managed_tests;
 mod pde0_split_tests;
 #[cfg(test)]
 mod r620_faults_tests;
+#[cfg(test)]
+mod r620_irq_tests;
 #[cfg(test)]
 mod r620_nonreplay_tests;
 #[cfg(test)]
