@@ -5012,8 +5012,35 @@ unsafe extern "system" fn dxgk_ddi_present_to_hw_queue(
     h_hw_queue: Pvoid,
     args: Pvoid,
 ) -> NtStatusRaw {
-    if h_hw_queue.is_null() || args.is_null() {
+    // 621.47 14189aede..aeee: reject a missing queue or context first.
+    // SAFETY: Dxgkrnl holds the queue wrapper for this call. Never dereference owner.
+    if h_hw_queue.is_null() || unsafe { (*h_hw_queue.cast::<WddmHwQueueWrapper>()).owner } == 0 {
+        return nv_win_core::scheduler::indexed::dispatch::INVALID_HANDLE as NtStatusRaw;
+    }
+    if args.is_null() {
         return NtStatus::INVALID_PARAMETER.raw();
+    }
+    // DXGKARG_PRESENT (x64): optional UMD data, separate from DMA private output.
+    // SAFETY: Dxgkrnl supplies the full WDDM 2.6 arguments at PASSIVE_LEVEL.
+    let p = args.cast::<u8>();
+    let size = unsafe { p.add(0x98).cast::<u32>().read_unaligned() };
+    if size != 0 {
+        let data = unsafe { p.add(0xa0).cast::<*const u8>().read_unaligned() };
+        if !data.is_null() {
+            // 621.47 141918650: both record sizes have the same 16-byte header.
+            if !matches!(size, 0x1c | 0xc7) {
+                return NtStatus::ILLEGAL_INSTRUCTION.raw();
+            }
+            // SAFETY: the supplied buffer spans size bytes; no alignment is required.
+            let [magic, version, length, tag] = unsafe { data.cast::<[u32; 4]>().read_unaligned() };
+            if magic != nv_win_abi::wddm::NVL_ESC_SIGNATURE
+                || version >> 16 != 1
+                || length != size
+                || tag == 0
+            {
+                return NtStatus::ILLEGAL_INSTRUCTION.raw();
+            }
+        }
     }
     // Neither queue model emits the requested BLT into the DMA buffer yet.
     NtStatus::NOT_SUPPORTED.raw()

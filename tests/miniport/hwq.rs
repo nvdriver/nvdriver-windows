@@ -467,8 +467,8 @@ fn present_refuses_an_unimplemented_copy_in_both_queue_models() {
         with_adapter(mode, |ctx| {
             let mut c = context(ctx, 1, 0);
             let queue = create(&mut c);
-            // `DXGKARG_PRESENT` up to its flags.
-            let mut args = [0u64; 16];
+            // x64 DXGKARG_PRESENT through pPrivateDriverData.
+            let mut args = [0u64; 0xa8 / 8];
             args[0] = 0x1234_0000;
             args[1] = 0x1000;
             let before = args;
@@ -490,11 +490,61 @@ fn present_refuses_an_unimplemented_copy_in_both_queue_models() {
                         args.as_mut_ptr().cast(),
                     )
                 },
-                0xc000_000du32 as i32
+                0xc000_0008u32 as i32
             );
+            let owner = unsafe { core::mem::take(&mut (*queue).owner) };
+            let status = unsafe {
+                crate::dxgk::dxgk_ddi_present_to_hw_queue(queue.cast(), args.as_mut_ptr().cast())
+            };
+            unsafe { (*queue).owner = owner };
+            assert_eq!(status, 0xc000_0008u32 as i32);
+            assert_eq!(args, before);
             assert_eq!(unsafe { dxgk_ddi_destroy_hw_queue(queue.cast()) }, 0);
         });
     }
+}
+
+#[test]
+fn queue_present_checks_the_optional_driver_header_before_dma() {
+    const ILLEGAL: i32 = 0xc000_001du32 as i32;
+    with_adapter(Some(TRACK), |ctx| {
+        let mut c = context(ctx, 1, 0);
+        let queue = create(&mut c);
+        let check = |size: u32, data: *const u8, expected| {
+            let mut args = [0u64; 0xa8 / 8];
+            args[0x68 / 8] = 1 << 32; // Blt
+            args[0x98 / 8] = u64::from(size);
+            args[0xa0 / 8] = data as u64;
+            let before = args;
+            let result = unsafe {
+                crate::dxgk::dxgk_ddi_present_to_hw_queue(queue.cast(), args.as_mut_ptr().cast())
+            };
+            assert_eq!(result, expected);
+            assert_eq!(args, before);
+        };
+        check(1, core::ptr::null(), NOT_SUPPORTED);
+        let mut data = [0u8; 0xc8];
+        let data = &mut data[1..];
+        for size in [0, 1, 0x10, 0x1b, 0x1d, 0xc6] {
+            check(
+                size,
+                data.as_ptr(),
+                if size == 0 { NOT_SUPPORTED } else { ILLEGAL },
+            );
+        }
+        for size in [0x1cu32, 0xc7] {
+            for (i, word) in [0x4e56_4441, 0x0001_ffff, size, 1].into_iter().enumerate() {
+                data[i * 4..i * 4 + 4].copy_from_slice(&word.to_le_bytes());
+            }
+            check(size, data.as_ptr(), NOT_SUPPORTED);
+            for at in [0, 6, 8, 12] {
+                data[at] ^= 1;
+                check(size, data.as_ptr(), ILLEGAL);
+                data[at] ^= 1;
+            }
+        }
+        assert_eq!(unsafe { dxgk_ddi_destroy_hw_queue(queue.cast()) }, 0);
+    });
 }
 
 /// The path of a present: `DxgkDdiSignalMonitoredFence` writes the record and
