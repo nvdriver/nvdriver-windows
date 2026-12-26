@@ -6311,6 +6311,12 @@ fn drain_hw_queues(ctx: &mut WddmAdapterContext) -> bool {
         return true;
     };
     let _guard = unsafe { (&*(&raw const ctx.state_lock)).lock_raise_to_dpc() };
+    // A context that failed since its work was accepted starts nothing more.
+    for (handle, owner, _, _) in ctx.wddm_state.hwq.live() {
+        if ctx.wddm_state.context_failed(owner) {
+            ctx.hwq_run.drop_waiting(handle);
+        }
+    }
     let mut channels = QueueChannels {
         hw: unsafe { &mut *ctx.hw_exec },
         bar0: &mut ctx.bar0_map,
