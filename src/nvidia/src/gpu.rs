@@ -29,6 +29,7 @@ pub mod hwmon_12vhpwr;
 pub mod interrupts;
 pub mod intr_table;
 pub mod inventory;
+pub mod maxwell_clock;
 pub mod nvlink;
 pub mod oc_watchdog;
 pub mod ofa_nvjpg;
