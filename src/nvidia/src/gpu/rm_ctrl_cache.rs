@@ -884,9 +884,15 @@ fn large_cache_key(class: u32, cmd: u32, params: &[u8], mig_known_disabled: bool
         }
         // NV2080_CTRL_CMD_CLK_GET_PUBLIC_DOMAIN_INFO: flags (+0, 0 in), numEntries (+4, 1..=32),
         // entries[i].publicDomain (+8 + i*16). Immutable public -> internal clock domain map.
+        // Requires unused tail bytes beyond `8 + count * 16` to be zero so earlier caller bytes
+        // cannot leak into later callers or be overwritten on a cache hit.
         (0x2080, 0x2080_9064) if params.len() >= 8 && rd32(params, 0) == 0 => {
             let count = rd32(params, 4) as usize;
-            if count == 0 || count > 32 || 8 + count * 16 > params.len() {
+            if count == 0
+                || count > 32
+                || 8 + count * 16 > params.len()
+                || !all_zero(&params[8 + count * 16..])
+            {
                 return None;
             }
             let mut h = 0xcbf2_9ce4_8422_2325u64 ^ (count as u64);
@@ -960,6 +966,13 @@ fn scrub_large_slot_padding(cmd: u32, data: &mut [u8]) {
             }
             if count < 96 {
                 idx::zero(&mut data[8 + count * 20..]);
+            }
+        }
+        0x2080_9064 if data.len() >= 8 => {
+            let count = (rd32(data, 4) as usize).min(32);
+            let used = 8 + count * 16;
+            if used < data.len() {
+                idx::zero(&mut data[used..]);
             }
         }
         0x2080_a026 if data.len() == 532 => {
@@ -2392,5 +2405,49 @@ mod tests {
             let mut again = request(1464, 0);
             assert_eq!(cache.lookup(0x2080, 0x2080_012f, &mut again), want);
         }
+    }
+
+    #[test]
+    fn clk_public_domain_info_does_not_leak_unused_tail_bytes_across_callers() {
+        let mut cache = Box::new(RmCtrlCache::default());
+
+        // Caller 1 sends 1 entry in a 520-byte buffer with non-zero bytes after offset 24:
+        // must not produce a cache key or poison the cache with caller 1's tail bytes.
+        let mut caller1 = [0u8; 520];
+        wr32(&mut caller1, 4, 1);
+        wr32(&mut caller1, 8, 1);
+        caller1[24..32].copy_from_slice(&[0xde, 0xad, 0xbe, 0xef, 0x11, 0x22, 0x33, 0x44]);
+        let key1 = cache.pre_key(0x2080, 0x2080_9064, &caller1);
+        assert_eq!(key1, None);
+        wr32(&mut caller1, 12, 0x0000_0001);
+        cache.store(0x2080, 0x2080_9064, key1, &caller1);
+
+        // Caller 2 sends the same request with a zeroed unused tail: misses caller 1, then caches.
+        let mut caller2 = [0u8; 520];
+        wr32(&mut caller2, 4, 1);
+        wr32(&mut caller2, 8, 1);
+        assert!(!cache.try_get(0x2080, 0x2080_9064, &mut caller2));
+        let key2 = cache.pre_key(0x2080, 0x2080_9064, &caller2);
+        assert!(key2.is_some());
+        wr32(&mut caller2, 12, 0x0000_0001);
+        // Even if the reply buffer carried stray bytes in the unused tail on store, scrub them.
+        caller2[40] = 0xaa;
+        cache.store(0x2080, 0x2080_9064, key2, &caller2);
+
+        // Caller 3 sends a different non-zero unused tail: must miss and leave its tail intact.
+        let mut caller3 = [0u8; 520];
+        wr32(&mut caller3, 4, 1);
+        wr32(&mut caller3, 8, 1);
+        caller3[24..28].copy_from_slice(&[0x5a, 0x5b, 0x5c, 0x5d]);
+        assert!(!cache.try_get(0x2080, 0x2080_9064, &mut caller3));
+        assert_eq!(&caller3[24..28], &[0x5a, 0x5b, 0x5c, 0x5d]);
+
+        // Caller 4 sends a zeroed unused tail: hits and receives scrubbed zero tail bytes.
+        let mut caller4 = [0u8; 520];
+        wr32(&mut caller4, 4, 1);
+        wr32(&mut caller4, 8, 1);
+        assert!(cache.try_get(0x2080, 0x2080_9064, &mut caller4));
+        assert_eq!(rd32(&caller4, 12), 0x0000_0001);
+        assert!(caller4[24..].iter().all(|&b| b == 0));
     }
 }
