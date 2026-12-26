@@ -551,7 +551,8 @@ fn work_pending(hw: Option<&HwExecManager>) -> (bool, bool) {
 /// stopped. Only the client lanes' records are dropped: the paging lanes keep theirs.
 ///
 /// klog `OcStopCh`: 0 nothing owned work, 1 channels released, 2 not all released, 3 paging
-/// work in flight, 4 deadline passed before the shutdown began; and the records of the
+/// work in flight, 4 deadline passed before the shutdown began, 5 a channel is quarantined
+/// (its stop was not confirmed; b = how many); and the records of the
 /// routine it shares with the timeout reset (`TdrHung`, `TdrRebld`, `TdrPost`, `TdrDeadl`).
 ///
 /// # Safety
@@ -580,6 +581,13 @@ unsafe fn stop_channels_until(ctx: &mut WddmAdapterContext, deadline_us: u64) ->
     // SAFETY: the channel table changes only under the GSP owner, which is held.
     let (client, paging) = work_pending(unsafe { ctx.hw_exec.as_ref() });
     if !client {
+        // A quarantined channel is one whose stop was never confirmed: it owns no
+        // work as far as Windows is concerned, and may still run on the engine.
+        let unconfirmed = quarantined(unsafe { ctx.hw_exec.as_ref() });
+        if unconfirmed != 0 {
+            klog::record(b"OcStopCh", 5, unconfirmed as u64, 0, 0);
+            return StepResult::Failed;
+        }
         klog::record(b"OcStopCh", 0, 0, 0, 0);
         return StepResult::Done;
     }
@@ -609,11 +617,27 @@ unsafe fn stop_channels_until(ctx: &mut WddmAdapterContext, deadline_us: u64) ->
             true,
         )
     };
-    klog::record(b"OcStopCh", if released { 1 } else { 2 }, 0, 0, 0);
-    if released {
-        StepResult::Done
-    } else {
-        StepResult::Failed
+    // The shared routine counts a quarantined channel as released, which is right for
+    // the timeout reset (Windows must be able to go on) and wrong here: its stop got
+    // no reply, so the load is not known to have stopped and the next step is due.
+    let unconfirmed = quarantined(unsafe { ctx.hw_exec.as_ref() });
+    let (code, result) = stop_verdict(released, unconfirmed);
+    klog::record(b"OcStopCh", code, unconfirmed as u64, 0, 0);
+    result
+}
+
+/// Channels whose release did not finish (`HwStuck`).
+fn quarantined(hw: Option<&HwExecManager>) -> usize {
+    hw.map_or(0, HwExecManager::stuck_channels)
+}
+
+/// The `OcStopCh` code and the result of step 2 after the channel shutdown: done only
+/// when every channel was released and none is quarantined.
+fn stop_verdict(released: bool, quarantined: usize) -> (u64, StepResult) {
+    match (released, quarantined) {
+        (true, 0) => (1, StepResult::Done),
+        (true, _) => (5, StepResult::Failed),
+        (false, _) => (2, StepResult::Failed),
     }
 }
 

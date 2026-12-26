@@ -252,3 +252,35 @@ fn stop_channels_past_its_deadline_fails_the_step_and_touches_no_channel() {
         assert!(crate::dxgk::GspLockGuard::try_acquire(&ctx.gsp_lock).is_some());
     });
 }
+
+#[test]
+fn a_quarantined_channel_is_not_a_confirmed_stop() {
+    use crate::dxgk::HwExecManager;
+    assert_eq!(stop_verdict(true, 0), (1, StepResult::Done));
+    assert_eq!(stop_verdict(true, 1), (5, StepResult::Failed));
+    assert_eq!(stop_verdict(false, 0), (2, StepResult::Failed));
+    assert_eq!(stop_verdict(false, 2), (2, StepResult::Failed));
+    with_adapter(|ctx| {
+        ctx.hw_exec = unsafe { HwExecManager::alloc_uninit() };
+        assert!(!ctx.hw_exec.is_null());
+        // No channel owns work: done.
+        assert_eq!(unsafe { stop_channels(ctx) }, StepResult::Done);
+        // A channel whose release got no reply: it owns no work any more, but its
+        // stop was never confirmed, so the step fails and the watchdog goes on.
+        let ch = unsafe { &mut (*ctx.hw_exec).channels[0] };
+        ch.in_use = true;
+        ch.stuck = true;
+        ch.node_ordinal = 4;
+        assert_eq!(
+            work_pending(unsafe { ctx.hw_exec.as_ref() }),
+            (false, false)
+        );
+        assert_eq!(unsafe { stop_channels(ctx) }, StepResult::Failed);
+        let ch = unsafe { &mut (*ctx.hw_exec).channels[0] };
+        ch.in_use = false;
+        ch.stuck = false;
+        assert_eq!(unsafe { stop_channels(ctx) }, StepResult::Done);
+        unsafe { crate::nt::ExFreePoolWithTag(ctx.hw_exec.cast(), crate::nt::NVWIN_POOL_TAG) };
+        ctx.hw_exec = core::ptr::null_mut();
+    });
+}
