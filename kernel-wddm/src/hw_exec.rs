@@ -594,6 +594,10 @@ pub fn retire_translations_gb202(bar0: &mut impl MmioAccess) -> bool {
 
 /// Returns whether both the translation invalidate and the cache
 /// invalidate were seen complete within the local bounds.
+///
+/// Stops immediately and returns `false` on `u32::MAX` reads of `BAR0_UFLUSH_FB_FLUSH`
+/// or `BAR0_MMU_INVALIDATE` (GPU lost / PCIe master-abort) so `DISPATCH_LEVEL` spinlocks
+/// never burn hundreds of thousands of master-abort reads during surprise removal.
 #[inline(never)]
 fn flush_tlb_gb202_locked(bar0: &mut impl MmioAccess) -> bool {
     PT_DIRTY.store(false, Ordering::Release);
@@ -601,7 +605,15 @@ fn flush_tlb_gb202_locked(bar0: &mut impl MmioAccess) -> bool {
     // Drain posted BAR1 PCIe writes into FB/L2 (NV_UFLUSH_FB_FLUSH = 0x0007_0000).
     bar0.write32(BAR0_UFLUSH_FB_FLUSH, 1);
     let mut fb_spins = 0u32;
-    while (bar0.read32(BAR0_UFLUSH_FB_FLUSH) & 0x3) != 0 && fb_spins < 50_000 {
+    loop {
+        let v = bar0.read32(BAR0_UFLUSH_FB_FLUSH);
+        if v == u32::MAX {
+            fence(Ordering::SeqCst);
+            return false;
+        }
+        if (v & 0x3) == 0 || fb_spins >= 50_000 {
+            break;
+        }
         core::hint::spin_loop();
         fb_spins += 1;
     }
@@ -609,7 +621,15 @@ fn flush_tlb_gb202_locked(bar0: &mut impl MmioAccess) -> bool {
     let mut translated = false;
     while attempt < 2 {
         let mut spins = 0u32;
-        while (bar0.read32(BAR0_MMU_INVALIDATE) & 0x8000_0000) != 0 && spins < 100_000 {
+        loop {
+            let v = bar0.read32(BAR0_MMU_INVALIDATE);
+            if v == u32::MAX {
+                fence(Ordering::SeqCst);
+                return false;
+            }
+            if (v & 0x8000_0000) == 0 || spins >= 100_000 {
+                break;
+            }
             core::hint::spin_loop();
             spins += 1;
         }
@@ -618,9 +638,17 @@ fn flush_tlb_gb202_locked(bar0: &mut impl MmioAccess) -> bool {
         let mut status = bar0.read32(BAR0_MMU_INVALIDATE);
         spins = 0;
         while (status & 0x8000_0000) != 0 && spins < 100_000 {
+            if status == u32::MAX {
+                fence(Ordering::SeqCst);
+                return false;
+            }
             core::hint::spin_loop();
             status = bar0.read32(BAR0_MMU_INVALIDATE);
             spins += 1;
+        }
+        if status == u32::MAX {
+            fence(Ordering::SeqCst);
+            return false;
         }
         // Retry once if HW reported SKIPPED (bit 30).
         if (status & 0x4000_0000) == 0 {

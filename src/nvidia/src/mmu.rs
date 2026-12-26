@@ -7,6 +7,7 @@ pub mod activation;
 pub mod bar1;
 pub mod deadline;
 pub mod directory;
+pub mod flush;
 pub mod host_aperture;
 pub mod process;
 pub mod progress;

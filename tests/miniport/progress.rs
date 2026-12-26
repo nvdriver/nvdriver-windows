@@ -100,8 +100,38 @@ fn retirement_requires_a_completed_invalidate() {
             done,
             "{status:#x} {request:#x} {completed:#x}"
         );
-        assert!(bar.triggers.get() >= 2);
+        if status == u32::MAX {
+            assert_eq!(bar.triggers.get(), 1);
+        } else {
+            assert!(bar.triggers.get() >= 2);
+        }
     }
+}
+
+#[test]
+fn bus_loss_stops_flush_and_retire_without_spinning() {
+    struct DeadBar0 {
+        reads: Cell<usize>,
+    }
+
+    impl MmioAccess for DeadBar0 {
+        fn read32(&self, _offset: u32) -> u32 {
+            self.reads.set(self.reads.get() + 1);
+            u32::MAX
+        }
+
+        fn write32(&mut self, _offset: u32, _value: u32) {}
+    }
+
+    let mut bar = DeadBar0 {
+        reads: Cell::new(0),
+    };
+    super::flush_tlb_gb202(&mut bar);
+    assert_eq!(bar.reads.get(), 1);
+
+    bar.reads.set(0);
+    assert!(!super::retire_translations_gb202(&mut bar));
+    assert_eq!(bar.reads.get(), 2);
 }
 
 /// The first invalidate completes; every later one stays pending.
