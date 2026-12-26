@@ -20,6 +20,7 @@ pub mod ioctl;
 pub mod kepler_ce;
 pub mod kepler_host;
 pub mod lock_order;
+pub mod managed;
 pub mod mmu_v1;
 pub mod mmu_v2;
 pub mod mmu_v3;
@@ -48,6 +49,8 @@ mod gpu_ops_tests;
 mod hmm_faults_tests;
 #[cfg(test)]
 mod lock_order_tests;
+#[cfg(test)]
+mod managed_tests;
 #[cfg(test)]
 mod pde0_split_tests;
 #[cfg(test)]

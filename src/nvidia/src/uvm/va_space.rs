@@ -956,9 +956,7 @@ impl ManagedPolicy {
     }
 }
 
-/// Bitmask of UVM processors (bit 0 = CPU, bit `gpu_id + 1` = GPU `gpu_id`).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct ProcessorMask(pub u64);
+pub use super::managed::ProcessorMask;
 
 /// `uvm_va_range_type_t` with the state each type carries.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
