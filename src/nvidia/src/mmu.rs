@@ -5,13 +5,18 @@
 
 pub mod activation;
 pub mod bar1;
+pub mod bar2;
 pub mod deadline;
 pub mod directory;
+pub mod engine_discovery;
 pub mod fault_decode;
 pub mod fault_ring;
+pub mod fault_setup;
 pub mod flush;
 pub mod gr_fault;
+pub mod gv100_channel;
 pub mod host_aperture;
+pub mod init;
 pub mod kepler_page_table;
 pub mod kepler_pte;
 pub mod nbsi_prefix;

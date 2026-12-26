@@ -2,6 +2,7 @@
 //! Mirrors `nvdriver/src/nvidia/src/gpu.rs` for Windows WDDM miniport states.
 
 pub mod ada_tensor_unlock;
+pub mod bringup;
 pub mod chip_arch;
 pub mod clock;
 pub mod cuda_limit;
@@ -68,6 +69,8 @@ pub mod telemetry_validity;
 pub mod thermal_channels;
 pub mod thermal_sensor;
 pub mod thermal_vbios_table;
+pub mod thread_timeout;
+pub mod timeout;
 pub mod vbios_voltage_map;
 pub mod vbios_voltage_map_eval;
 pub mod video_falcon;
@@ -93,6 +96,38 @@ pub enum AdapterLifecycle {
     Started,
     Stopped,
     Removed,
+}
+
+/// GPU runtime execution variant used by HAL dispatch tables (`Vf`, `PfKernelOnly`, `PfMonolithic`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
+pub enum RuntimeVariant {
+    Vf = 1,
+    PfKernelOnly = 2,
+    PfMonolithic = 3,
+}
+
+impl RuntimeVariant {
+    pub const fn hal_index(self) -> u16 {
+        match self {
+            Self::Vf => 0,
+            Self::PfKernelOnly => 1,
+            Self::PfMonolithic => 2,
+        }
+    }
+}
+
+impl TryFrom<u32> for RuntimeVariant {
+    type Error = NvStatus;
+
+    fn try_from(value: u32) -> Result<Self, NvStatus> {
+        match value {
+            1 => Ok(Self::Vf),
+            2 => Ok(Self::PfKernelOnly),
+            3 => Ok(Self::PfMonolithic),
+            _ => Err(NvStatus::NOT_SUPPORTED),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
