@@ -1581,9 +1581,9 @@ pub mod pre_gsp_boot {
     pub const WPR_INFO_INDEX_WPR1_ADDR_LO: u32 = 2;
     pub const WPR_INFO_INDEX_WPR1_ADDR_HI: u32 = 3;
 
-    // FECS / GPCCS golden context registers
-    pub const NV_PGRAPH_PRI_FECS_CTXSW_MAILBOX_0: u32 = 0x0040_9040;
-    pub const NV_PGRAPH_PRI_FECS_CTXSW_MAILBOX_1: u32 = 0x0040_9044;
+    // FECS / GPCCS golden context registers (`NV_PGRAPH_PRI_FECS_CTXSW_MAILBOX(0)/(1)`)
+    pub const NV_PGRAPH_PRI_FECS_CTXSW_MAILBOX_0: u32 = 0x0040_9800;
+    pub const NV_PGRAPH_PRI_FECS_CTXSW_MAILBOX_1: u32 = 0x0040_9804;
     pub const NV_PGRAPH_PRI_FECS_METHOD_DATA: u32 = 0x0040_9500;
     pub const NV_PGRAPH_PRI_FECS_METHOD_PUSH: u32 = 0x0040_9504;
     pub const FECS_METHOD_HALT_PIPELINE: u32 = 0x0000_0004;
@@ -1793,6 +1793,8 @@ pub mod pre_gsp_boot {
     }
 
     /// Falcon IMEM write sequence via `falcon_base + 0x180/0x184/0x188 + port*16`.
+    /// Emits an incrementing `IMEMT` tag before the first word and at every crossed
+    /// 256-byte (64-word) IMEM block boundary, matching `falcon_imem::load`.
     pub fn falcon_imem_write_mmio(
         falcon_base: u32,
         port: u32,
@@ -1802,7 +1804,26 @@ pub mod pre_gsp_boot {
         words: &[u32],
         out: &mut [MmioOp],
     ) -> Result<usize, NvStatus> {
-        if (imem_offset & 3) != 0 || port >= 4 || out.len() < words.len() + 2 {
+        if (imem_offset & 3) != 0 || port >= 4 {
+            return Err(NvStatus(0x1f));
+        }
+        let tag_writes: usize = if words.is_empty() {
+            1
+        } else {
+            let byte_len = u32::try_from(words.len())
+                .ok()
+                .and_then(|n| n.checked_mul(4))
+                .ok_or(NvStatus(0x1f))?;
+            let end_byte = imem_offset.checked_add(byte_len).ok_or(NvStatus(0x1f))?;
+            let first_block = imem_offset >> 8;
+            let last_block = (end_byte - 1) >> 8;
+            (last_block - first_block + 1) as usize
+        };
+        let needed = 1usize
+            .checked_add(tag_writes)
+            .and_then(|n| n.checked_add(words.len()))
+            .ok_or(NvStatus(0x1f))?;
+        if out.len() < needed {
             return Err(NvStatus(0x1f));
         }
         let imemc = falcon_base + FALCON_IMEMC_BASE + port * 16;
@@ -1812,23 +1833,37 @@ pub mod pre_gsp_boot {
         if secure {
             ctrl |= FALCON_MEMC_SECURE;
         }
-        out[0] = MmioOp::Write32 {
+        let mut cursor = 0usize;
+        out[cursor] = MmioOp::Write32 {
             reg: imemc,
             val: ctrl,
         };
-        out[1] = MmioOp::Write32 {
-            reg: imemt,
-            val: tag as u32,
-        };
-        let mut i = 0;
-        while i < words.len() {
-            out[i + 2] = MmioOp::Write32 {
-                reg: imemd,
-                val: words[i],
+        cursor += 1;
+        if words.is_empty() {
+            out[cursor] = MmioOp::Write32 {
+                reg: imemt,
+                val: u32::from(tag),
             };
-            i += 1;
+            return Ok(cursor + 1);
         }
-        Ok(words.len() + 2)
+        let mut current_tag = tag;
+        for (i, &word) in words.iter().enumerate() {
+            let byte_addr = imem_offset + (i as u32) * 4;
+            if i == 0 || (byte_addr & 0xff) == 0 {
+                out[cursor] = MmioOp::Write32 {
+                    reg: imemt,
+                    val: u32::from(current_tag),
+                };
+                cursor += 1;
+                current_tag = current_tag.wrapping_add(1);
+            }
+            out[cursor] = MmioOp::Write32 {
+                reg: imemd,
+                val: word,
+            };
+            cursor += 1;
+        }
+        Ok(cursor)
     }
 
     /// Encode FECS method push for Maxwell/Pascal GR golden context discovery/creation
@@ -6143,6 +6178,113 @@ mod tests {
                 (0x9e8, 32, 0x20),
                 (0x1e68, 64, 0x1000),
             ]
+        );
+    }
+
+    #[test]
+    fn fecs_method_push_uses_ctxsw_mailbox0_and_imem_write_emits_block_tags() {
+        // FECS answers arrive on NV_PGRAPH_PRI_FECS_CTXSW_MAILBOX(0) == 0x409800.
+        assert_eq!(
+            pre_gsp_boot::NV_PGRAPH_PRI_FECS_CTXSW_MAILBOX_0,
+            pre_gsp_boot::NV_PGRAPH_PRI_FECS_CTXSW_MAILBOX0
+        );
+        assert_eq!(
+            pre_gsp_boot::NV_PGRAPH_PRI_FECS_CTXSW_MAILBOX_0,
+            0x0040_9800
+        );
+        let ops =
+            pre_gsp_boot::fecs_method_push_mmio(pre_gsp_boot::FECS_METHOD_DISCOVER_IMAGE_SIZE, 0);
+        assert_eq!(
+            ops,
+            [
+                MmioOp::Write32 {
+                    reg: 0x0040_9800,
+                    val: 0
+                },
+                MmioOp::Write32 {
+                    reg: pre_gsp_boot::NV_PGRAPH_PRI_FECS_METHOD_DATA,
+                    val: 0
+                },
+                MmioOp::Write32 {
+                    reg: pre_gsp_boot::NV_PGRAPH_PRI_FECS_METHOD_PUSH,
+                    val: 0x10
+                },
+                MmioOp::Read32 { reg: 0x0040_9800 },
+            ]
+        );
+
+        // Multi-block IMEM upload (65 words = 260 bytes) needs 1 IMEMC + 2 IMEMT + 65 IMEMD = 68 ops.
+        let words = [0x1234_5678u32; 65];
+        let mut short = vec![MmioOp::Read32 { reg: 0 }; 67];
+        assert_eq!(
+            pre_gsp_boot::falcon_imem_write_mmio(
+                pre_gsp_boot::FECS_FALCON_BASE,
+                0,
+                0,
+                0x10,
+                false,
+                &words,
+                &mut short,
+            ),
+            Err(NvStatus(0x1f))
+        );
+        let mut buf = vec![MmioOp::Read32 { reg: 0 }; 68];
+        let count = pre_gsp_boot::falcon_imem_write_mmio(
+            pre_gsp_boot::FECS_FALCON_BASE,
+            0,
+            0,
+            0x10,
+            false,
+            &words,
+            &mut buf,
+        )
+        .unwrap();
+        assert_eq!(count, 68);
+        let imemt = pre_gsp_boot::FECS_FALCON_BASE + pre_gsp_boot::FALCON_IMEMT_BASE;
+        assert_eq!(
+            buf[1],
+            MmioOp::Write32 {
+                reg: imemt,
+                val: 0x10
+            }
+        );
+        // Word 64 starts block 1 (byte offset 256) and must emit tag 0x11 right before IMEMD.
+        assert_eq!(
+            buf[66],
+            MmioOp::Write32 {
+                reg: imemt,
+                val: 0x11
+            }
+        );
+
+        // Unaligned start crossing a 256-byte boundary (0xfc..0x104): 2 words need 2 tags -> 5 ops.
+        let cross = [0xaaaa_aaaa, 0xbbbb_bbbb];
+        let mut cross_buf = [MmioOp::Read32 { reg: 0 }; 5];
+        let cross_n = pre_gsp_boot::falcon_imem_write_mmio(
+            pre_gsp_boot::PMU_FALCON_BASE,
+            1,
+            0xfc,
+            7,
+            true,
+            &cross,
+            &mut cross_buf,
+        )
+        .unwrap();
+        assert_eq!(cross_n, 5);
+        let pmu_imemt1 = pre_gsp_boot::PMU_FALCON_BASE + pre_gsp_boot::FALCON_IMEMT_BASE + 16;
+        assert_eq!(
+            cross_buf[1],
+            MmioOp::Write32 {
+                reg: pmu_imemt1,
+                val: 7
+            }
+        );
+        assert_eq!(
+            cross_buf[3],
+            MmioOp::Write32 {
+                reg: pmu_imemt1,
+                val: 8
+            }
         );
     }
 }
