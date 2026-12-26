@@ -11,7 +11,8 @@
 //! - A stop that ends in step 5 without having restored the defaults restores them there.
 //! - A back off ends, and a stop resumes, only [`HYSTERESIS_MC`] below the back off
 //!   threshold, on a tick that has a reading, and with no fault, power or fan condition
-//!   standing. A stop lasts at least [`MIN_STOP_MS`]. Nothing resumes after step 5.
+//!   standing. A back off lasts at least [`MIN_BACK_OFF_MS`] (`Limits::hold_ms`), a stop at
+//!   least [`MIN_STOP_MS`]. Nothing resumes after step 5.
 
 /// Sampling period.
 pub const PERIOD_MS: u64 = 100;
@@ -36,17 +37,30 @@ pub const HYSTERESIS_MC: i32 = 3_000;
 /// stop lasted about 200 ms.
 pub const MIN_STOP_MS: u64 = 5_000;
 
-/// Thresholds in millidegrees Celsius.
+/// A back off is held at least this long, however fast the sensor falls. Measured on the
+/// RTX 5090 with the hysteresis alone (build 20.0.16.2626): a bursty compute load moved the
+/// sensor 4 to 6 C inside 2 s (55.4, 49.0, 55.2, 51.5 ...) and gave 4 back offs with 4
+/// restores in 6.3 s. The hold delays only the return to watching: the stop threshold, the
+/// "still rising" comparison and a lost sensor act during it as before.
+pub const MIN_BACK_OFF_MS: u64 = 10_000;
+/// Bounds of a test override of the hold: never shorter than the "still rising" comparison,
+/// which has to happen before a back off can end.
+pub const HOLD_MIN_MS: u64 = RISING_CHECK_MS;
+pub const HOLD_MAX_MS: u64 = 60_000;
+
+/// Thresholds in millidegrees Celsius, and the minimum time a back off is held.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Limits {
     pub back_off_mc: i32,
     pub stop_mc: i32,
+    pub hold_ms: u64,
 }
 
 impl Limits {
     pub const DEFAULT: Self = Self {
         back_off_mc: 83_000,
         stop_mc: 87_000,
+        hold_ms: MIN_BACK_OFF_MS,
     };
 
     /// The defaults, lowered to the given whole degrees where given. A threshold can be made
@@ -61,6 +75,19 @@ impl Limits {
         Self {
             back_off_mc: lower(Self::DEFAULT.back_off_mc, back_off_c).min(stop_mc),
             stop_mc,
+            hold_ms: Self::DEFAULT.hold_ms,
+        }
+    }
+
+    /// The same thresholds with the hold of a back off replaced, for tests: a value of
+    /// zero or none leaves it, any other is kept inside [`HOLD_MIN_MS`]..=[`HOLD_MAX_MS`].
+    pub fn with_hold_ms(self, hold_ms: Option<u32>) -> Self {
+        match hold_ms {
+            Some(ms) if ms != 0 => Self {
+                hold_ms: u64::from(ms).clamp(HOLD_MIN_MS, HOLD_MAX_MS),
+                ..self
+            },
+            _ => self,
         }
     }
 }
@@ -384,8 +411,12 @@ impl Watchdog {
                     return self.begin_stop(Reason::SensorLost);
                 }
                 // A standing fault, power or fan condition keeps the back off: one back
-                // off for as long as it is reported, not one every hold time.
-                if self.rising_checked && clear {
+                // off for as long as it is reported, not one every hold time. A sensor
+                // that falls fast does not end it before the hold either.
+                if self.rising_checked
+                    && clear
+                    && now.saturating_sub(self.backed_off_at) >= self.limits.hold_ms
+                {
                     self.watch(input.armed);
                 }
                 Action::None
@@ -676,11 +707,87 @@ mod tests {
         assert_eq!(w.tick(&at(2300, 82)), Action::None);
         assert_eq!(w.tick(&at(2400, 80)), Action::None);
         assert_eq!(w.state(), State::BackedOff);
+        // Below the hysteresis, but the back off is younger than its hold.
         assert_eq!(w.tick(&at(2500, 79)), Action::None);
+        assert_eq!(w.state(), State::BackedOff);
+        assert_eq!(w.tick(&at(100 + MIN_BACK_OFF_MS - 100, 79)), Action::None);
+        assert_eq!(w.state(), State::BackedOff);
+        assert_eq!(w.tick(&at(100 + MIN_BACK_OFF_MS, 79)), Action::None);
         assert_eq!(w.state(), State::Watching);
         // A new excursion backs off again.
-        assert_eq!(w.tick(&at(2600, 83)), Action::RestoreDefaults);
+        assert_eq!(
+            w.tick(&at(200 + MIN_BACK_OFF_MS, 83)),
+            Action::RestoreDefaults
+        );
         assert_eq!(w.back_offs(), 2);
+    }
+
+    #[test]
+    fn a_bursty_load_backs_off_once_inside_the_hold() {
+        // Measured on the RTX 5090 with the hysteresis alone (threshold 55 C): readings
+        // 55.4, 49.0, 55.2, 51.5, 55.6, 52.0, 55.1 gave 4 back offs in 6.3 s.
+        let limits = Limits::stricter(Some(55), Some(60));
+        let mut w = Watchdog::new(limits);
+        w.tick(&at(0, 40));
+        let mut restores = 0;
+        let readings = [55_386, 48_968, 55_242, 51_535, 55_648, 51_972, 55_125];
+        for (i, mc) in readings.into_iter().enumerate() {
+            let now = 1000 + i as u64 * 1000;
+            let mut input = at(now, 0);
+            input.temp_mc = Some(mc);
+            let action = w.tick(&input);
+            if action == Action::RestoreDefaults {
+                restores += 1;
+                w.result(action, StepResult::Done, now);
+            } else {
+                assert_eq!(action, Action::None);
+            }
+            assert_eq!(w.state(), State::BackedOff);
+        }
+        assert_eq!((w.back_offs(), restores, w.stops()), (1, 1, 0));
+        // Cool after the hold: watching again, and the next crossing is a new back off.
+        assert_eq!(w.tick(&at(1000 + MIN_BACK_OFF_MS, 45)), Action::None);
+        assert_eq!(w.state(), State::Watching);
+    }
+
+    #[test]
+    fn the_hold_does_not_delay_a_stop() {
+        // Still rising at the comparison, inside the hold.
+        let mut w = backed_off(100, 83);
+        assert_eq!(w.tick(&at(2100, 84)), Action::BlockSubmissions);
+        assert_eq!(w.reason(), Reason::StillRising);
+        // The stop threshold, inside the hold and after a cool reading.
+        let mut w = backed_off(100, 83);
+        assert_eq!(w.tick(&at(2100, 70)), Action::None);
+        assert_eq!(w.state(), State::BackedOff);
+        assert_eq!(w.tick(&at(5000, 87)), Action::BlockSubmissions);
+        assert_eq!(w.reason(), Reason::Temperature);
+        // Readings lost inside the hold.
+        let mut w = backed_off(100, 83);
+        assert_eq!(w.tick(&at(2100, 70)), Action::None);
+        w.tick(&missing(3000));
+        assert_eq!(w.tick(&missing(3500)), Action::BlockSubmissions);
+        assert_eq!(w.reason(), Reason::SensorLost);
+    }
+
+    #[test]
+    fn a_test_hold_is_kept_inside_its_bounds() {
+        assert_eq!(L.with_hold_ms(None), L);
+        assert_eq!(L.with_hold_ms(Some(0)), L);
+        assert_eq!(L.with_hold_ms(Some(1)).hold_ms, HOLD_MIN_MS);
+        assert_eq!(L.with_hold_ms(Some(4_000)).hold_ms, 4_000);
+        assert_eq!(L.with_hold_ms(Some(u32::MAX)).hold_ms, HOLD_MAX_MS);
+        // The thresholds are untouched, and a shorter hold is the one used.
+        let limits = Limits::stricter(Some(40), Some(45)).with_hold_ms(Some(3_000));
+        assert_eq!((limits.back_off_mc, limits.stop_mc), (40_000, 45_000));
+        let mut w = Watchdog::new(limits);
+        w.tick(&at(0, 30));
+        assert_eq!(w.tick(&at(100, 41)), Action::RestoreDefaults);
+        w.result(Action::RestoreDefaults, StepResult::Done, 100);
+        assert_eq!(w.tick(&at(3000, 30)), Action::None);
+        assert_eq!(w.state(), State::BackedOff);
+        assert_eq!(w.tick(&at(3100, 30)), Action::None);
+        assert_eq!(w.state(), State::Watching);
     }
 
     #[test]
@@ -712,13 +819,22 @@ mod tests {
             t += PERIOD_MS;
         }
         assert_eq!((w.back_offs(), w.stops()), (1, 0));
-        // The fault is no longer reported: back to watching.
+        // The fault is no longer reported: back to watching, once the hold is over.
+        let t = t.max(100 + MIN_BACK_OFF_MS);
         assert_eq!(w.tick(&at(t, 60)), Action::None);
         assert_eq!(w.state(), State::Watching);
     }
 
     #[test]
     fn a_back_off_is_not_left_on_a_tick_without_a_reading() {
+        // With the shortest hold, so that the comparison is what decides.
+        let backed_off = |now: u64, temp_c: i32| {
+            let mut w = Watchdog::new(L.with_hold_ms(Some(1)));
+            w.tick(&at(0, 60));
+            assert_eq!(w.tick(&at(now, temp_c)), Action::RestoreDefaults);
+            w.result(Action::RestoreDefaults, StepResult::Done, now);
+            w
+        };
         let mut w = backed_off(100, 84);
         assert_eq!(w.tick(&at(2100, 70)), Action::None);
         assert_eq!(w.state(), State::Watching);
@@ -804,9 +920,9 @@ mod tests {
     fn a_short_gap_in_the_readings_after_the_comparison_is_not_a_loss() {
         let mut w = backed_off(100, 84);
         assert_eq!(w.tick(&at(2100, 84)), Action::None);
-        assert_eq!(w.tick(&missing(2200)), Action::None);
-        assert_eq!(w.tick(&missing(2600)), Action::None);
-        assert_eq!(w.tick(&at(2650, 79)), Action::None);
+        assert_eq!(w.tick(&missing(MIN_BACK_OFF_MS + 200)), Action::None);
+        assert_eq!(w.tick(&missing(MIN_BACK_OFF_MS + 600)), Action::None);
+        assert_eq!(w.tick(&at(MIN_BACK_OFF_MS + 650, 79)), Action::None);
         assert_eq!(w.state(), State::Watching);
     }
 
@@ -817,6 +933,8 @@ mod tests {
         assert_eq!(w.tick(&missing(600)), Action::RestoreDefaults);
         w.result(Action::RestoreDefaults, StepResult::Done, 600);
         assert_eq!(w.tick(&at(2600, 60)), Action::None);
+        assert_eq!(w.state(), State::BackedOff);
+        assert_eq!(w.tick(&at(600 + MIN_BACK_OFF_MS, 60)), Action::None);
         assert_eq!(w.state(), State::Watching);
     }
 
@@ -1217,7 +1335,8 @@ mod tests {
             Limits::stricter(Some(40), Some(45)),
             Limits {
                 back_off_mc: 40_000,
-                stop_mc: 45_000
+                stop_mc: 45_000,
+                ..L
             }
         );
         // A stop threshold below the back off threshold lowers both.
@@ -1225,14 +1344,16 @@ mod tests {
             Limits::stricter(None, Some(50)),
             Limits {
                 back_off_mc: 50_000,
-                stop_mc: 50_000
+                stop_mc: 50_000,
+                ..L
             }
         );
         assert_eq!(
             Limits::stricter(Some(60), Some(50)),
             Limits {
                 back_off_mc: 50_000,
-                stop_mc: 50_000
+                stop_mc: 50_000,
+                ..L
             }
         );
     }

@@ -172,6 +172,113 @@ fn forced_step_two_failure_walks_steps_three_and_four_to_five() {
     });
 }
 
+/// The test value that delays step 1: nothing is refused when step 1 is reported, and the
+/// refusal is in place once step 2 has run, also when step 2 is forced to fail.
+#[test]
+fn delayed_block_refuses_only_after_step_two() {
+    for extra in [0, FORCE_STEP2_FAILS] {
+        with_adapter(|ctx| {
+            let mut rt = Runtime::new();
+            let arming = test_arming(FORCE_SENSOR_LOST | FORCE_BLOCK_AFTER_STEP2 | extra);
+            let mut t = 1000;
+            // Watching, lost after 500 ms, the failed restore starts the stop.
+            for _ in 0..6 {
+                unsafe { rt.tick(ctx, t, &arming) };
+                t += 100;
+            }
+            assert_eq!(report(ctx)[W_STATE], State::Blocking as u32);
+            // Step 1 reported done, nothing refused.
+            unsafe { rt.tick(ctx, t, &arming) };
+            t += 100;
+            let words = report(ctx);
+            assert_eq!(words[W_STATE], State::Preempting as u32);
+            assert_eq!(words[W_LAST_ACTION], Action::BlockSubmissions as u32);
+            assert!(!ctx.oc.blocked());
+            // Step 2 has run: refused from here on.
+            unsafe { rt.tick(ctx, t, &arming) };
+            let words = report(ctx);
+            assert_eq!(words[W_LAST_ACTION] & 0xff, Action::PreemptChannels as u32);
+            assert!(ctx.oc.blocked());
+            let expected = if extra == 0 {
+                State::Stopped
+            } else {
+                State::AdapterReset
+            };
+            assert_eq!(words[W_STATE], expected as u32);
+            unsafe { rt.release() };
+        });
+    }
+}
+
+/// Step 2 pending until its bound under the delayed refusal: nothing was refused while it
+/// was asked again, and submissions are refused from the next step on.
+#[test]
+fn delayed_block_refuses_when_step_two_runs_out_of_time() {
+    with_adapter(|ctx| {
+        let mut rt = Runtime::new();
+        let arming = test_arming(FORCE_SENSOR_LOST | FORCE_BLOCK_AFTER_STEP2);
+        let mut t = 1000;
+        for _ in 0..7 {
+            unsafe { rt.tick(ctx, t, &arming) };
+            t += 100;
+        }
+        assert_eq!(report(ctx)[W_STATE], State::Preempting as u32);
+        // SAFETY: the mutex is resident in the fixture for the whole closure.
+        let held =
+            unsafe { crate::sync::DispatchMutex::acquire_resident(&raw const ctx.dispatch_mutex) };
+        assert!(held.is_some());
+        let mut pending = 0;
+        for _ in 0..20 {
+            unsafe { rt.tick(ctx, t, &arming) };
+            t += 100;
+            let words = report(ctx);
+            if words[W_STATE] != State::Preempting as u32 {
+                break;
+            }
+            assert_eq!(
+                words[W_LAST_ACTION],
+                Action::PreemptChannels as u32 | 1 << 8
+            );
+            assert!(!ctx.oc.blocked());
+            pending += 1;
+        }
+        assert!(pending >= 1);
+        assert_eq!(report(ctx)[W_STATE], State::AdapterReset as u32);
+        // The step after the one that ran out of time begins the refusal.
+        unsafe { rt.tick(ctx, t, &arming) };
+        assert!(ctx.oc.blocked());
+        for _ in 0..4 {
+            t += 100;
+            unsafe { rt.tick(ctx, t, &arming) };
+        }
+        let words = report(ctx);
+        assert_eq!(words[W_STATE], State::Unknown as u32);
+        assert_eq!(words[W_BLOCKED], 1);
+        drop(held);
+        unsafe { rt.release() };
+    });
+}
+
+/// `Trial\OcHoldMs` replaces the hold of a back off inside its bounds, with the test bit only.
+#[test]
+fn test_hold_reaches_the_limits_only_with_the_test_bit() {
+    use crate::hw_exec::{EXP_GIVEN, EXP_OC_WATCHDOG_TEST};
+    use nv_win_core::gpu::oc_watchdog::{HOLD_MAX_MS, MIN_BACK_OFF_MS};
+    configure(Some(40), Some(45), None, Some(u32::MAX));
+    EXP_GIVEN.set(Some(0));
+    let arming = Arming::current();
+    assert!(!arming.armed);
+    assert_eq!(arming.limits, Limits::DEFAULT);
+    EXP_GIVEN.set(Some(EXP_OC_WATCHDOG_TEST));
+    let arming = Arming::current();
+    assert!(arming.armed);
+    assert_eq!(arming.limits.hold_ms, HOLD_MAX_MS);
+    configure(Some(40), Some(45), None, None);
+    assert_eq!(Arming::current().limits.hold_ms, MIN_BACK_OFF_MS);
+    configure(None, None, None, None);
+    EXP_GIVEN.set(None);
+}
+
 #[test]
 fn refused_submissions_are_counted() {
     with_adapter(|ctx| {

@@ -2564,6 +2564,7 @@ unsafe extern "system" fn dxgk_ddi_start_device(
         unsafe { driver_settings::trial_dword("OcBackOffC") },
         unsafe { driver_settings::trial_dword("OcStopC") },
         unsafe { driver_settings::trial_dword("OcForce") },
+        unsafe { driver_settings::trial_dword("OcHoldMs") },
     );
     unsafe { (*ptr).oc.reset() };
     // Completion by interrupt (issue #153); absent on an installed system.
