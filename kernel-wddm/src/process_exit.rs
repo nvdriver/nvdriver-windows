@@ -85,9 +85,42 @@ pub fn add_adapter(ctx: *mut WddmAdapterContext) {
     }
 }
 
+/// Pins `DRAIN_USERS` so `remove_adapter` waits before `StopDevice` tears down `gsp_session` or
+/// BAR0. Callers must only invoke this while already holding `ADAPTERS_LOCK`, a [`DrainGuard`],
+/// or `admin::AdapterUse`, and must pair every call with [`unpin_drain_user`].
+#[inline]
+pub(crate) fn pin_drain_user() {
+    DRAIN_USERS.fetch_add(1, Ordering::SeqCst);
+}
+
+/// Releases a pin acquired via [`pin_drain_user`].
+#[inline]
+pub(crate) fn unpin_drain_user() {
+    DRAIN_USERS.fetch_sub(1, Ordering::SeqCst);
+}
+
+/// Waits at `PASSIVE_LEVEL` until all in-flight `on_process_notify` drains and fallback
+/// CUDA-limit retry threads have released their `DRAIN_USERS` pins.
+pub(crate) fn wait_for_drain_users() {
+    let interval: i64 = -10_000;
+    while DRAIN_USERS.load(Ordering::SeqCst) != 0 {
+        if crate::sync::SpinLock::current_irql() != crate::nt::PASSIVE_LEVEL {
+            core::hint::spin_loop();
+            continue;
+        }
+        unsafe { crate::nt::KeDelayExecutionThread(0, 0, &interval) };
+    }
+}
+
 /// Hides an adapter from the callback and waits for any in-flight `PASSIVE_LEVEL` CUDA-limit
-/// teardown drain to finish. On return the callback no longer uses `ctx`.
+/// teardown drain or fallback retry thread to finish. On return the callback no longer uses `ctx`.
 pub fn remove_adapter(ctx: *mut WddmAdapterContext) {
+    // Signal any sleeping fallback CUDA-limit retry thread to exit immediately.
+    if !ctx.is_null() {
+        unsafe {
+            (*ctx).cuda_limit_retry_stop.store(true, Ordering::SeqCst);
+        }
+    }
     // SAFETY: called at PASSIVE_LEVEL without any other lock.
     {
         let _guard = unsafe { ADAPTERS_LOCK.lock_raise_to_dpc() };
@@ -97,16 +130,9 @@ pub fn remove_adapter(ctx: *mut WddmAdapterContext) {
             }
         }
     }
-    // Wait until any `on_process_notify` thread that pinned the adapter under `ADAPTERS_LOCK`
+    // Wait until any `on_process_notify` thread or fallback retry worker that pinned the adapter
     // has finished its `0x0080_2004` drain before `StopDevice` stops GSP or unmaps BAR0.
-    let interval: i64 = -10_000;
-    while DRAIN_USERS.load(Ordering::SeqCst) != 0 {
-        if crate::sync::SpinLock::current_irql() != crate::nt::PASSIVE_LEVEL {
-            core::hint::spin_loop();
-            continue;
-        }
-        unsafe { crate::nt::KeDelayExecutionThread(0, 0, &interval) };
-    }
+    wait_for_drain_users();
 }
 
 /// Frees one client of `pid` on the adapter in `slot`. The locks are dropped between clients so
