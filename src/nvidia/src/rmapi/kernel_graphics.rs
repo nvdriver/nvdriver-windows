@@ -3,6 +3,7 @@
 //!
 //! Ported from `nvdriver/nvdriver#2836` (`e3006cd6`), `#![no_std]` and `#![forbid(unsafe_code)]`.
 
+use crate::gpu::chip_arch::BootId;
 use nv_win_abi::NvStatus;
 
 /// `NV2080_CTRL_CMD_GR_GET_SM_ISSUE_THROTTLE_CTRL` (flags `0x8`, no `ROUTE_TO_PHYSICAL`: CPU-RM).
@@ -10,6 +11,132 @@ pub const CMD_GET_SM_ISSUE_THROTTLE_CTRL: u32 = 0x2080_123d;
 /// `NV2080_CTRL_CMD_INTERNAL_STATIC_KGR_GET_SM_ISSUE_THROTTLE_CTRL`: GSP-RM's static list,
 /// one list per GR engine (`NV2080_CTRL_INTERNAL_GR_MAX_ENGINES` = 8).
 pub const CMD_INTERNAL_STATIC_GET_SM_ISSUE_THROTTLE_CTRL: u32 = 0x2080_0b05;
+/// `NV0080_CTRL_CMD_INTERNAL_KGR_INIT_BUG4208224_WAR` (`ctrl0080internal.h:143`, 1-byte
+/// `NvBool bTeardown`: `0` = init after creating the TU10x GR scrubber channel, `1` = teardown).
+pub const CMD_INTERNAL_KGR_INIT_BUG4208224_WAR: u32 = 0x0080_2046;
+/// Exact byte length of `NV0080_CTRL_INTERNAL_KGR_INIT_BUG4208224_WAR_PARAMS` (`NvBool bTeardown`).
+pub const BUG4208224_WAR_PARAMS_BYTES: usize = 1;
+
+/// Reserved RM handles for the driver's TU10x Bug 4208224 GR scrubber channel
+/// (`kgraphicsInitializeBug4208224WAR_TU102`, `nvdriver/nvdriver` `c5292f29`, `#246`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GrScrubberHandles {
+    pub client: u32,
+    pub device: u32,
+    pub subdevice: u32,
+    pub group: u32,
+    pub vas: u32,
+    pub channel: u32,
+    pub gr_3d: u32,
+}
+
+/// Static handles matching `nvdriver/nvdriver` `kernel_client::GR_SCRUBBER` (`0xc1e0_f004`).
+pub const GR_SCRUBBER_HANDLES: GrScrubberHandles = GrScrubberHandles {
+    client: 0xc1e0_f004,
+    device: 0xcaf0_0000,
+    subdevice: 0xcaf0_0001,
+    group: 0xcaf0_0002,
+    vas: 0xdada_0042,
+    channel: 0xdada_0045,
+    gr_3d: 0xdada_0046,
+};
+
+/// Returns `true` when GSP-RM requires the Bug 4208224 GR scrubber channel workaround
+/// (`kgraphicsInitializeBug4208224WAR_HAL` -> `_TU102` on TU102, TU104, and TU106 only).
+///
+/// Without this channel, FECS raises an interrupt at each GR context load (~1.5 ms stall per
+/// switch). TU116/TU117 and all non-Turing families do not need it.
+#[inline]
+pub const fn needs_gr_scrubber(boot_id: BootId) -> bool {
+    boot_id.architecture == 0x160 && matches!(boot_id.implementation, 2 | 4 | 6)
+}
+
+/// Lifecycle tracker for NVIDIA's TU10x Bug 4208224 GR scrubber channel (`#246`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct GrScrubberWar {
+    active: bool,
+}
+
+impl GrScrubberWar {
+    pub const fn new() -> Self {
+        Self { active: false }
+    }
+
+    #[inline]
+    pub const fn is_active(&self) -> bool {
+        self.active
+    }
+
+    /// Starts the TU10x GR scrubber channel after golden context initialization if required.
+    ///
+    /// - No-ops when already active, `is_zero_fb`, `is_virtual`, or `!needs_gr_scrubber(boot_id)`.
+    /// - Calls `alloc_channel(GR_SCRUBBER_HANDLES)` and then sends
+    ///   [`CMD_INTERNAL_KGR_INIT_BUG4208224_WAR`] (`bTeardown = 0`) via `send_ctrl`.
+    /// - Retains the channel (`active = true`) on `Ok(NvStatus::OK)`; on any failure invokes
+    ///   `free_channel(GR_SCRUBBER_HANDLES)` and returns the failing status.
+    pub fn start(
+        &mut self,
+        boot_id: BootId,
+        is_zero_fb: bool,
+        is_virtual: bool,
+        alloc_channel: impl FnOnce(GrScrubberHandles) -> Result<(), NvStatus>,
+        send_ctrl: impl FnOnce(u32, u32, u32, &mut [u8]) -> Result<NvStatus, NvStatus>,
+        free_channel: impl FnOnce(GrScrubberHandles),
+    ) -> Result<bool, NvStatus> {
+        if self.active || is_zero_fb || is_virtual || !needs_gr_scrubber(boot_id) {
+            return Ok(false);
+        }
+        if let Err(err) = alloc_channel(GR_SCRUBBER_HANDLES) {
+            free_channel(GR_SCRUBBER_HANDLES);
+            return Err(err);
+        }
+        let mut params = [0u8; BUG4208224_WAR_PARAMS_BYTES];
+        match send_ctrl(
+            GR_SCRUBBER_HANDLES.client,
+            GR_SCRUBBER_HANDLES.device,
+            CMD_INTERNAL_KGR_INIT_BUG4208224_WAR,
+            &mut params,
+        ) {
+            Ok(NvStatus::OK) => {
+                self.active = true;
+                Ok(true)
+            }
+            Ok(st) => {
+                free_channel(GR_SCRUBBER_HANDLES);
+                Err(st)
+            }
+            Err(err) => {
+                free_channel(GR_SCRUBBER_HANDLES);
+                Err(err)
+            }
+        }
+    }
+
+    /// Tears down the TU10x GR scrubber channel (`kgraphicsTeardownBug4208224State_TU102`) before
+    /// GSP-RM unload: sends [`CMD_INTERNAL_KGR_INIT_BUG4208224_WAR`] with `bTeardown = 1`, then
+    /// always frees `GR_SCRUBBER_HANDLES.client`. Returns `(ctrl_result, free_result)` when
+    /// active, or `None` when inactive.
+    pub fn stop(
+        &mut self,
+        send_ctrl: impl FnOnce(u32, u32, u32, &mut [u8]) -> Result<NvStatus, NvStatus>,
+        free_client: impl FnOnce(u32) -> Result<NvStatus, NvStatus>,
+    ) -> Option<(Result<NvStatus, NvStatus>, Result<NvStatus, NvStatus>)> {
+        if !self.active {
+            return None;
+        }
+        self.active = false;
+        let mut params = [1u8; BUG4208224_WAR_PARAMS_BYTES];
+        let ctrl = send_ctrl(
+            GR_SCRUBBER_HANDLES.client,
+            GR_SCRUBBER_HANDLES.device,
+            CMD_INTERNAL_KGR_INIT_BUG4208224_WAR,
+            &mut params,
+        );
+        let freed = free_client(GR_SCRUBBER_HANDLES.client);
+        Some((ctrl, freed))
+    }
+}
+
 /// `NV2080_CTRL_GR_SM_ISSUE_THROTTLE_CTRL_MAX_LIST_SIZE`.
 pub const SM_ISSUE_THROTTLE_MAX_LIST: u32 = 0xff;
 /// One list: `smIssueThrottleCtrlListSize` (`u32`) + 255 `{ index: u32, data: u32 }` pairs.
@@ -85,6 +212,7 @@ pub fn sm_issue_throttle_ctrl(params: &mut [u8], table: Option<&[u8]>) -> NvStat
 mod tests {
     extern crate std;
     use super::*;
+    use std::vec::Vec;
 
     fn list(entries: &[(u32, u32)]) -> std::vec::Vec<u8> {
         let mut b = std::vec![0u8; SM_ISSUE_THROTTLE_LIST_BYTES];
@@ -158,6 +286,134 @@ mod tests {
         assert_eq!(
             sm_issue_throttle_ctrl(&mut short, Some(&table)),
             INVALID_PARAM_STRUCT
+        );
+    }
+
+    #[test]
+    fn gr_scrubber_war_targets_tu102_tu104_tu106_and_manages_lifecycle() {
+        for (boot0, expected) in [
+            (0x1620_00a1u32, true), // TU102
+            (0x1640_00a1, true),    // TU104
+            (0x1660_00a1, true),    // TU106
+            (0x1670_00a1, false),   // TU117
+            (0x1680_00a1, false),   // TU116
+            (0x1720_00a1, false),   // GA102
+            (0x1920_00a1, false),   // AD102
+            (0x1b20_00a1, false),   // GB202
+        ] {
+            let id = BootId::decode(boot0, boot0);
+            assert_eq!(needs_gr_scrubber(id), expected, "boot0 {boot0:#x}");
+        }
+
+        let tu102 = BootId::decode(0x1620_00a1, 0x1620_00a1);
+        let mut war = GrScrubberWar::new();
+
+        // Zero-FB or virtual GPU skips allocation and control.
+        assert_eq!(
+            war.start(
+                tu102,
+                true,
+                false,
+                |_| unreachable!(),
+                |_, _, _, _| unreachable!(),
+                |_| unreachable!()
+            ),
+            Ok(false)
+        );
+        assert_eq!(
+            war.start(
+                tu102,
+                false,
+                true,
+                |_| unreachable!(),
+                |_, _, _, _| unreachable!(),
+                |_| unreachable!()
+            ),
+            Ok(false)
+        );
+
+        // Control failure cleans up channel and leaves war inactive.
+        let mut freed = false;
+        assert_eq!(
+            war.start(
+                tu102,
+                false,
+                false,
+                |_| Ok(()),
+                |c, d, cmd, p| {
+                    assert_eq!(c, GR_SCRUBBER_HANDLES.client);
+                    assert_eq!(d, GR_SCRUBBER_HANDLES.device);
+                    assert_eq!(cmd, CMD_INTERNAL_KGR_INIT_BUG4208224_WAR);
+                    assert_eq!(p, &[0]);
+                    Ok(NvStatus::NOT_SUPPORTED)
+                },
+                |_| freed = true,
+            ),
+            Err(NvStatus::NOT_SUPPORTED)
+        );
+        assert!(freed);
+        assert!(!war.is_active());
+
+        // Successful start activates WAR; second start is a no-op; stop sends bTeardown=1 then frees client.
+        assert_eq!(
+            war.start(
+                tu102,
+                false,
+                false,
+                |h| {
+                    assert_eq!(h, GR_SCRUBBER_HANDLES);
+                    Ok(())
+                },
+                |_, _, _, p| {
+                    assert_eq!(p, &[0]);
+                    Ok(NvStatus::OK)
+                },
+                |_| panic!("must not free on success"),
+            ),
+            Ok(true)
+        );
+        assert!(war.is_active());
+        assert_eq!(
+            war.start(
+                tu102,
+                false,
+                false,
+                |_| unreachable!(),
+                |_, _, _, _| unreachable!(),
+                |_| unreachable!()
+            ),
+            Ok(false)
+        );
+
+        let order = core::cell::RefCell::new(Vec::new());
+        let res = war.stop(
+            |c, d, cmd, p| {
+                order.borrow_mut().push(("ctrl", c, d, cmd, p[0]));
+                Err(NvStatus::TIMEOUT) // Even on ctrl failure, client must still be freed.
+            },
+            |c| {
+                order.borrow_mut().push(("free", c, 0, 0, 0));
+                Ok(NvStatus::OK)
+            },
+        );
+        assert_eq!(res, Some((Err(NvStatus::TIMEOUT), Ok(NvStatus::OK))));
+        assert!(!war.is_active());
+        assert_eq!(
+            *order.borrow(),
+            [
+                (
+                    "ctrl",
+                    GR_SCRUBBER_HANDLES.client,
+                    GR_SCRUBBER_HANDLES.device,
+                    CMD_INTERNAL_KGR_INIT_BUG4208224_WAR,
+                    1
+                ),
+                ("free", GR_SCRUBBER_HANDLES.client, 0, 0, 0),
+            ]
+        );
+        assert_eq!(
+            war.stop(|_, _, _, _| unreachable!(), |_| unreachable!()),
+            None
         );
     }
 }
