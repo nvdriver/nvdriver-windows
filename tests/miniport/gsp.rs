@@ -5957,3 +5957,263 @@ fn register_hotplug_event_live_allocates_enables_and_tracks_post_event() {
         assert_eq!(s.rpc_seq, 3);
     }
 }
+
+#[test]
+fn disp_common_0073_lazy_alloc_reuse_refusal_and_unresolved_paths() {
+    use nv_win_core::gpu::gsp_rpc::{
+        unpack_message_620, RmAllocHeader, RM_ALLOC_HEADER_BYTES, RM_CONTROL_HEADER_BYTES,
+    };
+
+    let push_alloc_reply = |f: &mut Fixture,
+                            slot: u32,
+                            seq: u32,
+                            client: u32,
+                            parent: u32,
+                            object: u32,
+                            class: u32,
+                            status: u32| {
+        let mut body = [0u8; RM_ALLOC_HEADER_BYTES];
+        let hdr = RmAllocHeader {
+            client,
+            parent,
+            object,
+            class,
+            status,
+            params_size: 0,
+        };
+        hdr.encode(&[], &mut body).unwrap();
+        let mut rpc = RpcHeader::request(func::GSP_RM_ALLOC, body.len() as u32, seq, 0);
+        rpc.rpc_result = 0;
+        let mut page = [0u8; MSG_PAGE_BYTES];
+        pack_message_620(&mut page, NVDM_TYPE_RM_RPC, &rpc, &body, false, None).unwrap();
+        f.page(slot).copy_from_slice(&page);
+    };
+
+    let push_ctrl_reply = |f: &mut Fixture,
+                           slot: u32,
+                           seq: u32,
+                           client: u32,
+                           object: u32,
+                           cmd: u32,
+                           status: u32,
+                           params: &[u8]| {
+        let total = RM_CONTROL_HEADER_BYTES + params.len();
+        let mut body = std::vec![0u8; total];
+        for (i, v) in [
+            client,
+            object,
+            cmd,
+            status,
+            params.len() as u32,
+            0,
+            0,
+            0,
+            0,
+            0,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            body[4 * i..4 * i + 4].copy_from_slice(&v.to_le_bytes());
+        }
+        body[RM_CONTROL_HEADER_BYTES..].copy_from_slice(params);
+        let mut rpc = RpcHeader::request(func::GSP_RM_CONTROL, total as u32, seq, 0);
+        rpc.rpc_result = 0;
+        let mut page = [0u8; MSG_PAGE_BYTES];
+        pack_message_620(&mut page, NVDM_TYPE_RM_RPC, &rpc, &body, false, None).unwrap();
+        f.page(slot).copy_from_slice(&page);
+    };
+
+    // 1. First 0x0073_0102 lazily allocates NV04_DISPLAY_COMMON (0x0073) under
+    //    (internal_client, internal_device) with 0-byte params and forwards the control;
+    //    second 0x0073_0107 reuses the cached handle with zero extra ALLOC RPCs.
+    {
+        let mut f = Fixture::new();
+        let s = unsafe { &mut *f.session };
+        s.ready = true;
+        s.static_info.internal_client = 0xc1d0_0001;
+        s.static_info.internal_device = 0x0080_0001;
+        s.internal_subdevice = 0x2080_0001;
+
+        let mut heads_out = [0u8; 12];
+        heads_out[8..12].copy_from_slice(&4u32.to_le_bytes());
+        let mut supported_out = [0u8; 12];
+        supported_out[4..8].copy_from_slice(&0x0000_001fu32.to_le_bytes());
+
+        push_alloc_reply(
+            &mut f,
+            0,
+            0,
+            0xc1d0_0001,
+            0x0080_0001,
+            GspRuntimeSession::INTERNAL_DISP_COMMON_HANDLE,
+            GspRuntimeSession::INTERNAL_DISP_COMMON_CLASS,
+            0,
+        );
+        push_ctrl_reply(
+            &mut f,
+            1,
+            1,
+            0xc1d0_0001,
+            GspRuntimeSession::INTERNAL_DISP_COMMON_HANDLE,
+            0x0073_0102,
+            0,
+            &heads_out,
+        );
+        push_ctrl_reply(
+            &mut f,
+            2,
+            2,
+            0xc1d0_0001,
+            GspRuntimeSession::INTERNAL_DISP_COMMON_HANDLE,
+            0x0073_0107,
+            0,
+            &supported_out,
+        );
+        f.bar.write32(NV_PGSP_QUEUE_TAIL_0, 3);
+
+        let mut p1 = [0u8; 12];
+        assert_eq!(
+            s.forward_rm_control_live(&mut f.bar, 0x0073_0102, &mut p1),
+            Ok(NvStatus::OK)
+        );
+        assert_eq!(
+            s.internal_disp_common,
+            GspRuntimeSession::INTERNAL_DISP_COMMON_HANDLE
+        );
+        assert_eq!(u32::from_le_bytes(p1[8..12].try_into().unwrap()), 4);
+        assert_eq!(s.rpc_seq, 2);
+
+        let mut p2 = [0u8; 12];
+        assert_eq!(
+            s.forward_rm_control_live(&mut f.bar, 0x0073_0107, &mut p2),
+            Ok(NvStatus::OK)
+        );
+        assert_eq!(u32::from_le_bytes(p2[4..8].try_into().unwrap()), 0x1f);
+        assert_eq!(
+            s.rpc_seq, 3,
+            "second 0x0073 control must reuse cached internal_disp_common without re-allocating"
+        );
+
+        let mem = unsafe { s.shm_dma.as_ref().unwrap().as_bytes() };
+        let off0 = s.queues.cmdq_entry(0) as usize;
+        let (_, rpc0, body0) =
+            unpack_message_620(&mem[off0..off0 + MSG_PAGE_BYTES], false).unwrap();
+        assert_eq!(rpc0.function, func::GSP_RM_ALLOC);
+        let (alloc_req, alloc_params) = RmAllocHeader::decode(body0).unwrap();
+        assert_eq!(alloc_req.client, 0xc1d0_0001);
+        assert_eq!(alloc_req.parent, 0x0080_0001);
+        assert_eq!(
+            alloc_req.object,
+            GspRuntimeSession::INTERNAL_DISP_COMMON_HANDLE
+        );
+        assert_eq!(
+            alloc_req.class,
+            GspRuntimeSession::INTERNAL_DISP_COMMON_CLASS
+        );
+        assert!(alloc_params.is_empty());
+
+        let off1 = s.queues.cmdq_entry(1) as usize;
+        let (_, rpc1, body1) =
+            unpack_message_620(&mem[off1..off1 + MSG_PAGE_BYTES], false).unwrap();
+        assert_eq!(rpc1.function, func::GSP_RM_CONTROL);
+        assert_eq!(
+            u32::from_le_bytes(body1[4..8].try_into().unwrap()),
+            GspRuntimeSession::INTERNAL_DISP_COMMON_HANDLE
+        );
+        assert_eq!(
+            u32::from_le_bytes(body1[8..12].try_into().unwrap()),
+            0x0073_0102
+        );
+    }
+
+    // 2. GSP-RM refusal of NV04_DISPLAY_COMMON (e.g. displayless GPU) returns Ok(NOT_SUPPORTED)
+    //    without caching the handle or sending the control RPC.
+    {
+        let mut f = Fixture::new();
+        let s = unsafe { &mut *f.session };
+        s.ready = true;
+        s.static_info.internal_client = 0xc1d0_0001;
+        s.static_info.internal_device = 0x0080_0001;
+
+        push_alloc_reply(
+            &mut f,
+            0,
+            0,
+            0xc1d0_0001,
+            0x0080_0001,
+            GspRuntimeSession::INTERNAL_DISP_COMMON_HANDLE,
+            GspRuntimeSession::INTERNAL_DISP_COMMON_CLASS,
+            NvStatus::NOT_SUPPORTED.0,
+        );
+        f.bar.write32(NV_PGSP_QUEUE_TAIL_0, 1);
+
+        let mut p = [0u8; 12];
+        assert_eq!(
+            s.forward_rm_control_live(&mut f.bar, 0x0073_0102, &mut p),
+            Ok(NvStatus::NOT_SUPPORTED)
+        );
+        assert_eq!(s.internal_disp_common, 0);
+        assert_eq!(s.rpc_seq, 1);
+    }
+
+    // 3. Unresolved allocation (mismatched reply tuple -> INVALID_DATA) blocks subsequent
+    //    allocation attempts on the same firmware session with NV_ERR_INVALID_STATE (0x40).
+    {
+        let mut f = Fixture::new();
+        let s = unsafe { &mut *f.session };
+        s.ready = true;
+        s.static_info.internal_client = 0xc1d0_0001;
+        s.static_info.internal_device = 0x0080_0001;
+
+        push_alloc_reply(
+            &mut f,
+            0,
+            0,
+            0xc1d0_0001,
+            0x0080_0001,
+            0xdead_0073,
+            GspRuntimeSession::INTERNAL_DISP_COMMON_CLASS,
+            0,
+        );
+        f.bar.write32(NV_PGSP_QUEUE_TAIL_0, 1);
+
+        let mut p = [0u8; 12];
+        assert_eq!(
+            s.forward_rm_control_live(&mut f.bar, 0x0073_0102, &mut p),
+            Err(NvStatus::INVALID_DATA)
+        );
+        assert_eq!(s.internal_disp_common, 0);
+        assert_eq!(s.rpc_seq, 1);
+        assert_eq!(
+            s.forward_rm_control_live(&mut f.bar, 0x0073_0102, &mut p),
+            Err(NvStatus(0x40))
+        );
+        assert_eq!(
+            s.rpc_seq, 1,
+            "unresolved single-instance 0x0073 must not issue a second alloc"
+        );
+    }
+
+    // 4. Oversized control params or missing internal_device fail before issuing any RPC.
+    {
+        let mut f = Fixture::new();
+        let s = unsafe { &mut *f.session };
+        s.ready = true;
+        s.static_info.internal_client = 0xc1d0_0001;
+        s.static_info.internal_device = 0;
+
+        let mut p = [0u8; 12];
+        assert_eq!(
+            s.forward_rm_control_live(&mut f.bar, 0x0073_0101, &mut p),
+            Err(NvStatus::NOT_SUPPORTED)
+        );
+        s.static_info.internal_device = 0x0080_0001;
+        let mut huge = std::vec![0u8; s.wire_buf.len()];
+        assert_eq!(
+            s.forward_rm_control_live(&mut f.bar, 0x0073_0101, &mut huge),
+            Err(NvStatus::INVALID_ARGUMENT)
+        );
+        assert_eq!(s.rpc_seq, 0);
+    }
+}

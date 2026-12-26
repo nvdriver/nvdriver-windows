@@ -430,6 +430,11 @@ pub struct GspRuntimeSession {
     pub hotplug_events: u32,
     /// `data` (`info32`) word carried by the most recent hotplug `POST_EVENT`.
     pub last_hotplug_data: u32,
+    /// Lazily allocated `NV04_DISPLAY_COMMON` (`0x0073`) handle under `(internal_client, internal_device)`.
+    pub internal_disp_common: u32,
+    /// Set when `NV04_DISPLAY_COMMON` allocation went unresolved so the single-instance class
+    /// is not allocated a second time on the same firmware session.
+    disp_common_unresolved: bool,
     /// Recovery events (`RC_TRIGGERED`) received since the session was
     /// allocated, wrapping. The firmware answers the requests it left
     /// unanswered for a hung channel after this event.
@@ -563,6 +568,8 @@ impl GspRuntimeSession {
             (*ptr).hotplug_registered = false;
             (*ptr).hotplug_events = 0;
             (*ptr).last_hotplug_data = 0;
+            (*ptr).internal_disp_common = 0;
+            (*ptr).disp_common_unresolved = false;
             (*ptr).power_range = None;
             (*ptr).power_default_mw = None;
             (*ptr).power_set_seen = false;
@@ -1344,6 +1351,8 @@ impl GspRuntimeSession {
         self.hotplug_registered = false;
         self.hotplug_events = 0;
         self.last_hotplug_data = 0;
+        self.internal_disp_common = 0;
+        self.disp_common_unresolved = false;
         self.r620_engines = None;
         self.config.clear();
         self.commands = CommandQueue::new(0);
@@ -2541,8 +2550,15 @@ impl GspRuntimeSession {
         Err(self.wait_expired(func::GSP_RM_CONTROL, seq))
     }
 
-    /// Forwards one flat `NV0080` or `NV2080` RM control live to RTX 5090 GSP-RM using the
-    /// internal GSP shadow handles `(internal_client, internal_device / internal_subdevice)`.
+    /// Class ID of `NV04_DISPLAY_COMMON` (`0x0073`), allocated once per internal device
+    /// for forwarding flat `0x0073_xxxx` display controls live to GSP-RM (`#280`).
+    pub const INTERNAL_DISP_COMMON_CLASS: u32 = 0x0073;
+    /// Dedicated internal handle for `NV04_DISPLAY_COMMON` under `(internal_client, internal_device)`,
+    /// disjoint from `hw_exec`'s `0x7700_0001..` dynamic handle range.
+    pub const INTERNAL_DISP_COMMON_HANDLE: u32 = 0x0073_0001;
+
+    /// Forwards one flat `NV0073`, `NV0080`, or `NV2080` RM control live to RTX 5090 GSP-RM using
+    /// the internal GSP shadow handles `(internal_client, internal_disp_common / internal_device / internal_subdevice)`.
     #[inline(never)]
     pub fn forward_rm_control_live(
         &mut self,
@@ -2560,6 +2576,18 @@ impl GspRuntimeSession {
             return self.query_ce_caps_v2(bar0, params);
         }
         let target_obj = match cmd >> 16 {
+            0x0073 => {
+                let total = nv_win_core::gpu::gsp_rpc::RM_CONTROL_HEADER_BYTES
+                    .checked_add(params.len())
+                    .ok_or(NvStatus::INVALID_ARGUMENT)?;
+                if total > self.wire_buf.len() {
+                    return Err(NvStatus::INVALID_ARGUMENT);
+                }
+                match self.ensure_internal_disp_common(bar0)? {
+                    Ok(handle) => handle,
+                    Err(rm_status) => return Ok(rm_status),
+                }
+            }
             0x0080 => self.static_info.internal_device,
             0x2080 => self.internal_subdevice,
             _ => return Err(NvStatus::NOT_SUPPORTED),
@@ -2696,6 +2724,57 @@ impl GspRuntimeSession {
             self.hotplug_registered = true;
         }
         Ok(st)
+    }
+
+    /// Lazily allocates one `NV04_DISPLAY_COMMON` (`0x0073`) object under
+    /// `(internal_client, internal_device)` with 0-byte params and caches its handle for the
+    /// lifetime of the current GSP-RM session (`#280`).
+    #[inline(never)]
+    fn ensure_internal_disp_common(
+        &mut self,
+        bar0: &mut MappedBar0,
+    ) -> Result<Result<u32, NvStatus>, NvStatus> {
+        let client = self.static_info.internal_client;
+        let device = self.static_info.internal_device;
+        if !self.ready || client == 0 || device == 0 {
+            return Err(NvStatus::NOT_SUPPORTED);
+        }
+        if self.internal_disp_common != 0 {
+            return Ok(Ok(self.internal_disp_common));
+        }
+        if let Some(status) = self.refusal() {
+            return Err(status);
+        }
+        if self.disp_common_unresolved {
+            return Err(NvStatus(0x40));
+        }
+        if self.control_deadline_us != 0 && now_us() >= self.control_deadline_us {
+            return Err(NvStatus::TIMEOUT);
+        }
+        match self.forward_rm_alloc_live(
+            bar0,
+            client,
+            device,
+            Self::INTERNAL_DISP_COMMON_HANDLE,
+            Self::INTERNAL_DISP_COMMON_CLASS,
+            &mut [],
+        ) {
+            AllocReceipt::Accepted => {
+                self.internal_disp_common = Self::INTERNAL_DISP_COMMON_HANDLE;
+                Ok(Ok(Self::INTERNAL_DISP_COMMON_HANDLE))
+            }
+            AllocReceipt::Absent(st) => {
+                if let Some(refusal) = self.refusal() {
+                    Err(refusal)
+                } else {
+                    Ok(Err(st))
+                }
+            }
+            AllocReceipt::Unresolved(e) => {
+                self.disp_common_unresolved = true;
+                Err(e)
+            }
+        }
     }
 
     /// `NV2080_CTRL_CMD_GR_GET_SM_ISSUE_THROTTLE_CTRL` (`0x2080_123d`, 2,044 B):
@@ -2993,6 +3072,8 @@ impl GspRuntimeSession {
         self.hotplug_registered = false;
         self.hotplug_events = 0;
         self.last_hotplug_data = 0;
+        self.internal_disp_common = 0;
+        self.disp_common_unresolved = false;
         self.power_range = None;
         self.power_default_mw = None;
         self.power_set_seen = false;
