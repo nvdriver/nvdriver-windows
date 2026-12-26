@@ -401,6 +401,9 @@ pub struct GspRuntimeSession {
     /// allocated, wrapping. The firmware answers the requests it left
     /// unanswered for a hung channel after this event.
     pub rc_events: u32,
+    /// Open for a while after a fault notice: events without a decoder are
+    /// logged raw in it (issue 277). Zero-valid.
+    fault_window: nv_win_core::gpu::fault_notice::EventWindow,
     /// Power limit range the firmware reported, once a query of the policy table succeeded.
     power_range: Option<nv_win_core::rmapi::set_gate::PowerRange>,
     /// The default power limit the policy table of this firmware session reports (the
@@ -817,6 +820,35 @@ impl GspRuntimeSession {
                                 u64::from(fault.exception),
                                 u64::from(rpc.sequence),
                             );
+                            // The whole event, raw: which channel the
+                            // firmware blamed, for which error, and the
+                            // fault block where it carries one (issue 277).
+                            let payload = &body[RPC_HEADER_BYTES..RPC_HEADER_BYTES + plen];
+                            let w: [u32; 3] = fault_notice::words(payload);
+                            klog::record(
+                                b"GspRcA",
+                                plen as u64,
+                                u64::from(w[0]),
+                                u64::from(w[1]),
+                                u64::from(w[2]),
+                            );
+                            // The rest, three words a record: `GspRcW`
+                            // with the index of its first word.
+                            for (n, chunk) in payload
+                                .chunks(12)
+                                .enumerate()
+                                .skip(1)
+                                .take(fault_notice::RC_EXTRA_RECORDS)
+                            {
+                                let w: [u32; 3] = fault_notice::words(chunk);
+                                klog::record(
+                                    b"GspRcW",
+                                    n as u64 * 3,
+                                    u64::from(w[0]),
+                                    u64::from(w[1]),
+                                    u64::from(w[2]),
+                                );
+                            }
                             if fault.exception == 31 {
                                 klog::record(
                                     b"GspFlt",
@@ -837,10 +869,32 @@ impl GspRuntimeSession {
                         Ok(None) if rpc.function == event::MMU_FAULT_QUEUED => {
                             klog::record(b"GspMmu", u64::from(rpc.sequence), plen as u64, 0, 0);
                             log_fault_registers(bar0);
+                            self.fault_window.open(now_us());
                         }
                         Ok(None) => {}
                     }
-                    let kept = note_event(&rpc, &body[RPC_HEADER_BYTES..RPC_HEADER_BYTES + plen]);
+                    let payload = &body[RPC_HEADER_BYTES..RPC_HEADER_BYTES + plen];
+                    // An event no decoder reads, soon after a fault notice
+                    // (issue 277): its id and first words, a bounded number.
+                    if rpc.function != event::RC_TRIGGERED
+                        && rpc.function != event::MMU_FAULT_QUEUED
+                        && fault_notice::raw_worthy(rpc.function)
+                        && matches!(
+                            nv_win_core::gpu::gsp_event::decode_620(rpc.function, payload),
+                            nv_win_core::gpu::gsp_event::Event620::Other
+                        )
+                        && self.fault_window.take(now_us())
+                    {
+                        let w: [u32; 2] = fault_notice::words(payload);
+                        klog::record(
+                            b"GspEvRaw",
+                            u64::from(rpc.function),
+                            plen as u64,
+                            u64::from(w[0]),
+                            u64::from(w[1]),
+                        );
+                    }
+                    let kept = note_event(&rpc, payload);
                     match kept {
                         Kept::Lockdown(on) => self.lockdown = on,
                         Kept::Recovery(kind, value) => {
@@ -916,6 +970,19 @@ impl GspRuntimeSession {
                             u64::from(w[6]),
                         );
                         log_fault_registers(bar0);
+                        self.fault_window.open(now_us());
+                    } else if !hdr.is_response() && self.fault_window.take(now_us()) {
+                        // Any other unsolicited GMCAPI message in the window.
+                        let w: [u32; 2] = fault_notice::words(
+                            &body[GMCAPI_HEADER_BYTES..GMCAPI_HEADER_BYTES + plen],
+                        );
+                        klog::record(
+                            b"GspGmcRaw",
+                            u64::from(hdr.command_id()),
+                            u64::from(hdr.size),
+                            u64::from(w[0]),
+                            u64::from(w[1]),
+                        );
                     }
                     Msg620::GmcApi(hdr, plen)
                 }
@@ -3324,9 +3391,11 @@ impl GspRuntimeSession {
     }
 }
 
-/// The non-replayable fault buffer's pointers and the fault snapshot, as two
-/// records. Reads only: none of these registers clears on read. `GspMmuR`
-/// is GET, PUT, status, info; `GspMmuA` is the address and the instance.
+/// The non-replayable fault buffer's pointers, as one record. Reads only:
+/// none of these registers clears on read. `GspMmuR` is GET, PUT, status,
+/// info. The address and instance registers are not logged any more
+/// (`GspMmuA` until build 20.0.16.2627): measured on the RTX 5090 they hold
+/// the same values before the first fault of a boot and after each one.
 #[inline(never)]
 fn log_fault_registers(bar0: &MappedBar0) {
     let r = fault_notice::Registers::vf_window();
@@ -3336,13 +3405,6 @@ fn log_fault_registers(bar0: &MappedBar0) {
         u64::from(bar0.read32(r.put)),
         u64::from(bar0.read32(r.status)),
         u64::from(bar0.read32(r.info)),
-    );
-    klog::record(
-        b"GspMmuA",
-        u64::from(bar0.read32(r.addr_lo)),
-        u64::from(bar0.read32(r.addr_hi)),
-        u64::from(bar0.read32(r.inst_lo)),
-        u64::from(bar0.read32(r.inst_hi)),
     );
 }
 
