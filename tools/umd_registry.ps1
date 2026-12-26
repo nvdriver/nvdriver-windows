@@ -226,6 +226,20 @@ function Find-NvPresentInfDevices {
     return @($found)
 }
 
+# A provider can return part of the inventory before it reports an error.
+function Test-NvInfGpuAbsent {
+    [CmdletBinding()]
+    param([string]$InfText)
+
+    $presentIds = if (Get-Command Get-PnpDevice -ErrorAction SilentlyContinue) {
+        Get-PnpDevice -PresentOnly -ErrorAction Stop | ForEach-Object { $_.InstanceId }
+    } else {
+        Get-CimInstance -ClassName Win32_PnPEntity -Filter 'Present=TRUE' -ErrorAction Stop | ForEach-Object { $_.PNPDeviceID }
+    }
+    $infIds = Get-NvInfDeviceIds -InfText $InfText
+    return @(Find-NvPresentInfDevices -PresentInstanceIds $presentIds -InfDeviceIds $infIds).Count -eq 0
+}
+
 # Polls $Probe up to $MaxAttempts times when pnputil has just returned so transient PnP start
 # states settle before failing install_driver.ps1 / switch_driver.ps1 / bootguard.ps1.
 # Returns immediately on the first attempt when Outcome is Started or RebootRequired.

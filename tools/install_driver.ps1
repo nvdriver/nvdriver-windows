@@ -273,19 +273,11 @@ $probeBoundDevices = {
 }
 
 # -AllowAbsentGpu: when no device the INF binds is present at all, there is nothing to wait for.
-if ($AllowAbsentGpu) {
-    $presentIds = if (Get-Command Get-PnpDevice -ErrorAction SilentlyContinue) {
-        Get-PnpDevice -PresentOnly -ErrorAction Stop | ForEach-Object { $_.InstanceId }
-    } else {
-        Get-CimInstance -ClassName Win32_PnPEntity -Filter "Present=TRUE" -ErrorAction Stop | ForEach-Object { $_.PNPDeviceID }
-    }
-    $infIds = Get-NvInfDeviceIds -InfText $infText
-    if (@(Find-NvPresentInfDevices -PresentInstanceIds $presentIds -InfDeviceIds $infIds).Count -eq 0) {
-        # No bound adapter to verify or wire. Keep the staged package for hot-plug.
-        Flush-SystemDrive
-        Write-Warning "Installation staged; no listed GPU is present (pnputil exit $pnpExit). UMD registry paths were left unchanged. Connect the GPU and verify binding and startup."
-        exit 0
-    }
+if ($AllowAbsentGpu -and (Test-NvInfGpuAbsent -InfText $infText)) {
+    # No bound adapter to verify or wire. Keep the staged package for hot-plug.
+    Flush-SystemDrive
+    Write-Warning "Installation staged; no listed GPU is present (pnputil exit $pnpExit). UMD registry paths were left unchanged. Connect the GPU and verify binding and startup."
+    exit 0
 }
 
 $installState = Wait-NvDriverBindState -Probe $probeBoundDevices -PnpExit $pnpExit -MaxAttempts 5 -DelaySeconds 1

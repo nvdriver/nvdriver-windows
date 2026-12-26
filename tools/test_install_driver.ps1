@@ -207,4 +207,34 @@ foreach ($case in @(
     Assert-Eq $failed $true 'reject-unknown-presence'
 }
 
-Write-Host 'PASS install_driver bind/start, retry, package-binding and absent-GPU tests (21 cases)'
+# 22. Both providers can report a nonterminating error even after returning unrelated devices.
+& {
+    $ErrorActionPreference = 'Continue'
+    function Get-Command { param($Name, $ErrorAction) $usePnp }
+    function Get-PnpDevice {
+        [CmdletBinding()] param([switch]$PresentOnly)
+        if ($partial) { [pscustomobject]@{ InstanceId = $off[0] } }
+        Write-Error 'PnP failed'
+    }
+    function Get-CimInstance {
+        [CmdletBinding()] param($ClassName, $Filter)
+        if ($partial) { [pscustomobject]@{ PNPDeviceID = $off[0] } }
+        Write-Error 'CIM failed'
+    }
+    $writes = [System.Collections.ArrayList]::new()
+    function Set-NvUmdRegistryValues { [void]$writes.Add($args) }
+    foreach ($usePnp in $true, $false) {
+        $expected = if ($usePnp) { 'PnP failed' } else { 'CIM failed' }
+        foreach ($partial in $true, $false) {
+            $failure = $null
+            $absent = $null
+            try { $absent = Test-NvInfGpuAbsent -InfText $inf }
+            catch { $failure = $_.Exception.Message }
+            Assert-Eq $failure $expected "provider-pnp-$usePnp-partial-$partial"
+            Assert-Eq $absent $null 'provider-error-no-staging-verdict'
+            Assert-Eq $writes.Count 0 'provider-error-no-registry-write'
+        }
+    }
+}
+
+Write-Host 'PASS install_driver bind/start, retry, package-binding and absent-GPU tests (22 cases)'
