@@ -643,9 +643,34 @@ pub fn write_region_image<S: Services>(
     }
 }
 
+/// Ownership of SEC2 launch resources that could not be torn down after an early
+/// failure or halt timeout (for example when `stop_sec2`, `address_space_unmap`,
+/// `address_space_unpin`, `address_space_destroy`, or descriptor release failed).
+/// Callers can inspect what remains live and retry teardown via [`cleanup_retained`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RetainedSec2<D> {
+    pub sec2_running: bool,
+    pub mapped_address: Option<u64>,
+    pub space_pinned: bool,
+    pub space_created: bool,
+    pub instance: Option<D>,
+    pub image: Option<D>,
+}
+
+impl<D> RetainedSec2<D> {
+    pub const fn is_empty(&self) -> bool {
+        !self.sec2_running
+            && self.mapped_address.is_none()
+            && !self.space_pinned
+            && !self.space_created
+            && self.instance.is_none()
+            && self.image.is_none()
+    }
+}
+
 /// SEC2 state bytes of the Falcon object beyond `nvdec_hs_run::Falcon`.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct Sec2State {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Sec2State<D = u32> {
     pub byte_3aa: bool,
     /// Set from the start until the wait saw the halt.
     pub byte_3b1: bool,
@@ -653,6 +678,20 @@ pub struct Sec2State {
     pub byte_3b5: bool,
     /// The address space exists.
     pub byte_628: bool,
+    /// Resources retained when a previous launch or HS run could not finish teardown.
+    pub retained: Option<RetainedSec2<D>>,
+}
+
+impl<D> Default for Sec2State<D> {
+    fn default() -> Self {
+        Self {
+            byte_3aa: false,
+            byte_3b1: false,
+            byte_3b5: false,
+            byte_628: false,
+            retained: None,
+        }
+    }
 }
 
 /// The SEC2 Falcon of a GV100 as _nv021629rm and _nv055607rm leave it.
@@ -892,7 +931,7 @@ fn bind_wait<S: Services>(io: &mut S, falcon: &Falcon, request: bool) -> Result<
 fn bind<S: Services>(
     io: &mut S,
     falcon: &Falcon,
-    state: &Sec2State,
+    state: &Sec2State<S::Descriptor>,
     instance: u64,
     space: u32,
     index: u32,
@@ -985,6 +1024,129 @@ pub(super) fn mc_gate<S: Services>(io: &mut S, gpu_997: bool) -> Result<(), Erro
     Ok(())
 }
 
+/// Tears down any SEC2 resources recorded in `retained` in reverse setup order,
+/// updating `state.byte_3b1` and `state.byte_628` as each step succeeds.
+/// Any resource whose cleanup step fails stays inside `retained` so callers can retry.
+fn teardown_sec2<S: Services>(
+    io: &mut S,
+    falcon: &mut Falcon,
+    state: &mut Sec2State<S::Descriptor>,
+    inputs: &RunInputs,
+    retained: &mut RetainedSec2<S::Descriptor>,
+) -> Option<Error> {
+    let mut first_err: Option<Error> = None;
+    let mut record_err = |err: Error| {
+        if first_err.is_none() {
+            first_err = Some(err);
+        }
+    };
+
+    if retained.sec2_running {
+        match stop_sec2(io, falcon, inputs) {
+            Ok(()) => {
+                retained.sec2_running = false;
+                state.byte_3b1 = false;
+            }
+            Err(err) => {
+                record_err(err);
+                return first_err;
+            }
+        }
+    }
+
+    if let Some(address) = retained.mapped_address {
+        if let Some(image) = retained.image {
+            match io.address_space_unmap(address, image) {
+                Ok(()) => {
+                    retained.mapped_address = None;
+                }
+                Err(err) => {
+                    record_err(err.into());
+                    return first_err;
+                }
+            }
+        } else {
+            return first_err;
+        }
+    }
+
+    if retained.space_pinned {
+        match io.address_space_unpin() {
+            Ok(()) => {
+                retained.space_pinned = false;
+            }
+            Err(err) => {
+                record_err(err.into());
+                return first_err;
+            }
+        }
+    }
+
+    if retained.space_created {
+        match io.address_space_destroy() {
+            Ok(()) => {
+                retained.space_created = false;
+                state.byte_628 = false;
+            }
+            Err(err) => {
+                record_err(err.into());
+                return first_err;
+            }
+        }
+    } else {
+        state.byte_628 = false;
+    }
+
+    if let Some(instance) = retained.instance {
+        match release(io, Some(instance)) {
+            Ok(()) => {
+                retained.instance = None;
+            }
+            Err(err) => {
+                record_err(err);
+            }
+        }
+    }
+
+    first_err
+}
+
+/// Retries teardown of SEC2 resources retained in `state.retained` after a previous
+/// `launch` / `run_hs` teardown failure. Releases the HS image descriptor once SEC2
+/// is stopped and unmapped. Clears `state.retained` only when every resource has been released.
+pub fn cleanup_retained<S: Services>(
+    io: &mut S,
+    falcon: &mut Falcon,
+    state: &mut Sec2State<S::Descriptor>,
+    inputs: &RunInputs,
+) -> Result<(), Error> {
+    let Some(mut retained) = state.retained.take() else {
+        return Ok(());
+    };
+    let mut first_err = teardown_sec2(io, falcon, state, inputs, &mut retained);
+    if !retained.sec2_running && retained.mapped_address.is_none() {
+        if let Some(image) = retained.image {
+            match release(io, Some(image)) {
+                Ok(()) => {
+                    retained.image = None;
+                }
+                Err(err) => {
+                    if first_err.is_none() {
+                        first_err = Some(err);
+                    }
+                }
+            }
+        }
+    }
+    if !retained.is_empty() {
+        state.retained = Some(retained);
+    }
+    match first_err {
+        Some(err) => Err(err),
+        None => Ok(()),
+    }
+}
+
 /// Falcon+248, _nv028470rm(gpu, falcon, descriptor, 1, 2, 1, 1, 1, image, 0).
 /// `scratch` holds the two boot loader records.
 #[allow(clippy::too_many_arguments)]
@@ -994,12 +1156,15 @@ fn launch<S: Services>(
     workspace: &mut Workspace,
     scratch: &mut [u8],
     falcon: &mut Falcon,
-    state: &mut Sec2State,
+    state: &mut Sec2State<S::Descriptor>,
     inputs: &RunInputs,
     descriptor: &mut [u8; 0x54],
     image: S::Descriptor,
 ) -> Result<NvStatus, Error> {
     const INDEX: u32 = 1;
+    if state.retained.is_some() {
+        return Ok(NvStatus(0x63));
+    }
     if !inputs.mc_present {
         return Ok(NvStatus::NOT_SUPPORTED);
     }
@@ -1068,10 +1233,14 @@ fn launch<S: Services>(
             return Err(Error::Layout);
         }
     };
-    let mut space_created = false;
-    let mut space_pinned = false;
-    let mut mapped_address: Option<u64> = None;
-    let mut started = false;
+    let mut retained = RetainedSec2 {
+        sec2_running: false,
+        mapped_address: None,
+        space_pinned: false,
+        space_created: false,
+        instance: Some(instance),
+        image: None,
+    };
 
     let body: Result<NvStatus, Error> = (|| {
         let Ok(instance_address) = io.descriptor_allocate(instance, TAG_INSTANCE)? else {
@@ -1081,10 +1250,10 @@ fn launch<S: Services>(
         if status == NvStatus::OK {
             status = io.address_space_create(FALCON_VA_START, FALCON_VA_LIMIT, FALCON_VA_FLAGS)?;
             if status == NvStatus::OK {
-                space_created = true;
+                retained.space_created = true;
                 status = io.address_space_pin()?;
                 if status == NvStatus::OK {
-                    space_pinned = true;
+                    retained.space_pinned = true;
                     status = io.instance_block_init(instance)?;
                 }
             }
@@ -1100,11 +1269,12 @@ fn launch<S: Services>(
             Ok(address) => address,
             Err(status) => return Ok(status),
         };
-        mapped_address = Some(address);
+        retained.mapped_address = Some(address);
+        retained.image = Some(image);
         put_u64(descriptor, 0x24, address);
         let data = crate::le::idx::u64(descriptor, 0x40).wrapping_add(address);
         put_u64(descriptor, 0x40, data);
-        if space_created {
+        if retained.space_created {
             bind(
                 io,
                 falcon,
@@ -1140,96 +1310,44 @@ fn launch<S: Services>(
         } else {
             flcn::wr(io, falcon, flcn::CPUCTL, flcn::CPUCTL_STARTCPU)?;
         }
-        started = true;
+        retained.sec2_running = true;
         state.byte_3b1 = true;
         // Falcon+268, _nv028781rm.
         let status = flcn::wait_halt_for(io, falcon, 0, 0)?;
         if status == NvStatus::OK {
-            started = false;
+            retained.sec2_running = false;
             flcn::wr(io, falcon, IRQSCLR, 0)?;
             io.address_space_unmap(address, image)?;
-            mapped_address = None;
+            retained.mapped_address = None;
+            retained.image = None;
             state.byte_628 = false;
             io.address_space_unpin()?;
-            space_pinned = false;
+            retained.space_pinned = false;
             io.address_space_destroy()?;
-            space_created = false;
+            retained.space_created = false;
             release(io, Some(instance))?;
+            retained.instance = None;
             state.byte_3b1 = false;
         }
         Ok(status)
     })();
 
     // Clean up any resources still held after an early failure or halt timeout.
-    // If SEC2 was started and did not halt cleanly, stop SEC2 before unmapping or freeing
-    // DMA memory; retain handles if stopping SEC2 or tearing down the space fails.
+    // If any cleanup step fails, retain exact ownership in `state.retained` so callers
+    // can recover and retry teardown via `cleanup_retained`.
     let mut cleanup_err: Option<Error> = None;
-    let mut record_err = |err: Error| {
-        if cleanup_err.is_none() {
-            cleanup_err = Some(err);
-        }
-    };
-    let still_holding =
-        started || mapped_address.is_some() || space_pinned || space_created || state.byte_628;
+    let still_holding = !retained.is_empty() || state.byte_628;
     if still_holding {
-        let mut can_release_dma = true;
-        if started {
-            match stop_sec2(io, falcon, inputs) {
-                Ok(()) => {
-                    started = false;
-                    state.byte_3b1 = false;
-                }
-                Err(err) => {
-                    can_release_dma = false;
-                    record_err(err);
-                }
-            }
+        cleanup_err = teardown_sec2(io, falcon, state, inputs, &mut retained);
+        // `launch` borrows `image` from `run_hs`; only retain `image` when it is still
+        // mapped or referenced by a running SEC2 so `run_hs` can release it otherwise.
+        if !retained.sec2_running && retained.mapped_address.is_none() {
+            retained.image = None;
         }
-        if can_release_dma {
-            if let Some(address) = mapped_address {
-                match io.address_space_unmap(address, image) {
-                    Ok(()) => {
-                        mapped_address = None;
-                    }
-                    Err(err) => {
-                        can_release_dma = false;
-                        record_err(err.into());
-                    }
-                }
-            }
-            if can_release_dma && space_pinned {
-                match io.address_space_unpin() {
-                    Ok(()) => {
-                        space_pinned = false;
-                    }
-                    Err(err) => {
-                        can_release_dma = false;
-                        record_err(err.into());
-                    }
-                }
-            }
-            if can_release_dma && space_created {
-                match io.address_space_destroy() {
-                    Ok(()) => {
-                        space_created = false;
-                        state.byte_628 = false;
-                    }
-                    Err(err) => {
-                        can_release_dma = false;
-                        record_err(err.into());
-                    }
-                }
-            } else if can_release_dma {
-                state.byte_628 = false;
-            }
-            if can_release_dma {
-                if let Err(err) = release(io, Some(instance)) {
-                    record_err(err);
-                }
-            }
+        if !retained.is_empty() {
+            state.retained = Some(retained);
         }
     }
-    let _ = (started, mapped_address, space_pinned, space_created);
     let restore = flcn::wr(io, falcon, INDEX * 4, saved_register);
     falcon.byte_3a7 = saved.1;
     state.byte_3aa = saved.2;
@@ -1371,9 +1489,12 @@ pub fn run_hs<S: Services>(
     shadow_buffer: &mut [u8],
     regions: &Regions<S::Descriptor>,
     falcon: &mut Falcon,
-    state: &mut Sec2State,
+    state: &mut Sec2State<S::Descriptor>,
     inputs: &RunInputs,
 ) -> Result<NvStatus, Error> {
+    if state.retained.is_some() {
+        return Ok(NvStatus(0x63));
+    }
     let loader = flcn::tagged(pack, BUNDLE_BOOT_LOADER, 0x23)
         .ok_or(Error::Layout)?
         .header
@@ -1486,10 +1607,25 @@ pub fn run_hs<S: Services>(
         }
         Ok(status)
     })();
-    // Only free the HS image when SEC2 is no longer running and its Falcon VA mapping is gone.
-    let can_release = !launched || (!state.byte_3b1 && !state.byte_628);
-    if can_release {
+    // Only free the HS image when `launch` did not retain it as still-mapped/in-use by SEC2.
+    let retained_by_launch = launched && state.retained.as_ref().is_some_and(|r| r.image.is_some());
+    if !retained_by_launch {
         let rel = release(io, Some(image));
+        if rel.is_err() {
+            match state.retained.as_mut() {
+                Some(r) => r.image = Some(image),
+                None => {
+                    state.retained = Some(RetainedSec2 {
+                        sec2_running: false,
+                        mapped_address: None,
+                        space_pinned: false,
+                        space_created: false,
+                        instance: None,
+                        image: Some(image),
+                    });
+                }
+            }
+        }
         match (body, rel) {
             (Err(err), _) => Err(err),
             (Ok(_), Err(err)) => Err(err),
@@ -1679,7 +1815,7 @@ pub fn load<S>(
     scratch: &mut [u8],
     shadow_buffer: &mut [u8],
     falcon: &mut Falcon,
-    state: &mut Sec2State,
+    state: &mut Sec2State<S::Descriptor>,
     inputs: &LoadInputs<'_, S::Descriptor>,
 ) -> Result<NvStatus, Error>
 where

@@ -472,6 +472,7 @@ impl Services for Model {
         Ok(())
     }
     fn address_space_destroy(&mut self) -> Result<(), NvStatus> {
+        self.cut()?;
         self.trace.push("vd".to_string());
         Ok(())
     }
@@ -631,7 +632,7 @@ fn after_inputs(model: &Model) -> AfterInputs {
     }
 }
 
-fn falcon_of(model: &Model) -> (Falcon, Sec2State) {
+fn falcon_of(model: &Model) -> (Falcon, Sec2State<usize>) {
     let mut falcon = gv100_sec2(BOOT0);
     // What the manager's Load leaves in the harness state.
     falcon.byte_3a7 = true;
@@ -646,7 +647,7 @@ fn falcon_of(model: &Model) -> (Falcon, Sec2State) {
     (falcon, state)
 }
 
-fn state_text(falcon: &Falcon, state: &Sec2State) -> String {
+fn state_text(falcon: &Falcon, state: &Sec2State<usize>) -> String {
     format!(
         "3a5={:x} 3a7={:x} 3aa={:x} 3b1={:x} 582={:x} 628={:x} 638=0",
         u8::from(falcon.byte_3a5),
@@ -1439,6 +1440,126 @@ fn launch_stops_sec2_before_freeing_dma_on_timeout_and_retains_when_stop_fails()
     assert!(!io2.trace.iter().any(|e| e.starts_with("vu:")));
     assert!(!io2.trace.iter().any(|e| e == "vd"));
     assert!(!io2.trace.iter().any(|e| e.starts_with("df:")));
+    let retained = state2
+        .retained
+        .expect("failed stop_sec2 must retain SEC2 ownership");
+    assert!(retained.sec2_running);
+    assert_eq!(retained.mapped_address, Some(0x1000));
+    assert!(retained.space_pinned);
+    assert!(retained.space_created);
+    assert!(retained.instance.is_some());
+    assert_eq!(retained.image, Some(image2));
+
+    // Once the provider recovers, cleanup_retained stops SEC2 and frees all retained resources.
+    io2.cut_at = None;
+    cleanup_retained(&mut io2, &mut falcon2, &mut state2, &stop_inputs()).unwrap();
+    assert!(state2.retained.is_none());
+    assert!(!state2.byte_3b1);
+    assert!(!state2.byte_628);
+    assert!(io2.trace.iter().any(|e| e.starts_with("vu:")));
+    assert!(io2.trace.iter().any(|e| e == "vq"));
+    assert!(io2.trace.iter().any(|e| e == "vd"));
+    assert_eq!(io2.trace.iter().filter(|e| e.starts_with("df:")).count(), 2);
+}
+
+#[test]
+fn launch_retains_instance_and_address_space_when_pin_cleanup_fails_and_recovers_for_retry() {
+    let pack_bytes = minimal_boot_loader_pack();
+    let pack = Pack::parse(&pack_bytes).unwrap();
+    let mut workspace = Box::new(Workspace::new());
+    let mut scratch = vec![0u8; 256 + flcn::SMALL_RECORD_BYTES];
+    let reads = "80=0 20c=0 200=1fecdff1 87048=0 8712c=0 873c0=0 87040=0 8710c=0 87004=0";
+
+    // First probe the trace index of `vd` (`address_space_destroy`) during pin-failure cleanup.
+    let mut probe = model(
+        "fail=pin:1:2c ia=0 ix=10 ba=0 bx=e va=1000",
+        reads,
+        "",
+        &[0x7_fdf7_9000],
+    );
+    let probe_img = probe.add(0x1000, Some(0x7_fdf7_8000));
+    let mut probe_falcon = gv100_sec2(BOOT0);
+    let mut probe_state = Sec2State::default();
+    let mut probe_desc = [0u8; 0x54];
+    assert_eq!(
+        launch(
+            &mut probe,
+            &pack,
+            &mut workspace,
+            &mut scratch,
+            &mut probe_falcon,
+            &mut probe_state,
+            &stop_inputs(),
+            &mut probe_desc,
+            probe_img,
+        )
+        .unwrap(),
+        NvStatus(0x2c)
+    );
+    let vd_pos = probe.trace.iter().position(|e| e == "vd").unwrap();
+
+    // Fail `address_space_destroy` during cleanup: instance & address space must be retained in state.
+    let mut io = model(
+        "fail=pin:1:2c ia=0 ix=10 ba=0 bx=e va=1000",
+        reads,
+        "",
+        &[0x7_fdf7_9000],
+    );
+    io.cut_at = Some(vd_pos);
+    let image = io.add(0x1000, Some(0x7_fdf7_8000));
+    let mut falcon = gv100_sec2(BOOT0);
+    let mut state = Sec2State::default();
+    let mut descriptor = [0u8; 0x54];
+    assert_eq!(
+        launch(
+            &mut io,
+            &pack,
+            &mut workspace,
+            &mut scratch,
+            &mut falcon,
+            &mut state,
+            &stop_inputs(),
+            &mut descriptor,
+            image,
+        )
+        .unwrap(),
+        NvStatus(0x2c)
+    );
+    assert!(state.byte_628);
+    let retained = state
+        .retained
+        .expect("failed address_space_destroy must retain ownership");
+    assert!(!retained.sec2_running);
+    assert!(retained.space_created);
+    assert!(!retained.space_pinned);
+    assert!(retained.instance.is_some());
+    assert!(retained.image.is_none());
+
+    // Retrying launch while resources remain retained returns STATE_IN_USE without leaking.
+    assert_eq!(
+        launch(
+            &mut io,
+            &pack,
+            &mut workspace,
+            &mut scratch,
+            &mut falcon,
+            &mut state,
+            &stop_inputs(),
+            &mut descriptor,
+            image,
+        )
+        .unwrap(),
+        NvStatus(0x63)
+    );
+
+    // Recover via cleanup_retained: destroys AS, releases instance, and clears state.retained.
+    io.cut_at = None;
+    cleanup_retained(&mut io, &mut falcon, &mut state, &stop_inputs()).unwrap();
+    assert!(state.retained.is_none());
+    assert!(!state.byte_628);
+    assert!(io.trace.iter().any(|e| e == "vd"));
+    assert!(io.trace.iter().any(|e| e.starts_with("df:")));
+    assert!(io.trace.iter().any(|e| e.starts_with("dd:")));
 }
 
 #[test]
