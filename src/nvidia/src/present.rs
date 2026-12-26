@@ -33,6 +33,7 @@ const SET_SAFE_OVERLAP: u32 = 0x888;
 const SET_SAMPLE_MODE: u32 = 0x88c;
 const SET_DST_X0: u32 = 0x8b0; // Y0, WIDTH, HEIGHT
 const SET_DU_DX: u32 = 0x8c0; // fraction, integer, and the same of DV_DY
+const SET_DV_DY: u32 = 0x8c8;
 const SET_SRC_X0: u32 = 0x8d0; // fraction, integer, Y0 fraction; Y0 integer starts the copy
 
 const BLOCK_LINEAR: u32 = 0;
@@ -232,6 +233,10 @@ const END_WORDS: usize = 2;
 /// Smallest buffer that `Copy::write` makes progress with.
 pub const LEAST_WORDS: usize = 64;
 
+fn low_high(n: i64) -> [u32; 2] {
+    [n as u32, (n >> 32) as u32]
+}
+
 impl Copy {
     /// Whether the 2D engine can do it without a look outside of the two surfaces.
     pub fn is_possible(&self) -> bool {
@@ -292,12 +297,7 @@ impl Copy {
         };
         m.put(SET_SAMPLE_MODE, &[ORIGIN_CORNER | filter]);
         m.put(SET_SAFE_OVERLAP, &[0]);
-        // Samples of the source for a sample of the target, with 32 bits after the point.
-        let (source, target) = (self.from_rect.size(), self.to_rect.size());
-        let step: [i64; 2] = core::array::from_fn(|i| {
-            ((source[i] * from.samples[i]) << 32) / (target[i] * to.samples[i])
-        });
-        let low_high = |n: i64| [n as u32, (n >> 32) as u32];
+        let step = self.steps();
         let ([dx, dx_whole], [dy, dy_whole]) = (low_high(step[0]), low_high(step[1]));
         m.put(SET_DU_DX, &[dx, dx_whole, dy, dy_whole]);
         let limits = self.to_rect.clip(&to.bounds());
@@ -308,25 +308,80 @@ impl Copy {
             if part.is_empty() {
                 continue;
             }
-            let at = [part.left, part.top];
-            let start = [self.to_rect.left, self.to_rect.top];
-            let origin = [self.from_rect.left, self.from_rect.top];
-            let size = part.size();
-            let to_at: [u32; 2] =
-                core::array::from_fn(|i| (i64::from(at[i]) * to.samples[i]) as u32);
-            let to_size: [u32; 2] = core::array::from_fn(|i| (size[i] * to.samples[i]) as u32);
-            // The middle of the first sample.
-            let from_at: [i64; 2] = core::array::from_fn(|i| {
-                (i64::from(at[i]) - i64::from(start[i])) * to.samples[i] * step[i]
-                    + ((i64::from(origin[i]) * from.samples[i]) << 32)
-                    + (step[i] >> 1)
-            });
-            m.put(SET_DST_X0, &[to_at[0], to_at[1], to_size[0], to_size[1]]);
-            let ([x, x_whole], [y, y_whole]) = (low_high(from_at[0]), low_high(from_at[1]));
-            m.put(SET_SRC_X0, &[x, x_whole, y, y_whole]);
+            self.write_part(part, step, &mut m);
         }
         m.put(WAIT_FOR_IDLE, &[0]);
         (m.used, next)
+    }
+
+    // Samples of the source for a sample of the target, with 32 bits after the point.
+    fn steps(&self) -> [i64; 2] {
+        let (source, target) = (self.from_rect.size(), self.to_rect.size());
+        core::array::from_fn(|i| {
+            ((source[i] * self.from.samples[i]) << 32) / (target[i] * self.to.samples[i])
+        })
+    }
+
+    fn write_part(&self, part: Rect, step: [i64; 2], m: &mut Methods<'_>) {
+        let at = [part.left, part.top];
+        let start = [self.to_rect.left, self.to_rect.top];
+        let origin = [self.from_rect.left, self.from_rect.top];
+        let size = part.size();
+        let to_at: [u32; 2] =
+            core::array::from_fn(|i| (i64::from(at[i]) * self.to.samples[i]) as u32);
+        let to_size: [u32; 2] = core::array::from_fn(|i| (size[i] * self.to.samples[i]) as u32);
+        // The middle of the first sample.
+        let from_at: [i64; 2] = core::array::from_fn(|i| {
+            (i64::from(at[i]) - i64::from(start[i])) * self.to.samples[i] * step[i]
+                + ((i64::from(origin[i]) * self.from.samples[i]) << 32)
+                + (step[i] >> 1)
+        });
+        m.put(SET_DST_X0, &[to_at[0], to_at[1], to_size[0], to_size[1]]);
+        let ([x, x_whole], [y, y_whole]) = (low_high(from_at[0]), low_high(from_at[1]));
+        m.put(SET_SRC_X0, &[x, x_whole, y, y_whole]);
+    }
+
+    /// 621.47 1419d8b77..1419d8e29: step and rectangle packets after surface setup.
+    /// Only for single-sample, untransformed, pre-clipped parts, with no alternate
+    /// per-part origins or optional 0x200160b8 state. Returns (words, complete).
+    /// The caller owns the outer passes and clears the index on completion.
+    pub fn write_queue_rectangles(
+        &self,
+        parts: &[Rect],
+        multipass: &mut u32,
+        words: &mut [u32],
+    ) -> Option<(usize, bool)> {
+        const INDEX: u32 = 0x1_ffff;
+        let first = (*multipass & INDEX) as usize;
+        if words.len() < 6
+            || parts.len() > INDEX as usize + 1
+            || first > parts.len()
+            || self.from.samples != [1, 1]
+            || self.to.samples != [1, 1]
+            || !self.is_possible()
+            || !self.to.bounds().holds(&self.to_rect)
+        {
+            return None;
+        }
+        // 1419d8c2b: exactly ten free words still require a retry.
+        let count = (parts.len() - first).min((words.len() - 6).saturating_sub(1) / PART_WORDS);
+        let next = first + count;
+        let batch = &parts[first..next];
+        if batch.iter().any(|r| r.is_empty() || !self.to_rect.holds(r)) {
+            return None;
+        }
+        let mut m = Methods { words, used: 0 };
+        let step = self.steps();
+        m.put(SET_DU_DX, &low_high(step[0]));
+        m.put(SET_DV_DY, &low_high(step[1]));
+        for &part in batch {
+            self.write_part(part, step, &mut m);
+        }
+        let complete = next == parts.len();
+        if !complete {
+            *multipass = (*multipass & !INDEX) | next as u32;
+        }
+        Some((m.used, complete))
     }
 }
 
@@ -466,6 +521,105 @@ mod tests {
         let (order, copies) = run(&words[..n]);
         assert!(order.contains(&(0x8c0, 1 << 31)) && order.contains(&(0x8c4, 0)));
         assert_eq!(copies, [[0, 0, 160, 160, (40 << 32) + (1 << 30), HALF]]);
+    }
+
+    #[test]
+    fn queue_rectangles_resume_without_overwriting_the_outer_pass() {
+        let mut c = copy();
+        c.from_rect = Rect {
+            left: 10,
+            top: 8,
+            right: 90,
+            bottom: 48,
+        };
+        let part = Rect {
+            left: 10,
+            top: 11,
+            right: 74,
+            bottom: 120,
+        };
+        let parts = [c.to_rect, part];
+        let mut pass = 0x1248_0000;
+        let mut words = [0xdead_beef; 27];
+        let steps = [0x2002_6230, 0x8000_0000, 0, 0x2002_6232, 0x4000_0000, 0];
+        assert_eq!(
+            c.write_queue_rectangles(&parts, &mut pass, &mut words[..16]),
+            Some((6, false))
+        );
+        assert_eq!(pass, 0x1248_0000);
+        assert_eq!(words[..6], steps);
+        assert_eq!(words[6..], [0xdead_beef; 21]);
+        assert_eq!(
+            c.write_queue_rectangles(&parts, &mut pass, &mut words[..26]),
+            Some((16, false))
+        );
+        assert_eq!(pass, 0x1248_0001);
+        assert_eq!(
+            words[6..16],
+            [
+                0x2004_622c,
+                0,
+                0,
+                160,
+                160,
+                0x2004_6234,
+                0x4000_0000,
+                10,
+                0x2000_0000,
+                8
+            ]
+        );
+        assert_eq!(
+            c.write_queue_rectangles(&parts, &mut pass, &mut words[..17]),
+            Some((16, true))
+        );
+        assert_eq!(pass, 0x1248_0001);
+        assert_eq!(words[..6], steps);
+        assert_eq!(
+            words[6..16],
+            [
+                0x2004_622c,
+                10,
+                11,
+                64,
+                109,
+                0x2004_6234,
+                0x4000_0000,
+                15,
+                0xe000_0000,
+                10
+            ]
+        );
+        assert_eq!(words[16..], [0xdead_beef; 11]);
+    }
+
+    #[test]
+    fn queue_rectangles_reject_invalid_batches_before_writing() {
+        let c = copy();
+        let mut words = [0xdead_beef; 27];
+        let mut pass = 0x480000;
+        let outside = Rect {
+            right: 161,
+            ..c.to_rect
+        };
+        for bad in [Rect::default(), outside] {
+            assert_eq!(
+                c.write_queue_rectangles(&[c.to_rect, bad], &mut pass, &mut words),
+                None
+            );
+        }
+        assert_eq!(
+            c.write_queue_rectangles(&[c.to_rect], &mut pass, &mut words[..5]),
+            None
+        );
+        assert_eq!(pass, 0x480000);
+        pass += 2;
+        assert_eq!(
+            c.write_queue_rectangles(&[c.to_rect], &mut pass, &mut words),
+            None
+        );
+        assert_eq!(pass, 0x480002);
+        assert_eq!(words, [0xdead_beef; 27]);
     }
 
     #[test]
