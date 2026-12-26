@@ -545,6 +545,7 @@ pub trait FaultPageMapper {
 /// Compact identity of a cancelled replayable MMU fault awaiting RC recovery.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CancelledFault {
+    pub inst_aperture: InstAperture,
     pub inst_ptr: u64,
     pub page_va: u64,
 }
@@ -552,6 +553,7 @@ pub struct CancelledFault {
 impl CancelledFault {
     pub const fn empty() -> Self {
         Self {
+            inst_aperture: InstAperture::Video,
             inst_ptr: 0,
             page_va: 0,
         }
@@ -559,6 +561,7 @@ impl CancelledFault {
 
     const fn to_coalesced(self) -> CoalescedFault {
         let mut fault = CoalescedFault::empty();
+        fault.inst_aperture = self.inst_aperture;
         fault.inst_ptr = self.inst_ptr;
         fault.page_va = self.page_va;
         fault.is_fatal = true;
@@ -566,7 +569,7 @@ impl CancelledFault {
     }
 }
 
-/// Capacity of the per-engine cancelled-fault recovery queue (`16 × 16 B = 256 B`).
+/// Capacity of the per-engine cancelled-fault recovery queue (`16 × 24 B = 384 B`).
 /// `service_batch` caps hardware fetches to remaining queue capacity so no fault-buffer
 /// entry is ever consumed without space to retain its recovery identity.
 pub const MAX_QUEUED_CANCELLED_FAULTS: usize = 16;
@@ -740,7 +743,10 @@ impl ReplayableFaultRing {
         let head = usize::from(self.cancelled_head);
         for offset in 0..limit {
             let slot = self.cancelled_queue[(head + offset) % MAX_QUEUED_CANCELLED_FAULTS];
-            if slot.inst_ptr == fault.inst_ptr && slot.page_va == fault.page_va {
+            if slot.inst_aperture == fault.inst_aperture
+                && slot.inst_ptr == fault.inst_ptr
+                && slot.page_va == fault.page_va
+            {
                 return true;
             }
         }
@@ -758,6 +764,7 @@ impl ReplayableFaultRing {
         let head = usize::from(self.cancelled_head);
         let tail = (head + len) % MAX_QUEUED_CANCELLED_FAULTS;
         self.cancelled_queue[tail] = CancelledFault {
+            inst_aperture: fault.inst_aperture,
             inst_ptr: fault.inst_ptr,
             page_va: fault.page_va,
         };
@@ -844,12 +851,43 @@ impl ReplayableFaultRing {
         let new_head = (head + MAX_QUEUED_CANCELLED_FAULTS - 1) % MAX_QUEUED_CANCELLED_FAULTS;
         self.cancelled_head = new_head as u8;
         self.cancelled_queue[new_head] = CancelledFault {
+            inst_aperture: fault.inst_aperture,
             inst_ptr: fault.inst_ptr,
             page_va: fault.page_va,
         };
         self.cancelled_len = (len + 1) as u8;
         self.cancelled_ready_len = self.cancelled_ready_len.saturating_add(1);
         true
+    }
+
+    /// True when unread hardware fault entries remain in `ring` after the current fetch
+    /// (for example because `scratch` or the cancelled-fault recovery queue filled up).
+    fn has_unread_ring_entries(&self, ring: &[[u32; 8]]) -> bool {
+        if !self.enabled || self.max_entries == 0 || (self.max_entries as usize) > ring.len() {
+            return false;
+        }
+        self.cached_get != self.cached_put
+            || FaultPacket::is_valid_raw(&ring[self.cached_get as usize])
+    }
+
+    /// Waits for MMU invalidate FIFO space and issues a targeted per-instance cancel + FB flush.
+    fn issue_targeted_cancel_checked(
+        io: &mut impl RegisterIo,
+        inst_ptr: u64,
+        inst_aperture: InstAperture,
+    ) -> Result<(), NvStatus> {
+        let mut fifo_ready = false;
+        for _ in 0..10_000 {
+            if (io.read32(MMU_INVALIDATE_STATUS)? & 0x00ff_0000) != 0 {
+                fifo_ready = true;
+                break;
+            }
+        }
+        if !fifo_ready {
+            return Err(NvStatus(0x65)); // NV_ERR_TIMEOUT
+        }
+        issue_mmu_cancel_targeted(io, inst_ptr, inst_aperture != InstAperture::Video)?;
+        fb_flush(io)
     }
 
     /// Issues the replay still owed (`pending_replay_start`), if any: [`ReplayType::Start`] when it went out.
@@ -875,36 +913,94 @@ impl ReplayableFaultRing {
     /// returning `(replay_issued, cancelled_count, first_cancelled)` once completed.
     /// When `deliver_cancelled` is `false`, newly flushed cancelled identities remain
     /// ready in the queue without being popped.
+    ///
+    /// When `unread_in_ring` is `true`, never issues `CancelGlobal` (which would also
+    /// terminate unread serviceable faults waiting in the ring); instead issues
+    /// `CancelTargeted` per faulting instance and defers any untargetable (`inst_ptr == 0`)
+    /// cancel until the unread ring entries have been fetched and serviced.
     fn flush_pending_replays(
         &mut self,
         io: &mut impl RegisterIo,
         deliver_cancelled: bool,
+        unread_in_ring: bool,
     ) -> Result<(ReplayType, u32, Option<CoalescedFault>), NvStatus> {
         let mut issued = self.issue_pending_replay(io)?;
         let mut cancelled = 0u32;
         let mut first_cancelled = None;
         if self.pending_cancel_global {
-            issue_mmu_invalidate(io, None, ReplayType::CancelGlobal)?;
-            let queued = usize::from(self.cancelled_len);
-            self.acked_cancel = Some(AckedCancel {
-                covered: self.cancelled_len - self.cancelled_ready_len,
-                first_unqueued: self
-                    .pending_first_cancelled
-                    .is_some_and(|f| !self.contains_cancelled(&f, queued)),
-            });
-            fb_flush(io)?;
-            self.acked_cancel = None;
-            cancelled = self.pending_cancel_count;
-            let fallback_first = self.pending_first_cancelled.take();
-            self.pending_cancel_global = false;
-            self.pending_cancel_count = 0;
-            self.cancelled_ready_len = self.cancelled_len;
-            if deliver_cancelled {
-                first_cancelled = self.pop_ready_cancelled().or(fallback_first);
-            }
-            self.total_cancels = self.total_cancels.saturating_add(1);
-            if issued == ReplayType::None {
-                issued = ReplayType::CancelGlobal;
+            if unread_in_ring {
+                let mut targeted_any = false;
+                let mut deferred_untargetable = false;
+                while self.cancelled_ready_len < self.cancelled_len {
+                    let idx = (usize::from(self.cancelled_head)
+                        + usize::from(self.cancelled_ready_len))
+                        % MAX_QUEUED_CANCELLED_FAULTS;
+                    let entry = self.cancelled_queue[idx];
+                    if entry.inst_ptr == 0 {
+                        deferred_untargetable = true;
+                        break;
+                    }
+                    Self::issue_targeted_cancel_checked(io, entry.inst_ptr, entry.inst_aperture)?;
+                    self.cancelled_ready_len += 1;
+                    targeted_any = true;
+                }
+                if !deferred_untargetable
+                    && self.cancelled_ready_len == self.cancelled_len
+                    && !targeted_any
+                {
+                    if let Some(fallback) = self.pending_first_cancelled {
+                        if fallback.inst_ptr != 0 {
+                            Self::issue_targeted_cancel_checked(
+                                io,
+                                fallback.inst_ptr,
+                                fallback.inst_aperture,
+                            )?;
+                            targeted_any = true;
+                        } else {
+                            deferred_untargetable = true;
+                        }
+                    } else {
+                        deferred_untargetable = true;
+                    }
+                }
+                if !deferred_untargetable && targeted_any {
+                    cancelled = self.pending_cancel_count;
+                    let fallback_first = self.pending_first_cancelled.take();
+                    self.pending_cancel_global = false;
+                    self.pending_cancel_count = 0;
+                    if deliver_cancelled {
+                        first_cancelled = self.pop_ready_cancelled().or(fallback_first);
+                    }
+                    self.total_cancels = self.total_cancels.saturating_add(1);
+                    if issued == ReplayType::None {
+                        issued = ReplayType::CancelTargeted;
+                    }
+                } else if deliver_cancelled {
+                    first_cancelled = self.pop_ready_cancelled();
+                }
+            } else {
+                issue_mmu_invalidate(io, None, ReplayType::CancelGlobal)?;
+                let queued = usize::from(self.cancelled_len);
+                self.acked_cancel = Some(AckedCancel {
+                    covered: self.cancelled_len - self.cancelled_ready_len,
+                    first_unqueued: self
+                        .pending_first_cancelled
+                        .is_some_and(|f| !self.contains_cancelled(&f, queued)),
+                });
+                fb_flush(io)?;
+                self.acked_cancel = None;
+                cancelled = self.pending_cancel_count;
+                let fallback_first = self.pending_first_cancelled.take();
+                self.pending_cancel_global = false;
+                self.pending_cancel_count = 0;
+                self.cancelled_ready_len = self.cancelled_len;
+                if deliver_cancelled {
+                    first_cancelled = self.pop_ready_cancelled().or(fallback_first);
+                }
+                self.total_cancels = self.total_cancels.saturating_add(1);
+                if issued == ReplayType::None {
+                    issued = ReplayType::CancelGlobal;
+                }
             }
         }
         Ok((issued, cancelled, first_cancelled))
@@ -918,6 +1014,7 @@ impl ReplayableFaultRing {
         &mut self,
         io: &mut impl RegisterIo,
         deliver_cancelled: bool,
+        unread_in_ring: bool,
     ) -> Result<(ReplayType, u32, Option<CoalescedFault>), NvStatus> {
         let mut get_sync_err: Option<NvStatus> = None;
         if self.pending_get_sync {
@@ -932,7 +1029,7 @@ impl ReplayableFaultRing {
         let replays_before = self.total_replays;
         let (replay_issued, cancelled, flushed_cancelled) =
             if self.pending_replay_start || self.pending_cancel_global {
-                match self.flush_pending_replays(io, deliver_cancelled) {
+                match self.flush_pending_replays(io, deliver_cancelled, unread_in_ring) {
                     Ok(res) => res,
                     Err(err) => {
                         if deliver_cancelled && self.has_ready_cancelled() {
@@ -1274,6 +1371,9 @@ impl ReplayableFaultRing {
                 getptr_corrupted_seen: false,
             });
         }
+        if self.needs_resync {
+            self.resync(io)?;
+        }
 
         let mut overflow_seen = false;
         let mut getptr_corrupted_seen = false;
@@ -1312,6 +1412,7 @@ impl ReplayableFaultRing {
                 for existing in out_batch[..coalesced_count].iter_mut() {
                     if (existing.page_va == candidate.page_va)
                         & (existing.inst_ptr == candidate.inst_ptr)
+                        & (existing.inst_aperture == candidate.inst_aperture)
                         & !existing.is_fatal
                     {
                         existing.access_type_mask |= candidate.access_type_mask;
@@ -1378,7 +1479,7 @@ impl ReplayableFaultRing {
     /// 1. Fetches & coalesces a batch of replayable faults from the hardware ring.
     /// 2. Maps each serviceable faulting page via `mapper`.
     /// 3. Flushes the GPU TLB and issues `REPLAY_START` (`0x100cbc`) — or
-    ///    `REPLAY_CANCEL_GLOBAL` if any unserviceable/fatal fault must be cancelled.
+    ///    `REPLAY_CANCEL_GLOBAL` / `REPLAY_CANCEL_TARGETED` if any unserviceable/fatal fault must be cancelled.
     pub fn service_batch(
         &mut self,
         io: &mut impl RegisterIo,
@@ -1402,6 +1503,16 @@ impl ReplayableFaultRing {
         mapper: &mut impl FaultPageMapper,
         deliver_cancelled: bool,
     ) -> Result<ServiceSummary, NvStatus> {
+        // After a hand-over, never walk stale cursors or flush pre-hand-over work until
+        // `resync` succeeds. While `resync` fails, only deliver cancellations that already completed.
+        if self.needs_resync {
+            if let Err(err) = self.resync(io) {
+                if let Some(summary) = self.take_ready_cancelled(deliver_cancelled) {
+                    return Ok(summary);
+                }
+                return Err(err);
+            }
+        }
         // Never consume more distinct hardware faults than remaining cancelled-queue slots so
         // every cancelled fault identity is guaranteed to reach RC recovery even if every entry
         // in the batch cancels or the hardware cancel flush times out.
@@ -1437,9 +1548,10 @@ impl ReplayableFaultRing {
                 }
             }
         };
+        let unread_in_ring = self.has_unread_ring_entries(ring);
         if fetched.raw_fetched == 0 {
             let (replay_issued, cancelled, first_cancelled) =
-                self.finish_service_flush(io, deliver_cancelled)?;
+                self.finish_service_flush(io, deliver_cancelled, unread_in_ring)?;
             return Ok(ServiceSummary {
                 raw_fetched: 0,
                 coalesced_count: 0,
@@ -1529,7 +1641,7 @@ impl ReplayableFaultRing {
             self.record_pending_replay_pdb(target_pdb, multi_pdb);
         }
         let (replay_issued, cancelled, first_cancelled) =
-            self.finish_service_flush(io, deliver_cancelled)?;
+            self.finish_service_flush(io, deliver_cancelled, unread_in_ring)?;
 
         Ok(ServiceSummary {
             raw_fetched: fetched.raw_fetched,
@@ -3361,5 +3473,206 @@ mod tests {
             "the abandoned cancel's identities are dropped"
         );
         assert_eq!(cancels(&gpu), 0);
+    }
+
+    #[test]
+    fn coalescing_keeps_vidmem_and_sysmem_instances_separate_at_same_address() {
+        struct RecordMapper(Vec<(InstAperture, u64, u64)>);
+        impl FaultPageMapper for RecordMapper {
+            fn map_fault_page(&mut self, fault: &CoalescedFault) -> FaultMapResult {
+                self.0
+                    .push((fault.inst_aperture, fault.inst_ptr, fault.page_va));
+                FaultMapResult::Mapped { pdb_phys: 0x40000 }
+            }
+        }
+
+        let mut gpu = MockGpu::new();
+        let mut ring_state = ReplayableFaultRing::new();
+        ring_state.enable(&mut gpu, 0x5000_0000, 8, false).unwrap();
+        let mut buf = [[0u32; 8]; 8];
+        // VIDMEM instance (aperture bits 9:8 = 0) and SYSMEM coherent instance (aperture bits 9:8 = 2)
+        // sharing the exact same numeric inst_ptr and page_va.
+        buf[0] = make_pkt(0x10_0000, 0x7f00_0001_0000, 2, 0x0, true);
+        let mut sys_pkt = make_pkt(0x10_0000, 0x7f00_0001_0000, 2, 0x1, true);
+        sys_pkt[0] |= 2 << 8; // InstAperture::SystemCoherent
+        buf[1] = sys_pkt;
+        gpu.put = 2;
+
+        let mut scratch = [CoalescedFault::empty(); 8];
+        let mut mapper = RecordMapper(Vec::new());
+        let out = ring_state
+            .service_batch(&mut gpu, &mut buf, &mut scratch, &mut mapper)
+            .unwrap();
+        assert_eq!(out.raw_fetched, 2);
+        assert_eq!(out.coalesced_count, 2);
+        assert_eq!(out.pages_mapped, 2);
+        assert_eq!(
+            mapper.0,
+            std::vec![
+                (InstAperture::Video, 0x10_0000, 0x7f00_0001_0000),
+                (InstAperture::SystemCoherent, 0x10_0000, 0x7f00_0001_0000),
+            ]
+        );
+    }
+
+    #[test]
+    fn unread_serviceable_fault_uses_targeted_cancel_not_cancel_global() {
+        struct GoodMapper(Vec<u64>);
+        impl FaultPageMapper for GoodMapper {
+            fn map_fault_page(&mut self, fault: &CoalescedFault) -> FaultMapResult {
+                self.0.push(fault.page_va);
+                FaultMapResult::Mapped { pdb_phys: 0x90000 }
+            }
+        }
+
+        let mut gpu = MockGpu::new();
+        let mut ring_state = ReplayableFaultRing::new();
+        ring_state.enable(&mut gpu, 0x5000_0000, 8, false).unwrap();
+        let mut buf = [[0u32; 8]; 8];
+        // Two fatal faults followed by an unread serviceable fault in slot 2.
+        buf[0] = make_pkt(0x10_0000, 0xdead_0000, 3, 0x0, true);
+        buf[1] = make_pkt(0x20_0000, 0xdead_1000, 3, 0x0, true);
+        buf[2] = make_pkt(0x30_0000, 0x7f00_0002_0000, 2, 0x1, true);
+        gpu.put = 3;
+        gpu.writes.clear();
+
+        // Scratch capacity 2 forces fetch to stop before slot 2.
+        let mut scratch = [CoalescedFault::empty(); 2];
+        let mut mapper = GoodMapper(Vec::new());
+        let s1 = ring_state
+            .service_batch(&mut gpu, &mut buf, &mut scratch, &mut mapper)
+            .unwrap();
+        assert_eq!(s1.raw_fetched, 2);
+        assert_eq!(s1.cancelled, 2);
+        assert_eq!(s1.replay_issued, ReplayType::CancelTargeted);
+        assert!(
+            !gpu.writes
+                .iter()
+                .any(|&(reg, val)| reg == MMU_INVALIDATE && ((val >> 3) & 0x7) == 4),
+            "must never emit CancelGlobal while unread faults remain in the ring"
+        );
+        // Pass 2 fetches, maps, and replays the unread serviceable fault intact.
+        let s2 = ring_state
+            .service_batch(&mut gpu, &mut buf, &mut scratch, &mut mapper)
+            .unwrap();
+        assert_eq!(s2.raw_fetched, 1);
+        assert_eq!(s2.pages_mapped, 1);
+        assert_eq!(s2.replay_issued, ReplayType::Start);
+        assert_eq!(mapper.0, std::vec![0x7f00_0002_0000]);
+        assert_eq!(
+            s2.first_cancelled.map(|f| f.inst_ptr),
+            Some(0x20_0000),
+            "second targeted-cancelled fault still delivered to RC recovery"
+        );
+    }
+
+    #[test]
+    fn service_batch_retries_failed_resync_and_blocks_stale_work_until_synced() {
+        struct CountingMapper(u32);
+        impl FaultPageMapper for CountingMapper {
+            fn map_fault_page(&mut self, _fault: &CoalescedFault) -> FaultMapResult {
+                self.0 += 1;
+                FaultMapResult::Mapped { pdb_phys: 0x80000 }
+            }
+        }
+        struct FailPutIo {
+            inner: MockGpu,
+            fail_put: bool,
+        }
+        impl RegisterIo for FailPutIo {
+            fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+                if self.fail_put && offset == FAULT_BUFFER_PUT {
+                    return Err(INVALID_STATE);
+                }
+                self.inner.read32(offset)
+            }
+            fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+                self.inner.write32(offset, value)
+            }
+        }
+
+        let mut gpu = FailPutIo {
+            inner: MockGpu::new(),
+            fail_put: false,
+        };
+        let mut ring_state = ReplayableFaultRing::new();
+        ring_state.enable(&mut gpu, 0x5000_0000, 8, false).unwrap();
+        let mut buf = [[0u32; 8]; 8];
+        // Pre-hand-over: one completed cancellation sits ready in queue, plus a stalled cancel owed.
+        buf[0] = make_pkt(0x10_0000, 0xdead_0000, 3, 0x0, true);
+        gpu.inner.put = 1;
+        let mut scratch = [CoalescedFault::empty(); 8];
+        let mut mapper = CountingMapper(0);
+        let s0 = ring_state
+            .service_batch_with_cancel_delivery(
+                &mut gpu,
+                &mut buf,
+                &mut scratch,
+                &mut mapper,
+                false,
+            )
+            .unwrap();
+        assert_eq!(s0.replay_issued, ReplayType::CancelGlobal);
+        assert!(ring_state.has_ready_cancelled());
+
+        // Queue a second fatal fault whose cancel times out, then hand over + fail resync.
+        buf[1] = make_pkt(0x20_0000, 0xdead_1000, 3, 0x0, true);
+        gpu.inner.put = 2;
+        gpu.inner.inv_status = 0x0000_8000;
+        let _ = ring_state.service_batch_with_cancel_delivery(
+            &mut gpu,
+            &mut buf,
+            &mut scratch,
+            &mut mapper,
+            false,
+        );
+        assert!(ring_state.pending_cancel_global);
+
+        gpu.inner.inv_status = 0x0020_8001;
+        ring_state.hand_over(&mut gpu).unwrap();
+        // Another servicer advanced hardware GET to 2 and put a new serviceable fault at slot 2.
+        buf[2] = make_pkt(0x30_0000, 0x7f00_0003_0000, 2, 0x1, true);
+        gpu.inner.get = 2;
+        gpu.inner.put = 3;
+        gpu.fail_put = true;
+        assert!(ring_state.resync(&mut gpu).is_err());
+        assert!(ring_state.needs_resync);
+        gpu.inner.writes.clear();
+
+        // While resync still fails, service_batch delivers ONLY the already-completed cancellation
+        // (0x10_0000) and never touches stale cursors or issues the stale global cancel.
+        let s1 = ring_state
+            .service_batch(&mut gpu, &mut buf, &mut scratch, &mut mapper)
+            .unwrap();
+        assert_eq!(s1.raw_fetched, 0);
+        assert_eq!(s1.replay_issued, ReplayType::None);
+        assert_eq!(s1.first_cancelled.map(|f| f.inst_ptr), Some(0x10_0000));
+        assert!(ring_state.needs_resync);
+        assert!(gpu.inner.writes.is_empty());
+
+        // With no ready cancellations left and resync still failing, returns the resync error.
+        assert_eq!(
+            ring_state.service_batch(&mut gpu, &mut buf, &mut scratch, &mut mapper),
+            Err(INVALID_STATE)
+        );
+        assert!(gpu.inner.writes.is_empty());
+
+        // Once resync succeeds, stale global cancel becomes a safe replay and slot 2 is serviced.
+        gpu.fail_put = false;
+        let s2 = ring_state
+            .service_batch(&mut gpu, &mut buf, &mut scratch, &mut mapper)
+            .unwrap();
+        assert!(!ring_state.needs_resync);
+        assert_eq!(s2.raw_fetched, 1);
+        assert_eq!(s2.pages_mapped, 1);
+        assert_eq!(s2.replay_issued, ReplayType::Start);
+        assert_eq!(mapper.0, 1);
+        assert!(
+            !gpu.inner
+                .writes
+                .iter()
+                .any(|&(reg, val)| reg == MMU_INVALIDATE && ((val >> 3) & 0x7) == 4),
+            "stale pre-hand-over CancelGlobal must not fire after resync"
+        );
     }
 }
