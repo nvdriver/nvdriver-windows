@@ -6145,6 +6145,8 @@ unsafe fn bind_hw_queue(ctx: &mut WddmAdapterContext, handle: u32, context: u32,
     let Some(ch) = (unsafe { hw.ensure_channel_live(gsp, &mut ctx.bar0_map, key, node, va, 0) })
     else {
         klog::record(b"HwQBind", u64::from(handle), u64::from(node), 0, 0);
+        // A setup that stopped half way still owns a slot and memory.
+        unsafe { drop_queue_channel(ctx, key) };
         return;
     };
     hw.channels[ch].owner_pid = pid;
@@ -6159,6 +6161,23 @@ unsafe fn bind_hw_queue(ctx: &mut WddmAdapterContext, handle: u32, context: u32,
         1,
         u64::from(status.0),
     );
+    if status != nv_win_abi::NvStatus::OK {
+        unsafe { drop_queue_channel(ctx, key) };
+    }
+}
+
+/// Releases whatever channel `key` has, bound to a queue or not.
+///
+/// # Safety
+/// As [`bind_hw_queue`].
+unsafe fn drop_queue_channel(ctx: &mut WddmAdapterContext, key: u32) {
+    let retained = {
+        let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
+        retained_directories(&ctx.paging_batches, &ctx.tracking)
+    };
+    let hw = unsafe { &mut *ctx.hw_exec };
+    let gsp = unsafe { ctx.gsp_session.as_mut() };
+    unsafe { hw.destroy_channel(gsp, &mut ctx.bar0_map, retained, key) };
 }
 
 /// Binds every unbound queue of `context`.
