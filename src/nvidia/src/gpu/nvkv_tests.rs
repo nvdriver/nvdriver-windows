@@ -184,3 +184,65 @@ fn decode_never_reads_past_the_buffer() {
     );
     assert_eq!(decode(&kv[..7], 100, |_| true), Ok(()));
 }
+
+#[test]
+fn all_profiles_nvkv_vectors_match_reference() {
+    macro_rules! check_profile_nvkv {
+        ($($m:ident),* $(,)?) => {
+            $(
+                {
+                    mod v {
+                        use super::Op;
+                        include!(concat!("../profile/", stringify!($m), "/vectors/nvkv.rs"));
+                    }
+                    let mut buf = [0u8; 256 * 8];
+                    let mut e = Encoder::new(&mut buf, 0);
+                    run(&mut e, v::SCRIPT);
+                    assert!(e.fits(), "{}", stringify!($m));
+                    let n = e.index() as usize;
+                    assert_eq!(n, v::ENCODED.len(), "{}", stringify!($m));
+                    assert_eq!(words(&buf[..n * 8]), v::ENCODED, "{}", stringify!($m));
+
+                    let mut obuf = [0xa5u8; 64];
+                    let len = v::OVERFLOW_LIMIT * 8;
+                    let mut oe = Encoder::new(&mut obuf[..len], 0);
+                    run(&mut oe, v::OVERFLOW_SCRIPT);
+                    assert_eq!(oe.index(), v::OVERFLOW_INDEX, "{}", stringify!($m));
+                    assert!(!oe.fits(), "{}", stringify!($m));
+                    assert_eq!(words(&obuf[..len]), v::OVERFLOW_WORDS, "{}", stringify!($m));
+                    assert!(obuf[len..].iter().all(|&b| b == 0xa5), "{}", stringify!($m));
+
+                    let kv = bytes(v::ENCODED);
+                    let nw = v::ENCODED.len() as u64;
+                    assert_eq!(
+                        decode_rows(&kv, nw, 0),
+                        (expected(v::DECODE_FULL), v::DECODE_FULL_STATUS),
+                        "{}",
+                        stringify!($m)
+                    );
+                    assert_eq!(
+                        decode_rows(&kv, nw, v::STOP_AFTER),
+                        (expected(v::DECODE_STOP), v::DECODE_STOP_STATUS),
+                        "{}",
+                        stringify!($m)
+                    );
+                    let t = bytes(v::TRUNCATED);
+                    assert_eq!(
+                        decode_rows(&t, v::TRUNCATED.len() as u64, 0),
+                        (expected(v::DECODE_TRUNCATED), v::DECODE_TRUNCATED_STATUS),
+                        "{}",
+                        stringify!($m)
+                    );
+                    let iv = bytes(v::INVALID);
+                    assert_eq!(
+                        decode_rows(&iv, v::INVALID.len() as u64, 0),
+                        (expected(v::DECODE_INVALID), v::DECODE_INVALID_STATUS),
+                        "{}",
+                        stringify!($m)
+                    );
+                }
+            )*
+        };
+    }
+    crate::profile::with_profiles!(check_profile_nvkv);
+}

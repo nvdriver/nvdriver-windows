@@ -245,3 +245,95 @@ fn every_profile_boots_gb20x() {
         assert!(!p.boots(&GR100), "{}", p.version);
     }
 }
+
+#[allow(dead_code)]
+pub(super) enum GmcStep {
+    Event {
+        command: u32,
+        size: usize,
+    },
+    Request {
+        command: u32,
+        sequence: u32,
+        size: u32,
+        max_response: u32,
+        status: u32,
+        answer_size: u32,
+    },
+    Drain {
+        nvdm_type: u8,
+        word: u32,
+        sequence: u32,
+        expected_func: u32,
+        expected_sequence: u32,
+    },
+}
+
+/// Ensures every per-release oracle vector table (`gmcapi`, `hs_binary`, `static_info`,
+/// `sysinfo`) is compiled and validated via `with_profiles!`; `nvkv`, `msgq`, and
+/// `msgq_elem` are replayed end-to-end in `gpu::nvkv_tests` and `gpu::msgq_gmc_tests`.
+#[test]
+fn all_profiles_gmc_vectors_are_included_and_consistent() {
+    macro_rules! check_profile_gmc_vectors {
+        ($($m:ident),* $(,)?) => {
+            $(
+                {
+                    let profile = &$m::PROFILE;
+                    mod gmcapi_v {
+                        use super::GmcStep;
+                        include!(concat!("profile/", stringify!($m), "/vectors/gmcapi.rs"));
+                    }
+                    assert!(!gmcapi_v::SCRIPT.is_empty(), "{} gmcapi script", profile.version);
+                    assert!(!gmcapi_v::TRACE.is_empty(), "{} gmcapi trace", profile.version);
+
+                    mod hs_v {
+                        include!(concat!("profile/", stringify!($m), "/vectors/hs_binary.rs"));
+                    }
+                    assert!(!hs_v::CASES.is_empty(), "{} hs_binary cases", profile.version);
+                    assert!(!hs_v::TRACE.is_empty(), "{} hs_binary trace", profile.version);
+                    for (name, _desc, _fail, _pat) in hs_v::CASES {
+                        assert!(!name.is_empty(), "{} hs_binary name", profile.version);
+                    }
+
+                    mod static_v {
+                        include!(concat!("profile/", stringify!($m), "/vectors/static_info.rs"));
+                    }
+                    assert!(!static_v::CASES.is_empty(), "{} static_info cases", profile.version);
+                    for &(name, words, expected_status, _fields) in static_v::CASES {
+                        assert!(!name.is_empty(), "{} static_info name", profile.version);
+                        let bytes: std::vec::Vec<u8> =
+                            words.iter().flat_map(|w| w.to_le_bytes()).collect();
+                        let mut decoded_items = 0usize;
+                        let r = crate::gpu::nvkv::decode(&bytes, words.len() as u64, |_| {
+                            decoded_items += 1;
+                            true
+                        });
+                        if expected_status == 0 {
+                            assert!(
+                                r.is_ok(),
+                                "{} static_info case {name}: expected clean NVKV decode, got {r:?}",
+                                profile.version
+                            );
+                        }
+                    }
+
+                    mod sysinfo_v {
+                        include!(concat!("profile/", stringify!($m), "/vectors/sysinfo.rs"));
+                    }
+                    assert!(
+                        !sysinfo_v::SYSINFO_CALLS.is_empty(),
+                        "{} sysinfo calls",
+                        profile.version
+                    );
+                    for &(opcode, _key, count) in sysinfo_v::SYSINFO_CALLS {
+                        assert!(opcode <= 5, "{} invalid NVKV opcode {opcode}", profile.version);
+                        if let Some(c) = count {
+                            assert!(c > 0, "{} zero sysinfo count", profile.version);
+                        }
+                    }
+                }
+            )*
+        };
+    }
+    with_profiles!(check_profile_gmc_vectors);
+}
