@@ -8,10 +8,14 @@
 //! `_nv033352rm`), and method class filter (`_nv041172rm`) is verified against
 //! `nv-kernel.o_binary` (580.178.04) and physical GV100 transcript lines
 //! 169469-177468.
+use crate::gpu::pascal_sm_order::{PesMasks, MAX_DIST_WORDS, MAX_GPC_ID_WORDS};
 use crate::mmu::ramin::Aperture;
 use nv_win_abi::NvStatus;
 
 pub mod gp100;
+
+/// PPCs per GPC on GM107/GM108 (`gr_global_buffers::GM10X.id_1c = 2`).
+pub const GM107_PPCS_PER_GPC: usize = 2;
 
 pub const GR_STATUS: u32 = 0x40_0700;
 pub const GR_ACTIVITY_PENDING: u32 = 0x40_060c;
@@ -540,21 +544,45 @@ pub fn program_global_ctx_buffers<I: Io>(
     NvStatus::OK
 }
 
+/// Validates that `ppc_tpc_counts` covers every active GPC in `regions` and that
+/// each GPC's per-PPC TPC counts sum to `regions.gpc_tpc_counts[gpc]`.
+pub fn validate_gm107_ppc_counts(
+    regions: &GoldenRegions<'_>,
+    ppc_tpc_counts: &[[u8; GM107_PPCS_PER_GPC]],
+) -> Result<(), NvStatus> {
+    let gpc_count = usize::from(regions.gpc_count);
+    if gpc_count > regions.gpc_tpc_counts.len() || gpc_count > ppc_tpc_counts.len() {
+        return Err(NvStatus::INVALID_ARGUMENT);
+    }
+    for gpc in 0..gpc_count {
+        let sum = u16::from(ppc_tpc_counts[gpc][0]) + u16::from(ppc_tpc_counts[gpc][1]);
+        if sum != u16::from(regions.gpc_tpc_counts[gpc]) {
+            return Err(NvStatus::INVALID_ARGUMENT);
+        }
+    }
+    Ok(())
+}
+
 /// GM107 global circular buffers (`_nv031693rm`, `_nv031695rm`, `_nv031690rm`, `_nv031684rm`,
 /// `_nv031669rm`, `_nv031637rm` in 580.178.04 `nv-kernel.o_binary`):
 /// - Bundle CB: `0x3000` B (`0x4064c8 = 0x0180_02c0`)
 /// - Pagepool: `0x80` pages (`0x408010/0x4064cc/0x418e30 = 0x8000_0080`, `0x419008 = 0x80`)
 /// - Attrib CB: `attrib_default = 0xaa0`, `attrib_max = 0xff0`, `alpha_default = 0x1000`,
-///   `alpha_max = 0x1800`, 1 PPC per GPC (`0x405830 = 0x0aa0_1000`, `0x4064c4 = 0x0400_ffff`).
+///   `alpha_max = 0x1800`, up to 2 PPCs per GPC (e.g. 5 TPCs split 3 + 2 on GTX 750 Ti;
+///   `0x405830 = 0x0aa0_1000`, `0x4064c4 = 0x0400_ffff`).
 pub fn program_global_ctx_buffers_gm107<I: Io>(
     io: &mut I,
     regions: &GoldenRegions<'_>,
+    ppc_tpc_counts: &[[u8; GM107_PPCS_PER_GPC]],
     cb: &GlobalCtxBuffers,
 ) -> NvStatus {
     match validate_global_cb_vas(cb) {
         Ok(false) => return NvStatus::OK,
         Ok(true) => {}
         Err(st) => return st,
+    }
+    if let Err(st) = validate_gm107_ppc_counts(regions, ppc_tpc_counts) {
+        return st;
     }
     const ATTRIB_DEFAULT: u32 = 0xaa0;
     const ATTRIB_MAX: u32 = 0xff0;
@@ -589,35 +617,37 @@ pub fn program_global_ctx_buffers_gm107<I: Io>(
     io.write32(0x41_9848, 0x1000_0000 | attrib_base);
     io.write32(0x41_9c2c, 0x1000_0000 | attrib_base);
 
-    // `_nv031684rm`: Attrib/Alpha CB sizes + per-PPC layout (GM107 has 1 PPC per GPC).
+    // `_nv031684rm`: Attrib/Alpha CB sizes + per-PPC layout (up to 2 PPCs per GPC on GM107).
     io.write32(0x40_5830, (ATTRIB_DEFAULT << 16) | ALPHA_DEFAULT);
     io.write32(0x40_64c4, (ALPHA_DEFAULT << 14) | 0xffff);
 
-    let gpc_count = usize::from(regions.gpc_count).min(32);
+    let gpc_count = usize::from(regions.gpc_count);
     let total_tpcs = u32::from(regions.tpc_count);
     let mut beta_off = 0u32;
     let mut alpha_off = total_tpcs.saturating_mul(ATTRIB_MAX);
     let mut ppc_global = 0u32;
-    for (gpc, &tpc_cnt_u8) in regions.gpc_tpc_counts.iter().enumerate().take(gpc_count) {
-        let tpc_cnt = u32::from(tpc_cnt_u8);
-        if tpc_cnt == 0 {
-            continue;
-        }
+    for (gpc, ppc_counts) in ppc_tpc_counts.iter().enumerate().take(gpc_count) {
         let gpc_base = GPC_UNICAST_BASE + (gpc as u32) * GPC_STRIDE;
-        let ppc_base = gpc_base + PPC_IN_GPC_BASE;
-        let beta_size = ATTRIB_DEFAULT.saturating_mul(tpc_cnt) & 0xffff;
-        let alpha_size = ALPHA_DEFAULT.saturating_mul(tpc_cnt) & 0xffff;
-        io.write32(ppc_base + 0xc0, beta_size);
-        io.write32(ppc_base + 0xf4, beta_off & 0x3f_ffff);
-        io.write32(ppc_base + 0xe4, alpha_size);
-        io.write32(ppc_base + 0xf8, alpha_off & 0x3f_ffff);
-        io.write32(
-            0x41_8ea0 + ppc_global * 4,
-            ((beta_size / 3) << 16) | beta_size,
-        );
-        beta_off = beta_off.saturating_add(ATTRIB_MAX.saturating_mul(tpc_cnt));
-        alpha_off = alpha_off.saturating_add(ALPHA_MAX.saturating_mul(tpc_cnt));
-        ppc_global += 1;
+        for (ppc, &tpc_cnt_u8) in ppc_counts.iter().enumerate() {
+            let tpc_cnt = u32::from(tpc_cnt_u8);
+            if tpc_cnt == 0 {
+                continue;
+            }
+            let ppc_base = gpc_base + PPC_IN_GPC_BASE + (ppc as u32) * PPC_STRIDE;
+            let beta_size = ATTRIB_DEFAULT.saturating_mul(tpc_cnt) & 0xffff;
+            let alpha_size = ALPHA_DEFAULT.saturating_mul(tpc_cnt) & 0xffff;
+            io.write32(ppc_base + 0xc0, beta_size);
+            io.write32(ppc_base + 0xf4, beta_off & 0x3f_ffff);
+            io.write32(ppc_base + 0xe4, alpha_size);
+            io.write32(ppc_base + 0xf8, alpha_off & 0x3f_ffff);
+            io.write32(
+                0x41_8ea0 + ppc_global * 4,
+                ((beta_size / 3) << 16) | beta_size,
+            );
+            beta_off = beta_off.saturating_add(ATTRIB_MAX.saturating_mul(tpc_cnt));
+            alpha_off = alpha_off.saturating_add(ALPHA_MAX.saturating_mul(tpc_cnt));
+            ppc_global += 1;
+        }
     }
 
     // `_nv031687rm` (GM107 OBJGR slot `+0xd48`, called by `_nv033275rm`): enable global
@@ -1323,8 +1353,8 @@ fn program_pascal_screen_tile_map<I: Io>(io: &mut I, regions: &GoldenRegions<'_>
     }
 }
 
-/// Pascal `GP10x` CWD/PD floorsweep, striped SM ID tables, screen-space tile map,
-/// dist-skip table (`0x40_64d0..0x40_64ec`), and TPC mask (`0x40_41c4`).
+/// Pascal `GP10x` CWD/PD floorsweep, PES-aware SM ID tables (`pascal_sm_order`),
+/// screen-space tile map, dist-skip table (`0x40_64d0..0x40_64ec`), and TPC mask (`0x40_41c4`).
 #[inline(never)]
 pub fn program_cwd_floorsweep_gp10x<I: Io>(
     io: &mut I,
@@ -1334,37 +1364,41 @@ pub fn program_cwd_floorsweep_gp10x<I: Io>(
     if let Err(st) = validate_pascal_topology(regions, pascal) {
         return st;
     }
-    let gpc_count = usize::from(regions.gpc_count);
-    let gpc_max = usize::from(pascal.gpc_max);
-    let tpc_max = usize::from(pascal.tpc_max);
+    let pes = PesMasks {
+        gpcs: regions.gpc_count,
+        ppc_nr: 3,
+        masks: pascal.ppc_tpc_masks,
+    };
+    if !pes.valid() {
+        return NvStatus::INVALID_ARGUMENT;
+    }
+    let mut cwd_sm_words = [0u32; MAX_DIST_WORDS];
+    let mut inv_sm_words = [0u32; MAX_GPC_ID_WORDS];
+    let Some(order) = pes.sm_order().filter(|order| {
+        order.len() == usize::from(regions.tpc_count)
+            && order.fill_distributor_tables(
+                u32::from(pascal.gpc_max),
+                &mut cwd_sm_words,
+                &mut inv_sm_words,
+            )
+    }) else {
+        return NvStatus::INVALID_ARGUMENT;
+    };
 
-    // `gm200_gr_oneinit_sm_id` + `gm107_grctx_generate_sm_id` + `gp100_grctx_generate_smid_config`:
-    // stripe SM IDs across GPCs first, write TPC `+0x698`, and index inverse table by `gpc_max`.
-    let mut sm_id = 0u32;
-    let mut cwd_sm_words = [0u32; 16];
-    let mut inv_sm_words = [0u32; 16];
-    for tpc in 0..tpc_max {
-        for (gpc, &tpc_cnt_u8) in regions.gpc_tpc_counts.iter().enumerate().take(gpc_count) {
-            if tpc >= usize::from(tpc_cnt_u8) {
-                continue;
-            }
-            let gpc_base = GPC_UNICAST_BASE + (gpc as u32) * GPC_STRIDE;
-            let tpc_base = gpc_base + TPC_IN_GPC_BASE + (tpc as u32) * TPC_STRIDE;
-            io.write32(tpc_base + 0x698, sm_id);
-            io.write32(gpc_base + 0xc10 + (tpc as u32) * 4, sm_id & 0xff);
-            io.write32(tpc_base + 0x088, sm_id);
-
-            let word = (sm_id / 4) as usize;
-            let lane = (sm_id % 4) * 8;
-            if word < cwd_sm_words.len() {
-                cwd_sm_words[word] |= (((gpc as u32) & 0xf) << 4 | ((tpc as u32) & 0xf)) << lane;
-            }
-            let inv_idx = (tpc >> 2) * gpc_max + gpc;
-            if inv_idx < inv_sm_words.len() {
-                inv_sm_words[inv_idx] |= (sm_id & 0xff) << ((tpc & 3) * 8);
-            }
-            sm_id += 1;
-        }
+    // Per-TPC SM ID registers use the non-PES-aware register index (`pes.logical_tpc`), while
+    // work-distributor tables (`0x405b60..`, `0x405ba0..`) use the PES-aware bit index (`slot.pes_tpc`).
+    for sm in 0..order.len() {
+        let Some((gpc, tpc)) = order.get(sm).and_then(|slot| {
+            let tpc = pes.logical_tpc(usize::from(slot.gpc), u32::from(slot.pes_tpc))?;
+            Some((u32::from(slot.gpc), tpc))
+        }) else {
+            return NvStatus::INVALID_ARGUMENT;
+        };
+        let gpc_base = GPC_UNICAST_BASE + gpc * GPC_STRIDE;
+        let tpc_base = gpc_base + TPC_IN_GPC_BASE + tpc * TPC_STRIDE;
+        io.write32(tpc_base + 0x698, sm as u32);
+        io.write32(gpc_base + 0xc10 + tpc * 4, sm as u32);
+        io.write32(tpc_base + 0x088, sm as u32);
     }
 
     // `_nv033199rm` -> `Graphics+0xe98` (`_nv033641rm`): program screen-space tile map
@@ -1372,7 +1406,13 @@ pub fn program_cwd_floorsweep_gp10x<I: Io>(
     program_pascal_screen_tile_map(io, regions);
     program_pascal_skip_table_and_tpc_mask(io, regions, pascal);
 
-    write_cwd_pd_tables(io, regions, sm_id, &cwd_sm_words, &inv_sm_words);
+    write_cwd_pd_tables(
+        io,
+        regions,
+        order.len() as u32,
+        &cwd_sm_words,
+        &inv_sm_words,
+    );
     NvStatus::OK
 }
 
@@ -1629,9 +1669,13 @@ pub fn validate_regions_gm107(regions: &GoldenRegions<'_>) -> Result<(), NvStatu
 pub fn replay_init_lists_gm107<I: Io>(
     io: &mut I,
     regions: &GoldenRegions<'_>,
+    ppc_tpc_counts: &[[u8; GM107_PPCS_PER_GPC]],
     global_cbs: &GlobalCtxBuffers,
 ) -> NvStatus {
     if let Err(st) = validate_regions_gm107(regions) {
+        return st;
+    }
+    if let Err(st) = validate_gm107_ppc_counts(regions, ppc_tpc_counts) {
         return st;
     }
     let st = wait_gr_idle(io);
@@ -1649,7 +1693,7 @@ pub fn replay_init_lists_gm107<I: Io>(
     }
     io.write32(FE_CTXSW_HALT_REG, 0);
 
-    let st = program_global_ctx_buffers_gm107(io, regions, global_cbs);
+    let st = program_global_ctx_buffers_gm107(io, regions, ppc_tpc_counts, global_cbs);
     if st != NvStatus::OK {
         io.write32(FE_CTXSW_HALT_REG, saved_404154);
         return st;
@@ -1743,6 +1787,7 @@ pub fn create_golden_diag_gm107<I: Io>(
     io: &mut I,
     inst_block_phys: u64,
     regions: &GoldenRegions<'_>,
+    ppc_tpc_counts: &[[u8; GM107_PPCS_PER_GPC]],
     global_cbs: &GlobalCtxBuffers,
 ) -> GoldenOutcome {
     let finish = |io: &mut I, status: NvStatus, step: u32, unload_failed: bool| GoldenOutcome {
@@ -1752,7 +1797,9 @@ pub fn create_golden_diag_gm107<I: Io>(
         gr_status: io.read32_diag(GR_STATUS),
         unload_failed,
     };
-    if let Err(st) = validate_regions_gm107(regions) {
+    if let Err(st) = validate_regions_gm107(regions)
+        .and_then(|()| validate_gm107_ppc_counts(regions, ppc_tpc_counts))
+    {
         return GoldenOutcome {
             status: st,
             step: 0,
@@ -1778,7 +1825,7 @@ pub fn create_golden_diag_gm107<I: Io>(
         let _ = ctxsw_reset_gm107(io);
         return diag;
     }
-    let st = replay_init_lists_gm107(io, regions, global_cbs);
+    let st = replay_init_lists_gm107(io, regions, ppc_tpc_counts, global_cbs);
     if st != NvStatus::OK {
         let mut diag = finish(io, st, 4, false);
         if fecs_unload_ctx(io, inst_block_phys) != NvStatus::OK || wait_gr_idle(io) != NvStatus::OK
@@ -2440,7 +2487,7 @@ mod tests {
             attrib_cb_size: 0x20_0000,
         };
         let mut gr = FakeGr::new();
-        let out = create_golden_diag_gm107(&mut gr, 0x3f80_0000, &regions, &global_cbs);
+        let out = create_golden_diag_gm107(&mut gr, 0x3f80_0000, &regions, &[[2, 2]], &global_cbs);
         assert_eq!(out.status, NvStatus::OK);
         assert_eq!(out.step, 7);
 
@@ -2469,8 +2516,10 @@ mod tests {
         assert!(gr.writes.contains(&(SCC_RM_PAGEPOOL, 0x8000_0080)));
         assert!(gr.writes.contains(&(0x41_8810, 0x8010_1000)));
         assert!(!gr.writes.iter().any(|&(r, _)| r == GPCS_ATTRIB_CB_BASE));
-        assert!(gr.writes.contains(&(0x50_30c0, 0xaa0 * 4)));
-        assert!(gr.writes.contains(&(0x50_30e4, 0x1000 * 4)));
+        assert!(gr.writes.contains(&(0x50_30c0, 0xaa0 * 2)));
+        assert!(gr.writes.contains(&(0x50_30e4, 0x1000 * 2)));
+        assert!(gr.writes.contains(&(0x50_32c0, 0xaa0 * 2)));
+        assert!(gr.writes.contains(&(0x50_32e4, 0x1000 * 2)));
 
         // CWD floorsweep & SM ID table for 1 GPC / 4 TPCs (`_nv033340rm` writes 1 to 0x406500).
         assert!(gr.writes.contains(&(0x40_6500, 1)));
@@ -2608,7 +2657,7 @@ mod tests {
         ];
         for bad in bad_cases {
             let mut gr = FakeGr::new();
-            let out = create_golden_diag_gm107(&mut gr, 0x3f80_0000, &bad, &global_cbs);
+            let out = create_golden_diag_gm107(&mut gr, 0x3f80_0000, &bad, &[[2, 2]], &global_cbs);
             assert_eq!(out.status, NvStatus::INVALID_ARGUMENT);
             assert_eq!(out.step, 0);
             assert!(
@@ -2666,7 +2715,7 @@ mod tests {
             inner: FakeGr::new(),
             last_method: 0,
         };
-        let out = create_golden_diag_gm107(&mut gr, 0x3f80_0000, &regions, &global_cbs);
+        let out = create_golden_diag_gm107(&mut gr, 0x3f80_0000, &regions, &[[2, 2]], &global_cbs);
         assert_ne!(out.status, NvStatus::OK);
         assert_eq!(out.step, 5);
         assert_eq!(out.fecs_mailbox0, 0xbad0_0001);
@@ -2713,7 +2762,8 @@ mod tests {
             inner: FakeGr::new(),
             last_method: 0,
         };
-        let out2 = create_golden_diag_gm107(&mut gr2, 0x3f80_0000, &regions, &global_cbs);
+        let out2 =
+            create_golden_diag_gm107(&mut gr2, 0x3f80_0000, &regions, &[[2, 2]], &global_cbs);
         assert_ne!(out2.status, NvStatus::OK);
         assert_eq!(out2.step, 5);
         assert!(out2.unload_failed);
@@ -2868,7 +2918,7 @@ mod tests {
                 sentinel,
             };
             assert_eq!(
-                replay_init_lists_gm107(&mut io, &regions, &global_cbs),
+                replay_init_lists_gm107(&mut io, &regions, &[[2, 2]], &global_cbs),
                 TIMEOUT
             );
             assert!(
@@ -2913,7 +2963,7 @@ mod tests {
             inner: FakeGr::new(),
         };
         assert_eq!(
-            replay_init_lists_gm107(&mut io, &regions, &global_cbs),
+            replay_init_lists_gm107(&mut io, &regions, &[[2, 2]], &global_cbs),
             TIMEOUT
         );
         assert!(!io.inner.writes.iter().any(|&(r, _)| r == 0x41_980c));
@@ -3040,7 +3090,7 @@ mod tests {
             first_io_err: None,
             diag_reads: 0,
         };
-        let out = create_golden_diag_gm107(&mut io, 0x3f80_0000, &regions, &global_cbs);
+        let out = create_golden_diag_gm107(&mut io, 0x3f80_0000, &regions, &[[2, 2]], &global_cbs);
         assert_eq!(out.status, NvStatus::OK);
         assert_eq!(out.step, 7);
         assert_eq!(io.diag_reads, 2);
@@ -3077,7 +3127,7 @@ mod tests {
             TIMEOUT
         );
         assert_eq!(
-            program_global_ctx_buffers_gm107(&mut pri_io, &regions, &global_cbs),
+            program_global_ctx_buffers_gm107(&mut pri_io, &regions, &[[2, 2]], &global_cbs),
             TIMEOUT
         );
     }
@@ -3248,7 +3298,7 @@ mod tests {
         };
         let mut gr = FakeGr::new();
         assert_eq!(
-            program_global_ctx_buffers_gm107(&mut gr, &regions, &cb),
+            program_global_ctx_buffers_gm107(&mut gr, &regions, &[], &cb),
             NvStatus::OK
         );
         assert!(gr.writes.contains(&(SCC_RM_PAGEPOOL_BASE, 0x0100_2000)));
@@ -3289,7 +3339,7 @@ mod tests {
         ] {
             let mut gr = FakeGr::new();
             assert_eq!(
-                program_global_ctx_buffers_gm107(&mut gr, &regions, &bad),
+                program_global_ctx_buffers_gm107(&mut gr, &regions, &[], &bad),
                 NvStatus::INVALID_ARGUMENT
             );
             assert!(gr.writes.is_empty());
@@ -3311,10 +3361,65 @@ mod tests {
             attrib_cb_size: 0,
         };
         assert_eq!(
-            program_global_ctx_buffers_gm107(&mut gr, &regions, &empty),
+            program_global_ctx_buffers_gm107(&mut gr, &regions, &[], &empty),
             NvStatus::OK
         );
         assert!(gr.writes.is_empty());
+    }
+
+    #[test]
+    fn program_global_ctx_buffers_gm107_programs_both_ppcs_matching_gtx750ti_trace() {
+        // Stock GTX 750 Ti (GM107, 10de:1380) splits 5 TPCs across 2 PPCs as 3 + 2:
+        // PPC0 (+0x503000): +0xc0=0x1fe0, +0xf4=0x0,    +0xe4=0x3000, +0xf8=0x4fb0
+        // PPC1 (+0x503200): +0xc0=0x1540, +0xf4=0x2fd0, +0xe4=0x2000, +0xf8=0x97b0
+        let mut gpc_tpc_counts = [0u8; 32];
+        gpc_tpc_counts[0] = 5;
+        let regions = GoldenRegions {
+            gpc_tpc_counts,
+            gpc_count: 1,
+            tpc_count: 5,
+            ..GoldenRegions::default()
+        };
+        let cb = GlobalCtxBuffers {
+            bundle_cb_va: 0x1_0000_6000,
+            bundle_cb_size: 0x3000,
+            pagepool_va: 0x1_0020_0000,
+            attrib_cb_va: 0x1_0100_0000,
+            attrib_cb_size: 0x20_0000,
+        };
+
+        let mut gr = FakeGr::new();
+        assert_eq!(
+            program_global_ctx_buffers_gm107(&mut gr, &regions, &[[3, 2]], &cb),
+            NvStatus::OK
+        );
+        let ppc0 = GPC_UNICAST_BASE + PPC_IN_GPC_BASE;
+        let ppc1 = ppc0 + PPC_STRIDE;
+        assert!(gr.writes.contains(&(ppc0 + 0xc0, 0x1fe0)));
+        assert!(gr.writes.contains(&(ppc0 + 0xf4, 0x0)));
+        assert!(gr.writes.contains(&(ppc0 + 0xe4, 0x3000)));
+        assert!(gr.writes.contains(&(ppc0 + 0xf8, 0x4fb0)));
+        assert!(gr
+            .writes
+            .contains(&(0x41_8ea0, ((0x1fe0 / 3) << 16) | 0x1fe0)));
+
+        assert!(gr.writes.contains(&(ppc1 + 0xc0, 0x1540)));
+        assert!(gr.writes.contains(&(ppc1 + 0xf4, 0x2fd0)));
+        assert!(gr.writes.contains(&(ppc1 + 0xe4, 0x2000)));
+        assert!(gr.writes.contains(&(ppc1 + 0xf8, 0x97b0)));
+        assert!(gr
+            .writes
+            .contains(&(0x41_8ea4, ((0x1540 / 3) << 16) | 0x1540)));
+
+        // Missing or mismatched per-PPC sums must fail before writing any register.
+        for bad_ppc in [&[][..], &[[5, 1]][..], &[[2, 2]][..]] {
+            let mut bad_gr = FakeGr::new();
+            assert_eq!(
+                program_global_ctx_buffers_gm107(&mut bad_gr, &regions, bad_ppc, &cb),
+                NvStatus::INVALID_ARGUMENT
+            );
+            assert!(bad_gr.writes.is_empty());
+        }
     }
 
     fn gp106_sample_regions_and_topology<'a>(
@@ -3559,18 +3664,37 @@ mod tests {
                 .find(|&&(r, _)| r == reg)
                 .map(|&(_, v)| v)
         };
-        // Striped SM IDs: GPC0 gets even SM IDs (0,2,4,6,8), GPC1 gets odd (1,3,5,7,9) at TPC+0x698.
-        for tpc in 0..5u32 {
-            let g0_tpc = GPC_UNICAST_BASE + TPC_IN_GPC_BASE + tpc * TPC_STRIDE;
-            let g1_tpc = GPC_UNICAST_BASE + GPC_STRIDE + TPC_IN_GPC_BASE + tpc * TPC_STRIDE;
-            assert_eq!(find(g0_tpc + 0x698), Some(tpc * 2));
-            assert_eq!(find(g1_tpc + 0x698), Some(tpc * 2 + 1));
+        // Verify SM IDs and distributor tables match `PesMasks::sm_order()` + `logical_tpc`.
+        let pes = PesMasks {
+            gpcs: regions.gpc_count,
+            ppc_nr: 3,
+            masks: pascal.ppc_tpc_masks,
+        };
+        let order = pes.sm_order().unwrap();
+        let mut expected_dist = [0u32; MAX_DIST_WORDS];
+        let mut expected_gpc_ids = [0u32; MAX_GPC_ID_WORDS];
+        assert!(order.fill_distributor_tables(
+            u32::from(pascal.gpc_max),
+            &mut expected_dist,
+            &mut expected_gpc_ids
+        ));
+        for sm in 0..order.len() {
+            let slot = order.get(sm).unwrap();
+            let reg_tpc = pes
+                .logical_tpc(usize::from(slot.gpc), u32::from(slot.pes_tpc))
+                .unwrap();
+            let gpc_base = GPC_UNICAST_BASE + u32::from(slot.gpc) * GPC_STRIDE;
+            let tpc_base = gpc_base + TPC_IN_GPC_BASE + reg_tpc * TPC_STRIDE;
+            assert_eq!(find(tpc_base + 0x698), Some(sm as u32));
+            assert_eq!(find(gpc_base + 0xc10 + reg_tpc * 4), Some(sm as u32));
+            assert_eq!(find(tpc_base + 0x088), Some(sm as u32));
         }
-        // Inverse SM table uses `gpc_max = 6`: TPC 4 of GPC0 lands at inv_idx = 1*6 + 0 = 6.
-        assert_eq!(find(CWD_GPC_TPC_SM_ID_BASE), Some(0x0604_0200));
-        assert_eq!(find(CWD_GPC_TPC_SM_ID_BASE + 4), Some(0x0705_0301));
-        assert_eq!(find(CWD_GPC_TPC_SM_ID_BASE + 6 * 4), Some(0x0000_0008));
-        assert_eq!(find(CWD_GPC_TPC_SM_ID_BASE + 7 * 4), Some(0x0000_0009));
+        for (i, &w) in expected_dist[..order.len().div_ceil(4)].iter().enumerate() {
+            assert_eq!(find(CWD_SM_ID_BASE + (i as u32) * 4), Some(w));
+        }
+        for (i, &w) in expected_gpc_ids.iter().enumerate() {
+            assert_eq!(find(CWD_GPC_TPC_SM_ID_BASE + (i as u32) * 4), Some(w));
+        }
         // Screen tile map header: (total=10 << 8) | row_offset=6 = 0x0a06.
         assert_eq!(find(0x41_8bb8), Some(0x0a06));
         assert_eq!(find(0x40_78bc), Some(0x0a06));
@@ -3585,6 +3709,85 @@ mod tests {
         // TPC mask: GPC0 bits 0..5 = 0x1f, GPC1 bits 5..10 = 0x3e0 -> 0x3ff.
         assert_eq!(find(0x40_41c4), Some(0x3ff));
         assert_eq!(find(CWD_FS), Some((10 << 8) | 2));
+    }
+
+    #[test]
+    fn program_cwd_floorsweep_gp10x_uses_pes_aware_sm_order_for_swapped_tpcs() {
+        // GP102 (GTX 1080 Ti) 4-TPC GPC with PES0 = 0x09 (bits 0,3 -> reg TPCs 0,1) and
+        // PES1 = 0x06 (bits 1,2 -> reg TPCs 2,3): PES-aware TPCs 0,1,2,3 map to register
+        // TPCs 0,2,3,1 (swapping TPCs 2 and 3 vs PES bit numbers).
+        let ctx_load = [0u8; 12];
+        let bundle = [0u8; 8];
+        let method = [0u8; 8];
+        let mut gpc_tpc_counts = [0u8; 32];
+        gpc_tpc_counts[0] = 4;
+        let regions = GoldenRegions {
+            sw_bundle_init: &bundle,
+            sw_ctx_load: &ctx_load,
+            sw_method_init: &method,
+            sw_veid_bundle_init: &[],
+            gpc_tpc_counts,
+            gpc_count: 1,
+            tpc_count: 4,
+        };
+        let mut ppc_tpc_counts = [[0u8; 3]; 6];
+        let mut ppc_tpc_masks = [[0u8; 3]; 6];
+        let mut ppc_masks = [0u8; 6];
+        ppc_masks[0] = 0b011;
+        ppc_tpc_counts[0] = [2, 2, 0];
+        ppc_tpc_masks[0] = [0x09, 0x06, 0x00];
+        let pascal = PascalTopology {
+            ppc_tpc_counts,
+            ppc_tpc_masks,
+            ppc_masks,
+            max_tpc_per_ppc: 2,
+            min_tpc_per_ppc: 2,
+            gpc_max: 6,
+            tpc_max: 5,
+        };
+
+        let mut gr = FakeGr::new();
+        assert_eq!(
+            program_cwd_floorsweep_gp10x(&mut gr, &regions, &pascal),
+            NvStatus::OK
+        );
+        let find = |reg: u32| {
+            gr.writes
+                .iter()
+                .rev()
+                .find(|&&(r, _)| r == reg)
+                .map(|&(_, v)| v)
+        };
+        let pes = PesMasks {
+            gpcs: 1,
+            ppc_nr: 3,
+            masks: pascal.ppc_tpc_masks,
+        };
+        let order = pes.sm_order().unwrap();
+        let mut expected_dist = [0u32; MAX_DIST_WORDS];
+        let mut expected_gpc_ids = [0u32; MAX_GPC_ID_WORDS];
+        assert!(order.fill_distributor_tables(6, &mut expected_dist, &mut expected_gpc_ids));
+
+        // Prove PES-aware TPC bit 3 maps to register TPC 1 (not 3), and bit 1 maps to register TPC 2 (not 1).
+        assert_eq!(pes.logical_tpc(0, 0), Some(0));
+        assert_eq!(pes.logical_tpc(0, 3), Some(1));
+        assert_eq!(pes.logical_tpc(0, 1), Some(2));
+        assert_eq!(pes.logical_tpc(0, 2), Some(3));
+
+        // Distributor tables hold PES-aware TPC numbers while TPC registers hold non-PES-aware indices.
+        assert_eq!(find(CWD_SM_ID_BASE), Some(expected_dist[0]));
+        assert_eq!(find(CWD_GPC_TPC_SM_ID_BASE), Some(expected_gpc_ids[0]));
+        for sm in 0..order.len() {
+            let slot = order.get(sm).unwrap();
+            let reg_tpc = pes.logical_tpc(0, u32::from(slot.pes_tpc)).unwrap();
+            let tpc_base = GPC_UNICAST_BASE + TPC_IN_GPC_BASE + reg_tpc * TPC_STRIDE;
+            assert_eq!(find(tpc_base + 0x698), Some(sm as u32));
+            assert_eq!(
+                find(GPC_UNICAST_BASE + 0xc10 + reg_tpc * 4),
+                Some(sm as u32)
+            );
+            assert_eq!(find(tpc_base + 0x088), Some(sm as u32));
+        }
     }
 
     #[test]

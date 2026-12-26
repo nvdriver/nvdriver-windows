@@ -183,7 +183,11 @@ impl PromSelection {
         self.capture(io, prefix).map_err(CaptureError::Read)?;
         let end = match &rom_descriptors::walk_gv100::<N>(prefix, true) {
             Ok(Walk::Complete(list)) => {
-                return Ok((&buf[..GV100_MAX_BYTES], VbiosLayout::from_list(list)?))
+                let layout = VbiosLayout::from_list(list)?;
+                if layout.end as usize > GV100_MAX_BYTES {
+                    return Err(CaptureError::Bounds);
+                }
+                return Ok((&buf[..GV100_MAX_BYTES], layout));
             }
             Ok(Walk::Tail(end)) => *end,
             Err(e) => return Err(CaptureError::Layout(*e)),

@@ -524,3 +524,100 @@ fn second_surface_is_mapped_between_the_transfer_indices_and_the_boot() {
         3
     );
 }
+
+#[test]
+fn scrub_wait_closes_gpu_section_on_io_error() {
+    struct FailOnDmactl {
+        sections: std::vec::Vec<bool>,
+        fail_close: bool,
+    }
+    impl Io for FailOnDmactl {
+        type Timeout = u32;
+        fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+            match offset {
+                MAILBOX0 => Ok(0x1234),
+                DMACTL => Err(NvStatus::TIMEOUT),
+                _ => Ok(0),
+            }
+        }
+        fn write32(&mut self, _offset: u32, _value: u32) -> Result<(), NvStatus> {
+            Ok(())
+        }
+        fn timeout_start(&mut self) -> Result<Self::Timeout, NvStatus> {
+            Ok(0)
+        }
+        fn timeout_check(
+            &mut self,
+            _timeout: &mut Self::Timeout,
+            _line: u32,
+        ) -> Result<NvStatus, NvStatus> {
+            Ok(NvStatus::OK)
+        }
+        fn gpu_section(&mut self, begin: bool) -> Result<(), NvStatus> {
+            self.sections.push(begin);
+            if !begin && self.fail_close {
+                return Err(NvStatus::INVALID_LOCK_STATE);
+            }
+            Ok(())
+        }
+        fn feature_state(&mut self, _feature: u32, _engine: u32) -> Result<u32, NvStatus> {
+            Ok(0)
+        }
+        fn record_feature(
+            &mut self,
+            _feature: u32,
+            _engine: u32,
+            _on: bool,
+        ) -> Result<(), NvStatus> {
+            Ok(())
+        }
+        fn vbios_slot_238(&mut self, _argument: u32) -> Result<u32, NvStatus> {
+            Ok(0)
+        }
+        fn gcx_slot_30(&mut self) -> Result<NvStatus, NvStatus> {
+            Ok(NvStatus::OK)
+        }
+        fn page_size(&mut self, _memory: Memory) -> Result<NvStatus, NvStatus> {
+            Ok(NvStatus::OK)
+        }
+        fn address_space_map(
+            &mut self,
+            _memory: Memory,
+        ) -> Result<Result<u64, NvStatus>, NvStatus> {
+            Ok(Ok(0))
+        }
+        fn instance_block_init(&mut self) -> Result<NvStatus, NvStatus> {
+            Ok(NvStatus::OK)
+        }
+        fn bus_flush(&mut self) -> Result<(), NvStatus> {
+            Ok(())
+        }
+        fn surface_store_address(&mut self, _address: u64) -> Result<bool, NvStatus> {
+            Ok(true)
+        }
+        fn clock_frequency_khz(&mut self) -> Result<Result<u32, NvStatus>, NvStatus> {
+            Ok(Ok(0))
+        }
+        fn fuse_slot_150(&mut self) -> Result<(NvStatus, bool), NvStatus> {
+            Ok((NvStatus::OK, false))
+        }
+        fn state_dump(&mut self) -> Result<(), NvStatus> {
+            Ok(())
+        }
+    }
+
+    let mut io = FailOnDmactl {
+        sections: std::vec::Vec::new(),
+        fail_close: false,
+    };
+    assert_eq!(scrub_wait(&mut io), Err(NvStatus::TIMEOUT));
+    assert_eq!(io.sections, std::vec![true, false]);
+
+    // When both the body and the closing section fail, preserve the first error.
+    let mut io2 = FailOnDmactl {
+        sections: std::vec::Vec::new(),
+        fail_close: true,
+    };
+    assert_eq!(scrub_wait(&mut io2), Err(NvStatus::TIMEOUT));
+    assert_eq!(io2.sections, std::vec![true, false]);
+}

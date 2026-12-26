@@ -168,3 +168,19 @@ fn no_publication_after_short_buffer_or_io_or_signature_failure() {
         Err(CaptureError::Layout(Error::InvalidData(0x28)))
     );
 }
+
+#[test]
+fn terminal_efi_image_past_prefix_is_rejected() {
+    let mut buf = vec![0; GV100_VBIOS_CAPACITY];
+    let mut p = fixture(MARKER);
+    // Change the terminal image (which extends to END > GV100_MAX_BYTES) to EFI (code_type == 3).
+    // `walk_gv100` skips the checksum read for EFI images and returns `Walk::Complete`, so
+    // `capture_gv100_vbios` must reject `layout.end > GV100_MAX_BYTES` instead of returning a
+    // truncated prefix snapshot.
+    p.bytes[LAST + 0x34] = 3;
+    assert_eq!(
+        source().capture_gv100_vbios::<7>(&mut p, &mut buf),
+        Err(CaptureError::Bounds)
+    );
+    assert_eq!(p.next, GV100_MAX_BYTES);
+}

@@ -257,27 +257,33 @@ fn gating<S: Io>(io: &mut S) -> Result<(), NvStatus> {
 /// Falcon+1a0 (_nv028785rm): mailbox rewrite and the memory scrub wait.
 fn scrub_wait<S: Io>(io: &mut S) -> Result<NvStatus, NvStatus> {
     io.gpu_section(true)?;
-    let mailbox = io.read32(MAILBOX0)?;
-    io.write32(MAILBOX0, mailbox)?;
-    let mut timeout = io.timeout_start()?;
-    let status = loop {
-        if io.read32(DMACTL)? & 6 == 0 {
-            break NvStatus::OK;
+    let body = (|| {
+        let mailbox = io.read32(MAILBOX0)?;
+        io.write32(MAILBOX0, mailbox)?;
+        let mut timeout = io.timeout_start()?;
+        loop {
+            if io.read32(DMACTL)? & 6 == 0 {
+                return Ok(NvStatus::OK);
+            }
+            let status = io.timeout_check(&mut timeout, SCRUB_CHECK_LINE)?;
+            if status == TIMEOUT {
+                return Ok(if io.read32(DMACTL)? & 6 == 0 {
+                    NvStatus::OK
+                } else {
+                    TIMEOUT
+                });
+            }
+            if status != NvStatus::OK {
+                return Ok(status);
+            }
         }
-        let status = io.timeout_check(&mut timeout, SCRUB_CHECK_LINE)?;
-        if status == TIMEOUT {
-            break if io.read32(DMACTL)? & 6 == 0 {
-                NvStatus::OK
-            } else {
-                TIMEOUT
-            };
-        }
-        if status != NvStatus::OK {
-            break status;
-        }
-    };
-    io.gpu_section(false)?;
-    Ok(status)
+    })();
+    let close = io.gpu_section(false);
+    match (body, close) {
+        (Err(err), _) => Err(err),
+        (Ok(_), Err(err)) => Err(err),
+        (Ok(status), Ok(())) => Ok(status),
+    }
 }
 
 /// PMU+a48 (_nv052213rm).
