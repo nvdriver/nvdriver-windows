@@ -6,11 +6,10 @@
 //! `DxgkDdiSubmitCommandToHwQueue` keep their queues in
 //! `nv_win_core::scheduler::hw_queue::Table` and log what Dxgkrnl passes.
 //! Bit 1: node 0 reports `ContextSchedulingSupported` in its metadata, which
-//! is what makes Dxgkrnl create hardware queues. It is IGNORED while
-//! [`SUBMIT_READY`] is false.
+//! is what makes Dxgkrnl create hardware queues.
 //!
 //! Each queue has a channel of its own and its submissions go through
-//! [`run::Run`]. [`SUBMIT_READY`] still keeps the node unadvertised.
+//! [`run::Run`].
 #[path = "hwq/run.rs"]
 pub(crate) mod run;
 
@@ -24,10 +23,10 @@ static MODE: AtomicU32 = AtomicU32::new(0);
 pub(crate) const TRACK: u32 = 1;
 pub(crate) const ADVERTISE: u32 = 2;
 
-/// False until a queue can be bound to a channel and its progress fence
-/// written as stock does. While false the driver never tells Dxgkrnl that
-/// a node takes hardware queues, whatever the registry says.
-pub(crate) const SUBMIT_READY: bool = false;
+/// Queues get a channel and their submissions run, so bit 1 takes effect.
+/// The path has no hardware run yet and presentation through a hardware queue
+/// fails, so `Trial\HwQueues` stays zero by default.
+pub(crate) const SUBMIT_READY: bool = true;
 
 /// The node whose queues become hardware queues: the 3D engine's first
 /// node. READ in 621.47 (`HANDOFF.md`, 2026-12-24): with hardware

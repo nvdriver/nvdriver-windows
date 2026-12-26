@@ -75,19 +75,19 @@ fn submit(ctx: &mut WddmAdapterContext, queue: *mut WddmHwQueueWrapper, progress
 }
 
 #[test]
-fn mode_keeps_only_its_bits_and_never_advertises_before_submission_exists() {
+fn mode_keeps_only_its_bits_and_advertises_only_with_both() {
     let _turn = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     assert_eq!(configure(None), 0);
     assert!(!tracking());
     assert_eq!(configure(Some(0xffff_fff0)), 0);
     assert_eq!(configure(Some(0xffff_ffff)), TRACK | ADVERTISE);
     assert!(tracking());
-    // The registry cannot make a node take queues the driver cannot serve.
+    // Both bits set: only node 0.
     for node in 0..8 {
         assert_eq!(advertised(node), SUBMIT_READY && node == NODE);
     }
     configure(None);
-    // The rule itself, for the day SUBMIT_READY is set.
+    // The rule itself.
     assert!(advertised_in(TRACK | ADVERTISE, true, NODE));
     assert!(!advertised_in(ADVERTISE, true, NODE));
     assert!(!advertised_in(TRACK, true, NODE));
@@ -109,7 +109,7 @@ fn switch_off_uses_the_old_model_and_leaves_the_table_empty() {
 }
 
 #[test]
-fn node_metadata_is_unchanged_in_every_mode_while_submission_is_missing() {
+fn node_metadata_is_unchanged_in_every_mode_without_a_vector() {
     let mut off = [0u8; 0x4a];
     with_adapter(None, |ctx| {
         assert_eq!(
@@ -169,12 +169,12 @@ fn submission_to_an_unbound_queue_is_refused_and_claims_nothing() {
 }
 
 #[test]
-fn a_bound_queue_still_starts_no_work_at_the_boundary() {
+fn a_bound_queue_with_unknown_private_data_starts_no_work() {
     with_adapter(Some(TRACK), |ctx| {
         let mut c = context(ctx, 0xc000_0001, 0);
         let q = create(&mut c);
         let h = unsafe { (*q).handle };
-        // A binding without the submission code behind it: the accepted
+        // A submission whose private data is not admitted: the accepted
         // value is taken back, in order, so a later value is still valid.
         ctx.wddm_state.hwq.bind(h, 0x55);
         assert_eq!(submit(ctx, q, 7), NOT_SUPPORTED);
