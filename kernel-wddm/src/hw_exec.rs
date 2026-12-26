@@ -386,6 +386,10 @@ pub fn exp_mask() -> u32 {
 /// they were before issue #279 (2 ms of stalls then 1 ms sleeps; a 1 ms
 /// sleep when idle, not ended by a submission). For paired measurement.
 pub const EXP_NO_REPLY_SPIN: u32 = 0x800_0000;
+/// `DxgkDdiSetPowerState` to D3 for a shutdown or restart only records the
+/// state, as before, and leaves GSP-RM running. Without the bit GSP-RM is
+/// unloaded there, as stock does. For a paired restart series.
+pub const EXP_NO_SHUTDOWN_UNLOAD: u32 = 0x100_0000;
 
 #[inline]
 pub fn exp(bit: u32) -> bool {
@@ -896,6 +900,30 @@ pub struct HwChannel {
     pub sem_cpu_va: AtomicU64,
     pub pending_since_us: AtomicU64,
     pub hung_logged: AtomicU32,
+    /// The firmware was asked to release this channel and the release did
+    /// not finish (no reply, or a refused free). The slot is quarantined:
+    /// never reused, its memory kept, no context attached. Timeout recovery
+    /// and teardown try the release again (`recover_stuck`).
+    pub stuck: bool,
+    /// A release reached the firmware; the handles still set are owned.
+    release_begun: bool,
+    /// The last release pass ended on a request without a reply.
+    release_silent: bool,
+    /// What the firmware has answered for this quarantined channel: its
+    /// stops (one bit per member channel) and the eviction (bit 63).
+    forced_done: u64,
+    /// The last release pass ended because its time was used up.
+    release_expired: bool,
+    /// While a pass over the quarantined channels runs: when it ends
+    /// (microseconds of interrupt time). 0 otherwise.
+    pass_deadline_us: u64,
+    stuck_subdevice: u32,
+    /// The object whose free got no reply. The firmware may have freed
+    /// it since; its late reply is dropped by sequence, so the answer to
+    /// the repeated free is what tells.
+    free_unanswered: u32,
+    /// The context the quarantined channel belonged to (diagnostic).
+    pub stuck_context: u32,
     /// Forced hang (`Trial\Hang`): the doorbell of this channel is withheld.
     pub trial_muted: AtomicU32,
     pub instance_dma: Option<DmaAllocation>,
@@ -917,6 +945,10 @@ impl HwChannel {
     /// counts: its fences are gone, its work is not.
     pub fn unfinished(&self) -> bool {
         if !self.in_use {
+            return false;
+        }
+        // A quarantined channel is not live work: see `quarantine`.
+        if self.stuck {
             return false;
         }
         if self.holder_stuck
@@ -992,7 +1024,42 @@ pub struct HwExecManager {
     /// Bitmask of channels with a live `sem_cpu_va` so `scan_channel_fences`
     /// only touches active channel cache lines instead of streaming every slot.
     pub active_channel_mask: [AtomicU64; CHANNEL_MASK_WORDS],
+    /// When the completion thread next tries to release the quarantined
+    /// channels (microseconds of interrupt time; 0 = nothing scheduled).
+    pub stuck_retry_at_us: AtomicU64,
+    /// Scheduled tries left. `DxgkDdiResetFromTimeout` and teardown try
+    /// regardless of it.
+    pub stuck_retry_left: AtomicU32,
+    /// The session's count of recovery events at the last quarantine or try.
+    pub stuck_rc_mark: AtomicU32,
+    /// When the completion thread next looks for a recovery event.
+    pub stuck_peek_at_us: AtomicU64,
+    /// Nonzero when the scheduled try follows a recovery event.
+    pub stuck_event_seen: AtomicU32,
+    /// The slot the next pass over the quarantined channels starts at: the
+    /// one after the first that got no reply in the last pass, so channels
+    /// that stay silent cannot keep the later ones from their turn.
+    stuck_scan: usize,
 }
+
+/// A quarantined channel is tried again this long after its quarantine when
+/// no recovery event was seen: the stop of a hung channel was answered 1.2 to
+/// 1.7 s after it was sent (RTX 5090, 20.0.16.2610).
+pub const STUCK_RETRY_FALLBACK_US: u64 = 2_000_000;
+/// ... and this long after the firmware's recovery event (`GspRc`), which
+/// preceded the late replies by about 0.75 s at most.
+pub const STUCK_RETRY_AFTER_EVENT_US: u64 = 100_000;
+/// Scheduled tries per quarantine; the next reset or stop tries after them.
+pub const STUCK_RETRIES: u32 = 5;
+/// How often the completion thread looks for the recovery event.
+pub const STUCK_PEEK_US: u64 = 100_000;
+/// One pass over the quarantined channels ends after this many requests
+/// without a reply (each costs one 500 ms wait) or after this long.
+pub const STUCK_PASS_SILENT_MAX: u32 = 2;
+pub const STUCK_PASS_BOUND_US: u64 = 1_500_000;
+/// The bound of a pass from the completion thread, which runs beside healthy
+/// work: one 500 ms wait for a reply, and nothing is sent after it.
+pub const STUCK_TICK_BOUND_US: u64 = 600_000;
 
 #[inline(never)]
 fn fill_invalid_pdes_4k(dma: &mut DmaAllocation, dual: bool) {
@@ -1144,7 +1211,7 @@ fn zero_slice(buf: &mut [u8]) {
 }
 
 #[inline]
-fn now_us() -> u64 {
+pub(crate) fn now_us() -> u64 {
     unsafe { KeQueryUnbiasedInterruptTime() / 10 }
 }
 
@@ -4093,7 +4160,7 @@ impl HwExecManager {
     ) {
         if let Some(i) = (0..MAX_HW_CHANNELS).find(|&i| {
             let c = &self.channels[i];
-            c.in_use && !c.orphan && c.context_handle == context_handle
+            c.in_use && !c.orphan && !c.stuck && c.context_handle == context_handle
         }) {
             unsafe { self.destroy_slot(gsp, bar0, retained, i, false) };
         }
@@ -4113,6 +4180,13 @@ impl HwExecManager {
     /// first (timeout recovery and teardown, where the caller has dropped
     /// every outstanding record).
     ///
+    /// A release the firmware does not finish quarantines the slot
+    /// (`quarantine`, `HwStuck`). A quarantined channel is still a member
+    /// of its group in RM, so the group's owner stays as its holder and is
+    /// never reused while the member is there; with `with_guests` such a
+    /// holder is quarantined with it. `recover_stuck` releases the member
+    /// first and the holder after it.
+    ///
     /// # Safety
     /// As `destroy_channel`.
     #[inline(never)]
@@ -4124,14 +4198,27 @@ impl HwExecManager {
         i: usize,
         with_guests: bool,
     ) {
-        if i >= MAX_HW_CHANNELS || !self.channels[i].in_use {
+        if i >= MAX_HW_CHANNELS || !self.channels[i].in_use || self.channels[i].stuck {
             return;
         }
         let context_handle = self.channels[i].context_handle;
         let host = usize::from(self.channels[i].guest_of).checked_sub(1);
+        // `HwHung` was logged, timeout recovery chose this channel, or it
+        // is a holder whose stop already failed: it cannot go idle, so the
+        // stop must not wait for it. Read before the flags are cleared.
+        let hung = self.channels[i].hung_logged.load(Ordering::Acquire) != 0
+            || self.channels[i].holder_stuck;
         if with_guests {
             for j in 0..MAX_HW_CHANNELS {
-                if self.channels[j].in_use && usize::from(self.channels[j].guest_of) == i + 1 {
+                if self.channels[j].in_use
+                    && !self.channels[j].stuck
+                    && usize::from(self.channels[j].guest_of) == i + 1
+                {
+                    if hung {
+                        // The group is being torn down over a hung member:
+                        // none of its channels is waited for.
+                        self.channels[j].hung_logged.store(1, Ordering::Release);
+                    }
                     klog::record(
                         b"HwGuestOff",
                         u64::from(context_handle),
@@ -4166,7 +4253,8 @@ impl HwExecManager {
         if self.has_guests(i) {
             // Also a guest whose release failed: every parent stays until
             // its child's FREE succeeded.
-            if !self.channels[i].orphan {
+            let first = !self.channels[i].orphan;
+            if first {
                 klog::record(
                     b"HwOrphan",
                     u64::from(context_handle),
@@ -4174,28 +4262,36 @@ impl HwExecManager {
                     u64::from(self.channels[i].tsg_handle),
                     u64::from(with_guests),
                 );
-                // A holder that was idle is left exactly as it was: nothing
-                // of it is stopped or freed. One with unfinished work would
-                // keep the engine while nothing tracks it (its records are
-                // withdrawn, its fences cleared). Stop its channels, the
-                // first step of every release, and free nothing: the group,
-                // its images and the other contexts' channels stay. If the
-                // stop does not succeed (a hung channel, no session) the
-                // holder stays counted as unfinished work, so the timeout
-                // path sees it and releases the group.
-                if unfinished {
-                    let stopped = self.channels[i].stop_members(gsp.as_deref_mut(), bar0);
-                    self.channels[i].holder_stuck = !stopped;
-                    klog::record(
-                        b"HwOrphStop",
-                        u64::from(context_handle),
-                        i as u64,
-                        u64::from(stopped),
-                        0,
-                    );
-                }
+            }
+            // A holder that was idle is left exactly as it was: nothing
+            // of it is stopped or freed. One with unfinished work would
+            // keep the engine while nothing tracks it (its records are
+            // withdrawn, its fences cleared). Stop its channels, the
+            // first step of every release, and free nothing: the group,
+            // its images and the other contexts' channels stay. If the
+            // stop does not succeed (a hung channel, no session) the
+            // holder stays counted as unfinished work, so the timeout
+            // path sees it and releases the group. That path comes here
+            // again with `with_guests` and asks for an immediate stop.
+            if unfinished && (first || with_guests) {
+                let stopped = self.channels[i].stop_members(gsp.as_deref_mut(), bar0, hung);
+                self.channels[i].holder_stuck = !stopped;
+                klog::record(
+                    b"HwOrphStop",
+                    u64::from(context_handle),
+                    i as u64,
+                    u64::from(stopped),
+                    u64::from(hung),
+                );
             }
             self.channels[i].orphan = true;
+            if with_guests {
+                // Every channel of the group that could be released was,
+                // above: what keeps the group is quarantined. The holder
+                // goes with it, so neither is live work for the timeout
+                // path and neither slot is handed out again.
+                self.quarantine(i);
+            }
             self.channels[i].context_handle = 0;
             return;
         }
@@ -4206,7 +4302,13 @@ impl HwExecManager {
         let Some(va) = self.vaspaces.get_mut(vi) else {
             return;
         };
-        if !self.channels[i].release_objects(va, gsp.as_deref_mut(), bar0) {
+        let mode = if hung {
+            release::Release::Forced
+        } else {
+            release::Release::Orderly
+        };
+        if !self.channels[i].release_objects(va, gsp.as_deref_mut(), bar0, mode) {
+            self.quarantine(i);
             return;
         }
         let slot = self.channels[i].va_slot;
@@ -4214,15 +4316,273 @@ impl HwExecManager {
         self.unmap_gfxp(i, bar0);
         self.settle_private(vi, bar0);
         self.reclaim_directory(vi, retained, gsp.as_deref_mut(), bar0);
-        // The last channel of a group whose owner's context is gone.
+        unsafe { self.end_group(gsp, bar0, retained, host, context_handle) };
+    }
+
+    /// The last channel of a group whose owner's context is gone has been
+    /// released: the holder `host` goes now (`HwOrphanEnd`). A quarantined
+    /// holder is left to `recover_stuck`.
+    ///
+    /// # Safety
+    /// As `destroy_channel`.
+    unsafe fn end_group(
+        &mut self,
+        gsp: Option<&mut GspRuntimeSession>,
+        bar0: &mut MappedBar0,
+        retained: u64,
+        host: Option<usize>,
+        context_handle: u32,
+    ) {
         if let Some(h) = host
             && self.channels[h].in_use
             && self.channels[h].orphan
+            && !self.channels[h].stuck
             && !self.has_guests(h)
         {
             klog::record(b"HwOrphanEnd", h as u64, u64::from(context_handle), 0, 0);
             unsafe { self.destroy_slot(gsp, bar0, retained, h, false) };
         }
+    }
+
+    /// `end_group` inside a bounded pass: nothing of the holder's release
+    /// is sent at or after `deadline_us` (microseconds of `now_us`). A
+    /// release cut short quarantines the holder; a later pass resumes it.
+    ///
+    /// # Safety
+    /// As `destroy_channel`.
+    pub(crate) unsafe fn end_group_until(
+        &mut self,
+        gsp: Option<&mut GspRuntimeSession>,
+        bar0: &mut MappedBar0,
+        retained: u64,
+        host: Option<usize>,
+        context_handle: u32,
+        deadline_us: u64,
+    ) {
+        if let Some(h) = host {
+            self.channels[h].pass_deadline_us = deadline_us;
+        }
+        unsafe { self.end_group(gsp, bar0, retained, host, context_handle) };
+        if let Some(h) = host {
+            self.channels[h].pass_deadline_us = 0;
+        }
+    }
+
+    /// A release that did not finish (no reply, a refused free, or no
+    /// firmware session to ask). The engine
+    /// may still be running the channel, so nothing it can reach is freed
+    /// and the slot is never handed out again; but the context is gone as
+    /// far as Windows is concerned, and its withdrawn records must not keep
+    /// `DxgkDdiResetFromTimeout` from succeeding (a refusal there is
+    /// bugcheck 0x116). klog `HwStuck` (slot, context, channel, node).
+    fn quarantine(&mut self, i: usize) {
+        let ch = &mut self.channels[i];
+        // The paging channel belongs to the adapter, not to a context.
+        if !ch.in_use || ch.stuck || ch.node_ordinal == nv_win_core::wddm_state::PAGING_NODE {
+            return;
+        }
+        ch.stuck = true;
+        ch.forced_done = 0;
+        // A quarantined holder is not hung work the reset must release.
+        ch.holder_stuck = false;
+        ch.stuck_context = ch.context_handle;
+        ch.context_handle = 0;
+        klog::record(
+            b"HwStuck",
+            i as u64,
+            u64::from(ch.stuck_context),
+            u64::from(ch.chan_handle),
+            u64::from(ch.node_ordinal),
+        );
+        self.schedule_stuck_retry(now_us().saturating_add(STUCK_RETRY_FALLBACK_US), true);
+    }
+
+    /// Schedules the completion thread's next try. `fresh` gives a new
+    /// quarantine its full number of tries; an earlier time already
+    /// scheduled is kept.
+    pub fn schedule_stuck_retry(&self, at_us: u64, fresh: bool) {
+        if fresh {
+            self.stuck_retry_left
+                .store(STUCK_RETRIES, Ordering::Release);
+        }
+        let at = at_us.max(1);
+        let cur = self.stuck_retry_at_us.load(Ordering::Acquire);
+        if cur == 0 || at < cur {
+            self.stuck_retry_at_us.store(at, Ordering::Release);
+        }
+    }
+
+    /// After a scheduled try: another one if channels are still quarantined
+    /// and tries are left. Returns whether one is scheduled.
+    pub fn settle_stuck_retry(&self, now: u64) -> bool {
+        self.stuck_retry_at_us.store(0, Ordering::Release);
+        if self.stuck_channels() == 0 {
+            self.stuck_retry_left.store(0, Ordering::Release);
+            return false;
+        }
+        let left = self.stuck_retry_left.load(Ordering::Acquire);
+        if left == 0 {
+            return false;
+        }
+        self.stuck_retry_left.store(left - 1, Ordering::Release);
+        if left == 1 {
+            return false;
+        }
+        self.stuck_retry_at_us.store(
+            now.saturating_add(STUCK_RETRY_FALLBACK_US).max(1),
+            Ordering::Release,
+        );
+        true
+    }
+
+    /// Test fixture: slot `slot` is a channel of another context in the
+    /// group of slot `host`, quarantined after the firmware freed its
+    /// objects and before the host learned it (nothing is left to ask for).
+    #[cfg(test)]
+    pub(crate) fn quarantined_member_for_test(&mut self, slot: usize, host: usize) {
+        let (client, group, va) = {
+            let h = &self.channels[host];
+            (h.rm_client, h.tsg_handle, h.vaspace_idx)
+        };
+        let g = &mut self.channels[slot];
+        g.in_use = true;
+        g.stuck = true;
+        g.release_begun = true;
+        g.node_ordinal = 4;
+        g.rm_client = client;
+        g.vaspace_idx = va;
+        g.tsg_handle = group;
+        g.guest_of = (host + 1) as u16;
+    }
+
+    /// Quarantined channels (diagnostic and tests).
+    pub fn stuck_channels(&self) -> usize {
+        self.channels.iter().filter(|c| c.in_use && c.stuck).count()
+    }
+
+    /// Tries again to release every quarantined channel, with an immediate
+    /// stop. A channel whose request gets no reply is skipped and the others
+    /// are still asked: the firmware answers for a channel once its own
+    /// recovery of that channel is done, so an old one may answer while the
+    /// newest does not (and the reverse). The pass ends after
+    /// `STUCK_PASS_SILENT_MAX` requests without a reply or
+    /// `STUCK_PASS_BOUND_US`, whichever comes first. Returns
+    /// (quarantined before, released now). klog `HwUnstuck` (slot, result:
+    /// 0 released, 1 kept, 2 no reply, 3 out of time). The next pass starts
+    /// after the first channel that got no reply in this one.
+    ///
+    /// # Safety
+    /// As `destroy_channel`.
+    #[inline(never)]
+    pub unsafe fn recover_stuck(
+        &mut self,
+        gsp: Option<&mut GspRuntimeSession>,
+        bar0: &mut MappedBar0,
+        retained: u64,
+    ) -> (u32, u32) {
+        unsafe { self.recover_stuck_within(gsp, bar0, retained, STUCK_PASS_BOUND_US) }
+    }
+
+    /// `recover_stuck` with the pass's time bound given. No request is sent
+    /// once the bound is used up, also in the middle of one channel's
+    /// release (which is resumable): the pass runs beside healthy work,
+    /// under the dispatch mutex and the device guard.
+    ///
+    /// # Safety
+    /// As `destroy_channel`.
+    #[inline(never)]
+    pub(crate) unsafe fn recover_stuck_within(
+        &mut self,
+        mut gsp: Option<&mut GspRuntimeSession>,
+        bar0: &mut MappedBar0,
+        retained: u64,
+        bound_us: u64,
+    ) -> (u32, u32) {
+        let (mut found, mut released) = (0u32, 0u32);
+        let mut silent = 0u32;
+        let deadline = now_us().saturating_add(bound_us).max(1);
+        let start = self.stuck_scan % MAX_HW_CHANNELS;
+        let mut first_silent = None;
+        let mut asked = [0u64; MAX_HW_CHANNELS / 64];
+        // The channels that joined a group before the group's owner: a
+        // group is freed after its last member.
+        for (pass, i) in (0..2).flat_map(|pass| {
+            (0..MAX_HW_CHANNELS).map(move |k| (pass, (start + k) % MAX_HW_CHANNELS))
+        }) {
+            if !self.channels[i].in_use
+                || !self.channels[i].stuck
+                || (self.channels[i].guest_of != 0) != (pass == 0)
+            {
+                continue;
+            }
+            // A holder this call has just asked about and quarantined
+            // (below) is not asked a second time.
+            if asked[i / 64] >> (i % 64) & 1 != 0 {
+                continue;
+            }
+            found += 1;
+            // A holder whose group still has a member is not asked about.
+            if silent >= STUCK_PASS_SILENT_MAX || now_us() >= deadline || self.has_guests(i) {
+                continue;
+            }
+            let vi = self.channels[i].vaspace_idx;
+            let Some(va) = self.vaspaces.get_mut(vi) else {
+                continue;
+            };
+            let host = usize::from(self.channels[i].guest_of).checked_sub(1);
+            let context = self.channels[i].stuck_context;
+            self.channels[i].pass_deadline_us = deadline;
+            let result = self.channels[i].release_stuck(va, gsp.as_deref_mut(), bar0);
+            self.channels[i].pass_deadline_us = 0;
+            klog::record(b"HwUnstuck", i as u64, result as u64, 0, 0);
+            match result {
+                release::Retry::Released => {
+                    let slot = self.channels[i].va_slot;
+                    self.channels[i]
+                        .retire_storage(va.private.get_mut(slot).and_then(Option::as_mut));
+                    self.unmap_gfxp(i, bar0);
+                    self.settle_private(vi, bar0);
+                    self.reclaim_directory(vi, retained, gsp.as_deref_mut(), bar0);
+                    released += 1;
+                    // A holder that is not quarantined ends here; one that
+                    // is has its turn in the second pass. If its release
+                    // does not finish it is quarantined now: that was its
+                    // one request of this call, and a missing reply ends
+                    // the asking as any other does.
+                    let before = host.is_some_and(|h| self.channels[h].stuck);
+                    // The holder's release runs under the same bound as the
+                    // member's: a release it cuts short quarantines the
+                    // holder, and a later pass resumes it.
+                    unsafe {
+                        self.end_group_until(
+                            gsp.as_deref_mut(),
+                            bar0,
+                            retained,
+                            host,
+                            context,
+                            deadline,
+                        )
+                    };
+                    if let Some(h) = host
+                        && !before
+                        && self.channels[h].in_use
+                        && self.channels[h].stuck
+                    {
+                        asked[h / 64] |= 1u64 << (h % 64);
+                        silent += u32::from(self.channels[h].release_silent);
+                    }
+                }
+                release::Retry::Kept | release::Retry::Expired => {}
+                release::Retry::Silent => {
+                    silent += 1;
+                    first_silent.get_or_insert(i);
+                }
+            }
+        }
+        if let Some(i) = first_silent {
+            self.stuck_scan = (i + 1) % MAX_HW_CHANNELS;
+        }
+        (found, released)
     }
 
     #[inline(never)]
@@ -4840,6 +5200,8 @@ impl HwExecManager {
             return true;
         }
         let mgr = unsafe { &mut *ptr };
+        // Quarantined channels first: they have no context to find them by.
+        unsafe { mgr.recover_stuck(gsp.as_deref_mut(), bar0, u64::MAX) };
         for i in 0..MAX_HW_CHANNELS {
             // A group's owner after the channels that joined it.
             unsafe { mgr.destroy_slot(gsp.as_deref_mut(), bar0, u64::MAX, i, true) };

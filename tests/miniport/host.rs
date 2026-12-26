@@ -46,6 +46,8 @@ pub fn trace_end() -> std::vec::Vec<Event> {
 std::thread_local! {
     static MAPPING: core::cell::Cell<(*mut u8, usize)> = const {core::cell::Cell::new((core::ptr::null_mut(),0))};
     static REPLIES: core::cell::Cell<Option<u32>> = const {core::cell::Cell::new(None)};
+    static REPLY_JUMP: core::cell::Cell<Option<u32>> = const {core::cell::Cell::new(None)};
+    static AFTER_SEND: core::cell::Cell<Option<(u32, u32)>> = const {core::cell::Cell::new(None)};
     static TRACE:core::cell::RefCell<Option<std::vec::Vec<Event>>>=const {core::cell::RefCell::new(None)};
     // Queue waits must advance only with reads from this fixture's thread.
     static INTERRUPT_TIME: core::cell::Cell<u64> = const {core::cell::Cell::new(0)};
@@ -114,6 +116,23 @@ extern "system" fn KeQueryUnbiasedInterruptTime() -> u64 {
     // On this test thread only, publish each scripted response *after*
     // the corresponding command. A pre-existing response would correctly
     // be consumed by the unrelated-event drain during destruction.
+    // A firmware that was silent for some requests and then answers: once
+    // the command head reaches `at`, every reply up to it is published.
+    if let Some(at) = REPLY_JUMP.get() {
+        use nv_win_core::gpu::gsp_rpc::{
+            NV_PGSP_QUEUE_HEAD_0 as HEAD, NV_PGSP_QUEUE_TAIL_0 as TAIL,
+        };
+        let (base, len) = MAPPING.get();
+        if !base.is_null() && (HEAD.max(TAIL) as usize + 4) <= len {
+            // SAFETY: as below.
+            unsafe {
+                if base.add(HEAD as usize).cast::<u32>().read_volatile() == at {
+                    base.add(TAIL as usize).cast::<u32>().write_volatile(at);
+                    REPLY_JUMP.set(None);
+                }
+            }
+        }
+    }
     if let Some(limit) = REPLIES.get() {
         use nv_win_core::gpu::gsp_rpc::{
             NV_PGSP_QUEUE_HEAD_0 as HEAD, NV_PGSP_QUEUE_TAIL_0 as TAIL,
@@ -127,6 +146,22 @@ extern "system" fn KeQueryUnbiasedInterruptTime() -> u64 {
                 let tail = base.add(TAIL as usize).cast::<u32>();
                 if head <= limit && head == tail.read_volatile().wrapping_add(1) {
                     tail.write_volatile(head);
+                }
+            }
+        }
+    }
+    // A register the device changes once it has been sent a command.
+    if let Some((offset, value)) = AFTER_SEND.get() {
+        use nv_win_core::gpu::gsp_rpc::NV_PGSP_QUEUE_HEAD_0 as HEAD;
+        let (base, len) = MAPPING.get();
+        if !base.is_null() && (HEAD.max(offset) as usize + 4) <= len {
+            // SAFETY: as above, aligned words of this thread's mapping.
+            unsafe {
+                if base.add(HEAD as usize).cast::<u32>().read_volatile() != 0 {
+                    base.add(offset as usize)
+                        .cast::<u32>()
+                        .write_volatile(value);
+                    AFTER_SEND.set(None);
                 }
             }
         }
@@ -170,6 +205,16 @@ pub fn script_reply_tail(last: Option<u32>) {
     REPLIES.set(last)
 }
 
+/// Publishes every reply up to `at` when the command head reaches `at`.
+pub fn script_reply_jump(at: u32) {
+    REPLY_JUMP.set(Some(at))
+}
+
+/// The register takes this value once a command has been published.
+pub fn script_register_after_send(offset: u32, value: u32) {
+    AFTER_SEND.set(Some((offset, value)))
+}
+
 #[unsafe(no_mangle)]
 unsafe extern "system" fn MmMapIoSpaceEx(_: u64, n: usize, _: u32) -> crate::nt::Pvoid {
     unsafe { ExAllocatePool2(0, n, 0) }
@@ -179,6 +224,7 @@ unsafe extern "system" fn MmMapIoSpaceEx(_: u64, n: usize, _: u32) -> crate::nt:
 unsafe extern "system" fn MmUnmapIoSpace(p: crate::nt::Pvoid, _: usize) {
     if MAPPING.get().0 == p.cast() {
         REPLIES.set(None);
+        AFTER_SEND.set(None);
         MAPPING.set((core::ptr::null_mut(), 0));
     }
     unsafe { ExFreePoolWithTag(p, 0) }

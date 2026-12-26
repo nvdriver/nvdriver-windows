@@ -38,6 +38,8 @@ pub struct Static {
     words: [u32; 3],
     owner_5486: bool,
     flag_616: bool,
+    /// Whole seconds since the adapter was started, for `GPU_UPTIME`. The caller sets it.
+    pub uptime_s: u32,
 }
 
 impl Static {
@@ -50,6 +52,7 @@ impl Static {
             ],
             owner_5486: config[CFG_OWNER_5486] != 0,
             flag_616: config[CFG_FLAG_616] != 0,
+            uptime_s: 0,
         }
     }
 }
@@ -84,12 +87,19 @@ enum Case {
     Flag616,
     /// `1404adaa5` under V2 on a host that is not a guest.
     Internal,
+    /// `GPU_UPTIME` (0x1c). READ in the 620 source: host RM answers it as the seconds
+    /// since the GPU was initialised and never asks the firmware. Not read in the
+    /// 621.47 image and not in the stock capture (#235).
+    Uptime,
     Underived,
 }
 
 const fn case(low: u32) -> Case {
     match low {
         0x00 | 0x03 | 0x07 | 0x1e | 0x30 | 0x3d | 0x48 => Case::Zero,
+        // `GPU_FLA_SYSMEM_CAPABILITY`. READ in the 620 source: host RM stores 0 (#235).
+        0x43 => Case::Zero,
+        0x1c => Case::Uptime,
         0x1f | 0x36 | 0x37 | 0x45 => Case::One,
         0x05 | 0x06 | 0x19 | 0x1d => Case::Unsupported,
         0x08..=0x11
@@ -166,6 +176,7 @@ pub fn host_pass(
             Case::Unsupported => return Outcome::Done(NvStatus::NOT_SUPPORTED),
             Case::Config(word) if !selected => config.words[word],
             Case::One => 1,
+            Case::Uptime => config.uptime_s,
             Case::Owner5486 => u32::from(config.owner_5486),
             Case::Flag616 => u32::from(config.flag_616),
             Case::Internal => {
@@ -219,6 +230,26 @@ mod tests {
 
     fn none(_: u32, _: &mut [u8; 4]) -> NvStatus {
         panic!("no internal control expected")
+    }
+
+    #[test]
+    fn uptime_and_fla_sysmem_are_answered_without_the_firmware() {
+        // `nvidia-smi -q` asks for GPU_UPTIME alone.
+        let mut cfg = config();
+        cfg.uptime_s = 7;
+        let mut p = list(&[0x1c]);
+        assert_eq!(host_pass(&mut p, cfg, none), Outcome::Done(NvStatus::OK));
+        assert_eq!(rd32(&p, 4), 0x1c);
+        assert_eq!(rd32(&p, 8), 7);
+        let mut p = list(&[0x43, 0x1c]);
+        assert_eq!(host_pass(&mut p, cfg, none), Outcome::Done(NvStatus::OK));
+        assert_eq!((rd32(&p, 4), rd32(&p, 8)), (0x43, 0));
+        assert_eq!((rd32(&p, 12), rd32(&p, 16)), (0x1c, 7));
+        // Beside a firmware entry only that entry is marked.
+        let mut p = list(&[0x1c, 0x23]);
+        assert_eq!(host_pass(&mut p, cfg, none), Outcome::Physical);
+        assert_eq!((rd32(&p, 4), rd32(&p, 8)), (0x1c, 7));
+        assert_eq!(rd32(&p, 12), 0x23 | PHYSICAL);
     }
 
     #[test]

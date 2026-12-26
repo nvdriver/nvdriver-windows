@@ -489,8 +489,8 @@ fn a_hung_holder_stays_visible_to_the_timeout_path() {
 /// Timeout recovery and teardown drop every record first, so there the
 /// channels that joined a group are released before the group's owner and
 /// no slot is left holding a group. Without a session nothing can be
-/// released: the owner then stays as the holder of a group that still has
-/// its members, and is counted as not released.
+/// released: the member is quarantined, and the owner, as the holder of a
+/// group that still has it, is quarantined with it. Neither is live work.
 #[test]
 fn recovery_takes_a_group_down_members_first() {
     use super::{HwExecManager, MAX_HW_CHANNELS};
@@ -515,6 +515,9 @@ fn recovery_takes_a_group_down_members_first() {
     assert!(!hw.channels[5].ready && !hw.channels[2].ready);
     assert!(hw.channels[5].in_use && hw.channels[2].in_use);
     assert!(hw.channels[2].orphan && !hw.channels[5].orphan);
+    assert!(hw.channels[2].stuck && hw.channels[5].stuck);
+    assert_eq!(hw.channels[5].guest_of, 3, "still a member of the group");
+    assert!(!hw.channels[2].unfinished() && !hw.channels[5].unfinished());
     assert!(hw.find_channel(0x20).is_none());
     // Out of range and free slots are ignored.
     unsafe { hw.destroy_slot(None, &mut bar, 0, MAX_HW_CHANNELS, true) };

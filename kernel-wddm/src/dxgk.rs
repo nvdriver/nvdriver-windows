@@ -455,6 +455,7 @@ pub struct PendingD3dSub {
     preempt_ticket: u64,
     // Original device identity before any effective context redirect.
     original_device: usize,
+    submitter: u32,
     preempt_flags: u32,
     ticket: u32,
     pub sequence: u32,
@@ -2894,6 +2895,25 @@ unsafe fn start_runtime(
                     gsp.forward_rm_control_live(&mut ctx.bar0_map, cmd, p)
                 });
             }
+            // GB202's ZCULL slot in the private reply is the stock capture. Any
+            // other chip has none: ask its firmware, as stock does for the slot
+            // (NV2080_CTRL_CMD_GR_GET_ZCULL_INFO, ten dwords). A refusal leaves
+            // the placeholder in place and is logged.
+            if identity.boot_id.chip_id != 0x1b2 {
+                let mut reply = [0u8; 40];
+                match gsp.forward_rm_control_live(&mut ctx.bar0_map, 0x2080_1206, &mut reply) {
+                    Ok(nv_win_abi::NvStatus::OK) => {
+                        let mut words = [0u32; 10];
+                        for (word, bytes) in words.iter_mut().zip(reply.chunks_exact(4)) {
+                            *word = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+                        }
+                        ctx.rm_server.set_zcull_info(Some(words));
+                    }
+                    Ok(refused) | Err(refused) => {
+                        klog::record(b"ZcullQry", u64::from(refused.0), 0, 0, 0);
+                    }
+                }
+            }
             gsp.r620_engines = Some(ctx.rm_server.engines);
             if intr::on() {
                 unsafe { map_intr_vectors(gsp, &mut ctx.bar0_map, &ctx.gsp_lock.intr) };
@@ -3079,6 +3099,45 @@ unsafe extern "system" fn dxgk_ddi_stop_device(miniport_device_context: Pvoid) -
 /// the lifetime gate for every adapter field accessed by the worker.
 #[inline(never)]
 unsafe fn stop_runtime(ctx_ptr: *mut WddmAdapterContext) -> NtStatusRaw {
+    unsafe { stop_runtime_for(ctx_ptr, StopKind::Stop) }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StopKind {
+    /// StopDevice, RemoveDevice and the failed-start unwind.
+    Stop,
+    /// D3 for a shutdown or restart: the same order up to and including the
+    /// GSP-RM unload, which is sent with the shutdown flag and not waited
+    /// on for a reply. What a later StopDevice still releases (adapter
+    /// state, device information, the registered GPU) is left alone, and
+    /// every step before it is safe to run a second time. No log file is
+    /// written: the file systems may already be down.
+    Shutdown,
+}
+
+/// What a stop does with the channel manager.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum StopTeardown {
+    /// Every channel and directory was released and the manager freed.
+    Freed,
+    /// A release was refused by a working GSP-RM: the stop fails and can
+    /// be tried again.
+    Held,
+    /// A release could not be asked for because GSP-RM is fatal or the GPU
+    /// is gone. The stop goes on; the manager stays allocated, unused.
+    Abandoned,
+}
+
+pub(crate) const fn stop_teardown(freed: bool, session_refuses: bool) -> StopTeardown {
+    match (freed, session_refuses) {
+        (true, _) => StopTeardown::Freed,
+        (false, true) => StopTeardown::Abandoned,
+        (false, false) => StopTeardown::Held,
+    }
+}
+
+#[inline(never)]
+unsafe fn stop_runtime_for(ctx_ptr: *mut WddmAdapterContext, kind: StopKind) -> NtStatusRaw {
     unsafe { (*ctx_ptr).access.unbind() };
     clear_active_adapter_ctx(ctx_ptr);
     // Requests of the control device that read the context before it was
@@ -3114,11 +3173,48 @@ unsafe fn stop_runtime(ctx_ptr: *mut WddmAdapterContext) -> NtStatusRaw {
         } else {
             Some(unsafe { &mut *ctx.gsp_session })
         };
-        if !unsafe { HwExecManager::teardown_and_free(ctx.hw_exec, gsp_opt, &mut ctx.bar0_map) } {
-            klog::record(b"StopHeld", 0, 0, 0, 0);
-            return NtStatus::UNSUCCESSFUL.raw();
+        let freed =
+            unsafe { HwExecManager::teardown_and_free(ctx.hw_exec, gsp_opt, &mut ctx.bar0_map) };
+        let refusal = unsafe { ctx.gsp_session.as_ref() }.and_then(GspRuntimeSession::refusal);
+        match stop_teardown(freed, refusal.is_some()) {
+            StopTeardown::Freed => {}
+            StopTeardown::Held => {
+                let shutdown = kind == StopKind::Shutdown;
+                klog::record(b"StopHeld", u64::from(shutdown), 0, 0, 0);
+                if !shutdown {
+                    return NtStatus::UNSUCCESSFUL.raw();
+                }
+                // A shutdown has no later attempt, and stock unloads
+                // GSP-RM whatever came before. The manager is withdrawn
+                // and its memory kept, as for an abandoned stop, and the
+                // unload below is still sent.
+            }
+            StopTeardown::Abandoned => {
+                // GSP-RM is fatal or the GPU is gone: no request can
+                // release the channels, now or on a later attempt, and the
+                // stop must still finish (`stop_live` below sends nothing
+                // to such a firmware and clears the state for the next
+                // start). The manager is withdrawn and neither it nor the
+                // DMA of its channels is freed: nothing proves the GPU has
+                // stopped using that memory. Same rule as `GspLeakDm`.
+                klog::record(
+                    b"StopLeak",
+                    u64::from(refusal.map_or(0, |status| status.0)),
+                    0,
+                    0,
+                    0,
+                );
+            }
         }
         ctx.hw_exec = core::ptr::null_mut();
+    }
+    if kind == StopKind::Shutdown {
+        // BAR1 keeps its binding for the later StopDevice; nothing uses
+        // it once the channels are gone.
+        if !ctx.gsp_session.is_null() {
+            unsafe { (*ctx.gsp_session).shutdown_unload(&mut ctx.bar0_map) };
+        }
+        return NtStatus::SUCCESS.raw();
     }
     {
         // The device stops either way. Every other user of BAR1 is gone
@@ -3454,22 +3550,35 @@ unsafe extern "system" fn dxgk_ddi_control_interrupt3(
 
 unsafe extern "system" fn dxgk_ddi_set_power_state(
     miniport_device_context: Pvoid,
-    _hardware_uid: u32,
+    hardware_uid: u32,
     device_power_state: u32,
-    _action_type: u32,
+    action_type: u32,
 ) -> NtStatusRaw {
     klog::record(
         b"SetPwr",
-        u64::from(_hardware_uid),
+        u64::from(hardware_uid),
         u64::from(device_power_state),
-        u64::from(_action_type),
+        u64::from(action_type),
         0,
     );
     if miniport_device_context.is_null() {
         return NtStatus::INVALID_PARAMETER.raw();
     }
     let ctx = unsafe { &mut *miniport_device_context.cast::<WddmAdapterContext>() };
-    NtStatus::from_nv_status(ctx.wddm_state.set_power_state(device_power_state)).raw()
+    let status = NtStatus::from_nv_status(ctx.wddm_state.set_power_state(device_power_state)).raw();
+    // 621.47 141959a0b: D3 with a shutdown, restart or power-off action
+    // unloads GSP-RM. The DDI never fails because of it (1419592c0
+    // returns 0 whatever RM reports).
+    if status == 0
+        && nv_win_core::gpu::gsp_rpc::power_step(hardware_uid, device_power_state, action_type)
+            == nv_win_core::gpu::gsp_rpc::PowerStep::ShutdownUnload
+        && !crate::hw_exec::exp(crate::hw_exec::EXP_NO_SHUTDOWN_UNLOAD)
+    {
+        let stopped =
+            unsafe { stop_runtime_for(miniport_device_context.cast(), StopKind::Shutdown) };
+        klog::record(b"PwrShut", u64::from(stopped as u32), 0, 0, 0);
+    }
+    status
 }
 
 unsafe extern "system" fn dxgk_ddi_reset_device(_miniport_device_context: Pvoid) {}
@@ -5160,6 +5269,7 @@ unsafe extern "system" fn hw_completion_poller(start_ctx: Pvoid) {
         let ctx = unsafe { &mut *ptr };
         let mut any_pending = fences_pending;
         any_pending |= unsafe { service_deferred_submissions_ex(ctx, run_retire) };
+        unsafe { stuck_retry_tick(ctx, cur_us) };
         // Low-latency bounded spin (up to 50 us) when work is in flight or recently active
         // (20 ms burst window) so D3D12 multi-pass frames never hit 15.6 ms timer-tick stalls;
         // yield cleanly via KeDelayExecutionThread when genuinely idle.
@@ -6835,6 +6945,10 @@ unsafe extern "system" fn dxgk_ddi_submit_command(
     let ticket;
     {
         let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
+        // 140de23a0 suppresses the refusal; reserve no ticket for a failed context.
+        if ctx.wddm_state.context_failed(ch) {
+            return NtStatus::SUCCESS.raw();
+        }
         let head = ctx.d3d_q_head.load(Ordering::Acquire);
         let tail = ctx.d3d_q_tail.load(Ordering::Acquire);
         let defer = head != tail || owner.is_none() || wait_for_ring;
@@ -6856,6 +6970,7 @@ unsafe extern "system" fn dxgk_ddi_submit_command(
             slot.ticket = ticket;
             slot.kind = scheduler::SUBMIT;
             slot.legacy = true;
+            slot.submitter = ch;
             slot.sequence = seq;
             slot.lane = lane as u8;
             slot.indexed = false;
@@ -7241,7 +7356,7 @@ unsafe extern "system" fn dxgk_ddi_submit_command_virtual(
         // ends with STATUS_INVALID_PARAMETER, for which Windows puts the
         // device in error. Both the submitting context and the one the
         // private data redirects to are tested.
-        if ctx.wddm_state.context_failed(ch) || ctx.wddm_state.context_failed(submitter) {
+        if ctx.wddm_state.submission_failed(ch, submitter) {
             static REFUSED: AtomicU32 = AtomicU32::new(0);
             if REFUSED.fetch_add(1, Ordering::Relaxed) < 64 {
                 klog::record(
@@ -7314,6 +7429,7 @@ unsafe extern "system" fn dxgk_ddi_submit_command_virtual(
             let sequence = reserve_gp_sequence(&mut ctx.gp_sequences, lane).unwrap();
             slot.kind = scheduler::SUBMIT;
             slot.legacy = false;
+            slot.submitter = submitter;
             slot.ticket = source.queue(
                 &ctx.lanes[queue_index],
                 records,
@@ -7773,7 +7889,7 @@ unsafe fn service_deferred_submissions_ex(
                         break;
                     };
                     let hw = unsafe { &mut *ctx.hw_exec };
-                    let (withdrawn, paging_work, primary) = {
+                    let (withdrawn, paging_work, primary, failed) = {
                         let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
                         let Some(r) = ctx.tracking[i].record(item.ticket) else {
                             dec_queued(lane);
@@ -7789,18 +7905,21 @@ unsafe fn service_deferred_submissions_ex(
                                 && r.context == item.ch
                                 && r.fence == item.fence_id
                                 && r.sequence == item.sequence,
+                            ctx.wddm_state.submission_failed(item.ch, item.submitter),
                         )
                     };
                     let counts = &item.sub_counts[..item.sub_n as usize];
                     let inline = &item.pre_gp[..item.pre_n as usize];
                     let need_channel =
                         nv_win_core::wddm_state::needs_channel(item.gp_count, inline.len(), counts);
-                    let selected = if need_channel && !withdrawn {
+                    // A previous dispatch can mark a context after the DDI has returned.
+                    // Its channel must remain visible for fences already issued.
+                    let selected = if need_channel && !withdrawn && !failed {
                         hw.find_channel(item.ch)
                     } else {
                         None
                     };
-                    let done = if !need_channel {
+                    let done = if !need_channel && !failed {
                         issue_record(&ctx.state_lock, &mut ctx.tracking[i], item.ticket, 0)
                             .then_some(true)
                     } else if let Some(ch_idx) = selected {
@@ -8008,7 +8127,10 @@ unsafe fn service_deferred_submissions_ex(
                             None
                         } else {
                             let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
-                            ctx.wddm_state.fail_context(item.ch);
+                            // A failed submitter must not poison a healthy redirect target.
+                            if !failed {
+                                ctx.wddm_state.fail_context(item.ch);
+                            }
                             ctx.tracking[i]
                                 .fault(item.ticket, scheduler_ticks())
                                 .then_some(true)
@@ -8819,12 +8941,29 @@ unsafe fn recover_hung_channels(
         // earlier pass is no longer in use.
         let h = unsafe { (*hw_exec).channels[i].context_handle };
         let gsp = unsafe { &mut *gsp_session };
+        // Windows has declared the timeout: this channel cannot go idle, so
+        // its stop is immediate whether or not the poller logged `HwHung`.
+        unsafe {
+            (*hw_exec).channels[i]
+                .hung_logged
+                .store(1, Ordering::Release)
+        };
         unsafe { (*hw_exec).destroy_slot(Some(gsp), bar0_map, retained, i, true) };
         // The release clears the channel's fences before it asks GSP-RM
-        // to free it, so only a released slot proves the work stopped.
-        let released = !unsafe { (*hw_exec).channels[i].in_use };
+        // to free it. A slot the firmware did not release is quarantined
+        // (`HwStuck`), and so is a group's owner whose member was: neither
+        // is live work, so the reset does not refuse over them. Third
+        // field: the slot is still in use, quarantined.
+        let stuck = unsafe { (*hw_exec).channels[i].in_use && (*hw_exec).channels[i].stuck };
+        let released = stuck || !unsafe { (*hw_exec).channels[i].in_use };
         all_released &= released;
-        klog::record(b"TdrRebld", u64::from(h), u64::from(released), 0, 0);
+        klog::record(
+            b"TdrRebld",
+            u64::from(h),
+            u64::from(released),
+            u64::from(stuck),
+            0,
+        );
     }
     drop(unsafe { (*hw_exec).take_retired_queue() });
     let still = pending_channel_dma(unsafe { hw_exec.as_ref() }, None);
@@ -8832,8 +8971,138 @@ unsafe fn recover_hung_channels(
     all_released && !still
 }
 
-/// True while a channel of `context` is still allocated. A failed GSP-RM
-/// release leaves it allocated with its fences already cleared.
+/// Another release pass over quarantined channels, for
+/// `DxgkDdiResetFromTimeout`.
+///
+/// # Safety
+/// PASSIVE_LEVEL, with the dispatch mutex and the GSP owner held.
+#[inline(never)]
+unsafe fn retry_stuck_channels(
+    hw_exec: *mut HwExecManager,
+    gsp_session: *mut GspRuntimeSession,
+    bar0_map: &mut MappedBar0,
+    state_lock: &SpinLock,
+    tracking: &[scheduler::Tracking; GP_LANES],
+    paging_batches: &paging::Batches<256>,
+    bound_us: u64,
+) {
+    let (Some(hw), Some(gsp)) = (unsafe { hw_exec.as_mut() }, unsafe { gsp_session.as_mut() })
+    else {
+        return;
+    };
+    if hw.stuck_channels() == 0 {
+        return;
+    }
+    let retained = {
+        let _guard = unsafe { state_lock.lock_raise_to_dpc() };
+        retained_directories(paging_batches, &tracking[..])
+    };
+    let (found, released) =
+        unsafe { hw.recover_stuck_within(Some(gsp), bar0_map, retained, bound_us) };
+    drop(hw.take_retired_queue());
+    klog::record(b"TdrStuck", u64::from(found), u64::from(released), 0, 0);
+}
+
+/// The completion thread's part in releasing quarantined channels: a hung
+/// engine gets no reply to the stop within its wait, but the firmware
+/// answers once its own recovery of the channel is done (a recovery event,
+/// then the late replies). Without this the release is tried only at the
+/// next timeout reset or device stop, and hangs less than about 30 s apart
+/// accumulate slots (RTX 5090, 20.0.16.2610: two per round).
+///
+/// A try is due `STUCK_RETRY_AFTER_EVENT_US` after a recovery event or
+/// `STUCK_RETRY_FALLBACK_US` after the quarantine. While one is scheduled
+/// the event queue is looked at every `STUCK_PEEK_US` when the device guard
+/// is free. At most `STUCK_RETRIES` tries per quarantine. A try holds the
+/// dispatch mutex and the device guard, so it is bounded by
+/// `STUCK_TICK_BOUND_US` (one wait for a reply, and no request after it):
+/// healthy work is not submitted or reported complete meanwhile. klog `StuckTry` (quarantined before, released now,
+/// tries left, 1 = after an event).
+///
+/// # Safety
+/// PASSIVE_LEVEL on the completion thread, holding no lock.
+#[inline(never)]
+unsafe fn stuck_retry_tick(ctx: &mut WddmAdapterContext, now_us: u64) {
+    let Some(hw) = (unsafe { ctx.hw_exec.as_ref() }) else {
+        return;
+    };
+    let at = hw.stuck_retry_at_us.load(Ordering::Acquire);
+    if at == 0 || ctx.gsp_session.is_null() {
+        return;
+    }
+    let mut after_event = false;
+    if now_us < at {
+        if now_us < hw.stuck_peek_at_us.load(Ordering::Acquire) {
+            return;
+        }
+        hw.stuck_peek_at_us.store(
+            now_us.saturating_add(crate::hw_exec::STUCK_PEEK_US),
+            Ordering::Release,
+        );
+        let Some(_owner) = GspLockGuard::try_acquire(&ctx.gsp_lock) else {
+            return;
+        };
+        let Some(gsp) = (unsafe { ctx.gsp_session.as_mut() }) else {
+            return;
+        };
+        gsp.drain_events_to_klog(&mut ctx.bar0_map);
+        if gsp.rc_events == hw.stuck_rc_mark.load(Ordering::Acquire) {
+            return;
+        }
+        hw.stuck_rc_mark.store(gsp.rc_events, Ordering::Release);
+        // The late replies follow the event: try shortly after it.
+        hw.stuck_retry_at_us.store(
+            now_us
+                .saturating_add(crate::hw_exec::STUCK_RETRY_AFTER_EVENT_US)
+                .min(at)
+                .max(1),
+            Ordering::Release,
+        );
+        hw.stuck_event_seen.store(1, Ordering::Release);
+        return;
+    }
+    if hw.stuck_event_seen.swap(0, Ordering::AcqRel) != 0 {
+        after_event = true;
+    }
+    // The order of the timeout reset: dispatch mutex, then the device guard.
+    let Some(_dispatch) = (unsafe { ctx.dispatch_mutex.acquire() }) else {
+        return;
+    };
+    let Some(_owner) = GspLockGuard::try_acquire(&ctx.gsp_lock) else {
+        // Work in flight: the next pass of the thread tries again.
+        return;
+    };
+    let before = hw.stuck_channels();
+    unsafe {
+        retry_stuck_channels(
+            ctx.hw_exec,
+            ctx.gsp_session,
+            &mut ctx.bar0_map,
+            &ctx.state_lock,
+            &ctx.tracking,
+            &ctx.paging_batches,
+            crate::hw_exec::STUCK_TICK_BOUND_US,
+        )
+    };
+    let Some(hw) = (unsafe { ctx.hw_exec.as_ref() }) else {
+        return;
+    };
+    if let Some(gsp) = unsafe { ctx.gsp_session.as_ref() } {
+        hw.stuck_rc_mark.store(gsp.rc_events, Ordering::Release);
+    }
+    let after = hw.stuck_channels();
+    hw.settle_stuck_retry(now_us);
+    klog::record(
+        b"StuckTry",
+        before as u64,
+        before.saturating_sub(after) as u64,
+        u64::from(hw.stuck_retry_left.load(Ordering::Acquire)),
+        u64::from(after_event),
+    );
+}
+
+/// True while a channel of `context` is still allocated. A quarantined
+/// channel has no context: its withdrawn records are not live work.
 fn context_channel_allocated(hw: Option<&HwExecManager>, context: u32) -> bool {
     hw.is_some_and(|hw| {
         hw.channels
@@ -8895,6 +9164,22 @@ unsafe fn reset_from_timeout(miniport_device_context: Pvoid) -> NtStatusRaw {
         return NtStatus::UNSUCCESSFUL.raw();
     };
     let _owner = unsafe { GspLockGuard::acquire_passive(&ctx.gsp_lock) };
+    // A channel whose release did not finish (the stop of a really hung
+    // engine gets no reply) is quarantined with its fences cleared, so the
+    // pending test below cannot see it. Try its release again first; if the
+    // firmware still does not answer it stays quarantined and the reset goes
+    // on. klog `TdrStuck` (quarantined before, released now).
+    unsafe {
+        retry_stuck_channels(
+            ctx.hw_exec,
+            ctx.gsp_session,
+            &mut ctx.bar0_map,
+            &ctx.state_lock,
+            &ctx.tracking,
+            &ctx.paging_batches,
+            crate::hw_exec::STUCK_PASS_BOUND_US,
+        )
+    };
     // 140e41a30 intervenes before software retirement. A device that
     // still owns any work requires physical recovery. Without it every
     // hung client channel ends in bugcheck 0x116. Recover by tearing the
@@ -9155,6 +9440,15 @@ unsafe extern "system" fn dxgk_ddi_notify_surprise_removal(
     _removal_type: u32,
 ) -> NtStatusRaw {
     if !miniport_device_context.is_null() {
+        // No request is sent to a GPU that is gone, and a wait in progress
+        // ends on its next pass instead of at its deadline. The session
+        // lock is not taken: the waiter holds it.
+        let session =
+            unsafe { (*miniport_device_context.cast::<WddmAdapterContext>()).gsp_session };
+        if !session.is_null() {
+            unsafe { GspRuntimeSession::mark_gone(session) };
+            klog::record(b"GspGone", u64::from(_removal_type), 0, 0, 0);
+        }
         clear_active_adapter_ctx(miniport_device_context.cast::<WddmAdapterContext>());
     }
     NtStatus::SUCCESS.raw()

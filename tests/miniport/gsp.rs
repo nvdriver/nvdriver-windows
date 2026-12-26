@@ -2835,7 +2835,9 @@ fn gr_construction(stop: usize, release: Option<usize>, pending: Option<usize>, 
     );
     assert_eq!(f.bar.read32(NV_PGSP_QUEUE_HEAD_0), sent);
     assert_eq!(f.bar.read32(NV_PGSP_MSGQ_TAIL_0), count);
-    if let Some(fail) = release {
+    if let Some(case) = HUNG_RELEASE.get() {
+        hung_release(manager, &mut f, g, count, case);
+    } else if let Some(fail) = release {
         gr_release(hw, &mut f, g, count, fail);
     }
     unsafe {
@@ -3098,6 +3100,628 @@ fn gr_release(
         assert_eq!(hw.slot_reservations(0), (0, 0));
         retire_private_directory(hw, f, 0);
     }
+}
+
+std::thread_local! {
+    // Replace the scripted release of `gr_construction` by `hung_release`.
+    static HUNG_RELEASE: core::cell::Cell<Option<Hung>> = const { core::cell::Cell::new(None) };
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Hung {
+    /// Issue 277 as measured: `HwHung` logged, DestroyContext, the first
+    /// stop gets no reply, then the timeout reset finds a firmware that
+    /// answers again.
+    Logged,
+    /// The same without `HwHung`: the waiting stop gets no reply.
+    Unlogged,
+    /// The firmware answers and refuses every stop and the eviction of a
+    /// channel known hung: the objects are freed all the same.
+    RefusedStops,
+    /// The firmware answers the retry but refuses the channel free.
+    RefusedFree,
+    /// The idle holder of a group is ended after its last member, inside a
+    /// bounded pass: its release is cut short by the same bound.
+    HolderOutOfTime,
+    /// Two quarantined channels: the first asked about gets no reply, and
+    /// the pass goes on to the second.
+    SkippedSilent,
+    /// Three quarantined channels and a firmware that stays silent: the
+    /// next pass starts after the first silent one, so the third is asked.
+    RotatedScan,
+    /// The pass's time is used up in the middle of a release that the
+    /// firmware answers: nothing more is sent, and the next pass resumes.
+    OutOfTime,
+    /// The retry's channel free gets no reply, the firmware frees the
+    /// channel afterwards, and the repeated free finds no object.
+    DelayedFree,
+    /// The channel owns a group in which a channel of another context is
+    /// quarantined: the owner is its holder, quarantined with it by the
+    /// timeout path, and asked about only after the member is gone.
+    HeldGroup,
+    /// The last quarantined member is released and its holder, which was
+    /// not quarantined, gets no reply: one request in that call, no more.
+    SilentHolder,
+}
+
+/// The release script of the three-channel group: (function, payload).
+fn release_script(group: u32, immediate: u8) -> std::vec::Vec<(u32, std::vec::Vec<u8>)> {
+    use nv_win_core::gpu::gsp_rpc::{FreePayload, RmControlHeader};
+    let (a, b, c) = (group + 1, group + 7, group + 9);
+    let mut script = std::vec::Vec::new();
+    let mut buf = [0; 64];
+    for channel in [c, b, a] {
+        let n = RmControlHeader::request(123, channel, 0xa06f0112, 1, 0)
+            .encode(&[immediate], &mut buf)
+            .unwrap();
+        script.push((func::GSP_RM_CONTROL, buf[..n].to_vec()));
+    }
+    let eviction = [1u32, 123, 0, 123, a].map(u32::to_le_bytes);
+    let n = RmControlHeader::request(123, 999, 0x2080012c, 20, 0)
+        .encode(eviction.as_flattened(), &mut buf)
+        .unwrap();
+    script.push((func::GSP_RM_CONTROL, buf[..n].to_vec()));
+    for (parent, object) in [
+        (a, a + 5),
+        (a, a + 4),
+        (a, a + 2),
+        (a, a + 3),
+        (a, a + 1),
+        (group, a),
+        (c, c + 1),
+        (group, c),
+        (b, b + 1),
+        (group, b),
+        (234, group),
+    ] {
+        let n = FreePayload {
+            client: 123,
+            parent,
+            object,
+            status: 0,
+        }
+        .encode(&mut buf)
+        .unwrap();
+        script.push((func::FREE, buf[..n].to_vec()));
+    }
+    script
+}
+
+/// Checks that the commands from `first` on are exactly `expected`.
+fn sent_matches(f: &Fixture, first: u32, expected: &[(u32, std::vec::Vec<u8>)]) {
+    use nv_win_core::gpu::gsp_rpc::unpack_message_620;
+    let s = unsafe { &*f.session };
+    assert_eq!(
+        f.bar.read32(NV_PGSP_QUEUE_HEAD_0),
+        first + expected.len() as u32
+    );
+    let bytes = unsafe { s.shm_dma.as_ref().unwrap().as_bytes() };
+    for (i, (func, body)) in expected.iter().enumerate() {
+        let seq = first + i as u32;
+        let off = s.queues.cmdq_entry(seq) as usize;
+        let (_, rpc, payload) =
+            unpack_message_620(&bytes[off..off + MSG_PAGE_BYTES], false).unwrap();
+        assert_eq!((rpc.sequence, rpc.function), (seq, *func), "index {i}");
+        assert_eq!(payload, body, "index {i}");
+    }
+}
+
+fn hung_release(
+    manager: *mut crate::hw_exec::HwExecManager,
+    f: &mut Fixture,
+    group: u32,
+    first: u32,
+    case: Hung,
+) {
+    use crate::hw_exec::HwExecManager;
+    use core::sync::atomic::Ordering;
+    let hw = unsafe { &mut *manager };
+    let s = unsafe { &mut *f.session };
+    let before = crate::host::pool_balance();
+    let reply = |f: &mut Fixture, seq: u32, entry: &(u32, std::vec::Vec<u8>), result: u32| {
+        let mut rpc = RpcHeader::request(entry.0, entry.1.len() as u32, seq, 0);
+        rpc.rpc_result = result;
+        pack_message_620(f.page(seq), NVDM_TYPE_RM_RPC, &rpc, &entry.1, false, None).unwrap();
+    };
+    let forced = release_script(group, 1);
+    if case == Hung::SilentHolder {
+        hw.quarantined_member_for_test(9, 0);
+        unsafe { hw.destroy_channel(Some(s), &mut f.bar, u64::MAX, 11) };
+        assert!(hw.channels[0].orphan && !hw.channels[0].stuck);
+        // The member goes without a request (its objects are gone). The
+        // holder ends with it, and its first stop gets no reply: it is
+        // quarantined, and this call does not ask about it again.
+        let waiting = release_script(group, 0);
+        crate::host::script_reply_tail(Some(first));
+        assert_eq!(
+            unsafe { hw.recover_stuck(Some(s), &mut f.bar, u64::MAX) },
+            (1, 1)
+        );
+        sent_matches(f, first, &waiting[..1]);
+        assert_eq!(f.bar.read32(NV_PGSP_QUEUE_HEAD_0), first + 1);
+        assert!(!hw.channels[9].in_use);
+        assert!(hw.channels[0].in_use && hw.channels[0].stuck);
+        assert_eq!(hw.stuck_channels(), 1);
+        // The firmware comes back: the late reply is dropped by sequence
+        // and the next call releases the holder.
+        reply(f, first, &waiting[0], 0);
+        f.bar.write32(NV_PGSP_QUEUE_TAIL_0, first + 1);
+        let base = first + 1;
+        for (i, entry) in forced.iter().enumerate() {
+            reply(f, base + i as u32, entry, 0);
+        }
+        crate::host::script_reply_tail(Some(base + forced.len() as u32));
+        assert_eq!(
+            unsafe { hw.recover_stuck(Some(s), &mut f.bar, u64::MAX) },
+            (1, 1)
+        );
+        crate::host::script_reply_tail(None);
+        sent_matches(f, base, &forced);
+        assert!(!hw.channels[0].in_use && hw.stuck_channels() == 0);
+        return;
+    }
+    if case == Hung::HeldGroup {
+        // A channel of another context joined this group, and its release
+        // did not finish: quarantined, still a member in RM.
+        let guest = 9;
+        let g = &mut hw.channels[guest];
+        g.in_use = true;
+        g.stuck = true;
+        g.node_ordinal = 4;
+        g.tsg_handle = group;
+        g.guest_of = 1;
+        // DestroyContext of the owner: the holder of the group, nothing of
+        // it is stopped or freed (it was idle).
+        unsafe { hw.destroy_channel(Some(s), &mut f.bar, u64::MAX, 11) };
+        let ch = &hw.channels[0];
+        assert!(ch.in_use && ch.orphan && !ch.stuck && !ch.unfinished());
+        assert_eq!((hw.stuck_channels(), hw.has_guests(0)), (1, true));
+        // Timeout recovery comes for the group: the holder is quarantined
+        // with its member, and neither is live work.
+        unsafe { hw.destroy_slot(Some(s), &mut f.bar, u64::MAX, 0, true) };
+        let ch = &hw.channels[0];
+        assert!(ch.in_use && ch.orphan && ch.stuck && !ch.unfinished());
+        assert!(ch.userd_dma.is_some() && ch.tsg_handle == group);
+        assert_eq!(hw.stuck_channels(), 2);
+        // While the member is there the holder is not asked about: the
+        // group cannot be freed under it. The member's own retry is
+        // refused on the host here (it has no session identity).
+        assert_eq!(
+            unsafe { hw.recover_stuck(Some(s), &mut f.bar, u64::MAX) },
+            (2, 0)
+        );
+        assert!(!unsafe { HwExecManager::teardown_and_free(manager, Some(s), &mut f.bar) });
+        assert_eq!(f.bar.read32(NV_PGSP_QUEUE_HEAD_0), first);
+        assert_eq!(crate::host::pool_balance(), before);
+        // The member is released: the next pass releases the holder, with
+        // immediate stops, and the group with it.
+        hw.channels[guest].in_use = false;
+        hw.channels[guest].stuck = false;
+        hw.channels[guest].guest_of = 0;
+        for (i, entry) in forced.iter().enumerate() {
+            reply(f, first + i as u32, entry, 0);
+        }
+        crate::host::script_reply_tail(Some(first + forced.len() as u32));
+        assert_eq!(
+            unsafe { hw.recover_stuck(Some(s), &mut f.bar, u64::MAX) },
+            (1, 1)
+        );
+        crate::host::script_reply_tail(None);
+        sent_matches(f, first, &forced);
+        let ch = &hw.channels[0];
+        assert!(!ch.in_use && !ch.stuck && !ch.orphan && ch.userd_dma.is_none());
+        assert_eq!(hw.stuck_channels(), 0);
+        return;
+    }
+    if case == Hung::HolderOutOfTime {
+        // DestroyContext of the owner while a member of another context is
+        // in the group: the idle holder stays.
+        let guest = 9;
+        let g = &mut hw.channels[guest];
+        g.in_use = true;
+        g.stuck = true;
+        g.node_ordinal = 4;
+        g.tsg_handle = group;
+        g.guest_of = 1;
+        unsafe { hw.destroy_channel(Some(s), &mut f.bar, u64::MAX, 11) };
+        assert!(hw.channels[0].orphan && !hw.channels[0].stuck);
+        // The member is gone. The pass that released it ends the holder
+        // under the pass's bound, as `recover_stuck_within` sets it; the
+        // firmware would answer every request.
+        hw.channels[guest].in_use = false;
+        hw.channels[guest].stuck = false;
+        hw.channels[guest].guest_of = 0;
+        let waiting = release_script(group, 0);
+        for (i, entry) in waiting.iter().enumerate() {
+            reply(f, first + i as u32, entry, 0);
+        }
+        crate::host::script_reply_tail(Some(first + waiting.len() as u32));
+        let deadline = crate::hw_exec::now_us() + OUT_OF_TIME_US;
+        unsafe { hw.end_group_until(Some(s), &mut f.bar, u64::MAX, Some(0), 11, deadline) };
+        // Cut short between two requests: the holder is quarantined, not
+        // released without a bound.
+        let sent = (f.bar.read32(NV_PGSP_QUEUE_HEAD_0) - first) as usize;
+        assert!(sent < waiting.len(), "sent {sent}");
+        let ch = &hw.channels[0];
+        assert!(ch.in_use && ch.stuck && ch.userd_dma.is_some());
+        assert_eq!(hw.stuck_channels(), 1);
+        crate::host::script_reply_tail(None);
+        // What is left is for later passes; teardown keeps the tree.
+        assert!(!unsafe { HwExecManager::teardown_and_free(manager, None, &mut f.bar) });
+        return;
+    }
+    if case == Hung::RefusedStops {
+        // Known hung: the stops are immediate, and their status and the
+        // eviction's are not a gate (stock frees without any stop).
+        hw.channels[0].hung_logged.store(1, Ordering::Release);
+        for (i, entry) in forced.iter().enumerate() {
+            reply(f, first + i as u32, entry, if i < 4 { 0x56 } else { 0 });
+        }
+        crate::host::script_reply_tail(Some(first + forced.len() as u32));
+        unsafe { hw.destroy_channel(Some(s), &mut f.bar, u64::MAX, 11) };
+        crate::host::script_reply_tail(None);
+        sent_matches(f, first, &forced);
+        assert!(!hw.channels[0].in_use && hw.stuck_channels() == 0);
+        return;
+    }
+    // DestroyContext on the hung engine. The firmware does not answer the
+    // first stop (measured: 506 ms on the first member, 0xa06f0112).
+    let waiting = release_script(group, 0);
+    let stop = if case == Hung::Unlogged {
+        &waiting[0]
+    } else {
+        hw.channels[0].hung_logged.store(1, Ordering::Release);
+        &forced[0]
+    };
+    crate::host::script_reply_tail(Some(first));
+    unsafe { hw.destroy_channel(Some(s), &mut f.bar, u64::MAX, 11) };
+    // One request, one timeout: the other two stops are not sent.
+    sent_matches(f, first, core::slice::from_ref(stop));
+    let ch = &hw.channels[0];
+    assert!(ch.in_use && ch.stuck && !ch.ready);
+    assert_eq!((ch.context_handle, ch.stuck_context), (0, 11));
+    assert!(ch.userd_dma.is_some() && ch.tsg_handle == group);
+    assert_eq!(hw.stuck_channels(), 1);
+    assert!(hw.find_channel(11).is_none());
+    assert_eq!(crate::host::pool_balance(), before);
+    // The context is gone: a second destroy finds nothing and asks nothing.
+    unsafe { hw.destroy_channel(Some(s), &mut f.bar, u64::MAX, 11) };
+    assert_eq!(f.bar.read32(NV_PGSP_QUEUE_HEAD_0), first + 1);
+    if case == Hung::RotatedScan {
+        let fake = |hw: &mut HwExecManager, slot: usize| {
+            let other = group + 0x100 * slot as u32;
+            hw.quarantined_member_for_test(slot, 0);
+            hw.channels[slot].guest_of = 0;
+            hw.channels[slot].tsg_handle = other;
+            let mut buf = [0u8; 16];
+            let n = nv_win_core::gpu::gsp_rpc::FreePayload {
+                client: 123,
+                parent: 234,
+                object: other,
+                status: 0,
+            }
+            .encode(&mut buf)
+            .unwrap();
+            (func::FREE, buf[..n].to_vec())
+        };
+        let free9 = fake(hw, 9);
+        let free12 = fake(hw, 12);
+        // A silent firmware: slots 0 and 9 are asked, and the pass ends at
+        // the second request without a reply. Slot 12 is not reached.
+        assert_eq!(
+            unsafe { hw.recover_stuck(Some(s), &mut f.bar, u64::MAX) },
+            (3, 0)
+        );
+        sent_matches(f, first + 1, &[forced[0].clone(), free9.clone()]);
+        // Still silent: the pass starts after slot 0, so slot 12 has its
+        // turn and slot 0 waits.
+        assert_eq!(
+            unsafe { hw.recover_stuck(Some(s), &mut f.bar, u64::MAX) },
+            (3, 0)
+        );
+        sent_matches(f, first + 3, &[free9.clone(), free12.clone()]);
+        assert_eq!(hw.stuck_channels(), 3);
+        // The firmware comes back: the five late replies are dropped by
+        // sequence. The pass starts after slot 9: 12, then 0, then 9.
+        for (i, entry) in [stop, &forced[0], &free9, &free9, &free12]
+            .into_iter()
+            .enumerate()
+        {
+            reply(f, first + i as u32, entry, 0);
+        }
+        f.bar.write32(NV_PGSP_QUEUE_TAIL_0, first + 5);
+        let base = first + 5;
+        let mut all = std::vec![free12];
+        all.extend_from_slice(&forced);
+        all.push(free9);
+        for (i, entry) in all.iter().enumerate() {
+            reply(f, base + i as u32, entry, 0);
+        }
+        crate::host::script_reply_tail(Some(base + all.len() as u32));
+        assert_eq!(
+            unsafe { hw.recover_stuck(Some(s), &mut f.bar, u64::MAX) },
+            (3, 3)
+        );
+        crate::host::script_reply_tail(None);
+        sent_matches(f, base, &all);
+        assert_eq!(hw.stuck_channels(), 0);
+        return;
+    }
+    if case == Hung::OutOfTime {
+        // The firmware answers again: the late stop reply, then every
+        // request of the release in step.
+        reply(f, first, stop, 0);
+        f.bar.write32(NV_PGSP_QUEUE_TAIL_0, first + 1);
+        let base = first + 1;
+        for (i, entry) in forced.iter().enumerate() {
+            reply(f, base + i as u32, entry, 0);
+        }
+        crate::host::script_reply_tail(Some(base + forced.len() as u32));
+        // A pass with almost no time: it ends between two requests that
+        // would both have been answered.
+        assert_eq!(
+            unsafe { hw.recover_stuck_within(Some(s), &mut f.bar, u64::MAX, OUT_OF_TIME_US) },
+            (1, 0)
+        );
+        let sent = (f.bar.read32(NV_PGSP_QUEUE_HEAD_0) - base) as usize;
+        assert!(sent > 0 && sent < forced.len(), "sent {sent}");
+        sent_matches(f, base, &forced[..sent]);
+        assert!(hw.channels[0].in_use && hw.channels[0].stuck);
+        // The next passes resume where the last one ended: what was
+        // answered (stops, eviction, frees) is not sent again, so passes
+        // this short still reach the end, one after the other.
+        let mut passes = 1;
+        while hw.stuck_channels() != 0 {
+            let before = f.bar.read32(NV_PGSP_QUEUE_HEAD_0);
+            let r =
+                unsafe { hw.recover_stuck_within(Some(s), &mut f.bar, u64::MAX, OUT_OF_TIME_US) };
+            passes += 1;
+            assert!(passes < 30 && f.bar.read32(NV_PGSP_QUEUE_HEAD_0) > before);
+            assert_eq!(r.0, 1);
+        }
+        assert!(passes > 2, "passes {passes}");
+        crate::host::script_reply_tail(None);
+        sent_matches(f, base, &forced);
+        assert!(!hw.channels[0].in_use && hw.stuck_channels() == 0);
+        return;
+    }
+    if case == Hung::SkippedSilent {
+        // A second quarantined channel in a later slot, in a group of its
+        // own; all that is left of it in the firmware is that group.
+        let other = group + 0x100;
+        hw.quarantined_member_for_test(9, 0);
+        hw.channels[9].guest_of = 0;
+        hw.channels[9].tsg_handle = other;
+        let mut buf = [0u8; 16];
+        let n = nv_win_core::gpu::gsp_rpc::FreePayload {
+            client: 123,
+            parent: 234,
+            object: other,
+            status: 0,
+        }
+        .encode(&mut buf)
+        .unwrap();
+        let free = (func::FREE, buf[..n].to_vec());
+        // The firmware does not answer the stop for slot 0 within its wait
+        // (request first + 1). The free for slot 9 (first + 2) is answered,
+        // after the two stop replies that come late and are dropped by
+        // sequence. The pass does not end at the missing reply.
+        reply(f, first, stop, 0);
+        reply(f, first + 1, &forced[0], 0);
+        reply(f, first + 2, &free, 0);
+        crate::host::script_reply_jump(first + 3);
+        assert_eq!(
+            unsafe { hw.recover_stuck(Some(s), &mut f.bar, u64::MAX) },
+            (2, 1)
+        );
+        sent_matches(f, first + 1, &[forced[0].clone(), free]);
+        assert!(hw.channels[0].in_use && hw.channels[0].stuck);
+        assert!(!hw.channels[9].in_use);
+        assert_eq!(hw.stuck_channels(), 1);
+        // The firmware answers for slot 0 as well.
+        let base = first + 3;
+        for (i, entry) in forced.iter().enumerate() {
+            reply(f, base + i as u32, entry, 0);
+        }
+        crate::host::script_reply_tail(Some(base + forced.len() as u32));
+        assert_eq!(
+            unsafe { hw.recover_stuck(Some(s), &mut f.bar, u64::MAX) },
+            (1, 1)
+        );
+        crate::host::script_reply_tail(None);
+        sent_matches(f, base, &forced);
+        assert!(!hw.channels[0].in_use && hw.stuck_channels() == 0);
+        return;
+    }
+    // A retry against a firmware that is still silent costs one request
+    // and leaves the quarantine as it is. It is always immediate.
+    assert_eq!(
+        unsafe { hw.recover_stuck(Some(s), &mut f.bar, u64::MAX) },
+        (1, 0)
+    );
+    sent_matches(f, first + 1, &forced[..1]);
+    assert!(hw.channels[0].in_use && hw.channels[0].stuck);
+    assert_eq!(crate::host::pool_balance(), before);
+    // Teardown keeps the tree while a channel is quarantined.
+    assert!(!unsafe { HwExecManager::teardown_and_free(manager, Some(s), &mut f.bar) });
+    sent_matches(f, first + 2, &forced[..1]);
+    // The firmware comes back: the three late stop replies arrive first
+    // and are dropped by sequence, then every request is answered.
+    for i in 0..3 {
+        reply(f, first + i, stop, 0);
+    }
+    f.bar.write32(NV_PGSP_QUEUE_TAIL_0, first + 3);
+    let base = first + 3;
+    let fail = if case == Hung::RefusedFree {
+        9
+    } else {
+        usize::MAX
+    };
+    if case == Hung::DelayedFree {
+        // Nine requests answered, the channel free (index 9) is not.
+        for (i, entry) in forced.iter().take(9).enumerate() {
+            reply(f, base + i as u32, entry, 0);
+        }
+        crate::host::script_reply_tail(Some(base + 9));
+        assert_eq!(
+            unsafe { hw.recover_stuck(Some(s), &mut f.bar, u64::MAX) },
+            (1, 0)
+        );
+        sent_matches(f, base, &forced[..10]);
+        let ch = &hw.channels[0];
+        assert!(ch.in_use && ch.stuck && ch.userd_dma.is_some());
+        assert_eq!((ch.compute_handle, ch.chan_handle), (0, group + 1));
+        // The late success arrives and is dropped by sequence. The free is
+        // sent again and finds no object (0x57): the channel is gone, and
+        // the pass goes on to the other members and the group. The stops
+        // and the eviction were answered and are not sent again.
+        reply(f, base + 9, &forced[9], 0);
+        let next = base + 10;
+        let again = forced[9..].to_vec();
+        for (i, entry) in again.iter().enumerate() {
+            reply(f, next + i as u32, entry, if i == 0 { 0x57 } else { 0 });
+        }
+        crate::host::script_reply_tail(Some(next + again.len() as u32));
+        assert_eq!(
+            unsafe { hw.recover_stuck(Some(s), &mut f.bar, u64::MAX) },
+            (1, 1)
+        );
+        sent_matches(f, next, &again);
+        crate::host::script_reply_tail(None);
+        let ch = &hw.channels[0];
+        assert!(!ch.in_use && !ch.stuck && ch.userd_dma.is_none());
+        assert_eq!(hw.stuck_channels(), 0);
+        return;
+    }
+    let sent = forced.len().min(fail.saturating_add(1));
+    for (i, entry) in forced.iter().take(sent).enumerate() {
+        reply(f, base + i as u32, entry, if i == fail { 0x56 } else { 0 });
+    }
+    crate::host::script_reply_tail(Some(base + sent as u32));
+    let result = unsafe { hw.recover_stuck(Some(s), &mut f.bar, u64::MAX) };
+    sent_matches(f, base, &forced[..sent]);
+    if case == Hung::RefusedFree {
+        // Answered and refused: still quarantined, memory kept, and the
+        // children already freed are not freed twice on the next pass.
+        assert_eq!(result, (1, 0));
+        let ch = &hw.channels[0];
+        assert!(ch.in_use && ch.stuck && ch.userd_dma.is_some());
+        assert_eq!((ch.compute_handle, ch.chan_handle), (0, group + 1));
+        let next = base + sent as u32;
+        // The stops and the eviction were answered and are not repeated;
+        // the five children that are gone are skipped.
+        let again = forced[9..].to_vec();
+        for (i, entry) in again.iter().enumerate() {
+            reply(f, next + i as u32, entry, 0);
+        }
+        crate::host::script_reply_tail(Some(next + again.len() as u32));
+        assert_eq!(
+            unsafe { hw.recover_stuck(Some(s), &mut f.bar, u64::MAX) },
+            (1, 1)
+        );
+        sent_matches(f, next, &again);
+    } else {
+        assert_eq!(result, (1, 1));
+    }
+    crate::host::script_reply_tail(None);
+    let ch = &hw.channels[0];
+    assert!(!ch.in_use && !ch.stuck && ch.userd_dma.is_none());
+    assert_eq!((ch.stuck_context, hw.stuck_channels()), (0, 0));
+    assert!(before > crate::host::pool_balance());
+    assert!(hw.vaspaces[0].in_use);
+}
+
+#[test]
+fn a_stop_without_a_reply_quarantines_the_channel_and_a_later_pass_releases_it() {
+    let before = crate::host::pool_balance();
+    for case in [Hung::Logged, Hung::Unlogged] {
+        HUNG_RELEASE.set(Some(case));
+        gr_token_failure(3, None);
+        HUNG_RELEASE.set(None);
+        assert_eq!(crate::host::pool_balance(), before, "{case:?}");
+    }
+}
+
+#[test]
+fn a_channel_known_hung_is_freed_when_its_stops_are_refused() {
+    let before = crate::host::pool_balance();
+    HUNG_RELEASE.set(Some(Hung::RefusedStops));
+    gr_token_failure(3, None);
+    HUNG_RELEASE.set(None);
+    assert_eq!(crate::host::pool_balance(), before);
+}
+
+#[test]
+fn a_refused_free_keeps_the_quarantine_and_the_next_pass_resumes() {
+    let before = crate::host::pool_balance();
+    HUNG_RELEASE.set(Some(Hung::RefusedFree));
+    gr_token_failure(3, None);
+    HUNG_RELEASE.set(None);
+    assert_eq!(crate::host::pool_balance(), before);
+}
+
+#[test]
+fn a_free_answered_late_is_not_asked_for_forever() {
+    let before = crate::host::pool_balance();
+    HUNG_RELEASE.set(Some(Hung::DelayedFree));
+    gr_token_failure(3, None);
+    HUNG_RELEASE.set(None);
+    assert_eq!(crate::host::pool_balance(), before);
+}
+
+#[test]
+fn a_pass_skips_a_channel_that_gets_no_reply_and_asks_the_others() {
+    let before = crate::host::pool_balance();
+    HUNG_RELEASE.set(Some(Hung::SkippedSilent));
+    gr_token_failure(3, None);
+    HUNG_RELEASE.set(None);
+    assert_eq!(crate::host::pool_balance(), before);
+}
+
+#[test]
+fn a_silent_channel_does_not_keep_the_later_ones_from_their_turn() {
+    let before = crate::host::pool_balance();
+    HUNG_RELEASE.set(Some(Hung::RotatedScan));
+    gr_token_failure(3, None);
+    HUNG_RELEASE.set(None);
+    assert_eq!(crate::host::pool_balance(), before);
+}
+
+/// Microseconds of the host test clock, which moves with every reading.
+const OUT_OF_TIME_US: u64 = 30;
+
+#[test]
+fn a_pass_out_of_time_sends_nothing_more_and_the_next_one_resumes() {
+    let before = crate::host::pool_balance();
+    HUNG_RELEASE.set(Some(Hung::OutOfTime));
+    gr_token_failure(3, None);
+    HUNG_RELEASE.set(None);
+    assert_eq!(crate::host::pool_balance(), before);
+}
+
+#[test]
+fn a_quarantined_member_keeps_its_group_holder_until_it_is_released() {
+    let before = crate::host::pool_balance();
+    HUNG_RELEASE.set(Some(Hung::HeldGroup));
+    gr_token_failure(3, None);
+    HUNG_RELEASE.set(None);
+    assert_eq!(crate::host::pool_balance(), before);
+}
+
+#[test]
+fn a_holder_ended_inside_a_bounded_pass_is_cut_short_by_the_bound() {
+    HUNG_RELEASE.set(Some(Hung::HolderOutOfTime));
+    gr_token_failure(3, None);
+    HUNG_RELEASE.set(None);
+}
+
+#[test]
+fn a_holder_that_gets_no_reply_is_asked_once_in_a_recovery_call() {
+    let before = crate::host::pool_balance();
+    HUNG_RELEASE.set(Some(Hung::SilentHolder));
+    gr_token_failure(3, None);
+    HUNG_RELEASE.set(None);
+    assert_eq!(crate::host::pool_balance(), before);
 }
 
 #[test]
@@ -3774,4 +4398,471 @@ fn private_slot_returns_after_a_completed_invalidate() {
         ExFreePoolWithTag(manager.cast(), NVWIN_POOL_TAG);
     }
     assert_eq!(crate::host::pool_balance(), before);
+}
+
+// The fatal state, the unanswered count, the ECC acknowledgement and the
+// shutdown unload, on the same fake ring.
+fn fake_now() -> u64 {
+    unsafe { crate::nt::KeQueryUnbiasedInterruptTime() }
+}
+
+fn sent_rpc(f: &mut Fixture, slot: u32) -> RpcHeader {
+    let s = unsafe { &mut *f.session };
+    let start = s.queues.cmdq_entry(slot) as usize + MSG_ELEM_HDR_620_NO_ENC;
+    let mem = unsafe { s.shm_dma.as_mut().unwrap().as_bytes_mut() };
+    RpcHeader::decode(&mem[start..start + RPC_HEADER_BYTES]).unwrap()
+}
+
+#[test]
+fn a_fatal_event_ends_the_wait_and_refuses_every_later_request() {
+    for id in [event::PMU_HALTED, event::FORCED_DRIVER_SHUTDOWN] {
+        let mut f = Fixture::new();
+        f.inject_legacy_event(0, id, 0);
+        f.bar.write32(NV_PGSP_QUEUE_TAIL_0, 1);
+        let s = unsafe { &mut *f.session };
+        s.ready = true;
+        let start = fake_now();
+        // The request is sent, the event arrives instead of the reply,
+        // and the wait is over long before its 500 ms.
+        assert_eq!(
+            s.forward_rm_free_live(&mut f.bar, 11, 22, 33),
+            Err(NvStatus::RESET_REQUIRED)
+        );
+        assert!(fake_now() - start < 1_000_000, "{id:#x}");
+        assert!(s.health.fatal());
+        assert_eq!(s.health.unanswered(), 0);
+        let (seq, head) = (s.rpc_seq, f.bar.read32(NV_PGSP_QUEUE_HEAD_0));
+        assert_eq!((seq, head), (1, 1));
+        // Nothing further is sent by any of the four request paths.
+        let mut arg = [0u8; 16];
+        assert_eq!(
+            s.forward_rm_free_live(&mut f.bar, 11, 22, 33),
+            Err(NvStatus::RESET_REQUIRED)
+        );
+        assert_eq!(
+            s.forward_rm_control_obj_live(&mut f.bar, 11, 22, METHOD, &mut arg),
+            Err(NvStatus::RESET_REQUIRED)
+        );
+        assert_eq!(
+            s.send_live_rpc(&mut f.bar, func::NOP, &mut arg, 1000),
+            Err(NvStatus::RESET_REQUIRED)
+        );
+        assert_eq!(
+            s.forward_rm_alloc_live(&mut f.bar, 11, 22, 33, 0x80, &mut arg),
+            AllocReceipt::Absent(NvStatus::RESET_REQUIRED)
+        );
+        assert_eq!((s.rpc_seq, f.bar.read32(NV_PGSP_QUEUE_HEAD_0)), (seq, head));
+        // A stop does not talk to it either. While the processor has not
+        // halted it is the same fatal firmware, and stays refused.
+        unsafe { s.stop_live(&mut f.bar) };
+        assert_eq!((s.rpc_seq, f.bar.read32(NV_PGSP_QUEUE_HEAD_0)), (seq, head));
+        assert!(!s.ready && s.health.fatal());
+        // Once it has halted, the stop ends the fatal state for the next
+        // start.
+        s.ready = true;
+        f.bar.write32(NV_PGSP_RISCV_CPUCTL, RISCV_CPUCTL_HALTED);
+        unsafe { s.stop_live(&mut f.bar) };
+        assert_eq!((s.rpc_seq, f.bar.read32(NV_PGSP_QUEUE_HEAD_0)), (seq, head));
+        assert!(!s.ready && !s.health.fatal());
+    }
+}
+
+#[test]
+fn the_third_unanswered_request_in_a_row_gives_gsp_rm_up() {
+    let mut f = Fixture::new();
+    let s = unsafe { &mut *f.session };
+    s.ready = true;
+    for n in 1..=2 {
+        assert_eq!(
+            s.forward_rm_free_live(&mut f.bar, 11, 22, 33),
+            Err(NvStatus::TIMEOUT)
+        );
+        assert_eq!((s.health.unanswered(), s.health.fatal()), (n, false));
+    }
+    // An answer starts the run again.
+    let mut reply = RpcHeader::request(func::FREE, 16, s.rpc_seq, 0);
+    reply.rpc_result = 0;
+    pack_message_620(f.page(0), NVDM_TYPE_RM_RPC, &reply, &[0; 16], false, None).unwrap();
+    f.bar.write32(NV_PGSP_QUEUE_TAIL_0, 1);
+    let s = unsafe { &mut *f.session };
+    assert_eq!(
+        s.forward_rm_free_live(&mut f.bar, 11, 22, 33),
+        Ok(NvStatus::OK)
+    );
+    assert_eq!(s.health.unanswered(), 0);
+    let mut arg = [0u8; 16];
+    assert_eq!(
+        s.forward_rm_control_obj_live(&mut f.bar, 11, 22, METHOD, &mut arg),
+        Err(NvStatus::TIMEOUT)
+    );
+    assert_eq!(
+        s.forward_rm_alloc_live(&mut f.bar, 11, 22, 33, 0x80, &mut arg),
+        AllocReceipt::Unresolved(NvStatus::TIMEOUT)
+    );
+    assert!(!s.health.fatal());
+    assert_eq!(
+        s.send_live_rpc(&mut f.bar, func::NOP, &mut arg, 1000),
+        Err(NvStatus::TIMEOUT)
+    );
+    assert!(s.health.fatal());
+    let seq = s.rpc_seq;
+    assert_eq!(
+        s.forward_rm_free_live(&mut f.bar, 11, 22, 33),
+        Err(NvStatus::RESET_REQUIRED)
+    );
+    assert_eq!(s.rpc_seq, seq);
+}
+
+#[test]
+fn an_ecc_fast_path_event_is_acknowledged_once_without_a_wait() {
+    let mut f = Fixture::new();
+    f.inject_legacy_event(0, event::ECC_POSSIBLE_ERR_FAST_PATH, 0);
+    f.bar.write32(NV_PGSP_QUEUE_TAIL_0, 1);
+    let start = fake_now();
+    assert!(matches!(
+        f.receive(),
+        Ok(Some(Msg620::Rpc(h, 0))) if h.function == event::ECC_POSSIBLE_ERR_FAST_PATH
+    ));
+    assert!(fake_now() - start < 10_000);
+    let ack = sent_rpc(&mut f, 0);
+    assert_eq!(
+        (ack.function, ack.length as usize, ack.sequence),
+        (func::ECC_NOTIFIER_WRITE_ACK, RPC_HEADER_BYTES, 0)
+    );
+    let s = unsafe { &mut *f.session };
+    assert_eq!((s.rpc_seq, f.bar.read32(NV_PGSP_QUEUE_HEAD_0)), (1, 1));
+    assert!(!s.health.fatal());
+    // No second acknowledgement without a second event.
+    assert!(matches!(f.receive(), Ok(None)));
+    let s = unsafe { &mut *f.session };
+    assert_eq!((s.rpc_seq, f.bar.read32(NV_PGSP_QUEUE_HEAD_0)), (1, 1));
+}
+
+#[test]
+fn no_ecc_acknowledgement_goes_to_a_fatal_firmware_or_a_gone_gpu() {
+    // The ECC event is queued behind the event that makes GSP-RM fatal.
+    let mut f = Fixture::new();
+    f.inject_legacy_event(0, event::PMU_HALTED, 0);
+    f.inject_legacy_event(1, event::ECC_POSSIBLE_ERR_FAST_PATH, 0);
+    f.bar.write32(NV_PGSP_QUEUE_TAIL_0, 2);
+    assert!(matches!(f.receive(), Ok(Some(Msg620::Rpc(h, _))) if h.function == event::PMU_HALTED));
+    assert!(matches!(
+        f.receive(),
+        Ok(Some(Msg620::Rpc(h, 0))) if h.function == event::ECC_POSSIBLE_ERR_FAST_PATH
+    ));
+    let s = unsafe { &mut *f.session };
+    assert!(s.health.fatal());
+    assert_eq!((s.rpc_seq, f.bar.read32(NV_PGSP_QUEUE_HEAD_0)), (0, 0));
+    assert_eq!(s.ecc_acks_owed, 0, "dropped, not kept for later");
+
+    // The same for a GPU that is gone.
+    let mut f = Fixture::new();
+    f.inject_legacy_event(0, event::ECC_POSSIBLE_ERR_FAST_PATH, 0);
+    f.bar.write32(NV_PGSP_QUEUE_TAIL_0, 1);
+    unsafe { GspRuntimeSession::mark_gone(f.session) };
+    assert!(matches!(f.receive(), Ok(Some(Msg620::Rpc(..)))));
+    let s = unsafe { &mut *f.session };
+    assert_eq!((s.rpc_seq, f.bar.read32(NV_PGSP_QUEUE_HEAD_0)), (0, 0));
+    assert_eq!(s.ecc_acks_owed, 0);
+}
+
+#[test]
+fn an_ecc_acknowledgement_never_waits_for_a_ring_slot() {
+    let mut f = Fixture::new();
+    // Fill the command ring: the firmware in this fixture reads nothing.
+    // The acknowledgement path itself is the nonblocking sender.
+    let s = unsafe { &mut *f.session };
+    s.ecc_acks_owed = u8::MAX;
+    let start = fake_now();
+    s.flush_ecc_acks(&mut f.bar);
+    assert!(
+        fake_now() - start < 100_000,
+        "filling the ring must not wait"
+    );
+    let owed = s.ecc_acks_owed;
+    assert!(owed > 0 && owed < u8::MAX, "the ring did not fill: {owed}");
+    let sent = u32::from(u8::MAX - owed);
+    assert_eq!(
+        s.rpc_seq, sent,
+        "a sequence number only for what was published"
+    );
+    let head = f.bar.read32(NV_PGSP_QUEUE_HEAD_0);
+
+    // An ECC event with the ring full: the zero-time receive returns the
+    // event at once, the acknowledgement stays owed and nothing is spent.
+    s.ecc_acks_owed = 0;
+    f.inject_legacy_event(0, event::ECC_POSSIBLE_ERR_FAST_PATH, 0);
+    f.bar.write32(NV_PGSP_QUEUE_TAIL_0, 1);
+    let start = fake_now();
+    assert!(matches!(
+        f.receive(),
+        Ok(Some(Msg620::Rpc(h, 0))) if h.function == event::ECC_POSSIBLE_ERR_FAST_PATH
+    ));
+    assert!(
+        fake_now() - start < 10_000,
+        "a full ring must not stall the receive"
+    );
+    let s = unsafe { &mut *f.session };
+    assert_eq!(s.ecc_acks_owed, 1);
+    assert_eq!(
+        (s.rpc_seq, f.bar.read32(NV_PGSP_QUEUE_HEAD_0)),
+        (sent, head)
+    );
+    // The next receive tries again, still without waiting, and still owes
+    // exactly one.
+    let start = fake_now();
+    assert!(matches!(f.receive(), Ok(None)));
+    assert!(fake_now() - start < 10_000);
+    let s = unsafe { &mut *f.session };
+    assert_eq!((s.ecc_acks_owed, s.rpc_seq), (1, sent));
+    // Once GSP-RM is fatal the debt is dropped instead of sent.
+    s.health.set_fatal();
+    let _ = f.receive();
+    let s = unsafe { &mut *f.session };
+    assert_eq!((s.ecc_acks_owed, s.rpc_seq), (0, sent));
+}
+
+#[test]
+fn a_gpu_that_is_gone_gets_no_request() {
+    let mut f = Fixture::new();
+    let s = unsafe { &mut *f.session };
+    s.ready = true;
+    unsafe { GspRuntimeSession::mark_gone(s) };
+    let mut arg = [0u8; 16];
+    assert_eq!(
+        s.forward_rm_free_live(&mut f.bar, 11, 22, 33),
+        Err(NvStatus::GPU_IS_LOST)
+    );
+    assert_eq!(
+        s.forward_rm_control_obj_live(&mut f.bar, 11, 22, METHOD, &mut arg),
+        Err(NvStatus::GPU_IS_LOST)
+    );
+    assert_eq!((s.rpc_seq, f.bar.read32(NV_PGSP_QUEUE_HEAD_0)), (0, 0));
+    unsafe { s.shutdown_unload(&mut f.bar) };
+    assert_eq!((s.rpc_seq, f.bar.read32(NV_PGSP_QUEUE_HEAD_0)), (0, 0));
+    assert!(!s.ready);
+}
+
+fn sent_unload(f: &mut Fixture, slot: u32) -> (u32, u64) {
+    let s = unsafe { &mut *f.session };
+    let start = s.queues.cmdq_entry(slot) as usize;
+    let mem = unsafe { s.shm_dma.as_mut().unwrap().as_bytes_mut() };
+    let (kind, body) = unpack_raw_620(&mem[start..start + MSG_PAGE_BYTES], false).unwrap();
+    assert_eq!(kind, NVDM_TYPE_GMCAPI);
+    let header = GmcApiHeader::decode(body).unwrap();
+    assert_eq!(header.size, 8);
+    let flags = u64::from_le_bytes(
+        body[GMCAPI_HEADER_BYTES..GMCAPI_HEADER_BYTES + 8]
+            .try_into()
+            .unwrap(),
+    );
+    (header.command_id(), flags)
+}
+
+#[test]
+fn shutdown_unload_sends_flags_8_and_waits_only_for_the_processor() {
+    // The processor reports suspended (mailbox 0 bit 31) or halted.
+    for (register, value) in [
+        (NV_PGSP_FALCON_MAILBOX0, 1u32 << 31),
+        (NV_PGSP_RISCV_CPUCTL, RISCV_CPUCTL_HALTED),
+    ] {
+        let mut f = Fixture::new();
+        let s = unsafe { &mut *f.session };
+        s.ready = true;
+        s.fsp_sent = true;
+        // The register changes only after the request: a bit that was
+        // set before it proves nothing about this unload.
+        let start = fake_now();
+        crate::host::script_register_after_send(register, value);
+        unsafe { s.shutdown_unload(&mut f.bar) };
+        assert!(fake_now() - start < 1_000_000);
+        assert_eq!(
+            sent_unload(&mut f, 0),
+            (gmcapi_cmd::GSP_UNLOAD, gmcapi_cmd::UNLOAD_SHUTDOWN)
+        );
+        let s = unsafe { &mut *f.session };
+        assert!(!s.ready && s.fsp_sent && s.shm_dma.is_some());
+        assert_eq!((s.rpc_seq, f.bar.read32(NV_PGSP_QUEUE_HEAD_0)), (1, 1));
+        // A later D0 or a second D3 sends nothing.
+        unsafe { s.shutdown_unload(&mut f.bar) };
+        assert_eq!(
+            s.forward_rm_free_live(&mut f.bar, 11, 22, 33),
+            Err(NvStatus::NOT_SUPPORTED)
+        );
+        assert_eq!((s.rpc_seq, f.bar.read32(NV_PGSP_QUEUE_HEAD_0)), (1, 1));
+    }
+}
+
+#[test]
+fn shutdown_unload_gives_up_after_its_bound_and_keeps_the_dma() {
+    let mut f = Fixture::new();
+    let s = unsafe { &mut *f.session };
+    s.ready = true;
+    s.fsp_sent = true;
+    let start = fake_now();
+    unsafe { s.shutdown_unload(&mut f.bar) };
+    let waited = (fake_now() - start) / 10;
+    assert!((3_000_000..3_200_000).contains(&waited), "{waited}");
+    assert!(!s.ready && s.shm_dma.is_some());
+    assert_eq!(sent_unload(&mut f, 0).1, 8);
+}
+
+// RECOVERY_ACTION and GSP_LOCKDOWN_NOTICE are kept by whichever receive
+// consumed them, and a restart of GSP-RM begins with none.
+#[test]
+fn recovery_and_lockdown_events_are_kept_until_the_next_start() {
+    let mut f = Fixture::new();
+    // The payload starts with the dwords 4 and 3: type 4 (bus reset)
+    // with a true flag, and a non-zero lockdown byte.
+    f.inject_legacy_event(0, event::RECOVERY_ACTION, 0);
+    f.inject_legacy_event(1, event::GSP_LOCKDOWN_NOTICE, 0);
+    f.inject_legacy_event(2, event::TRIGGER_BUGCHECK, 0);
+    f.bar.write32(NV_PGSP_QUEUE_TAIL_0, 3);
+    for id in [
+        event::RECOVERY_ACTION,
+        event::GSP_LOCKDOWN_NOTICE,
+        event::TRIGGER_BUGCHECK,
+    ] {
+        assert!(matches!(f.receive(), Ok(Some(Msg620::Rpc(h, _))) if h.function == id));
+    }
+    let s = unsafe { &mut *f.session };
+    assert!(s.recovery.bus_reset && s.lockdown);
+    assert_eq!(s.recovery.action(), 6);
+    // Neither is a fatal state: requests are still sent.
+    assert!(!s.health.fatal());
+    s.ready = true;
+    f.bar.write32(NV_PGSP_RISCV_CPUCTL, RISCV_CPUCTL_HALTED);
+    unsafe { s.stop_live(&mut f.bar) };
+    assert_eq!(s.recovery.action(), 0);
+    assert!(!s.lockdown);
+}
+
+impl Fixture {
+    fn inject_error_log(&mut self, slot: u32, text: &[u8]) {
+        let mut payload = std::vec![0u8; 272];
+        payload[0..4].copy_from_slice(&79u32.to_le_bytes());
+        payload[16..16 + text.len()].copy_from_slice(text);
+        let rpc = RpcHeader::request(event::OS_ERROR_LOG, payload.len() as u32, 38, 0);
+        pack_message_620(
+            self.page(slot),
+            NVDM_TYPE_RM_RPC,
+            &rpc,
+            &payload,
+            false,
+            None,
+        )
+        .unwrap();
+    }
+}
+
+fn klog_count(needle: &[u8]) -> usize {
+    let mut out = std::vec![0u8; 1 << 20];
+    let n = crate::klog::read_into(&mut out);
+    out[..n]
+        .windows(needle.len())
+        .filter(|w| *w == needle)
+        .count()
+}
+
+// The Xid text of an OS_ERROR_LOG is recorded by the receive that
+// consumed it: a reply wait (where it used to be lost) or the drain.
+#[test]
+fn error_log_text_is_recorded_once_from_a_reply_wait_and_from_the_drain() {
+    let mut f = Fixture::new();
+    f.inject_error_log(0, b"xid-in-reply-wait-7741");
+    // The wait ends on the fatal event behind it, with no reply.
+    f.inject_legacy_event(1, event::PMU_HALTED, 0);
+    f.bar.write32(NV_PGSP_QUEUE_TAIL_0, 2);
+    let s = unsafe { &mut *f.session };
+    s.ready = true;
+    assert_eq!(
+        s.forward_rm_free_live(&mut f.bar, 11, 22, 33),
+        Err(NvStatus::RESET_REQUIRED)
+    );
+    assert_eq!(klog_count(b"GspErr xid-in-reply-wait-7741"), 1);
+
+    let mut f = Fixture::new();
+    f.inject_error_log(0, b"xid-in-drain-7742");
+    f.bar.write32(NV_PGSP_QUEUE_TAIL_0, 1);
+    let s = unsafe { &mut *f.session };
+    s.ready = true;
+    s.drain_events_to_klog(&mut f.bar);
+    assert_eq!(klog_count(b"GspErr xid-in-drain-7742"), 1);
+}
+
+fn klog_text() -> std::string::String {
+    let mut out = std::vec![0u8; 1 << 20];
+    let n = crate::klog::read_into(&mut out);
+    std::string::String::from_utf8_lossy(&out[..n]).into_owned()
+}
+
+/// Issue 277: the fault notice is recorded with its payload and the fault
+/// registers, the message is delivered as before, and nothing is written to
+/// a fault register.
+///
+/// The log is one ring shared by every test of this binary, so records of
+/// other tests can push these four out between the receive and the read.
+/// The round is repeated until one read holds all four.
+#[test]
+fn the_fault_notice_is_recorded_and_changes_nothing() {
+    use nv_win_core::gpu::fault_notice::{Registers, GMC_MMU_FAULT_QUEUED};
+    let r = Registers::vf_window();
+    let seeds = [
+        (r.get, 0x7711_0001u32),
+        (r.put, 0x7711_0002),
+        (r.status, 0x7711_0003),
+        (r.info, 0x7711_0004),
+        (r.addr_lo, 0x7711_0005),
+        (r.addr_hi, 0x7711_0006),
+        (r.inst_lo, 0x7711_0007),
+        (r.inst_hi, 0x7711_0008),
+    ];
+    let mut payload = [0u8; 28];
+    for (i, word) in payload.chunks_exact_mut(4).enumerate() {
+        word.copy_from_slice(&(0x6600_0000u32 + i as u32).to_le_bytes());
+    }
+    let expected = [
+        "GspMmuQ a=0x0000001c b=0x66000000 c=0x66000001 d=0x66000002",
+        "GspMmuQ2 a=0x66000003 b=0x66000004 c=0x66000005 d=0x66000006",
+        "GspMmuR a=0x77110001 b=0x77110002 c=0x77110003 d=0x77110004",
+        "GspMmuA a=0x77110005 b=0x77110006 c=0x77110007 d=0x77110008",
+    ];
+    let mut seen = false;
+    for _ in 0..200 {
+        let mut f = Fixture::with_bar(0x00c0_0000);
+        for (reg, value) in seeds {
+            f.bar.write32(reg, value);
+        }
+        let hdr = GmcApiHeader::request(GMC_MMU_FAULT_QUEUED, payload.len() as u32, 0, 0);
+        pack_gmcapi_620(f.page(0), &hdr, &payload).unwrap();
+        f.bar.write32(NV_PGSP_QUEUE_TAIL_0, 1);
+        match f.receive() {
+            Ok(Some(Msg620::GmcApi(h, plen))) => {
+                assert_eq!(h.command_id(), GMC_MMU_FAULT_QUEUED);
+                assert_eq!(plen, payload.len());
+            }
+            _ => panic!("the notice was not delivered"),
+        }
+        let log = klog_text();
+        for (reg, value) in seeds {
+            assert_eq!(f.bar.read32(reg), value);
+        }
+        if expected.iter().all(|line| log.contains(line)) {
+            seen = true;
+            break;
+        }
+        std::thread::yield_now();
+    }
+    assert!(seen, "the four fault records never appeared together");
+}
+
+/// Any other GMCAPI event leaves no fault record.
+#[test]
+fn another_gmc_event_leaves_no_fault_record() {
+    let mut f = Fixture::new();
+    let hdr = GmcApiHeader::request(0x0004_0002, 4, 0, 0);
+    pack_gmcapi_620(f.page(0), &hdr, &0x5a5a_1234u32.to_le_bytes()).unwrap();
+    f.bar.write32(NV_PGSP_QUEUE_TAIL_0, 1);
+    assert!(matches!(f.receive(), Ok(Some(Msg620::GmcApi(_, 4)))));
+    assert!(!klog_text().contains("b=0x5a5a1234"));
 }
