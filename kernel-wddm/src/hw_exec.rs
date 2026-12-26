@@ -1643,6 +1643,9 @@ impl HwExecManager {
         if self.gr_global.queried {
             return self.gr_global.ready();
         }
+        // A failed allocation can leave unpublished backing for a different size table.
+        self.gr_global.bufs.fill_with(|| None);
+        self.gr_global.vram_pa = [0; GR_GLOBAL_COUNT];
         let client = gsp.static_info.internal_client;
         let subdev = gsp.static_info.internal_subdevice;
         zero_slice(&mut self.rpc_buf[..0x680]);
@@ -1734,7 +1737,7 @@ impl HwExecManager {
         // BUNDLE_CB, PAGEPOOL, ATTRIBUTE_CB, RTV_CB, GFXP_POOL) in dedicated local
         // GDDR7 VRAM above the 30 GiB VidMm ceiling (0x7_8000_0000..0x7_8400_0000).
         let mut vram_cursor: u64 = KMD_GR_FB_BASE;
-        let vram_end: u64 = KMD_GR_FB_END;
+        let vram_end = KMD_GR_FB_END.min(gsp.static_info.fb_length);
         let specs = self.gr_global.specs;
         for (i, spec) in specs.iter().enumerate() {
             if spec.size == 0 {
