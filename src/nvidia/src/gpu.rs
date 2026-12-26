@@ -6,6 +6,7 @@ pub mod chip_arch;
 pub mod clock;
 pub mod display;
 pub mod fan_cooler;
+pub mod fault_notice;
 pub mod firmware_pack;
 pub mod fsp;
 pub mod ga10x_gsp;
