@@ -37,6 +37,7 @@ pub mod cmd {
     pub const NV0000_CTRL_CMD_GPU_DETACH_IDS: u32 = 0x0000_0216;
     pub const NV0000_CTRL_CMD_GPU_GET_INIT_STATUS: u32 = 0x0000_0203;
     pub const NV0000_CTRL_CMD_GPU_GET_PCI_INFO: u32 = 0x0000_021b;
+    pub const NV0000_CTRL_CMD_GPU_GET_SVM_SIZE: u32 = 0x0000_0240;
     pub const NV0000_CTRL_CMD_GPU_GET_DRAIN_AND_RESET: u32 = 0x0000_0279;
     pub const NV0000_CTRL_CMD_GPU_ASYNC_ATTACH_ID: u32 = 0x0000_0289;
     pub const NV0000_CTRL_CMD_GPU_WAIT_ATTACH_ID: u32 = 0x0000_0290;
@@ -49,6 +50,7 @@ pub mod cmd {
     pub const NV0080_CTRL_CMD_FIFO_GET_CAPS_V2: u32 = 0x0080_1713;
     pub const NV0080_CTRL_CMD_HOST_GET_CAPS_V2: u32 = 0x0080_1402;
     pub const NV0080_CTRL_CMD_GR_GET_CAPS_V2: u32 = 0x0080_1109;
+    pub const NV0080_CTRL_CMD_GR_GET_INFO_V2: u32 = 0x0080_1110;
     pub const NV2080_CTRL_CMD_FB_GET_GPU_CACHE_INFO: u32 = 0x2080_1315;
     pub const NV0080_CTRL_CMD_DMA_ADV_SCHED_GET_VA_CAPS: u32 = 0x0080_1806;
     pub const NV0080_CTRL_CMD_DMA_GET_CAPS: u32 = 0x0080_180d;
@@ -83,6 +85,8 @@ pub mod cmd {
 
     // NV2080_CTRL_GR_*
     pub const NV2080_CTRL_CMD_GR_GET_INFO_V2: u32 = 0x2080_1227;
+    /// `NV2080_CTRL_CMD_GR_GET_INFO_V2` (`ctrl2080gr.h`, inline `NV0080_CTRL_GR_GET_INFO_V2_PARAMS`).
+    pub const NV2080_CTRL_CMD_GR_GET_INFO_V2_INLINE: u32 = 0x2080_1228;
 
     // NV2080_CTRL_FB_*
     pub const NV2080_CTRL_CMD_FB_GET_INFO_V2: u32 = 0x2080_1303;
@@ -1022,6 +1026,32 @@ fn handle_gr_info_v2(specs: &ChipSpecs, params: &mut [u8]) -> NvStatus {
     NvStatus::OK
 }
 
+/// Stock `_kgraphicsCtrlCmdGrGetInfoV2` (`ctrl0080gr.h` / `ctrl2080gr.h`) handler for
+/// `NV0080_CTRL_CMD_GR_GET_INFO_V2` (`0x0080_1110`) and `NV2080_CTRL_CMD_GR_GET_INFO_V2`
+/// (`0x2080_1228`). Accepts both R580 (488 B, `0x3a` = 58 entries) and R620 (528 B,
+/// `0x3f` = 63 entries) `NV0080_CTRL_GR_GET_INFO_V2_PARAMS` layouts, rejecting wrong sizes
+/// with `NV_ERR_INVALID_PARAM_STRUCT` (`0x3a`) and empty/out-of-range lists with
+/// `NV_ERR_INVALID_ARGUMENT` before writing any output.
+#[inline(never)]
+fn handle_gr_info_v2_inline(specs: &ChipSpecs, params: &mut [u8]) -> NvStatus {
+    let max_entries = match params.len() {
+        488 => 0x3ausize,
+        528 => 0x3fusize,
+        _ => return NvStatus(0x3a),
+    };
+    let count = rd32(params, 0) as usize;
+    if count == 0 || count > max_entries {
+        return NvStatus::INVALID_ARGUMENT;
+    }
+    for i in 0..count {
+        if rd32(params, 4 + i * 8) >= max_entries as u32 {
+            return NvStatus::INVALID_ARGUMENT;
+        }
+    }
+    fill_gr_info_entries_specs(specs, &mut params[4..4 + count * 8]);
+    NvStatus::OK
+}
+
 /// `NV2080_CTRL_CMD_GR_GET_ZCULL_INFO` (40 B = 10 dwords), verified live on GB202.
 pub(super) const GB202_ZCULL_INFO: [u32; 10] = [
     0x550, 0x20, 0x2a80, 0x1400, 0x160, 0x180, 0x900, 0x10, 0x550, 0x40,
@@ -1335,6 +1365,23 @@ pub(super) fn dispatch_registered(
             wr32(params, 4, 0);
             NvStatus::OK
         }
+        cmd::NV0000_CTRL_CMD_GPU_GET_SVM_SIZE => {
+            // `cliresCtrlCmdGpuGetSvmSize_IMPL` (580.178.04 `client_resource.c`):
+            // exact 8-byte struct (`u32 gpuId`, `u32 svmSize`), returns `0` for an attached GPU
+            // and `INVALID_ARGUMENT` leaving the buffer untouched for any other GPU ID.
+            if params.len() != 8 {
+                return NvStatus(0x3a);
+            }
+            let requested = rd32(params, 0);
+            if !registration.attached()
+                || registration.id == u32::MAX
+                || requested != registration.id
+            {
+                return NvStatus::INVALID_ARGUMENT;
+            }
+            wr32(params, 4, 0);
+            NvStatus::OK
+        }
         // Stateless callers have no active adapter. The live RM server
         // provides its own captured instance after checking object ownership.
         cmd::NV0000_CTRL_CMD_SYSTEM_GET_CPU_INFO => {
@@ -1432,6 +1479,9 @@ pub(super) fn dispatch_registered(
         cmd::NV2080_CTRL_CMD_THERMAL_SYSTEM_EXECUTE_V2 => thermal_system_execute_v2(0, params),
         cmd::NV2080_CTRL_CMD_FIFO_GET_INFO => handle_fifo_info(params),
         cmd::NV2080_CTRL_CMD_GR_GET_INFO_V2 => handle_gr_info_v2(&specs, params),
+        cmd::NV0080_CTRL_CMD_GR_GET_INFO_V2 | cmd::NV2080_CTRL_CMD_GR_GET_INFO_V2_INLINE => {
+            handle_gr_info_v2_inline(&specs, params)
+        }
         cmd::NV2080_CTRL_CMD_FB_GET_INFO_V2 | cmd::NV2080_CTRL_CMD_BUS_GET_INFO_V2
             if super::capabilities::gb202(identity) =>
         {
@@ -2260,6 +2310,126 @@ mod tests {
             assert_eq!(thermal_system_execute_v2(42, &mut p1), NvStatus::OK);
             assert_eq!((rd32(&p1, 24), rd32(&p1, 28)), (ERROR, 1), "{op:#x}");
             assert_eq!(rd32(&p1, 16), 0);
+        }
+    }
+
+    #[test]
+    fn svm_size_returns_zero_for_attached_gpu_and_validates_id_and_size() {
+        let mut reg = super::super::identity::Registration::probe(0x0000_0001_0000_0100, 0);
+        // Unattached GPU returns INVALID_ARGUMENT and leaves params untouched.
+        let mut buf = [0xa5u8; 8];
+        wr32(&mut buf, 0, reg.id);
+        assert_eq!(
+            dispatch_registered(
+                None,
+                &reg,
+                None,
+                cmd::NV0000_CTRL_CMD_GPU_GET_SVM_SIZE,
+                &mut buf
+            ),
+            NvStatus::INVALID_ARGUMENT
+        );
+        assert_eq!(rd32(&buf, 4), 0xa5a5_a5a5);
+
+        // Attached GPU: matching ID writes svmSize = 0 and preserves gpuId; wrong IDs fail cleanly.
+        reg.attach(0);
+        for (gpu_id, want_st, want_size) in [
+            (reg.id, NvStatus::OK, 0u32),
+            (0, NvStatus::INVALID_ARGUMENT, 0xa5a5_a5a5),
+            (
+                reg.id.wrapping_add(1),
+                NvStatus::INVALID_ARGUMENT,
+                0xa5a5_a5a5,
+            ),
+            (u32::MAX, NvStatus::INVALID_ARGUMENT, 0xa5a5_a5a5),
+        ] {
+            let mut p = [0xa5u8; 8];
+            wr32(&mut p, 0, gpu_id);
+            assert_eq!(
+                dispatch_registered(
+                    None,
+                    &reg,
+                    None,
+                    cmd::NV0000_CTRL_CMD_GPU_GET_SVM_SIZE,
+                    &mut p
+                ),
+                want_st
+            );
+            assert_eq!(rd32(&p, 0), gpu_id);
+            assert_eq!(rd32(&p, 4), want_size);
+        }
+
+        // Wrong parameter struct size returns NV_ERR_INVALID_PARAM_STRUCT (0x3a) untouched.
+        for bad_len in [0usize, 4, 7, 9, 12] {
+            let mut p = [0x5au8; 12];
+            assert_eq!(
+                dispatch_registered(
+                    None,
+                    &reg,
+                    None,
+                    cmd::NV0000_CTRL_CMD_GPU_GET_SVM_SIZE,
+                    &mut p[..bad_len]
+                ),
+                NvStatus(0x3a)
+            );
+            assert!(p[..bad_len].iter().all(|&b| b == 0x5a));
+        }
+    }
+
+    #[test]
+    fn gr_get_info_v2_inline_supports_r580_and_r620_layouts() {
+        let reg = super::super::identity::Registration::probe(0x0000_0001_0000_0100, 0);
+        for cmd_id in [
+            cmd::NV0080_CTRL_CMD_GR_GET_INFO_V2,
+            cmd::NV2080_CTRL_CMD_GR_GET_INFO_V2_INLINE,
+        ] {
+            // Wrong struct size -> 0x3a (INVALID_PARAM_STRUCT).
+            for bad_len in [0usize, 12, 484, 492, 524, 532] {
+                let mut p = [0x5au8; 532];
+                assert_eq!(
+                    dispatch_registered(None, &reg, None, cmd_id, &mut p[..bad_len]),
+                    NvStatus(0x3a)
+                );
+                assert!(p[..bad_len].iter().all(|&b| b == 0x5a));
+            }
+            // Both R580 (488 B, max 0x3a) and R620 (528 B, max 0x3f) answer identically for common indices.
+            for (size, max_entries) in [(488usize, 0x3ausize), (528usize, 0x3fusize)] {
+                let mut p = [0u8; 528];
+                wr32(&mut p, 0, 3);
+                wr32(&mut p, 4, 0x07); // GPC count
+                wr32(&mut p, 12, 0x08); // SM count
+                wr32(&mut p, 20, 0x09); // TPC count
+                assert_eq!(
+                    dispatch_registered(None, &reg, None, cmd_id, &mut p[..size]),
+                    NvStatus::OK
+                );
+                assert_eq!(rd32(&p, 8), 11);
+                assert_eq!(rd32(&p, 16), 170);
+                assert_eq!(rd32(&p, 24), 85);
+
+                // Count 0 or count > max_entries -> INVALID_ARGUMENT.
+                wr32(&mut p, 0, 0);
+                assert_eq!(
+                    dispatch_registered(None, &reg, None, cmd_id, &mut p[..size]),
+                    NvStatus::INVALID_ARGUMENT
+                );
+                wr32(&mut p, 0, (max_entries + 1) as u32);
+                assert_eq!(
+                    dispatch_registered(None, &reg, None, cmd_id, &mut p[..size]),
+                    NvStatus::INVALID_ARGUMENT
+                );
+
+                // Out-of-range entry index fails BEFORE writing earlier valid entries.
+                let mut bad = [0xa5u8; 528];
+                wr32(&mut bad, 0, 2);
+                wr32(&mut bad, 4, 0x08);
+                wr32(&mut bad, 12, max_entries as u32);
+                assert_eq!(
+                    dispatch_registered(None, &reg, None, cmd_id, &mut bad[..size]),
+                    NvStatus::INVALID_ARGUMENT
+                );
+                assert_eq!(rd32(&bad, 8), 0xa5a5_a5a5);
+            }
         }
     }
 }
