@@ -4,6 +4,15 @@ Running engineering log for `nvdriver-windows` (latest status at the top). Updat
 
 ---
 
+## 2026-12-26 · Hardware queues, first piece: queue bookkeeping behind `Trial\HwQueues`, off by default (trial build 20.0.16.2630, host work only)
+
+Issue #153. Branch `perf/hwqueue-ddis` on main `bd1c2eb`. Nothing here has run on a card or in the VM.
+
+- `[V]` `nv_win_core::scheduler::hw_queue::Table`: the queues of an adapter (create, bind to a caller's channel, accept a submission whose progress value grows, report progress once, destroy with work pending, engine reset of a node, hold of a queue whose channel cannot be released after a hang and its later release, as #286 does for a software channel). 11 host tests.
+- `Trial\HwQueues` (read at device start, logged as `TrialHwQ`). Bit 0: `DxgkDdiCreateHwQueue`, `DxgkDdiDestroyHwQueue`, `DxgkDdiSubmitCommandToHwQueue` use the table and log what Dxgkrnl passes (`HwQNew`, `HwQDel`, `HwQSub`, `HwQDrop`). Bit 1: node 0 reports `ContextSchedulingSupported` (node metadata flags `+44h` bit 0, WDK), ignored while `hwq::SUBMIT_READY` is false. Absent or 0: the old queue model and the node metadata of every build so far, byte for byte (host tests).
+- BOUNDARY, not written because the stock facts are not read: the RM objects of a queue (channel, group, `2080_1211h`), how the progress fence gets its value, the node list without roles 16h and 18h (#175), the interface version (the driver registers WDDM 2.6; stock reports 3.2, #152). No queue is bound, so a submission to a tracked queue returns `STATUS_NOT_SUPPORTED` before any register is written. Dxgkrnl cannot reach the queue DDIs in any mode yet, because no node is advertised.
+- Next: the REA list in the pull request (create-queue and submit arguments on stock, the progress-fence write, node flags per node, context setup controls), then binding and submission.
+
 ## 2026-12-25 · Overclock watchdog: fixes after the first hardware run (build number stays 20.0.16.2605, host work only)
 
 Branch `feat/oc-watchdog`, merged with main `068c667`. Hardware run of head `a8313f7`: `docs/OVERCLOCK_DESIGN.md` 4.1.2.
