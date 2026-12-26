@@ -305,20 +305,24 @@ fn read_2x_pll_khz(
     if m == 0 || n == 0 || pl == 0 {
         return None;
     }
-    let sdm_din = match dom.sdm {
+    let (sdm_ctrl, sdm_raw, sdm_din) = match dom.sdm {
         PllSdmRegs::GpcNaPll { cfg2, dvfs1 } => {
-            if (rd(dvfs1)? & GPCPLL_DVFS1_EN_SDM) != 0 {
+            let ctrl = rd(dvfs1)?;
+            if (ctrl & GPCPLL_DVFS1_EN_SDM) != 0 {
                 // `_nv021016rm` `0x23bd1f`: committed signed 8-bit SDM in `0x13700c[7:0] << 8`.
-                Some(i32::from((rd(cfg2)? & 0xff) as i8) << 8)
+                let raw = rd(cfg2)?;
+                (ctrl, raw, Some(i32::from((raw & 0xff) as i8) << 8))
             } else {
-                None
+                (ctrl, 0, None)
             }
         }
         PllSdmRegs::SdmVco { cfg2, ssd0 } => {
-            if (rd(cfg2)? & PLL_CFG2_EN_SDM) != 0 {
-                Some(i32::from((rd(ssd0)? >> 16) as i16))
+            let ctrl = rd(cfg2)?;
+            if (ctrl & PLL_CFG2_EN_SDM) != 0 {
+                let raw = rd(ssd0)?;
+                (ctrl, raw, Some(i32::from((raw >> 16) as i16)))
             } else {
-                None
+                (ctrl, 0, None)
             }
         }
     };
@@ -334,7 +338,24 @@ fn read_2x_pll_khz(
     } else {
         u64::from(ref_khz).checked_mul(n as u64)? / m
     };
-    u32::try_from(vco_khz / pl).ok().filter(|&khz| khz != 0)
+    let khz = u32::try_from(vco_khz / pl).ok().filter(|&khz| khz != 0)?;
+    // Discard torn samples if PLL config, coefficients, or SDM state changed mid-read.
+    if rd(dom.pll_cfg)? != cfg || rd(dom.pll_coeff)? != coeff {
+        return None;
+    }
+    match dom.sdm {
+        PllSdmRegs::GpcNaPll { cfg2, dvfs1 } => {
+            if rd(dvfs1)? != sdm_ctrl || (sdm_din.is_some() && rd(cfg2)? != sdm_raw) {
+                return None;
+            }
+        }
+        PllSdmRegs::SdmVco { cfg2, ssd0 } => {
+            if rd(cfg2)? != sdm_ctrl || (sdm_din.is_some() && rd(ssd0)? != sdm_raw) {
+                return None;
+            }
+        }
+    }
+    Some(khz)
 }
 
 /// Reads a 2x domain (`GPC2CLK`, `XBAR2CLK`, `SYS2CLK`) and returns the 1x clock in kHz.
@@ -677,5 +698,44 @@ mod tests {
         )));
         assert!(!gm107_video_is_sys2clk([0x110, 7, 0xa2], |_| None));
         assert!(!gm107_video_is_sys2clk([0x120, 0, 0xa1], |_| Some(1 << 27)));
+    }
+
+    #[test]
+    fn rejects_torn_pll_coeff_and_sdm_snapshot_transition() {
+        let state_a = [
+            (CRYSTAL_STRAP, 0x8040_008a),
+            (SEL_VCO, GPC2CLK.sel_vco_bit),
+            (SPPLL0_CFG, 0x0103_0005),
+            (SPPLL0_COEFF, 0x0506_3c01),
+            (GPC2CLK.ref_src, 0x0000_0003),
+            (GPC2CLK.ref_ldiv, 0x8710_0606),
+            (GPC2CLK.pll_cfg, 0x0003_0025),
+            (GPC2CLK.pll_coeff, 0x0001_2408),
+            (0x13_700c, 0x0200_0808),
+            (0x13_7014, 0xe600_1e00),
+        ];
+        let state_b = [
+            (CRYSTAL_STRAP, 0x8040_008a),
+            (SEL_VCO, GPC2CLK.sel_vco_bit),
+            (SPPLL0_CFG, 0x0103_0005),
+            (SPPLL0_COEFF, 0x0506_3c01),
+            (GPC2CLK.ref_src, 0x0000_0003),
+            (GPC2CLK.ref_ldiv, 0x8710_0606),
+            (GPC2CLK.pll_cfg, 0x0003_0025),
+            (GPC2CLK.pll_coeff, 0x0001_2908),
+            (0x13_700c, 0x0200_f4f4),
+            (0x13_7014, 0xe600_1e00),
+        ];
+        // Switch from state_a to state_b right after reading GPCPLL_COEFF (before SDM reads).
+        let mut switched = false;
+        let torn = live_core_clocks_khz(|reg| {
+            let table = if switched { &state_b } else { &state_a };
+            let val = lookup(table, reg);
+            if reg == GPC2CLK.pll_coeff {
+                switched = true;
+            }
+            val
+        });
+        assert_eq!(torn.gpc_khz, None);
     }
 }
