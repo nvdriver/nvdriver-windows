@@ -8538,6 +8538,19 @@ unsafe extern "system" fn dxgk_ddi_escape(
             (0, 0, 0)
         };
         if gr_cnt > 0 && gr_cnt <= 64 && gr_uptr >= 0x10000 && gr_uptr < 0x0000_7fff_ffff_0000 {
+            let h_client = u32::from_le_bytes(buf[0x30..0x34].try_into().unwrap());
+            let h_object = u32::from_le_bytes(buf[0x34..0x38].try_into().unwrap());
+            let handle_check = {
+                let _state_guard =
+                    unsafe { (&*(&raw const (*ctx_ptr).state_lock)).lock_raise_to_dpc() };
+                let rm_server = unsafe { &*(&raw const (*ctx_ptr).rm_server) };
+                rm_server.check_control_handles(h_client, h_object)
+            };
+            if let Err(st) = handle_check {
+                buf[status_off..status_off + 4].copy_from_slice(&st.0.to_le_bytes());
+                buf[0x2c..0x30].copy_from_slice(&0u32.to_le_bytes());
+                return NtStatus::SUCCESS.raw();
+            }
             let bytes = gr_cnt * 8;
             let ep = unsafe { ExAllocatePool2(POOL_FLAG_NON_PAGED, bytes, NVWIN_POOL_TAG) };
             if !ep.is_null() {
@@ -8592,6 +8605,8 @@ unsafe extern "system" fn dxgk_ddi_escape(
             (0, [0u8; 16], 0)
         };
         if esc_cmd == 0x2080_1802 {
+            let h_client = u32::from_le_bytes(buf[0x30..0x34].try_into().unwrap());
+            let h_object = u32::from_le_bytes(buf[0x34..0x38].try_into().unwrap());
             let cnt = u32::from_le_bytes(hdr16[0..4].try_into().unwrap()) as usize;
             let uptr = u64::from_le_bytes(hdr16[8..16].try_into().unwrap());
             if cnt > 0 && cnt <= 52 && uptr >= 0x10000 && uptr < 0x0000_7fff_ffff_0000 {
@@ -8617,21 +8632,30 @@ unsafe extern "system" fn dxgk_ddi_escape(
                             GspLockGuard::acquire(unsafe { &*(&raw const (*ctx_ptr).gsp_lock) });
                         let _state_guard =
                             unsafe { (&*(&raw const (*ctx_ptr).state_lock)).lock_raise_to_dpc() };
-                        let gsp_ptr = unsafe { (&raw const (*ctx_ptr).gsp_session).read() };
-                        let mut bar0 =
-                            unsafe { MappedBar0::registers(&raw const (*ctx_ptr).bar0_map) };
-                        let st = if !gsp_ptr.is_null() {
-                            let gsp = unsafe { &mut *gsp_ptr };
-                            gsp.forward_rm_control_live(&mut bar0, 0x2080_1823, vslice)
-                                .unwrap_or_else(|status| status)
-                        } else {
-                            nv_win_abi::NvStatus::NOT_SUPPORTED
-                        };
                         let rm_server = unsafe { &*(&raw const (*ctx_ptr).rm_server) };
+                        let st = if let Err(err) =
+                            rm_server.check_control_handles(h_client, h_object)
+                        {
+                            err
+                        } else {
+                            let gsp_ptr = unsafe { (&raw const (*ctx_ptr).gsp_session).read() };
+                            let mut bar0 =
+                                unsafe { MappedBar0::registers(&raw const (*ctx_ptr).bar0_map) };
+                            if !gsp_ptr.is_null() {
+                                let gsp = unsafe { &mut *gsp_ptr };
+                                gsp.forward_rm_control_live(&mut bar0, 0x2080_1823, vslice)
+                                    .unwrap_or_else(|status| status)
+                            } else {
+                                nv_win_abi::NvStatus::NOT_SUPPORTED
+                            }
+                        };
                         (st, rm_server.gpu_id())
                     };
-                    let rm_st =
-                        nv_win_core::rmapi::controls::finish_bus_info(rm_st, gpu_id, vslice);
+                    let rm_st = if rm_st == nv_win_abi::NvStatus::OK {
+                        nv_win_core::rmapi::controls::finish_bus_info(rm_st, gpu_id, vslice)
+                    } else {
+                        rm_st
+                    };
                     if rm_st == nv_win_abi::NvStatus::OK {
                         unsafe {
                             core::ptr::copy_nonoverlapping(
@@ -8650,6 +8674,8 @@ unsafe extern "system" fn dxgk_ddi_escape(
         } else if esc_cmd == 0x2080_1002
             && !unsafe { (&raw const (*ctx_ptr).gsp_session).read() }.is_null()
         {
+            let h_client = u32::from_le_bytes(buf[0x30..0x34].try_into().unwrap());
+            let h_object = u32::from_le_bytes(buf[0x34..0x38].try_into().unwrap());
             let cnt = u32::from_le_bytes(hdr16[4..8].try_into().unwrap()) as usize;
             let uptr = u64::from_le_bytes(hdr16[8..16].try_into().unwrap());
             if cnt > 0 && cnt <= 32 && uptr >= 0x10000 && uptr < 0x0000_7fff_ffff_0000 {
@@ -8666,15 +8692,22 @@ unsafe extern "system" fn dxgk_ddi_escape(
                     let rm_st = {
                         let _gsp_guard =
                             GspLockGuard::acquire(unsafe { &*(&raw const (*ctx_ptr).gsp_lock) });
-                        let gsp_ptr = unsafe { (&raw const (*ctx_ptr).gsp_session).read() };
-                        let mut bar0 =
-                            unsafe { MappedBar0::registers(&raw const (*ctx_ptr).bar0_map) };
-                        if !gsp_ptr.is_null() {
-                            let gsp = unsafe { &mut *gsp_ptr };
-                            gsp.forward_rm_control_live(&mut bar0, 0x2080_1037, vslice)
-                                .unwrap_or_else(|status| status)
+                        let _state_guard =
+                            unsafe { (&*(&raw const (*ctx_ptr).state_lock)).lock_raise_to_dpc() };
+                        let rm_server = unsafe { &*(&raw const (*ctx_ptr).rm_server) };
+                        if let Err(err) = rm_server.check_control_handles(h_client, h_object) {
+                            err
                         } else {
-                            nv_win_abi::NvStatus::NOT_SUPPORTED
+                            let gsp_ptr = unsafe { (&raw const (*ctx_ptr).gsp_session).read() };
+                            let mut bar0 =
+                                unsafe { MappedBar0::registers(&raw const (*ctx_ptr).bar0_map) };
+                            if !gsp_ptr.is_null() {
+                                let gsp = unsafe { &mut *gsp_ptr };
+                                gsp.forward_rm_control_live(&mut bar0, 0x2080_1037, vslice)
+                                    .unwrap_or_else(|status| status)
+                            } else {
+                                nv_win_abi::NvStatus::NOT_SUPPORTED
+                            }
                         }
                     };
                     if rm_st == nv_win_abi::NvStatus::OK {

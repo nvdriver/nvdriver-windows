@@ -823,7 +823,9 @@ unsafe fn handle_admin_rm_control_nvos54(
         let gsp_ptr = unsafe { (&raw const (*ctx_ptr).gsp_session).read() };
         let mut bar0 = unsafe { crate::pci::MappedBar0::registers(&raw const (*ctx_ptr).bar0_map) };
         let rm_server = unsafe { &mut *(&raw mut (*ctx_ptr).rm_server) };
-        if !bus_v2_raw.is_null() && !gsp_ptr.is_null() {
+        if let Err(st) = rm_server.check_control_handles(req.h_client, req.h_object) {
+            st
+        } else if !bus_v2_raw.is_null() && !gsp_ptr.is_null() {
             let vslice =
                 unsafe { core::slice::from_raw_parts_mut(bus_v2_raw.cast::<u8>(), bus_v2_len) };
             let gsp = unsafe { &mut *gsp_ptr };

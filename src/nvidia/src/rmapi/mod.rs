@@ -869,6 +869,33 @@ impl RmServer {
         NvStatus::OK
     }
 
+    /// Matches stock `resCanCopy` overrides (`rs_server.c:1756`, issue #278):
+    /// `NV01_DEVICE_0` (`0x0080`), `NV20_SUBDEVICE_0` (`0x2080`), and other
+    /// non-copyable resources inherit `resCanCopy_IMPL -> NV_FALSE` and fail
+    /// `NV_ESC_RM_DUP_OBJECT` with `NV_ERR_INVALID_ARGUMENT` (`0x1f`).
+    fn can_copy_class(class: u32) -> bool {
+        matches!(
+            class,
+            rm_class::FERMI_VASPACE_A
+                | 0x003e..=0x0040
+                | 0x0070..=0x0071
+                | 0x0076
+                | 0x0081..=0x0083
+                | 0x00b1
+                | 0x00c1..=0x00c3
+                | 0x00de
+                | 0x00f8
+                | 0x00f9
+                | 0x00fd
+                | 0x50a0
+                | 0xc361
+                | 0xc461
+                | 0xc561
+                | 0xc661
+                | 0xc761
+        )
+    }
+
     fn dup_object(&mut self, dup: &mut RmDupObject) -> NvStatus {
         if !self.has_client(dup.h_client) || !self.has_client(dup.h_client_src) {
             return NvStatus::INVALID_CLIENT;
@@ -880,6 +907,9 @@ impl RmServer {
             return NvStatus::OBJECT_NOT_FOUND;
         }
         let class = self.objects[src].class_id;
+        if !Self::can_copy_class(class) {
+            return NvStatus::INVALID_ARGUMENT;
+        }
         if class == rm_class::FERMI_VASPACE_A {
             if let Err(e) = self.device_index(dup.h_client, dup.h_parent) {
                 return e;
@@ -922,12 +952,28 @@ impl RmServer {
                 .any(|o| o.in_use && o.h_client == h_client && o.h_object == h_object)
     }
 
-    fn handle_control(&self, ctrl: &RmControl) -> NvStatus {
-        if !self.has_client(ctrl.h_client) {
-            return NvStatus::INVALID_CLIENT;
+    /// Validates that a control request's `(h_client, h_object)` pair belongs to
+    /// the calling client (#278). `h_client == 0` is the KMT miniport-private path;
+    /// any non-zero `h_client` must be live (`INVALID_CLIENT` `0x22`) and must own
+    /// `h_object` (`OBJECT_NOT_FOUND` `0x57`).
+    pub fn check_control_handles(&self, h_client: u32, h_object: u32) -> Result<(), NvStatus> {
+        if h_client != 0 {
+            if !self.has_client(h_client) {
+                return Err(NvStatus::INVALID_CLIENT);
+            }
+            if !self.has_object(h_client, h_object) {
+                return Err(NvStatus::OBJECT_NOT_FOUND);
+            }
         }
-        if !self.has_object(ctrl.h_client, ctrl.h_object) {
-            return NvStatus::OBJECT_NOT_FOUND;
+        Ok(())
+    }
+
+    fn handle_control(&self, ctrl: &RmControl) -> NvStatus {
+        if let Err(st) = self.check_control_handles(ctrl.h_client, ctrl.h_object) {
+            return st;
+        }
+        if ctrl.h_client == 0 {
+            return NvStatus::INVALID_CLIENT;
         }
         NvStatus::NOT_SUPPORTED
     }
@@ -1194,11 +1240,8 @@ impl RmServer {
         cmd: u32,
         params: &mut [u8],
     ) -> NvStatus {
-        if h_client != 0 && !self.has_client(h_client) {
-            return NvStatus::INVALID_CLIENT;
-        }
-        if h_client != 0 && !self.has_object(h_client, h_object) {
-            return NvStatus::OBJECT_NOT_FOUND;
+        if let Err(st) = self.check_control_handles(h_client, h_object) {
+            return st;
         }
         // Host answers of stock 621.47 (see `stock_local`). Only the time queries read the clock.
         if identity.is_none_or(|id| id.gsp_abi == crate::gpu::gsp_rpc::GspAbiVersion::R620) {
@@ -4012,9 +4055,17 @@ pub fn dispatch_nvl_escape_with_gsp(
                         RmControlInlineHeader::decode(&payload[..RmControlInlineHeader::SIZE])
                     {
                         // Only forward flat controls when local unlock controls returned NOT_SUPPORTED
-                        // or when the control is flat and not pointer-bearing.
+                        // or when the control is flat and not pointer-bearing; never forward after
+                        // local client/object ownership validation already rejected the handles (#278).
                         let local_answered = ch.status == NvStatus::OK.0;
-                        if !local_answered && gsp_pointer_controls::forwards_flat(abi, ch.cmd) {
+                        let handle_rejected = matches!(
+                            NvStatus(ch.status),
+                            NvStatus::INVALID_CLIENT | NvStatus::OBJECT_NOT_FOUND
+                        );
+                        if !local_answered
+                            && !handle_rejected
+                            && gsp_pointer_controls::forwards_flat(abi, ch.cmd)
+                        {
                             let need = RmControlInlineHeader::SIZE + ch.params_size as usize;
                             if need <= payload.len() {
                                 let st = fwd.forward_rpc(
@@ -7668,6 +7719,111 @@ pub(crate) mod tests {
             u32::from_le_bytes(attached[0x34..0x38].try_into().unwrap()),
             0
         );
+    }
+
+    #[test]
+    fn cross_client_control_and_device_dup_match_stock() {
+        #[derive(Default)]
+        struct CountForwarder(u32);
+        impl GspRpcForwarder for CountForwarder {
+            fn forward_rpc(
+                &mut self,
+                _func: u32,
+                _payload: &mut [u8],
+            ) -> Result<NvStatus, NvStatus> {
+                self.0 += 1;
+                Ok(NvStatus::OK)
+            }
+        }
+
+        let mut srv = RmServer::new();
+        let client_a = srv
+            .alloc_object(0, 0, 0, rm_class::NV01_ROOT_CLIENT)
+            .unwrap();
+        let dev_a = srv
+            .alloc_object(client_a, client_a, 0x0080_0001, rm_class::NV01_DEVICE_0)
+            .unwrap();
+        let sub_a = srv
+            .alloc_object(client_a, dev_a, 0x2080_0001, rm_class::NV20_SUBDEVICE_0)
+            .unwrap();
+        let client_b = srv
+            .alloc_object(0, 0, 0, rm_class::NV01_ROOT_CLIENT)
+            .unwrap();
+        let dev_b = srv
+            .alloc_object(client_b, client_b, 0x0080_0002, rm_class::NV01_DEVICE_0)
+            .unwrap();
+
+        // Cross-client control returns OBJECT_NOT_FOUND (0x57) locally and never forwards to GSP.
+        let mut p = [0u8; 16];
+        assert_eq!(
+            srv.dispatch_control_params(None, client_b, dev_a, 0x0080_0201, &mut p),
+            NvStatus::OBJECT_NOT_FOUND
+        );
+        assert_eq!(
+            srv.dispatch_control_params(None, client_b, sub_a, 0x2080_0104, &mut p),
+            NvStatus::OBJECT_NOT_FOUND
+        );
+        let total = NVL_ESC_HEADER_BYTES + RmControlInlineHeader::SIZE + 16;
+        let mut esc = vec![0u8; total];
+        make_nvl_hdr(esc_id::RM_CONTROL_INLINE, total as u32)
+            .encode(&mut esc[..NVL_ESC_HEADER_BYTES])
+            .unwrap();
+        RmControlInlineHeader {
+            h_client: client_b,
+            h_object: sub_a,
+            cmd: 0x2080_0104,
+            params_size: 16,
+            status: 0,
+        }
+        .encode(&mut esc[NVL_ESC_HEADER_BYTES..NVL_ESC_HEADER_BYTES + RmControlInlineHeader::SIZE])
+        .unwrap();
+        let mut fwd = CountForwarder::default();
+        dispatch_nvl_escape_with_gsp(&mut srv, None, Some(&mut fwd), &mut esc).unwrap();
+        let out = RmControlInlineHeader::decode(
+            &esc[NVL_ESC_HEADER_BYTES..NVL_ESC_HEADER_BYTES + RmControlInlineHeader::SIZE],
+        )
+        .unwrap();
+        assert_eq!(out.status, NvStatus::OBJECT_NOT_FOUND.0);
+        assert_eq!(fwd.0, 0, "rejected handle must not be forwarded to GSP");
+
+        // Dup of Device (0x0080) or Subdevice (0x2080) fails with INVALID_ARGUMENT (0x1f),
+        // matching stock serverCopyResource !resCanCopy (issue #278).
+        let mut dup_dev = RmDupObject {
+            h_client: client_b,
+            h_parent: client_b,
+            h_object: 0x0080_0099,
+            h_client_src: client_a,
+            h_object_src: dev_a,
+            flags: 0,
+            status: 0,
+        };
+        assert_eq!(srv.dup_object(&mut dup_dev), NvStatus::INVALID_ARGUMENT);
+        assert!(!srv.has_object(client_b, 0x0080_0099));
+
+        let mut dup_sub = RmDupObject {
+            h_client: client_b,
+            h_parent: dev_b,
+            h_object: 0x2080_0099,
+            h_client_src: client_a,
+            h_object_src: sub_a,
+            flags: 0,
+            status: 0,
+        };
+        assert_eq!(srv.dup_object(&mut dup_sub), NvStatus::INVALID_ARGUMENT);
+        assert!(!srv.has_object(client_b, 0x2080_0099));
+
+        // Same-client dup of Device is also refused with INVALID_ARGUMENT (0x1f).
+        let mut dup_same = RmDupObject {
+            h_client: client_a,
+            h_parent: client_a,
+            h_object: 0x0080_0098,
+            h_client_src: client_a,
+            h_object_src: dev_a,
+            flags: 0,
+            status: 0,
+        };
+        assert_eq!(srv.dup_object(&mut dup_same), NvStatus::INVALID_ARGUMENT);
+        assert!(!srv.has_object(client_a, 0x0080_0098));
     }
 }
 

@@ -3181,6 +3181,12 @@ impl GspRuntimeSession {
                     if let Ok(mut ch) =
                         RmControlInlineHeader::decode(&payload[..RmControlInlineHeader::SIZE])
                     {
+                        if let Err(st) = rm_server.check_control_handles(ch.h_client, ch.h_object) {
+                            ch.status = st.0;
+                            let _ = ch.encode(&mut payload[..RmControlInlineHeader::SIZE]);
+                            buf[0x2c..0x30].copy_from_slice(&NVL_ESC_STATUS_SUCCESS.to_le_bytes());
+                            return Ok(total_size);
+                        }
                         let abi = identity.map_or(GspAbiVersion::R620, |id| id.gsp_abi);
                         let is_cpu_local = matches!(
                             ch.cmd,

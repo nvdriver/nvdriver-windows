@@ -5281,3 +5281,147 @@ fn sm_issue_throttle_ctrl_queries_internal_static_list() {
         [2, 5, 0x55, 6, 0x66, 0]
     );
 }
+
+/// Issue #278: `GspRuntimeSession::dispatch_escape` must validate `(h_client, h_object)`
+/// ownership against `RmServer` before forwarding any control over the GSP ring.
+/// A second client naming the first client's device or subdevice receives `OBJECT_NOT_FOUND`
+/// (`0x57`) with zero RPCs, and an unknown client receives `INVALID_CLIENT` (`0x22`).
+#[test]
+fn dispatch_escape_enforces_client_handle_scoping_before_gsp() {
+    use nv_win_abi::wddm::{
+        esc_id, NvlEscapeHeader, RmAlloc21, RmControlInlineHeader, NVL_ESC_CLIENT_SIGNATURE,
+        NVL_ESC_HEADER_BYTES, NVL_ESC_SIGNATURE, NVL_ESC_STATUS_SUCCESS, NVL_ESC_VERSION_1_2,
+    };
+    use nv_win_abi::Wire;
+    use nv_win_core::rmapi::{rm_class, RmServer};
+
+    let mut f = Fixture::new();
+    let s = unsafe { &mut *f.session };
+    s.ready = true;
+    s.static_info.internal_client = 0xc1d0_0001;
+    s.internal_subdevice = 0x2080_0001;
+    let mut rm = std::boxed::Box::new(RmServer::new());
+
+    let alloc = |rm: &mut RmServer, h_root: u32, h_parent: u32, h_new: u32, class: u32| -> u32 {
+        let total = NVL_ESC_HEADER_BYTES + RmAlloc21::SIZE;
+        let mut buf = std::vec![0u8; total];
+        NvlEscapeHeader {
+            signature: NVL_ESC_SIGNATURE,
+            version: NVL_ESC_VERSION_1_2,
+            size: total as u32,
+            client_signature: NVL_ESC_CLIENT_SIGNATURE,
+            escape_id: esc_id::RM_ALLOC_NVOS21,
+            reserved0: [0; 3],
+            context_id: 0,
+            reserved1: [0; 3],
+        }
+        .encode(&mut buf[..NVL_ESC_HEADER_BYTES])
+        .unwrap();
+        RmAlloc21 {
+            h_root,
+            h_parent,
+            h_new,
+            class,
+            params: 0,
+            status: 0,
+            _pad: 0,
+        }
+        .encode(&mut buf[NVL_ESC_HEADER_BYTES..])
+        .unwrap();
+        rm.dispatch_nvl_escape(None, &mut buf).unwrap();
+        let out = RmAlloc21::decode(&buf[NVL_ESC_HEADER_BYTES..]).unwrap();
+        assert_eq!(out.status, NvStatus::OK.0);
+        out.h_new
+    };
+
+    let client_a = alloc(&mut rm, 0, 0, 0, rm_class::NV01_ROOT_CLIENT);
+    let dev_a = alloc(
+        &mut rm,
+        client_a,
+        client_a,
+        0x0080_0001,
+        rm_class::NV01_DEVICE_0,
+    );
+    let sub_a = alloc(
+        &mut rm,
+        client_a,
+        dev_a,
+        0x2080_0001,
+        rm_class::NV20_SUBDEVICE_0,
+    );
+    let client_b = alloc(&mut rm, 0, 0, 0, rm_class::NV01_ROOT_CLIENT);
+
+    let send_ctrl = |s: &mut GspRuntimeSession,
+                     bar: &mut crate::pci::MappedBar0,
+                     rm: &mut RmServer,
+                     h_client: u32,
+                     h_object: u32,
+                     cmd: u32|
+     -> u32 {
+        let total = NVL_ESC_HEADER_BYTES + RmControlInlineHeader::SIZE + 16;
+        let mut buf = std::vec![0u8; total];
+        NvlEscapeHeader {
+            signature: NVL_ESC_SIGNATURE,
+            version: NVL_ESC_VERSION_1_2,
+            size: total as u32,
+            client_signature: NVL_ESC_CLIENT_SIGNATURE,
+            escape_id: esc_id::RM_CONTROL_INLINE,
+            reserved0: [0; 3],
+            context_id: 0,
+            reserved1: [0; 3],
+        }
+        .encode(&mut buf[..NVL_ESC_HEADER_BYTES])
+        .unwrap();
+        RmControlInlineHeader {
+            h_client,
+            h_object,
+            cmd,
+            params_size: 16,
+            status: 0,
+        }
+        .encode(&mut buf[NVL_ESC_HEADER_BYTES..NVL_ESC_HEADER_BYTES + RmControlInlineHeader::SIZE])
+        .unwrap();
+        let written = unsafe { s.dispatch_escape(bar, rm, None, &mut buf) }.unwrap();
+        assert_eq!(written, total);
+        assert_eq!(
+            u32::from_le_bytes(buf[0x2c..0x30].try_into().unwrap()),
+            NVL_ESC_STATUS_SUCCESS
+        );
+        RmControlInlineHeader::decode(
+            &buf[NVL_ESC_HEADER_BYTES..NVL_ESC_HEADER_BYTES + RmControlInlineHeader::SIZE],
+        )
+        .unwrap()
+        .status
+    };
+
+    // Flat GSP-forwarded control (0x2080_0104) and host-walked gpu_info (0x2080_0102):
+    // client_b naming client_a's device or subdevice must be rejected with 0x57 and 0 RPCs.
+    assert_eq!(
+        send_ctrl(s, &mut f.bar, &mut rm, client_b, sub_a, 0x2080_0104),
+        NvStatus::OBJECT_NOT_FOUND.0
+    );
+    assert_eq!(
+        send_ctrl(s, &mut f.bar, &mut rm, client_b, dev_a, 0x0080_0201),
+        NvStatus::OBJECT_NOT_FOUND.0
+    );
+    assert_eq!(
+        send_ctrl(
+            s,
+            &mut f.bar,
+            &mut rm,
+            client_b,
+            sub_a,
+            nv_win_core::rmapi::gpu_info::CMD
+        ),
+        NvStatus::OBJECT_NOT_FOUND.0
+    );
+    // Unknown client handle must be rejected with 0x22 and 0 RPCs.
+    assert_eq!(
+        send_ctrl(s, &mut f.bar, &mut rm, 0xdead_beef, sub_a, 0x2080_0104),
+        NvStatus::INVALID_CLIENT.0
+    );
+    assert_eq!(
+        s.rpc_seq, 0,
+        "rejected client/object handles must never reach GSP-RM"
+    );
+}
