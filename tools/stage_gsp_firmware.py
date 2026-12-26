@@ -2,8 +2,9 @@
 """Stages local NVIDIA DriverStore GSP/FMC/Bootloader firmware for live GB202 bring-up.
 
 Reads the locally installed stock NVIDIA DriverStore package on the host machine
-(`C:\\Windows\\System32\\DriverStore\\FileRepository\\nv_dispi.inf_amd64_*\\`) and writes
-three runtime firmware artifacts into `C:\\Windows\\System32\\drivers\\`:
+(`C:\\Windows\\System32\\DriverStore\\FileRepository\\nv*.inf_amd64_*\\`, the newest one that
+holds `gsp_ga10x.bin` and `nvlddmkm.sys`, so OEM and DCH packages are found too) and writes
+four runtime firmware artifacts into `C:\\Windows\\System32\\drivers\\`:
 
   1. `gsp_ga10x.bin`        - Direct copy of the DriverStore GSP-RM ELF64 image.
   2. `fmc_gb202.bin`        - Clean ELF32 container (`image`, `hash`, `publickey`, `signature`)
@@ -12,6 +13,10 @@ three runtime firmware artifacts into `C:\\Windows\\System32\\drivers\\`:
   3. `bootloader_gb202.bin` - `nvfw_bin_hdr` + `RM_RISCV_UCODE_DESC` + RISC-V bootloader image
                               extracted from the local `nvlddmkm.sys` GB202 PROD bootloader
                               `BINDATA_ARCHIVE`.
+  4. `ucodes_ga10x.bin`     - Direct copy of the DriverStore "NVUCODES" microcode archive (header
+                              checked). GSP-RM 620 gets it through `GSP_ARGUMENTS_CACHED`
+                              (`load_driver_store_ucodes_ga10x`); without it GSP_INIT never
+                              completes and the driver logs `GspUcNo` followed by `GspInitTo`.
 
 NEVER commits or writes proprietary firmware into the repository tree.
 """
@@ -22,7 +27,7 @@ import argparse
 import glob
 import hashlib
 import os
-import shutil
+import re
 import struct
 import sys
 import zlib
@@ -139,10 +144,15 @@ def find_gb202_hal_archives(pe: PeImage) -> Tuple[Dict[int, bytes], Dict[int, by
                         bl_candidates.append((stub_va, arch_va, arch))
         pos += 1
 
-    def referenced_in_gb202_dispatch(stub_va: int, target_slot: int) -> bool:
-        """Checks whether `stub_va` is loaded by `lea reg, [rip+disp]` near a GB202 `cmp reg, 4`
-        and stored into `KernelGsp` HAL slot `target_slot` (directly or via short `jmp rel8`)."""
-        slot_bytes = struct.pack("<I", target_slot)
+    # R620/R621 (621.01) vs R617 (617.14) KernelGsp HAL vtable slot offsets for (FMC, Bootloader).
+    slot_pairs = ((0x7D0, 0x790), (0x7B0, 0x778))
+    # MSVC GB202..GB207 HAL range check (`cmp eax, 4` preceded by `dec eax` or `lea eax, [rcx + disp8]`).
+    cmp4_re = re.compile(rb"(?:\xff\xc8|\x8d\x41.)\x83\xf8\x04", re.DOTALL)
+
+    def referenced_in_gb202_dispatch(stub_va: int, target_slots: Tuple[int, ...]) -> bool:
+        """Checks whether `stub_va` is loaded by `lea reg, [rip+disp]` near a GB202 `cmp eax, 4`
+        and stored into `KernelGsp` HAL slot `target_slot` (directly or via short `jmp`/`jbe`)."""
+        slot_bytes_list = [struct.pack("<I", slot) for slot in target_slots]
         p = 0
         while True:
             p = text.find(b"\x48\x8d", p)
@@ -153,25 +163,28 @@ def find_gb202_hal_archives(pe: PeImage) -> Tuple[Dict[int, bytes], Dict[int, by
                 disp = struct.unpack_from("<i", text, p + 3)[0]
                 ins_va = pe.image_base + t_rva + p
                 if ins_va + 7 + disp == stub_va:
-                    window = text[max(0, p - 12) : p]
-                    # GB202..GB207 HAL switch: `ff c8 83 f8 04` (`dec eax; cmp eax, 4`)
-                    has_cmp4 = b"\xff\xc8\x83\xf8\x04" in window
-                    if has_cmp4:
+                    # If `jbe rel8` (`76 xx`) sits immediately before `lea`, this `lea` is
+                    # the `> 4` fallthrough path that `jbe` (`<= 4`, GB202..GB207) skips.
+                    if p >= 2 and text[p - 2] == 0x76:
+                        p += 1
+                        continue
+                    window = text[max(0, p - 24) : p]
+                    if cmp4_re.search(window) is not None:
                         after = text[p + 7 : p + 32]
-                        if slot_bytes in after:
+                        if any(sb in after for sb in slot_bytes_list):
                             return True
-                        # Follow single short `jmp rel8` (`eb xx`) to the shared slot store.
-                        if len(after) >= 2 and after[0] == 0xEB:
+                        # Follow single short `jmp rel8` (`eb xx`) or `jbe rel8` (`76 xx`).
+                        if len(after) >= 2 and after[0] in (0xEB, 0x76):
                             rel8 = struct.unpack_from("<b", after, 1)[0]
                             jmp_dst = p + 7 + 2 + rel8
                             if 0 <= jmp_dst < len(text) - 24:
-                                if slot_bytes in text[jmp_dst : jmp_dst + 24]:
+                                if any(sb in text[jmp_dst : jmp_dst + 24] for sb in slot_bytes_list):
                                     return True
             p += 1
         return False
 
-    gb202_fmc = [c for c in fmc_candidates if referenced_in_gb202_dispatch(c[0], 0x7D0)]
-    gb202_bl = [c for c in bl_candidates if referenced_in_gb202_dispatch(c[0], 0x790)]
+    gb202_fmc = [c for c in fmc_candidates if referenced_in_gb202_dispatch(c[0], tuple(s[0] for s in slot_pairs))]
+    gb202_bl = [c for c in bl_candidates if referenced_in_gb202_dispatch(c[0], tuple(s[1] for s in slot_pairs))]
 
     if len(gb202_fmc) != 1:
         raise RuntimeError(
@@ -263,20 +276,92 @@ def build_nvfw_bootloader(desc: bytes, image: bytes) -> bytes:
     return hdr + desc + pad + image
 
 
-def locate_driver_store(override: Optional[str]) -> Path:
+def locate_driver_store(
+    override: Optional[str],
+    repo_root: str = r"C:\Windows\System32\DriverStore\FileRepository",
+) -> Path:
     if override:
         p = Path(override)
         if not p.is_dir():
             raise FileNotFoundError(f"DriverStore path not found: {p}")
         return p
     dirs = sorted(
-        d
-        for d in glob.glob(r"C:\Windows\System32\DriverStore\FileRepository\nv_dispi.inf_amd64_*")
-        if os.path.isdir(d)
+        (
+            Path(d)
+            for d in glob.glob(os.path.join(repo_root, "nv*.inf_amd64_*"))
+            if os.path.isdir(d)
+            and os.path.isfile(os.path.join(d, "gsp_ga10x.bin"))
+            and os.path.isfile(os.path.join(d, "nvlddmkm.sys"))
+        ),
+        key=lambda p: ((p / "nvlddmkm.sys").stat().st_mtime, p.name),
     )
     if not dirs:
-        raise FileNotFoundError("No NVIDIA nv_dispi.inf_amd64_* package found in Windows DriverStore")
-    return Path(dirs[-1])
+        raise FileNotFoundError(
+            "No NVIDIA DriverStore package containing gsp_ga10x.bin and nvlddmkm.sys found"
+        )
+    return dirs[-1]
+
+
+NVUCODES_MAGIC = b"NVUCODES"
+
+
+def check_nvucodes(data: bytes) -> Tuple[int, int]:
+    """Validates an NVUCODES archive header and returns `(entry_count, build_hash)`.
+
+    Header: `+0x00 "NVUCODES"`, `+0x08 u32 version (1)`, `+0x0c u32 entry count`,
+    `+0x10 u64 build hash`, then 24-byte entries. GSP-RM rejects an archive whose build hash
+    does not match its own, which is why the archive is always taken from the same package as
+    `gsp_ga10x.bin`.
+    """
+    if len(data) < 0x18 or data[:8] != NVUCODES_MAGIC:
+        raise ValueError("not an NVUCODES archive")
+    version, count = struct.unpack_from("<II", data, 8)
+    (build_hash,) = struct.unpack_from("<Q", data, 0x10)
+    if version != 1 or count == 0 or 0x18 + count * 24 > len(data):
+        raise ValueError(f"unexpected NVUCODES header (version {version}, {count} entries)")
+    return count, build_hash
+
+
+def replace_as_set(temps: list[tuple[Path, Path]]) -> None:
+    """Move every `.staging` file onto its destination, or leave the old set in place.
+
+    `os.replace` swaps one file at a time. If a later swap fails (for example because Windows
+    holds the destination open without delete sharing), the files swapped so far would mix
+    builds. Each existing destination is therefore first moved aside as `.bak`; on any failure
+    the backups are restored, new files without a predecessor are removed, and the error is
+    raised again. The backups are deleted only after the whole set is in place.
+    """
+    moved: list[tuple[Path, Path | None]] = []
+    try:
+        for tmp, dst in temps:
+            bak = None
+            if dst.exists():
+                bak = dst.with_name(dst.name + ".bak")
+                os.replace(dst, bak)
+            moved.append((dst, bak))
+            os.replace(tmp, dst)
+    except OSError:
+        problems = []
+        for dst, bak in reversed(moved):
+            try:
+                if bak is not None:
+                    os.replace(bak, dst)
+                else:
+                    dst.unlink(missing_ok=True)
+            except OSError as undo:
+                problems.append(f"{dst}: {undo}")
+        for tmp, _ in temps:
+            tmp.unlink(missing_ok=True)
+        if problems:
+            print(
+                "ERROR: could not restore the previous files; check these by hand: "
+                + "; ".join(problems),
+                file=sys.stderr,
+            )
+        raise
+    for _, bak in moved:
+        if bak is not None:
+            bak.unlink(missing_ok=True)
 
 
 def main() -> int:
@@ -286,6 +371,11 @@ def main() -> int:
         "--out-dir",
         default=r"C:\Windows\System32\drivers",
         help="Runtime destination directory (default: C:\\Windows\\System32\\drivers)",
+    )
+    ap.add_argument(
+        "--without-ucodes",
+        action="store_true",
+        help="Stage only the other three files when the package has no ucodes_ga10x.bin",
     )
     args = ap.parse_args()
 
@@ -317,12 +407,53 @@ def main() -> int:
     gsp_dst = out_dir / "gsp_ga10x.bin"
     fmc_dst = out_dir / "fmc_gb202.bin"
     bl_dst = out_dir / "bootloader_gb202.bin"
+    uc_src = store_dir / "ucodes_ga10x.bin"
+    uc_dst = out_dir / "ucodes_ga10x.bin"
 
-    shutil.copy2(gsp_src, gsp_dst)
-    fmc_dst.write_bytes(fmc_elf)
-    bl_dst.write_bytes(bl_nvfw)
+    # Read and check everything before any destination file is touched: GSP-RM rejects a
+    # ucodes archive from another build, so a half-finished staging must never leave a new
+    # gsp_ga10x.bin beside an old ucodes_ga10x.bin.
+    files = {
+        gsp_dst: gsp_src.read_bytes(),
+        fmc_dst: fmc_elf,
+        bl_dst: bl_nvfw,
+    }
+    if uc_src.is_file():
+        uc_raw = uc_src.read_bytes()
+        count, build_hash = check_nvucodes(uc_raw)
+        print(f"NVUCODES archive: {count} entries, build hash 0x{build_hash:016x}")
+        files[uc_dst] = uc_raw
+    elif not args.without_ucodes:
+        raise FileNotFoundError(
+            f"{uc_src} not found. GSP-RM 620 needs it (without it GSP_INIT never completes,"
+            " driver klog: GspUcNo, then GspInitTo). Nothing was staged; use --without-ucodes"
+            " to stage the other three files anyway."
+        )
+    else:
+        print(f"WARNING: {uc_src} not found; staging without it.", file=sys.stderr)
+        if uc_dst.exists():
+            print(
+                f"WARNING: {uc_dst} is left from an earlier staging and may not match the new"
+                " gsp_ga10x.bin.",
+                file=sys.stderr,
+            )
 
-    for p in (gsp_dst, fmc_dst, bl_dst):
+    # Write every file next to its destination first, then move them into place.
+    temps = []
+    try:
+        for dst, raw in files.items():
+            tmp = dst.with_name(dst.name + ".staging")
+            # Listed before writing, so a partly written file is removed too.
+            temps.append((tmp, dst))
+            tmp.write_bytes(raw)
+    except OSError:
+        for tmp, _ in temps:
+            tmp.unlink(missing_ok=True)
+        raise
+    replace_as_set(temps)
+    staged = list(files)
+
+    for p in staged:
         raw = p.read_bytes()
         print(f"Staged {p} ({len(raw)} bytes, SHA-256: {hashlib.sha256(raw).hexdigest()})")
     return 0

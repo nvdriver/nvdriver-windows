@@ -238,4 +238,29 @@ mod tests {
         let gr100 = GspElfImage::parse(&bytes, ArchFamily::Rubin, false).unwrap();
         assert_eq!(gr100.signature.len(), 0x1000);
     }
+
+    #[test]
+    #[ignore = "requires NVDRIVER_GSP_GA10X_PATH pointing to compatible local firmware"]
+    fn parses_explicit_local_driverstore_gsp_ga10x_when_present() {
+        let raw_path = std::env::var_os("NVDRIVER_GSP_GA10X_PATH")
+            .expect("Set NVDRIVER_GSP_GA10X_PATH to a compatible gsp_ga10x.bin");
+
+        let path = std::path::PathBuf::from(raw_path);
+        assert!(
+            path.is_file(),
+            "GSP firmware file does not exist: {}",
+            path.display()
+        );
+
+        let bytes = std::fs::read(&path).expect("Failed to read the specified GSP firmware file");
+
+        for arch in [ArchFamily::Ada, ArchFamily::Blackwell2, ArchFamily::Rubin] {
+            let parsed = GspElfImage::parse(&bytes, arch, false)
+                .expect("GSP firmware does not contain the expected architecture sections");
+
+            assert!(!parsed.fw_version.is_empty());
+            assert_eq!(parsed.signature.len(), 0x1000);
+            assert!(parsed.fw_image.len() > 0x0100_0000);
+        }
+    }
 }

@@ -65,6 +65,9 @@ impl VideoEngine {
             (0x140..=0x14f, Self::Nvdec0) => 0xc3b0,
             (0x140..=0x14f, _) => 0xc3b7,
             (0x160..=0x16f, Self::Nvdec0) => 0xc4b0,
+            // TU117 (arch 0x16, impl 7): 580.178.04 gpuGetEngClassDescriptorList_TU117 lists
+            // NVENC 0xb4b7 (MsencContext), while TU102/TU104/TU106/TU116 list 0xc4b7 (#256).
+            (0x167, _) => 0xb4b7,
             (0x160..=0x16f, _) => 0xc4b7,
             (_, Self::Nvdec0) => 0xc6b0,
             (_, _) => 0xc7b7,
@@ -105,7 +108,7 @@ pub fn start_ls_falcon(
     io.write32(base + FALCON_CPUCTL, FALCON_CPUCTL_STARTCPU);
     for _ in 0..256 {
         let cpuctl = io.read32(base + FALCON_CPUCTL);
-        if (cpuctl & FALCON_CPUCTL_HALTED) != 0 {
+        if cpuctl != u32::MAX && (cpuctl & FALCON_CPUCTL_HALTED) != 0 {
             return Ok(io.read32(base + FALCON_MAILBOX0) == 0);
         }
         if io.read32(base + FALCON_IDLESTATE) == 0 {
@@ -157,5 +160,50 @@ mod tests {
         assert_eq!(tracker.active_sessions, 32);
         assert_eq!(VideoEngine::Nvenc0.class_id_for_arch(0x1b0), 0xc7b7);
         assert_eq!(VideoEngine::Nvdec0.class_id_for_arch(0x1b0), 0xc6b0);
+    }
+
+    #[test]
+    fn tu117_uses_0xb4b7_nvenc_class_while_other_turing_chips_use_0xc4b7() {
+        for arch in [0x162u32, 0x164, 0x166, 0x168] {
+            assert_eq!(VideoEngine::Nvdec0.class_id_for_arch(arch), 0xc4b0);
+            assert_eq!(VideoEngine::Nvenc0.class_id_for_arch(arch), 0xc4b7);
+            assert_eq!(VideoEngine::Sec2.class_id_for_arch(arch), 0xb6b9);
+        }
+        assert_eq!(VideoEngine::Nvdec0.class_id_for_arch(0x167), 0xc4b0);
+        assert_eq!(VideoEngine::Nvenc0.class_id_for_arch(0x167), 0xb4b7);
+        assert_eq!(VideoEngine::Nvenc1.class_id_for_arch(0x167), 0xb4b7);
+        assert_eq!(VideoEngine::Sec2.class_id_for_arch(0x167), 0xb6b9);
+    }
+
+    #[test]
+    fn start_ls_falcon_ignores_all_ones_cpuctl_until_real_halt() {
+        struct CellMmio(core::cell::Cell<u32>);
+        impl MmioAccess for CellMmio {
+            fn read32(&self, offset: u32) -> u32 {
+                let base = VideoEngine::Nvdec0.base_for_arch(0x167);
+                if offset == base + FALCON_DMACTL {
+                    0
+                } else if offset == base + FALCON_CPUCTL {
+                    let n = self.0.get();
+                    self.0.set(n + 1);
+                    if n == 0 {
+                        u32::MAX
+                    } else {
+                        FALCON_CPUCTL_HALTED
+                    }
+                } else if offset == base + FALCON_IDLESTATE {
+                    1
+                } else {
+                    0
+                }
+            }
+            fn write32(&mut self, _offset: u32, _value: u32) {}
+        }
+        let mut io = CellMmio(core::cell::Cell::new(0));
+        assert_eq!(
+            start_ls_falcon(&mut io, VideoEngine::Nvdec0, 0x167, 0),
+            Ok(true)
+        );
+        assert_eq!(io.0.get(), 2, "must not treat 0xffffffff CPUCTL as halted");
     }
 }

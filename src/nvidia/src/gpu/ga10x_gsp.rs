@@ -306,36 +306,103 @@ pub fn write_log_ptes(buf: &mut [u8], dma: u64, len: u64) -> Result<(), LayoutEr
     Ok(())
 }
 
-/// Shared-memory layout of GSP-RM command and message queues (`PTE array + cmdq + msgq`),
-/// matching `nvdriver/src/nvidia/src/gpu/ga10x_gsp.rs::Queues`.
+/// Inputs to 621.01 1406482A0. Encrypted layout selection only describes
+/// the wire format. It cannot enable protected traffic by itself.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct R620QueueConfig {
+    pub enlarged: bool,
+    pub status_kib: Option<u32>,
+    pub encrypted: bool,
+}
+
+impl R620QueueConfig {
+    /// Preserve the 32-bit shift, clamp, then rounding, including a possible
+    /// wrap to zero. The RX connector rejects a queue smaller than one element.
+    pub const fn status_bytes(self) -> u32 {
+        match self.status_kib {
+            None => 0x8_0000,
+            Some(kib) => {
+                let bytes = kib << 10;
+                let bounded = if bytes < 0x1_0000 { 0x1_0000 } else { bytes };
+                bounded.wrapping_add(0xfff) & !0xfff
+            }
+        }
+    }
+}
+
+/// Shared-memory layout of the GSP page table, command and status queues.
+/// TX and RX have independent byte capacities and independent cursor moduli.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Queues {
     pub ptes: u64,
     pub ptes_bytes: u64,
     pub cmdq: u64,
     pub msgq: u64,
-    pub queue_bytes: u64,
-    /// Number of 4 KiB ring entries per queue after the 4 KiB header page.
-    pub count: u32,
+    pub cmdq_bytes: u64,
+    pub msgq_bytes: u64,
+    pub command_count: u32,
+    pub message_count: u32,
+    pub message_offset: u32,
+    pub encrypted: bool,
 }
 
 impl Queues {
+    /// Symmetric geometry for the legacy protocol.
     pub const fn new(queue_bytes: u64) -> Self {
-        let pages = 2 * queue_bytes / GSP_PAGE;
+        Self::layout(queue_bytes, queue_bytes, false)
+    }
+
+    pub const fn r620(config: R620QueueConfig) -> Self {
+        Self::layout(
+            if config.enlarged { 0x18_0000 } else { 0x4_0000 },
+            config.status_bytes() as u64,
+            config.encrypted,
+        )
+    }
+
+    const fn layout(cmdq_bytes: u64, msgq_bytes: u64, encrypted: bool) -> Self {
+        let pages = (cmdq_bytes + msgq_bytes) / GSP_PAGE;
+        // 14064841B counts entries using data pages. Table storage is then
+        // rounded separately. At 512 data pages there are 513 entries but
+        // 514 allocated pages. Do not invent an extra firmware-visible PTE.
         let ptes = pages + (pages * 8).div_ceil(GSP_PAGE);
         let ptes_bytes = align_up(ptes * 8, GSP_PAGE);
         Self {
             ptes,
             ptes_bytes,
             cmdq: ptes_bytes,
-            msgq: ptes_bytes + queue_bytes,
-            queue_bytes,
-            count: ((queue_bytes - GSP_PAGE) / GSP_PAGE) as u32,
+            msgq: ptes_bytes + cmdq_bytes,
+            cmdq_bytes,
+            msgq_bytes,
+            command_count: (cmdq_bytes.saturating_sub(GSP_PAGE) / GSP_PAGE) as u32,
+            message_count: (msgq_bytes.saturating_sub(GSP_PAGE) / GSP_PAGE) as u32,
+            message_offset: GSP_PAGE as u32,
+            encrypted,
         }
     }
 
     pub const fn total_bytes(&self) -> u64 {
-        self.ptes_bytes + 2 * self.queue_bytes
+        self.msgq + self.msgq_bytes
+    }
+
+    pub const fn frame_header_bytes(&self) -> u32 {
+        if self.encrypted {
+            0x28
+        } else {
+            0x18
+        }
+    }
+
+    /// R620 fields at W+30..4F and W+0, serialized at RMARGS+30.
+    pub const fn r620_parameters(&self) -> [u32; 6] {
+        [
+            self.frame_header_bytes(),
+            GSP_PAGE as u32,
+            0x1_0000,
+            4,
+            12,
+            self.ptes as u32,
+        ]
     }
 
     /// CPU command-queue write pointer offset inside `shm`.
@@ -363,7 +430,7 @@ impl Queues {
     }
 
     pub const fn msgq_entry(&self, index: u32) -> u64 {
-        self.msgq + GSP_PAGE + (index as u64) * GSP_PAGE
+        self.msgq + self.message_offset as u64 + (index as u64) * GSP_PAGE
     }
 
     /// Writes the `shm` PTE array and `cmdq` `msgqTxHeader` into the head of `shm` (R580 V0 layout).
@@ -378,9 +445,9 @@ impl Queues {
         }
         let tx = self.cmdq as usize;
         shm[tx..tx + 4].copy_from_slice(&0u32.to_le_bytes()); // version
-        shm[tx + 4..tx + 8].copy_from_slice(&(self.queue_bytes as u32).to_le_bytes()); // size
+        shm[tx + 4..tx + 8].copy_from_slice(&(self.cmdq_bytes as u32).to_le_bytes()); // size
         shm[tx + 8..tx + 12].copy_from_slice(&(GSP_PAGE as u32).to_le_bytes()); // msgSize
-        shm[tx + 12..tx + 16].copy_from_slice(&self.count.to_le_bytes()); // msgCount
+        shm[tx + 12..tx + 16].copy_from_slice(&self.command_count.to_le_bytes()); // msgCount
         shm[tx + 16..tx + 20].copy_from_slice(&0u32.to_le_bytes()); // writePtr
         shm[tx + 20..tx + 24].copy_from_slice(&1u32.to_le_bytes()); // flags
         shm[tx + 24..tx + 28].copy_from_slice(&(MSGQ_TX_HEADER_BYTES as u32).to_le_bytes()); // rxHdrOff
@@ -404,9 +471,9 @@ impl Queues {
         let tx = self.cmdq as usize;
         shm[tx..tx + 32].fill(0);
         shm[tx..tx + 4].copy_from_slice(&2u32.to_le_bytes()); // version = 2
-        shm[tx + 4..tx + 8].copy_from_slice(&(self.queue_bytes as u32).to_le_bytes()); // size
+        shm[tx + 4..tx + 8].copy_from_slice(&(self.cmdq_bytes as u32).to_le_bytes()); // size
         shm[tx + 8..tx + 12].copy_from_slice(&(GSP_PAGE as u32).to_le_bytes()); // msgSize
-        shm[tx + 12..tx + 16].copy_from_slice(&self.count.to_le_bytes()); // msgCount
+        shm[tx + 12..tx + 16].copy_from_slice(&self.command_count.to_le_bytes()); // msgCount
         shm[tx + 16..tx + 20].copy_from_slice(&(GSP_PAGE as u32).to_le_bytes()); // entryOff
         Ok(())
     }
@@ -424,38 +491,14 @@ impl Queues {
         Ok(())
     }
 
-    /// Writes the R620 (`621.01` `0x1401b8a20`) `GSP_ARGUMENTS_CACHED` (`"GSP "` + `0x00c8`)
-    /// into a 4 KiB page.
+    /// Ordinary fresh R620 arguments without optional backing.
     pub fn write_rm_args_r620(&self, page: &mut [u8], shm_dma: u64) -> Result<(), LayoutError> {
-        if page.len() < 0xc8 {
-            return Err(LayoutError::Truncated);
-        }
-        page[..0xc8].fill(0);
-        // +0x00: "GSP " (`0x20505347`), +0x04: u16 size (`0x00c8`)
-        page[0x00..0x04].copy_from_slice(&0x2050_5347u32.to_le_bytes());
-        page[0x04..0x06].copy_from_slice(&0x00c8u16.to_le_bytes());
-        // +0x08: boot flags (`0x2` = normal boot with DMEM stack, verified at `0x1401b8af0`)
-        page[0x08..0x10].copy_from_slice(&2u64.to_le_bytes());
-        // +0x10: queue flags (`0` = non-encrypted)
-        // +0x18: sharedMemPhysAddr, +0x20: cmdQueueOffset, +0x28: statQueueOffset
-        page[0x18..0x20].copy_from_slice(&shm_dma.to_le_bytes());
-        page[0x20..0x28].copy_from_slice(&self.cmdq.to_le_bytes());
-        page[0x28..0x30].copy_from_slice(&self.msgq.to_le_bytes());
-        // +0x30..+0x48: hdrSize (0x18), msgElementSize (0x1000), maxMsgSize (0x10000),
-        // numRetries (4), pageShift (12), pageTableEntryCount (`self.ptes`)
-        page[0x30..0x34].copy_from_slice(&0x18u32.to_le_bytes());
-        page[0x34..0x38].copy_from_slice(&(GSP_PAGE as u32).to_le_bytes());
-        page[0x38..0x3c].copy_from_slice(&0x1_0000u32.to_le_bytes());
-        page[0x3c..0x40].copy_from_slice(&4u32.to_le_bytes());
-        page[0x40..0x44].copy_from_slice(&12u32.to_le_bytes());
-        page[0x44..0x48].copy_from_slice(&(self.ptes as u32).to_le_bytes());
-        Ok(())
+        self.write_rm_args_r620_ext(page, shm_dma, 0, 0, 0, 0)
     }
 
-    /// Writes the R620 (`621.01`) `GSP_ARGUMENTS_CACHED` (`0xc8` B) including the mandatory
-    /// `init.elf` 4 KiB shared page at `+0x88/+0x90` (`0x1401b7247`, verified required at
-    /// `init.elf` `0x010027a6`) and optional `ucodes_ga10x.bin` Radix3 archive at `+0x98/+0xa0`
-    /// (`0x1401b1335`).
+    /// Convenience API for callers with physical addresses and no reset
+    /// state. Zero addresses here mean absent buffers. Native callers can
+    /// pass descriptor presence independently via `RmBoot::write`.
     pub fn write_rm_args_r620_ext(
         &self,
         page: &mut [u8],
@@ -465,16 +508,21 @@ impl Queues {
         ucodes_radix3_pa: u64,
         ucodes_size: u64,
     ) -> Result<(), LayoutError> {
-        self.write_rm_args_r620(page, shm_dma)?;
-        if shared_page_pa != 0 && shared_page_size != 0 {
-            page[0x88..0x90].copy_from_slice(&shared_page_pa.to_le_bytes());
-            page[0x90..0x98].copy_from_slice(&shared_page_size.to_le_bytes());
-        }
-        if ucodes_radix3_pa != 0 && ucodes_size != 0 {
-            page[0x98..0xa0].copy_from_slice(&ucodes_radix3_pa.to_le_bytes());
-            page[0xa0..0xa8].copy_from_slice(&ucodes_size.to_le_bytes());
-        }
-        Ok(())
+        use crate::gpu::gsp_boot::arguments::{Region, RmBoot, RmBuffers, RmQueues};
+        let supplied =
+            |source, bytes| (source != 0 && bytes != 0).then_some(Region { source, bytes });
+        let buffers = RmBuffers {
+            shared_page: supplied(shared_page_pa, shared_page_size),
+            ucodes: supplied(ucodes_radix3_pa, ucodes_size),
+            ..Default::default()
+        };
+        RmBoot::default().write(
+            page,
+            &RmQueues::new(self, shm_dma),
+            &buffers,
+            || None,
+            core::convert::identity,
+        )
     }
 }
 

@@ -48,6 +48,40 @@ fn generate_import_lib(def_path: &Path, out_lib: &Path) {
     );
 }
 
+fn find_windows_kit_rc() -> Option<PathBuf> {
+    let kits_bin = Path::new(r"C:\Program Files (x86)\Windows Kits\10\bin");
+    let entries = std::fs::read_dir(kits_bin).ok()?;
+    let mut versions: Vec<PathBuf> = entries
+        .filter_map(|e| e.ok().map(|d| d.path()))
+        .filter(|p| p.join("x64").join("rc.exe").is_file())
+        .collect();
+    versions.sort();
+    versions.pop().map(|v| v.join("x64").join("rc.exe"))
+}
+
+fn compile_version_resource(out_dir: &Path) -> Option<PathBuf> {
+    let rc_exe = find_windows_kit_rc()?;
+    let rc_path = out_dir.join("nvdriver_wddm_ver.rc");
+    let res_path = out_dir.join("nvdriver_wddm_ver.res");
+    // Embed VS_VERSION_INFO so dxgkrnl KMTQAITYPE_KMD_DRIVER_VERSION (0x31)
+    // reports 20.0.16.2147 -> NVML formats KMD Version as 621.47.
+    let [a, b, c, d] = nv_win_abi::KMD_FILE_VERSION;
+    let rc_src = format!("1 VERSIONINFO\r\nFILEVERSION {a},{b},{c},{d}\r\nPRODUCTVERSION {a},{b},{c},{d}\r\nFILEFLAGSMASK 0x3fL\r\nFILEFLAGS 0x0L\r\nFILEOS 0x40004L\r\nFILETYPE 0x3L\r\nFILESUBTYPE 0x7L\r\nBEGIN\r\n    BLOCK \"StringFileInfo\"\r\n    BEGIN\r\n        BLOCK \"040904b0\"\r\n        BEGIN\r\n            VALUE \"CompanyName\", \"nvdriver\"\r\n            VALUE \"FileDescription\", \"nvdriver-windows WDDM Kernel Mode Driver\"\r\n            VALUE \"FileVersion\", \"{a}.{b}.{c}.{d}\"\r\n            VALUE \"InternalName\", \"nvdriver_wddm.sys\"\r\n            VALUE \"OriginalFilename\", \"nvdriver_wddm.sys\"\r\n            VALUE \"ProductName\", \"nvdriver-windows\"\r\n            VALUE \"ProductVersion\", \"{a}.{b}.{c}.{d}\"\r\n        END\r\n    END\r\n    BLOCK \"VarFileInfo\"\r\n    BEGIN\r\n        VALUE \"Translation\", 0x0409, 1200\r\n    END\r\nEND\r\n");
+    std::fs::write(&rc_path, rc_src).ok()?;
+    let st = Command::new(rc_exe)
+        .arg("/nologo")
+        .arg("/fo")
+        .arg(&res_path)
+        .arg(&rc_path)
+        .status()
+        .ok()?;
+    if st.success() && res_path.is_file() {
+        Some(res_path)
+    } else {
+        None
+    }
+}
+
 fn main() {
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
     let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
@@ -55,7 +89,18 @@ fn main() {
     println!("cargo:rerun-if-changed=defs/ntoskrnl.def");
     println!("cargo:rerun-if-changed=defs/hal.def");
     println!("cargo:rerun-if-env-changed=WDK_KM_LIB_DIR");
-
+    let mut watched_kit_paths = Vec::new();
+    for target in [
+        Path::new(r"C:\Program Files (x86)\Windows Kits\10\Lib"),
+        Path::new(r"C:\Program Files (x86)\Windows Kits\10\bin"),
+    ] {
+        if let Some(existing) = target.ancestors().find(|p| p.exists()) {
+            if !watched_kit_paths.contains(&existing) {
+                println!("cargo:rerun-if-changed={}", existing.display());
+                watched_kit_paths.push(existing);
+            }
+        }
+    }
     if let Some(wdk_dir) = find_wdk_km_x64_dir() {
         println!("cargo:rustc-link-search=native={}", wdk_dir.display());
     } else {
@@ -66,6 +111,10 @@ fn main() {
         );
         generate_import_lib(&defs_dir.join("hal.def"), &out_dir.join("hal.lib"));
         println!("cargo:rustc-link-search=native={}", out_dir.display());
+    }
+
+    if let Some(res_path) = compile_version_resource(&out_dir) {
+        println!("cargo:rustc-cdylib-link-arg={}", res_path.display());
     }
 
     // Native Windows x64 kernel-mode driver PE32+ link flags (matching nvlddmkm.sys hardening).

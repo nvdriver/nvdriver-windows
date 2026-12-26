@@ -2,7 +2,46 @@
 //! core `NV0000`/`NV0080`/`NV2080` RM controls, and `KMTQAITYPE_UMDRIVERPRIVATE` serializer.
 //! Mirrors `nvdriver/src/nvidia/src/rmapi/` with zero unsafe code.
 
+mod allocation;
+#[cfg(test)]
+mod allocation_tests;
+mod capabilities;
+pub mod caps_v1;
+pub mod channel;
+mod classes;
+mod dma;
+pub mod framebuffer;
+pub mod groups;
+pub mod guard;
+mod identity;
+pub mod memory;
+pub use identity::ControlStorage;
+mod packet;
+pub mod pid_info;
+pub mod process;
+pub mod recovery;
+pub mod runlist;
+pub mod rusd;
+pub use packet::{check_admin_escape, check_kmt_escape, EscapeHandles};
+mod va;
+#[cfg(test)]
+mod va_tests;
+pub mod virtualization;
+#[cfg(test)]
+mod virtualization_tests;
+/// DXGKDDI_WDDMVERSION for our registered, unlinked adapter.
+/// This is distinct from the DDI registration interface number.
+pub const WDDM_VERSION: u32 = 0x2600;
+
 pub mod controls;
+pub mod cpu;
+pub mod engines;
+pub mod escape_table;
+pub mod gpu_info;
+pub mod kernel_graphics;
+pub mod set_gate;
+pub mod stock_local;
+pub use controls::fill_gr_info_entries;
 
 use crate::gpu::gsp_pointer_controls;
 use crate::gpu::gsp_rpc::{func as gsp_func, GspAbiVersion, MSG_PAGE_BYTES, RPC_HEADER_BYTES};
@@ -14,13 +53,11 @@ use nv_win_abi::wddm::{
     esc_id, CommonProcessAdapterInfo, EscapeCategory, EscapeHeader, KmdAdapterInfo, KmdCudaP2pCaps,
     KmdCudaSyncObj, KmdNvmlTelemetry, KmdNvmlUtilization, KmdVramMemoryInfo, NativeEscapeOp,
     NvAdminEnumAdapters, NvAdminIoctlHeader, NvlEscapeHeader, QueryGpuMmuCaps, RmAlloc21,
-    RmAllocContextDma2, RmAllocInlineHeader, RmAllocMemory64, RmBindContextDma, RmConfigGet,
-    RmControlInlineHeader, RmDupObject, RmI2cAccess, RmMapMemory, RmMapMemoryDma, RmShare,
-    RmUnmapMemoryDma, RmVidHeapControl, NVL_ESC_CLIENT_SIGNATURE, NVL_ESC_HEADER_BYTES,
-    NVL_ESC_KMD_SIGNATURE, NVL_ESC_SIGNATURE, NVL_ESC_STATUS_SUCCESS, NVWIN_ESCAPE_MAGIC,
-    UMDRIVERPRIVATE_COMPACT_SIZE, UMDRIVERPRIVATE_OFF_ADAPTER_ID, UMDRIVERPRIVATE_OFF_ARCH_ID,
-    UMDRIVERPRIVATE_OFF_BOARD_ID_A, UMDRIVERPRIVATE_OFF_BOARD_ID_B,
-    UMDRIVERPRIVATE_OFF_DRV_VER_621, UMDRIVERPRIVATE_OFF_GPU_COUNT,
+    RmAllocInlineHeader, RmControlInlineHeader, RmDupObject, RmI2cAccess, RmShare,
+    RmVidHeapControl, NVL_ESC_HEADER_BYTES, NVL_ESC_KMD_SIGNATURE, NVL_ESC_SIGNATURE,
+    NVL_ESC_STATUS_SUCCESS, NVWIN_ESCAPE_MAGIC, UMDRIVERPRIVATE_COMPACT_SIZE,
+    UMDRIVERPRIVATE_OFF_ADAPTER_ID, UMDRIVERPRIVATE_OFF_ARCH_ID, UMDRIVERPRIVATE_OFF_BOARD_ID_A,
+    UMDRIVERPRIVATE_OFF_BOARD_ID_B, UMDRIVERPRIVATE_OFF_DRV_VER_621, UMDRIVERPRIVATE_OFF_GPU_COUNT,
     UMDRIVERPRIVATE_OFF_GPU_COUNT_621, UMDRIVERPRIVATE_OFF_GPU_IDS, UMDRIVERPRIVATE_OFF_PCI_DEV_ID,
     UMDRIVERPRIVATE_OFF_PCI_REV_ID, UMDRIVERPRIVATE_OFF_PCI_SUBSYS_ID,
     UMDRIVERPRIVATE_OFF_PCI_VEN_DEV_ID, UMDRIVERPRIVATE_OFF_STATUS, UMDRIVERPRIVATE_SIZE_582,
@@ -35,131 +72,596 @@ pub mod rm_class {
     pub const NV01_ROOT_CLIENT: u32 = 0x0000_0041;
     pub const NV01_DEVICE_0: u32 = 0x0000_0080;
     pub const NV20_SUBDEVICE_0: u32 = 0x0000_2080;
+    pub const FERMI_VASPACE_A: u32 = 0x0000_90f1;
 }
 
-const MAX_CLIENTS: usize = 32;
-const MAX_OBJECTS: usize = 128;
-const MAX_DMA_MAPPINGS: usize = 64;
-
-/// Default simulated GPU VA bump allocator base for `RM_MAP_MEMORY_DMA` (64 MiB aligned).
+const MAX_CLIENTS: usize = 128;
+const MAX_OBJECTS: usize = 1024;
+/// Cursor for the separate legacy KMD query paths. Never a mapping authority.
 const GPU_VA_BASE: u64 = 0x0000_0001_0000_0000;
 /// Default reported VRAM size when identity is GB202 (RTX 5090 = 32 GiB).
 const DEFAULT_VRAM_BYTES: u64 = 32u64 << 30;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct DmaMappingEntry {
-    in_use: bool,
-    h_client: u32,
-    h_memory: u32,
-    dma_offset: u64,
-    length: u64,
+struct RmClient {
+    handle: u32,
+    counter: u32,
+    /// Process that created the client, 0 when no process did.
+    owner: u64,
+    /// Root class the client was allocated with (`NV01_ROOT`, `NV01_ROOT_NON_PRIV`,
+    /// or `NV01_ROOT_CLIENT`).
+    class_id: u32,
 }
 
-impl DmaMappingEntry {
-    const fn empty() -> Self {
-        Self {
-            in_use: false,
-            h_client: 0,
-            h_memory: 0,
-            dma_offset: 0,
-            length: 0,
-        }
-    }
+impl RmClient {
+    const EMPTY: Self = Self {
+        handle: 0,
+        counter: 0,
+        owner: 0,
+        class_id: 0,
+    };
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct RmObjectEntry {
     in_use: bool,
+    depth: u8,
+    subdevice_index: u32,
+    channel_cursor: channel::Cursor,
+    engine: Option<channel::Route>,
+    channel_child: Option<channel::Object>,
     h_client: u32,
     h_parent: u32,
     h_object: u32,
     class_id: u32,
+    device: va::Device,
+    va: Option<va::Reference>,
+    memory: Option<memory::objects::Reference>,
+    memory_duped: bool,
 }
 
 impl RmObjectEntry {
     const fn empty() -> Self {
         Self {
+            depth: 0,
+            subdevice_index: 0,
+            channel_cursor: channel::Cursor::NEW,
+            engine: None,
+            channel_child: None,
             in_use: false,
             h_client: 0,
             h_parent: 0,
             h_object: 0,
             class_id: 0,
+            device: va::Device::EMPTY,
+            va: None,
+            memory: None,
+            memory_duped: false,
         }
+    }
+}
+
+/// Snapshot of Windows `RTL_OSVERSIONINFOEXW` (`0x11c` bytes) captured via
+/// `RtlGetVersion` at `PASSIVE_LEVEL` and copied into `KMTQAITYPE_UMDRIVERPRIVATE`
+/// `+0x1767..+0x1883` (`621.47 0x1419633ce`, issue `#149`).
+///
+/// `nvoglv64.dll` (`0x180a887a0`) and `nvwgf2umx.dll` (`0x1802498dd`) read
+/// `dwMajorVersion` and `dwBuildNumber` directly from this block to select
+/// shared-texture runtime metadata layouts; zeros break OpenGL/Vulkan windows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OsVersionInfo {
+    pub size: u32,
+    pub major: u32,
+    pub minor: u32,
+    pub build: u32,
+    pub platform: u32,
+    pub service_pack_major: u16,
+    pub service_pack_minor: u16,
+    pub suite_mask: u16,
+    pub product_type: u8,
+    pub reserved: u8,
+}
+
+impl OsVersionInfo {
+    /// Unpopulated sentinel (`size == 0`) used by stateless offline wire models.
+    pub const EMPTY: Self = Self {
+        size: 0,
+        major: 0,
+        minor: 0,
+        build: 0,
+        platform: 0,
+        service_pack_major: 0,
+        service_pack_minor: 0,
+        suite_mask: 0,
+        product_type: 0,
+        reserved: 0,
+    };
+
+    pub const STRUCT_SIZE: u32 = 0x11c;
+    pub const PRIVATE_OFFSET: usize = 0x1767;
+    pub const PRIVATE_END: usize = Self::PRIVATE_OFFSET + Self::STRUCT_SIZE as usize; // 0x1883
+
+    #[inline(never)]
+    pub fn write_private(&self, out: &mut [u8]) {
+        if out.len() != UMDRIVERPRIVATE_SIZE_621 || self.size != Self::STRUCT_SIZE {
+            return;
+        }
+        let dst = &mut out[Self::PRIVATE_OFFSET..Self::PRIVATE_END];
+        dst.fill(0);
+        dst[0x00..0x04].copy_from_slice(&self.size.to_le_bytes());
+        dst[0x04..0x08].copy_from_slice(&self.major.to_le_bytes());
+        dst[0x08..0x0c].copy_from_slice(&self.minor.to_le_bytes());
+        dst[0x0c..0x10].copy_from_slice(&self.build.to_le_bytes());
+        dst[0x10..0x14].copy_from_slice(&self.platform.to_le_bytes());
+        // 0x14..0x114: szCSDVersion ([u16; 128], zeroed for Windows 10/11)
+        dst[0x114..0x116].copy_from_slice(&self.service_pack_major.to_le_bytes());
+        dst[0x116..0x118].copy_from_slice(&self.service_pack_minor.to_le_bytes());
+        dst[0x118..0x11a].copy_from_slice(&self.suite_mask.to_le_bytes());
+        dst[0x11a] = self.product_type;
+        dst[0x11b] = self.reserved;
     }
 }
 
 /// Stateful `#![no_std]` RM client/object/DMA handle server for Windows escape dispatch.
 pub struct RmServer {
+    pub recovery: recovery::RecoveryCounters,
+    pub engines: engines::EngineInventory,
+    pub system_memory_bytes: u64,
+    pub host_bridge: crate::gpu::pci_inventory::Bridge,
+    cpu: cpu::CpuInfo,
+    os_version: OsVersionInfo,
     next_client_handle: u32,
+    /// Process whose request is being dispatched. Only set inside `with_caller`.
+    caller: u64,
+    /// Whether the calling thread has administrator privileges. Only set inside `with_caller_priv`.
+    caller_admin: bool,
     next_gpu_va: u64,
     vram_total: u64,
+    /// The firmware reported `vram_total` (`set_vram_total`); until then it is
+    /// the GB202 default.
+    vram_reported: bool,
+    /// `NV2080_CTRL_CMD_GR_GET_ZCULL_INFO` as this adapter's firmware answered
+    /// it at start. Not queried on GB202, whose slot is the stock capture.
+    zcull_info: Option<[u32; 10]>,
     vram_used: u64,
-    gpu_id: u32,
-    clients: [u32; MAX_CLIENTS],
+    /// Bytes of WDDM allocations now in video memory, `+0x4928` in 621.47.
+    resident_bytes: u64,
+    registration: identity::Registration,
+    control_storage: Option<ControlStorage>,
+    /// System time in nanoseconds since 1970, from the kernel owner.
+    time_source: Option<fn() -> u64>,
+    /// Reading of the time source when it was set: the load time of this RM.
+    load_unix_ns: Option<u64>,
+    /// Elapsed time in nanoseconds from a clock that setting the system time does not
+    /// move, and its reading when it was set.
+    elapsed_source: Option<(fn() -> u64, u64)>,
+    pid_vram_ctx: usize,
+    pid_vram_source: Option<pid_info::PidVramSource>,
+    /// Current `NV2080_CTRL_GPU_RECOVERY_ACTION_*` derived from GSP-RM `RECOVERY_ACTION` events.
+    recovery_action: u32,
+    clocks: Option<ClockTelemetry>,
+    wide_memory: Option<WideMemoryFields>,
+    base_private: Option<BasePrivateFields>,
+    process_policy: Option<ProcessPolicy>,
+    clients: [RmClient; MAX_CLIENTS],
     objects: [RmObjectEntry; MAX_OBJECTS],
-    dma_mappings: [DmaMappingEntry; MAX_DMA_MAPPINGS],
+    heap_owners: [Option<memory::objects::Owner>; MAX_OBJECTS],
+    spaces: va::Spaces,
+}
+
+/// 1400f5d35..1400f5d86 and 140123200/260. Only a zero PCI *key*
+/// takes the page number of the first translated range. A domain
+/// whose low 16 bits vanish can yield the valid public ID zero.
+pub fn registered_gpu_id(key: u64, first_address: u64) -> u32 {
+    if key == 0 {
+        (first_address >> 12) as u32
+    } else {
+        (((key >> 32) as u32) << 16) | (key as u32 & 0xffff)
+    }
 }
 
 impl RmServer {
     pub const fn new() -> Self {
         Self {
+            recovery: recovery::RecoveryCounters::new(),
+            engines: engines::EngineInventory::EMPTY,
+            system_memory_bytes: 0,
+            host_bridge: crate::gpu::pci_inventory::Bridge::EMPTY,
+            cpu: cpu::CpuInfo::EMPTY,
+            os_version: OsVersionInfo::EMPTY,
             next_client_handle: 0xC1D0_0001,
+            caller: 0,
+            caller_admin: false,
             next_gpu_va: GPU_VA_BASE,
             vram_total: DEFAULT_VRAM_BYTES,
+            vram_reported: false,
+            zcull_info: None,
             vram_used: 0,
-            gpu_id: 0x0100,
-            clients: [0; MAX_CLIENTS],
+            resident_bytes: 0,
+            registration: identity::Registration::active(0x0100),
+            control_storage: Some(Self::standalone_storage),
+            time_source: None,
+            load_unix_ns: None,
+            elapsed_source: None,
+            pid_vram_ctx: 0,
+            pid_vram_source: None,
+            recovery_action: 0,
+            clocks: None,
+            wide_memory: None,
+            base_private: None,
+            process_policy: None,
+            clients: [RmClient::EMPTY; MAX_CLIENTS],
             objects: [RmObjectEntry::empty(); MAX_OBJECTS],
-            dma_mappings: [DmaMappingEntry::empty(); MAX_DMA_MAPPINGS],
+            heap_owners: [const { None }; MAX_OBJECTS],
+            spaces: va::Spaces::new(),
         }
+    }
+
+    /// Updates the current `NV2080_CTRL_GPU_RECOVERY_ACTION_*` value mirrored from
+    /// firmware `RECOVERY_ACTION` events for host-side `0x2080_01b2` queries (#208).
+    pub fn set_recovery_action(&mut self, action: u32) {
+        self.recovery_action = action;
     }
 
     /// Initializes a zero-filled `RmServer` in-place with zero stack allocation.
     pub fn init_zeroed(&mut self) {
+        self.recovery.clear();
+        self.engines = engines::EngineInventory::EMPTY;
+        self.system_memory_bytes = 0;
+        self.host_bridge = crate::gpu::pci_inventory::Bridge::EMPTY;
+        self.cpu = cpu::CpuInfo::EMPTY;
+        self.os_version = OsVersionInfo::EMPTY;
         self.next_client_handle = 0xC1D0_0001;
+        self.caller = 0;
+        self.caller_admin = false;
         self.next_gpu_va = GPU_VA_BASE;
         self.vram_total = DEFAULT_VRAM_BYTES;
+        self.vram_reported = false;
+        self.zcull_info = None;
         self.vram_used = 0;
-        self.gpu_id = 0x0100;
+        self.resident_bytes = 0;
+        self.pid_vram_ctx = 0;
+        self.pid_vram_source = None;
+        self.recovery_action = 0;
+        self.registration = identity::Registration::EMPTY;
+        self.clocks = None;
+        self.wide_memory = None;
+        self.base_private = None;
+        self.process_policy = None;
     }
 
-    /// Updates the reported adapter/GPU ID (e.g. `(pci_bus << 8)` = `0x0600` on Bus 6).
+    /// Registers an OS-managed per-PID resident VRAM enumerator (such as the WDDM
+    /// VidMm allocation store) queried by `NV2080_CTRL_CMD_GPU_GET_PID_INFO`.
+    pub fn set_pid_vram_source(&mut self, ctx: usize, source: Option<pid_info::PidVramSource>) {
+        self.pid_vram_ctx = if source.is_some() { ctx } else { 0 };
+        self.pid_vram_source = source;
+    }
+
+    /// Set once for the lifetime of a kernel owner, outside control dispatch.
+    pub fn set_control_storage(&mut self, storage: ControlStorage) {
+        self.control_storage = Some(storage);
+    }
+
+    /// Set once for the lifetime of a kernel owner. Answers `TIMER_GET_TIME` on the host.
+    pub fn set_time_source(&mut self, now_unix_ns: fn() -> u64) {
+        self.time_source = Some(now_unix_ns);
+        self.load_unix_ns = Some(now_unix_ns());
+    }
+
+    /// Set once when the kernel owner starts the adapter. `elapsed_ns` must not follow
+    /// changes of the system clock.
+    pub fn set_elapsed_source(&mut self, elapsed_ns: fn() -> u64) {
+        self.elapsed_source = Some((elapsed_ns, elapsed_ns()));
+    }
+
+    /// Whole seconds since the elapsed-time source was set, which the kernel owner does
+    /// when it starts the adapter. `GPU_UPTIME` of `GPU_GET_INFO_V2` (#235). 0 without one.
+    pub fn uptime_seconds(&self) -> u32 {
+        self.elapsed_source.map_or(0, |(now, started)| {
+            u32::try_from(now().saturating_sub(started) / 1_000_000_000).unwrap_or(u32::MAX)
+        })
+    }
+
+    /// Supply a standalone active identity for wire-only callers.
+    /// The miniport uses register_gpu to preserve the full PCI key.
     pub fn set_gpu_id(&mut self, gpu_id: u32) {
-        if gpu_id != 0 {
-            self.gpu_id = gpu_id;
+        self.registration = identity::Registration::active(gpu_id);
+    }
+
+    /// Begin a new PCI registration before starting the device. Reusing an
+    /// adapter context must never expose the previous GPU's status or UUID.
+    pub fn register_gpu(&mut self, key: u64, first_address: u64) -> Result<(), NvStatus> {
+        let next = identity::Registration::probe(key, first_address);
+        // 14010fab0 checks for a duplicate before accepting a vacant
+        // slot. This server represents the adapter's single local owner.
+        if self.registration.id == next.id || next.id == u32::MAX {
+            return Err(NvStatus(0x17));
+        }
+        self.registration = next;
+        Ok(())
+    }
+
+    pub fn device_groups(&self) -> &groups::DeviceGroups {
+        &self.registration.groups
+    }
+    pub fn device_groups_mut(&mut self) -> &mut groups::DeviceGroups {
+        &mut self.registration.groups
+    }
+
+    /// Bind an object independently of the membership table and status
+    /// record. The association is retried if the group arrives later.
+    pub fn attach_instance(&mut self, instance: u32) {
+        self.registration.attach(instance);
+    }
+
+    /// Publish the per-GPU classification only for the attached instance.
+    /// Detach and replacement both discard it, including on startup failure.
+    pub fn set_virtualization(&mut self, device: virtualization::Device) {
+        if self.registration.attached() {
+            self.registration.virtualization = Some(device);
         }
     }
 
+    /// Update the residency total that `KMD_GET_VRAM_MEMORY_INFO` reports.
+    pub fn set_resident_bytes(&mut self, bytes: u64) {
+        self.resident_bytes = bytes;
+    }
+
+    /// An allocator is published only for the attached GPU. Its query
+    /// runs separately for each dynamic field and owns its locking.
+    pub fn set_heap_query(&mut self, query: Option<framebuffer::Query>) {
+        if self.registration.attached() {
+            self.registration.heap_query = query;
+        }
+    }
+
+    pub fn set_gpu_properties(&mut self, properties: groups::GpuProperties) {
+        self.registration.properties = properties;
+    }
+
+    pub fn attach_gpu(&mut self) {
+        self.attach_instance(0);
+    }
+
+    pub fn detach_gpu(&mut self) {
+        self.registration.detach();
+    }
+
+    pub fn complete_gpu_init(&mut self, status: NvStatus, uuid: [u8; 16]) {
+        self.registration.complete(status, uuid);
+    }
+
+    pub fn unregister_gpu(&mut self) {
+        self.drain_heap();
+        self.registration.remove();
+    }
+
+    #[inline(never)]
+    pub fn write_private(
+        &self,
+        identity: Option<ProbedIdentity>,
+        adapter_id: u32,
+        out: &mut [u8],
+    ) -> Result<(), NvStatus> {
+        self.write_private_with_runlist(
+            identity,
+            adapter_id,
+            &runlist::Policy::new(crate::settings::Runlist::default()),
+            out,
+        )
+    }
+
+    #[inline(never)]
+    pub fn write_private_with_runlist(
+        &self,
+        identity: Option<ProbedIdentity>,
+        adapter_id: u32,
+        policy: &runlist::Policy,
+        out: &mut [u8],
+    ) -> Result<(), NvStatus> {
+        fill_umdriver_private_with_inventory(
+            identity,
+            adapter_id,
+            self.gpu_id(),
+            &self.cpu,
+            &self.engines,
+            self.system_memory_bytes,
+            out,
+        )?;
+        // GB202 keeps its captured sizes. Any other chip has no capture: once
+        // its firmware has reported the framebuffer length, that is the size.
+        if !controls::specs_are_gb202(identity) {
+            if self.vram_reported {
+                write_reported_vram(identity, self.vram_total, out);
+            }
+            if let Some(words) = self.zcull_info {
+                write_reported_zcull(words, out);
+            }
+        }
+        self.host_bridge.write_private(out);
+        policy.publish(out);
+        // 621.01 VFIO. 275h and 2080014ah raw bytes occur exactly once
+        // at this offset in the full 621.01 private reply.
+        if out.len() == UMDRIVERPRIVATE_SIZE_621 {
+            if let Some(uuid) = self.registration.uuid() {
+                out[0x15cb..0x15db].copy_from_slice(uuid);
+            }
+            self.os_version.write_private(out);
+        }
+        if let Some(clocks) = self.clocks {
+            clocks.write(out);
+        }
+        if let Some(wide_memory) = self.wide_memory {
+            wide_memory.write(out);
+        }
+        if let Some(base_private) = self.base_private {
+            base_private.write(out);
+        }
+        if let Some(process_policy) = self.process_policy {
+            process_policy.write(out);
+        }
+        Ok(())
+    }
+
+    pub fn set_clock_telemetry(&mut self, clocks: Option<ClockTelemetry>) {
+        self.clocks = clocks;
+    }
+
+    pub fn clock_telemetry(&self) -> Option<ClockTelemetry> {
+        self.clocks
+    }
+
+    pub fn set_wide_memory(&mut self, wide_memory: Option<WideMemoryFields>) {
+        self.wide_memory = wide_memory;
+    }
+
+    pub fn wide_memory(&self) -> Option<WideMemoryFields> {
+        self.wide_memory
+    }
+
+    pub fn set_base_private(&mut self, base_private: Option<BasePrivateFields>) {
+        self.base_private = base_private;
+    }
+
+    pub fn base_private(&self) -> Option<BasePrivateFields> {
+        self.base_private
+    }
+
+    pub fn set_process_policy(&mut self, process_policy: Option<ProcessPolicy>) {
+        self.process_policy = process_policy;
+    }
+
+    pub fn process_policy(&self) -> Option<ProcessPolicy> {
+        self.process_policy
+    }
+
+    pub fn set_cpu_info(&mut self, cpu: cpu::CpuInfo) {
+        self.cpu = cpu;
+    }
+
+    pub fn set_os_version(&mut self, os_version: OsVersionInfo) {
+        self.os_version = os_version;
+    }
+
+    pub fn os_version(&self) -> OsVersionInfo {
+        self.os_version
+    }
+
+    pub fn cpu_info(&self) -> &cpu::CpuInfo {
+        &self.cpu
+    }
+
     pub const fn gpu_id(&self) -> u32 {
-        self.gpu_id
+        self.registration.id
     }
 
     /// Updates total usable VRAM reported by live GSP-RM `GspStaticConfigInfo::fb_length`.
     pub fn set_vram_total(&mut self, bytes: u64) {
         if bytes != 0 {
             self.vram_total = bytes;
+            self.vram_reported = true;
         }
     }
 
+    /// Records the firmware's `NV2080_CTRL_CMD_GR_GET_ZCULL_INFO` reply (ten
+    /// little-endian dwords) for the private reply of a chip that is not GB202.
+    pub fn set_zcull_info(&mut self, reply: Option<[u32; 10]>) {
+        self.zcull_info = reply;
+    }
+
+    pub const fn vram_total(&self) -> u64 {
+        self.vram_total
+    }
+
     fn has_client(&self, h_client: u32) -> bool {
-        h_client != 0 && self.clients.contains(&h_client)
+        h_client != 0 && self.clients.iter().any(|c| c.handle == h_client)
+    }
+
+    fn client_class(&self, h_client: u32) -> Option<u32> {
+        if h_client == 0 {
+            return None;
+        }
+        self.clients
+            .iter()
+            .find(|c| c.handle == h_client)
+            .map(|c| c.class_id)
     }
 
     fn alloc_root(&mut self, requested: u32) -> Result<u32, NvStatus> {
+        self.alloc_root_class(requested, rm_class::NV01_ROOT_CLIENT)
+    }
+
+    fn alloc_root_class(&mut self, requested: u32, class_id: u32) -> Result<u32, NvStatus> {
+        if self.has_client(requested) {
+            return Err(NvStatus::STATE_IN_USE);
+        }
+        // Exhaustion must never invalidate another live client's references.
         let slot = self
             .clients
-            .iter_mut()
-            .find(|c| **c == 0)
+            .iter()
+            .position(|c| c.handle == 0)
             .ok_or(NvStatus::INSUFFICIENT_RESOURCES)?;
-        let handle = if requested != 0 {
-            requested
-        } else {
-            let h = self.next_client_handle;
-            self.next_client_handle = self.next_client_handle.wrapping_add(1);
-            h
+        let mut handle = requested;
+        if handle == 0 {
+            loop {
+                handle = self.next_client_handle;
+                self.next_client_handle = self.next_client_handle.wrapping_add(1);
+                if handle != 0 && !self.has_client(handle) {
+                    break;
+                }
+            }
+        }
+        self.clients[slot] = RmClient {
+            handle,
+            counter: 0,
+            owner: self.caller,
+            class_id,
         };
-        *slot = handle;
         Ok(handle)
+    }
+
+    /// Dispatch a request on behalf of process `pid`. Every root client it
+    /// creates belongs to that process until it is freed.
+    pub fn with_caller<R>(&mut self, pid: u64, dispatch: impl FnOnce(&mut Self) -> R) -> R {
+        self.with_caller_priv(pid, false, dispatch)
+    }
+
+    /// Dispatch a request on behalf of process `pid` with caller administrator privilege `admin`.
+    pub fn with_caller_priv<R>(
+        &mut self,
+        pid: u64,
+        admin: bool,
+        dispatch: impl FnOnce(&mut Self) -> R,
+    ) -> R {
+        let prev_caller = self.caller;
+        let prev_admin = self.caller_admin;
+        self.caller = pid;
+        self.caller_admin = admin;
+        let result = dispatch(self);
+        self.caller = prev_caller;
+        self.caller_admin = prev_admin;
+        result
+    }
+
+    /// Free one root client left behind by the exited process `pid`, with all
+    /// its objects. Returns false once there is none left.
+    ///
+    /// 621.47 registers the new client with the creating process after a root
+    /// allocation (1418d1c13, 1400d651e). At process exit 141954170 takes one
+    /// registration at a time and 14193a3b0 frees it as root, parent and object.
+    pub fn release_process_client(&mut self, pid: u64) -> bool {
+        if pid == 0 {
+            return false;
+        }
+        let Some(client) = self
+            .clients
+            .iter()
+            .find(|c| c.handle != 0 && c.owner == pid)
+        else {
+            return false;
+        };
+        let handle = client.handle;
+        self.free_object(handle, handle) == NvStatus::OK
     }
 
     fn alloc_object(
@@ -169,85 +671,294 @@ impl RmServer {
         h_new: u32,
         class_id: u32,
     ) -> Result<u32, NvStatus> {
+        self.allocate_with_input(h_root, h_parent, h_new, class_id, None)
+    }
+
+    fn allocate_with_input(
+        &mut self,
+        h_root: u32,
+        h_parent: u32,
+        mut h_new: u32,
+        class_id: u32,
+        input: Option<&[u8]>,
+    ) -> Result<u32, NvStatus> {
+        self.allocate_selected(h_root, h_parent, &mut h_new, class_id, input)
+    }
+
+    fn allocate_selected(
+        &mut self,
+        h_root: u32,
+        h_parent: u32,
+        h_new: &mut u32,
+        class_id: u32,
+        input: Option<&[u8]>,
+    ) -> Result<u32, NvStatus> {
         if matches!(
             class_id,
             rm_class::NV01_ROOT | rm_class::NV01_ROOT_NON_PRIV | rm_class::NV01_ROOT_CLIENT
         ) {
-            return self.alloc_root(h_new);
+            *h_new = self.alloc_root_class(*h_new, class_id)?;
+            return Ok(*h_new);
         }
-        if !self.has_client(h_root) {
-            return Err(NvStatus::INVALID_CLIENT);
+        if class_id == 0x70 {
+            return Err(NvStatus::INVALID_ARGUMENT);
         }
-        if h_new == 0 {
-            return Err(NvStatus::INVALID_OBJECT_HANDLE);
+        if class_id == 2 {
+            let params = input.ok_or(NvStatus::INVALID_ARGUMENT)?;
+            let status = self.context_allocation(h_root, h_parent, h_new, class_id, params);
+            return if status == NvStatus::OK {
+                Ok(*h_new)
+            } else {
+                Err(status)
+            };
         }
-        if self
-            .objects
-            .iter()
-            .any(|o| o.in_use && o.h_client == h_root && o.h_object == h_new)
-        {
-            return Err(NvStatus::STATE_IN_USE);
+        self.check_class(h_root, h_parent, *h_new, class_id)?;
+        let index = self.insert_object(h_root, h_parent, *h_new, class_id)?;
+        *h_new = self.objects[index].h_object;
+        if class_id == rm_class::NV20_SUBDEVICE_0 {
+            // 1402D7AB0. On the single-member path 1401842A0 takes
+            // the first member, retaining the caller's ordinal. Handle
+            // selection precedes construction. Exclude the new slot from
+            // the allocating client's walk of existing children.
+            let ordinal = input
+                .and_then(|p| p.get(..4))
+                .map_or(0, |b| u32::from_le_bytes(b.try_into().unwrap()));
+            if ordinal >= 8 {
+                self.release_object(index);
+                return Err(NvStatus::INVALID_CLASS);
+            }
+            if self
+                .subdevice(h_root, h_parent, ordinal, Some(index))
+                .is_some()
+            {
+                self.release_object(index);
+                return Err(NvStatus::INSUFFICIENT_RESOURCES);
+            }
+            self.objects[index].subdevice_index = ordinal;
         }
-        let slot = self
-            .objects
-            .iter_mut()
-            .find(|o| !o.in_use)
-            .ok_or(NvStatus::INSUFFICIENT_RESOURCES)?;
-        *slot = RmObjectEntry {
-            in_use: true,
-            h_client: h_root,
-            h_parent,
-            h_object: h_new,
-            class_id,
-        };
-        Ok(h_new)
+        if let Err(status) = self.register_channel_resource(index, input) {
+            self.release_object(index);
+            return Err(status);
+        }
+        self.finish_object(index)
     }
 
+    #[cfg(test)]
+    fn alloc_reference(
+        &mut self,
+        client: u32,
+        parent: u32,
+        handle: u32,
+        class: u32,
+    ) -> Result<u32, NvStatus> {
+        let index = self.insert_object(client, parent, handle, class)?;
+        self.finish_object(index)
+    }
+
+    // 14027adf0 initializes the ordinary client search interval. 14027ac80
+    // advances even on collision. Only explicit requests use +78's range
+    // exclusion set by the derived constructor at 1401cde99.
+    fn select_handle(&mut self, client: u32, requested: u32) -> Result<u32, NvStatus> {
+        let i = self
+            .clients
+            .iter()
+            .position(|c| c.handle == client && client != 0)
+            .ok_or(NvStatus::INVALID_CLIENT)?;
+        if requested != 0 {
+            if requested == client || (0xc9f0_0000..=0xc9f7_ffff).contains(&requested) {
+                return Err(NvStatus::INVALID_OBJECT_HANDLE);
+            }
+            if self.has_object(client, requested) {
+                return Err(NvStatus(0x19));
+            }
+            return Ok(requested);
+        }
+        // At most MAX_OBJECTS handles and the client's own handle are
+        // occupied. One more distinct candidate must be free.
+        const COUNT: u32 = 0x8_0000;
+        const {
+            assert!(MAX_OBJECTS + 2 <= COUNT as usize);
+        }
+        for _ in 0..MAX_OBJECTS + 2 {
+            let cursor = self.clients[i].counter;
+            self.clients[i].counter = cursor.wrapping_add(1);
+            let handle = 0xcaf0_0000 + cursor % COUNT;
+            if !self.has_object(client, handle) {
+                return Ok(handle);
+            }
+        }
+        Err(NvStatus::INSUFFICIENT_RESOURCES)
+    }
+
+    fn insert_object(
+        &mut self,
+        client: u32,
+        parent: u32,
+        object: u32,
+        class: u32,
+    ) -> Result<usize, NvStatus> {
+        if !self.has_client(client) {
+            return Err(NvStatus::INVALID_CLIENT);
+        }
+        // 1402c5d22 performs ordinary parent lookup before consuming a
+        // candidate. The later zero substitution is after this lookup.
+        let depth = if parent == client {
+            1
+        } else {
+            self.objects[self.object_index(client, parent)?].depth + 1
+        };
+        let object = self.select_handle(client, object)?;
+        let index = self
+            .objects
+            .iter()
+            .position(|o| !o.in_use)
+            .ok_or(NvStatus::INSUFFICIENT_RESOURCES)?;
+        self.objects[index] = RmObjectEntry {
+            in_use: true,
+            depth,
+            h_client: client,
+            h_parent: parent,
+            h_object: object,
+            class_id: class,
+            ..RmObjectEntry::empty()
+        };
+        Ok(index)
+    }
+
+    // The stock check occurs after construction. Unwind the new object's
+    // own reference without disturbing existing children of a sibling.
+    fn finish_object(&mut self, index: usize) -> Result<u32, NvStatus> {
+        if self.objects[index].depth >= 7 {
+            self.release_object(index);
+            return Err(NvStatus(0x16));
+        }
+        Ok(self.objects[index].h_object)
+    }
+
+    fn release_object(&mut self, index: usize) {
+        self.release_memory(index);
+        if let Some(r) = self.objects[index].va {
+            // Device +1A8 remains populated through release (1408491B0).
+            self.spaces.release(r);
+        }
+        self.objects[index] = RmObjectEntry::empty();
+    }
+
+    #[inline(never)]
     fn free_object(&mut self, h_root: u32, h_object: u32) -> NvStatus {
         if !self.has_client(h_root) {
             return NvStatus::INVALID_CLIENT;
         }
-        if h_object == h_root {
-            for m in &mut self.dma_mappings {
-                if m.in_use && m.h_client == h_root {
-                    *m = DmaMappingEntry::empty();
-                }
-            }
-            for o in &mut self.objects {
-                if o.in_use && o.h_client == h_root {
-                    *o = RmObjectEntry::empty();
-                }
-            }
-            for c in &mut self.clients {
-                if *c == h_root {
-                    *c = 0;
-                    return NvStatus::OK;
-                }
-            }
-            return NvStatus::INVALID_CLIENT;
+        if h_object != h_root && !self.has_object(h_root, h_object) {
+            return NvStatus::OBJECT_NOT_FOUND;
         }
-        for o in &mut self.objects {
-            if o.in_use && o.h_client == h_root && o.h_object == h_object {
-                *o = RmObjectEntry::empty();
-                return NvStatus::OK;
+        // 14026f8e0 collects children before the requested reference. Walk
+        // back through parents instead of recursing on the kernel stack.
+        // insert_object requires a live parent and a unique handle.
+        let mut handle = h_object;
+        loop {
+            if let Some(child) = self
+                .objects
+                .iter()
+                .find(|o| o.in_use && o.h_client == h_root && o.h_parent == handle)
+            {
+                handle = child.h_object;
+                continue;
             }
+            if handle == h_root {
+                for c in &mut self.clients {
+                    if c.handle == h_root {
+                        *c = RmClient::EMPTY;
+                        break;
+                    }
+                }
+                break;
+            }
+            let Ok(index) = self.object_index(h_root, handle) else {
+                return NvStatus::OBJECT_NOT_FOUND;
+            };
+            let parent = self.objects[index].h_parent;
+            self.release_object(index);
+            if handle == h_object {
+                break;
+            }
+            handle = parent;
         }
-        NvStatus::OBJECT_NOT_FOUND
+        NvStatus::OK
     }
 
-    fn dup_object(&mut self, dup: &RmDupObject) -> NvStatus {
+    /// Matches stock `resCanCopy` overrides (`rs_server.c:1756`, issue #278):
+    /// `NV01_DEVICE_0` (`0x0080`), `NV20_SUBDEVICE_0` (`0x2080`), and other
+    /// non-copyable resources inherit `resCanCopy_IMPL -> NV_FALSE` and fail
+    /// `NV_ESC_RM_DUP_OBJECT` with `NV_ERR_INVALID_ARGUMENT` (`0x1f`).
+    fn can_copy_class(class: u32) -> bool {
+        matches!(
+            class,
+            rm_class::FERMI_VASPACE_A
+                | 0x003e..=0x0040
+                | 0x0070..=0x0071
+                | 0x0076
+                | 0x0081..=0x0083
+                | 0x00b1
+                | 0x00c1..=0x00c3
+                | 0x00de
+                | 0x00f8
+                | 0x00f9
+                | 0x00fd
+                | 0x50a0
+                | 0xc361
+                | 0xc461
+                | 0xc561
+                | 0xc661
+                | 0xc761
+        )
+    }
+
+    fn dup_object(&mut self, dup: &mut RmDupObject) -> NvStatus {
         if !self.has_client(dup.h_client) || !self.has_client(dup.h_client_src) {
             return NvStatus::INVALID_CLIENT;
         }
-        let src_class =
-            match self.objects.iter().find(|o| {
-                o.in_use && o.h_client == dup.h_client_src && o.h_object == dup.h_object_src
-            }) {
-                Some(o) => o.class_id,
-                None => return NvStatus::OBJECT_NOT_FOUND,
-            };
-        match self.alloc_object(dup.h_client, dup.h_parent, dup.h_object, src_class) {
-            Ok(_) => NvStatus::OK,
+        let Ok(src) = self.object_index(dup.h_client_src, dup.h_object_src) else {
+            return NvStatus::OBJECT_NOT_FOUND;
+        };
+        if !self.has_object(dup.h_client, dup.h_parent) {
+            return NvStatus::OBJECT_NOT_FOUND;
+        }
+        let class = self.objects[src].class_id;
+        if !Self::can_copy_class(class) {
+            return NvStatus::INVALID_ARGUMENT;
+        }
+        if class == rm_class::FERMI_VASPACE_A {
+            if let Err(e) = self.device_index(dup.h_client, dup.h_parent) {
+                return e;
+            }
+            if self.objects[src].va.is_none() {
+                return NvStatus::INVALID_ARGUMENT;
+            }
+        }
+        let dst = match self.insert_object(dup.h_client, dup.h_parent, dup.h_object, class) {
+            Ok(dst) => dst,
+            Err(e) => return e,
+        };
+        // 1405659ba retains the source VA independently of the source
+        // handle. The destination can subsequently outlive the source.
+        if let Some(r) = self.objects[src].va {
+            match self.spaces.retain(r) {
+                Ok(r) => self.objects[dst].va = Some(r),
+                Err(e) => {
+                    self.release_object(dst);
+                    return e;
+                }
+            }
+        }
+        self.objects[dst].memory = self.objects[src].memory;
+        self.objects[dst].memory_duped = self.objects[src].memory.is_some();
+        self.objects[dst].device = self.objects[src].device;
+        match self.finish_object(dst) {
+            Ok(h) => {
+                dup.h_object = h;
+                NvStatus::OK
+            }
             Err(e) => e,
         }
     }
@@ -260,14 +971,141 @@ impl RmServer {
                 .any(|o| o.in_use && o.h_client == h_client && o.h_object == h_object)
     }
 
+    /// Validates that a control request's `(h_client, h_object)` pair belongs to
+    /// the calling client (#278). `h_client == 0` is the KMT miniport-private path;
+    /// any non-zero `h_client` must be live (`INVALID_CLIENT` `0x22`) and must own
+    /// `h_object` (`OBJECT_NOT_FOUND` `0x57`).
+    pub fn check_control_handles(&self, h_client: u32, h_object: u32) -> Result<(), NvStatus> {
+        if h_client != 0 {
+            if !self.has_client(h_client) {
+                return Err(NvStatus::INVALID_CLIENT);
+            }
+            if !self.has_object(h_client, h_object) {
+                return Err(NvStatus::OBJECT_NOT_FOUND);
+            }
+        }
+        Ok(())
+    }
+
     fn handle_control(&self, ctrl: &RmControl) -> NvStatus {
-        if !self.has_client(ctrl.h_client) {
+        if let Err(st) = self.check_control_handles(ctrl.h_client, ctrl.h_object) {
+            return st;
+        }
+        if ctrl.h_client == 0 {
             return NvStatus::INVALID_CLIENT;
         }
-        if !self.has_object(ctrl.h_client, ctrl.h_object) {
-            return NvStatus::OBJECT_NOT_FOUND;
-        }
         NvStatus::NOT_SUPPORTED
+    }
+
+    fn client_pid(&self, h_client: u32) -> u32 {
+        if h_client == 0 {
+            return 0;
+        }
+        self.clients
+            .iter()
+            .find(|c| c.handle == h_client)
+            .and_then(|c| u32::try_from(c.owner).ok())
+            .unwrap_or(0)
+    }
+
+    fn client_has_class(&self, h_client: u32, class_id: u32) -> bool {
+        self.objects
+            .iter()
+            .any(|o| o.in_use && o.h_client == h_client && o.class_id == class_id)
+    }
+
+    fn client_matches_pid_query(&self, h_client: u32, query: pid_info::PidQuery) -> bool {
+        match query {
+            pid_info::PidQuery::Nothing => false,
+            pid_info::PidQuery::Subdevice => {
+                self.client_has_class(h_client, rm_class::NV20_SUBDEVICE_0)
+            }
+            pid_info::PidQuery::MpsCompute => {
+                self.client_has_class(h_client, 0x900e)
+                    && self.client_has_class(h_client, rm_class::NV20_SUBDEVICE_0)
+            }
+            pid_info::PidQuery::ChannelObject(class_id) => self.objects.iter().any(|o| {
+                o.in_use
+                    && o.h_client == h_client
+                    && o.class_id == class_id
+                    && self.objects.iter().any(|p| {
+                        p.in_use
+                            && p.h_client == h_client
+                            && p.h_object == o.h_parent
+                            && allocation::family(p.class_id) == 0x906f
+                    })
+            }),
+        }
+    }
+
+    fn memory_share(&self, idx: usize, key: memory::objects::Reference) -> pid_info::VideoShare {
+        let refs = self
+            .objects
+            .iter()
+            .filter(|o| o.in_use && o.memory == Some(key))
+            .count();
+        if refs <= 1 {
+            pid_info::VideoShare::Private
+        } else if self.objects[idx].memory_duped {
+            pid_info::VideoShare::Duped
+        } else {
+            pid_info::VideoShare::Owned
+        }
+    }
+
+    #[inline(never)]
+    fn handle_gpu_get_pids(&self, params: &mut [u8]) -> NvStatus {
+        let query = match pid_info::pid_query(params) {
+            Ok(q) => q,
+            Err(st) => return st,
+        };
+        let mut count = 0usize;
+        for c in &self.clients {
+            if c.handle == 0 || c.owner == 0 {
+                continue;
+            }
+            let Ok(pid) = u32::try_from(c.owner) else {
+                continue;
+            };
+            if self.client_matches_pid_query(c.handle, query) {
+                count = pid_info::pids_add(params, count, pid);
+            }
+        }
+        pid_info::pids_finish(params, count);
+        NvStatus::OK
+    }
+
+    #[inline(never)]
+    fn handle_gpu_get_pid_info(&self, params: &mut [u8]) -> NvStatus {
+        let count = match pid_info::pid_info_begin(params) {
+            Ok(n) => n,
+            Err(st) => return st,
+        };
+        for (idx, obj) in self.objects.iter().enumerate() {
+            if !obj.in_use {
+                continue;
+            }
+            let Some(key) = obj.memory else {
+                continue;
+            };
+            let pid = self.client_pid(obj.h_client);
+            if pid == 0 {
+                continue;
+            }
+            let bytes = self.memory_resident(key);
+            if bytes == 0 {
+                continue;
+            }
+            pid_info::pid_info_add(params, count, pid, bytes, || self.memory_share(idx, key));
+        }
+        if let Some(source) = self.pid_vram_source {
+            source(self.pid_vram_ctx, &mut |pid, bytes, share| {
+                if pid != 0 && bytes != 0 {
+                    pid_info::pid_info_add(params, count, pid, bytes, || share);
+                }
+            });
+        }
+        NvStatus::OK
     }
 
     #[inline(never)]
@@ -287,71 +1125,175 @@ impl RmServer {
         payload[0x00..0x04].copy_from_slice(&62147u32.to_le_bytes());
         const BRANCH: &[u8] = b"r620_97-3\0";
         payload[0x10..0x10 + BRANCH.len()].copy_from_slice(BRANCH);
-        let name: &[u8] = match identity.map(|id| id.arch_family) {
-            Some(crate::gpu::chip_arch::ArchFamily::Volta) => b"NVIDIA Tesla V100-SXM2-32GB\0",
-            Some(crate::gpu::chip_arch::ArchFamily::Hopper) => b"NVIDIA H100\0",
-            Some(crate::gpu::chip_arch::ArchFamily::Ada) => b"NVIDIA GeForce RTX 4090\0",
-            _ => b"NVIDIA GeForce RTX 5090\0",
-        };
-        let n = name.len().min(64);
+        let name = identity
+            .map_or("NVIDIA GeForce RTX 5090", |id| id.display_name())
+            .as_bytes();
+        let n = name.len().min(63);
         payload[0x50..0x50 + n].copy_from_slice(&name[..n]);
         Ok(())
     }
 
+    // The wire-only server has no Windows pool. The miniport uses
+    // rm_pool::initialize on zeroed storage and installs its own provider.
     #[inline(never)]
-    fn handle_config_get(
-        &self,
-        identity: Option<ProbedIdentity>,
-        payload: &mut [u8],
-    ) -> Result<(), NvStatus> {
-        let mut req = RmConfigGet::decode(payload).map_err(|_| NvStatus::INVALID_ARGUMENT)?;
-        if !self.has_client(req.h_client) {
-            req.status = NvStatus::INVALID_CLIENT.0;
+    fn standalone_storage(size: usize, visit: &mut dyn FnMut(&mut [u8]) -> NvStatus) -> NvStatus {
+        if size == 0x404 {
+            visit(&mut [0; 0x404])
         } else {
-            req.value = match req.index {
-                0x0000_0001 => identity.map_or(0x1b2, |id| id.boot_id.chip_id),
-                _ => 0,
-            };
-            req.status = NvStatus::OK.0;
+            identity::local_storage(size, visit)
         }
-        req.encode(payload)
-            .map_err(|_| NvStatus::INVALID_ARGUMENT)?;
-        Ok(())
     }
 
     #[inline(never)]
-    fn handle_vid_heap_control(&mut self, payload: &mut [u8]) -> Result<(), NvStatus> {
+    fn heap_info(&mut self, identity: Option<ProbedIdentity>, b: &mut memory::Packet) -> NvStatus {
+        let Some(storage) = self.control_storage else {
+            return NvStatus(0x51);
+        };
+        storage(0x404, &mut |raw| {
+            let Ok(buffer) = raw.try_into() else {
+                return NvStatus(0x51);
+            };
+            memory::info(b, buffer, |request| match request {
+                memory::Info::Control {
+                    client,
+                    object,
+                    command,
+                    parameters,
+                } => self.dispatch_control_params(identity, client, object, command, parameters),
+                memory::Info::Temporary {
+                    client,
+                    device,
+                    handle,
+                } => match self.alloc_object(client, device, 0, rm_class::NV20_SUBDEVICE_0) {
+                    Ok(h) => {
+                        *handle = h;
+                        NvStatus::OK
+                    }
+                    Err(status) => status,
+                },
+                memory::Info::Release { client, handle } => self.free_object(client, handle),
+            })
+        })
+    }
+
+    /// `0x0000_0d02` `NV0000_CTRL_CMD_CLIENT_GET_HANDLE_INFO` (16 bytes): `hObject` (+0),
+    /// `index` (+4), `data` (+8).
+    /// `cliresCtrlCmdClientGetHandleInfo_IMPL` (620.85.02 `client_resource.c:5620-5649`;
+    /// 621.47 `1402DB180`): resolves the supplied reference in the calling client before
+    /// checking `index`. Index 1 (`PARENT`) writes only the low DWORD (`hResult`); index 2
+    /// (`CLASSID`) writes the external class as `u64` (`iResult`); any other index returns
+    /// `INVALID_ARGUMENT`.
+    fn object_property(&self, client: u32, data: &mut [u8]) -> NvStatus {
+        if data.len() != 16 {
+            return NvStatus(0x3a);
+        }
+        let object = u32::from_le_bytes(data[..4].try_into().unwrap());
+        let (parent, class) = if object == client {
+            match self.client_class(client) {
+                Some(class) => (0, class),
+                None => return NvStatus::OBJECT_NOT_FOUND,
+            }
+        } else {
+            match self.object_index(client, object) {
+                Ok(i) => (self.objects[i].h_parent, self.objects[i].class_id),
+                Err(s) => return s,
+            }
+        };
+        match u32::from_le_bytes(data[4..8].try_into().unwrap()) {
+            1 => data[8..12].copy_from_slice(&parent.to_le_bytes()),
+            2 => data[8..16].copy_from_slice(&u64::from(class).to_le_bytes()),
+            _ => return NvStatus::INVALID_ARGUMENT,
+        }
+        NvStatus::OK
+    }
+
+    /// `0x0000_0135` `NV0000_CTRL_CMD_SYSTEM_GET_PRIVILEGED_STATUS` (1 byte):
+    /// `cliresCtrlCmdSystemGetPrivilegedStatus_IMPL` (620.85.02 `client_resource.c:5116-5146`):
+    /// bit 0 `PRIV_USER_FLAG` for administrator callers, bit 1 `KERNEL_HANDLE_FLAG` for kernel
+    /// callers, and bit 2 `PRIV_HANDLE_FLAG` when `rmclientIsAdmin` (`client.c:430-440`):
+    /// administrator caller and client not allocated as `NV01_ROOT_NON_PRIV`.
+    fn privileged_status(&self, client: u32, data: &mut [u8]) -> NvStatus {
+        let Some(class) = self.client_class(client) else {
+            return NvStatus::INVALID_CLIENT;
+        };
+        if data.len() != 1 {
+            return NvStatus(0x3a);
+        }
+        let priv_user = self.caller_admin;
+        let priv_handle = priv_user && class != rm_class::NV01_ROOT_NON_PRIV;
+        data[0] = u8::from(priv_user) | (u8::from(priv_handle) << 2);
+        NvStatus::OK
+    }
+
+    fn subdevice(
+        &self,
+        client: u32,
+        device: u32,
+        ordinal: u32,
+        constructing: Option<usize>,
+    ) -> Option<&RmObjectEntry> {
+        self.objects.iter().enumerate().find_map(|(i, o)| {
+            (Some(i) != constructing
+                && o.in_use
+                && o.h_client == client
+                && o.h_parent == device
+                && o.class_id == rm_class::NV20_SUBDEVICE_0
+                && o.subdevice_index == ordinal)
+                .then_some(o)
+        })
+    }
+
+    // 140428F40 and 1402D87F0, single physical member. Only a child
+    // of this particular Device can be borrowed for the control.
+    fn get_subdevice(&self, client: u32, device: u32, data: &mut [u8]) -> NvStatus {
+        if !self.objects.iter().any(|o| {
+            o.in_use
+                && o.h_client == client
+                && o.h_object == device
+                && o.class_id == rm_class::NV01_DEVICE_0
+        }) {
+            return NvStatus::INVALID_ARGUMENT;
+        }
+        let ordinal = u32::from_le_bytes(data[..4].try_into().unwrap());
+        let Some(sub) = self.subdevice(client, device, ordinal, None) else {
+            return NvStatus::OBJECT_NOT_FOUND;
+        };
+        data[4..8].copy_from_slice(&sub.h_object.to_le_bytes());
+        NvStatus::OK
+    }
+
+    #[inline(never)]
+    fn handle_vid_heap_control(
+        &mut self,
+        identity: Option<ProbedIdentity>,
+        payload: &mut [u8],
+    ) -> Result<(), NvStatus> {
         if payload.len() != RmVidHeapControl::SIZE {
             return Err(NvStatus::INVALID_ARGUMENT);
         }
-        let h_root = u32::from_le_bytes(payload[0x00..0x04].try_into().unwrap());
-        let function = u32::from_le_bytes(payload[0x08..0x0c].try_into().unwrap());
-        let status = if !self.has_client(h_root) {
-            NvStatus::INVALID_CLIENT
-        } else {
-            match function {
-                // NVOS32_FUNCTION_INFO (5) / FREE (4) / ALLOC_SIZE (2)
-                2 => {
-                    let size = u64::from_le_bytes(payload[0x38..0x40].try_into().unwrap());
-                    let align_sz = (size.saturating_add(0xfff)) & !0xfff;
-                    if self.vram_used.saturating_add(align_sz) <= self.vram_total {
-                        let off = self.vram_used;
-                        self.vram_used = self.vram_used.saturating_add(align_sz);
-                        payload[0x30..0x38].copy_from_slice(&off.to_le_bytes());
-                        NvStatus::OK
-                    } else {
-                        NvStatus::INSUFFICIENT_RESOURCES
-                    }
-                }
-                4 | 5 => NvStatus::OK,
-                _ => NvStatus::OK,
-            }
-        };
-        let free = self.vram_total.saturating_sub(self.vram_used);
-        payload[0x14..0x18].copy_from_slice(&status.0.to_le_bytes());
-        payload[0x18..0x20].copy_from_slice(&self.vram_total.to_le_bytes());
-        payload[0x20..0x28].copy_from_slice(&free.to_le_bytes());
+        let request: &mut memory::Packet =
+            payload.try_into().map_err(|_| NvStatus::INVALID_ARGUMENT)?;
+        self.heap_request(identity, request, self.heap_source());
         Ok(())
+    }
+
+    fn heap_request(
+        &mut self,
+        identity: Option<ProbedIdentity>,
+        request: &mut memory::Packet,
+        source: Option<(u32, memory::objects::Constructor)>,
+    ) -> NvStatus {
+        let status = match memory::operation(request) {
+            Err(status) => status,
+            Ok(2) => memory::allocate(request, |allocation| {
+                self.heap_allocation(allocation, source)
+            }),
+            Ok(3) => memory::free(request, |client, handle| self.free_object(client, handle)),
+            Ok(5) => self.heap_info(identity, request),
+            Ok(_) => NvStatus::NOT_SUPPORTED,
+        };
+        request[0x14..0x18].copy_from_slice(&status.0.to_le_bytes());
+        status
     }
 
     #[inline(never)]
@@ -368,207 +1310,171 @@ impl RmServer {
     }
 
     #[inline(never)]
-    fn handle_map_memory(&self, payload: &mut [u8]) -> Result<(), NvStatus> {
-        let mut req = RmMapMemory::decode(payload).map_err(|_| NvStatus::INVALID_ARGUMENT)?;
-        let is_rusd = self.objects.iter().any(|o| {
-            o.in_use
-                && o.h_client == req.h_client
-                && o.h_object == req.h_memory
-                && o.class_id == 0x00de
-        });
-        if !self.has_client(req.h_client) {
-            req.status = NvStatus::INVALID_CLIENT.0;
-        } else if !self.has_object(req.h_client, req.h_memory) {
-            req.status = NvStatus::OBJECT_NOT_FOUND.0;
-        } else if is_rusd {
-            // RM User Shared Data (`NV00DE_RUSD`) has no kernel-to-user mapped shared page yet;
-            // returning NOT_SUPPORTED here triggers NVML's live GSP-RM thermal RPC fallback.
-            req.status = NvStatus::NOT_SUPPORTED.0;
-        } else {
-            // Do not claim OK without mapping a valid user-mode VA into `p_linear_address`,
-            // otherwise UMDs (e.g. `nvoglv64.dll` HOPPER_USERMODE_A PTIMER) dereference garbage.
-            req.linear_address = 0;
-            req.status = NvStatus::NOT_SUPPORTED.0;
-        }
-        req.encode(payload)
+    fn handle_alloc_inline(
+        &mut self,
+        identity: Option<ProbedIdentity>,
+        payload: &mut [u8],
+        format: packet::Inline,
+    ) -> Result<NvStatus, NvStatus> {
+        let h = RmAllocInlineHeader::decode(&payload[..RmAllocInlineHeader::SIZE])
             .map_err(|_| NvStatus::INVALID_ARGUMENT)?;
-        Ok(())
-    }
-
-    #[inline(never)]
-    fn handle_map_memory_dma(&mut self, payload: &mut [u8]) -> Result<(), NvStatus> {
-        let mut req = RmMapMemoryDma::decode(payload).map_err(|_| NvStatus::INVALID_ARGUMENT)?;
-        // Live Windows `0x0500001B` (`48` B) also carries `NVOS33_PARAMETERS` (`NvRmMapMemory`),
-        // where `hMemory` is at `+0x08` (`req.h_dma`), `+0x0c` (`req.h_memory`) is padding (`0`),
-        // and `status` is at `+0x28`. Detect both layouts cleanly.
-        let is_nvos33 = req.h_memory == 0 && req.h_dma != 0;
-        let mem_handle = if is_nvos33 { req.h_dma } else { req.h_memory };
-        let is_rusd = self.objects.iter().any(|o| {
-            o.in_use
-                && o.h_client == req.h_client
-                && o.h_object == mem_handle
-                && o.class_id == 0x00de
-        });
-        if !self.has_client(req.h_client) {
-            req.status = NvStatus::INVALID_CLIENT.0;
-        } else if !self.has_object(req.h_client, mem_handle) {
-            req.status = NvStatus::OBJECT_NOT_FOUND.0;
-        } else if is_rusd {
-            // RM User Shared Data (`NV00DE_RUSD`) has no kernel-to-user mapped shared page yet;
-            // returning NOT_SUPPORTED triggers NVML's live GSP-RM thermal RPC fallback.
-            req.status = NvStatus::NOT_SUPPORTED.0;
-        } else if is_nvos33 {
-            req.status = NvStatus::NOT_SUPPORTED.0;
-        } else if let Some(slot) = self.dma_mappings.iter_mut().find(|m| !m.in_use) {
-            let align_len = (req.length.max(0x1000).saturating_add(0xffff)) & !0xffff;
-            let va = if req.dma_offset != 0 {
-                req.dma_offset
+        let params = &mut payload[format.parameters..];
+        let result = if h.class == 0x70 {
+            let mut selected = h.h_new;
+            let status = self.virtual_allocation(h.h_root, h.h_parent, &mut selected, params);
+            if status == NvStatus::OK {
+                Ok(selected)
             } else {
-                let assigned = self.next_gpu_va;
-                self.next_gpu_va = self.next_gpu_va.saturating_add(align_len);
-                assigned
-            };
-            *slot = DmaMappingEntry {
-                in_use: true,
-                h_client: req.h_client,
-                h_memory: req.h_memory,
-                dma_offset: va,
-                length: align_len,
-            };
-            req.dma_offset = va;
-            req.status = NvStatus::OK.0;
-        } else {
-            req.status = NvStatus::INSUFFICIENT_RESOURCES.0;
-        }
-        req.encode(payload)
-            .map_err(|_| NvStatus::INVALID_ARGUMENT)?;
-        Ok(())
-    }
-
-    #[inline(never)]
-    fn handle_unmap_memory_dma(&mut self, payload: &mut [u8]) -> Result<(), NvStatus> {
-        let mut req = RmUnmapMemoryDma::decode(payload).map_err(|_| NvStatus::INVALID_ARGUMENT)?;
-        if !self.has_client(req.h_client) {
-            req.status = NvStatus::INVALID_CLIENT.0;
-        } else if let Some(slot) = self.dma_mappings.iter_mut().find(|m| {
-            m.in_use
-                && m.h_client == req.h_client
-                && m.h_memory == req.h_memory
-                && m.dma_offset == req.dma_offset
-        }) {
-            *slot = DmaMappingEntry::empty();
-            req.status = NvStatus::OK.0;
-        } else {
-            req.status = NvStatus::OBJECT_NOT_FOUND.0;
-        }
-        req.encode(payload)
-            .map_err(|_| NvStatus::INVALID_ARGUMENT)?;
-        Ok(())
-    }
-
-    #[inline(never)]
-    fn handle_alloc_context_dma2(&mut self, payload: &mut [u8]) -> Result<(), NvStatus> {
-        let mut req =
-            RmAllocContextDma2::decode(payload).map_err(|_| NvStatus::INVALID_ARGUMENT)?;
-        req.status = match self.alloc_object(
-            req.h_object_parent,
-            req.h_object_parent,
-            req.h_object_new,
-            req.h_class,
-        ) {
-            Ok(_) => NvStatus::OK.0,
-            Err(st) => st.0,
-        };
-        req.encode(payload)
-            .map_err(|_| NvStatus::INVALID_ARGUMENT)?;
-        Ok(())
-    }
-
-    #[inline(never)]
-    fn handle_bind_context_dma(&self, payload: &mut [u8]) -> Result<(), NvStatus> {
-        let mut req = RmBindContextDma::decode(payload).map_err(|_| NvStatus::INVALID_ARGUMENT)?;
-        req.status = if !self.has_client(req.h_client) {
-            NvStatus::INVALID_CLIENT.0
-        } else if !self.has_object(req.h_client, req.h_ctx_dma) {
-            NvStatus::OBJECT_NOT_FOUND.0
-        } else {
-            NvStatus::OK.0
-        };
-        req.encode(payload)
-            .map_err(|_| NvStatus::INVALID_ARGUMENT)?;
-        Ok(())
-    }
-
-    #[inline(never)]
-    fn handle_alloc_memory64(&mut self, payload: &mut [u8]) -> Result<(), NvStatus> {
-        let mut req = RmAllocMemory64::decode(payload).map_err(|_| NvStatus::INVALID_ARGUMENT)?;
-        req.status = match self.alloc_object(
-            req.h_root,
-            req.h_object_parent,
-            req.h_object_new,
-            req.h_class,
-        ) {
-            Ok(_) => NvStatus::OK.0,
-            Err(st) => st.0,
-        };
-        req.encode(payload)
-            .map_err(|_| NvStatus::INVALID_ARGUMENT)?;
-        Ok(())
-    }
-
-    #[inline(never)]
-    fn handle_alloc_inline(&mut self, payload: &mut [u8]) -> Result<(), NvStatus> {
-        if payload.len() < RmAllocInlineHeader::SIZE {
-            return Err(NvStatus::INVALID_ARGUMENT);
-        }
-        let mut hdr = RmAllocInlineHeader::decode(&payload[..RmAllocInlineHeader::SIZE])
-            .map_err(|_| NvStatus::INVALID_ARGUMENT)?;
-        let need = RmAllocInlineHeader::SIZE
-            .checked_add(hdr.params_size as usize)
-            .ok_or(NvStatus::INVALID_ARGUMENT)?;
-        if need > payload.len() {
-            return Err(NvStatus::INVALID_ARGUMENT);
-        }
-        match self.alloc_object(hdr.h_root, hdr.h_parent, hdr.h_new, hdr.class) {
-            Ok(h) => {
-                if matches!(
-                    hdr.class,
-                    rm_class::NV01_ROOT | rm_class::NV01_ROOT_NON_PRIV | rm_class::NV01_ROOT_CLIENT
-                ) {
-                    hdr.h_root = h;
-                    hdr.h_new = h;
-                    if hdr.params_size >= 4 {
-                        payload[RmAllocInlineHeader::SIZE..RmAllocInlineHeader::SIZE + 4]
-                            .copy_from_slice(&h.to_le_bytes());
-                    }
-                }
-                hdr.status = NvStatus::OK.0;
+                Err(status)
             }
-            Err(st) => hdr.status = st.0,
-        }
-        hdr.encode(&mut payload[..RmAllocInlineHeader::SIZE])
-            .map_err(|_| NvStatus::INVALID_ARGUMENT)?;
-        Ok(())
+        } else if capabilities::gb202(identity)
+            && matches!(h.class, rm_class::NV01_DEVICE_0 | rm_class::FERMI_VASPACE_A)
+        {
+            self.alloc_va_object(h.h_root, h.h_parent, h.h_new, h.class, params)
+        } else {
+            self.allocate_with_input(
+                h.h_root,
+                h.h_parent,
+                h.h_new,
+                h.class,
+                capabilities::gb202(identity).then_some(params),
+            )
+        };
+        // 1418c4af6..4bb7 preserves hRoot and hParent, including zeros.
+        // The status location moves in the extended form. Never overwrite
+        // its marker, requested rights or the optional four-byte prefix.
+        let status = match result {
+            Ok(handle) => {
+                if h.class == rm_class::NV01_ROOT_CLIENT && params.len() >= 4 {
+                    params[..4].copy_from_slice(&handle.to_le_bytes());
+                }
+                if h.h_new == 0 || h.class == rm_class::NV01_ROOT_CLIENT {
+                    payload[8..12].copy_from_slice(&handle.to_le_bytes());
+                }
+                NvStatus::OK
+            }
+            Err(status) => status,
+        };
+        payload[format.status..format.status + 4].copy_from_slice(&status.0.to_le_bytes());
+        Ok(status)
     }
 
     /// Dispatches one RM control command (`NVOS54` or inline) against a caller-marshaled parameter
     /// slice after validating `(h_client, h_object)`.
     #[inline(never)]
     pub fn dispatch_control_params(
-        &self,
+        &mut self,
         identity: Option<ProbedIdentity>,
         h_client: u32,
         h_object: u32,
         cmd: u32,
         params: &mut [u8],
     ) -> NvStatus {
-        if h_client != 0 && !self.has_client(h_client) {
-            return NvStatus::INVALID_CLIENT;
+        if let Err(st) = self.check_control_handles(h_client, h_object) {
+            return st;
         }
-        if h_client != 0 && !self.has_object(h_client, h_object) {
-            return NvStatus::OBJECT_NOT_FOUND;
+        // Host answers of stock 621.47 (see `stock_local`). Only the time queries read the clock.
+        if identity.is_none_or(|id| id.gsp_abi == crate::gpu::gsp_rpc::GspAbiVersion::R620) {
+            let (pci_domain, pci_bus, pci_device) = self.registration.pci_bdf();
+            let pci_dev = controls::chip_specs(identity).pci_device_id;
+            let pci_device_id = if pci_dev != 0 {
+                (u32::from(pci_dev) << 16) | 0x10de
+            } else {
+                0
+            };
+            let host = stock_local::Host {
+                now_unix_ns: match cmd {
+                    stock_local::TIMER_GET_TIME => self.time_source.map(|now| now()),
+                    _ => None,
+                },
+                load_unix_us: self.load_unix_ns.map(|ns| ns / 1_000),
+                gb202: capabilities::gb202(identity),
+                hcc_capable: identity.is_none_or(|id| id.arch_family.requires_gsp()),
+                recovery_action: self.recovery_action,
+                pci_domain,
+                pci_bus,
+                pci_device,
+                pci_device_id,
+            };
+            if let Some(status) = stock_local::answer_with(cmd, params, host) {
+                return status;
+            }
         }
-        controls::dispatch_rm_control_with_gpu_id(identity, self.gpu_id, cmd, params)
+        if cmd == pid_info::CMD_GET_PIDS {
+            return self.handle_gpu_get_pids(params);
+        }
+        if cmd == pid_info::CMD_GET_PID_INFO {
+            return self.handle_gpu_get_pid_info(params);
+        }
+        if cmd == controls::cmd::NV2080_CTRL_CMD_FB_GET_INFO_V2
+            && capabilities::gb202(identity)
+            && self.registration.attached()
+        {
+            if let Some(query) = self.registration.heap_query {
+                return controls::indexed_gb202(
+                    cmd,
+                    self.gpu_id(),
+                    params,
+                    Some((query, h_client, h_object)),
+                );
+            }
+        }
+        if h_client != 0 && h_object == h_client {
+            match cmd {
+                0x0000_0135 => return self.privileged_status(h_client, params),
+                0x0000_0d02 => return self.object_property(h_client, params),
+                _ => {}
+            }
+        }
+        if h_client != 0 && capabilities::gb202(identity) {
+            match (cmd, params.len()) {
+                (memory::legacy::BIND, 4) => {
+                    return self.bind_context(
+                        h_client,
+                        h_object,
+                        u32::from_le_bytes(params[..4].try_into().unwrap()),
+                    )
+                }
+                (0x800293, 8) => return self.get_subdevice(h_client, h_object, params),
+                _ => {}
+            }
+        }
+        if matches!(
+            cmd,
+            controls::cmd::NV0080_CTRL_CMD_DMA_ADV_SCHED_GET_VA_CAPS
+                | controls::cmd::NV0080_CTRL_CMD_DMA_GET_CAPS
+        ) {
+            // A KMT escape with no client names the miniport's private Device
+            // (seed ff020000h, 14197f032: flags 38h, base 0, no page selector).
+            // Its objects are not in this table and its implicit space reports
+            // the default lower bound and page.
+            if h_client == 0 {
+                return dma::control(identity, cmd, params, None);
+            }
+            return dma::control(identity, cmd, params, Some((self, h_client, h_object)));
+        }
+        if cmd == channel::GET_CLASS_ENGINE_ID && capabilities::gb202(identity) {
+            return self.channel_binding(h_client, h_object, params);
+        }
+        if cmd == controls::cmd::NV2080_CTRL_CMD_GPU_GET_ENGINES_V2 {
+            return self.engines.write(params);
+        }
+        if cmd == controls::cmd::NV2080_CTRL_CMD_GPU_GET_ENGINES {
+            return self.engines.write_v1(params);
+        }
+        if cmd == controls::cmd::NV2080_CTRL_CMD_GPU_GET_ENGINE_CLASSLIST {
+            return self.engines.check_engine_classlist(params);
+        }
+        if cmd == controls::cmd::NV0000_CTRL_CMD_SYSTEM_GET_CPU_INFO {
+            return self.cpu.write_control(params);
+        }
+        controls::dispatch_registered(
+            identity,
+            &self.registration,
+            self.control_storage,
+            cmd,
+            params,
+        )
     }
 
     #[inline(never)]
@@ -614,7 +1520,9 @@ impl RmServer {
                 let total_kb = (self.vram_total >> 10) as u32;
                 let reserved_kb = 420u32 * 1024;
                 let usable_kb = total_kb.saturating_sub(reserved_kb);
-                let used_kb = (self.vram_used >> 10) as u32;
+                // 621.47 1418cb608..1418cb62a: usable minus the resident WDDM allocations.
+                // RM heap objects are not part of it.
+                let used_kb = u32::try_from(self.resident_bytes >> 10).unwrap_or(u32::MAX);
                 let free_kb = usable_kb.saturating_sub(used_kb);
                 let mem = KmdVramMemoryInfo {
                     total_vram_kb: total_kb,
@@ -659,6 +1567,7 @@ impl RmServer {
                 payload[0..4].copy_from_slice(&controls::NVENC_SESSIONS_UNLIMITED.to_le_bytes());
                 Ok(())
             }
+            esc_id::KMD_NVAPI_NOP_2D => Ok(()),
             esc_id::KMD_QUERY_TCC_MODE | esc_id::KMD_NVML_QUERY_POWER_STATE => {
                 payload.fill(0);
                 if !payload.is_empty() {
@@ -760,7 +1669,7 @@ impl RmServer {
                 }
                 let info = CommonProcessAdapterInfo {
                     adapter_id: 1,
-                    gpu_id: 0x0100,
+                    gpu_id: self.gpu_id(),
                     chip_id,
                     wddm_version: 0x3300,
                     flags: controls::SYSTEM_FEATURES_UNLOCKED_MASK,
@@ -777,19 +1686,6 @@ impl RmServer {
                 }
                 Ok(())
             }
-            esc_id::KMD_GET_PCI_LOCATION => {
-                // `nvcuda64.dll` (`0x180493640`, `0x54` B = `0x30` hdr + `0x24` payload) reads
-                // `[+0x3c, +0x40, +0x44]` = payload `[+0x0c, +0x10, +0x14]` (domain, bus, device).
-                if payload.len() < 0x18 {
-                    return Err(NvStatus::INVALID_ARGUMENT);
-                }
-                payload.fill(0);
-                let pci_bus = (self.gpu_id >> 8) & 0xff;
-                payload[0x0c..0x10].copy_from_slice(&0u32.to_le_bytes()); // domain = 0
-                payload[0x10..0x14].copy_from_slice(&pci_bus.to_le_bytes()); // bus = 6
-                payload[0x14..0x18].copy_from_slice(&0u32.to_le_bytes()); // device = 0
-                Ok(())
-            }
             esc_id::KMD_GET_DEVICE_CONTEXT_HANDLE => {
                 // `nvoglv64.dll` (`0x180a6755f` / `0x180a6c06a`, `0x38` B = `0x30` hdr + `8` B)
                 // reads the 64-bit KMD device/context handle from payload `+0x00..+0x08`.
@@ -799,6 +1695,44 @@ impl RmServer {
                 let cookie = 0x0000_0001_0000_0000u64 | u64::from(self.next_client_handle);
                 self.next_client_handle = self.next_client_handle.wrapping_add(1).max(0xc100_0001);
                 payload[0..8].copy_from_slice(&cookie.to_le_bytes());
+                Ok(())
+            }
+            // 0x0100_000f: KMD_GET_NODE_LIST (0x31c B total, 0x2ec B payload, used by `nvcuvid.dll` +0x6a6f).
+            // Layout: payload[i*24..] = { engine_type: u32, reserved: u32, flags: u32, ... }, payload[0x2e8..0x2ec] = node_count.
+            0x0100_000f => {
+                if payload.len() >= 0x2ec {
+                    // 1=3D/GR0, 11=CE/Copy, 19..21=NVENC0..2, 26/31=NVDEC0..1, 22=OFA0
+                    const NODE_TYPES: [u32; 8] = [1, 11, 19, 20, 21, 26, 31, 22];
+                    payload[..0x2ec].fill(0);
+                    for (i, &etype) in NODE_TYPES.iter().enumerate() {
+                        let off = i * 24;
+                        payload[off..off + 4].copy_from_slice(&etype.to_le_bytes());
+                        payload[off + 8..off + 12].copy_from_slice(&1u32.to_le_bytes());
+                    }
+                    payload[0x2e8..0x2ec].copy_from_slice(&(NODE_TYPES.len() as u32).to_le_bytes());
+                }
+                Ok(())
+            }
+            // 0x0100_0128: KMD_NVENC_QUERY_UNLIMITED_SESSIONS (0x31 B, 1-byte bool at +0x30).
+            // Always return 1 (unlocked: bypasses GeForce consumer concurrent NVENC session cap).
+            0x0100_0128 => {
+                if !payload.is_empty() {
+                    payload[0] = 1;
+                }
+                Ok(())
+            }
+            // 0x0100_0119: KMD_NVENC_SESSION_RESERVE (0x38 B) / 0x0100_013f: KMD_NVENC_SESSION_RELEASE (0x44 B)
+            // / 0x0100_0089: KMD_VIDEO_CTX_INIT (0x34 B).
+            0x0100_0119 => {
+                if payload.len() >= 4 {
+                    payload[0..4].copy_from_slice(&1u32.to_le_bytes());
+                }
+                Ok(())
+            }
+            0x0100_013f | 0x0100_0089 => Ok(()),
+            // 0x0100_0021: KMD_QUERY_RESET_COUNT (0x38 B, 8-byte payload {is_lost=0, reset_count=0}).
+            0x0100_0021 | 0x0100_007c | 0x0100_0088 => {
+                payload.fill(0);
                 Ok(())
             }
             esc_id::KMD_QUERY_CAPS_69
@@ -887,13 +1821,152 @@ impl RmServer {
         }
     }
 
+    /// NVAPI physical/logical GPU enumeration and topology escapes (`0x0700_xxxx`,
+    /// issues `#129`, `#158`). Layouts verified against stock `621.47` (`[O]`):
+    /// - `0x0700_0002` attached GPUs (`0x238` B): `+0x34` count, `+0x38` `ids[64]`, `+0x138` `active[64]`
+    /// - `0x0700_0003` unattached GPUs (`0x238` B): `+0x34` count = 0
+    /// - `0x0700_0004` logical GPUs (`0x8538` B): `+0x34` count, `+0x38` entry `{ handle, ids[128], +0x204 n, +0x208 first, +0x210 1 }`
+    /// - `0x0700_0005` (`0x38` B): `+0x30` gpu_id -> `+0x34` logical handle (`0xaa00_0001`)
+    /// - `0x0700_0006` (`0x138` B): `+0x30` logical handle -> `+0x34` count, `+0x38` `ids[64]`
+    /// - `0x0700_0012` (`0xd038` B): trailing `1` at `+0xd034`
+    /// - `0x0700_0016` (`0x38` B): `+0x30` gpu_id -> `+0x34` primary gpu_id
+    /// - `0x0700_00ad` (`0x3c` B): `+0x30` gpu_id -> `+0x34 = 0x3200`, `+0x38 = 1`
+    ///
+    /// Returns the packet status word (`+0x2c`). An unknown GPU id or logical
+    /// handle is not an escape failure on stock: measured on an RTX 5090, the
+    /// escape returns `STATUS_SUCCESS` and the packet status carries
+    /// `0xffff_ffee` (unknown GPU id; `0x0700_0005`, `0016`, `00ad`) or
+    /// `0xffff_ffeb` (unknown logical handle; `0x0700_0006`). `0x0700_0016`
+    /// also sets `+0x34` to `0xffff_ffff`, and `0x0700_0012` returns `+0x30`
+    /// zeroed.
+    #[inline(never)]
+    fn handle_nvapi_enum(&self, id: u32, payload: &mut [u8]) -> Result<u32, NvStatus> {
+        const LOGICAL: u32 = 0xaa00_0001;
+        const ST_BAD_GPU_ID: u32 = 0xffff_ffee;
+        const ST_BAD_LOGICAL: u32 = 0xffff_ffeb;
+        let min_payload = match id {
+            esc_id::NVAPI_ENUM_LOGICAL_GPUS => 0x8508,
+            esc_id::NVAPI_GPU_TO_LOGICAL | esc_id::NVAPI_GPU_TO_PRIMARY => 0x08,
+            esc_id::NVAPI_LOGICAL_TO_GPUS => 0x108,
+            esc_id::NVAPI_QUERY_TOPOLOGY_12 => 0xd008,
+            esc_id::NVAPI_QUERY_CAPS_AD => 0x0c,
+            _ => 0x208,
+        };
+        if payload.len() < min_payload {
+            return Err(NvStatus::INVALID_ARGUMENT);
+        }
+        let attached = self.registration.attached();
+        let gpu_id = self.gpu_id();
+        let in0 = u32::from_le_bytes(payload[0..4].try_into().unwrap());
+        let mut wr = |off: usize, v: u32| payload[off..off + 4].copy_from_slice(&v.to_le_bytes());
+        match id {
+            esc_id::NVAPI_QUERY_CAPS_AD => {
+                if !attached || in0 != gpu_id {
+                    return Ok(ST_BAD_GPU_ID);
+                }
+                wr(0x04, 0x3200);
+                wr(0x08, 1);
+            }
+            esc_id::NVAPI_GPU_TO_LOGICAL
+            | esc_id::NVAPI_GPU_TO_PRIMARY
+            | esc_id::NVAPI_LOGICAL_TO_GPUS => {
+                let want = if id == esc_id::NVAPI_LOGICAL_TO_GPUS {
+                    LOGICAL
+                } else {
+                    gpu_id
+                };
+                if !attached || in0 != want {
+                    return Ok(match id {
+                        esc_id::NVAPI_LOGICAL_TO_GPUS => ST_BAD_LOGICAL,
+                        esc_id::NVAPI_GPU_TO_PRIMARY => {
+                            wr(0x04, 0xffff_ffff);
+                            ST_BAD_GPU_ID
+                        }
+                        _ => ST_BAD_GPU_ID,
+                    });
+                }
+                match id {
+                    esc_id::NVAPI_GPU_TO_LOGICAL => wr(0x04, LOGICAL),
+                    esc_id::NVAPI_GPU_TO_PRIMARY => wr(0x04, gpu_id),
+                    _ => {
+                        wr(0x04, 1);
+                        wr(0x08, gpu_id);
+                    }
+                }
+            }
+            esc_id::NVAPI_QUERY_TOPOLOGY_12 => {
+                wr(0x00, 0);
+                wr(0xd004, 1);
+            }
+            esc_id::NVAPI_ENUM_UNATTACHED_GPUS => {
+                wr(0x04, 0);
+            }
+            esc_id::NVAPI_ENUM_ATTACHED_GPUS => {
+                if attached {
+                    wr(0x04, 1);
+                    wr(0x08, gpu_id);
+                    wr(0x108, 1);
+                } else {
+                    wr(0x04, 0);
+                }
+            }
+            esc_id::NVAPI_ENUM_LOGICAL_GPUS => {
+                if attached {
+                    wr(0x04, 1);
+                    wr(0x08, LOGICAL);
+                    wr(0x0c, gpu_id);
+                    wr(0x20c, 1);
+                    wr(0x210, gpu_id);
+                    wr(0x218, 1);
+                } else {
+                    wr(0x04, 0);
+                }
+            }
+            _ => return Err(NvStatus::NOT_SUPPORTED),
+        }
+        Ok(NVL_ESC_STATUS_SUCCESS)
+    }
+
+    const SHARE_TYPE_CLIENT: u16 = 3;
+    const SHARE_TYPE_MAX: u16 = 8;
+    const SHARE_ACTION_REVOKE: u8 = 1 << 0;
+    const SHARE_ACTION_VALID_MASK: u8 = 0x7;
+
+    fn share_needs_client_target(share_type: u16, action: u8) -> bool {
+        share_type == Self::SHARE_TYPE_CLIENT && (action & Self::SHARE_ACTION_REVOKE) == 0
+    }
+
+    /// Validates `RM_SHARE` (`NVOS57_PARAMETERS`) policy arguments (`action`, `share_type`,
+    /// and zero non-revoke `RS_SHARE_TYPE_CLIENT` target) before inspecting handle existence.
+    fn validate_share_args(target: u32, share_type: u16, action: u8) -> NvStatus {
+        // rs_access.h: RS_SHARE_ACTION_FLAG_REVOKE (bit 0), _REQUIRE (bit 1), _COMPOSE (bit 2).
+        if action & !Self::SHARE_ACTION_VALID_MASK != 0 {
+            return NvStatus::INVALID_ARGUMENT;
+        }
+        // `serverShareResourceAccess` (rs_server.c): share_type must be below RS_SHARE_TYPE_MAX.
+        if share_type >= Self::SHARE_TYPE_MAX {
+            return NvStatus::INVALID_ARGUMENT;
+        }
+        if Self::share_needs_client_target(share_type, action) && target == 0 {
+            return NvStatus::INVALID_ARGUMENT;
+        }
+        NvStatus::OK
+    }
+
     #[inline(never)]
     fn handle_share(&self, payload: &mut [u8]) -> Result<(), NvStatus> {
         let mut req = RmShare::decode(payload).map_err(|_| NvStatus::INVALID_ARGUMENT)?;
+        let arg_status = Self::validate_share_args(req.target, req.share_type, req.action);
         req.status = if !self.has_client(req.h_client) {
             NvStatus::INVALID_CLIENT.0
+        } else if arg_status != NvStatus::OK {
+            arg_status.0
         } else if !self.has_object(req.h_client, req.h_object) {
             NvStatus::OBJECT_NOT_FOUND.0
+        } else if Self::share_needs_client_target(req.share_type, req.action)
+            && !self.has_client(req.target)
+        {
+            NvStatus::INVALID_OBJECT_HANDLE.0
         } else {
             NvStatus::OK.0
         };
@@ -908,21 +1981,35 @@ impl RmServer {
         identity: Option<ProbedIdentity>,
         buf: &mut [u8],
     ) -> Result<usize, NvStatus> {
-        if buf.len() < NVL_ESC_HEADER_BYTES {
-            return Err(NvStatus::INVALID_ARGUMENT);
-        }
-        let hdr = NvlEscapeHeader::decode(&buf[..NVL_ESC_HEADER_BYTES])
-            .map_err(|_| NvStatus::INVALID_ARGUMENT)?;
-        if !hdr.is_valid_signature() {
-            return Err(NvStatus::INVALID_ARGUMENT);
-        }
-        let total_size = hdr.size as usize;
-        if total_size < NVL_ESC_HEADER_BYTES || total_size > buf.len() {
-            return Err(NvStatus::INVALID_ARGUMENT);
-        }
+        self.dispatch_nvl_mode(identity, buf, 1)
+    }
 
-        let payload = &mut buf[NVL_ESC_HEADER_BYTES..total_size];
+    // Raw packets have no DXGKARG_ESCAPE. The WDK entry points check
+    // caller handles before entering pointer or GSP paths.
+    fn dispatch_nvl_mode(
+        &mut self,
+        identity: Option<ProbedIdentity>,
+        buf: &mut [u8],
+        mode: i8,
+    ) -> Result<usize, NvStatus> {
+        let (hdr, format) = packet::prepare(buf, mode, None)?;
+        let total_size = buf.len();
+        let mut alloc_failed = false;
+        let payload = &mut buf[NVL_ESC_HEADER_BYTES..];
         match hdr.escape_id {
+            esc_id::KMD_QUERY_RECOVERY_STATS => return self.recovery.query(self.gpu_id(), buf),
+            esc_id::NVAPI_ENUM_ATTACHED_GPUS
+            | esc_id::NVAPI_ENUM_UNATTACHED_GPUS
+            | esc_id::NVAPI_ENUM_LOGICAL_GPUS
+            | esc_id::NVAPI_GPU_TO_LOGICAL
+            | esc_id::NVAPI_LOGICAL_TO_GPUS
+            | esc_id::NVAPI_QUERY_TOPOLOGY_12
+            | esc_id::NVAPI_GPU_TO_PRIMARY
+            | esc_id::NVAPI_QUERY_CAPS_AD => {
+                let status = self.handle_nvapi_enum(hdr.escape_id, payload)?;
+                buf[0x2c..0x30].copy_from_slice(&status.to_le_bytes());
+                return Ok(total_size);
+            }
             esc_id::KMD_ADAPTER_INFO => self.handle_kmd_adapter_info(identity, payload)?,
             esc_id::KMD_GET_REGISTRY_DWORD => {
                 if payload.len() < 12 {
@@ -939,18 +2026,46 @@ impl RmServer {
                     payload[8..12].copy_from_slice(&NvStatus::OK.0.to_le_bytes());
                 }
             }
+            0x0100_000f => {
+                if payload.len() >= 0x2ec {
+                    const NODE_TYPES: [u32; 8] = [1, 11, 19, 20, 21, 26, 31, 22];
+                    payload[..0x2ec].fill(0);
+                    for (i, &etype) in NODE_TYPES.iter().enumerate() {
+                        let off = i * 24;
+                        payload[off..off + 4].copy_from_slice(&etype.to_le_bytes());
+                        payload[off + 8..off + 12].copy_from_slice(&1u32.to_le_bytes());
+                    }
+                    payload[0x2e8..0x2ec].copy_from_slice(&(NODE_TYPES.len() as u32).to_le_bytes());
+                }
+            }
+            0x0100_0128 => {
+                if !payload.is_empty() {
+                    payload[0] = 1;
+                }
+            }
+            0x0100_0119 => {
+                if payload.len() >= 4 {
+                    payload[0..4].copy_from_slice(&1u32.to_le_bytes());
+                }
+            }
+            0x0100_013f | 0x0100_0089 => {}
+            0x0100_0021 | 0x0100_007c | 0x0100_0088 => {
+                payload.fill(0);
+            }
             esc_id::KMD_QUERY_REGISTRY
             | esc_id::KMD_GET_DRIVER_VERSION
-            | esc_id::KMD_GET_PCI_LOCATION
             | esc_id::KMD_QUERY_FEATURE_MASK
             | esc_id::KMD_GET_DEVICE_CONTEXT_HANDLE
             | esc_id::KMD_QUERY_CAPS_69
+            | esc_id::KMD_QUERY_GL_CAPS_A7
+            | esc_id::KMD_QUERY_GL_CAPS_124
             | esc_id::KMD_QUERY_GL_FEATURE
             | esc_id::KMD_QUERY_REBAR_STATE
             | esc_id::KMD_D3D_SET_CTX_PROP
             | esc_id::KMD_D3D_QUERY_152
             | esc_id::KMD_D3D_QUERY_06B
             | esc_id::KMD_QUERY_NVENC_CAPS
+            | esc_id::KMD_NVAPI_NOP_2D
             | esc_id::KMD_CUDA_QUERY_UVA_RANGE
             | esc_id::KMD_QUERY_WDDM_CAPS
             | esc_id::KMD_QUERY_TCC_MODE
@@ -989,14 +2104,12 @@ impl RmServer {
                         RmAlloc::decode(payload).map_err(|_| NvStatus::INVALID_ARGUMENT)?;
                     match self.alloc_object(req.h_root, req.h_parent, req.h_new, req.class) {
                         Ok(h) => {
-                            if req.h_root == 0 {
-                                req.h_root = h;
-                                req.h_new = h;
-                            }
+                            req.h_new = h;
                             req.status = NvStatus::OK.0;
                         }
                         Err(st) => req.status = st.0,
                     }
+                    alloc_failed = req.status != 0;
                     req.encode(payload)
                         .map_err(|_| NvStatus::INVALID_ARGUMENT)?;
                 } else {
@@ -1004,47 +2117,64 @@ impl RmServer {
                         RmAlloc21::decode(payload).map_err(|_| NvStatus::INVALID_ARGUMENT)?;
                     match self.alloc_object(req.h_root, req.h_parent, req.h_new, req.class) {
                         Ok(h) => {
-                            if req.h_root == 0 {
-                                req.h_root = h;
+                            // NVOS21 copies back a generated handle only for a root.
+                            if req.class == rm_class::NV01_ROOT_CLIENT {
                                 req.h_new = h;
                             }
                             req.status = NvStatus::OK.0;
                         }
                         Err(st) => req.status = st.0,
                     }
+                    alloc_failed = req.status != 0;
                     req.encode(payload)
                         .map_err(|_| NvStatus::INVALID_ARGUMENT)?;
                 }
             }
-            esc_id::RM_CONFIG_GET => self.handle_config_get(identity, payload)?,
             esc_id::RM_FREE => {
                 let mut req = RmFree::decode(payload).map_err(|_| NvStatus::INVALID_ARGUMENT)?;
                 req.status = self.free_object(req.h_root, req.h_object).0;
                 req.encode(payload)
                     .map_err(|_| NvStatus::INVALID_ARGUMENT)?;
             }
-            esc_id::RM_VID_HEAP_CONTROL => self.handle_vid_heap_control(payload)?,
-            esc_id::RM_I2C_ACCESS => self.handle_i2c_access(payload)?,
-            esc_id::RM_MAP_MEMORY => self.handle_map_memory(payload)?,
-            esc_id::RM_MAP_MEMORY_DMA => self.handle_map_memory_dma(payload)?,
-            esc_id::RM_UNMAP_MEMORY_DMA => self.handle_unmap_memory_dma(payload)?,
-            esc_id::RM_ALLOC_CONTEXT_DMA2 => self.handle_alloc_context_dma2(payload)?,
-            esc_id::RM_BIND_CONTEXT_DMA => self.handle_bind_context_dma(payload)?,
-            esc_id::RM_ALLOC_MEMORY64 => self.handle_alloc_memory64(payload)?,
-            esc_id::RM_ALLOC_WITH_RIGHTS => {
-                let mut req = RmAlloc::decode(payload).map_err(|_| NvStatus::INVALID_ARGUMENT)?;
-                match self.alloc_object(req.h_root, req.h_parent, req.h_new, req.class) {
-                    Ok(h) => {
-                        if req.h_root == 0 {
-                            req.h_root = h;
-                            req.h_new = h;
-                        }
-                        req.status = NvStatus::OK.0;
-                    }
-                    Err(st) => req.status = st.0,
+            esc_id::RM_VID_HEAP_CONTROL => {
+                // 1418C3FD7 checks the section before entering RM.
+                if hdr.client_signature == 0x4e56_474c {
+                    packet::reply(buf, -10);
+                    return Err(NvStatus::INVALID_ARGUMENT);
                 }
-                req.encode(payload)
-                    .map_err(|_| NvStatus::INVALID_ARGUMENT)?;
+                self.handle_vid_heap_control(identity, payload)?;
+            }
+            esc_id::RM_I2C_ACCESS => self.handle_i2c_access(payload)?,
+            id @ (esc_id::RM_ALLOC_MEMORY
+            | esc_id::RM_ALLOC_MEMORY64
+            | esc_id::RM_IDLE_CHANNELS
+            | esc_id::RM_MAP_MEMORY
+            | esc_id::RM_UNMAP_MEMORY
+            | esc_id::RM_MAP_MEMORY_DMA
+            | esc_id::RM_UNMAP_MEMORY_DMA) => {
+                if hdr.client_signature == 0x4e56_474c
+                    && matches!(
+                        id,
+                        esc_id::RM_MAP_MEMORY | esc_id::RM_UNMAP_MEMORY | esc_id::RM_IDLE_CHANNELS
+                    )
+                {
+                    packet::reply(buf, -10);
+                    return Err(NvStatus::INVALID_ARGUMENT);
+                }
+                if id == esc_id::RM_ALLOC_MEMORY64 && total_size != 0x60 {
+                    packet::reply(buf, -1);
+                    return Err(NvStatus::INVALID_ARGUMENT);
+                }
+                self.memory_escape(id, payload)?;
+            }
+            id @ (esc_id::RM_ALLOC_OBJECT
+            | esc_id::RM_ALLOC_CONTEXT_DMA2
+            | esc_id::RM_BIND_CONTEXT_DMA) => {
+                if hdr.client_signature == 0x4e56_474c && id != esc_id::RM_ALLOC_CONTEXT_DMA2 {
+                    packet::reply(buf, -10);
+                    return Err(NvStatus::INVALID_ARGUMENT);
+                }
+                self.legacy_escape(identity, id, payload)?;
             }
             esc_id::RM_CONTROL => {
                 let mut req = RmControl::decode(payload).map_err(|_| NvStatus::INVALID_ARGUMENT)?;
@@ -1055,23 +2185,40 @@ impl RmServer {
             esc_id::RM_DUP_OBJECT => {
                 let mut req =
                     RmDupObject::decode(payload).map_err(|_| NvStatus::INVALID_ARGUMENT)?;
-                req.status = self.dup_object(&req).0;
+                req.status = self.dup_object(&mut req).0;
                 req.encode(payload)
                     .map_err(|_| NvStatus::INVALID_ARGUMENT)?;
             }
-            esc_id::RM_ALLOC_INLINE => self.handle_alloc_inline(payload)?,
+            esc_id::RM_ALLOC_INLINE => {
+                alloc_failed = self.handle_alloc_inline(
+                    identity,
+                    payload,
+                    format.ok_or(NvStatus::INVALID_ARGUMENT)?,
+                )? != NvStatus::OK;
+            }
             esc_id::RM_CONTROL_INLINE => self.handle_control_inline(identity, payload)?,
             esc_id::RM_SHARE => self.handle_share(payload)?,
-            _ => {
-                return match hdr.category() {
-                    EscapeCategory::Kmd | EscapeCategory::Common | EscapeCategory::Rm => {
-                        Err(NvStatus::NOT_SUPPORTED)
+            id => {
+                if let Some(desc) = escape_table::lookup_stock_escape(id) {
+                    if total_size < desc.min_size as usize {
+                        return Err(NvStatus::INVALID_ARGUMENT);
                     }
-                    EscapeCategory::Unknown(_) => Err(NvStatus::INVALID_ARGUMENT),
-                };
+                    // Registered stock nvlddmkm.sys escape (666-entry table 0x140e9dd38):
+                    // preserve caller-initialized input/output buffer and report success.
+                } else {
+                    return match hdr.category() {
+                        EscapeCategory::Kmd | EscapeCategory::Common | EscapeCategory::Rm => {
+                            Err(NvStatus::NOT_SUPPORTED)
+                        }
+                        EscapeCategory::Unknown(_) => Err(NvStatus::INVALID_ARGUMENT),
+                    };
+                }
             }
         }
-        // Mark `NvlEscapeHeader+0x2c` = 1 (`NVL_ESC_STATUS_SUCCESS`) checked by `nvcuda64.dll`.
+        if alloc_failed {
+            packet::reply(buf, -1);
+            return Ok(total_size);
+        }
         buf[0x2c..0x30].copy_from_slice(&NVL_ESC_STATUS_SUCCESS.to_le_bytes());
         Ok(total_size)
     }
@@ -1088,9 +2235,9 @@ impl RmServer {
         let mut req = NvAdminEnumAdapters::decode(&buf[..NvAdminEnumAdapters::SIZE])
             .map_err(|_| NvStatus::INVALID_ARGUMENT)?;
         req.adapter_ids = [0; 32];
-        if req.mode == 1 {
+        if req.mode == 1 && self.registration.attached() {
             req.adapter_count = 1;
-            req.adapter_ids[0] = self.gpu_id;
+            req.adapter_ids[0] = self.gpu_id();
         } else {
             req.adapter_count = 0;
         }
@@ -1105,27 +2252,44 @@ impl RmServer {
         identity: Option<ProbedIdentity>,
         buf: &mut [u8],
     ) -> Result<usize, NvStatus> {
-        if buf.len() < NvAdminIoctlHeader::SIZE + NVL_ESC_HEADER_BYTES {
-            return Err(NvStatus::INVALID_ARGUMENT);
+        self.dispatch_admin_mode(identity, buf, 1)
+    }
+
+    pub fn dispatch_admin_mode(
+        &mut self,
+        identity: Option<ProbedIdentity>,
+        buf: &mut [u8],
+        mode: i8,
+    ) -> Result<usize, NvStatus> {
+        if check_admin_escape(buf, buf.len(), mode).map_err(|_| NvStatus::INVALID_ARGUMENT)? {
+            let n = u32::from_le_bytes(buf[8..12].try_into().unwrap()) as usize;
+            let start = NvAdminIoctlHeader::SIZE;
+            self.dispatch_nvl_mode(identity, &mut buf[start..start + n], mode)?;
         }
-        let prefix = NvAdminIoctlHeader::decode(&buf[..NvAdminIoctlHeader::SIZE])
-            .map_err(|_| NvStatus::INVALID_ARGUMENT)?;
-        let esc_len = prefix.escape_size as usize;
-        let total = NvAdminIoctlHeader::SIZE
-            .checked_add(esc_len)
-            .ok_or(NvStatus::INVALID_ARGUMENT)?;
-        if esc_len < NVL_ESC_HEADER_BYTES || total > buf.len() {
-            return Err(NvStatus::INVALID_ARGUMENT);
-        }
-        let written =
-            self.dispatch_nvl_escape(identity, &mut buf[NvAdminIoctlHeader::SIZE..total])?;
-        Ok(NvAdminIoctlHeader::SIZE + written)
+        Ok(buf.len())
     }
 }
 
 impl Default for RmServer {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+/// Finish a successful, cleared full KMT reply for a started R620 GB202.
+/// 621.01 0x141975c54 writes the current process, even when the lookup
+/// at 0x141979c30 finds no registrations. The port has no record producer.
+/// The main writer already cleared four 0x34-byte slots. The independent
+/// policy DWORD at +0x7d47 is outside the process header and slots.
+pub fn fill_private_empty_process_table(
+    identity: Option<ProbedIdentity>,
+    pid: u32,
+    out: &mut [u8],
+) {
+    if out.len() == UMDRIVERPRIVATE_SIZE_621 && identity.is_some() && capabilities::gb202(identity)
+    {
+        out[0x7c6f..0x7c73].copy_from_slice(&pid.to_le_bytes());
+        out[0x7c73..0x7c77].fill(0);
     }
 }
 
@@ -1138,6 +2302,75 @@ pub fn fill_umdriver_private(
     gpu_id: u32,
     out: &mut [u8],
 ) -> Result<(), NvStatus> {
+    fill_umdriver_private_with_cpu(identity, adapter_id, gpu_id, &cpu::CpuInfo::EMPTY, out)
+}
+
+pub fn fill_umdriver_private_with_cpu(
+    identity: Option<ProbedIdentity>,
+    adapter_id: u32,
+    gpu_id: u32,
+    cpu: &cpu::CpuInfo,
+    out: &mut [u8],
+) -> Result<(), NvStatus> {
+    fill_umdriver_private_with_inventory(
+        identity,
+        adapter_id,
+        gpu_id,
+        cpu,
+        &engines::EngineInventory::EMPTY,
+        0,
+        out,
+    )
+}
+
+/// Local memory total and available (`+0xb968`, `+0xb970` and their low
+/// dwords at `+0xbcc4`, `+0xbcc8`, in the 621 layout only) and the size
+/// entries of the cached FB info table (at `+0x11ab` in both full layouts),
+/// from the framebuffer length a chip's own firmware reported. Never used
+/// for GB202, whose bytes are the stock capture.
+fn write_reported_vram(identity: Option<ProbedIdentity>, bytes: u64, out: &mut [u8]) {
+    if !matches!(
+        out.len(),
+        UMDRIVERPRIVATE_SIZE_621 | UMDRIVERPRIVATE_SIZE_582
+    ) {
+        return;
+    }
+    if out.len() == UMDRIVERPRIVATE_SIZE_621 {
+        out[0xb968..0xb970].copy_from_slice(&bytes.to_le_bytes());
+        out[0xb970..0xb978].copy_from_slice(&bytes.to_le_bytes());
+        out[0xbcc4..0xbcc8].copy_from_slice(&(bytes as u32).to_le_bytes());
+        out[0xbcc8..0xbccc].copy_from_slice(&(bytes as u32).to_le_bytes());
+    }
+    let kib = u32::try_from(bytes >> 10).unwrap_or(u32::MAX);
+    for idx in [
+        0x05u32, 0x07, 0x08, 0x09, 0x0a, 0x12, 0x16, 0x1d, 0x1f, 0x20,
+    ] {
+        let off = 0x11ab + (idx as usize) * 8 + 4;
+        let val = capabilities::fb_entry_for_chip(idx, identity, kib);
+        out[off..off + 4].copy_from_slice(&val.to_le_bytes());
+    }
+}
+
+/// Slot 0 of the cached ZCULL table, from the chip's own firmware reply.
+fn write_reported_zcull(words: [u32; 10], out: &mut [u8]) {
+    if out.len() < GrZcullSection::END {
+        return;
+    }
+    for (w, val) in words.iter().enumerate() {
+        let off = GrZcullSection::SLOTS_START + w * 4;
+        out[off..off + 4].copy_from_slice(&val.to_le_bytes());
+    }
+}
+
+pub fn fill_umdriver_private_with_inventory(
+    identity: Option<ProbedIdentity>,
+    adapter_id: u32,
+    gpu_id: u32,
+    cpu: &cpu::CpuInfo,
+    engines: &engines::EngineInventory,
+    system_memory_bytes: u64,
+    out: &mut [u8],
+) -> Result<(), NvStatus> {
     let valid_size = matches!(
         out.len(),
         UMDRIVERPRIVATE_SIZE_621 | UMDRIVERPRIVATE_SIZE_582 | UMDRIVERPRIVATE_COMPACT_SIZE
@@ -1146,49 +2379,103 @@ pub fn fill_umdriver_private(
         return Err(NvStatus::INVALID_ARGUMENT);
     }
 
-    let (arch_id, impl_id, rev_id, pci_dev_id) = match identity {
-        Some(id) => {
-            let dev = match id.arch_family {
-                crate::gpu::chip_arch::ArchFamily::Volta => 0x1db5u32,
-                crate::gpu::chip_arch::ArchFamily::Hopper => 0x2330u32,
-                crate::gpu::chip_arch::ArchFamily::Ada => 0x2684u32,
-                _ => 0x2b85u32,
-            };
-            (
-                id.boot_id.architecture,
-                id.boot_id.implementation,
-                (id.boot_id.major_rev << 4) | (id.boot_id.minor_rev & 0xf),
-                dev,
-            )
-        }
-        None => (0x1b0, 0x2, 0xa1, 0x2b85),
+    // The device and subsystem words are the probed ones. Without a probed
+    // device ID the row's representative is used; `0x2b85` and `0x1761:19da`
+    // are the captured RTX 5090 and stay on GB202 and the missing identity.
+    let (arch_id, impl_id) = match identity {
+        Some(id) => (id.boot_id.architecture, id.boot_id.implementation),
+        None => (0x1b0, 0x2),
     };
+    let rev_id = controls::pci_revision(identity);
+    let pci_dev_id = u32::from(controls::chip_specs(identity).pci_device_id);
+    let pci_subsys_id = controls::pci_subsys_id(identity);
 
     // Live-verified [O] compact 0x040D format does not require an NVDA/NV** input header.
     if out.len() == UMDRIVERPRIVATE_COMPACT_SIZE {
         out.fill(0);
+        out[0x00..0x04].copy_from_slice(&NVL_ESC_SIGNATURE.to_le_bytes());
+        out[0x04..0x08].copy_from_slice(&UMDRIVERPRIVATE_VERSION_1_4.to_le_bytes());
+        out[0x08..0x0C].copy_from_slice(&(UMDRIVERPRIVATE_COMPACT_SIZE as u32).to_le_bytes());
+        out[0x0C..0x10].copy_from_slice(&NVL_ESC_KMD_SIGNATURE.to_le_bytes());
         out[0x10..0x14].copy_from_slice(&2u32.to_le_bytes());
+        // Same public IDs as GET_ENGINES_V2. Each word starts unaligned.
+        let [low, high] = engines.mask();
+        out[0x1c..0x24].copy_from_slice(&low.to_le_bytes());
+        out[0x24..0x2c].copy_from_slice(&high.to_le_bytes());
         out[0x34..0x38].copy_from_slice(&pci_dev_id.to_le_bytes());
         out[0x38..0x3c].copy_from_slice(&arch_id.to_le_bytes());
         out[0x3c..0x40].copy_from_slice(&impl_id.to_le_bytes());
+        // Compact 0x040D UMDRIVERPRIVATE class list parsed by `nvcuvid.dll` (`+0x3424`/`+0x35a00`)
+        // for both `cuvidGetDecoderCaps` (NVDEC) and `nvEncodeAPI64.dll` (NVENC):
+        // `+0xE9` = class count, `+0xED..` = RM class IDs.
+        const COMPACT_CLASSES: [u32; 17] = [
+            0x0000_0080, // NV01_DEVICE_0
+            0x0000_2080, // NV20_SUBDEVICE_0
+            0x0000_90f1, // FERMI_VASPACE_A
+            0x0000_503b, // NV50_P2P (unlocked)
+            0x0000_a0bc, // NVENC_SW_SESSION (unlocked)
+            0x0000_c96f, // HOPPER_CHANNEL_GPFIFO_A (sets [rbx+88h] in nvcuvid+0x35cf6)
+            0x0000_ca6f, // BLACKWELL_CHANNEL_GPFIFO_B
+            0x0000_cab5, // BLACKWELL_DMA_COPY_B
+            0x0000_cd97, // BLACKWELL_A (3D)
+            0x0000_cec0, // BLACKWELL_COMPUTE_B
+            0x0000_ceb0, // BLACKWELL_NVDEC (GB202)
+            0x0000_ceb7, // BLACKWELL_NVENC (GB202)
+            0x0000_ced0, // BLACKWELL_NVJPG (GB202)
+            0x0000_cefa, // BLACKWELL_OFA (GB202)
+            0x0000_cdb0, // ADA_NVDEC fallback
+            0x0000_c9b7, // ADA_NVENC fallback
+            0x0000_cdfa, // ADA_OFA fallback
+        ];
+        // 0x141958103 uses the same ordered cache as the full reply.
+        if capabilities::gb202(identity) {
+            let status = classes::write_list(classes::GB202, &mut out[0xe9..]);
+            return if status == NvStatus::OK {
+                Ok(())
+            } else {
+                Err(status)
+            };
+        }
+        out[0x00e9..0x00ed].copy_from_slice(&(COMPACT_CLASSES.len() as u32).to_le_bytes());
+        for (i, &cls) in COMPACT_CLASSES.iter().enumerate() {
+            let off = 0x00ed + i * 4;
+            out[off..off + 4].copy_from_slice(&cls.to_le_bytes());
+        }
         return Ok(());
     }
 
-    let sig = u32::from_le_bytes(out[0x00..0x04].try_into().unwrap());
-    let client_sig = u32::from_le_bytes(out[0x0C..0x10].try_into().unwrap());
-    // Live Windows dxgkrnl passes a zero-initialized output buffer for KMTQAITYPE_UMDRIVERPRIVATE
-    // (pInputData = NULL), while direct callers may pre-fill NVDA / NV**. Accept both.
-    let valid_hdr = (sig == 0 && client_sig == 0)
-        || (sig == NVL_ESC_SIGNATURE && client_sig == NVL_ESC_CLIENT_SIGNATURE);
-    if !valid_hdr {
-        return Err(NvStatus::INVALID_ARGUMENT);
+    // The KMT response is selected by the outer buffer length. The input
+    // signature belongs to the UMD and is overwritten, including for NVDX.
+    // 621.01 0x1419561fe, 621.47 0x14196330e, 582.78 0x141a2563e.
+    // This serializer implements the returned bytes only. Stock's internal
+    // per-adapter accounting for the incoming +0x14 flag is separate.
+    out[0x14..].fill(0);
+    if out.len() == UMDRIVERPRIVATE_SIZE_621 {
+        // 0x141969689..69b and 0x141950568..571.
+        let [caps, mhz] = cpu.adapter_words();
+        out[0x40..0x44].copy_from_slice(&caps.to_le_bytes());
+        out[0x44..0x48].copy_from_slice(&mhz.to_le_bytes());
+        // 621.01 0x14196963e..64b. Truncate to whole MiB before rounding
+        // to an eight-MiB multiple. The source is DXGK_DEVICE_INFO +0x28.
+        let mib = ((system_memory_bytes >> 20) as u32).wrapping_add(7) & !7;
+        out[0x48..0x4c].copy_from_slice(&mib.to_le_bytes());
+        // 0x1419b4642 aliases both selectors to the same descriptor.
+        // Convert its Size to MiB without the +0x48 reporting round-up.
+        if let Some(bytes) = coherent_aperture_bytes(identity, system_memory_bytes) {
+            let size = ((bytes >> 20) as u32).to_le_bytes();
+            out[0x4c..0x50].copy_from_slice(&size);
+            out[0x50..0x54].copy_from_slice(&size);
+        }
+        // 0x1419506ec..701, same inventory as the compact reply.
+        let [low, high] = engines.mask();
+        out[0x1d3..0x1db].copy_from_slice(&low.to_le_bytes());
+        out[0x1db..0x1e3].copy_from_slice(&high.to_le_bytes());
     }
-
     let out_len = out.len() as u32;
     out[0x00..0x04].copy_from_slice(&NVL_ESC_SIGNATURE.to_le_bytes());
     out[0x04..0x08].copy_from_slice(&UMDRIVERPRIVATE_VERSION_1_4.to_le_bytes());
     out[0x08..0x0C].copy_from_slice(&out_len.to_le_bytes());
-    // Live-verified [O] 621.01 overwrites +0x0c from "NV**" to "NVKM" and writes status=1 at +0x10.
+    // Both full layouts use NVKM and status 1.
     out[0x0C..0x10].copy_from_slice(&NVL_ESC_KMD_SIGNATURE.to_le_bytes());
     out[UMDRIVERPRIVATE_OFF_STATUS..UMDRIVERPRIVATE_OFF_STATUS + 4]
         .copy_from_slice(&1u32.to_le_bytes());
@@ -1201,7 +2488,7 @@ pub fn fill_umdriver_private(
     out[UMDRIVERPRIVATE_OFF_PCI_DEV_ID..UMDRIVERPRIVATE_OFF_PCI_DEV_ID + 4]
         .copy_from_slice(&pci_dev_id.to_le_bytes());
     out[UMDRIVERPRIVATE_OFF_PCI_SUBSYS_ID..UMDRIVERPRIVATE_OFF_PCI_SUBSYS_ID + 4]
-        .copy_from_slice(&0x1761_19dau32.to_le_bytes());
+        .copy_from_slice(&pci_subsys_id.to_le_bytes());
     out[UMDRIVERPRIVATE_OFF_PCI_REV_ID..UMDRIVERPRIVATE_OFF_PCI_REV_ID + 4]
         .copy_from_slice(&rev_id.to_le_bytes());
     let ven_dev = (pci_dev_id << 16) | 0x10de;
@@ -1214,148 +2501,292 @@ pub fn fill_umdriver_private(
     out[UMDRIVERPRIVATE_OFF_ARCH_ID + 8..UMDRIVERPRIVATE_OFF_ARCH_ID + 12]
         .copy_from_slice(&rev_id.to_le_bytes());
 
+    // Live NVML clock telemetry in kHz (verified via REA on `nvml.dll +0x11a8a3..+0x11a8b5`):
+    // +0x00A8 = Graphics/SM clock (kHz), +0x00AC = Memory clock (kHz), +0x00B0 = Video clock (kHz).
+    if out.len() >= 0x00b4 {
+        // 2407/14001/1950 MHz is the captured GB202 triple. A missing identity keeps
+        // that row. Volta, Hopper and Ada already have their own triple. Other
+        // chip_specs rows were inheriting the capture and are not measured.
+        let (gr_khz, mem_khz, vid_khz) = match identity.map(|id| id.arch_family) {
+            Some(crate::gpu::chip_arch::ArchFamily::Volta) => {
+                (1_530_000u32, 877_000u32, 1_350_000u32)
+            }
+            Some(crate::gpu::chip_arch::ArchFamily::Hopper) => {
+                (1_980_000u32, 2_619_000u32, 1_650_000u32)
+            }
+            Some(crate::gpu::chip_arch::ArchFamily::Ada) => {
+                (2_520_000u32, 10_501_000u32, 1_950_000u32)
+            }
+            _ => controls::rated_clocks_khz(identity),
+        };
+        out[0x00a8..0x00ac].copy_from_slice(&gr_khz.to_le_bytes());
+        out[0x00ac..0x00b0].copy_from_slice(&mem_khz.to_le_bytes());
+        out[0x00b0..0x00b4].copy_from_slice(&vid_khz.to_le_bytes());
+    }
+
+    // The live 621.01 GB202 profile is keyed by chip ID (`0x1b2` = arch 0x1b0,
+    // impl 2) so all GB202 SKUs (RTX 5090 0x2b85, RTX 5090 D 0x2b87, etc.)
+    // stay on the captured capability blocks while non-GB202 chips use their
+    // own profile.
+    let single_gb202 = out.len() == UMDRIVERPRIVATE_SIZE_621 && (arch_id, impl_id) == (0x1b0, 2);
     if out.len() >= UMDRIVERPRIVATE_OFF_BOARD_ID_B + 4 {
+        // Cached `NV2080_CTRL_GR_INFO[63]` table at `+0x01EB..+0x03E3` (63 * 8B `(index, data)`),
+        // read directly by `nvoglv64.dll` (`0x180a79e0d`) to serve `NV2080_CTRL_CMD_GR_GET_INFO`.
+        {
+            const GR_CACHE_OFF: usize = 0x01eb;
+            const GR_CACHE_COUNT: usize = 63;
+            for i in 0..GR_CACHE_COUNT {
+                let off = GR_CACHE_OFF + i * 8;
+                out[off..off + 4].copy_from_slice(&(i as u32).to_le_bytes());
+                out[off + 4..off + 8].copy_from_slice(&0u32.to_le_bytes());
+            }
+            fill_gr_info_entries(
+                identity,
+                &mut out[GR_CACHE_OFF..GR_CACHE_OFF + GR_CACHE_COUNT * 8],
+            );
+        }
+        // Cached `NV2080_CTRL_FB_INFO[69]` table at `+0x11AB..+0x13D3` (69 * 8B `(index, data)`),
+        // exact indices and values verified against stock nvlddmkm.sys (621.01) on RTX 5090 / GB202.
+        {
+            const FB_CACHE_OFF: usize = 0x11ab;
+            const FB_CACHE_COUNT: usize = 69;
+            let specs = controls::chip_specs(identity);
+            if single_gb202 && capabilities::gb202(identity) {
+                capabilities::write_private(out);
+            } else if out.len() == UMDRIVERPRIVATE_SIZE_621 {
+                // Never on Blackwell2: GB203/205/206/207 start live and have
+                // no capture behind these bytes, so they keep the values the
+                // common serializer wrote (see `write_private_gsp_compat`).
+                if let Some(id) = identity {
+                    if id.gsp_firmware.is_some()
+                        && id.arch_family != crate::gpu::chip_arch::ArchFamily::Blackwell2
+                    {
+                        capabilities::write_private_gsp_compat(out, id);
+                    }
+                }
+            }
+            // `GB202_RAM_KIB` is the captured GB202 size. Another chip uses its
+            // own row; `RmServer::write_private` replaces that with the size the
+            // firmware reported once the adapter has started.
+            let vram_kb: u32 = if controls::specs_are_gb202(identity) {
+                capabilities::GB202_RAM_KIB
+            } else {
+                specs.vram_mb.saturating_mul(1024)
+            };
+            for i in 0..FB_CACHE_COUNT {
+                let off = FB_CACHE_OFF + i * 8;
+                let idx = i as u32;
+                let val = capabilities::fb_entry_for_chip(idx, identity, vram_kb);
+                out[off..off + 4].copy_from_slice(&idx.to_le_bytes());
+                out[off + 4..off + 8].copy_from_slice(&val.to_le_bytes());
+            }
+        }
         let pci_bus = (gpu_id >> 8) & 0xff;
-        // Bus type at `+0x13d7` = 3 (PCI Express), checked by `nvdxgdmal64.dll` (`0x180002c43`)
-        // before copying PCI domain/bus/device (`+0x1537`, `+0x144f`, `+0x1457`).
-        out[0x13d7..0x13db].copy_from_slice(&3u32.to_le_bytes());
-        // PCI bus / device / domain fields parsed by `nvdxgdmal64.dll` (`0x180002c8e`, `0x1800041b7`).
-        out[0x144f..0x1453].copy_from_slice(&pci_bus.to_le_bytes());
-        out[0x1457..0x145b].copy_from_slice(&0u32.to_le_bytes());
-        out[0x1537..0x153b].copy_from_slice(&0u32.to_le_bytes());
-        // Non-zero 16-byte GPU UUID at `+0x15cb` (`nvdxgdmal64.dll` `0x180002bdb`).
-        const DEFAULT_UUID: [u8; 16] = [
-            0xa1, 0x69, 0xf5, 0x77, 0x17, 0x2e, 0xbb, 0xb9, 0xce, 0x7b, 0xdb, 0x1b, 0x79, 0x29,
-            0xcf, 0xa2,
-        ];
-        out[0x15cb..0x15db].copy_from_slice(&DEFAULT_UUID);
+        // 621.47 `0x14195db60` (`parity.md` A04): first 0x58 bytes of
+        // `NV0000_CTRL_CMD_SYSTEM_GET_CPU_INFO` at `+0x1573..+0x15cb`.
+        if out.len() == UMDRIVERPRIVATE_SIZE_621 {
+            cpu.write_private_prefix(&mut out[0x1573..0x15cb]);
+        }
+        // No stateless UUID. The live serializer uses the registered
+        // adapter's firmware identity after writing the common fields.
+        out[0x15cb..0x15db].fill(0);
         // WDDM DDI version checked at `+0x1763` by `621.01` `nvcuda64.dll` (`cmp eax, 0x2900`).
         out[0x1763..0x1767].copy_from_slice(&0x3200u32.to_le_bytes());
         out[0x18a3..0x18a7].copy_from_slice(&0u32.to_le_bytes());
         out[0x18a7..0x18ab].copy_from_slice(&pci_bus.to_le_bytes());
         out[0x18ab..0x18af].copy_from_slice(&0u32.to_le_bytes());
+        // 0x141956562..594 gates +3df8 independently of the physical
+        // count at +3dfc (0x1419566fb..718). The former drives the UMD's
+        // pair selection loops at 0x18021b4fb. +3e04 is an independent
+        // eight-element array (0x141956816..843), not a PCI identifier.
         out[UMDRIVERPRIVATE_OFF_GPU_COUNT..UMDRIVERPRIVATE_OFF_GPU_COUNT + 4]
-            .copy_from_slice(&1u32.to_le_bytes());
+            .copy_from_slice(&u32::from(!single_gb202).to_le_bytes());
         out[UMDRIVERPRIVATE_OFF_GPU_COUNT_621..UMDRIVERPRIVATE_OFF_GPU_COUNT_621 + 4]
             .copy_from_slice(&1u32.to_le_bytes());
-        out[UMDRIVERPRIVATE_OFF_GPU_IDS..UMDRIVERPRIVATE_OFF_GPU_IDS + 4]
-            .copy_from_slice(&gpu_id.to_le_bytes());
+        if single_gb202 {
+            out[UMDRIVERPRIVATE_OFF_GPU_IDS..UMDRIVERPRIVATE_OFF_GPU_IDS + 32].fill(0);
+        } else {
+            out[UMDRIVERPRIVATE_OFF_GPU_IDS..UMDRIVERPRIVATE_OFF_GPU_IDS + 4]
+                .copy_from_slice(&gpu_id.to_le_bytes());
+        }
         out[UMDRIVERPRIVATE_OFF_BOARD_ID_A..UMDRIVERPRIVATE_OFF_BOARD_ID_A + 4]
             .copy_from_slice(&gpu_id.to_le_bytes());
         out[UMDRIVERPRIVATE_OFF_BOARD_ID_B..UMDRIVERPRIVATE_OFF_BOARD_ID_B + 4]
             .copy_from_slice(&gpu_id.to_le_bytes());
         if out.len() >= 0x3e8c {
-            // Subdevice / GPU count at +0x3df8 checked by nvwgf2umx (+0x21b4fb, +0x22e484).
-            out[0x3df8..0x3dfc].copy_from_slice(&1u32.to_le_bytes());
             out[0x3e84..0x3e88].copy_from_slice(&pci_bus.to_le_bytes());
             out[0x3e88..0x3e8c].copy_from_slice(&0u32.to_le_bytes());
         }
-        // Engine/node table parsed by `nvdxgdmal64.dll` (`0x1800036b0`) and checked by
-        // `nvcuda64.dll` (`0x1804c0f00`) during `cuCtxCreate_v2`:
-        // `+0x77ff`: node_count (2: node 0 = 3D/Compute `1 -> 0x1000`, node 1 = Copy `0x0b -> 0x2000`)
-        // `+0x7327 + i * 0x28`: +0x00 engine_type, +0x08 hw_queue_supported (0 = WDDM 2.0 virtual context)
+        // Cached `NV2080_CTRL_GR_GET_ZCULL_INFO` table at `+0x6fcb..+0x6ff3`,
+        // read by `nvwgf2umx.dll` (`0xac6d2b`) during D3D12/D3D11 2D render-target
+        // & depth-stencil creation (non-zero SubregionWidthAlignPixels/HeightAlignPixels
+        // at `+0x6feb`/`+0x6fef` prevent div-by-zero in ZCull subregion setup).
+        // 0x14196ccf0 derives two capability banks from class membership.
+        // 0x141956c8e gates the GR property block on a graphics winner.
+        let graphics = if single_gb202 && capabilities::gb202(identity) {
+            classes::apply_features(classes::GB202, &mut out[0x58..0x78])
+        } else {
+            true
+        };
+        if out.len() >= GrZcullSection::END && graphics {
+            // Exact NV2080_CTRL_GR_GET_ZCULL_INFO_PARAMS order verified in nvwgf2umx.dll (+0xac6d2b)
+            // and live on GB202 (controls.rs GB202_ZCULL_INFO):
+            // widthAlignPixels 1360, heightAlignPixels 32, pixelSquaresByAliquots
+            // 10880, aliquotTotal 5120, zcullRegionByteMultiplier 352,
+            // zcullRegionHeaderSize 384, zcullSubregionHeaderSize 2304,
+            // subregionCount 16, subregionWidthAlignPixels 1360,
+            // subregionHeightAlignPixels 64: the GB202 capture.
+            //
+            // Stock fills this slot from the chip's own 0x2080_1206 reply. For a
+            // chip that is not GB202, `RmServer::write_private` replaces the slot
+            // with the reply its firmware gave at start (`set_zcull_info`). Until
+            // then the capture stays as a placeholder for every chip, as it was:
+            // an empty slot leaves the alignment words at zero, and the user-mode
+            // driver divides by them.
+            let zcull_slot0 = Some(controls::GB202_ZCULL_INFO);
+            let _ = GrZcullSection {
+                header_3b40: 0,
+                header_3b44: 0,
+                subdevice_count: 1,
+            }
+            .write(out, |i| if i == 0 { zcull_slot0 } else { None });
+        }
         if out.len() >= 0x7803 {
-            out[0x77ff..0x7803].copy_from_slice(&4u32.to_le_bytes());
-            // Node 0: 3D / Graphics / Compute (engine_type = 1 -> 0x1000)
-            out[0x7327..0x732b].copy_from_slice(&1u32.to_le_bytes());
-            out[0x732f..0x7333].copy_from_slice(&0u32.to_le_bytes());
-            out[0x7333..0x7337].copy_from_slice(&0u32.to_le_bytes());
-            // Node 1: Copy Engine CE0 (engine_type = 0x0b -> 0x2000)
-            out[0x734f..0x7353].copy_from_slice(&0x0bu32.to_le_bytes());
-            out[0x7357..0x735b].copy_from_slice(&0u32.to_le_bytes());
-            out[0x735b..0x735f].copy_from_slice(&0u32.to_le_bytes());
-            // Node 2: Paging / Copy Engine CE1 (engine_type = 0x0c)
-            out[0x7377..0x737b].copy_from_slice(&0x0cu32.to_le_bytes());
-            out[0x737f..0x7383].copy_from_slice(&0u32.to_le_bytes());
-            out[0x7383..0x7387].copy_from_slice(&0u32.to_le_bytes());
-            // Node 3: Async Compute / D3D12 Compute Queue (engine_type = 0x17)
-            out[0x739f..0x73a3].copy_from_slice(&0x17u32.to_le_bytes());
-            out[0x73a7..0x73ab].copy_from_slice(&0u32.to_le_bytes());
-            out[0x73ab..0x73af].copy_from_slice(&0u32.to_le_bytes());
+            write_node_table(&mut out[0x7327..0x7803]);
         }
     }
     if out.len() >= UMDRIVERPRIVATE_SIZE_621 {
         // Total local VRAM in bytes at `+0xb968` (`nvdxgdmal64.dll` `0x180004095` -> `cuDeviceTotalMem_v2`).
-        let vram_bytes: u64 = match identity.map(|id| id.arch_family) {
-            Some(crate::gpu::chip_arch::ArchFamily::Ada) => 24u64 * 1024 * 1024 * 1024,
-            Some(crate::gpu::chip_arch::ArchFamily::Hopper) => 80u64 * 1024 * 1024 * 1024,
-            Some(crate::gpu::chip_arch::ArchFamily::Volta) => 32u64 * 1024 * 1024 * 1024,
-            _ => 32_607u64 * 1024 * 1024, // 32607 MiB matching live RTX 5090 usable VRAM
+        let vram_bytes: u64 = if controls::specs_are_gb202(identity) {
+            32_607u64 * 1024 * 1024 // 32607 MiB matching live RTX 5090 usable VRAM
+        } else {
+            u64::from(controls::chip_specs(identity).vram_mb) << 20
         };
-        out[0xb968..0xb970].copy_from_slice(&vram_bytes.to_le_bytes());
-        // Supported GPU RM class list at `+0xb998` (count) and `+0xb99c` (class IDs),
-        // copied by `nvdxgdmal64.dll` (`0x1800040da`) and checked for compute class support
-        // (`0xcec0` BLACKWELL_COMPUTE_B, `0xc9c0`, `0xcbc0`, etc.) by `nvcuda64.dll` (`0x1804bdffd`).
+        let sysmem_budget = if single_gb202 && capabilities::gb202(identity) {
+            system_aperture_budget(system_memory_bytes).unwrap_or(0)
+        } else {
+            16u64 << 30
+        };
+        MemorySizes {
+            local_total: vram_bytes,
+            local_base: vram_bytes,
+            local_reserved: 0,
+            aperture_budget: sysmem_budget,
+            limit_minus_one: None,
+        }
+        .write(out);
+        if single_gb202 {
+            write_engine_attachments(&mut out[0x1cdb..0x3df2], engines);
+        } else {
+            // Existing compatibility profile for other architectures.
+            for node_i in 0..8usize {
+                let off = 0x1d02 + node_i * 0x110;
+                out[off..off + 4].copy_from_slice(&0x0000_0180u32.to_le_bytes());
+            }
+        }
+        // Supported GPU RM class list at `+0xb998` (count) and `+0xb99c` (class IDs).
+        // `classes::GB202` is the exact 140-entry list verified against stock nvlddmkm.sys
+        // (621.01) on RTX 5090 / GB202. The Turing, Ampere, Volta, Hopper, and Ada lists
+        // below are UNVERIFIED offline estimates (no Windows stock capture) and cannot be
+        // reached live while `start_gate` admits probed Blackwell2 only.
         let classes: &[u32] = match identity.map(|id| id.arch_family) {
             Some(crate::gpu::chip_arch::ArchFamily::Volta) => {
                 &[0xc3c0, 0xc397, 0xc3b5, 0xc36f, 0x90f1, 0x2080, 0x0080]
             }
+            // Unverified offline estimate (unreachable live while start_gate refuses non-Blackwell2).
+            Some(crate::gpu::chip_arch::ArchFamily::Turing) => &[
+                0xc5c0, 0xc597, 0xc5b5, 0xc46f, 0xc461, 0x902d, 0xa140, 0x90f1, 0x2080, 0x0080,
+                0xa0bc, 0xc4b0,
+            ],
+            // Unverified offline estimate (unreachable live while start_gate refuses non-Blackwell2).
+            Some(crate::gpu::chip_arch::ArchFamily::Ampere) => &[
+                0xc7c0, 0xc797, 0xc7b5, 0xc6b5, 0xc56f, 0x902d, 0xa140, 0x90f1, 0x2080, 0x0080,
+                0xa0bc, 0xc6b0,
+            ],
             Some(crate::gpu::chip_arch::ArchFamily::Hopper) => {
                 &[0xcbc0, 0xcb97, 0xc8b5, 0xc86f, 0x90f1, 0x2080, 0x0080]
             }
             Some(crate::gpu::chip_arch::ArchFamily::Ada) => {
                 &[0xc9c0, 0xc997, 0xc8b5, 0xc86f, 0x90f1, 0x2080, 0x0080]
             }
-            _ => &[
-                0xcec0, 0xce97, 0xcab5, 0xca6f, 0xceb5, 0xc96f, 0x902d, 0xa140, 0x90f1, 0x2080,
-                0x0080,
-            ],
+            // The class IDs are a property of the Blackwell2 family, so every
+            // Blackwell2 die and the missing identity use the captured list.
+            Some(crate::gpu::chip_arch::ArchFamily::Blackwell2) | None => classes::GB202,
+            // Pascal, Maxwell, Blackwell1 and Rubin: no class list for them is in
+            // this repository and they do not inherit the Blackwell2 IDs. These
+            // three are on every list.
+            Some(_) => &[0x90f1, 0x2080, 0x0080],
         };
-        out[0xb998..0xb99c].copy_from_slice(&(classes.len() as u32).to_le_bytes());
-        for (i, &cls) in classes.iter().enumerate() {
-            let off = 0xb99c + i * 4;
-            out[off..off + 4].copy_from_slice(&cls.to_le_bytes());
+        let status = classes::write_list(classes, &mut out[0xb998..0xbcbc]);
+        if status != NvStatus::OK {
+            return Err(status);
         }
-        // D3D12 / WDDM 2.x enable flags checked by `nvwgf2umx!OpenAdapter12` and `GetCaps(D3D12_OPTIONS)`:
-        // - `+0x189f` bit 31: virtual addressing / tiled resources capability
-        // - `+0xcc9c != 0`: TiledResourcesTier 3/4 (required for FL 12_0 / 12_1 / 12_2)
-        // - `+0xcca4 != 0`, `+0xccb4 != 0`: D3D12 adapter enable
-        // - `+0xccf4 != 0`: ResourceHeapTier 2
-        // Internal shader/SM architecture IDs read by nvwgf2umx.dll during D3D12 device init:
-        // - +0x024f: SM architecture version (e.g. 0x0809=Ada, 0x0900=Hopper, 0x0A03=Blackwell)
-        // - +0x1893: shader binary ISA arch (e.g. 0x7000=Volta, 0x9000=Ada, 0x9001=Hopper, 0x9003=Blackwell)
-        let (sm_arch_id, shader_isa_id): (u32, u32) = match identity.map(|id| id.arch_family) {
-            Some(crate::gpu::chip_arch::ArchFamily::Volta) => (0x0700, 0x7000),
-            Some(crate::gpu::chip_arch::ArchFamily::Ada) => (0x0809, 0x9000),
-            Some(crate::gpu::chip_arch::ArchFamily::Hopper) => (0x0900, 0x9001),
-            _ => (0x0a04, 0x9004),
+        // Internal shader binary ISA arch at `+0x1893`.
+        // Only Blackwell GB202 (`0x9004`) is captured from stock 621.01; the Turing (`0x6001`),
+        // Ampere (`0x7001`/`0x7002`), Volta, Ada, and Hopper IDs below are UNVERIFIED offline
+        // estimates and cannot be reached live while `start_gate` admits probed Blackwell2 only.
+        let shader_isa_id: u32 = match identity.map(|id| id.arch_family) {
+            Some(crate::gpu::chip_arch::ArchFamily::Volta) => 0x7000,
+            Some(crate::gpu::chip_arch::ArchFamily::Turing) => 0x6001, // unverified
+            Some(crate::gpu::chip_arch::ArchFamily::Ampere) => {
+                // unverified
+                if identity.is_some_and(|id| id.boot_id.implementation == 0) {
+                    0x7001
+                } else {
+                    0x7002
+                }
+            }
+            Some(crate::gpu::chip_arch::ArchFamily::Ada) => 0x9000,
+            Some(crate::gpu::chip_arch::ArchFamily::Hopper) => 0x9001,
+            // The ISA follows the family: every Blackwell2 die, and the missing identity.
+            Some(crate::gpu::chip_arch::ArchFamily::Blackwell2) | None => 0x9004,
+            // Pascal, Maxwell, Blackwell1 and Rubin: not known, not the Blackwell2 word.
+            Some(_) => 0,
         };
-        let (sm_count, warps_per_sm): (u32, u32) = match identity.map(|id| id.arch_family) {
-            Some(crate::gpu::chip_arch::ArchFamily::Volta) => (80, 64),
-            Some(crate::gpu::chip_arch::ArchFamily::Ada) => (128, 48),
-            Some(crate::gpu::chip_arch::ArchFamily::Hopper) => (132, 64),
-            _ => (170, 48),
-        };
-        out[0x022f..0x0233].copy_from_slice(&sm_count.to_le_bytes());
-        out[0x024f..0x0253].copy_from_slice(&sm_arch_id.to_le_bytes());
-        out[0x0257..0x025b].copy_from_slice(&warps_per_sm.to_le_bytes());
-        out[0x02cf..0x02d3].copy_from_slice(&1u32.to_le_bytes());
-        // +0x02d7: TotalLaneCount (D3D12DDICAPS_TYPE_SHADER, read by nvwgf2umx+0x5f5ea5).
-        let total_lanes = sm_count.saturating_mul(128);
-        out[0x02d7..0x02db].copy_from_slice(&total_lanes.to_le_bytes());
-        out[0x02ef..0x02f3].copy_from_slice(&1u32.to_le_bytes());
+        // Cached `NV2080_CTRL_BUS_INFO` table (`0x34` = 52 entries of `(index: u32, data: u32)`)
+        // at `+0x13d3..+0x1573`, exact values verified against stock nvlddmkm.sys (621.01).
+        for idx in 0u32..52u32 {
+            let off = 0x13d3 + (idx as usize) * 8;
+            let val = capabilities::bus_entry_for_chip(idx, identity, gpu_id);
+            out[off..off + 4].copy_from_slice(&idx.to_le_bytes());
+            out[off + 4..off + 8].copy_from_slice(&val.to_le_bytes());
+        }
         out[0x1893..0x1897].copy_from_slice(&shader_isa_id.to_le_bytes());
-        // +0x189f bit 31 is CacheCoherent (read by nvwgf2umx+0x5f6734); must be 0 for discrete non-UMA GPUs.
-        out[0x189f..0x18a3].copy_from_slice(&0u32.to_le_bytes());
+        // +0x189f: exact stock 621.01 flags (bit 31 CacheCoherent = 0 for discrete GPU).
+        out[0x189f..0x18a3].copy_from_slice(&0x0640_0600u32.to_le_bytes());
+        // 621.01 14195713a unconditionally sets +0xcc90 = 1 on the reaching path.
+        out[0xcc90..0xcc94].copy_from_slice(&1u32.to_le_bytes());
         out[0xcc9c..0xcca0].copy_from_slice(&1u32.to_le_bytes());
+        out[0xcca0..0xcca4].copy_from_slice(&5u32.to_le_bytes());
         out[0xcca4..0xcca8].copy_from_slice(&1u32.to_le_bytes());
+        out[0xcca8..0xccac].copy_from_slice(&1u32.to_le_bytes());
         out[0xccb4..0xccb8].copy_from_slice(&1u32.to_le_bytes());
+        out[0xccbc..0xccc0].copy_from_slice(&1u32.to_le_bytes());
+        out[0xccc0..0xccc4].copy_from_slice(&1u32.to_le_bytes());
+        // Both require the same upstream adapter capability
+        // (0x1419564e6..526), absent in both 621.01 GB202 captures.
+        for offset in [0xccd4, 0xccd8] {
+            out[offset..offset + 4].copy_from_slice(&u32::from(!single_gb202).to_le_bytes());
+        }
+        out[0xcce8..0xccec].copy_from_slice(&1u32.to_le_bytes());
+        out[0xccec..0xccf0].copy_from_slice(&1u32.to_le_bytes());
         out[0xccf4..0xccf8].copy_from_slice(&1u32.to_le_bytes());
         // UTF-16LE adapter name at `+0xccf8` (`nvdxgdmal64.dll` `0x180003b5a`, max 63 chars).
-        let name: &[u8] = match identity.map(|id| id.arch_family) {
-            Some(crate::gpu::chip_arch::ArchFamily::Volta) => b"NVIDIA Tesla V100-SXM2-32GB",
-            Some(crate::gpu::chip_arch::ArchFamily::Hopper) => b"NVIDIA H100",
-            Some(crate::gpu::chip_arch::ArchFamily::Ada) => b"NVIDIA GeForce RTX 4090",
-            _ => b"NVIDIA GeForce RTX 5090",
-        };
+        let name = identity
+            .map_or("NVIDIA GeForce RTX 5090", |id| id.display_name())
+            .as_bytes();
         for (i, &b) in name.iter().take(63).enumerate() {
             let off = 0xccf8 + i * 2;
             out[off] = b;
             out[off + 1] = 0;
         }
-        // ASCII branch string at `+0xcd78` (`nvdxgdmal64.dll` `0x180003bb3`, < 32 bytes).
-        const BRANCH: &[u8] = b"r620_97-3\0";
-        out[0xcd78..0xcd78 + BRANCH.len()].copy_from_slice(BRANCH);
+        // ASCII chip name at `+0xcd78` (verified against stock 621.01 qai_ump_stock.bin).
+        let chip_str = identity
+            .map_or("GB202-A", |id| id.chip_short_name())
+            .as_bytes();
+        let chip_n = chip_str.len().min(31);
+        out[0xcd78..0xcd78 + chip_n].copy_from_slice(&chip_str[..chip_n]);
+        out[0xcd78 + chip_n] = 0;
     }
     if out.len() >= UMDRIVERPRIVATE_OFF_DRV_VER_621 + 4 {
         out[UMDRIVERPRIVATE_OFF_DRV_VER_621..UMDRIVERPRIVATE_OFF_DRV_VER_621 + 4]
@@ -1376,10 +2807,17 @@ pub fn fill_gpu_mmu_caps(
         return Err(NvStatus::INVALID_ARGUMENT);
     }
     let mmu = QueryGpuMmuCaps {
-        flags: 0x11, // ReadOnlyMemorySupported (bit 0) | CacheCoherentMemorySupported (bit 4)
+        // 621.47 14195f810..14195f8aa: bits 0, 2, 3, 4 and 7 set, bit 5
+        // (PageTableUpdateRequireAddressSpaceIdle) cleared, bit 6 with
+        // large pages, bit 8 cleared. With bit 5 set VidMm idles every
+        // context of the address space for each map and free, which makes
+        // an allocation wait for the render work in flight.
+        // ReadOnly | ZeroInPte | ExplicitInvalidation | CacheCoherent
+        // | LargePageSupported (2 MiB) | DualPteSupported (64 KiB).
+        flags: 0xdd,
         page_table_update_mode: 0, // DXGK_PAGETABLEUPDATE_CPU_VIRTUAL
         va_bit_count: 47,
-        leaf_page_table_size_64k: 0,
+        leaf_page_table_size_64k: 0x1000,
         page_table_level_count: 4,
         legacy_behaviors: 0,
     };
@@ -1423,158 +2861,1244 @@ pub fn fill_wddm_ext_caps(out: &mut [u8]) -> Result<(), NvStatus> {
     Ok(())
 }
 
-/// Populates exact WDK `DXGK_NODEMETADATA` (`0x4a` B) for `DxgkDdiGetNodeMetadata`:
-/// `+0x00` `EngineType`, `+0x04` `FriendlyName[32]` (UTF-16LE), `+0x44` `Flags`, `+0x48` `GpuMmuSupported`.
-pub fn fill_node_metadata(node_ordinal: u32, out: &mut [u8]) -> Result<(), NvStatus> {
-    if out.len() < 16 {
-        return Err(NvStatus::INVALID_ARGUMENT);
-    }
-    out.fill(0);
-    // DXGK_ENGINE_TYPE: 1=3D, 2=VideoDecode, 3=VideoEncode, 5=Copy, 7=Compute
-    let (eng_type, name): (u32, &[u8]) = match node_ordinal {
-        0 => (1, b"3D"),
-        1 => (5, b"Copy"),
-        2 => (5, b"Paging"),
-        3 => (7, b"Compute"),
-        4 => (2, b"VideoDecode"),
-        5 => (3, b"VideoEncode"),
-        _ => (7, b"Compute"),
-    };
-    out[0..4].copy_from_slice(&eng_type.to_le_bytes());
-    if out.len() >= 0x44 {
-        for (i, &ch) in name.iter().take(31).enumerate() {
-            let off = 4 + i * 2;
-            out[off] = ch;
-            out[off + 1] = 0;
+/// Current GB202 software profile. Ordinals are local to this subset.
+/// Keep role, physical source and descriptor flags together for public
+/// metadata, private attachments and RM channel creation.
+#[derive(Clone, Copy)]
+struct EngineNode {
+    id: u32,
+    kind: u32,
+    name: &'static [u8],
+    flags: u32,
+    attachment: u32,
+    source: u8,
+}
+
+impl EngineNode {
+    const fn base(id: u32, kind: u32, name: &'static [u8], flags: u32, attachment: u32) -> Self {
+        Self {
+            id,
+            kind,
+            name,
+            flags,
+            attachment,
+            source: 0,
         }
     }
-    if out.len() >= 0x49 {
-        // +0x48: GpuMmuSupported = TRUE
-        out[0x48] = 1;
+
+    fn physical_role(self) -> u32 {
+        if matches!(self.id, 0xe..=0x10 | 0x1d) {
+            NODES[self.source as usize].id
+        } else {
+            self.id
+        }
     }
+}
+
+// Descriptor +04 and +30 before the paging selector. The two ordinary
+// copy roles are assigned engines by the live inventory separately.
+const BASE_NODES: [EngineNode; 5] = [
+    EngineNode::base(1, 1, b"", 0x1418a, 0x1b4),
+    EngineNode::base(0xb, 6, b"", 0x1420a, 0x1b0),
+    EngineNode::base(0xc, 6, b"", 0x1420a, 0x1b0),
+    EngineNode::base(0x17, 0, b"Graphics_1", 0x1018a, 0x1b4),
+    EngineNode::base(0x18, 0, b"Compute_1", 0x1018a, 0x1a4),
+];
+
+const COPY_ALIASES: crate::scheduler::topology::CopyAliases = {
+    use crate::scheduler::topology::{CopyAliases, CopySource};
+    let mut sources = [CopySource {
+        ordinal: u32::MAX,
+        flags: 0,
+        attachment: 0,
+    }; 3];
+    let mut i = 0;
+    while i < BASE_NODES.len() {
+        let node = BASE_NODES[i];
+        if matches!(node.id, 0xb..=0xd) {
+            sources[(node.id - 0xb) as usize] = CopySource {
+                ordinal: i as u32,
+                flags: node.flags,
+                attachment: node.attachment,
+            };
+        }
+        i += 1;
+    }
+    // 621.01 single GB202 software schedule: cap50, A+C2C.bit7
+    // clear, A+4AC8.bit0 set. No linked-adapter pruning.
+    match CopyAliases::select(BASE_NODES.len() as u32, sources, true, false, true) {
+        Some(plan) => plan,
+        None => panic!("GB202 descriptor table exceeds WDDM capacity"),
+    }
+};
+
+pub(crate) const NODE_COUNT: usize = BASE_NODES.len() + COPY_ALIASES.count();
+const NODES: [EngineNode; NODE_COUNT] = {
+    let mut nodes = [BASE_NODES[0]; NODE_COUNT];
+    let mut i = 0;
+    while i < BASE_NODES.len() {
+        nodes[i] = BASE_NODES[i];
+        i += 1;
+    }
+    while let Some(alias) = COPY_ALIASES.get(i - BASE_NODES.len()) {
+        nodes[i] = EngineNode {
+            id: alias.role,
+            flags: alias.flags,
+            attachment: alias.attachment,
+            source: alias.source as u8,
+            ..BASE_NODES[alias.source as usize]
+        };
+        i += 1;
+    }
+    nodes
+};
+
+/// The compact GB202 software profile has capabilities 25 and 50.
+/// Derive paging from the same order as the UMD and public metadata.
+/// Adding a preferred descriptor changes the lookup before fallback.
+pub const PAGING: crate::scheduler::query::Paging = {
+    let mut i = 0;
+    let mut roles = [0; NODES.len()];
+    let mut preferred = u32::MAX;
+    while i < NODES.len() {
+        roles[i] = NODES[i].id;
+        if roles[i] == 0x1d {
+            preferred = i as u32;
+        }
+        i += 1;
+    }
+    match crate::scheduler::query::Paging::select(
+        &roles,
+        preferred,
+        (1 << 25) | (1 << 50),
+        WDDM_VERSION,
+    ) {
+        Some(choice) => choice,
+        None => panic!("GB202 topology requires a paging engine"),
+    }
+};
+
+/// 1419a9830 obtains the descriptor type for the caller and every
+/// dependent node from the active inventory.
+pub fn dependent_nodes(ordinal: u32) -> Option<u64> {
+    crate::scheduler::query::dependent_mask(&NODES.each_ref().map(|n| n.id), ordinal)
+}
+
+/// Use the same engine identity for context creation, metadata and
+/// the UMD table. This exposes the current logical subset only.
+pub fn context_descriptor(
+    ordinal: u32,
+    caps: crate::scheduler::capabilities::Capabilities,
+) -> Option<(u32, u32)> {
+    let node = NODES.get(ordinal as usize)?;
+    // 141945350 inherits bit 6 from the source. Requests still match
+    // the distinct logical role.
+    Some((node.id, caps.context_flags(node.physical_role())?))
+}
+
+/// Maps a logical WDDM node ordinal to the 621.01 `SignalMonitoredFence` engine mode
+/// (`queue + 0xe24`) by its engine role ID (`NODES[ordinal].id`), never a hardcoded ordinal.
+pub fn monitored_fence_mode(ordinal: u32) -> crate::scheduler::monitored_fence::Mode {
+    use crate::scheduler::monitored_fence::Mode;
+    match NODES.get(ordinal as usize).map(|n| n.id) {
+        Some(0x18) => Mode::Compute,
+        Some(0x1d) => Mode::Paging,
+        Some(0xb..=0x10) => Mode::Copy,
+        _ => Mode::Graphics3D,
+    }
+}
+
+/// Both virtual selectors use the same logical node table. In
+/// particular, do not substitute a graphics ordinal for a missing role.
+pub fn role_ordinal(role: u32) -> Option<u32> {
+    NODES
+        .iter()
+        .position(|node| node.id == role)
+        .map(|i| i as u32)
+}
+
+/// Group timeslice of 621.47 context setup (140e33f20), as the 8-byte
+/// parameter of control `A06C_0103h`: 4000 for role 18h (140e34045), 125
+/// for roles 1 and 17h (140e34154). Stock applies each only under
+/// conditions that are not derived (the create-context flag at args+18h
+/// bit 0 and the provider query 140df9f90), so this is a measurement
+/// switch, off unless `Trial\Timeslice` selects it: bit 0 the compute
+/// value, bit 1 the graphics value.
+pub fn trial_timeslice(ordinal: u32, switch: u32) -> Option<u64> {
+    match NODES.get(ordinal as usize)?.id {
+        0x18 if switch & 1 != 0 => Some(4000),
+        1 | 0x17 if switch & 2 != 0 => Some(125),
+        _ => None,
+    }
+}
+
+/// Physical scheduling consumes the same +04 word exported to the UMD.
+/// The compact GB202 descriptors all have zero in the +08 option word.
+pub fn schedule_descriptor(ordinal: u32) -> Option<(u32, u32)> {
+    let node = NODES.get(ordinal as usize)?;
+    Some((PAGING.flags(ordinal, node.flags), 0))
+}
+
+/// Resolved engine used by all three channel allocation messages.
+/// Node ordinals are local to the advertised topology, engine IDs are
+/// public RM values. A graphics copy child uses a separate GR partner.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ChannelEngine {
+    Graphics,
+    Copy(u32),
+}
+
+impl ChannelEngine {
+    pub fn id(self) -> u32 {
+        match self {
+            Self::Graphics => 1,
+            Self::Copy(id) => id,
+        }
+    }
+}
+
+pub fn channel_engine(
+    ordinal: u32,
+    inventory: Option<&engines::EngineInventory>,
+) -> Option<ChannelEngine> {
+    let role = NODES.get(ordinal as usize)?.physical_role();
+    match role {
+        1 | 0x16..=0x18 | 0x24 => Some(ChannelEngine::Graphics),
+        0x0b..=0x0d => Some(ChannelEngine::Copy(inventory?.copy_map()?.ordinary(role)?)),
+        _ => None,
+    }
+}
+
+/// The parallel attachment area contains two bitmaps, one byte per
+/// ordinal and 31 records (0x141956a38..c87). Do not compact the records
+/// or copy stock ordinals. The UMD looks them up via the ID-to-ordinal
+/// map it built from +7327 (0x18021b4a7, 0x18022a445).
+fn write_engine_attachments(area: &mut [u8], engines: &engines::EngineInventory) {
+    area.fill(0);
+    let mut mask = 0u32;
+    for (ordinal, node) in NODES.iter().enumerate() {
+        // Complete nonzero DWORDs observed under software scheduling.
+        // 0x141956af3..b1e ties record bit 5 to the first bitmap.
+        let Some(route) = channel_engine(ordinal as u32, Some(engines)) else {
+            continue;
+        };
+        let engine = match route {
+            ChannelEngine::Graphics => {
+                let Some(partner) = engines.gr_partners().map(|g| g.primary) else {
+                    continue;
+                };
+                if !engines.registered(engines::internal_id(partner)) {
+                    continue;
+                }
+                partner
+            }
+            ChannelEngine::Copy(id) => id,
+        };
+        area[8 + ordinal] = node.source;
+        let flags = node.attachment;
+        if flags & 0x20 != 0 {
+            mask |= 1 << ordinal;
+        }
+        let offset = 8 + 31 + ordinal * 0x110;
+        let entry = &mut area[offset..offset + 0x110];
+        entry[..4].copy_from_slice(&flags.to_le_bytes());
+        entry[8..12].copy_from_slice(&2u32.to_le_bytes());
+        entry[12..16].copy_from_slice(&engine.to_le_bytes());
+    }
+    area[..4].copy_from_slice(&mask.to_le_bytes());
+}
+
+/// GB202 R620 with hardware queues off. QueryAdapterInfo(0) on 621.01
+/// uses role-based records including the cloned copy roles. Use engine IDs for
+/// lookup, as nvwgf2umx does at 0x18021b4a7. Clear unused rows as well.
+fn write_node_table(table: &mut [u8]) {
+    table.fill(0);
+    for (index, (node, row)) in NODES
+        .iter()
+        .zip(table.as_chunks_mut::<0x28>().0.iter_mut())
+        .enumerate()
+    {
+        row[..4].copy_from_slice(&node.id.to_le_bytes());
+        row[4] = 1;
+        // 0x1419443b7..c0, bit 7 in the source node flags.
+        row[0x0c] = u8::from(node.flags & 0x80 != 0);
+        // The software branch uses four levels on this adapter.
+        row[0x14] = 4;
+        // 0x1419443cd..f5, per-node bit 14 under adapter bit 45.
+        row[0x18] = u8::from(PAGING.flags(index as u32, node.flags) & 0x4000 != 0);
+    }
+    table[0x4d8..0x4dc].copy_from_slice(&crate::wddm_state::SCHEDULER_NODES.to_le_bytes());
+}
+
+/// Packed WDK DXGK_NODEMETADATA. The caller has separated the adapter
+/// index. Invalid ordinals fail before any output write (0x141944236).
+pub fn fill_node_metadata(node_ordinal: u32, out: &mut [u8]) -> Result<(), NvStatus> {
+    let node = NODES
+        .get(node_ordinal as usize)
+        .ok_or(NvStatus::INVALID_ARGUMENT)?;
+    let data = out.get_mut(..0x4a).ok_or(NvStatus::INVALID_ARGUMENT)?;
+    data.fill(0);
+    data[..4].copy_from_slice(&node.kind.to_le_bytes());
+    for (dst, &c) in data[4..0x44].iter_mut().step_by(2).zip(node.name) {
+        *dst = c;
+    }
+    data[0x48] = 1;
     Ok(())
+}
+
+/// Follow the native single-device +108, +10, +380 route through
+/// 141969569, 14196bd43 and 1418b2752. Use the same BUS index 0
+/// provider as the adapter private snapshot. Other GPU profiles and
+/// the virtual RM path require their own initializers.
+pub fn native_preemption(
+    identity: ProbedIdentity,
+    settings: crate::settings::PreemptionSettings,
+) -> crate::scheduler::capabilities::Capabilities {
+    native_preemption_for_model(identity, settings, WDDM_VERSION)
+}
+
+/// 1418B35CD reads the adapter model, independent of the callback
+/// provider's model used for page descriptors.
+pub fn native_preemption_for_model(
+    identity: ProbedIdentity,
+    settings: crate::settings::PreemptionSettings,
+    model: u32,
+) -> crate::scheduler::capabilities::Capabilities {
+    let mut caps = crate::scheduler::capabilities::Capabilities::default();
+    if capabilities::gb202(Some(identity)) {
+        caps.update_architecture(
+            identity.boot_id.architecture,
+            identity.boot_id.implementation,
+        );
+        caps.update(settings, model, capabilities::bus_entry(0, 0), false, 0);
+    }
+    caps
 }
 
 /// Populates exact x64 WDK `DXGK_DRIVERCAPS` (`DXGKQAITYPE_DRIVERCAPS = 1`, `0x23c..0x250` B).
 /// Offsets compiler-verified against WDK `10.0.28000.0\shared\d3dkmddi.h`.
 pub fn fill_driver_caps_baseline(out: &mut [u8]) -> Result<(), NvStatus> {
+    fill_driver_caps(
+        out,
+        crate::scheduler::capabilities::Capabilities::default(),
+        None,
+    )
+}
+
+pub fn fill_driver_caps(
+    out: &mut [u8],
+    caps: crate::scheduler::capabilities::Capabilities,
+    type_one_flags: Option<u32>,
+) -> Result<(), NvStatus> {
+    fill_driver_caps_for_model(out, caps, type_one_flags, WDDM_VERSION)
+}
+
+/// 1419512AF. Report the same negotiated value as WDDMDEVICECAPS.
+pub fn fill_driver_caps_for_model(
+    out: &mut [u8],
+    caps: crate::scheduler::capabilities::Capabilities,
+    type_one_flags: Option<u32>,
+    model: u32,
+) -> Result<(), NvStatus> {
     if out.len() < 0x154 {
         return Err(NvStatus::INVALID_ARGUMENT);
     }
     out.fill(0);
     // +0x000: HighestAcceptableAddress (48-bit positive physical address ceiling)
     out[0x000..0x008].copy_from_slice(&0x0000_FFFF_FFFF_FFFFu64.to_le_bytes());
-    // +0x008: MaxAllocationListSlotId
-    out[0x008..0x00C].copy_from_slice(&0x1000u32.to_le_bytes());
+    // +0x008: MaxAllocationListSlotId (exact stock nvlddmkm.sys 0x14195109b = 0x428)
+    out[0x008..0x00C].copy_from_slice(&0x428u32.to_le_bytes());
     // +0x010: ApertureSegmentCommitLimit (8 GiB shared system memory commit ceiling)
     out[0x010..0x018].copy_from_slice(&0x0000_0002_0000_0000u64.to_le_bytes());
     // +0x018: MaxPointerWidth / +0x01c: MaxPointerHeight / +0x020: PointerCaps (Monochrome|Color)
     out[0x018..0x01C].copy_from_slice(&64u32.to_le_bytes());
     out[0x01C..0x020].copy_from_slice(&64u32.to_le_bytes());
-    out[0x020..0x024].copy_from_slice(&0x3u32.to_le_bytes());
-    // +0x038: MaxQueuedFlipOnVSync = 1, +0x03c: FlipCaps (FlipOnVSyncMmIo bit 1 = 0x2)
+    out[0x020..0x024].copy_from_slice(&0x7u32.to_le_bytes());
+    // +0x038: MaxQueuedFlipOnVSync = 1, +0x03c: FlipCaps (exact stock 0x1419511de..0x1419511ff = 0x3b)
     out[0x038..0x03C].copy_from_slice(&1u32.to_le_bytes());
-    out[0x03C..0x040].copy_from_slice(&0x2u32.to_le_bytes());
-    // +0x040: SchedulingCaps (MultiEngineAware|PreemptionAware|NoDmaPatching|CancelCommandAware = 0x1d)
-    out[0x040..0x044].copy_from_slice(&0x1du32.to_le_bytes());
-    // +0x044: MemoryManagementCaps (DedicatedPagingEngine bit 1 | VirtualAddressingSupported bit 5 | GpuMmuSupported bit 6 = 0x62)
-    out[0x044..0x048].copy_from_slice(&0x0000_0062u32.to_le_bytes());
-    // +0x048: MemoryManagementCaps.PagingNode = 2 (dedicated paging node separate from user Copy node 1)
-    out[0x048..0x04C].copy_from_slice(&2u32.to_le_bytes());
-    // +0x04c: GpuEngineTopology.NbAsymetricProcessingNodes = 4 (node 0 = 3D, node 1 = Copy, node 2 = Paging, node 3 = Compute)
-    out[0x04C..0x050].copy_from_slice(&4u32.to_le_bytes());
-    // +0x150: WDDMVersion = DXGKDDI_WDDMv2_6 (0x2600, enables AllowNotZeroed + ADAPTERPERFDATA)
-    out[0x150..0x154].copy_from_slice(&0x2600u32.to_le_bytes());
+    out[0x03C..0x040].copy_from_slice(&0x3bu32.to_le_bytes());
+    // +0x040: SchedulingCaps (matches stock nvlddmkm.sys 0x14195125d = 0x4f)
+    out[0x040..0x044].copy_from_slice(&0x4fu32.to_le_bytes());
+    // +0x044: MemoryManagementCaps (OutOfOrderLock|DedicatedPaging|Paging|CrossAdapter|VA|GpuMmu|CrossAdapterTexture = 0x77)
+    out[0x044..0x048].copy_from_slice(&0x0000_0077u32.to_le_bytes());
+    // 141951275 reads the same selection as physical adapter query 15.
+    out[0x048..0x04C].copy_from_slice(&crate::wddm_state::PAGING_NODE.to_le_bytes());
+    // +0x04c: GpuEngineTopology.NbAsymetricProcessingNodes
+    out[0x04C..0x050].copy_from_slice(&crate::wddm_state::SCHEDULER_NODES.to_le_bytes());
+    // +0x150: WDDMVersion
+    out[0x150..0x154].copy_from_slice(&model.to_le_bytes());
     if out.len() >= 0x218 {
-        // +0x210: GraphicsPreemptionGranularity = DMA_BUFFER_BOUNDARY (100)
-        // +0x214: ComputePreemptionGranularity  = DMA_BUFFER_BOUNDARY (100)
-        out[0x210..0x214].copy_from_slice(&100u32.to_le_bytes());
-        out[0x214..0x218].copy_from_slice(&100u32.to_le_bytes());
+        // 141951702 checks both the capability and a live, mapped
+        // role-1 descriptor. Missing descriptor => DMA boundary.
+        let (graphics, compute) = caps.granularity(type_one_flags);
+        out[0x210..0x214].copy_from_slice(&graphics.to_le_bytes());
+        out[0x214..0x218].copy_from_slice(&compute.to_le_bytes());
     }
-    if out.len() >= 0x219 {
-        // +0x218: SupportNonVGA = TRUE (secondary GPU alongside VirtIO fallback display)
+    if out.len() >= 0x220 {
+        // Exact stock nvlddmkm.sys 0x1419516f4..0x14195178b:
+        // +0x218 SupportNonVGA, +0x219 SupportSmoothRotation, +0x21a SupportPerEngineTDR,
+        // +0x21b SupportDirectFlip, +0x21f HybridDiscrete
+        // (+0x21d SupportRuntimePowerManagement requires DxgkDdiSetPowerComponentFState -> Subsystem 7)
         out[0x218] = 1;
+        out[0x219] = 1;
+        out[0x21a] = 1;
+        out[0x21b] = 1;
+        out[0x21f] = 1;
     }
     if out.len() >= 0x239 {
         // +0x238: SupportSurpriseRemoval = TRUE
         out[0x238] = 1;
     }
+    if out.len() >= 0x244 {
+        // +0x240: MiscCaps = SupportContextlessPresent (0x1) | NoHybridDiscreteDListDllSupport (0x20)
+        out[0x240..0x244].copy_from_slice(&0x1u32.to_le_bytes());
+    }
     Ok(())
 }
 
 /// Populates exact x64 WDK `DXGK_QUERYSEGMENTOUT4` (`DXGKQAITYPE_QUERYSEGMENT4 = 11`, `0x28` B)
-/// header (`NbSegment = 1`: segment 1 = local VRAM; `PagingBufferSegmentId = 0` = implicit system memory,
-/// `PagingBufferSize = 64 KiB`). WDDM 2.0 `VirtualAddressingSupported` uses implicit system memory
-/// (`SegmentId = 0`) rather than legacy aperture segments.
+/// header. Keep both queries consistent with the 621.01 default at
+/// 0x141955ba9..be0 and 0x1419518f0. Segment IDs start at one.
 pub fn fill_query_segment4_header(out: &mut [u8]) -> Result<(), NvStatus> {
     if out.len() < 0x28 {
         return Err(NvStatus::INVALID_ARGUMENT);
     }
-    // +0x00: NbSegment = 2 (Segment 1 = local VRAM BAR1; Segment 2 = coherent SysMem Aperture)
-    out[0x00..0x04].copy_from_slice(&2u32.to_le_bytes());
-    // +0x10: PagingBufferSegmentId = 0 (implicit system memory)
-    out[0x10..0x14].copy_from_slice(&0u32.to_le_bytes());
-    // +0x14: PagingBufferSize = 64 KiB
-    out[0x14..0x18].copy_from_slice(&0x1_0000u32.to_le_bytes());
-    // +0x18: PagingBufferPrivateDataSize = 0
-    out[0x18..0x1C].copy_from_slice(&0u32.to_le_bytes());
-    // +0x20: Preserve caller stride (`0x58` on WDDM 2.0, `0x60`/`0x68` on newer OS builds); set 0x58 only if 0.
-    let cur_stride = u64::from_le_bytes(out[0x20..0x28].try_into().unwrap());
-    if cur_stride == 0 {
-        out[0x20..0x28].copy_from_slice(&0x58u64.to_le_bytes());
+    fill_segment_header(out)
+}
+
+/// Types 2, 5 and 11 share these first 0x20 bytes. Only type 11
+/// has a stride after the paging buffer fields.
+pub fn fill_segment_header(out: &mut [u8]) -> Result<(), NvStatus> {
+    if out.len() < 0x20 {
+        return Err(NvStatus::INVALID_ARGUMENT);
     }
+    // 141955ba7 publishes count only on the discovery pass. The
+    // descriptor pointer and caller-supplied stride survive both passes.
+    if out[8..16] == [0; 8] {
+        out[0..4].copy_from_slice(&crate::segments::COUNT.to_le_bytes());
+    }
+    out[0x10..0x14].copy_from_slice(&crate::segments::APERTURE.to_le_bytes());
+    out[0x14..0x18].copy_from_slice(&crate::paging::DMA_SIZE.to_le_bytes());
+    out[0x18..0x1c].copy_from_slice(&(crate::paging::PRIVATE_SIZE as u32).to_le_bytes());
     Ok(())
 }
 
-/// Populates one x64 WDK `DXGK_SEGMENTDESCRIPTOR4` entry (`0x58`..`0x68` B):
-/// - `seg_index == 0` (SegmentId 1): Local VRAM segment backed by live PCIe BAR1
-/// - `seg_index == 1` (SegmentId 2): Shared system memory segment (`PopulatedFromSystemMemory | NonLocalBudgetGroup`)
+/// 621.01 P03 QAI `NodePerfData` (`1419551f0`): exact `0x2C`-byte output,
+/// clearing only `[0x00..0x24)` and preserving `MaxTransitionLatency` (`[0x24..0x2C)`).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct NodePerfData {
+    pub current_khz: u32,
+    pub max_khz: u32,
+    pub voltage_uv: u32,
+    pub voltage_max_uv: u32,
+}
+
+impl NodePerfData {
+    pub const SIZE: usize = 0x2c;
+    pub const CLEAR_LEN: usize = 0x24;
+
+    pub fn encode(self, out: &mut [u8]) -> Result<(), NvStatus> {
+        if out.len() != Self::SIZE {
+            return Err(NvStatus::INVALID_ARGUMENT);
+        }
+        out[..Self::CLEAR_LEN].fill(0);
+        let cur_hz = u64::from(self.current_khz) * 1_000;
+        let max_hz = u64::from(self.max_khz) * 1_000;
+        let cur_mv = self.voltage_uv / 1_000;
+        let max_mv = self.voltage_max_uv / 1_000;
+        out[0x00..0x08].copy_from_slice(&cur_hz.to_le_bytes());
+        out[0x08..0x10].copy_from_slice(&max_hz.to_le_bytes());
+        out[0x10..0x18].copy_from_slice(&max_hz.to_le_bytes());
+        out[0x18..0x1c].copy_from_slice(&cur_mv.to_le_bytes());
+        out[0x1c..0x20].copy_from_slice(&max_mv.to_le_bytes());
+        out[0x20..0x24].copy_from_slice(&max_mv.to_le_bytes());
+        Ok(())
+    }
+}
+
+/// 621.01 P03 QAI `AdapterPerfData` (`141953090`): exact `0x35`-byte packed output,
+/// clearing all 53 bytes after validation.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct AdapterPerfData {
+    pub memory_khz: u32,
+    pub memory_max_khz: u32,
+    pub fan_rpm: u32,
+    pub power_deci_pct: u32,
+    pub temp_deci_c: u32,
+}
+
+impl AdapterPerfData {
+    pub const SIZE: usize = 0x35;
+
+    /// `1419536d2`: `floor((raw * 1000 mod 2^32) / reference)`, zero if `reference == 0`.
+    pub const fn scale_power_deci_pct(raw: u32, reference: u32) -> u32 {
+        match raw.wrapping_mul(1_000).checked_div(reference) {
+            Some(v) => v,
+            None => 0,
+        }
+    }
+
+    /// `141953a3e`: Q8 Celsius to deci-Celsius `(raw * 10 mod 2^32) >> 8`.
+    pub const fn scale_temp_q8_deci_c(raw_q8: u32) -> u32 {
+        raw_q8.wrapping_mul(10) >> 8
+    }
+
+    pub fn encode(self, out: &mut [u8]) -> Result<(), NvStatus> {
+        if out.len() != Self::SIZE {
+            return Err(NvStatus::INVALID_ARGUMENT);
+        }
+        out.fill(0);
+        let cur_hz = u64::from(self.memory_khz) * 1_000;
+        let max_hz = u64::from(self.memory_max_khz) * 1_000;
+        out[0x00..0x08].copy_from_slice(&cur_hz.to_le_bytes());
+        out[0x08..0x10].copy_from_slice(&max_hz.to_le_bytes());
+        out[0x10..0x18].copy_from_slice(&max_hz.to_le_bytes());
+        out[0x28..0x2c].copy_from_slice(&self.fan_rpm.to_le_bytes());
+        out[0x2c..0x30].copy_from_slice(&self.power_deci_pct.to_le_bytes());
+        out[0x30..0x34].copy_from_slice(&self.temp_deci_c.to_le_bytes());
+        Ok(())
+    }
+}
+
+/// 621.01 UMDRIVERPRIVATE A12 (`141955c60`): GR context header (`+0x6fc3`,
+/// `+0x6fc7`) and up to 8 ZCULL slots (`+0x6fcb + 0x28*i`, `0x2080_1206`).
+/// Zero-fills the entire `0x148`-byte region `[+0x6fc3, +0x710b)`, writes both
+/// cached header DWORDs unconditionally before checking `subdevice_count`, and
+/// continues across per-slot query failures with sticky `INSUFFICIENT_RESOURCES`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct GrZcullSection {
+    pub header_3b40: u32,
+    pub header_3b44: u32,
+    pub subdevice_count: u32,
+}
+
+impl GrZcullSection {
+    pub const START: usize = 0x6fc3;
+    pub const SIZE: usize = 0x148;
+    pub const END: usize = Self::START + Self::SIZE; // 0x710b
+    pub const SLOTS_START: usize = 0x6fcb;
+    pub const SLOT_STRIDE: usize = 0x28;
+    pub const MAX_SLOTS: usize = 8;
+
+    pub fn write(
+        self,
+        out: &mut [u8],
+        mut query: impl FnMut(usize) -> Option<[u32; 10]>,
+    ) -> Result<(), NvStatus> {
+        if out.len() < Self::END {
+            return Err(NvStatus::INVALID_ARGUMENT);
+        }
+        out[Self::START..Self::END].fill(0);
+        out[0x6fc3..0x6fc7].copy_from_slice(&self.header_3b40.to_le_bytes());
+        out[0x6fc7..0x6fcb].copy_from_slice(&self.header_3b44.to_le_bytes());
+        let mut status = Ok(());
+        let count = (self.subdevice_count as usize).min(Self::MAX_SLOTS);
+        for i in 0..count {
+            if let Some(words) = query(i) {
+                let base = Self::SLOTS_START + i * Self::SLOT_STRIDE;
+                for (w, val) in words.iter().enumerate() {
+                    let off = base + w * 4;
+                    out[off..off + 4].copy_from_slice(&val.to_le_bytes());
+                }
+            } else {
+                status = Err(NvStatus::INSUFFICIENT_RESOURCES);
+            }
+        }
+        status
+    }
+}
+
+/// 621.01 UMDRIVERPRIVATE A32 (`1419564e6..526`): normalized DWORD adapter
+/// flags at `+0xccd4` and `+0xccd8` from capability bit 68 (second QWORD bit 4)
+/// and `adapter+0x1224a`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct AdapterFeatureFlags {
+    /// Capability bit 68 (`(cap_qword1 >> 4) & 1 != 0`).
+    pub cap68: bool,
+    /// `adapter+0x1224a` secondary gate for `+0xccd8`.
+    pub flag_1224a: bool,
+}
+
+impl AdapterFeatureFlags {
+    pub const fn pair(self) -> (u32, u32) {
+        let ccd4 = if self.cap68 { 1 } else { 0 };
+        let ccd8 = if self.flag_1224a && self.cap68 { 1 } else { 0 };
+        (ccd4, ccd8)
+    }
+
+    pub fn write(self, out: &mut [u8]) {
+        if out.len() < UMDRIVERPRIVATE_SIZE_621 {
+            return;
+        }
+        let (ccd4, ccd8) = self.pair();
+        out[0xccd4..0xccd8].copy_from_slice(&ccd4.to_le_bytes());
+        out[0xccd8..0xccdc].copy_from_slice(&ccd8.to_le_bytes());
+    }
+}
+
+/// 621.01 UMDRIVERPRIVATE A14 (`14195775e..875`): conditional pair at
+/// `+0x731f` and `+0x7323` preceding the node table (`+0x7327`). Uses cached
+/// `adapter+0x21130` when global bit 2, `out+0x14 != 0`, and `v2a8()` all hold;
+/// otherwise falls back to RM `0x2080_0102` (`+8`/`+0x10`) and preserves
+/// initialized zeros on RM failure without failing the outer reply.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PreNodePair {
+    pub global_bit2: bool,
+    pub out_plus14_nonzero: bool,
+    pub v2a8_ready: bool,
+    pub cached_21130: u64,
+}
+
+impl PreNodePair {
+    pub const fn uses_cache(self) -> bool {
+        self.global_bit2 && self.out_plus14_nonzero && self.v2a8_ready
+    }
+
+    pub fn write(self, out: &mut [u8], rm_20800102: impl FnOnce() -> Option<(u32, u32)>) {
+        if out.len() < 0x7327 {
+            return;
+        }
+        let pair = if self.uses_cache() {
+            Some((self.cached_21130 as u32, (self.cached_21130 >> 32) as u32))
+        } else {
+            rm_20800102()
+        };
+        if let Some((lo, hi)) = pair {
+            out[0x731f..0x7323].copy_from_slice(&lo.to_le_bytes());
+            out[0x7323..0x7327].copy_from_slice(&hi.to_le_bytes());
+        }
+    }
+}
+
+/// 621.01 UMDRIVERPRIVATE A28/A29 (`141976050`, `141957328..457`):
+/// lazy cached descriptor payload (`+0xbce8` length DWORD, `+0xbcec..+0xcc8a` `0xf9e`-byte
+/// capacity). Keeps zero vendor data; models exact lazy-init, oversize/alloc/fetch failure
+/// cleanup, zero-length preservation, and bounded copy/zeroing semantics with synthetic buffers.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct CachedPrivateBlob {
+    pub populated: bool,
+    pub len: u32,
+}
+
+impl CachedPrivateBlob {
+    pub const LEN_OFFSET: usize = 0xbce8;
+    pub const DATA_OFFSET: usize = 0xbcec;
+    pub const MAX_LEN: usize = 0x0f9e;
+    pub const STATUS_INSUFFICIENT_RESOURCES: u32 = 0xC000_009A;
+
+    /// `141976050`: lazily queries size, validates `<= 0xf9e`, allocates, and fetches payload.
+    /// Idempotent when `self.populated` is already true. Cleans up and clears `len = 0` on
+    /// oversize, allocation failure, or fetch failure.
+    pub fn populate(
+        &mut self,
+        backing: &mut [u8],
+        query_size: impl FnOnce() -> Result<u32, u32>,
+        alloc_ok: bool,
+        fetch: impl FnOnce(&mut [u8]) -> Result<(), u32>,
+    ) -> Result<(), u32> {
+        if self.populated {
+            return Ok(());
+        }
+        let size = query_size()?;
+        if size as usize > Self::MAX_LEN || size as usize > backing.len() || !alloc_ok {
+            self.len = 0;
+            return Err(Self::STATUS_INSUFFICIENT_RESOURCES);
+        }
+        if let Err(err) = fetch(&mut backing[..size as usize]) {
+            self.populated = false;
+            self.len = 0;
+            return Err(err);
+        }
+        self.populated = true;
+        self.len = size;
+        Ok(())
+    }
+
+    /// `141957328..457`: publishes length at `+0xbce8` and payload at `+0xbcec..+0xcc8a`.
+    /// Skips publication if `!self.populated`. When `self.len == 0`, leaves `+0xbcec..`
+    /// untouched. When `self.len > 0xf9e` or `backing` is shorter, zeroes all `0xf9e` bytes.
+    pub fn publish(self, backing: Option<&[u8]>, out: &mut [u8]) {
+        if out.len() < UMDRIVERPRIVATE_SIZE_621 || !self.populated {
+            return;
+        }
+        out[Self::LEN_OFFSET..Self::LEN_OFFSET + 4].copy_from_slice(&self.len.to_le_bytes());
+        let len = self.len as usize;
+        if len == 0 {
+            return;
+        }
+        let dst = &mut out[Self::DATA_OFFSET..Self::DATA_OFFSET + Self::MAX_LEN];
+        match backing {
+            Some(src) if len <= Self::MAX_LEN && len <= src.len() => {
+                dst[..len].copy_from_slice(&src[..len]);
+            }
+            _ => {
+                dst.fill(0);
+            }
+        }
+    }
+}
+
+/// 621.01 UMDRIVERPRIVATE A20 (`141975c6c..ca5`):
+/// reads registry key `EnableGR1374` (`14195a0e0`), defaulting to `0` on negative status,
+/// and updates bit 0 of `u32[reply + 0x7d47]` (`process_table + 0xd8`) while preserving bits `1..=31`.
+/// When `has_process_owner` (`adapter + 0x930 != 0`) is false, leaves `reply + 0x7d47` untouched.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct ProcessPolicy {
+    pub has_process_owner: bool,
+    pub query_status: i32,
+    pub enable_gr1374_raw: u32,
+}
+
+impl ProcessPolicy {
+    pub const OFFSET: usize = 0x7d47;
+
+    pub fn write(self, out: &mut [u8]) {
+        if out.len() < UMDRIVERPRIVATE_SIZE_621 || !self.has_process_owner {
+            return;
+        }
+        let effective = if self.query_status >= 0 {
+            self.enable_gr1374_raw
+        } else {
+            0
+        };
+        let cur = u32::from_le_bytes([
+            out[Self::OFFSET],
+            out[Self::OFFSET + 1],
+            out[Self::OFFSET + 2],
+            out[Self::OFFSET + 3],
+        ]);
+        let next = (cur & !1) | u32::from(effective != 0);
+        out[Self::OFFSET..Self::OFFSET + 4].copy_from_slice(&next.to_le_bytes());
+    }
+}
+
+/// 621.01 UMDRIVERPRIVATE A21/A22 (`1419579e7..ad0`) display source & record enumeration:
+/// - Skips all callbacks when `display_present` is false.
+/// - Invokes `enumerate_sources(&mut out[0x9e4b..0xadcf])`, reads count at `+0xadcb`, clamps to `0..=16`.
+/// - For each `i in 0..count.min(16)`, copies key `u32[+0x9e5b + i * 0xf8]` into
+///   `u32[+0x7d4b + i * 0x210]` and invokes `expand_record(i, &mut out[+0x7d4b + i * 0x210..+0x210])`,
+///   continuing across partial failures.
+/// - Unconditionally invokes `finalize(&mut out[0xaddb..])` even when `count == 0`.
+pub struct DisplayPrivateEnumeration;
+
+impl DisplayPrivateEnumeration {
+    pub const MAX_RECORDS: usize = 16;
+    pub const DEST_BASE: usize = 0x7d4b;
+    pub const DEST_STRIDE: usize = 0x210;
+    pub const SRC_BASE: usize = 0x9e4b;
+    pub const SRC_KEY_BASE: usize = 0x9e5b;
+    pub const SRC_STRIDE: usize = 0xf8;
+    pub const COUNT_OFFSET: usize = 0xadcb;
+    pub const FINAL_OFFSET: usize = 0xaddb;
+
+    pub fn run(
+        display_present: bool,
+        out: &mut [u8],
+        mut enumerate_sources: impl FnMut(&mut [u8]) -> bool,
+        mut expand_record: impl FnMut(usize, &mut [u8]) -> bool,
+        mut finalize: impl FnMut(&mut [u8]),
+    ) -> usize {
+        if out.len() < UMDRIVERPRIVATE_SIZE_621 || !display_present {
+            return 0;
+        }
+        let _ = enumerate_sources(&mut out[Self::SRC_BASE..Self::COUNT_OFFSET + 4]);
+        let raw_count = u32::from_le_bytes([
+            out[Self::COUNT_OFFSET],
+            out[Self::COUNT_OFFSET + 1],
+            out[Self::COUNT_OFFSET + 2],
+            out[Self::COUNT_OFFSET + 3],
+        ]) as usize;
+        let count = raw_count.min(Self::MAX_RECORDS);
+        for i in 0..count {
+            let key_off = Self::SRC_KEY_BASE + i * Self::SRC_STRIDE;
+            let dst_off = Self::DEST_BASE + i * Self::DEST_STRIDE;
+            let key = [
+                out[key_off],
+                out[key_off + 1],
+                out[key_off + 2],
+                out[key_off + 3],
+            ];
+            out[dst_off..dst_off + 4].copy_from_slice(&key);
+            let _ = expand_record(i, &mut out[dst_off..dst_off + Self::DEST_STRIDE]);
+        }
+        finalize(&mut out[Self::FINAL_OFFSET..]);
+        count
+    }
+}
+
+/// 621.01 UMDRIVERPRIVATE A03/A06/A07 base serializer (`141950510`, destination `reply + 0x20`):
+/// - `14195066a..682`: splits `cache+0x1824` into `reply+0x00ec` (`& !0xf`) and `reply+0x00f0` (`& 0xf`).
+/// - `141950756..76c`, `141950d0b..ed1`: merges selected bits from `cache+0x04`, `cache+0x1874`,
+///   `cache+0x1878`, and `cache+0x188c` into `reply+0x189f` (`dst+0x187f`) and `reply+0x18b7`
+///   (`dst+0x1897`), preserving untouched bits, and writes `reply+0x18af`/`reply+0x18b3`.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct BasePrivateFields {
+    pub cache_1824: u32,
+    pub flags_04: u32,
+    pub flags_1874: u32,
+    pub byte_1878: u8,
+    pub byte_188c: u8,
+}
+
+impl BasePrivateFields {
+    const MASK_189F_FROM_04_SHR5: u32 = 0x0000_00fc; // bits 2,3,4,5,6,7
+    const MASK_189F_FROM_04_SHL5: u32 = 0x1e00_0000; // bits 25,26,27,28
+
+    /// Computes the merged DWORD at `reply+0x189f` (`dst+0x187f`), preserving untouched bits.
+    pub const fn merge_189f(self, existing: u32) -> u32 {
+        let mut v = existing;
+        // bits 0..=1 from cache+0x1874
+        v = (v & !0x3) | (self.flags_1874 & 0x3);
+        // bits 2..=7 from flags_04 >> 5
+        v = (v & !Self::MASK_189F_FROM_04_SHR5)
+            | ((self.flags_04 >> 5) & Self::MASK_189F_FROM_04_SHR5);
+        // bit 8 from byte_188c bit 0
+        v = (v & !0x100) | (((self.byte_188c as u32) << 8) & 0x100);
+        // bit 9 from flags_04 >> 4
+        v = (v & !0x200) | ((self.flags_04 >> 4) & 0x200);
+        // bit 14 from byte_1878 != 0
+        v = if self.byte_1878 != 0 {
+            v | 0x4000
+        } else {
+            v & !0x4000
+        };
+        // bit 19 from flags_04 << 3
+        v = (v & !0x8_0000) | ((self.flags_04 << 3) & 0x8_0000);
+        // bit 21 from flags_04 << 4
+        v = (v & !0x20_0000) | ((self.flags_04 << 4) & 0x20_0000);
+        // bits 25..=28 from flags_04 << 5
+        v = (v & !Self::MASK_189F_FROM_04_SHL5)
+            | ((self.flags_04 << 5) & Self::MASK_189F_FROM_04_SHL5);
+        v
+    }
+
+    /// Computes the merged DWORD at `reply+0x18b7` (`dst+0x1897`), preserving untouched bits.
+    pub const fn merge_18b7(self, existing: u32) -> u32 {
+        (existing & !0xe) | ((self.flags_04 >> 3) & 0xe)
+    }
+
+    pub fn write(self, out: &mut [u8]) {
+        if out.len() < UMDRIVERPRIVATE_SIZE_621 {
+            return;
+        }
+        out[0x00ec..0x00f0].copy_from_slice(&(self.cache_1824 & !0xf).to_le_bytes());
+        out[0x00f0..0x00f4].copy_from_slice(&(self.cache_1824 & 0xf).to_le_bytes());
+        let cur_189f = u32::from_le_bytes([out[0x189f], out[0x18a0], out[0x18a1], out[0x18a2]]);
+        out[0x189f..0x18a3].copy_from_slice(&self.merge_189f(cur_189f).to_le_bytes());
+        out[0x18af..0x18b3].copy_from_slice(&(self.flags_04 & 1).to_le_bytes());
+        out[0x18b3..0x18b7].copy_from_slice(&((self.flags_04 >> 2) & 1).to_le_bytes());
+        let cur_18b7 = u32::from_le_bytes([out[0x18b7], out[0x18b8], out[0x18b9], out[0x18ba]]);
+        out[0x18b7..0x18bb].copy_from_slice(&self.merge_18b7(cur_18b7).to_le_bytes());
+    }
+}
+
+/// 621.01 UMDRIVERPRIVATE A34 (`1419563a0..3e2`, `141956da8..feb`):
+/// unconditional 64-bit fields at `+0xcdd0`, `+0xcdd8`, `+0xcde0` plus
+/// cap-bit-36-gated `+0xb988` (`min(candidate, align_up(floor(q * 20 / 100), 1 MiB))`)
+/// and `+0xb990` (`if p_flag { q } else { 0 }`).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct WideMemoryFields {
+    pub cap36: bool,
+    pub p_flag: bool,
+    pub q_val: u64,
+    pub field_4650: u64,
+    pub segment_v230: u64,
+    pub field_d010: u64,
+    pub field_3c88: u64,
+}
+
+impl WideMemoryFields {
+    /// `141956e62..f79`: `align_up(floor((q * 20 mod 2^64) / 100), 0x10_0000)`.
+    pub const fn aligned_cap(q_val: u64) -> u64 {
+        let raw = q_val.wrapping_mul(20) / 100;
+        raw.wrapping_add(0x000f_ffff) & !0x000f_ffff
+    }
+
+    pub const fn b988(self) -> u64 {
+        if !self.cap36 {
+            return 0;
+        }
+        let candidate = if self.p_flag {
+            self.q_val
+        } else {
+            self.field_4650.wrapping_sub(self.segment_v230)
+        };
+        let cap = Self::aligned_cap(self.q_val);
+        if candidate < cap {
+            candidate
+        } else {
+            cap
+        }
+    }
+
+    pub const fn b990(self) -> u64 {
+        if self.p_flag {
+            self.q_val
+        } else {
+            0
+        }
+    }
+
+    pub fn write(self, out: &mut [u8]) {
+        if out.len() < UMDRIVERPRIVATE_SIZE_621 {
+            return;
+        }
+        out[0xb988..0xb990].copy_from_slice(&self.b988().to_le_bytes());
+        out[0xb990..0xb998].copy_from_slice(&self.b990().to_le_bytes());
+        out[0xcdd0..0xcdd8].copy_from_slice(&self.segment_v230.to_le_bytes());
+        out[0xcdd8..0xcde0].copy_from_slice(&self.field_d010.to_le_bytes());
+        out[0xcde0..0xcde8].copy_from_slice(&self.field_3c88.to_le_bytes());
+    }
+}
+
+/// 621.01 141956cad..141956daf (A24) and 141957045..141957075 (A26).
+/// Writes the four QWORD memory sizes at +b968/+b970/+b978/+b980 and
+/// projects their low DWORDs into +bcc4/+bcc8/+bccc/+bcd0 without saturation.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct MemorySizes {
+    pub local_total: u64,
+    pub local_base: u64,
+    pub local_reserved: u64,
+    pub aperture_budget: u64,
+    /// Optional `adapter+0xd548` source; when present, `+b980` stores
+    /// `value.wrapping_add(1)` and `+bcd0` stores its low DWORD.
+    pub limit_minus_one: Option<u64>,
+}
+
+impl MemorySizes {
+    pub fn write(self, out: &mut [u8]) {
+        if out.len() < UMDRIVERPRIVATE_SIZE_621 {
+            return;
+        }
+        let local_available = if self.local_base > self.local_reserved {
+            self.local_base.wrapping_sub(self.local_reserved)
+        } else {
+            0
+        };
+        let extra = self.limit_minus_one.map_or(0, |v| v.wrapping_add(1));
+        out[0xb968..0xb970].copy_from_slice(&self.local_total.to_le_bytes());
+        out[0xb970..0xb978].copy_from_slice(&local_available.to_le_bytes());
+        out[0xb978..0xb980].copy_from_slice(&self.aperture_budget.to_le_bytes());
+        out[0xb980..0xb988].copy_from_slice(&extra.to_le_bytes());
+        out[0xbcc4..0xbcc8].copy_from_slice(&(self.local_total as u32).to_le_bytes());
+        out[0xbcc8..0xbccc].copy_from_slice(&(local_available as u32).to_le_bytes());
+        out[0xbccc..0xbcd0].copy_from_slice(&(self.aperture_budget as u32).to_le_bytes());
+        out[0xbcd0..0xbcd4].copy_from_slice(&(extra as u32).to_le_bytes());
+    }
+}
+
+/// 621.01 UMDRIVERPRIVATE A27 (`14195707c..09e`, `14195757e..58b`),
+/// A30 (`14195713a..221`), and A35 (`141957bca..c68`) selectors.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PrivateSelectors {
+    /// Capability bit 78 (second qword bit 14) gating `+0xbcd8`.
+    pub cap78: bool,
+    /// `adapter+0x3b58`: shift input (`& 63`) for `+0xbcd8` and raw DWORD at `+0xbce0`.
+    pub field_3b58: u32,
+    /// `adapter+0x3b5c`: raw DWORD at `+0xbce4`.
+    pub field_3b5c: u32,
+    /// Raw EAX from `adapter.v1d8().v3f8()` written to `+0xcc8c` without normalization.
+    pub v3f8_raw: u32,
+    /// `adapter+0x1224a` outer gate for final selector `+0xcde8`.
+    pub flag_1224a: bool,
+    /// `adapter+0xd564` model threshold (`>= 0x2900`) for `+0xcde8`.
+    pub model_d564: u32,
+    /// `adapter+0xbe6e` secondary byte for `+0xcde8`.
+    pub flag_be6e: bool,
+}
+
+impl PrivateSelectors {
+    /// Final A35 selector truth table at `141957c19..c5d`.
+    pub const fn final_selector(self) -> u32 {
+        if !self.flag_1224a {
+            0
+        } else if self.model_d564 >= 0x2900 || self.flag_be6e {
+            2
+        } else {
+            1
+        }
+    }
+
+    pub fn write(self, out: &mut [u8]) {
+        if out.len() < UMDRIVERPRIVATE_SIZE_621 {
+            return;
+        }
+        if self.cap78 {
+            let mask = 1u64 << (self.field_3b58 & 63);
+            out[0xbcd8..0xbce0].copy_from_slice(&mask.to_le_bytes());
+        }
+        out[0xbce0..0xbce4].copy_from_slice(&self.field_3b58.to_le_bytes());
+        out[0xbce4..0xbce8].copy_from_slice(&self.field_3b5c.to_le_bytes());
+        out[0xcc90..0xcc94].copy_from_slice(&1u32.to_le_bytes());
+        out[0xcc8c..0xcc90].copy_from_slice(&self.v3f8_raw.to_le_bytes());
+        out[0xcde8..0xcdec].copy_from_slice(&self.final_selector().to_le_bytes());
+    }
+
+    /// 621.01 141952252..28d: post-helper override for adapter types 4 and 5
+    /// on the full 0xcdf8 reply. Clears bit 22 of +189f and zeroes +cc8c while
+    /// preserving +cc90.
+    pub fn apply_adapter_type_override(adapter_type: u32, out: &mut [u8]) {
+        if out.len() != UMDRIVERPRIVATE_SIZE_621 || !matches!(adapter_type, 4 | 5) {
+            return;
+        }
+        let flags = u32::from_le_bytes(out[0x189f..0x18a3].try_into().unwrap());
+        out[0x189f..0x18a3].copy_from_slice(&(flags & !0x0040_0000).to_le_bytes());
+        out[0xcc8c..0xcc90].copy_from_slice(&0u32.to_le_bytes());
+    }
+}
+
+/// 621.01 UMDRIVERPRIVATE A18 (`14195636c..47b`, `14195791b..9e2`) conditional
+/// flag block at `+0x7c53`, `+0x7c57`, and `+0x7c5b..+0x7c6f`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ConditionalFlags {
+    pub model_d564: u32,
+    pub request_flags24: u32,
+}
+
+impl ConditionalFlags {
+    pub const fn pair(self) -> (u32, u32) {
+        let ccc8 = if self.model_d564 >= 0x2200 && (self.request_flags24 & 1) != 0 {
+            1
+        } else {
+            0
+        };
+        let cccc = if self.model_d564 >= 0x2400 {
+            (self.request_flags24 >> 1) & 1
+        } else {
+            0
+        };
+        (ccc8, cccc)
+    }
+
+    pub fn write(
+        self,
+        out: &mut [u8],
+        provider: Option<impl FnOnce(bool) -> (u32, u32, u8, [u8; 20])>,
+    ) {
+        if out.len() < UMDRIVERPRIVATE_SIZE_621 {
+            return;
+        }
+        let (ccc8, cccc) = self.pair();
+        out[0xccc8..0xcccc].copy_from_slice(&ccc8.to_le_bytes());
+        out[0xcccc..0xccd0].copy_from_slice(&cccc.to_le_bytes());
+        out[0x7c53..0x7c6f].fill(0);
+        let Some(query) = provider else {
+            return;
+        };
+        let (value_7c53, t, r, record) = query(ccc8 != 0 || cccc != 0);
+        out[0x7c53..0x7c57].copy_from_slice(&value_7c53.to_le_bytes());
+        let flags = u32::from(t == 1) | (u32::from(r) << 1);
+        out[0x7c57..0x7c5b].copy_from_slice(&flags.to_le_bytes());
+        out[0x7c5b..0x7c6f].copy_from_slice(&record);
+    }
+}
+
+/// 621.01 UMDRIVERPRIVATE A01 (`+a8/+ac/+b0`) and A02 (`+b4..+d7`) clock and
+/// performance-row serializer (`14194e550`, `141956654..1419566c5`).
+/// Index 0 = public selector 1, index 1 = public selector 4, index 2 = public selector 8.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct DomainClockInput {
+    pub enabled: bool,
+    /// Scaling factor from `0x2080_9064` (`+0xc`); applied as `floor(raw * factor / 100)`.
+    pub factor: u32,
+    /// Current clock (kHz) from snapshot (already scaled) or RM (`20801037`/`20809004`).
+    pub current_raw: u32,
+    pub current_from_snapshot: bool,
+    /// Raw performance rows 1 and 2 from `0x2080_a028`.
+    pub row1_raw: u32,
+    pub row2_raw: u32,
+    /// Optional raw row 3 from `0x2080_a026`; `None` falls back to `row1_raw` (`14194f789`).
+    pub row3_raw: Option<u32>,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct ClockTelemetry {
+    pub domains: [DomainClockInput; 3],
+    /// Optional selector-4 cap from `0x2080_a06e` (`u32::MAX` = uncapped).
+    pub selector4_cap: u32,
+}
+
+impl ClockTelemetry {
+    const fn scale(raw: u32, factor: u32) -> u32 {
+        ((raw as u64).wrapping_mul(factor as u64) / 100) as u32
+    }
+
+    pub fn write(self, out: &mut [u8]) {
+        if out.len() < 0x00d8 {
+            return;
+        }
+        for (idx, d) in self.domains.iter().enumerate() {
+            let off = idx * 4;
+            if !d.enabled {
+                for base in [0x00a8, 0x00b4, 0x00c0, 0x00cc] {
+                    out[base + off..base + off + 4].copy_from_slice(&0u32.to_le_bytes());
+                }
+                continue;
+            }
+            let current = if d.current_from_snapshot {
+                d.current_raw
+            } else {
+                Self::scale(d.current_raw, d.factor)
+            };
+            let cap = if idx == 1 {
+                self.selector4_cap
+            } else {
+                u32::MAX
+            };
+            let r1 = Self::scale(d.row1_raw.min(cap), d.factor);
+            let r2 = Self::scale(d.row2_raw.min(cap), d.factor);
+            let r3 = Self::scale(d.row3_raw.unwrap_or(d.row1_raw).min(cap), d.factor);
+            // 141956657..1419566c5 writes +a8 -> +b4 -> +c0 -> +cc per selector.
+            out[0x00a8 + off..0x00ac + off].copy_from_slice(&current.to_le_bytes());
+            out[0x00b4 + off..0x00b8 + off].copy_from_slice(&r1.to_le_bytes());
+            out[0x00c0 + off..0x00c4 + off].copy_from_slice(&r2.to_le_bytes());
+            out[0x00cc + off..0x00d0 + off].copy_from_slice(&r3.to_le_bytes());
+        }
+    }
+}
+
+// 621.01 0x1419b3620, 0x1419b69b8. Apply the floor before page
+// alignment. A missing physical memory sample cannot establish a budget.
+fn system_aperture_budget(system_bytes: u64) -> Option<u64> {
+    (system_bytes != 0).then_some((system_bytes >> 1).max(64 << 20) & !0xfff)
+}
+
+/// R620 discrete adapter profile with one coherent aperture, no separate
+/// reserved-memory segment and no overrides. The private selectors and
+/// the VidMm segment must all describe the same physical-memory budget.
+pub fn coherent_aperture_bytes(identity: Option<ProbedIdentity>, system_bytes: u64) -> Option<u64> {
+    if identity?.gsp_abi != GspAbiVersion::R620 {
+        return None;
+    }
+    // 621.01 0x1419b3620, 0x1419b69b8, 0x1419b48a8. Page-align the
+    // half budgets independently, before the policy bit 8 merge at
+    // 0x1419b6ccf. They always fit because each is at most 2^63 - 4096.
+    system_aperture_budget(system_bytes).map(|half| half * 2)
+}
+
+struct SegmentDescription {
+    flags: u32,
+    size: u64,
+    limit: u64,
+    cpu: u64,
+    /// `DXGK_CPUHOSTAPERTURE::Size`, in segment pages.
+    aperture_pages: Option<u32>,
+}
+
+fn segment_description(
+    seg_index: u32,
+    host: Option<crate::segments::HostAperture>,
+    bar1_size: u64,
+    coherent_bytes: Option<u64>,
+) -> Result<SegmentDescription, NvStatus> {
+    use crate::segments;
+    if seg_index >= segments::COUNT {
+        return Err(NvStatus::INVALID_ARGUMENT);
+    }
+    let (flags, size, limit, cpu, aperture_pages) = match seg_index + 1 {
+        segments::APERTURE => {
+            // Aperture, CacheCoherent, PreservedDuringStandby and
+            // NonLocalBudgetGroup. 1419b3e52..7a, 1419b5c6c..77.
+            let bytes = segments::aperture_bytes(coherent_bytes);
+            (0x0010_0091u32, bytes, bytes, 0, None)
+        }
+        segments::LOCAL => {
+            // 621.47 1419c13f3..1419c1415: the record takes
+            // LocalBudgetGroup (0x0008_0000) and Use64KBPages
+            // (0x0000_0800). CpuVisible needs configuration bit 14, which
+            // 1419c26a5 takes from an initialisation byte that 141945d70
+            // never sets; bit 15, the CPU host aperture, is its
+            // complement. 1419c3110 then stores the aperture and
+            // SupportsCpuHostAperture (0x0000_2000) once 1419a2a30 has
+            // reserved its range in the BAR1 address space.
+            let flags = 0x0008_0800 | if host.is_some() { 0x2000 } else { 0 };
+            (
+                flags,
+                segments::local_bytes(bar1_size),
+                0,
+                host.map_or(0, |h| h.physical),
+                host.map(|h| h.pages),
+            )
+        }
+        _ => return Err(NvStatus::INVALID_ARGUMENT),
+    };
+    Ok(SegmentDescription {
+        flags,
+        size,
+        limit,
+        cpu,
+        aperture_pages,
+    })
+}
+
+/// 621.01 V200 at 1419b5ea0 and V208 at 1419b5a10. The bank table
+/// pointer is caller-owned even when the bank count becomes zero.
+pub fn fill_legacy_segment(
+    seg_index: u32,
+    bar1_size: u64,
+    coherent_bytes: Option<u64>,
+    version3: bool,
+    out: &mut [u8],
+) -> Result<(), NvStatus> {
+    let (stride, base, flag_offset, mask) = if version3 {
+        (0x48, 8, 0, 0x7ff)
+    } else {
+        (0x38, 0, 0x30, 0x3ff)
+    };
+    if out.len() < stride {
+        return Err(NvStatus::INVALID_ARGUMENT);
+    }
+    // The CPU host aperture exists only on the WDDM 2.x descriptor.
+    let d = segment_description(seg_index, None, bar1_size, coherent_bytes)?;
+    out[base..base + 8].fill(0);
+    out[base + 8..base + 16].copy_from_slice(&d.cpu.to_le_bytes());
+    out[base + 16..base + 24].copy_from_slice(&d.size.to_le_bytes());
+    out[base + 24..base + 28].fill(0);
+    out[base + 40..base + 48].copy_from_slice(&d.limit.to_le_bytes());
+    if version3 {
+        out[0x38..0x40].fill(0);
+    }
+    let dest = &mut out[flag_offset..flag_offset + 4];
+    let saved = u32::from_le_bytes(dest[..].try_into().unwrap());
+    dest.copy_from_slice(&((saved & !mask) | (d.flags & mask)).to_le_bytes());
+    Ok(())
+}
+
+/// 621.01 1419b5bd0, WDDM 2.x descriptor export for the two
+/// ordinary ranges. The input index is zero-based. Keep reserved bits,
+/// fields belonging to inactive capabilities and stride padding intact.
 pub fn fill_segment_descriptor4(
     seg_index: u32,
-    bar1_phys: u64,
+    host: Option<crate::segments::HostAperture>,
     bar1_size: u64,
+    coherent_bytes: Option<u64>,
     out: &mut [u8],
 ) -> Result<(), NvStatus> {
     if out.len() < 0x58 {
         return Err(NvStatus::INVALID_ARGUMENT);
     }
-    out.fill(0);
-    match seg_index {
-        0 => {
-            // CpuVisible (0x4) | LocalBudgetGroup (0x80000)
-            let flags: u32 = if bar1_phys != 0 && bar1_size >= 0x10_0000 {
-                0x0008_0004
-            } else {
-                0x0008_0000
-            };
-            // Report usable BAR1 VRAM aperture size capped at 30 GiB on 32 GiB RTX 5090
-            // so WDDM allocations stay cleanly below top-of-VRAM GSP-RM WPR2/FRTS/heap.
-            let sz: u64 = if bar1_size >= 0x10_0000 {
-                bar1_size.min(0x0000_0007_8000_0000)
-            } else {
-                0x1000_0000
-            };
-            out[0x00..0x04].copy_from_slice(&flags.to_le_bytes());
-            out[0x08..0x10].copy_from_slice(&0u64.to_le_bytes());
-            out[0x10..0x18].copy_from_slice(&sz.to_le_bytes());
-            out[0x18..0x20].copy_from_slice(&0u64.to_le_bytes());
-            out[0x28..0x30].copy_from_slice(&bar1_phys.to_le_bytes());
-        }
-        1 => {
-            // Aperture (0x1) | CacheCoherent (0x10) | NonLocalBudgetGroup (0x100000).
-            // Under WDDM 2.0 GpuMmuSupported without AccessedPhysically, VidMm automatically
-            // upgrades allocations targeting this aperture segment to implicit system memory
-            // (SegmentId = 0) with real host physical PFNs, including ExistingSysMem.
-            let flags: u32 = 0x0010_0011;
-            let sz: u64 = 0x0000_0002_0000_0000; // 8 GiB shared system memory aperture
-            out[0x00..0x04].copy_from_slice(&flags.to_le_bytes());
-            out[0x08..0x10].copy_from_slice(&0u64.to_le_bytes());
-            out[0x10..0x18].copy_from_slice(&sz.to_le_bytes());
-            out[0x18..0x20].copy_from_slice(&sz.to_le_bytes());
-            out[0x28..0x30].copy_from_slice(&0u64.to_le_bytes());
-        }
-        _ => return Err(NvStatus::INVALID_ARGUMENT),
+    let SegmentDescription {
+        flags,
+        size,
+        limit,
+        cpu,
+        aperture_pages,
+    } = segment_description(seg_index, host, bar1_size, coherent_bytes)?;
+    // 1419b5c1a..5d52 owns bits 0..13, 16..20 on this interface.
+    let saved = u32::from_le_bytes(out[0..4].try_into().unwrap());
+    out[..4].copy_from_slice(&((saved & !0x001f_3fff) | flags).to_le_bytes());
+    out[8..16].fill(0);
+    out[0x10..0x18].copy_from_slice(&size.to_le_bytes());
+    out[0x18..0x20].copy_from_slice(&limit.to_le_bytes());
+    out[0x20..0x28].fill(0);
+    out[0x28..0x30].copy_from_slice(&cpu.to_le_bytes());
+    // 621.47 1419c2d66..1419c2d78: the aperture length is exported only
+    // with the record's host-aperture bit.
+    if let Some(pages) = aperture_pages {
+        out[0x30..0x34].copy_from_slice(&pages.to_le_bytes());
     }
+    // Absent an RM 2080133c result, both ranges have zero exclusions.
+    out[0x38..0x3c].fill(0);
     Ok(())
 }
 
@@ -1640,7 +4164,7 @@ impl<H: GspBootHost> GspRpcForwarder for GspRingForwarder<'_, H> {
 }
 
 /// Dispatches an REA-verified 48-byte `NvlEscapeHeader` packet in-place, optionally forwarding
-/// flat `RM_ALLOC`/`RM_CONTROL`/`RM_FREE`/`MAP_MEMORY_DMA`/`UNMAP_MEMORY_DMA` over live GSP-RM.
+/// flat `RM_ALLOC`, `RM_CONTROL` and `RM_FREE` calls over live GSP-RM.
 #[inline(never)]
 pub fn dispatch_nvl_escape_with_gsp(
     server: &mut RmServer,
@@ -1653,18 +4177,15 @@ pub fn dispatch_nvl_escape_with_gsp(
     }
     let hdr = NvlEscapeHeader::decode(&buf[..NVL_ESC_HEADER_BYTES])
         .map_err(|_| NvStatus::INVALID_ARGUMENT)?;
-    if !hdr.is_valid_signature() {
-        return Err(NvStatus::INVALID_ARGUMENT);
-    }
-    let total_size = hdr.size as usize;
-    if total_size < NVL_ESC_HEADER_BYTES || total_size > buf.len() {
-        return Err(NvStatus::INVALID_ARGUMENT);
-    }
+    let total_size = buf.len();
 
     let abi = identity.map_or(GspAbiVersion::R620, |id| id.gsp_abi);
 
     // First execute local state/unlock handling so client/object tables remain authoritative.
     let written = server.dispatch_nvl_escape(identity, buf)?;
+    if buf[0x2c..0x30] != NVL_ESC_STATUS_SUCCESS.to_le_bytes() {
+        return Ok(written);
+    }
 
     // If a live GSP-RM ring is online, forward supported flat RPCs while keeping pointer controls
     // (`gsp_pointer_controls::holds_user_pointer`) strictly CPU-RM local.
@@ -1688,9 +4209,17 @@ pub fn dispatch_nvl_escape_with_gsp(
                         RmControlInlineHeader::decode(&payload[..RmControlInlineHeader::SIZE])
                     {
                         // Only forward flat controls when local unlock controls returned NOT_SUPPORTED
-                        // or when the control is flat and not pointer-bearing.
+                        // or when the control is flat and not pointer-bearing; never forward after
+                        // local client/object ownership validation already rejected the handles (#278).
                         let local_answered = ch.status == NvStatus::OK.0;
-                        if !local_answered && gsp_pointer_controls::forwards_flat(abi, ch.cmd) {
+                        let handle_rejected = matches!(
+                            NvStatus(ch.status),
+                            NvStatus::INVALID_CLIENT | NvStatus::OBJECT_NOT_FOUND
+                        );
+                        if !local_answered
+                            && !handle_rejected
+                            && gsp_pointer_controls::forwards_flat(abi, ch.cmd)
+                        {
                             let need = RmControlInlineHeader::SIZE + ch.params_size as usize;
                             if need <= payload.len() {
                                 let st = fwd.forward_rpc(
@@ -1707,12 +4236,8 @@ pub fn dispatch_nvl_escape_with_gsp(
             esc_id::RM_FREE => {
                 let _ = fwd.forward_rpc(gsp_func::FREE, payload)?;
             }
-            esc_id::RM_MAP_MEMORY_DMA => {
-                let _ = fwd.forward_rpc(gsp_func::MAP_MEMORY_DMA, payload)?;
-            }
-            esc_id::RM_UNMAP_MEMORY_DMA => {
-                let _ = fwd.forward_rpc(gsp_func::UNMAP_MEMORY_DMA, payload)?;
-            }
+            // 1B and 1C are CPU mappings. GPU mappings also go through
+            // the resource provider, which owns the actual RPC format.
             _ => {}
         }
     }
@@ -1805,12 +4330,30 @@ pub fn dispatch_native_escape(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     extern crate std;
     use super::*;
+
+    #[test]
+    fn trial_timeslice_follows_role_and_switch() {
+        let graphics = role_ordinal(0x17).unwrap();
+        let compute = role_ordinal(0x18).unwrap();
+        let base = role_ordinal(1).unwrap();
+        let copy = role_ordinal(0xb).unwrap();
+        for node in 0..NODE_COUNT as u32 {
+            assert_eq!(trial_timeslice(node, 0), None);
+        }
+        assert_eq!(trial_timeslice(compute, 1), Some(4000));
+        assert_eq!(trial_timeslice(graphics, 1), None);
+        assert_eq!(trial_timeslice(graphics, 2), Some(125));
+        assert_eq!(trial_timeslice(base, 2), Some(125));
+        assert_eq!(trial_timeslice(compute, 2), None);
+        assert_eq!(trial_timeslice(copy, 3), None);
+        assert_eq!(trial_timeslice(NODE_COUNT as u32, 3), None);
+    }
     use crate::gpu::chip_arch::{ArchFamily, BootId};
     use crate::gpu::gsp_boot::GspAbiVersion;
-    use nv_win_abi::wddm::NVL_ESC_VERSION_1_2;
+    use nv_win_abi::wddm::{NVL_ESC_CLIENT_SIGNATURE, NVL_ESC_VERSION_1_2};
     use std::vec;
 
     #[test]
@@ -1854,17 +4397,18 @@ mod tests {
         assert_eq!(written, 0x5c);
         let root_resp = RmAlloc21::decode(&alloc_root_buf[12 + 0x30..0x5c]).unwrap();
         assert_eq!(root_resp.status, NvStatus::OK.0);
-        let h_client = root_resp.h_root;
+        assert_eq!(root_resp.h_root, 0);
+        let h_client = root_resp.h_new;
         assert_ne!(h_client, 0);
 
-        // 2. Alloc NV01_DEVICE_0 via 0x05000021 (NVOS64)
+        // 2. Alloc NV01_DEVICE_0 via the 48-byte form of 0x05000003
         let mut alloc_dev_buf = [0u8; 0x60];
         NvlEscapeHeader {
             signature: NVL_ESC_SIGNATURE,
             version: NVL_ESC_VERSION_1_2,
             size: 0x60,
             client_signature: NVL_ESC_CLIENT_SIGNATURE,
-            escape_id: esc_id::RM_ALLOC_WITH_RIGHTS,
+            escape_id: esc_id::RM_ALLOC_NVOS21,
             reserved0: [0; 3],
             context_id: 0,
             reserved1: [0; 3],
@@ -1917,6 +4461,83 @@ mod tests {
     }
 
     #[test]
+    fn private_query_rebuilds_full_output_for_every_caller() {
+        for size in [UMDRIVERPRIVATE_SIZE_621, UMDRIVERPRIVATE_SIZE_582] {
+            let mut clean = vec![0; size];
+            fill_umdriver_private(None, 1, 0x600, &mut clean).unwrap();
+            for (signature, client) in [
+                (NVL_ESC_SIGNATURE, 0x4e56_4458u32),
+                (NVL_ESC_SIGNATURE, NVL_ESC_CLIENT_SIGNATURE),
+                (NVL_ESC_SIGNATURE, 0x4e56_474c),
+                (0, 0),
+                (0xa5a5_a5a5, 0xa5a5_a5a5),
+            ] {
+                let mut reply = vec![0xa5; size];
+                for (word, value) in reply.as_chunks_mut::<4>().0.iter_mut().zip([
+                    signature,
+                    0x10004,
+                    size as u32,
+                    client,
+                    1,
+                    0,
+                ]) {
+                    word.copy_from_slice(&value.to_le_bytes());
+                }
+                fill_umdriver_private(None, 1, 0x600, &mut reply).unwrap();
+                assert_eq!(reply.iter().zip(&clean).position(|(a, b)| a != b), None);
+                assert_eq!(&reply[0x0c..0x10], &NVL_ESC_KMD_SIGNATURE.to_le_bytes());
+                assert_eq!(&reply[0x10..0x14], &1u32.to_le_bytes());
+            }
+            for bad in [size - 1, size + 1] {
+                let mut out = vec![0x5a; bad];
+                assert_eq!(
+                    fill_umdriver_private(None, 1, 0x600, &mut out),
+                    Err(NvStatus::INVALID_ARGUMENT)
+                );
+                assert!(out.iter().all(|b| *b == 0x5a));
+            }
+        }
+    }
+
+    #[test]
+    fn private_process_table_is_per_query_and_only_in_the_full_gb202_reply() {
+        let boot42 = (0x1b2 << 20) | (0xa << 16) | (0x1 << 12);
+        let id = ProbedIdentity {
+            boot0: 0,
+            boot42,
+            boot_id: BootId::decode(0, boot42),
+            arch_family: ArchFamily::Blackwell2,
+            gsp_abi: GspAbiVersion::R620,
+            gsp_firmware: Some("gsp_ga10x.bin"),
+            pci_device_id: 0,
+            pci_subsys_id: 0,
+        };
+        let mut out = vec![0x5a; UMDRIVERPRIVATE_SIZE_621];
+        for pid in [0xfedc_0014, 0x1234_0014, 4] {
+            fill_umdriver_private(Some(id), 1, 0x600, &mut out).unwrap();
+            out[0x7c6e] = 0x71;
+            out[0x7d47..0x7d4b].fill(0x39);
+            fill_private_empty_process_table(Some(id), pid, &mut out);
+            assert_eq!(out[0x7c6e], 0x71);
+            assert_eq!(&out[0x7c6f..0x7c73], &pid.to_le_bytes());
+            assert!(out[0x7c73..0x7d47].iter().all(|&b| b == 0));
+            assert_eq!(&out[0x7d47..0x7d4b], &[0x39; 4]);
+        }
+        let mut other = id;
+        other.boot_id.chip_id = 0x192;
+        for (identity, len) in [
+            (None, UMDRIVERPRIVATE_SIZE_621),
+            (Some(other), UMDRIVERPRIVATE_SIZE_621),
+            (Some(id), UMDRIVERPRIVATE_SIZE_582),
+            (Some(id), UMDRIVERPRIVATE_COMPACT_SIZE),
+        ] {
+            out.fill(0x7e);
+            fill_private_empty_process_table(identity, 37, &mut out[..len]);
+            assert!(out.iter().all(|&b| b == 0x7e));
+        }
+    }
+
+    #[test]
     fn fills_umdriver_private_for_gb202() {
         let boot42 = (0x1b2 << 20) | (0xa << 16) | (0x1 << 12);
         let id = ProbedIdentity {
@@ -1926,6 +4547,8 @@ mod tests {
             arch_family: ArchFamily::Blackwell2,
             gsp_abi: GspAbiVersion::R620,
             gsp_firmware: Some("gsp_ga10x.bin"),
+            pci_device_id: 0,
+            pci_subsys_id: 0,
         };
         let mut out = vec![0u8; UMDRIVERPRIVATE_SIZE_621];
         out[0..4].copy_from_slice(&NVL_ESC_SIGNATURE.to_le_bytes());
@@ -1933,14 +4556,117 @@ mod tests {
 
         fill_umdriver_private(Some(id), 1, 0x0100, &mut out).unwrap();
         assert_eq!(u32::from_le_bytes(out[0x1c..0x20].try_into().unwrap()), 0);
-        assert_eq!(
-            u32::from_le_bytes(out[0x3df8..0x3dfc].try_into().unwrap()),
-            1
-        );
-        assert_eq!(
-            u32::from_le_bytes(out[0x3e04..0x3e08].try_into().unwrap()),
-            0x0100
-        );
+        assert_eq!(&out[0x3df8..0x3dfc], &0u32.to_le_bytes());
+        assert_eq!(&out[0x3dfc..0x3e00], &1u32.to_le_bytes());
+        assert_eq!(&out[0x3e04..0x3e24], &[0; 32]);
+        for pos in [0x3e24, 0x3e44] {
+            assert_eq!(&out[pos..pos + 4], &0x100u32.to_le_bytes());
+        }
+        assert_eq!(&out[0xccd4..0xccdc], &[0; 8]);
+        assert_eq!(&out[0x20..0x24], &3u32.to_le_bytes());
+        assert_eq!(&out[0x24..0x28], &512u32.to_le_bytes());
+        assert_eq!(&out[0x20..0x24], &out[0x13d7..0x13db]);
+        assert_eq!(&out[0x24..0x28], &out[0x1207..0x120b]);
+        for (command, len, start, count) in [
+            (0x20801823, 0x1a4, 0x13d3, 52usize),
+            (0x20801303, 0x404, 0x11ab, 69usize),
+        ] {
+            let mut params = vec![0xa5; len];
+            params[..4].copy_from_slice(&(count as u32).to_le_bytes());
+            for i in 0..count {
+                params[4 + i * 8..8 + i * 8].copy_from_slice(&(i as u32).to_le_bytes());
+            }
+            assert_eq!(
+                controls::dispatch_rm_control(Some(id), command, &mut params),
+                NvStatus::OK
+            );
+            assert_eq!(&params[4..4 + 8 * count], &out[start..start + 8 * count]);
+            assert!(params[4 + 8 * count..].iter().all(|&x| x == 0xa5));
+        }
+        assert_eq!(&out[0x100..0x104], &2u32.to_le_bytes());
+        assert_eq!(&out[0x124..0x12c], &[0, 0, 0, 0xb, 0x81, 0x10, 6, 0x20]);
+        let mut legacy = vec![0; UMDRIVERPRIVATE_SIZE_582];
+        fill_umdriver_private(Some(id), 1, 0x0100, &mut legacy).unwrap();
+        assert_eq!(&legacy[0x20..0x28], &[0; 8]);
+        assert_eq!(&legacy[0xfc..0x104], &[0; 8]);
+        assert_eq!(&legacy[0x124..0x143], &[0; 31]);
+    }
+
+    pub(crate) fn copy_inventory(ids: &[u32], partners: [u32; 2]) -> engines::EngineInventory {
+        let bits = ids.iter().fold(0u64, |b, &x| b | (1 << x));
+        let mut inv = engines::EngineInventory::from_compact_mask([bits, 0]).unwrap();
+        inv.discover_associations(|cmd, p| {
+            assert_eq!(cmd, 0x2080_0147);
+            let id = partners[p[8] as usize];
+            if id != 0 {
+                p[12] = 1;
+                p[16..20].copy_from_slice(&id.to_le_bytes());
+            }
+            Ok(NvStatus::OK)
+        });
+        inv
+    }
+
+    #[test]
+    fn compact_copy_nodes_and_private_attachments_use_the_same_survivors() {
+        let inv = copy_inventory(&[1, 9, 10, 14, 52, 58], [10, 14]);
+        let mut area = [0xab; 0x2117];
+        write_engine_attachments(&mut area, &inv);
+        for (ordinal, engine) in [(1, 9), (2, 52), (5, 9), (6, 52), (7, 52), (8, 52)] {
+            let route = channel_engine(ordinal, Some(&inv)).unwrap();
+            assert_eq!(route, ChannelEngine::Copy(engine));
+            let off = 39 + ordinal as usize * 0x110 + 12;
+            assert_eq!(area[off..off + 4], route.id().to_le_bytes());
+        }
+        assert_eq!(inv.copy_map().unwrap().ordinary(13), Some(58));
+        assert_eq!(channel_engine(0, Some(&inv)), Some(ChannelEngine::Graphics));
+        assert_eq!(area[51..55], 10u32.to_le_bytes());
+        assert_eq!(channel_engine(u32::MAX, Some(&inv)), None);
+    }
+
+    #[test]
+    fn no_copy_route_before_discovery_or_when_all_engines_are_reserved() {
+        let inv = copy_inventory(&[1, 9, 14], [9, 14]);
+        for inventory in [None, Some(&engines::EngineInventory::EMPTY), Some(&inv)] {
+            assert_eq!(channel_engine(1, inventory), None);
+            assert_eq!(channel_engine(2, inventory), None);
+        }
+        let mut area = [0xab; 0x2117];
+        write_engine_attachments(&mut area, &inv);
+        assert_eq!(area[0] & 6, 0);
+        assert!(area[39 + 0x110..39 + 3 * 0x110].iter().all(|&b| b == 0));
+    }
+
+    #[test]
+    fn gb202_attachments_follow_the_same_ordinal_mapping_and_clear_unused_slots() {
+        let mut area = vec![0xa5; 0x2118];
+        let inv = copy_inventory(&[1, 9, 13, 14], [9, 0]);
+        write_engine_attachments(&mut area[..0x2117], &inv);
+        assert_eq!(&area[..4], &0x1ffu32.to_le_bytes());
+        assert_eq!(&area[4..13], &[0; 9]);
+        assert_eq!(&area[13..17], &[1, 2, 2, 2]);
+        assert_eq!(&area[17..39], &[0; 22]);
+        let expected: [(u32, u32); 9] = [
+            (0x1b4, 9),
+            (0x1b0, 13),
+            (0x1b0, 14),
+            (0x1b4, 9),
+            (0x1a4, 9),
+            (0x1a2, 13),
+            (0x1b0, 14),
+            (0x1b0, 14),
+            (0x1b0, 14),
+        ];
+        for (i, entry) in area[39..0x2117].as_chunks::<0x110>().0.iter().enumerate() {
+            let mut reference = [0; 0x110];
+            if let Some(&(flags, engine)) = expected.get(i) {
+                reference[..4].copy_from_slice(&flags.to_le_bytes());
+                reference[8] = 2;
+                reference[12..16].copy_from_slice(&engine.to_le_bytes());
+            }
+            assert_eq!(*entry, reference);
+        }
+        assert_eq!(area[0x2117], 0xa5);
     }
 
     fn make_nvl_hdr(escape_id: u32, size: u32) -> NvlEscapeHeader {
@@ -1967,6 +4693,8 @@ mod tests {
             arch_family: ArchFamily::Blackwell2,
             gsp_abi: GspAbiVersion::R620,
             gsp_firmware: Some("gsp_ga10x.bin"),
+            pci_device_id: 0,
+            pci_subsys_id: 0,
         };
 
         // 1. 0x01000001 KMD_ADAPTER_INFO (0xc0 B over D3DKMTEscape)
@@ -2009,24 +4737,23 @@ mod tests {
         let h_client = u32::from_le_bytes(alloc_inline[0x48..0x4c].try_into().unwrap());
         assert_ne!(h_client, 0);
 
-        // 3. 0x0500000b RM_CONFIG_GET (0x44 B)
-        let mut cfg_buf = [0u8; 0x44];
-        make_nvl_hdr(esc_id::RM_CONFIG_GET, 0x44)
-            .encode(&mut cfg_buf[..0x30])
+        // 3. Parameterless Device allocation.
+        use nv_win_abi::wddm::{RmAllocContextDma2, RmAllocObject, RmBindContextDma};
+        let mut object = [0u8; 0x44];
+        make_nvl_hdr(esc_id::RM_ALLOC_OBJECT, 0x44)
+            .encode(&mut object[..0x30])
             .unwrap();
-        RmConfigGet {
+        let create = RmAllocObject {
             h_client,
-            h_device: 0x1001,
-            index: 1,
-            value: 0,
+            h_parent: h_client,
+            h_new: 0x1001,
+            class: rm_class::NV01_DEVICE_0,
             status: 0,
-        }
-        .encode(&mut cfg_buf[0x30..0x44])
-        .unwrap();
-        srv.dispatch_nvl_escape(Some(gb202), &mut cfg_buf).unwrap();
-        let cfg_resp = RmConfigGet::decode(&cfg_buf[0x30..0x44]).unwrap();
-        assert_eq!(cfg_resp.status, NvStatus::OK.0);
-        assert_eq!(cfg_resp.value, 0x1b2);
+        };
+        create.encode(&mut object[0x30..]).unwrap();
+        srv.dispatch_nvl_escape(Some(gb202), &mut object).unwrap();
+        assert_eq!(RmAllocObject::decode(&object[0x30..]).unwrap(), create);
+        assert!(srv.has_object(h_client, 0x1001));
 
         // 4. 0x05000010 RM_VID_HEAP_CONTROL (0xe8 B)
         let mut heap_buf = [0u8; 0xe8];
@@ -2038,84 +4765,33 @@ mod tests {
         heap_buf[0x68..0x70].copy_from_slice(&(0x10_0000u64).to_le_bytes());
         srv.dispatch_nvl_escape(Some(gb202), &mut heap_buf).unwrap();
         let heap_resp = RmVidHeapControl::decode(&heap_buf[0x30..0xe8]).unwrap();
-        assert_eq!(heap_resp.status, NvStatus::OK.0);
-        assert_eq!(heap_resp.total, 32u64 << 30);
-        assert_eq!(heap_resp.free, (32u64 << 30) - 0x10_0000);
+        // The parent is zero. The attribute word at +38 is not a size.
+        assert_eq!(heap_resp.status, NvStatus::OBJECT_NOT_FOUND.0);
+        assert_eq!((heap_resp.total, heap_resp.free), (0, 0));
+        assert_eq!(srv.vram_used, 0);
 
-        // 5. 0x05000020 RM_ALLOC_MEMORY64 + 0x05000018 RM_MAP_MEMORY + 0x0500001b/1c DMA map/unmap
-        let mut mem_buf = [0u8; 0x70];
-        make_nvl_hdr(esc_id::RM_ALLOC_MEMORY64, 0x70)
-            .encode(&mut mem_buf[..0x30])
+        // 5. No synthetic DMA address or reference for a failed mapping.
+        use nv_win_abi::wddm::RmMapMemoryDma;
+        let mut map_buf = [0; 0x70];
+        make_nvl_hdr(esc_id::RM_MAP_MEMORY_DMA, 0x70)
+            .encode(&mut map_buf[..0x30])
             .unwrap();
-        RmAllocMemory64 {
-            h_root: h_client,
-            h_object_parent: h_client,
-            h_object_new: 0x3001,
-            h_class: 0x0040,
-            flags: 0,
-            _pad0: 0,
-            p_memory: 0,
-            limit: 0x1_0000,
-            reserved0: 0,
-            reserved1: 0,
-            status: 0,
-            _pad1: 0,
-        }
-        .encode(&mut mem_buf[0x30..0x70])
-        .unwrap();
-        srv.dispatch_nvl_escape(Some(gb202), &mut mem_buf).unwrap();
-        assert_eq!(
-            RmAllocMemory64::decode(&mem_buf[0x30..0x70])
-                .unwrap()
-                .status,
-            NvStatus::OK.0
-        );
-
-        let mut map_dma = [0u8; 0x60];
-        make_nvl_hdr(esc_id::RM_MAP_MEMORY_DMA, 0x60)
-            .encode(&mut map_dma[..0x30])
-            .unwrap();
-        RmMapMemoryDma {
+        let mut request = RmMapMemoryDma {
             h_client,
-            h_device: h_client,
+            h_device: 0x1001,
             h_dma: 0x4001,
             h_memory: 0x3001,
-            offset: 0,
-            length: 0x1_0000,
-            dma_offset: 0,
-            status: 0,
-            flags: 0,
-        }
-        .encode(&mut map_dma[0x30..0x60])
-        .unwrap();
-        srv.dispatch_nvl_escape(Some(gb202), &mut map_dma).unwrap();
-        let dma_resp = RmMapMemoryDma::decode(&map_dma[0x30..0x60]).unwrap();
-        assert_eq!(dma_resp.status, NvStatus::OK.0);
-        assert!(dma_resp.dma_offset >= GPU_VA_BASE);
-
-        let mut unmap_dma = [0u8; 0x50];
-        make_nvl_hdr(esc_id::RM_UNMAP_MEMORY_DMA, 0x50)
-            .encode(&mut unmap_dma[..0x30])
-            .unwrap();
-        RmUnmapMemoryDma {
-            h_client,
-            h_device: h_client,
-            h_dma: 0x4001,
-            h_memory: 0x3001,
-            dma_offset: dma_resp.dma_offset,
-            status: 0,
-            flags: 0,
-        }
-        .encode(&mut unmap_dma[0x30..0x50])
-        .unwrap();
-        srv.dispatch_nvl_escape(Some(gb202), &mut unmap_dma)
-            .unwrap();
-        assert_eq!(
-            RmUnmapMemoryDma::decode(&unmap_dma[0x30..0x50])
-                .unwrap()
-                .status,
-            NvStatus::OK.0
-        );
+            length: 0x10000,
+            dma_offset: 0x1000,
+            ..Default::default()
+        };
+        request.encode(&mut map_buf[0x30..]).unwrap();
+        srv.dispatch_nvl_escape(Some(gb202), &mut map_buf).unwrap();
+        request.status = NvStatus::OBJECT_NOT_FOUND.0;
+        assert_eq!(RmMapMemoryDma::decode(&map_buf[0x30..]).unwrap(), request);
+        assert!(!srv.has_object(h_client, 0x3001));
+        // Independent input for the following context and share fixtures.
+        srv.alloc_reference(h_client, 0x1001, 0x3001, 0x40).unwrap();
 
         // 6. 0x0500001d ALLOC_CONTEXT_DMA2 + 0x0500001e BIND_CONTEXT_DMA + 0x0500002c SHARE
         let mut ctx_buf = [0u8; 0x68];
@@ -2123,7 +4799,7 @@ mod tests {
             .encode(&mut ctx_buf[..0x30])
             .unwrap();
         RmAllocContextDma2 {
-            h_object_parent: h_client,
+            h_client,
             h_sub_device: 0,
             h_object_new: 0x5001,
             h_class: 0x0002,
@@ -2143,9 +4819,10 @@ mod tests {
             RmAllocContextDma2::decode(&ctx_buf[0x30..0x68])
                 .unwrap()
                 .status,
-            NvStatus::OK.0
+            0x29
         );
 
+        assert!(!srv.has_object(h_client, 0x5001));
         let mut bind_buf = [0u8; 0x40];
         make_nvl_hdr(esc_id::RM_BIND_CONTEXT_DMA, 0x40)
             .encode(&mut bind_buf[..0x30])
@@ -2163,7 +4840,7 @@ mod tests {
             RmBindContextDma::decode(&bind_buf[0x30..0x40])
                 .unwrap()
                 .status,
-            NvStatus::OK.0
+            NvStatus::OBJECT_NOT_FOUND.0
         );
 
         let mut share_buf = [0u8; 0x48];
@@ -2173,9 +4850,12 @@ mod tests {
         RmShare {
             h_client,
             h_object: 0x3001,
-            share_policy: 1,
-            status: 0,
+            target: 0,
+            access_mask: 1,
+            share_type: 1,
+            action: 0,
             _pad: 0,
+            status: 0,
         }
         .encode(&mut share_buf[0x30..0x48])
         .unwrap();
@@ -2184,6 +4864,331 @@ mod tests {
         assert_eq!(
             RmShare::decode(&share_buf[0x30..0x48]).unwrap().status,
             NvStatus::OK.0
+        );
+    }
+
+    #[test]
+    fn rm_share_validates_policy_args_before_object_lookup() {
+        let mut srv = RmServer::new();
+        let gb202_boot42 = (0x1b2 << 20) | (0xa << 16) | (0x1 << 12);
+        let gb202 = ProbedIdentity {
+            boot0: 0,
+            boot42: gb202_boot42,
+            boot_id: BootId::decode(0, gb202_boot42),
+            arch_family: ArchFamily::Blackwell2,
+            gsp_abi: GspAbiVersion::R620,
+            gsp_firmware: Some("gsp_ga10x.bin"),
+            pci_device_id: 0,
+            pci_subsys_id: 0,
+        };
+        let c1 = srv
+            .alloc_object(0, 0, 0, rm_class::NV01_ROOT_CLIENT)
+            .unwrap();
+        let c2 = srv
+            .alloc_object(0, 0, 0, rm_class::NV01_ROOT_CLIENT)
+            .unwrap();
+        let dev = srv
+            .alloc_object(c1, c1, 0x3001, rm_class::NV01_DEVICE_0)
+            .unwrap();
+        let missing = 0xdead_beef;
+
+        let run_share = |srv: &mut RmServer, req: RmShare| -> u32 {
+            let mut buf = [0u8; 0x48];
+            make_nvl_hdr(esc_id::RM_SHARE, 0x48)
+                .encode(&mut buf[..0x30])
+                .unwrap();
+            req.encode(&mut buf[0x30..0x48]).unwrap();
+            srv.dispatch_nvl_escape(Some(gb202), &mut buf).unwrap();
+            RmShare::decode(&buf[0x30..0x48]).unwrap().status
+        };
+
+        // Invalid client still takes precedence over policy args and object lookup.
+        assert_eq!(
+            run_share(
+                &mut srv,
+                RmShare {
+                    h_client: 0xc1d0_9999,
+                    h_object: missing,
+                    share_type: 99,
+                    action: 0x8,
+                    access_mask: 1,
+                    ..Default::default()
+                }
+            ),
+            NvStatus::INVALID_CLIENT.0
+        );
+
+        // Invalid action bits, share_type >= SHARE_TYPE_MAX, and zero non-revoke CLIENT target
+        // return INVALID_ARGUMENT even when the object handle does not exist.
+        assert_eq!(
+            run_share(
+                &mut srv,
+                RmShare {
+                    h_client: c1,
+                    h_object: missing,
+                    share_type: 1,
+                    action: 0x8,
+                    access_mask: 1,
+                    ..Default::default()
+                }
+            ),
+            NvStatus::INVALID_ARGUMENT.0
+        );
+        assert_eq!(
+            run_share(
+                &mut srv,
+                RmShare {
+                    h_client: c1,
+                    h_object: missing,
+                    share_type: RmServer::SHARE_TYPE_MAX,
+                    action: 0,
+                    access_mask: 1,
+                    ..Default::default()
+                }
+            ),
+            NvStatus::INVALID_ARGUMENT.0
+        );
+        assert_eq!(
+            run_share(
+                &mut srv,
+                RmShare {
+                    h_client: c1,
+                    h_object: missing,
+                    share_type: 99,
+                    action: 0,
+                    access_mask: 1,
+                    ..Default::default()
+                }
+            ),
+            NvStatus::INVALID_ARGUMENT.0
+        );
+        assert_eq!(
+            run_share(
+                &mut srv,
+                RmShare {
+                    h_client: c1,
+                    h_object: missing,
+                    target: 0,
+                    share_type: RmServer::SHARE_TYPE_CLIENT,
+                    action: 0,
+                    access_mask: 1,
+                    ..Default::default()
+                }
+            ),
+            NvStatus::INVALID_ARGUMENT.0
+        );
+
+        // Valid args on an absent handle report OBJECT_NOT_FOUND (including a nonzero
+        // nonexistent CLIENT target and a CLIENT revoke with target 0).
+        assert_eq!(
+            run_share(
+                &mut srv,
+                RmShare {
+                    h_client: c1,
+                    h_object: missing,
+                    target: 0xc1d0_9999,
+                    share_type: RmServer::SHARE_TYPE_CLIENT,
+                    action: 0,
+                    access_mask: 1,
+                    ..Default::default()
+                }
+            ),
+            NvStatus::OBJECT_NOT_FOUND.0
+        );
+        assert_eq!(
+            run_share(
+                &mut srv,
+                RmShare {
+                    h_client: c1,
+                    h_object: missing,
+                    target: 0,
+                    share_type: RmServer::SHARE_TYPE_CLIENT,
+                    action: RmServer::SHARE_ACTION_REVOKE,
+                    access_mask: 1,
+                    ..Default::default()
+                }
+            ),
+            NvStatus::OBJECT_NOT_FOUND.0
+        );
+
+        // Existing handle: nonzero nonexistent CLIENT target returns INVALID_OBJECT_HANDLE;
+        // live CLIENT target and CLIENT revoke with target 0 succeed.
+        assert_eq!(
+            run_share(
+                &mut srv,
+                RmShare {
+                    h_client: c1,
+                    h_object: dev,
+                    target: 0xc1d0_9999,
+                    share_type: RmServer::SHARE_TYPE_CLIENT,
+                    action: 0,
+                    access_mask: 1,
+                    ..Default::default()
+                }
+            ),
+            NvStatus::INVALID_OBJECT_HANDLE.0
+        );
+        assert_eq!(
+            run_share(
+                &mut srv,
+                RmShare {
+                    h_client: c1,
+                    h_object: dev,
+                    target: c2,
+                    share_type: RmServer::SHARE_TYPE_CLIENT,
+                    action: 0,
+                    access_mask: 1,
+                    ..Default::default()
+                }
+            ),
+            NvStatus::OK.0
+        );
+        assert_eq!(
+            run_share(
+                &mut srv,
+                RmShare {
+                    h_client: c1,
+                    h_object: c1,
+                    target: 0,
+                    share_type: RmServer::SHARE_TYPE_CLIENT,
+                    action: RmServer::SHARE_ACTION_REVOKE,
+                    access_mask: 1,
+                    ..Default::default()
+                }
+            ),
+            NvStatus::OK.0
+        );
+    }
+
+    #[test]
+    fn client_get_handle_info_and_privileged_status_match_stock() {
+        let mut srv = RmServer::new();
+        // Test on a non-GB202 GPU (GV100) to verify neither 0xd02 nor 0x0135 is GB202-gated.
+        let gv100_boot0 = (0x140 << 20) | (0xa << 4) | 0x1;
+        let gv100_boot42 = (0x140 << 20) | (0xa << 16) | (0x1 << 12);
+        let gv100 = ProbedIdentity {
+            boot0: gv100_boot0,
+            boot42: gv100_boot42,
+            boot_id: BootId::decode(gv100_boot0, gv100_boot42),
+            arch_family: ArchFamily::Volta,
+            gsp_abi: GspAbiVersion::R580,
+            gsp_firmware: None,
+            pci_device_id: 0,
+            pci_subsys_id: 0,
+        };
+
+        let c_priv = srv
+            .alloc_object(0, 0, 0, rm_class::NV01_ROOT_CLIENT)
+            .unwrap();
+        let c_non_priv = srv
+            .alloc_object(0, 0, 0, rm_class::NV01_ROOT_NON_PRIV)
+            .unwrap();
+        let dev = srv
+            .alloc_object(c_priv, c_priv, 0x100, rm_class::NV01_DEVICE_0)
+            .unwrap();
+        let sub = srv
+            .alloc_object(c_priv, dev, 0x101, rm_class::NV20_SUBDEVICE_0)
+            .unwrap();
+
+        let query_info = |srv: &mut RmServer, client: u32, obj: u32, index: u32| {
+            let mut p = [0xa5u8; 16];
+            p[0..4].copy_from_slice(&obj.to_le_bytes());
+            p[4..8].copy_from_slice(&index.to_le_bytes());
+            let st = srv.dispatch_control_params(Some(gv100), client, client, 0x0000_0d02, &mut p);
+            (st, p)
+        };
+
+        // Missing handle returns OBJECT_NOT_FOUND without touching data.
+        let (st, p) = query_info(&mut srv, c_priv, 0xdead_beef, 1);
+        assert_eq!(st, NvStatus::OBJECT_NOT_FOUND);
+        assert!(p[8..].iter().all(|&b| b == 0xa5));
+
+        // PARENT (index 1) writes only low DWORD (hResult) and preserves bytes 12..16.
+        for (obj, expected_parent) in [(sub, dev), (dev, c_priv), (c_priv, 0)] {
+            let (st, p) = query_info(&mut srv, c_priv, obj, 1);
+            assert_eq!(st, NvStatus::OK);
+            assert_eq!(
+                u32::from_le_bytes(p[8..12].try_into().unwrap()),
+                expected_parent
+            );
+            assert_eq!(
+                u32::from_le_bytes(p[12..16].try_into().unwrap()),
+                0xa5a5_a5a5
+            );
+        }
+
+        // CLASSID (index 2) reports the actual allocated root class and object classes as u64.
+        for (client, obj, expected_class) in [
+            (c_priv, sub, u64::from(rm_class::NV20_SUBDEVICE_0)),
+            (c_priv, dev, u64::from(rm_class::NV01_DEVICE_0)),
+            (c_priv, c_priv, u64::from(rm_class::NV01_ROOT_CLIENT)),
+            (
+                c_non_priv,
+                c_non_priv,
+                u64::from(rm_class::NV01_ROOT_NON_PRIV),
+            ),
+        ] {
+            let (st, p) = query_info(&mut srv, client, obj, 2);
+            assert_eq!(st, NvStatus::OK);
+            assert_eq!(
+                u64::from_le_bytes(p[8..16].try_into().unwrap()),
+                expected_class
+            );
+        }
+
+        // Invalid index returns INVALID_ARGUMENT; wrong size returns INVALID_PARAM_STRUCT (0x3a).
+        for bad_idx in [0u32, 3, 0xffff_ffff] {
+            let (st, p) = query_info(&mut srv, c_priv, sub, bad_idx);
+            assert_eq!(st, NvStatus::INVALID_ARGUMENT);
+            assert!(p[8..].iter().all(|&b| b == 0xa5));
+        }
+        assert_eq!(
+            srv.dispatch_control_params(Some(gv100), c_priv, c_priv, 0x0000_0d02, &mut [0u8; 8]),
+            NvStatus(0x3a)
+        );
+
+        // 0x0000_0135 SYSTEM_GET_PRIVILEGED_STATUS (1 byte):
+        // unelevated -> 0; admin + NV01_ROOT_CLIENT -> PRIV_USER(1) | PRIV_HANDLE(4) = 5;
+        // admin + NV01_ROOT_NON_PRIV -> PRIV_USER(1) only.
+        let mut flag = [0xa5u8; 1];
+        assert_eq!(
+            srv.with_caller_priv(100, false, |s| {
+                s.dispatch_control_params(Some(gv100), c_priv, c_priv, 0x0000_0135, &mut flag)
+            }),
+            NvStatus::OK
+        );
+        assert_eq!(flag[0], 0);
+
+        assert_eq!(
+            srv.with_caller_priv(100, true, |s| {
+                s.dispatch_control_params(Some(gv100), c_priv, c_priv, 0x0000_0135, &mut flag)
+            }),
+            NvStatus::OK
+        );
+        assert_eq!(flag[0], 0x5);
+
+        assert_eq!(
+            srv.with_caller_priv(100, true, |s| {
+                s.dispatch_control_params(
+                    Some(gv100),
+                    c_non_priv,
+                    c_non_priv,
+                    0x0000_0135,
+                    &mut flag,
+                )
+            }),
+            NvStatus::OK
+        );
+        assert_eq!(flag[0], 0x1);
+
+        // Wrong size returns INVALID_PARAM_STRUCT (0x3a); non-client target returns NOT_SUPPORTED.
+        assert_eq!(
+            srv.dispatch_control_params(Some(gv100), c_priv, c_priv, 0x0000_0135, &mut [0u8; 4]),
+            NvStatus(0x3a)
+        );
+        assert_eq!(
+            srv.dispatch_control_params(Some(gv100), c_priv, dev, 0x0000_0135, &mut flag),
+            NvStatus::NOT_SUPPORTED
         );
     }
 
@@ -2202,6 +5207,8 @@ mod tests {
             arch_family: ArchFamily::Blackwell2,
             gsp_abi: GspAbiVersion::R620,
             gsp_firmware: Some("gsp_ga10x.bin"),
+            pci_device_id: 0,
+            pci_subsys_id: 0,
         };
         let gv100_boot0 = (0x140 << 20) | (0xa << 4) | 0x1;
         let gv100_boot42 = (0x140 << 20) | (0xa << 16) | (0x1 << 12);
@@ -2212,6 +5219,8 @@ mod tests {
             arch_family: ArchFamily::Volta,
             gsp_abi: GspAbiVersion::R580,
             gsp_firmware: None,
+            pci_device_id: 0,
+            pci_subsys_id: 0,
         };
 
         // Allocate client via 0x0500002a RM_ALLOC_INLINE
@@ -2289,9 +5298,9 @@ mod tests {
 
         let mut gr = [0u8; 4 + 3 * 8];
         gr[0..4].copy_from_slice(&3u32.to_le_bytes());
-        gr[4..8].copy_from_slice(&0u32.to_le_bytes()); // SM count
-        gr[12..16].copy_from_slice(&3u32.to_le_bytes()); // CC major
-        gr[20..24].copy_from_slice(&4u32.to_le_bytes()); // CC minor
+        gr[4..8].copy_from_slice(&0x22u32.to_le_bytes()); // SM_COUNT (exact stock 621.01 index 0x22)
+        gr[12..16].copy_from_slice(&0x0cu32.to_le_bytes()); // SM_VERSION (0x0a04 on GB202)
+        gr[20..24].copy_from_slice(&0x07u32.to_le_bytes()); // SHADER_PIPE_COUNT (11 GPCs)
         run_ctrl(
             &mut srv,
             gb202,
@@ -2299,8 +5308,8 @@ mod tests {
             &mut gr,
         );
         assert_eq!(u32::from_le_bytes(gr[8..12].try_into().unwrap()), 170);
-        assert_eq!(u32::from_le_bytes(gr[16..20].try_into().unwrap()), 12);
-        assert_eq!(u32::from_le_bytes(gr[24..28].try_into().unwrap()), 0);
+        assert_eq!(u32::from_le_bytes(gr[16..20].try_into().unwrap()), 0x0a04);
+        assert_eq!(u32::from_le_bytes(gr[24..28].try_into().unwrap()), 11);
 
         let mut gpu_info = [0u8; 4 + 2 * 8];
         gpu_info[0..4].copy_from_slice(&2u32.to_le_bytes());
@@ -2337,9 +5346,10 @@ mod tests {
         );
         assert_eq!(u32::from_le_bytes(gsp_gv100), 0);
 
-        let mut fb_gv100 = [0u8; 4 + 8];
-        fb_gv100[0..4].copy_from_slice(&1u32.to_le_bytes());
-        fb_gv100[4..8].copy_from_slice(&0x07u32.to_le_bytes()); // bus width
+        let mut fb_gv100 = [0u8; 4 + 16];
+        fb_gv100[0..4].copy_from_slice(&2u32.to_le_bytes());
+        fb_gv100[4..8].copy_from_slice(&0x05u32.to_le_bytes()); // BUS_WIDTH
+        fb_gv100[12..16].copy_from_slice(&0x07u32.to_le_bytes()); // RAM_SIZE (KiB, PR #824)
         run_ctrl(
             &mut srv,
             gv100,
@@ -2350,6 +5360,128 @@ mod tests {
             u32::from_le_bytes(fb_gv100[8..12].try_into().unwrap()),
             4096
         );
+        assert_eq!(
+            u32::from_le_bytes(fb_gv100[16..20].try_into().unwrap()),
+            32 * 1024 * 1024
+        );
+
+        // ZCull (0x2080_1206/1208), PM mode (0x2080_1207), Clock (0x2080_1001/9009/9064), and Perf/LGC (0x2080_e0af)
+        let mut zinfo = [0u8; 40];
+        run_ctrl(&mut srv, gb202, 0x2080_1206, &mut zinfo);
+        assert_eq!(u32::from_le_bytes(zinfo[0..4].try_into().unwrap()), 0x550);
+        let mut pm_mode = [0u8; 24];
+        run_ctrl(&mut srv, gb202, 0x2080_1207, &mut pm_mode);
+        let mut zbind = [0u8; 24];
+        zbind[0x10..0x14].copy_from_slice(&2u32.to_le_bytes()); // SEPARATE_BUFFER
+        run_ctrl(&mut srv, gb202, 0x2080_1208, &mut zbind);
+        let mut clk_dom = [0u8; 8];
+        run_ctrl(&mut srv, gb202, 0x2080_1001, &mut clk_dom);
+        assert_ne!(u32::from_le_bytes(clk_dom[0..4].try_into().unwrap()), 0);
+        let mut clk_pub = [0u8; 0x208];
+        clk_pub[4..8].copy_from_slice(&3u32.to_le_bytes());
+        clk_pub[8..12].copy_from_slice(&1u32.to_le_bytes()); // graphics
+        clk_pub[24..28].copy_from_slice(&4u32.to_le_bytes()); // memory
+        clk_pub[40..44].copy_from_slice(&8u32.to_le_bytes()); // video
+        run_ctrl(&mut srv, gb202, 0x2080_9064, &mut clk_pub);
+        // Stride 0x10: +0 public selector, +4 mapped RM selector, +8 flags, +c scaling factor (100)
+        assert_eq!(
+            u32::from_le_bytes(clk_pub[12..16].try_into().unwrap()),
+            0x1000
+        );
+        assert_eq!(u32::from_le_bytes(clk_pub[20..24].try_into().unwrap()), 100);
+        assert_eq!(
+            u32::from_le_bytes(clk_pub[28..32].try_into().unwrap()),
+            0x10
+        );
+        assert_eq!(u32::from_le_bytes(clk_pub[36..40].try_into().unwrap()), 100);
+        assert_eq!(
+            u32::from_le_bytes(clk_pub[44..48].try_into().unwrap()),
+            0x10_0000
+        );
+        assert_eq!(u32::from_le_bytes(clk_pub[52..56].try_into().unwrap()), 100);
+
+        let mut rm_dom = [0u8; 8];
+        run_ctrl(&mut srv, gb202, 0x2080_9001, &mut rm_dom);
+        assert_eq!(
+            u32::from_le_bytes(rm_dom[0..4].try_into().unwrap()),
+            0x0010_1010
+        );
+
+        let mut clk_cur = [0u8; 0x608];
+        clk_cur[4..8].copy_from_slice(&3u32.to_le_bytes());
+        clk_cur[8 + 4..8 + 8].copy_from_slice(&0x1000u32.to_le_bytes());
+        clk_cur[8 + 0x30 + 4..8 + 0x30 + 8].copy_from_slice(&0x10u32.to_le_bytes());
+        clk_cur[8 + 0x60 + 4..8 + 0x60 + 8].copy_from_slice(&0x10_0000u32.to_le_bytes());
+        run_ctrl(&mut srv, gb202, 0x2080_9004, &mut clk_cur);
+        assert_eq!(
+            u32::from_le_bytes(clk_cur[8 + 8..8 + 12].try_into().unwrap()),
+            2_407_000
+        );
+        assert_eq!(
+            u32::from_le_bytes(clk_cur[8 + 0x30 + 8..8 + 0x30 + 12].try_into().unwrap()),
+            14_001_000
+        );
+        assert_eq!(
+            u32::from_le_bytes(clk_cur[8 + 0x60 + 8..8 + 0x60 + 12].try_into().unwrap()),
+            1_950_000
+        );
+        let mut lgc = [0u8; 16];
+        run_ctrl(&mut srv, gb202, 0x2080_e0af, &mut lgc);
+
+        // Datacenter/Tesla 582.99 + 621.14 + Linux PR #797 controls:
+        // P2P matrix (0x0000_0293), VPState 0x400 (0x2080_2080), NVLink (0x2080_3003), ECC (0x2080_3402), MIG (0x2080_3701)
+        let mut p2p_mat = [0u8; 0x80];
+        p2p_mat[0..4].copy_from_slice(&1u32.to_le_bytes());
+        p2p_mat[4..8].copy_from_slice(&1u32.to_le_bytes());
+        run_ctrl(&mut srv, gb202, 0x0000_0293, &mut p2p_mat);
+        assert_eq!(
+            u32::from_le_bytes(p2p_mat[0x48..0x4c].try_into().unwrap()),
+            0x7
+        );
+        let mut vp = [0u8; 16];
+        vp[0..4].copy_from_slice(&0x400u32.to_le_bytes()); // TURBO_BOOST (PR #797)
+        run_ctrl(&mut srv, gb202, 0x2080_2080, &mut vp);
+        assert_eq!(u32::from_le_bytes(vp[8..12].try_into().unwrap()), 2_407_000);
+        for c in [
+            0x0000_027c,
+            0x0080_028a,
+            0x2080_2081,
+            0x2080_3003,
+            0x2080_3402,
+            0x2080_3701,
+        ] {
+            let mut b = [0u8; 16];
+            run_ctrl(&mut srv, gb202, c, &mut b);
+        }
+
+        // Linux nvdriver PR #838: NV_MEMORY_MAPPER (0x00fe) queue submit & admission bounds
+        let mut mm_ok = [0u8; 8];
+        mm_ok[0..4].copy_from_slice(&4u32.to_le_bytes());
+        run_ctrl(&mut srv, gb202, 0x00fe_0101, &mut mm_ok);
+        assert_eq!(u32::from_le_bytes(mm_ok[4..8].try_into().unwrap()), 4);
+        let mut mm_oob = [0u8; 8];
+        mm_oob[0..4].copy_from_slice(&512u32.to_le_bytes());
+        assert_eq!(
+            controls::dispatch_rm_control_with_gpu_id(
+                Some(gb202),
+                0x0600,
+                0x00fe_0101,
+                &mut mm_oob
+            ),
+            NvStatus::INVALID_ARGUMENT
+        );
+        let mut mm_rz = [0u8; 4];
+        mm_rz[0..4].copy_from_slice(&1024u32.to_le_bytes());
+        run_ctrl(&mut srv, gb202, 0x00fe_0102, &mut mm_rz);
+
+        // Linux nvdriver PR #795: 0x2080_1213 returns NV_OK + 0 for fused/out-of-range GPCs
+        let mut tpc = [0u8; 8];
+        tpc[0..4].copy_from_slice(&11u32.to_le_bytes()); // GB202 fused GPC11
+        run_ctrl(&mut srv, gb202, 0x2080_1213, &mut tpc);
+        assert_eq!(u32::from_le_bytes(tpc[4..8].try_into().unwrap()), 0);
+        tpc[0..4].copy_from_slice(&0u32.to_le_bytes()); // active GPC0
+        run_ctrl(&mut srv, gb202, 0x2080_1213, &mut tpc);
+        assert_eq!(u32::from_le_bytes(tpc[4..8].try_into().unwrap()), 0x00ff);
 
         let mut therm = [0u8; 8];
         run_ctrl(
@@ -2412,7 +5544,7 @@ mod tests {
                     read_ring_pages(cmdq_ring, self.ring_pages, self.cmdq_tail, 1, &mut tmp)
                         .unwrap();
                     let (_t, rpc, pl) = unpack_message_620(&tmp, false).unwrap();
-                    self.cmdq_tail = (self.cmdq_tail + 1) % self.ring_pages;
+                    self.cmdq_tail = self.cmdq_tail.wrapping_add(1);
                     if !saw_any {
                         orig_func = rpc.function;
                         orig_seq = rpc.sequence;
@@ -2458,6 +5590,8 @@ mod tests {
             arch_family: ArchFamily::Blackwell2,
             gsp_abi: GspAbiVersion::R620,
             gsp_firmware: Some("gsp_ga10x.bin"),
+            pci_device_id: 0,
+            pci_subsys_id: 0,
         };
 
         let mut host = MockGspRpcHost {
@@ -2575,6 +5709,10 @@ mod tests {
         use controls::{cmd, NVENC_SESSIONS_UNLIMITED, P2P_CAPS_UNLOCKED_MASK};
 
         let mut srv = RmServer::new();
+        let fixture_uuid = [0x39; 16];
+        srv.register_gpu(0x600, 0x9000_0000).unwrap();
+        srv.attach_gpu();
+        srv.complete_gpu_init(NvStatus::OK, fixture_uuid);
         let boot42 = (0x1b2 << 20) | (0xa << 16) | (0x1 << 12);
         let gb202 = ProbedIdentity {
             boot0: 0,
@@ -2583,6 +5721,8 @@ mod tests {
             arch_family: ArchFamily::Blackwell2,
             gsp_abi: GspAbiVersion::R620,
             gsp_firmware: Some("gsp_ga10x.bin"),
+            pci_device_id: 0,
+            pci_subsys_id: 0,
         };
 
         // --- Part 1: nvidia-smi -q / nvmlInit_v2 replay ---
@@ -2595,6 +5735,11 @@ mod tests {
         assert_eq!(mem.total_vram_kb, 32 * 1024 * 1024);
         assert!(mem.usable_vram_kb < mem.total_vram_kb);
         assert_eq!(mem.free_vram_kb, mem.usable_vram_kb);
+        // The values of a stock RTX 2060 SUPER capture: 0x7d1800 - 0x6d832c KiB in use.
+        srv.set_resident_bytes(0xf_94d4 << 10);
+        srv.dispatch_nvl_escape(Some(gb202), &mut mem_pkt).unwrap();
+        let mem = KmdVramMemoryInfo::decode(&mem_pkt[0x30..0x54]).unwrap();
+        assert_eq!(mem.usable_vram_kb - mem.free_vram_kb, 0xf_94d4);
 
         let mut tel_pkt = [0u8; 0x78];
         make_nvl_hdr(esc_id::KMD_NVML_GET_TELEMETRY, 0x78)
@@ -2662,7 +5807,7 @@ mod tests {
         let h_client = u32::from_le_bytes(root[0x48..0x4c].try_into().unwrap());
 
         for (c, len) in [
-            (cmd::NV2080_CTRL_CMD_GPU_GET_GID_INFO, 32usize),
+            (cmd::NV2080_CTRL_CMD_GPU_GET_GID_INFO, 268usize),
             (cmd::NV2080_CTRL_CMD_CLK_GET_INFO, 12),
             (cmd::NV2080_CTRL_CMD_PMGR_PWR_MONITOR_GET_STATUS, 12),
             (cmd::NV2080_CTRL_CMD_FAN_COOLER_GET_STATUS, 8),
@@ -2684,7 +5829,14 @@ mod tests {
             }
             .encode(&mut pkt[0x30..0x44])
             .unwrap();
+            if c == cmd::NV2080_CTRL_CMD_GPU_GET_GID_INFO {
+                pkt[0x48..0x4c].copy_from_slice(&2u32.to_le_bytes());
+            }
             srv.dispatch_nvl_escape(Some(gb202), &mut pkt).unwrap();
+            if c == cmd::NV2080_CTRL_CMD_GPU_GET_GID_INFO {
+                assert_eq!(pkt[0x4c..0x50], 16u32.to_le_bytes());
+                assert_eq!(pkt[0x50..0x60], fixture_uuid);
+            }
             let rsp = RmControlInlineHeader::decode(&pkt[0x30..0x44]).unwrap();
             assert_eq!(rsp.status, NvStatus::OK.0, "control {c:#x} failed");
         }
@@ -2700,6 +5852,8 @@ mod tests {
             arch_family: ArchFamily::Blackwell2,
             gsp_abi: GspAbiVersion::R620,
             gsp_firmware: Some("gsp_ga10x.bin"),
+            pci_device_id: 0,
+            pci_subsys_id: 0,
         };
         let gv100_boot0 = (0x140 << 20) | (0xa << 4) | 0x1;
         let gv100_boot42 = (0x140 << 20) | (0xa << 16) | (0x1 << 12);
@@ -2710,6 +5864,8 @@ mod tests {
             arch_family: ArchFamily::Volta,
             gsp_abi: GspAbiVersion::R580,
             gsp_firmware: None,
+            pci_device_id: 0,
+            pci_subsys_id: 0,
         };
 
         // 1. D3D12 (nvwgf2umx.dll) / Vulkan (nvoglv64.dll) R620 0xCDF8 handshake
@@ -2744,6 +5900,9 @@ mod tests {
         let mut mmu_raw = [0u8; QueryGpuMmuCaps::SIZE];
         fill_gpu_mmu_caps(Some(gb202), &mut mmu_raw).unwrap();
         let mmu_gb = QueryGpuMmuCaps::decode(&mmu_raw).unwrap();
+        assert_eq!(mmu_gb.page_table_update_mode, 0);
+        assert_eq!(mmu_gb.flags, 0xdd);
+        assert_eq!(mmu_gb.leaf_page_table_size_64k, 0x1000);
         assert_eq!(
             (mmu_gb.va_bit_count, mmu_gb.page_table_level_count),
             (47, 4)
@@ -2759,13 +5918,14 @@ mod tests {
 
         let mut caps_raw = [0u8; 0x250];
         fill_driver_caps_baseline(&mut caps_raw).unwrap();
+        assert_eq!(&caps_raw[0x48..0x4c], &PAGING.ordinal.to_le_bytes());
         assert_eq!(
             u32::from_le_bytes(caps_raw[0x44..0x48].try_into().unwrap()),
-            0x62
+            0x77
         );
         assert_eq!(
             u32::from_le_bytes(caps_raw[0x4c..0x50].try_into().unwrap()),
-            4
+            9
         );
         assert_eq!(
             u32::from_le_bytes(caps_raw[0x150..0x154].try_into().unwrap()),
@@ -2774,24 +5934,418 @@ mod tests {
 
         let mut seg_hdr = [0u8; 0x28];
         fill_query_segment4_header(&mut seg_hdr).unwrap();
+        assert_eq!(&seg_hdr[0x14..0x1c], &[0, 0, 2, 0, 0x90, 0x11, 0, 0]);
         assert_eq!(u32::from_le_bytes(seg_hdr[0..4].try_into().unwrap()), 2);
         assert_eq!(
             u64::from_le_bytes(seg_hdr[0x20..0x28].try_into().unwrap()),
-            0x58
+            0
         );
         let mut seg0 = [0u8; 0x60];
-        fill_segment_descriptor4(0, 0x3828_0000_0000, 32u64 << 30, &mut seg0).unwrap();
+        let host = crate::segments::HostAperture {
+            physical: 0x3828_0000_0000,
+            pages: 0x7_fe00,
+        };
+        fill_segment_descriptor4(1, Some(host), 32u64 << 30, None, &mut seg0).unwrap();
+        assert_eq!(
+            u32::from_le_bytes(seg0[0..4].try_into().unwrap()),
+            0x0008_2800
+        );
         assert_eq!(
             u64::from_le_bytes(seg0[0x28..0x30].try_into().unwrap()),
             0x3828_0000_0000
         );
+        assert_eq!(
+            u32::from_le_bytes(seg0[0x30..0x34].try_into().unwrap()),
+            0x7_fe00
+        );
+        let mut plain = [0xa5u8; 0x60];
+        fill_segment_descriptor4(1, None, 32u64 << 30, None, &mut plain).unwrap();
+        assert_eq!(
+            u32::from_le_bytes(plain[0..4].try_into().unwrap()) & 0x001f_3fff,
+            0x0008_0800
+        );
+        assert_eq!(&plain[0x28..0x30], &[0; 8]);
+        assert_eq!(&plain[0x30..0x34], &[0xa5; 4]);
 
         let mut node_raw = [0u8; 0x4a];
         fill_node_metadata(0, &mut node_raw).unwrap();
         assert_eq!(u32::from_le_bytes(node_raw[0..4].try_into().unwrap()), 1); // 3D
         assert_eq!(node_raw[0x48], 1); // GpuMmuSupported
         fill_node_metadata(3, &mut node_raw).unwrap();
-        assert_eq!(u32::from_le_bytes(node_raw[0..4].try_into().unwrap()), 7); // Compute
+        assert_eq!(u32::from_le_bytes(node_raw[0..4].try_into().unwrap()), 0); // OTHER
+    }
+
+    #[test]
+    fn paging_uses_the_declared_aperture_on_both_query_passes() {
+        let mut header = [0u8; 0x28];
+        for stride in [0x58u64, 0x60, 0x68] {
+            for pointer in [0u64, 0x1234_5678] {
+                header[8..16].copy_from_slice(&pointer.to_le_bytes());
+                header[32..40].copy_from_slice(&stride.to_le_bytes());
+                fill_query_segment4_header(&mut header).unwrap();
+                assert_eq!(&header[8..16], &pointer.to_le_bytes());
+                assert_eq!(&header[32..40], &stride.to_le_bytes());
+                let u32_at = |i: usize| u32::from_le_bytes(header[i..i + 4].try_into().unwrap());
+                let id = u32_at(0x10);
+                assert!((1..=u32_at(0)).contains(&id));
+                let mut desc = [0u8; 0x68];
+                fill_segment_descriptor4(id - 1, None, 0, None, &mut desc[..stride as usize])
+                    .unwrap();
+                assert_eq!(
+                    u32::from_le_bytes(desc[..4].try_into().unwrap()) & 0x100011,
+                    0x100011
+                );
+                assert_eq!(u32_at(0x14), crate::paging::DMA_SIZE);
+                assert_eq!(u32_at(0x18), crate::paging::PRIVATE_SIZE as u32);
+            }
+        }
+    }
+
+    #[test]
+    fn coherent_segment_and_both_private_selectors_use_raw_capacity() {
+        let boot42 = (0x1b2 << 20) | (0xa << 16) | (1 << 12);
+        let identity = Some(ProbedIdentity {
+            boot0: 0,
+            boot42,
+            boot_id: BootId::decode(0, boot42),
+            arch_family: ArchFamily::Blackwell2,
+            gsp_abi: GspAbiVersion::R620,
+            gsp_firmware: Some("gsp_ga10x.bin"),
+            pci_device_id: 0,
+            pci_subsys_id: 0,
+        });
+        assert_eq!(coherent_aperture_bytes(None, 1 << 30), None);
+        assert_eq!(coherent_aperture_bytes(identity, 0), None);
+        let mut full = vec![0; UMDRIVERPRIVATE_SIZE_621];
+        let server = RmServer::new();
+        for (raw, expected) in [
+            (64 << 20, 128u64 << 20),
+            ((1u64 << 30) + 8191, 1 << 30),
+            ((1 << 30) + 8192, (1 << 30) + 8192),
+            (17_109_008_384, 17_109_008_384),
+            ((13 << 30) - 4096, (13 << 30) - 8192),
+            (u64::MAX, u64::MAX - 8191),
+        ] {
+            let size = coherent_aperture_bytes(identity, raw);
+            assert_eq!(size, Some(expected));
+            let mut descriptor = [0xcc; 0x68];
+            fill_segment_descriptor4(0, None, 0, size, &mut descriptor).unwrap();
+            for i in [0x10, 0x18] {
+                assert_eq!(descriptor[i..i + 8], expected.to_le_bytes());
+            }
+            fill_umdriver_private_with_inventory(
+                identity,
+                1,
+                0,
+                server.cpu_info(),
+                &server.engines,
+                raw,
+                &mut full,
+            )
+            .unwrap();
+            for i in [0x4c, 0x50] {
+                assert_eq!(full[i..i + 4], ((expected >> 20) as u32).to_le_bytes());
+            }
+            assert_eq!(full[0x54..0x58], [0; 4]);
+            assert_eq!(full[0xb978..0xb980], (expected / 2).to_le_bytes());
+            assert_eq!(full[0xbccc..0xbcd0], ((expected / 2) as u32).to_le_bytes());
+            assert_eq!(
+                full[0xbcc4..0xbcc8],
+                ((32_607u64 << 20) as u32).to_le_bytes()
+            );
+            assert_eq!(
+                full[0xbcc8..0xbccc],
+                ((32_607u64 << 20) as u32).to_le_bytes()
+            );
+        }
+    }
+
+    #[test]
+    fn memory_sizes_project_low_dwords_and_guard_differences() {
+        let mut out = vec![0u8; UMDRIVERPRIVATE_SIZE_621];
+        // 4 GiB boundary truncation and guarded difference X <= Y -> 0.
+        MemorySizes {
+            local_total: (1u64 << 32) - 1,
+            local_base: 100,
+            local_reserved: 100,
+            aperture_budget: 1u64 << 32,
+            limit_minus_one: Some(u64::MAX),
+        }
+        .write(&mut out);
+        assert_eq!(out[0xb968..0xb970], ((1u64 << 32) - 1).to_le_bytes());
+        assert_eq!(out[0xb970..0xb978], 0u64.to_le_bytes());
+        assert_eq!(out[0xb978..0xb980], (1u64 << 32).to_le_bytes());
+        assert_eq!(out[0xb980..0xb988], 0u64.to_le_bytes());
+        assert_eq!(out[0xbcc4..0xbcc8], 0xffff_ffffu32.to_le_bytes());
+        assert_eq!(out[0xbcc8..0xbccc], 0u32.to_le_bytes());
+        assert_eq!(out[0xbccc..0xbcd0], 0u32.to_le_bytes());
+        assert_eq!(out[0xbcd0..0xbcd4], 0u32.to_le_bytes());
+
+        // 4 GiB + 1 truncation, X > Y difference, and non-wrapping +1 at +b980.
+        MemorySizes {
+            local_total: 32_607u64 << 20,
+            local_base: (1u64 << 32) + 50,
+            local_reserved: 49,
+            aperture_budget: (1u64 << 32) + 1,
+            limit_minus_one: Some(0x1_0000_0000u64),
+        }
+        .write(&mut out);
+        assert_eq!(out[0xb970..0xb978], ((1u64 << 32) + 1).to_le_bytes());
+        assert_eq!(out[0xb980..0xb988], 0x1_0000_0001u64.to_le_bytes());
+        assert_eq!(out[0xbcc4..0xbcc8], 0xf5f0_0000u32.to_le_bytes());
+        assert_eq!(out[0xbcc8..0xbccc], 1u32.to_le_bytes());
+        assert_eq!(out[0xbccc..0xbcd0], 1u32.to_le_bytes());
+        assert_eq!(out[0xbcd0..0xbcd4], 1u32.to_le_bytes());
+    }
+
+    #[test]
+    fn private_selectors_match_a27_a30_and_a35_truth_tables() {
+        let mut out = vec![0u8; UMDRIVERPRIVATE_SIZE_621];
+        // A27 disabled keeps +bcd8 zero while still writing +bce0/+bce4.
+        let s = PrivateSelectors {
+            cap78: false,
+            field_3b58: 66,
+            field_3b5c: 0x1234_5678,
+            v3f8_raw: 0x0000_0007,
+            flag_1224a: false,
+            model_d564: 0x3200,
+            flag_be6e: true,
+        };
+        s.write(&mut out);
+        assert_eq!(out[0xbcd8..0xbce0], 0u64.to_le_bytes());
+        assert_eq!(out[0xbce0..0xbce4], 66u32.to_le_bytes());
+        assert_eq!(out[0xbce4..0xbce8], 0x1234_5678u32.to_le_bytes());
+        assert_eq!(out[0xcc8c..0xcc90], 7u32.to_le_bytes());
+        assert_eq!(out[0xcc90..0xcc94], 1u32.to_le_bytes());
+        assert_eq!(out[0xcde8..0xcdec], 0u32.to_le_bytes());
+
+        // A27 enabled wraps shift count mod 64 (66 & 63 == 2 -> 4).
+        let mut enabled = s;
+        enabled.cap78 = true;
+        enabled.write(&mut out);
+        assert_eq!(out[0xbcd8..0xbce0], 4u64.to_le_bytes());
+
+        // Full A35 truth table.
+        for (flag_1224a, model_d564, flag_be6e, expected) in [
+            (false, 0x2000, false, 0u32),
+            (false, 0x2900, true, 0),
+            (true, 0x28ff, false, 1),
+            (true, 0x28ff, true, 2),
+            (true, 0x2900, false, 2),
+            (true, 0x3200, true, 2),
+        ] {
+            let sel = PrivateSelectors {
+                flag_1224a,
+                model_d564,
+                flag_be6e,
+                ..enabled
+            };
+            sel.write(&mut out);
+            assert_eq!(out[0xcde8..0xcdec], expected.to_le_bytes());
+        }
+
+        // A30 late clear: only adapter types 4 and 5 clear +189f bit 22 and +cc8c.
+        out[0x189f..0x18a3].copy_from_slice(&0x0640_0600u32.to_le_bytes());
+        enabled.write(&mut out);
+        PrivateSelectors::apply_adapter_type_override(1, &mut out);
+        assert_eq!(out[0x189f..0x18a3], 0x0640_0600u32.to_le_bytes());
+        assert_eq!(out[0xcc8c..0xcc90], 7u32.to_le_bytes());
+        assert_eq!(out[0xcc90..0xcc94], 1u32.to_le_bytes());
+        for adapter_type in [4u32, 5u32] {
+            out[0x189f..0x18a3].copy_from_slice(&0x0640_0600u32.to_le_bytes());
+            enabled.write(&mut out);
+            PrivateSelectors::apply_adapter_type_override(adapter_type, &mut out);
+            assert_eq!(out[0x189f..0x18a3], 0x0600_0600u32.to_le_bytes());
+            assert_eq!(out[0xcc8c..0xcc90], 0u32.to_le_bytes());
+            assert_eq!(out[0xcc90..0xcc94], 1u32.to_le_bytes());
+        }
+    }
+
+    #[test]
+    fn conditional_flags_a18_match_thresholds_and_bit_composition() {
+        let mut out = vec![0xffu8; UMDRIVERPRIVATE_SIZE_621];
+        // Null global pointer zeroes +7c53/+7c57/+7c5b..+7c6f.
+        ConditionalFlags {
+            model_d564: 0x21ff,
+            request_flags24: 3,
+        }
+        .write(&mut out, None::<fn(bool) -> (u32, u32, u8, [u8; 20])>);
+        assert_eq!(out[0xccc8..0xcccc], 0u32.to_le_bytes());
+        assert_eq!(out[0xcccc..0xccd0], 0u32.to_le_bytes());
+        assert!(out[0x7c53..0x7c6f].iter().all(|&b| b == 0));
+
+        // 0x2200 enables +ccc8 only; t == 2 does not set bit 0; r = 3 shifts raw << 1.
+        let mut saw_b = false;
+        ConditionalFlags {
+            model_d564: 0x23ff,
+            request_flags24: 3,
+        }
+        .write(
+            &mut out,
+            Some(|b| {
+                saw_b = b;
+                (0xabcd, 2, 3, [0x5a; 20])
+            }),
+        );
+        assert!(saw_b);
+        assert_eq!(out[0xccc8..0xcccc], 1u32.to_le_bytes());
+        assert_eq!(out[0xcccc..0xccd0], 0u32.to_le_bytes());
+        assert_eq!(out[0x7c53..0x7c57], 0xabcdu32.to_le_bytes());
+        assert_eq!(out[0x7c57..0x7c5b], 6u32.to_le_bytes());
+        assert_eq!(&out[0x7c5b..0x7c6f], &[0x5a; 20]);
+
+        // 0x2400 enables +cccc; t == 1 sets bit 0.
+        ConditionalFlags {
+            model_d564: 0x2400,
+            request_flags24: 2,
+        }
+        .write(
+            &mut out,
+            Some(|b: bool| {
+                assert!(b);
+                (9, 1, 1, [0x11; 20])
+            }),
+        );
+        assert_eq!(out[0xccc8..0xcccc], 0u32.to_le_bytes());
+        assert_eq!(out[0xcccc..0xccd0], 1u32.to_le_bytes());
+        assert_eq!(out[0x7c57..0x7c5b], 3u32.to_le_bytes());
+    }
+
+    #[test]
+    fn clock_telemetry_a01_a02_scales_caps_and_falls_back_row3() {
+        let mut out = vec![0xffu8; 0x00d8];
+        ClockTelemetry {
+            domains: [
+                // Selector 1: snapshot bypasses scaling; row3 falls back to row1.
+                DomainClockInput {
+                    enabled: true,
+                    factor: 150,
+                    current_raw: 195_000,
+                    current_from_snapshot: true,
+                    row1_raw: 2_000_000,
+                    row2_raw: 2_400_001,
+                    row3_raw: None,
+                },
+                // Selector 4: RM path scales; selector4_cap clamps all 3 rows before scaling.
+                DomainClockInput {
+                    enabled: true,
+                    factor: 200,
+                    current_raw: 202_500,
+                    current_from_snapshot: false,
+                    row1_raw: 7_500_000,
+                    row2_raw: 6_000_000,
+                    row3_raw: Some(8_000_000),
+                },
+                // Selector 8: disabled -> all four outputs zeroed.
+                DomainClockInput {
+                    enabled: false,
+                    factor: 100,
+                    current_raw: 600_000,
+                    current_from_snapshot: false,
+                    row1_raw: 1_950_000,
+                    row2_raw: 1_950_000,
+                    row3_raw: Some(1_950_000),
+                },
+            ],
+            selector4_cap: 7_000_000,
+        }
+        .write(&mut out);
+
+        // Selector 1 (+a8, +b4, +c0, +cc)
+        assert_eq!(out[0x00a8..0x00ac], 195_000u32.to_le_bytes());
+        assert_eq!(out[0x00b4..0x00b8], 3_000_000u32.to_le_bytes());
+        assert_eq!(out[0x00c0..0x00c4], 3_600_001u32.to_le_bytes());
+        assert_eq!(out[0x00cc..0x00d0], 3_000_000u32.to_le_bytes());
+        // Selector 4 (+ac, +b8, +c4, +d0)
+        assert_eq!(out[0x00ac..0x00b0], 405_000u32.to_le_bytes());
+        assert_eq!(out[0x00b8..0x00bc], 14_000_000u32.to_le_bytes());
+        assert_eq!(out[0x00c4..0x00c8], 12_000_000u32.to_le_bytes());
+        assert_eq!(out[0x00d0..0x00d4], 14_000_000u32.to_le_bytes());
+        // Selector 8 (+b0, +bc, +c8, +d4)
+        for off in [0x00b0, 0x00bc, 0x00c8, 0x00d4] {
+            assert_eq!(out[off..off + 4], 0u32.to_le_bytes());
+        }
+    }
+
+    #[test]
+    fn rm_server_publishes_clock_telemetry_in_private_buffer() {
+        let mut srv = std::boxed::Box::new(RmServer::new());
+        srv.set_clock_telemetry(Some(ClockTelemetry {
+            domains: [
+                DomainClockInput {
+                    enabled: true,
+                    factor: 100,
+                    current_raw: 2_407_000,
+                    current_from_snapshot: true,
+                    row1_raw: 2_407_000,
+                    row2_raw: 2_520_000,
+                    row3_raw: Some(2_600_000),
+                },
+                DomainClockInput::default(),
+                DomainClockInput::default(),
+            ],
+            selector4_cap: u32::MAX,
+        }));
+        assert!(srv.clock_telemetry().is_some());
+        let mut out = vec![0u8; UMDRIVERPRIVATE_SIZE_621];
+        srv.write_private(None, 1, &mut out).unwrap();
+        assert_eq!(out[0x00a8..0x00ac], 2_407_000u32.to_le_bytes());
+        assert_eq!(out[0x00b4..0x00b8], 2_407_000u32.to_le_bytes());
+        assert_eq!(out[0x00c0..0x00c4], 2_520_000u32.to_le_bytes());
+        assert_eq!(out[0x00cc..0x00d0], 2_600_000u32.to_le_bytes());
+        srv.init_zeroed();
+        assert!(srv.clock_telemetry().is_none());
+    }
+
+    #[test]
+    fn gb202_software_node_pairs_match_stock_by_engine_id() {
+        let mut private = vec![0xa5; 0x4dc];
+        assert_eq!((PAGING.ordinal, PAGING.mirror), (5, Some(5)));
+        write_node_table(&mut private);
+        assert_eq!(&private[0x4d8..], &9u32.to_le_bytes());
+        assert!(private[9 * 40..0x4d8].iter().all(|&b| b == 0));
+        let rows: [([u32; 10], u32, &str); 9] = [
+            ([1, 1, 0, 1, 0, 4, 1, 0, 0, 0], 1, ""),
+            ([11, 1, 0, 0, 0, 4, 1, 0, 0, 0], 6, ""),
+            ([12, 1, 0, 0, 0, 4, 1, 0, 0, 0], 6, ""),
+            ([23, 1, 0, 1, 0, 4, 0, 0, 0, 0], 0, "Graphics_1"),
+            ([24, 1, 0, 1, 0, 4, 0, 0, 0, 0], 0, "Compute_1"),
+            ([29, 1, 0, 0, 0, 4, 0, 0, 0, 0], 6, ""),
+            ([14, 1, 0, 0, 0, 4, 1, 0, 0, 0], 6, ""),
+            ([15, 1, 0, 0, 0, 4, 1, 0, 0, 0], 6, ""),
+            ([16, 1, 0, 0, 0, 4, 1, 0, 0, 0], 6, ""),
+        ];
+        for (i, (row, kind, name)) in rows.into_iter().enumerate() {
+            let start = 40 * i;
+            for (index, value) in row.into_iter().enumerate() {
+                let pos = start + 4 * index;
+                assert_eq!(&private[pos..pos + 4], &value.to_le_bytes());
+            }
+            let mut actual = [0x55; 0x4b];
+            fill_node_metadata(i as u32, &mut actual).unwrap();
+            let mut expected = [0; 0x4b];
+            expected[..4].copy_from_slice(&kind.to_le_bytes());
+            for (k, c) in name.encode_utf16().enumerate() {
+                expected[4 + 2 * k..6 + 2 * k].copy_from_slice(&c.to_le_bytes());
+            }
+            expected[0x48] = 1;
+            expected[0x4a] = 0x55;
+            assert_eq!(actual, expected);
+        }
+        let mut guard = [0x55; 0x4a];
+        assert_eq!(
+            fill_node_metadata(9, &mut guard),
+            Err(NvStatus::INVALID_ARGUMENT)
+        );
+        assert_eq!(
+            fill_node_metadata(u32::MAX, &mut guard),
+            Err(NvStatus::INVALID_ARGUMENT)
+        );
+        assert_eq!(
+            fill_node_metadata(0, &mut guard[..0x49]),
+            Err(NvStatus::INVALID_ARGUMENT)
+        );
+        assert_eq!(guard, [0x55; 0x4a]);
     }
 
     #[test]
@@ -2806,6 +6360,8 @@ mod tests {
             arch_family: ArchFamily::Blackwell2,
             gsp_abi: GspAbiVersion::R620,
             gsp_firmware: Some("gsp_ga10x.bin"),
+            pci_device_id: 0,
+            pci_subsys_id: 0,
         };
 
         // 1. \\.\NvAdminDevice IOCTL 0x08DE0004 (WDDM mode=1 -> 1 adapter; TCC mode=2 -> 0)
@@ -2936,11 +6492,15 @@ mod tests {
         );
         assert_eq!(u32::from_le_bytes(pstate), 0x0000_0001); // Bitmask 1 << 0 (P0)
 
+        let mut registered = identity::Registration::active(0x100);
+        registered.complete(NvStatus::OK, [0x3f; 16]);
         let mut gid = [0u8; 268];
         gid[4..8].copy_from_slice(&1u32.to_le_bytes()); // ASCII format
         assert_eq!(
-            controls::dispatch_rm_control(
+            controls::dispatch_registered(
                 Some(gb202),
+                &registered,
+                None,
                 cmd::NV2080_CTRL_CMD_GPU_GET_GID_INFO,
                 &mut gid
             ),
@@ -2964,6 +6524,7 @@ mod tests {
         );
 
         let mut idv2 = [0u8; 32];
+        idv2[..4].copy_from_slice(&probed[..4]);
         assert_eq!(
             controls::dispatch_rm_control(
                 Some(gb202),
@@ -2991,6 +6552,8 @@ mod tests {
             arch_family: ArchFamily::Blackwell2,
             gsp_abi: GspAbiVersion::R620,
             gsp_firmware: Some("gsp_ga10x.bin"),
+            pci_device_id: 0,
+            pci_subsys_id: 0,
         };
 
         // 1. UMDRIVERPRIVATE (0xCDF8) Wave 16 CUDA/NVML fields
@@ -3026,18 +6589,18 @@ mod tests {
         );
         assert_eq!(
             u32::from_le_bytes(u621[0xb998..0xb99c].try_into().unwrap()),
-            11
+            140
         );
         assert_eq!(
             u32::from_le_bytes(u621[0xb99c..0xb9a0].try_into().unwrap()),
-            0xcec0
+            0x000f
         );
-        // UTF-16LE adapter name at +0xccf8 & ASCII branch at +0xcd78
+        // UTF-16LE adapter name at +0xccf8 & ASCII chip string at +0xcd78
         assert_eq!(
             u16::from_le_bytes(u621[0xccf8..0xccfa].try_into().unwrap()),
             b'N' as u16
         );
-        assert!(u621[0xcd78..].starts_with(b"r620_97-3\0"));
+        assert!(u621[0xcd78..].starts_with(b"GB202-A\0"));
 
         let mk_hdr = |eid: u32, sz: usize, sig: u32| NvlEscapeHeader {
             signature: NVL_ESC_SIGNATURE,
@@ -3050,21 +6613,21 @@ mod tests {
             reserved1: [0; 3],
         };
 
-        // 2. NVDX / NVGL client signatures accepted alongside NV**
-        for client_sig in [NVL_ESC_CLIENT_SIGNATURE, 0x4E56_4458, 0x4E56_474C] {
-            let mut esc = vec![0u8; NVL_ESC_HEADER_BYTES + 0x18];
-            mk_hdr(esc_id::KMD_GET_PCI_LOCATION, esc.len(), client_sig)
+        // 2. Exercise all four client signatures with the live-verified
+        // 0xc0-byte adapter query. 0100002b is a 0x54-byte counter query.
+        for client_sig in [
+            NVL_ESC_CLIENT_SIGNATURE,
+            0x4E56_4458,
+            0x4E56_474C,
+            0x4E56_4350,
+        ] {
+            let mut esc = vec![0u8; 0xc0];
+            mk_hdr(esc_id::KMD_ADAPTER_INFO, esc.len(), client_sig)
                 .encode(&mut esc[..NVL_ESC_HEADER_BYTES])
                 .unwrap();
             srv.dispatch_nvl_escape(Some(gb202), &mut esc).unwrap();
-            assert_eq!(
-                u32::from_le_bytes(
-                    esc[NVL_ESC_HEADER_BYTES + 0x10..NVL_ESC_HEADER_BYTES + 0x14]
-                        .try_into()
-                        .unwrap()
-                ),
-                6
-            );
+            assert_eq!(esc[44..48], NVL_ESC_STATUS_SUCCESS.to_le_bytes());
+            assert_eq!(esc[12..16], client_sig.to_le_bytes());
         }
 
         // 3. Wave 16 CUDA & Vulkan KMD/Common escapes
@@ -3130,35 +6693,35 @@ mod tests {
             .unwrap();
         srv.alloc_object(h_client, h_client, 0x1001, rm_class::NV01_DEVICE_0)
             .unwrap();
-        srv.alloc_object(h_client, 0x1001, 0x1002, 0x00de).unwrap();
-        let mut map_buf = vec![0u8; NVL_ESC_HEADER_BYTES + RmMapMemoryDma::SIZE];
+        srv.alloc_object(h_client, 0x1001, 0x1003, rm_class::NV20_SUBDEVICE_0)
+            .unwrap();
+        srv.alloc_object(h_client, 0x1003, 0x1002, 0x00de).unwrap();
+        use nv_win_abi::wddm::RmMapMemory;
+        let mut map_buf = vec![0u8; NVL_ESC_HEADER_BYTES + RmMapMemory::SIZE];
         mk_hdr(
-            esc_id::RM_MAP_MEMORY_DMA,
+            esc_id::RM_MAP_MEMORY,
             map_buf.len(),
             NVL_ESC_CLIENT_SIGNATURE,
         )
         .encode(&mut map_buf[..NVL_ESC_HEADER_BYTES])
         .unwrap();
-        // NVOS33 layout: hClient(+0), hDevice(+4), hMemory(+8 = h_dma slot), pad(+0x0c = 0)
-        RmMapMemoryDma {
+        RmMapMemory {
             h_client,
             h_device: 0x1001,
-            h_dma: 0x1002,
-            h_memory: 0,
-            offset: 0,
+            h_memory: 0x1002,
             length: 0xc70,
-            dma_offset: 0,
-            status: 0,
             flags: 1,
+            ..Default::default()
         }
         .encode(&mut map_buf[NVL_ESC_HEADER_BYTES..])
         .unwrap();
         srv.dispatch_nvl_escape(Some(gb202), &mut map_buf).unwrap();
-        let map_rep = RmMapMemoryDma::decode(&map_buf[NVL_ESC_HEADER_BYTES..]).unwrap();
-        assert_eq!(map_rep.status, NvStatus::NOT_SUPPORTED.0);
+        let result = RmMapMemory::decode(&map_buf[NVL_ESC_HEADER_BYTES..]).unwrap();
+        assert_eq!(result.status, NvStatus::NOT_SUPPORTED.0);
 
         // 5. NV0000 attach controls & 0x2080_0406 timer correlation & 0x0000_0101 pointer preservation
-        let mut attach = [0u8; 16];
+        let mut attach = [0xffu8; 132];
+        attach[..4].copy_from_slice(&0x600u32.to_le_bytes());
         for c in [
             cmd::NV0000_CTRL_CMD_GPU_ATTACH_IDS,
             cmd::NV0000_CTRL_CMD_GPU_DETACH_IDS,
@@ -3196,4 +6759,1404 @@ mod tests {
             0x0000_7ff0_1234_5678
         );
     }
+
+    #[test]
+    fn umd_nvml_clocks_stay_on_the_captured_gb202() {
+        let boot42 = (0xa << 16) | (0x1 << 12);
+        let mk = |family: ArchFamily| ProbedIdentity {
+            boot0: 0,
+            boot42,
+            boot_id: BootId::decode(0, boot42),
+            arch_family: family,
+            gsp_abi: GspAbiVersion::R620,
+            gsp_firmware: None,
+            pci_device_id: 0,
+            pci_subsys_id: 0,
+        };
+        let clocks = |id: Option<ProbedIdentity>| {
+            let mut out = vec![0u8; UMDRIVERPRIVATE_SIZE_621];
+            fill_umdriver_private(id, 1, 0x0600, &mut out).unwrap();
+            (
+                u32::from_le_bytes(out[0x00a8..0x00ac].try_into().unwrap()),
+                u32::from_le_bytes(out[0x00ac..0x00b0].try_into().unwrap()),
+                u32::from_le_bytes(out[0x00b0..0x00b4].try_into().unwrap()),
+            )
+        };
+        let captured = (2_407_000u32, 14_001_000u32, 1_950_000u32);
+        assert_eq!(clocks(None), captured);
+        // The capture belongs to chip 0x1b2, not to the Blackwell2 family.
+        let chip = |chip_id: u32| {
+            let boot42 = (chip_id << 20) | (0xa << 16) | (0x1 << 12);
+            ProbedIdentity {
+                boot42,
+                boot_id: BootId::decode(0, boot42),
+                ..mk(ArchFamily::Blackwell2)
+            }
+        };
+        assert_eq!(clocks(Some(chip(0x1b2))), captured);
+        assert_eq!(clocks(Some(chip(0x1b3))), (0, 0, 0));
+        assert_eq!(
+            clocks(Some(mk(ArchFamily::Volta))),
+            (1_530_000, 877_000, 1_350_000)
+        );
+        assert_eq!(
+            clocks(Some(mk(ArchFamily::Hopper))),
+            (1_980_000, 2_619_000, 1_650_000)
+        );
+        assert_eq!(
+            clocks(Some(mk(ArchFamily::Ada))),
+            (2_520_000, 10_501_000, 1_950_000)
+        );
+        for family in [
+            ArchFamily::Ampere,
+            ArchFamily::Turing,
+            ArchFamily::Pascal,
+            ArchFamily::Maxwell1,
+            ArchFamily::Maxwell2,
+            ArchFamily::Blackwell1,
+            ArchFamily::Rubin,
+        ] {
+            assert_eq!(clocks(Some(mk(family))), (0, 0, 0), "{family:?}");
+        }
+    }
+
+    #[test]
+    fn gr_zcull_section_clears_bounds_writes_header_and_continues_after_slot_failure() {
+        let mut out = vec![0xa5u8; UMDRIVERPRIVATE_SIZE_621];
+        let mut calls = 0usize;
+        assert_eq!(
+            GrZcullSection {
+                header_3b40: 0x1122_3344,
+                header_3b44: 0x5566_7788,
+                subdevice_count: 0,
+            }
+            .write(&mut out, |_| {
+                calls += 1;
+                Some([1; 10])
+            }),
+            Ok(())
+        );
+        assert_eq!(calls, 0);
+        // Neighbors outside [0x6fc3, 0x710b) untouched.
+        assert_eq!(out[GrZcullSection::START - 1], 0xa5);
+        assert_eq!(out[GrZcullSection::END], 0xa5);
+        assert_eq!(
+            u32::from_le_bytes(out[0x6fc3..0x6fc7].try_into().unwrap()),
+            0x1122_3344
+        );
+        assert_eq!(
+            u32::from_le_bytes(out[0x6fc7..0x6fcb].try_into().unwrap()),
+            0x5566_7788
+        );
+        assert!(out[GrZcullSection::SLOTS_START..GrZcullSection::END]
+            .iter()
+            .all(|&b| b == 0));
+
+        // Partial failure on slot 1: sticky INSUFFICIENT_RESOURCES, slot 2 still queried and written.
+        let mut visited = [false; 3];
+        let res = GrZcullSection {
+            header_3b40: 0xaaaa_0001,
+            header_3b44: 0xbbbb_0002,
+            subdevice_count: 3,
+        }
+        .write(&mut out, |i| {
+            visited[i] = true;
+            match i {
+                0 => Some([0x10; 10]),
+                1 => None,
+                2 => Some([0x30; 10]),
+                _ => None,
+            }
+        });
+        assert_eq!(res, Err(NvStatus::INSUFFICIENT_RESOURCES));
+        assert_eq!(visited, [true, true, true]);
+        assert_eq!(
+            u32::from_le_bytes(out[0x6fc3..0x6fc7].try_into().unwrap()),
+            0xaaaa_0001
+        );
+        assert_eq!(
+            u32::from_le_bytes(out[0x6fc7..0x6fcb].try_into().unwrap()),
+            0xbbbb_0002
+        );
+        assert_eq!(
+            u32::from_le_bytes(out[0x6fcb..0x6fcf].try_into().unwrap()),
+            0x10
+        );
+        assert!(out[0x6fcb + 0x28..0x6fcb + 0x50].iter().all(|&b| b == 0));
+        assert_eq!(
+            u32::from_le_bytes(out[0x6fcb + 0x50..0x6fcb + 0x54].try_into().unwrap()),
+            0x30
+        );
+    }
+
+    #[test]
+    fn adapter_feature_flags_and_pre_node_pair_match_a32_and_a14_truth_tables() {
+        for cap68 in [false, true] {
+            for flag_1224a in [false, true] {
+                let mut out = vec![0xffu8; UMDRIVERPRIVATE_SIZE_621];
+                AdapterFeatureFlags { cap68, flag_1224a }.write(&mut out);
+                let ccd4 = u32::from_le_bytes(out[0xccd4..0xccd8].try_into().unwrap());
+                let ccd8 = u32::from_le_bytes(out[0xccd8..0xccdc].try_into().unwrap());
+                assert_eq!(ccd4, u32::from(cap68));
+                assert_eq!(ccd8, u32::from(cap68 && flag_1224a));
+            }
+        }
+
+        // A14 cached path: skips RM fallback and writes +731f / +7323 without touching +731b.
+        let mut out = vec![0u8; UMDRIVERPRIVATE_SIZE_621];
+        out[0x731b..0x731f].copy_from_slice(&0xdead_beefu32.to_le_bytes());
+        let mut rm_called = false;
+        PreNodePair {
+            global_bit2: true,
+            out_plus14_nonzero: true,
+            v2a8_ready: true,
+            cached_21130: 0x2222_3333_4444_5555,
+        }
+        .write(&mut out, || {
+            rm_called = true;
+            Some((1, 2))
+        });
+        assert!(!rm_called);
+        assert_eq!(
+            u32::from_le_bytes(out[0x731b..0x731f].try_into().unwrap()),
+            0xdead_beef
+        );
+        assert_eq!(
+            u32::from_le_bytes(out[0x731f..0x7323].try_into().unwrap()),
+            0x4444_5555
+        );
+        assert_eq!(
+            u32::from_le_bytes(out[0x7323..0x7327].try_into().unwrap()),
+            0x2222_3333
+        );
+
+        // A14 RM fallback success and failure (each missing gate forces RM fallback).
+        for (g, p14, v2a8) in [
+            (false, true, true),
+            (true, false, true),
+            (true, true, false),
+        ] {
+            let mut out = vec![0u8; UMDRIVERPRIVATE_SIZE_621];
+            PreNodePair {
+                global_bit2: g,
+                out_plus14_nonzero: p14,
+                v2a8_ready: v2a8,
+                cached_21130: 0x9999_8888_7777_6666,
+            }
+            .write(&mut out, || Some((0xaaaa_1111, 0xbbbb_2222)));
+            assert_eq!(
+                u32::from_le_bytes(out[0x731f..0x7323].try_into().unwrap()),
+                0xaaaa_1111
+            );
+            assert_eq!(
+                u32::from_le_bytes(out[0x7323..0x7327].try_into().unwrap()),
+                0xbbbb_2222
+            );
+
+            // RM failure preserves initialized zero.
+            let mut zero_out = vec![0u8; UMDRIVERPRIVATE_SIZE_621];
+            PreNodePair {
+                global_bit2: g,
+                out_plus14_nonzero: p14,
+                v2a8_ready: v2a8,
+                cached_21130: 0x9999_8888_7777_6666,
+            }
+            .write(&mut zero_out, || None);
+            assert_eq!(
+                u32::from_le_bytes(zero_out[0x731f..0x7323].try_into().unwrap()),
+                0
+            );
+            assert_eq!(
+                u32::from_le_bytes(zero_out[0x7323..0x7327].try_into().unwrap()),
+                0
+            );
+        }
+    }
+
+    #[test]
+    fn node_and_adapter_perf_data_match_p03_exact_sizes_and_scaling() {
+        let mut short = [0u8; 0x20];
+        assert_eq!(
+            NodePerfData::default().encode(&mut short),
+            Err(NvStatus::INVALID_ARGUMENT)
+        );
+        let mut node_buf = [0xa5u8; NodePerfData::SIZE];
+        let latency = 0xfeed_face_cafe_babeu64;
+        node_buf[0x24..0x2c].copy_from_slice(&latency.to_le_bytes());
+        assert_eq!(
+            NodePerfData {
+                current_khz: 2_407_000,
+                max_khz: 3_090_000,
+                voltage_uv: 950_999,
+                voltage_max_uv: 1_075_500,
+            }
+            .encode(&mut node_buf),
+            Ok(())
+        );
+        assert_eq!(
+            u64::from_le_bytes(node_buf[0x00..0x08].try_into().unwrap()),
+            2_407_000_000
+        );
+        assert_eq!(
+            u64::from_le_bytes(node_buf[0x08..0x10].try_into().unwrap()),
+            3_090_000_000
+        );
+        assert_eq!(
+            u64::from_le_bytes(node_buf[0x10..0x18].try_into().unwrap()),
+            3_090_000_000
+        );
+        assert_eq!(
+            u32::from_le_bytes(node_buf[0x18..0x1c].try_into().unwrap()),
+            950
+        );
+        assert_eq!(
+            u32::from_le_bytes(node_buf[0x1c..0x20].try_into().unwrap()),
+            1_075
+        );
+        assert_eq!(
+            u32::from_le_bytes(node_buf[0x20..0x24].try_into().unwrap()),
+            1_075
+        );
+        assert_eq!(
+            u64::from_le_bytes(node_buf[0x24..0x2c].try_into().unwrap()),
+            latency
+        );
+
+        let mut bad_adp = [0u8; 0x38];
+        assert_eq!(
+            AdapterPerfData::default().encode(&mut bad_adp),
+            Err(NvStatus::INVALID_ARGUMENT)
+        );
+        assert_eq!(AdapterPerfData::scale_power_deci_pct(150_000, 0), 0);
+        assert_eq!(AdapterPerfData::scale_power_deci_pct(150_000, 575_000), 260);
+        assert_eq!(AdapterPerfData::scale_temp_q8_deci_c(65 << 8), 650);
+        let mut adp_buf = [0xa5u8; AdapterPerfData::SIZE];
+        assert_eq!(
+            AdapterPerfData {
+                memory_khz: 14_001_000,
+                memory_max_khz: 14_001_000,
+                fan_rpm: 1_850,
+                power_deci_pct: AdapterPerfData::scale_power_deci_pct(150_000, 575_000),
+                temp_deci_c: AdapterPerfData::scale_temp_q8_deci_c(65 << 8),
+            }
+            .encode(&mut adp_buf),
+            Ok(())
+        );
+        assert_eq!(
+            u64::from_le_bytes(adp_buf[0x00..0x08].try_into().unwrap()),
+            14_001_000_000
+        );
+        assert_eq!(
+            u32::from_le_bytes(adp_buf[0x28..0x2c].try_into().unwrap()),
+            1_850
+        );
+        assert_eq!(
+            u32::from_le_bytes(adp_buf[0x2c..0x30].try_into().unwrap()),
+            260
+        );
+        assert_eq!(
+            u32::from_le_bytes(adp_buf[0x30..0x34].try_into().unwrap()),
+            650
+        );
+        assert_eq!(adp_buf[0x34], 0);
+    }
+
+    #[test]
+    fn wide_memory_fields_match_a34_cap_alignment_and_unconditional_stores() {
+        let mut out = vec![0xffu8; UMDRIVERPRIVATE_SIZE_621];
+        // cap36 clear zeroes +b988 while writing unconditional +cdd0/+cdd8/+cde0.
+        WideMemoryFields {
+            cap36: false,
+            p_flag: true,
+            q_val: 100 << 20,
+            field_4650: 50 << 20,
+            segment_v230: 0x1122_3344_5566_7788,
+            field_d010: 0x99aa_bbcc_ddee_ff00,
+            field_3c88: 0x0102_0304_0506_0708,
+        }
+        .write(&mut out);
+        assert_eq!(
+            u64::from_le_bytes(out[0xb988..0xb990].try_into().unwrap()),
+            0
+        );
+        assert_eq!(
+            u64::from_le_bytes(out[0xb990..0xb998].try_into().unwrap()),
+            100 << 20
+        );
+        assert_eq!(
+            u64::from_le_bytes(out[0xcdd0..0xcdd8].try_into().unwrap()),
+            0x1122_3344_5566_7788
+        );
+        assert_eq!(
+            u64::from_le_bytes(out[0xcdd8..0xcde0].try_into().unwrap()),
+            0x99aa_bbcc_ddee_ff00
+        );
+        assert_eq!(
+            u64::from_le_bytes(out[0xcde0..0xcde8].try_into().unwrap()),
+            0x0102_0304_0506_0708
+        );
+
+        // Unaligned candidate < aligned cap is preserved unaligned.
+        let q = (10 << 20) + 5; // 20% = 2 MiB + 1 -> align_up(1 MiB) = 3 MiB
+        assert_eq!(WideMemoryFields::aligned_cap(q), 3 << 20);
+        let unaligned_cand = (2 << 20) + 0x1234;
+        let w = WideMemoryFields {
+            cap36: true,
+            p_flag: false,
+            q_val: q,
+            field_4650: unaligned_cand + 0x4000,
+            segment_v230: 0x4000,
+            field_d010: 0,
+            field_3c88: 0,
+        };
+        assert_eq!(w.b988(), unaligned_cand);
+        assert_eq!(w.b990(), 0);
+
+        // Candidate >= cap clamps to aligned cap; q == 0 yields 0.
+        assert_eq!(
+            WideMemoryFields {
+                cap36: true,
+                p_flag: true,
+                q_val: q,
+                ..Default::default()
+            }
+            .b988(),
+            3 << 20
+        );
+        assert_eq!(
+            WideMemoryFields {
+                cap36: true,
+                p_flag: false,
+                q_val: 0,
+                field_4650: 100,
+                segment_v230: 200, // wrapping underflow still >= 0 cap -> 0
+                ..Default::default()
+            }
+            .b988(),
+            0
+        );
+    }
+
+    #[test]
+    fn rm_server_publishes_wide_memory_fields_in_private_buffer() {
+        let mut srv = std::boxed::Box::new(RmServer::new());
+        let fields = WideMemoryFields {
+            cap36: true,
+            p_flag: true,
+            q_val: 0x0000_0001_0000_0000,
+            field_4650: 0x0000_0008_0000_0000,
+            segment_v230: 0x0000_0007_f000_0000,
+            field_d010: 0x0000_0000_0100_0000,
+            field_3c88: 0x0000_0000_0020_0000,
+        };
+        srv.set_wide_memory(Some(fields));
+        assert_eq!(srv.wide_memory(), Some(fields));
+
+        let mut out = vec![0u8; UMDRIVERPRIVATE_SIZE_621];
+        srv.write_private(None, 1, &mut out).unwrap();
+        assert_eq!(out[0xb988..0xb990], fields.b988().to_le_bytes());
+        assert_eq!(out[0xb990..0xb998], fields.b990().to_le_bytes());
+        assert_eq!(out[0xcdd0..0xcdd8], fields.segment_v230.to_le_bytes());
+        assert_eq!(out[0xcdd8..0xcde0], fields.field_d010.to_le_bytes());
+        assert_eq!(out[0xcde0..0xcde8], fields.field_3c88.to_le_bytes());
+
+        srv.init_zeroed();
+        assert!(srv.wide_memory().is_none());
+    }
+
+    #[test]
+    fn base_private_fields_match_a03_split_and_a06_a07_bitfield_merges() {
+        let mut srv = std::boxed::Box::new(RmServer::new());
+        let fields = BasePrivateFields {
+            cache_1824: 0x1234_567b,
+            flags_04: 0x00ff_ffff,
+            flags_1874: 0x2,
+            byte_1878: 7,
+            byte_188c: 1,
+        };
+        let mut baseline = vec![0u8; UMDRIVERPRIVATE_SIZE_621];
+        srv.write_private(None, 1, &mut baseline).unwrap();
+        let pre_189f = u32::from_le_bytes([
+            baseline[0x189f],
+            baseline[0x18a0],
+            baseline[0x18a1],
+            baseline[0x18a2],
+        ]);
+        let pre_18b7 = u32::from_le_bytes([
+            baseline[0x18b7],
+            baseline[0x18b8],
+            baseline[0x18b9],
+            baseline[0x18ba],
+        ]);
+
+        srv.set_base_private(Some(fields));
+        assert_eq!(srv.base_private(), Some(fields));
+
+        let mut out = vec![0u8; UMDRIVERPRIVATE_SIZE_621];
+        srv.write_private(None, 1, &mut out).unwrap();
+        assert_eq!(out[0x00ec..0x00f0], 0x1234_5670u32.to_le_bytes());
+        assert_eq!(out[0x00f0..0x00f4], 0x0000_000bu32.to_le_bytes());
+        assert_eq!(out[0x18af..0x18b3], 1u32.to_le_bytes());
+        assert_eq!(out[0x18b3..0x18b7], 1u32.to_le_bytes());
+        assert_eq!(
+            out[0x189f..0x18a3],
+            fields.merge_189f(pre_189f).to_le_bytes()
+        );
+        assert_eq!(
+            out[0x18b7..0x18bb],
+            fields.merge_18b7(pre_18b7).to_le_bytes()
+        );
+
+        // Independent one-bit-at-a-time mapping assertions (verified against 141950d0b..ed1):
+        // flags_1874 bits 0..1 -> +0x189f bits 0..1
+        assert_eq!(
+            BasePrivateFields {
+                flags_1874: 0x1,
+                ..Default::default()
+            }
+            .merge_189f(0),
+            0x0000_0001
+        );
+        assert_eq!(
+            BasePrivateFields {
+                flags_1874: 0x2,
+                ..Default::default()
+            }
+            .merge_189f(0),
+            0x0000_0002
+        );
+        // flags_04 >> 5 -> +0x189f bits 2..7 (src bits 7..12)
+        for src_bit in 7u32..=12 {
+            let expected = 1u32 << (src_bit - 5);
+            assert_eq!(
+                BasePrivateFields {
+                    flags_04: 1u32 << src_bit,
+                    ..Default::default()
+                }
+                .merge_189f(0),
+                expected
+            );
+        }
+        // byte_188c bit 0 -> +0x189f bit 8; flags_04 bit 13 -> bit 9; byte_1878 != 0 -> bit 14
+        assert_eq!(
+            BasePrivateFields {
+                byte_188c: 1,
+                ..Default::default()
+            }
+            .merge_189f(0),
+            0x0000_0100
+        );
+        assert_eq!(
+            BasePrivateFields {
+                flags_04: 1 << 13,
+                ..Default::default()
+            }
+            .merge_189f(0),
+            0x0000_0200
+        );
+        assert_eq!(
+            BasePrivateFields {
+                byte_1878: 7,
+                ..Default::default()
+            }
+            .merge_189f(0),
+            0x0000_4000
+        );
+        // flags_04 bit 16 -> +0x189f bit 19; bit 17 -> bit 21; bits 20..23 -> bits 25..28
+        for (src_bit, dst_bit) in [(16, 19), (17, 21), (20, 25), (21, 26), (22, 27), (23, 28)] {
+            assert_eq!(
+                BasePrivateFields {
+                    flags_04: 1u32 << src_bit,
+                    ..Default::default()
+                }
+                .merge_189f(0),
+                1u32 << dst_bit
+            );
+        }
+        // flags_04 >> 3 -> +0x18b7 bits 1..3 (src bits 4..6)
+        for (src_bit, dst_bit) in [(4, 1), (5, 2), (6, 3)] {
+            assert_eq!(
+                BasePrivateFields {
+                    flags_04: 1u32 << src_bit,
+                    ..Default::default()
+                }
+                .merge_18b7(0),
+                1u32 << dst_bit
+            );
+        }
+
+        // Verify untouched bits in +0x189f and +0x18b7 are preserved.
+        let untouched_189f = 0xe1d7_bc00u32;
+        assert_eq!(
+            BasePrivateFields::default().merge_189f(untouched_189f),
+            untouched_189f
+        );
+        assert_eq!(
+            BasePrivateFields::default().merge_18b7(0xffff_fff1),
+            0xffff_fff1
+        );
+
+        srv.init_zeroed();
+        assert!(srv.base_private().is_none());
+    }
+
+    #[test]
+    fn process_policy_and_display_enumeration_match_a20_a21_a22_contracts() {
+        // A20: preserves bits 1..31, defaults to 0 on negative status, skips when owner absent.
+        let mut out = vec![0u8; UMDRIVERPRIVATE_SIZE_621];
+        out[ProcessPolicy::OFFSET..ProcessPolicy::OFFSET + 4]
+            .copy_from_slice(&0xaaaa_aaa0u32.to_le_bytes());
+        ProcessPolicy {
+            has_process_owner: false,
+            query_status: 0,
+            enable_gr1374_raw: 1,
+        }
+        .write(&mut out);
+        assert_eq!(
+            out[ProcessPolicy::OFFSET..ProcessPolicy::OFFSET + 4],
+            0xaaaa_aaa0u32.to_le_bytes()
+        );
+        ProcessPolicy {
+            has_process_owner: true,
+            query_status: 0,
+            enable_gr1374_raw: 5,
+        }
+        .write(&mut out);
+        assert_eq!(
+            out[ProcessPolicy::OFFSET..ProcessPolicy::OFFSET + 4],
+            0xaaaa_aaa1u32.to_le_bytes()
+        );
+        ProcessPolicy {
+            has_process_owner: true,
+            query_status: -1,
+            enable_gr1374_raw: 1,
+        }
+        .write(&mut out);
+        assert_eq!(
+            out[ProcessPolicy::OFFSET..ProcessPolicy::OFFSET + 4],
+            0xaaaa_aaa0u32.to_le_bytes()
+        );
+
+        // RmServer wiring for A20.
+        let mut srv = std::boxed::Box::new(RmServer::new());
+        srv.set_process_policy(Some(ProcessPolicy {
+            has_process_owner: true,
+            query_status: 0,
+            enable_gr1374_raw: 1,
+        }));
+        srv.write_private(None, 1, &mut out).unwrap();
+        assert_eq!(out[ProcessPolicy::OFFSET] & 1, 1);
+        srv.init_zeroed();
+        assert!(srv.process_policy().is_none());
+
+        // A21/A22: null display skips all callbacks.
+        assert_eq!(
+            DisplayPrivateEnumeration::run(
+                false,
+                &mut out,
+                |_| panic!(),
+                |_, _| panic!(),
+                |_| panic!()
+            ),
+            0
+        );
+        // Zero count still invokes finalize at +0xaddb.
+        let mut finalized = false;
+        assert_eq!(
+            DisplayPrivateEnumeration::run(
+                true,
+                &mut out,
+                |src| {
+                    let c_off = DisplayPrivateEnumeration::COUNT_OFFSET
+                        - DisplayPrivateEnumeration::SRC_BASE;
+                    src[c_off..c_off + 4].copy_from_slice(&0u32.to_le_bytes());
+                    true
+                },
+                |_, _| panic!(),
+                |tail| {
+                    tail[0] = 0x77;
+                    finalized = true;
+                }
+            ),
+            0
+        );
+        assert!(finalized);
+        assert_eq!(out[DisplayPrivateEnumeration::FINAL_OFFSET], 0x77);
+
+        // Count > 16 clamps to 16; partial failure on record 1 continues to record 2..15.
+        let mut expanded = 0usize;
+        let count = DisplayPrivateEnumeration::run(
+            true,
+            &mut out,
+            |src| {
+                for i in 0..16usize {
+                    let k = 0x10 + i * DisplayPrivateEnumeration::SRC_STRIDE;
+                    src[k..k + 4].copy_from_slice(&(0x100u32 + i as u32).to_le_bytes());
+                }
+                let c_off =
+                    DisplayPrivateEnumeration::COUNT_OFFSET - DisplayPrivateEnumeration::SRC_BASE;
+                src[c_off..c_off + 4].copy_from_slice(&20u32.to_le_bytes());
+                true
+            },
+            |i, rec| {
+                expanded += 1;
+                let key = u32::from_le_bytes([rec[0], rec[1], rec[2], rec[3]]);
+                assert_eq!(key, 0x100 + i as u32);
+                rec[4] = i as u8;
+                i != 1 // fail record 1, must still expand 2..15
+            },
+            |_| {},
+        );
+        assert_eq!(count, 16);
+        assert_eq!(expanded, 16);
+        assert_eq!(
+            out[DisplayPrivateEnumeration::DEST_BASE + 15 * 0x210 + 4],
+            15
+        );
+    }
+
+    #[test]
+    fn cached_private_blob_matches_a28_a29_lazy_init_bounds_and_failure_cleanup() {
+        let mut backing = vec![0u8; CachedPrivateBlob::MAX_LEN];
+        let mut blob = CachedPrivateBlob::default();
+        let mut out = vec![0xa5u8; UMDRIVERPRIVATE_SIZE_621];
+
+        // Unpopulated blob skips both length and payload writes.
+        blob.publish(Some(&backing), &mut out);
+        assert_eq!(out[CachedPrivateBlob::LEN_OFFSET], 0xa5);
+
+        // Size query failure propagates status and leaves unpopulated.
+        assert_eq!(
+            blob.populate(&mut backing, || Err(0xC01E_051D), true, |_| panic!()),
+            Err(0xC01E_051D)
+        );
+        assert!(!blob.populated);
+
+        // Oversize (> 0xf9e) and allocation failure return STATUS_INSUFFICIENT_RESOURCES.
+        assert_eq!(
+            blob.populate(
+                &mut backing,
+                || Ok((CachedPrivateBlob::MAX_LEN + 1) as u32),
+                true,
+                |_| panic!()
+            ),
+            Err(CachedPrivateBlob::STATUS_INSUFFICIENT_RESOURCES)
+        );
+        assert_eq!(
+            blob.populate(&mut backing, || Ok(16), false, |_| panic!()),
+            Err(CachedPrivateBlob::STATUS_INSUFFICIENT_RESOURCES)
+        );
+
+        // Fetch failure cleans up populated/len and propagates status.
+        assert_eq!(
+            blob.populate(&mut backing, || Ok(16), true, |_| Err(0xC01E_051E)),
+            Err(0xC01E_051E)
+        );
+        assert!(!blob.populated);
+        assert_eq!(blob.len, 0);
+
+        // Successful synthetic populate + idempotent second call.
+        blob.populate(
+            &mut backing,
+            || Ok(6),
+            true,
+            |dst| {
+                dst.copy_from_slice(&[1, 2, 3, 4, 5, 6]);
+                Ok(())
+            },
+        )
+        .unwrap();
+        blob.populate(&mut backing, || panic!(), false, |_| panic!())
+            .unwrap();
+        blob.publish(Some(&backing), &mut out);
+        assert_eq!(
+            out[CachedPrivateBlob::LEN_OFFSET..CachedPrivateBlob::LEN_OFFSET + 4],
+            6u32.to_le_bytes()
+        );
+        assert_eq!(
+            &out[CachedPrivateBlob::DATA_OFFSET..CachedPrivateBlob::DATA_OFFSET + 6],
+            &[1, 2, 3, 4, 5, 6]
+        );
+        assert_eq!(out[CachedPrivateBlob::DATA_OFFSET + 6], 0xa5);
+
+        // Zero-length populated blob writes 0 length and leaves payload untouched.
+        let zero_blob = CachedPrivateBlob {
+            populated: true,
+            len: 0,
+        };
+        zero_blob.publish(Some(&backing), &mut out);
+        assert_eq!(
+            out[CachedPrivateBlob::LEN_OFFSET..CachedPrivateBlob::LEN_OFFSET + 4],
+            0u32.to_le_bytes()
+        );
+        assert_eq!(out[CachedPrivateBlob::DATA_OFFSET], 1);
+
+        // Missing backing or oversize length zeroes all 0xf9e payload bytes.
+        let bad_blob = CachedPrivateBlob {
+            populated: true,
+            len: (CachedPrivateBlob::MAX_LEN + 1) as u32,
+        };
+        bad_blob.publish(Some(&backing), &mut out);
+        assert!(out[CachedPrivateBlob::DATA_OFFSET
+            ..CachedPrivateBlob::DATA_OFFSET + CachedPrivateBlob::MAX_LEN]
+            .iter()
+            .all(|&b| b == 0));
+    }
+
+    #[test]
+    fn dynamic_identity_reports_probed_pci_name_and_chip_codename() {
+        use crate::gpu::chip_arch::{ArchFamily, BootId};
+        for (chip_id, family, pci_dev, subsys, want_name, want_short) in [
+            (
+                0x174u32,
+                ArchFamily::Ampere,
+                0x2482u16,
+                0x1653_19dau32,
+                "NVIDIA GeForce RTX 3070 Ti",
+                "GA104",
+            ),
+            (
+                0x172u32,
+                ArchFamily::Ampere,
+                0x2208u16,
+                0x389b_1462u32,
+                "NVIDIA GeForce RTX 3080 Ti",
+                "GA102",
+            ),
+            (
+                0x176u32,
+                ArchFamily::Ampere,
+                0x2504u16,
+                0x0000_0000u32,
+                "NVIDIA GeForce RTX 3060",
+                "GA106",
+            ),
+            (
+                0x1b6u32,
+                ArchFamily::Blackwell2,
+                0x2d05u16,
+                0x0000_0000u32,
+                "NVIDIA GeForce RTX 5060",
+                "GB206-A",
+            ),
+        ] {
+            let boot42 = (chip_id << 20) | (0xa << 16) | (0x1 << 12);
+            let id = ProbedIdentity {
+                boot0: 0,
+                boot42,
+                boot_id: BootId::decode(0, boot42),
+                arch_family: family,
+                gsp_abi: GspAbiVersion::R620,
+                gsp_firmware: Some("gsp_ga10x.bin"),
+                pci_device_id: pci_dev,
+                pci_subsys_id: subsys,
+            };
+            let mut srv = RmServer::new();
+            let mut name_params = [0u8; 68];
+            assert_eq!(
+                srv.dispatch_control_params(
+                    Some(id),
+                    0,
+                    0,
+                    controls::cmd::NV2080_CTRL_CMD_GPU_GET_NAME_STRING,
+                    &mut name_params
+                ),
+                NvStatus::OK
+            );
+            assert!(name_params[4..].starts_with(want_name.as_bytes()));
+            assert_eq!(name_params[4 + want_name.len()], 0);
+
+            let mut short_params = [0u8; 64];
+            assert_eq!(
+                srv.dispatch_control_params(
+                    Some(id),
+                    0,
+                    0,
+                    controls::cmd::NV2080_CTRL_CMD_GPU_GET_SHORT_NAME_STRING,
+                    &mut short_params
+                ),
+                NvStatus::OK
+            );
+            assert!(short_params.starts_with(want_short.as_bytes()));
+            assert_eq!(short_params[want_short.len()], 0);
+
+            let mut umd = vec![0u8; UMDRIVERPRIVATE_SIZE_621];
+            fill_umdriver_private(Some(id), 1, 0x0100, &mut umd).unwrap();
+            assert_eq!(
+                u32::from_le_bytes(
+                    umd[UMDRIVERPRIVATE_OFF_PCI_DEV_ID..UMDRIVERPRIVATE_OFF_PCI_DEV_ID + 4]
+                        .try_into()
+                        .unwrap()
+                ),
+                u32::from(pci_dev)
+            );
+            if subsys != 0 {
+                assert_eq!(
+                    u32::from_le_bytes(
+                        umd[UMDRIVERPRIVATE_OFF_PCI_SUBSYS_ID
+                            ..UMDRIVERPRIVATE_OFF_PCI_SUBSYS_ID + 4]
+                            .try_into()
+                            .unwrap()
+                    ),
+                    subsys
+                );
+            }
+            for (i, &b) in want_name.as_bytes().iter().enumerate() {
+                assert_eq!(umd[0xccf8 + i * 2], b);
+                assert_eq!(umd[0xccf8 + i * 2 + 1], 0);
+            }
+            assert!(umd[0xcd78..].starts_with(want_short.as_bytes()));
+        }
+    }
+
+    #[test]
+    fn umdriver_private_writes_os_version_cpu_prefix_and_ga10x_gsp_caps() {
+        let mut srv = RmServer::new();
+        let cpu = cpu::CpuInfo::detect(
+            |leaf, _| match leaf {
+                0 => [7, 0x756e_6547, 0x6c65_746e, 0x4965_6e69],
+                1 => [0x0009_0672, 16 << 16, 0x7ff8_3203, 0xbfeb_fbff],
+                7 => [0, 1 << 9, 0, 0],
+                0x8000_0000 => [0x8000_0004, 0, 0, 0],
+                0x8000_0002 => [0x6874_3231, 0x6e65_4720, 0x746e_4920, 0x5228_6c65],
+                0x8000_0003 => [0x4320_2952, 0x2865_726f, 0x294d_5420, 0x3769_2020],
+                0x8000_0004 => [0x3732_312d, 0x004b_3030, 0, 0],
+                _ => [0; 4],
+            },
+            20,
+            true,
+            0x7,
+            3600,
+        );
+        srv.set_cpu_info(cpu);
+        srv.set_os_version(OsVersionInfo {
+            size: OsVersionInfo::STRUCT_SIZE,
+            major: 10,
+            minor: 0,
+            build: 26100,
+            platform: 2,
+            service_pack_major: 0,
+            service_pack_minor: 0,
+            suite_mask: 0x110,
+            product_type: 1,
+            reserved: 0,
+        });
+        let boot42 = (0x174 << 20) | (0xa << 16) | (0x1 << 12);
+        let ga104 = ProbedIdentity {
+            boot0: 0x1740_00a1,
+            boot42,
+            boot_id: BootId::decode(0x1740_00a1, boot42),
+            arch_family: ArchFamily::Ampere,
+            gsp_abi: GspAbiVersion::R620,
+            gsp_firmware: Some("gsp_ga10x.bin"),
+            pci_device_id: 0x2482,
+            pci_subsys_id: 0x1653_19da,
+        };
+        let mut out = vec![0u8; UMDRIVERPRIVATE_SIZE_621];
+        srv.write_private(Some(ga104), 1, &mut out).unwrap();
+
+        let rd = |off: usize| u32::from_le_bytes(out[off..off + 4].try_into().unwrap());
+        // Issue #149: RTL_OSVERSIONINFOEXW at +0x1767..+0x1883.
+        assert_eq!(rd(0x1767), 0x11c);
+        assert_eq!(rd(0x176b), 10);
+        assert_eq!(rd(0x176f), 0);
+        assert_eq!(rd(0x1773), 26100);
+        assert_eq!(rd(0x1777), 2);
+        assert_eq!(u16::from_le_bytes([out[0x187f], out[0x1880]]), 0x110);
+        assert_eq!(out[0x1881], 1);
+
+        // Parity group A04: first 0x58 bytes of SYSTEM_GET_CPU_INFO at +0x1573..+0x15cb.
+        let mut ctrl = [0u8; 0x6c];
+        assert_eq!(cpu.write_control(&mut ctrl), NvStatus::OK);
+        assert_eq!(&out[0x1573..0x15cb], &ctrl[..0x58]);
+
+        // GA104 GSP-RM bit 23 at +0x128 (FIFO[0] |= 0x80 => 0x2086_1081),
+        // Ampere class list leading with 0xc7c0, and SM 8.6 shader ISA 0x7002.
+        assert_eq!(rd(0x0128), 0x2086_1081);
+        assert_eq!(rd(0x0024), 256); // 256-bit GDDR6X bus width
+        assert_eq!(rd(0xb99c), 0xc7c0);
+        assert_eq!(rd(0x1893), 0x7002);
+    }
+
+    #[test]
+    fn nvapi_enum_gpu_id_and_cuda_escapes_match_stock_621_47() {
+        let mut srv = RmServer::new();
+        srv.set_gpu_id(0x0100);
+        let mk_hdr = |eid: u32, sz: usize| NvlEscapeHeader {
+            signature: NVL_ESC_SIGNATURE,
+            version: NVL_ESC_VERSION_1_2,
+            size: sz as u32,
+            client_signature: NVL_ESC_CLIENT_SIGNATURE,
+            escape_id: eid,
+            reserved0: [0; 3],
+            context_id: 0,
+            reserved1: [0; 3],
+        };
+        let boot42 = (0x174 << 20) | (0xa << 16) | (0x1 << 12);
+        let ga104 = ProbedIdentity {
+            boot0: 0x1740_00a1,
+            boot42,
+            boot_id: BootId::decode(0x1740_00a1, boot42),
+            arch_family: ArchFamily::Ampere,
+            gsp_abi: GspAbiVersion::R620,
+            gsp_firmware: Some("gsp_ga10x.bin"),
+            pci_device_id: 0x2482,
+            pci_subsys_id: 0x1653_19da,
+        };
+
+        for (eid, sz, words) in [
+            (
+                esc_id::NVAPI_ENUM_ATTACHED_GPUS,
+                0x238usize,
+                &[(0x34usize, 1u32), (0x38, 0x0100), (0x138, 1)][..],
+            ),
+            (esc_id::NVAPI_ENUM_UNATTACHED_GPUS, 0x238, &[(0x34, 0)][..]),
+            (
+                esc_id::NVAPI_ENUM_LOGICAL_GPUS,
+                0x8538,
+                &[
+                    (0x34, 1),
+                    (0x38, 0xaa00_0001),
+                    (0x3c, 0x0100),
+                    (0x23c, 1),
+                    (0x240, 0x0100),
+                    (0x248, 1),
+                ][..],
+            ),
+            (
+                esc_id::NVAPI_GPU_TO_LOGICAL,
+                0x38,
+                &[(0x34, 0xaa00_0001)][..],
+            ),
+            (
+                esc_id::NVAPI_LOGICAL_TO_GPUS,
+                0x138,
+                &[(0x34, 1), (0x38, 0x0100)][..],
+            ),
+            (
+                esc_id::NVAPI_QUERY_TOPOLOGY_12,
+                0xd038,
+                &[(0x30, 0), (0x34, 0), (0xd034, 1)][..],
+            ),
+            (esc_id::NVAPI_GPU_TO_PRIMARY, 0x38, &[(0x34, 0x0100)][..]),
+            (
+                esc_id::NVAPI_QUERY_CAPS_AD,
+                0x3c,
+                &[(0x30, 0x0100), (0x34, 0x3200), (0x38, 1)][..],
+            ),
+            (esc_id::KMD_NVAPI_NOP_2D, 0x3c, &[][..]),
+        ] {
+            let mut buf = vec![0u8; sz];
+            mk_hdr(eid, sz)
+                .encode(&mut buf[..NVL_ESC_HEADER_BYTES])
+                .unwrap();
+            match eid {
+                esc_id::NVAPI_GPU_TO_LOGICAL
+                | esc_id::NVAPI_GPU_TO_PRIMARY
+                | esc_id::NVAPI_QUERY_CAPS_AD => {
+                    buf[0x30..0x34].copy_from_slice(&0x0100u32.to_le_bytes());
+                }
+                // Stock returns request `+0x30` zeroed.
+                esc_id::NVAPI_QUERY_TOPOLOGY_12 => {
+                    buf[0x30..0x34].copy_from_slice(&0x1234_5678u32.to_le_bytes());
+                }
+                esc_id::NVAPI_LOGICAL_TO_GPUS => {
+                    buf[0x30..0x34].copy_from_slice(&0xaa00_0001u32.to_le_bytes());
+                }
+                _ => {}
+            }
+            assert_eq!(srv.dispatch_nvl_escape(Some(ga104), &mut buf), Ok(sz));
+            for &(off, want) in words {
+                assert_eq!(
+                    u32::from_le_bytes(buf[off..off + 4].try_into().unwrap()),
+                    want,
+                    "{eid:#x}+{off:#x}"
+                );
+            }
+            assert_eq!(
+                u32::from_le_bytes(buf[0x2c..0x30].try_into().unwrap()),
+                NVL_ESC_STATUS_SUCCESS
+            );
+        }
+
+        // Unknown GPU ids / logical handles: stock keeps the escape successful and
+        // reports through the packet status (measured on an RTX 5090, 621.47).
+        for (eid, sz, bad, status, words) in [
+            (
+                esc_id::NVAPI_GPU_TO_LOGICAL,
+                0x38usize,
+                0xdead_beefu32,
+                0xffff_ffeeu32,
+                &[(0x34usize, 0u32)][..],
+            ),
+            (
+                esc_id::NVAPI_LOGICAL_TO_GPUS,
+                0x138,
+                0xdead_beef,
+                0xffff_ffeb,
+                &[(0x34, 0), (0x38, 0)][..],
+            ),
+            (
+                esc_id::NVAPI_GPU_TO_PRIMARY,
+                0x38,
+                0xdead_beef,
+                0xffff_ffee,
+                &[(0x34, 0xffff_ffff)][..],
+            ),
+            (
+                esc_id::NVAPI_QUERY_CAPS_AD,
+                0x3c,
+                0xdead_beef,
+                0xffff_ffee,
+                &[(0x34, 0), (0x38, 0)][..],
+            ),
+            (
+                esc_id::NVAPI_QUERY_CAPS_AD,
+                0x3c,
+                0,
+                0xffff_ffee,
+                &[(0x34, 0), (0x38, 0)][..],
+            ),
+        ] {
+            let mut buf = vec![0u8; sz];
+            mk_hdr(eid, sz)
+                .encode(&mut buf[..NVL_ESC_HEADER_BYTES])
+                .unwrap();
+            buf[0x30..0x34].copy_from_slice(&bad.to_le_bytes());
+            assert_eq!(srv.dispatch_nvl_escape(Some(ga104), &mut buf), Ok(sz));
+            assert_eq!(
+                u32::from_le_bytes(buf[0x2c..0x30].try_into().unwrap()),
+                status,
+                "{eid:#x} status"
+            );
+            assert_eq!(
+                u32::from_le_bytes(buf[0x30..0x34].try_into().unwrap()),
+                bad,
+                "{eid:#x} request id kept"
+            );
+            for &(off, want) in words {
+                assert_eq!(
+                    u32::from_le_bytes(buf[off..off + 4].try_into().unwrap()),
+                    want,
+                    "{eid:#x}+{off:#x}"
+                );
+            }
+        }
+
+        // Other GB202 SKUs (e.g., RTX 5090 D, PCI ID 0x2b87) stay on the captured GB202 path.
+        let gb202_b42 = (0x1b2 << 20) | (0xa << 16) | (0x1 << 12);
+        let rtx5090d = ProbedIdentity {
+            boot0: 0x1b20_00a1,
+            boot42: gb202_b42,
+            boot_id: BootId::decode(0x1b20_00a1, gb202_b42),
+            arch_family: ArchFamily::Blackwell2,
+            gsp_abi: GspAbiVersion::R620,
+            gsp_firmware: Some("gsp_ga10x.bin"),
+            pci_device_id: 0x2b87,
+            pci_subsys_id: 0x1761_19da,
+        };
+        let mut p5090d = vec![0u8; nv_win_abi::wddm::UMDRIVERPRIVATE_SIZE_621];
+        fill_umdriver_private(Some(rtx5090d), 0, 0x0100, &mut p5090d).unwrap();
+        assert_eq!(
+            u32::from_le_bytes(p5090d[0x128..0x12c].try_into().unwrap()),
+            0x2006_1081
+        );
+
+        // Detached adapter enumerates 0 attached / logical GPUs.
+        srv.detach_gpu();
+        let mut attached = vec![0u8; 0x238];
+        mk_hdr(esc_id::NVAPI_ENUM_ATTACHED_GPUS, 0x238)
+            .encode(&mut attached[..NVL_ESC_HEADER_BYTES])
+            .unwrap();
+        srv.dispatch_nvl_escape(Some(ga104), &mut attached).unwrap();
+        assert_eq!(
+            u32::from_le_bytes(attached[0x34..0x38].try_into().unwrap()),
+            0
+        );
+    }
+
+    #[test]
+    fn cross_client_control_and_device_dup_match_stock() {
+        #[derive(Default)]
+        struct CountForwarder(u32);
+        impl GspRpcForwarder for CountForwarder {
+            fn forward_rpc(
+                &mut self,
+                _func: u32,
+                _payload: &mut [u8],
+            ) -> Result<NvStatus, NvStatus> {
+                self.0 += 1;
+                Ok(NvStatus::OK)
+            }
+        }
+
+        let mut srv = RmServer::new();
+        let client_a = srv
+            .alloc_object(0, 0, 0, rm_class::NV01_ROOT_CLIENT)
+            .unwrap();
+        let dev_a = srv
+            .alloc_object(client_a, client_a, 0x0080_0001, rm_class::NV01_DEVICE_0)
+            .unwrap();
+        let sub_a = srv
+            .alloc_object(client_a, dev_a, 0x2080_0001, rm_class::NV20_SUBDEVICE_0)
+            .unwrap();
+        let client_b = srv
+            .alloc_object(0, 0, 0, rm_class::NV01_ROOT_CLIENT)
+            .unwrap();
+        let dev_b = srv
+            .alloc_object(client_b, client_b, 0x0080_0002, rm_class::NV01_DEVICE_0)
+            .unwrap();
+
+        // Cross-client control returns OBJECT_NOT_FOUND (0x57) locally and never forwards to GSP.
+        let mut p = [0u8; 16];
+        assert_eq!(
+            srv.dispatch_control_params(None, client_b, dev_a, 0x0080_0201, &mut p),
+            NvStatus::OBJECT_NOT_FOUND
+        );
+        assert_eq!(
+            srv.dispatch_control_params(None, client_b, sub_a, 0x2080_0104, &mut p),
+            NvStatus::OBJECT_NOT_FOUND
+        );
+        let total = NVL_ESC_HEADER_BYTES + RmControlInlineHeader::SIZE + 16;
+        let mut esc = vec![0u8; total];
+        make_nvl_hdr(esc_id::RM_CONTROL_INLINE, total as u32)
+            .encode(&mut esc[..NVL_ESC_HEADER_BYTES])
+            .unwrap();
+        RmControlInlineHeader {
+            h_client: client_b,
+            h_object: sub_a,
+            cmd: 0x2080_0104,
+            params_size: 16,
+            status: 0,
+        }
+        .encode(&mut esc[NVL_ESC_HEADER_BYTES..NVL_ESC_HEADER_BYTES + RmControlInlineHeader::SIZE])
+        .unwrap();
+        let mut fwd = CountForwarder::default();
+        dispatch_nvl_escape_with_gsp(&mut srv, None, Some(&mut fwd), &mut esc).unwrap();
+        let out = RmControlInlineHeader::decode(
+            &esc[NVL_ESC_HEADER_BYTES..NVL_ESC_HEADER_BYTES + RmControlInlineHeader::SIZE],
+        )
+        .unwrap();
+        assert_eq!(out.status, NvStatus::OBJECT_NOT_FOUND.0);
+        assert_eq!(fwd.0, 0, "rejected handle must not be forwarded to GSP");
+
+        // Dup of Device (0x0080) or Subdevice (0x2080) fails with INVALID_ARGUMENT (0x1f),
+        // matching stock serverCopyResource !resCanCopy (issue #278).
+        let mut dup_dev = RmDupObject {
+            h_client: client_b,
+            h_parent: client_b,
+            h_object: 0x0080_0099,
+            h_client_src: client_a,
+            h_object_src: dev_a,
+            flags: 0,
+            status: 0,
+        };
+        assert_eq!(srv.dup_object(&mut dup_dev), NvStatus::INVALID_ARGUMENT);
+        assert!(!srv.has_object(client_b, 0x0080_0099));
+
+        let mut dup_sub = RmDupObject {
+            h_client: client_b,
+            h_parent: dev_b,
+            h_object: 0x2080_0099,
+            h_client_src: client_a,
+            h_object_src: sub_a,
+            flags: 0,
+            status: 0,
+        };
+        assert_eq!(srv.dup_object(&mut dup_sub), NvStatus::INVALID_ARGUMENT);
+        assert!(!srv.has_object(client_b, 0x2080_0099));
+
+        // Same-client dup of Device is also refused with INVALID_ARGUMENT (0x1f).
+        let mut dup_same = RmDupObject {
+            h_client: client_a,
+            h_parent: client_a,
+            h_object: 0x0080_0098,
+            h_client_src: client_a,
+            h_object_src: dev_a,
+            flags: 0,
+            status: 0,
+        };
+        assert_eq!(srv.dup_object(&mut dup_same), NvStatus::INVALID_ARGUMENT);
+        assert!(!srv.has_object(client_a, 0x0080_0098));
+    }
+
+    #[test]
+    fn gpu_get_pids_and_pid_info_track_processes_and_vram_sharing() {
+        use core::sync::atomic::{AtomicUsize, Ordering};
+        static RELEASED: AtomicUsize = AtomicUsize::new(0);
+        fn release_stub(_token: usize) {
+            RELEASED.fetch_add(1, Ordering::Relaxed);
+        }
+
+        let mut srv = RmServer::new();
+        srv.attach_gpu();
+
+        // Kernel client (owner == 0) holding a subdevice must never appear in GET_PIDS.
+        let (k_client, k_sub) = srv.with_caller(0, |srv| {
+            let k_client = srv
+                .alloc_object(0, 0, 0, rm_class::NV01_ROOT_CLIENT)
+                .unwrap();
+            let k_dev = srv
+                .alloc_object(k_client, k_client, 0x0080_0001, rm_class::NV01_DEVICE_0)
+                .unwrap();
+            let k_sub = srv
+                .alloc_object(k_client, k_dev, 0x2080_0001, rm_class::NV20_SUBDEVICE_0)
+                .unwrap();
+            (k_client, k_sub)
+        });
+
+        // Process 4100: two clients (tests deduplication), one holds a Blackwell channel + compute.
+        let (c1, d1, s1) = srv.with_caller(4100, |srv| {
+            let c1 = srv
+                .alloc_object(0, 0, 0, rm_class::NV01_ROOT_CLIENT)
+                .unwrap();
+            let d1 = srv
+                .alloc_object(c1, c1, 0x0080_0001, rm_class::NV01_DEVICE_0)
+                .unwrap();
+            let s1 = srv
+                .alloc_object(c1, d1, 0x2080_0001, rm_class::NV20_SUBDEVICE_0)
+                .unwrap();
+            let ch1 = srv.alloc_object(c1, d1, 0xca6f_0001, 0xca6f).unwrap();
+            let _comp1 = srv.alloc_object(c1, ch1, 0xcbc0_0001, 0xcbc0).unwrap();
+            let c1_dup = srv
+                .alloc_object(0, 0, 0, rm_class::NV01_ROOT_CLIENT)
+                .unwrap();
+            let d1_dup = srv
+                .alloc_object(c1_dup, c1_dup, 0x0080_0001, rm_class::NV01_DEVICE_0)
+                .unwrap();
+            let _s1_dup = srv
+                .alloc_object(c1_dup, d1_dup, 0x2080_0001, rm_class::NV20_SUBDEVICE_0)
+                .unwrap();
+            (c1, d1, s1)
+        });
+
+        // Process 4200: subdevice + MPS_COMPUTE (0x900e), no compute channel.
+        let (c2, d2) = srv.with_caller(4200, |srv| {
+            let c2 = srv
+                .alloc_object(0, 0, 0, rm_class::NV01_ROOT_CLIENT)
+                .unwrap();
+            let d2 = srv
+                .alloc_object(c2, c2, 0x0080_0001, rm_class::NV01_DEVICE_0)
+                .unwrap();
+            let _s2 = srv
+                .alloc_object(c2, d2, 0x2080_0001, rm_class::NV20_SUBDEVICE_0)
+                .unwrap();
+            let _mps2 = srv.alloc_object(c2, c2, 0x900e_0001, 0x900e).unwrap();
+            (c2, d2)
+        });
+
+        // Query Subdevice PIDs: returns [4100, 4200] deduplicated, excluding kernel owner 0.
+        let mut p = vec![0u8; pid_info::GET_PIDS_PARAMS];
+        p[0..4].copy_from_slice(&0u32.to_le_bytes());
+        p[4..8].copy_from_slice(&rm_class::NV20_SUBDEVICE_0.to_le_bytes());
+        assert_eq!(
+            srv.dispatch_control_params(None, k_client, k_sub, pid_info::CMD_GET_PIDS, &mut p),
+            NvStatus::OK
+        );
+        assert_eq!(u32::from_le_bytes(p[8..12].try_into().unwrap()), 2);
+        assert_eq!(u32::from_le_bytes(p[12..16].try_into().unwrap()), 4100);
+        assert_eq!(u32::from_le_bytes(p[16..20].try_into().unwrap()), 4200);
+
+        // Query compute class (0xcbc0) on channel: only process 4100 matches.
+        p.fill(0);
+        p[0..4].copy_from_slice(&0u32.to_le_bytes());
+        p[4..8].copy_from_slice(&0xcbc0u32.to_le_bytes());
+        assert_eq!(
+            srv.dispatch_control_params(None, c1, s1, pid_info::CMD_GET_PIDS, &mut p),
+            NvStatus::OK
+        );
+        assert_eq!(u32::from_le_bytes(p[8..12].try_into().unwrap()), 1);
+        assert_eq!(u32::from_le_bytes(p[12..16].try_into().unwrap()), 4100);
+
+        // Query MPS_COMPUTE (0x900e): only process 4200 matches.
+        p.fill(0);
+        p[0..4].copy_from_slice(&0u32.to_le_bytes());
+        p[4..8].copy_from_slice(&0x900eu32.to_le_bytes());
+        assert_eq!(
+            srv.dispatch_control_params(None, c1, s1, pid_info::CMD_GET_PIDS, &mut p),
+            NvStatus::OK
+        );
+        assert_eq!(u32::from_le_bytes(p[8..12].try_into().unwrap()), 1);
+        assert_eq!(u32::from_le_bytes(p[12..16].try_into().unwrap()), 4200);
+
+        // Query vGPU guest idType == 1: returns 0 PIDs.
+        p.fill(0);
+        p[0..4].copy_from_slice(&1u32.to_le_bytes());
+        p[4..8].copy_from_slice(&0xcbc0u32.to_le_bytes());
+        assert_eq!(
+            srv.dispatch_control_params(None, c1, s1, pid_info::CMD_GET_PIDS, &mut p),
+            NvStatus::OK
+        );
+        assert_eq!(u32::from_le_bytes(p[8..12].try_into().unwrap()), 0);
+
+        // Allocate resident video memory on c1:
+        //   mem_priv: 4 MiB private to process 4100
+        //   mem_shared: 8 MiB owned by process 4100, duped into process 4200
+        let mut mem_priv = 0x0040_0001u32;
+        assert_eq!(
+            srv.owned_allocation(c1, d1, &mut mem_priv, 0x0040, |_, _| {
+                Ok(memory::objects::Owner::new(1, 4 << 20, release_stub))
+            }),
+            NvStatus::OK
+        );
+        let mut mem_shared = 0x0040_0002u32;
+        assert_eq!(
+            srv.owned_allocation(c1, d1, &mut mem_shared, 0x0040, |_, _| {
+                Ok(memory::objects::Owner::new(2, 8 << 20, release_stub))
+            }),
+            NvStatus::OK
+        );
+        let mut dup = RmDupObject {
+            h_client: c2,
+            h_parent: d2,
+            h_object: 0x0040_0009,
+            h_client_src: c1,
+            h_object_src: mem_shared,
+            flags: 0,
+            status: 0,
+        };
+        assert_eq!(srv.dup_object(&mut dup), NvStatus::OK);
+
+        // Query GET_PID_INFO for PIDs 4100 and 4200.
+        let mut info = vec![0u8; pid_info::GET_PID_INFO_PARAMS];
+        info[0..4].copy_from_slice(&2u32.to_le_bytes());
+        info[8..12].copy_from_slice(&4100u32.to_le_bytes());
+        info[80..84].copy_from_slice(&4200u32.to_le_bytes());
+        assert_eq!(
+            srv.dispatch_control_params(None, c1, s1, pid_info::CMD_GET_PID_INFO, &mut info),
+            NvStatus::OK
+        );
+        let rd64 = |b: &[u8], o: usize| u64::from_le_bytes(b[o..o + 8].try_into().unwrap());
+        // Process 4100: 4 MiB private, 8 MiB owned, 0 duped.
+        assert_eq!(u32::from_le_bytes(info[16..20].try_into().unwrap()), 0);
+        assert_eq!(rd64(&info, 24), 4 << 20);
+        assert_eq!(rd64(&info, 32), 8 << 20);
+        assert_eq!(rd64(&info, 40), 0);
+        // Process 4200: 0 private, 0 owned, 8 MiB duped.
+        assert_eq!(u32::from_le_bytes(info[88..92].try_into().unwrap()), 0);
+        assert_eq!(rd64(&info, 96), 0);
+        assert_eq!(rd64(&info, 104), 0);
+        assert_eq!(rd64(&info, 112), 8 << 20);
+
+        // After process 4100 frees its handle to mem_shared, process 4200 is the sole
+        // remaining reference and the 8 MiB is now counted as Private.
+        assert_eq!(srv.free_object(c1, mem_shared), NvStatus::OK);
+        info.fill(0);
+        info[0..4].copy_from_slice(&2u32.to_le_bytes());
+        info[8..12].copy_from_slice(&4100u32.to_le_bytes());
+        info[80..84].copy_from_slice(&4200u32.to_le_bytes());
+        assert_eq!(
+            srv.dispatch_control_params(None, c1, s1, pid_info::CMD_GET_PID_INFO, &mut info),
+            NvStatus::OK
+        );
+        assert_eq!(rd64(&info, 24), 4 << 20);
+        assert_eq!(rd64(&info, 32), 0);
+        assert_eq!(rd64(&info, 40), 0);
+        assert_eq!(rd64(&info, 96), 8 << 20);
+        assert_eq!(rd64(&info, 104), 0);
+        assert_eq!(rd64(&info, 112), 0);
+    }
 }
+
+#[cfg(test)]
+mod channel_tests;

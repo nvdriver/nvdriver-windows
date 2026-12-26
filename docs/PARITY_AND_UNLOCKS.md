@@ -11,6 +11,61 @@ For the series-level matrix and roadmap, see [README.md](../README.md). For the 
 
 ---
 
+## Measured status, 2026-12-23 (this section overrides everything below it)
+
+The sections further down record earlier bring-up waves on earlier builds. They were not re-measured, and several of their statements do not hold on the current build. What was measured, on both drivers, on the same RTX 5090 (`GB202`) in the same VM, with one unchanged sweep ([`tools/capsweep`](../tools/capsweep/), results in [docs/capsweep/2026-12-23](capsweep/2026-12-23/DIFF.md)):
+
+- Stock NVIDIA `32.0.16.2147`: 135 checks pass, 2 fail (both "not supported" answers), 11 cannot be tested on a virtual display.
+- `nvdriver_wddm.sys` `20.0.16.2534`: 85 pass, 36 fail, 11 cannot be tested.
+- `nvdriver_wddm.sys` `20.0.16.2537` ([diff](capsweep/2026-12-23/DIFF_2537.md)), repeated unchanged on `20.0.16.2540`: 92 pass, 29 fail, 11 cannot be tested. The seven records that changed are the CUDA context and kernel, the OpenCL kernel and the NVDEC capability query. From `20.0.16.2535` a forced or compute hang ends in a driver reset, not a bugcheck; from `20.0.16.2539` an adapter out of channels refuses a new context instead of hanging it.
+
+Equal on both: all Direct3D 12 capability tiers and compute, Direct3D 11, DirectML, Vulkan 1.4 enumeration and extension sets, the OpenGL 4.6 context, the CUDA device query, NVML power limits. Not working on nvdriver, each with its issue: CUDA contexts, NVENC and OpenCL on `2534` ([#150](https://github.com/nvdriver/nvdriver-windows/issues/150), which also bugchecks through [#151](https://github.com/nvdriver/nvdriver-windows/issues/151); on `2537` CUDA contexts and OpenCL run and NVENC and NVDEC session creation fail with an error, [#164](https://github.com/nvdriver/nvdriver-windows/issues/164)); Vulkan device creation ([#130](https://github.com/nvdriver/nvdriver-windows/issues/130)); OpenGL framebuffer objects ([#159](https://github.com/nvdriver/nvdriver-windows/issues/159)); Direct3D video decode ([#160](https://github.com/nvdriver/nvdriver-windows/issues/160), [#161](https://github.com/nvdriver/nvdriver-windows/issues/161)); NVAPI ([#158](https://github.com/nvdriver/nvdriver-windows/issues/158)); NGX / DLSS ([#129](https://github.com/nvdriver/nvdriver-windows/issues/129)); hardware scheduling ([#153](https://github.com/nvdriver/nvdriver-windows/issues/153)); idle power management ([#154](https://github.com/nvdriver/nvdriver-windows/issues/154)); telemetry fields ([#155](https://github.com/nvdriver/nvdriver-windows/issues/155), [#156](https://github.com/nvdriver/nvdriver-windows/issues/156), [#157](https://github.com/nvdriver/nvdriver-windows/issues/157), [#132](https://github.com/nvdriver/nvdriver-windows/issues/132)); driver model 2.6 against 3.2 ([#152](https://github.com/nvdriver/nvdriver-windows/issues/152)).
+
+The retracted Wave 17–27 parity tables have been removed; historical Wave 1–16 bring-up notes remain below (and in `reports/`) for reference only, and where they mention "WDDM 2.4" / "WDDM 3.3" (measured 2.6) or "unlimited NVENC sessions" / NVDEC / full encoder telemetry, the 2026-12-23 capsweep above governs.
+
+## Unlock status, 2026-12-23
+
+An unlock counts only when three things are written down: where stock enforces the restriction, a measurement of stock refusing, and a measurement of nvdriver doing it. By that standard **no unlock is delivered yet**.
+
+| Targeted restriction | Lock located in stock | Stock measured refusing | nvdriver measured doing it |
+|---|---|---|---|
+| Consumer NVENC session cap | no | no: stock ran 12 of 12 concurrent sessions, the ceiling of the test | no: NVENC does not encode on `2534` ([#150](https://github.com/nvdriver/nvdriver-windows/issues/150)) or on `2537` ([#164](https://github.com/nvdriver/nvdriver-windows/issues/164)) |
+| Virtualisation lockouts (Error 43, hypervisor penalties) | no | no: stock runs in the same passthrough VM, CUDA kernel included | runs in the VM; not a difference from stock by this measurement |
+| PCIe / BAR1 peer-to-peer gating | no | not measured | not measured |
+| Resizable BAR1 gating | no | not measured (the guest sees the full 32 GiB BAR1 on both drivers) | not measured |
+| TCC / Datacenter mode | no | not measured | not measured |
+| Encoder telemetry throttling | no | no: stock answers the encoder-session query | no: the query returns Not Supported ([#156](https://github.com/nvdriver/nvdriver-windows/issues/156)) |
+| Power limit above the default range | partly, see below | not measured (no out-of-range value has been sent) | not implemented |
+| Clock offsets, voltage | control families identified, see below | not measured | not implemented |
+
+## Where stock enforces its limits
+
+First entries of the control map that the overclocking goal needs (README mission: all control to the user, with a safety shutdown). Read from stock 621.47 and observed on a stock boot; the only value written was the default power limit. Grounding: **measured**, **read** (in the stock binary), **inferred**.
+
+**Power limit (RTX 5090: default 575 W, minimum 400 W, maximum 600 W, all measured from `nvidia-smi -q`).**
+- Transport (measured): user mode reaches the kernel through `D3DKMTEscape` with an RM-control escape; the set is RM control `0x2080E61E` on the subdevice, 12-byte parameter block with the limit in milliwatts.
+- Privilege gate on stock (measured): an unelevated caller is refused with `NV_STATUS 0x1B` before any value check.
+- User-mode pre-check (read): `nvidia-smi` compares the request with the minimum and maximum it obtained from NVML and prints an error without issuing the control. This check is advisory.
+- Kernel check (read): the stock kernel handler for the control (`1404f5e30`) compares the request against a minimum and a maximum obtained from its power-management object and returns `0x1F` for an out-of-range value. Whether this handler or the firmware answers first on stock is not known.
+- Firmware, lower bound (measured on nvdriver, 2026-12-25, build `2562`): one request of 350 W sent straight to the GSP firmware was refused with `0x1F`; the limit read back as 575 W before and after, and the policy table (`0x2080A618`: minimum 400 W, current 575 W, maximum 600 W) was unchanged. The firmware checks the lower bound itself.
+- Firmware, upper bound: **not known**. Inferred only: the firmware runs the same kind of range check and would refuse above 600 W. Nothing above the default has been sent.
+- nvdriver before issue [#204](https://github.com/nvdriver/nvdriver-windows/issues/204) (measured): an unelevated `nvidia-smi -pl 575` succeeded, and the request reached the firmware with no host-side check. With the fix for #204, set controls of the clock, perf, thermal/fan, voltage and power families (`0x2080_D0xx`, `E0xx`, `C5xx`, `F2xx`, `E6xx`) arriving through `D3DKMTEscape` are refused with `0x1B` for a caller without administrator rights, and the power limit is checked on the host against the range the firmware reports (`0x1F` outside it). For the clock, voltage, fan and thermal sets this is deliberately stricter than stock appears to be: stock's control table marks only the two power sets with the flag that the earlier trace associated with the `0x1B` refusal (inferred, not measured).
+- Consequence for nvdriver: the host-side checks are ours to write. A value above the reported maximum stays refused until the design's two acknowledgements exist ([OVERCLOCK_DESIGN.md](OVERCLOCK_DESIGN.md) section 4.3) and the firmware's answer above 600 W has been measured at the owner approval point.
+
+**Clocks, voltage, fan, temperature target (read in stock 621.47; nothing sent).**
+- Transport (read): the NVAPI ids `0x0700_00xx` / `0x0700_01xx` used by the tuning functions are **not** kernel escapes. `nvapi64_impl.dll` resolves them in user mode into ordinary RM controls, which reach the kernel on the same RM-control escape path as `nvidia-smi`. The set controls are in the families `0x2080_D0xx` (clock), `E0xx` (perf), `C5xx` (thermal and fan), `F2xx` (voltage) and `E6xx` (power); none of those traced is in `0x2080_20xx`, the family this document named before.
+- Core and memory clock offsets and per-P-state voltage (`SetPstates20`): RM `0x2080E06B` (0x1A0 bytes, holds user-mode pointers), which stock's kernel rebuilds into the flat control `0x2080E06C` (0xA518 bytes). Kernel checks read: entry counts (16 P-states, 32 clock, 32 voltage, 32 rail entries) and the P-state selector, `0x1F` otherwise. Where the offset and voltage values are range-checked below that: **not known**. nvdriver has no host-side handler for the pointer form yet and must not forward it ([#205](https://github.com/nvdriver/nvdriver-windows/issues/205)).
+- Frequency-voltage curve points: RM `0x2080D02D` (0x1014 bytes). No limit on the value in user mode (read, from notes not re-read in the disassembly); kernel and firmware: not known.
+- Core voltage: RM `0x2080F208` (0x188 bytes). User mode checks only the control type (read); kernel and firmware: not known.
+- Fan speed: RM `0x2080C531` (0x3D4 bytes). No 0 to 100 limit in user mode (read, from notes); kernel and firmware: not known.
+- Temperature target: RM `0x2080C52D` (0x5A0 bytes). No limit on the value in user mode (read, from notes); kernel and firmware: not known.
+- Power target of the tuning tools: RM `0x2080E61B` (0x3634 bytes). User mode clamps to the reported minimum and maximum (read, from notes); kernel and firmware: not known.
+- Tuning tools still cannot get this far on nvdriver: NVAPI enumerates the GPU since #194, but the P-state and clock queries they start with fail ([#201](https://github.com/nvdriver/nvdriver-windows/issues/201)).
+
+**Safety shutdown (design rule, not yet implemented).** Any raised limit is opt-in and non-persistent by default; a watchdog monitors temperature and backs off automatically (the test guard today: back off at 83 °C, stop the load at 87 °C); the firmware's thermal shutdown is never disabled.
+
+---
+
 ## GPU Architecture Support Matrix
 
 Target coverage across all **43 discrete GPU chip tuples** (Maxwell 1 through Blackwell 2) plus **Rubin (`GR100`)**:
@@ -31,7 +86,7 @@ Target coverage across all **43 discrete GPU chip tuples** (Maxwell 1 through Bl
 
 ---
 
-## Subsystem Status (Waves 1–16)
+## Subsystem Status (Waves 1–16; historical, not re-measured)
 
 | Subsystem | Status | Evidence | Notes |
 |---|---|---|---|
@@ -46,22 +101,7 @@ Target coverage across all **43 discrete GPU chip tuples** (Maxwell 1 through Bl
 
 ---
 
-## Verified Windows Workloads & Subsystem Parity
-
-*(Waves 17–20 live silicon verification `[H]` verified `nvdriver_wddm.sys` `v0.5.7.155` (`oem188.inf`) on VFIO RTX 5090 across CUDA 13.5 compute, `llama.cpp` + `Qwen4-35B-A3B` (`62.06 tok/s`, FlashAttention + 87 CUDA Graphs), Windows ML / DirectML / Inbox `Windows.AI.MachineLearning.dll` / ORT-CUDA (4/4 PASS x2 back-to-back, `1.43e-06`–`1.67e-06` accuracy), and `strata` + `Qwen4-35B-A3B` + Direct NVMe Engrams + MTP + OpenAI HTTP API (`75.2 tok/s`). See `reports/wave17-20-cuda-winml-strata-qwen4.md`.)*
-
-| Subsystem / Workload | Verification Scope | Result vs. Stock NVIDIA Windows Driver |
-|---|---|---|
-| **WDDM 2.4 Miniport & GSP-RM Bring-Up (`nvdriver_wddm.sys`)** | `DriverEntry`, `DxgkInitialize (0x9006)`, BAR0/1/2, FSP CoT, WPR2, R620 `GMCAPI_CMD_GSP_INIT` -> `GspReady`, `ADAPTERPERFDATA` live temp, clean `GMCAPI_CMD_GSP_UNLOAD`, `pci.sys` V2 SBR fallback | **Live Verified `[H]`** on RTX 5090 (`v0.5.1.5`, `oem21.inf`, `Status: OK`, `0` BSODs) |
-| **Wire Surface (`\\.\NvAdminDevice` & `D3DKMTEscape`)** | `0x08DE0004`, `0x08DE0008`, live `GSP_RM_CONTROL` (`NVOS54` + inline `0x0500_002b`) + `0x47` continuations, CUDA/Vulkan KMD escapes, `UMDRIVERPRIVATE (0xCDF8)` | **Live Verified `[H]`** on RTX 5090 |
-| **NVML / `nvidia-smi` & Telemetry** | `nvidia-smi` & `nvidia-smi -q`: live GPU temp (`28–29 C`), `T.Limit`, power (`41–43W / 575W`), `P0`, VRAM (`0MiB / 32607MiB`), UUID, Part Number, GSP `620.67.01` | **Live Verified `[H]`** (`rc = 0`, **zero `ERR!` cells**; minor `Bus-Id` `00:00.0` polish pending) |
-| **CUDA & AI Compute (`nvcuda64.dll`, CUDA 13.5)** | `live-wire-probe`, `llama.cpp` + `Qwen4-35B-A3B` (`62.06 tok/s`, FlashAttention, 87 CUDA Graphs), `strata` + `Qwen4-35B-A3B` (`75.2 tok/s`, `--ple-io direct`, MTP), ORT CUDA EP (`546/546` nodes, `2.92 ms`, `max_abs_err=1.67e-06`) | **Live Verified E2E `[H]`** (`v0.5.7.155`, `oem188.inf`) |
-| **Windows Desktop (WDDM VidPn / DWM)** | WDDM 2.4 display DDIs, DCB connector enumeration, EDID, multi-monitor modesetting, HDR, VRR/G-Sync | *WDDM 2.4 display DDIs live started `[H]`; offline 4K VRR/MPO3 `[V]`; live monitor scanout is Wave 17* |
-| **D3D12 / DirectML / Windows ML & Vulkan** | DXGI RTX 5090 (`30720 MiB`), ORT DirectML EP (`31.59 ms`, `max_abs_err=1.43e-06`, `cos_sim=1.00000000`), Inbox `Windows.AI.MachineLearning.dll` (`47.35 ms`, `max_abs_err=1.43e-06`), GB202 `SM_120` ISA (`0x9004`), 4 MiB Node 3 local memory, `nvoglv64.dll` ICD init | **D3D12 / DirectML / Inbox WinML Live Verified E2E `[H]`** (`v0.5.7.155`, 4/4 PASS x2) |
-
----
-
-## Target Artificial Restrictions to Leave Unlocked
+## Target Artificial Restrictions to Leave Unlocked (policy; see "Unlock status" above for what is measured)
 
 Following [`nvdriver/nvdriver`](https://github.com/nvdriver/nvdriver), `nvdriver-windows` does **not** reproduce NVIDIA's software-only product-tier, brand, or virtualization lockouts where the underlying silicon supports the feature:
 

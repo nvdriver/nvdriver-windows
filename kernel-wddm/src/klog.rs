@@ -64,8 +64,12 @@ fn push_hex_u64_locked(buf: &mut KlogBuf, val: u64, digits: usize) {
 /// Appends one tagged event line: `<tag> a=0x... b=0x... c=0x... d=0x...\n`.
 #[inline(never)]
 pub fn record(tag: &[u8], a: u64, b: u64, c: u64, d: u64) {
+    let ms =
+        (unsafe { crate::nt::KeQueryPerformanceCounter(core::ptr::null_mut()) } as u64) / 10_000;
     let _g = unsafe { KLOG_LOCK.lock_raise_to_dpc() };
     let buf = unsafe { &mut *core::ptr::addr_of_mut!(KLOG) };
+    push_hex_u64_locked(buf, ms, 8);
+    push_bytes_locked(buf, b" ");
     push_bytes_locked(buf, tag);
     push_bytes_locked(buf, b" a=");
     push_hex_u64_locked(buf, a, 8);
@@ -129,9 +133,27 @@ pub fn read_into(out: &mut [u8]) -> usize {
     n
 }
 
-/// Flushes the current kernel log to `\SystemRoot\Temp\nvwin_klog.txt` (must be called at PASSIVE_LEVEL).
+/// Converts a NUL-terminated ASCII byte string into a UTF-16LE array at compile time.
+pub const fn ascii_utf16<const N: usize>(s: &[u8; N]) -> [u16; N] {
+    let mut out = [0u16; N];
+    let mut i = 0;
+    while i < N {
+        out[i] = s[i] as u16;
+        i += 1;
+    }
+    out
+}
+
+/// Writes `len` bytes at `data` to the NUL-terminated UTF-16 NT path `path`, overwriting any
+/// existing file. Returns the NTSTATUS of the create (or write) step; must be called at
+/// PASSIVE_LEVEL and is a no-op (returning `-1`) at or above DISPATCH_LEVEL.
+///
+/// # Safety
+///
+/// `data` must be valid for reads of `len` bytes for the whole call, and `path` must hold a
+/// NUL-terminated NT path.
 #[inline(never)]
-pub unsafe fn flush_to_file() {
+pub unsafe fn write_blob_to_file(path: &[u16], data: *const u8, len: usize) -> i32 {
     use crate::nt::{
         Handle, IoStatusBlock, ObjectAttributes, RtlInitUnicodeString, UnicodeString, ZwClose,
         ZwCreateFile, ZwWriteFile, FILE_ATTRIBUTE_NORMAL, FILE_NON_DIRECTORY_FILE,
@@ -139,48 +161,12 @@ pub unsafe fn flush_to_file() {
         OBJ_CASE_INSENSITIVE, OBJ_KERNEL_HANDLE,
     };
 
-    if crate::sync::SpinLock::at_or_above_dpc() {
-        return;
+    if crate::sync::SpinLock::at_or_above_dpc() || data.is_null() || path.last() != Some(&0) {
+        return -1;
     }
 
-    // UTF-16LE "\SystemRoot\Temp\nvwin_klog.txt"
-    const PATH_UTF16: [u16; 32] = [
-        b'\\' as u16,
-        b'S' as u16,
-        b'y' as u16,
-        b's' as u16,
-        b't' as u16,
-        b'e' as u16,
-        b'm' as u16,
-        b'R' as u16,
-        b'o' as u16,
-        b'o' as u16,
-        b't' as u16,
-        b'\\' as u16,
-        b'T' as u16,
-        b'e' as u16,
-        b'm' as u16,
-        b'p' as u16,
-        b'\\' as u16,
-        b'n' as u16,
-        b'v' as u16,
-        b'w' as u16,
-        b'i' as u16,
-        b'n' as u16,
-        b'_' as u16,
-        b'k' as u16,
-        b'l' as u16,
-        b'o' as u16,
-        b'g' as u16,
-        b'.' as u16,
-        b't' as u16,
-        b'x' as u16,
-        b't' as u16,
-        0,
-    ];
-
     let mut ustr = UnicodeString::empty();
-    unsafe { RtlInitUnicodeString(&mut ustr, PATH_UTF16.as_ptr()) };
+    unsafe { RtlInitUnicodeString(&mut ustr, path.as_ptr()) };
     let mut oa = ObjectAttributes {
         length: core::mem::size_of::<ObjectAttributes>() as u32,
         root_directory: core::ptr::null_mut(),
@@ -202,6 +188,93 @@ pub unsafe fn flush_to_file() {
             FILE_SHARE_READ,
             FILE_OVERWRITE_IF,
             FILE_SYNCHRONOUS_IO_NONALERT | FILE_NON_DIRECTORY_FILE,
+            core::ptr::null_mut(),
+            0,
+        )
+    };
+    if st < 0 || handle.is_null() {
+        return st;
+    }
+    let mut wst = 0;
+    if len > 0 {
+        let offset: i64 = 0;
+        wst = unsafe {
+            ZwWriteFile(
+                handle,
+                core::ptr::null_mut(),
+                core::ptr::null_mut(),
+                core::ptr::null_mut(),
+                &mut iosb,
+                data as *mut core::ffi::c_void,
+                u32::try_from(len).unwrap_or(u32::MAX),
+                &offset,
+                core::ptr::null(),
+            )
+        };
+    }
+    unsafe { ZwClose(handle) };
+    wst
+}
+
+/// Flushes the current kernel log to `\SystemRoot\Temp\nvwin_klog.txt` (must be called at PASSIVE_LEVEL).
+#[inline(never)]
+pub unsafe fn flush_to_file() {
+    const PATH_UTF16: [u16; 32] = ascii_utf16(b"\\SystemRoot\\Temp\\nvwin_klog.txt\0");
+    unsafe { flush_to(&PATH_UTF16, false) };
+}
+
+/// Flushes the current kernel log to `\SystemRoot\Temp\nvwin_klog_tdr.txt`
+/// (PASSIVE_LEVEL). The start of the next boot rewrites `nvwin_klog.txt`;
+/// this file keeps what the log held when a timeout was being handled.
+#[inline(never)]
+pub unsafe fn flush_to_tdr_file() {
+    const PATH_UTF16: [u16; 36] = ascii_utf16(b"\\SystemRoot\\Temp\\nvwin_klog_tdr.txt\0");
+    unsafe { flush_to(&PATH_UTF16, true) };
+}
+
+#[inline(never)]
+unsafe fn flush_to(path: &[u16], durable: bool) {
+    use crate::nt::{
+        Handle, IoStatusBlock, ObjectAttributes, RtlInitUnicodeString, UnicodeString, ZwClose,
+        ZwCreateFile, ZwFlushBuffersFile, ZwWriteFile, FILE_ATTRIBUTE_NORMAL,
+        FILE_NON_DIRECTORY_FILE, FILE_OVERWRITE_IF, FILE_SHARE_READ, FILE_SYNCHRONOUS_IO_NONALERT,
+        FILE_WRITE_THROUGH, GENERIC_WRITE, OBJ_CASE_INSENSITIVE, OBJ_KERNEL_HANDLE,
+    };
+
+    // ZwCreateFile and ZwWriteFile are PASSIVE_LEVEL routines; at
+    // APC_LEVEL the completion of the synchronous write cannot be
+    // delivered.
+    if crate::sync::SpinLock::current_irql() != crate::nt::PASSIVE_LEVEL || path.last() != Some(&0)
+    {
+        return;
+    }
+
+    let mut ustr = UnicodeString::empty();
+    unsafe { RtlInitUnicodeString(&mut ustr, path.as_ptr()) };
+    let mut oa = ObjectAttributes {
+        length: core::mem::size_of::<ObjectAttributes>() as u32,
+        root_directory: core::ptr::null_mut(),
+        object_name: &mut ustr,
+        attributes: OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE,
+        security_descriptor: core::ptr::null_mut(),
+        security_quality_of_service: core::ptr::null_mut(),
+    };
+    // A bugcheck right after the call loses a cached write: the file keeps
+    // its length and reads back as zeros.
+    let through = if durable { FILE_WRITE_THROUGH } else { 0 };
+    let mut handle: Handle = core::ptr::null_mut();
+    let mut iosb = IoStatusBlock::default();
+    let st = unsafe {
+        ZwCreateFile(
+            &mut handle,
+            GENERIC_WRITE,
+            &mut oa,
+            &mut iosb,
+            core::ptr::null(),
+            FILE_ATTRIBUTE_NORMAL,
+            FILE_SHARE_READ,
+            FILE_OVERWRITE_IF,
+            FILE_SYNCHRONOUS_IO_NONALERT | FILE_NON_DIRECTORY_FILE | through,
             core::ptr::null_mut(),
             0,
         )
@@ -230,6 +303,9 @@ pub unsafe fn flush_to_file() {
                 core::ptr::null(),
             )
         };
+    }
+    if durable {
+        let _ = unsafe { ZwFlushBuffersFile(handle, &mut iosb) };
     }
     unsafe { ZwClose(handle) };
 }

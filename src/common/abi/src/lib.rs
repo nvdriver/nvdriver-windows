@@ -35,15 +35,22 @@ pub struct NvStatus(pub u32);
 
 impl NvStatus {
     pub const OK: Self = Self(0);
+    pub const BUFFER_TOO_SMALL: Self = Self(0x02);
+    // 621.47 1401ba10e: a wait on a GPU that is gone ends with this.
+    pub const GPU_IS_LOST: Self = Self(0x0f);
     pub const INSUFFICIENT_RESOURCES: Self = Self(0x1a);
-    pub const INVALID_CLIENT: Self = Self(0x1d);
     pub const INVALID_ARGUMENT: Self = Self(0x1f);
     pub const INVALID_CLASS: Self = Self(0x22);
+    // 621.01 1401c4efc and 1401c4d6e translate a client lookup failure.
+    pub const INVALID_CLIENT: Self = Self(0x23);
     pub const INVALID_DATA: Self = Self(0x25);
     pub const INVALID_LOCK_STATE: Self = Self(0x2f);
     pub const INVALID_OBJECT_HANDLE: Self = Self(0x33);
-    pub const OBJECT_NOT_FOUND: Self = Self(0x39);
+    // 14027bc87 returns this for a missing object, independently of class.
+    pub const OBJECT_NOT_FOUND: Self = Self(0x57);
     pub const NOT_SUPPORTED: Self = Self(0x56);
+    // 621.47 1401ba3cc / 1401ba91d: GSP-RM is marked fatal.
+    pub const RESET_REQUIRED: Self = Self(0x62);
     pub const STATE_IN_USE: Self = Self(0x63);
     pub const TIMEOUT: Self = Self(0x65);
 }
@@ -61,6 +68,11 @@ impl NtStatus {
     pub const INVALID_PARAMETER: Self = Self(0xC000_000D_u32 as i32);
     pub const NO_SUCH_DEVICE: Self = Self(0xC000_000E_u32 as i32);
     pub const INVALID_DEVICE_REQUEST: Self = Self(0xC000_0010_u32 as i32);
+    pub const ACCESS_DENIED: Self = Self(0xC000_0022_u32 as i32);
+    pub const NO_MEMORY: Self = Self(0xC000_0017_u32 as i32);
+    pub const ILLEGAL_INSTRUCTION: Self = Self(0xC000_001D_u32 as i32);
+    pub const PRIVILEGED_INSTRUCTION: Self = Self(0xC000_0096_u32 as i32);
+    pub const GRAPHICS_DRIVER_MISMATCH: Self = Self(0xC01E_0009_u32 as i32);
     pub const BUFFER_TOO_SMALL: Self = Self(0xC000_0023_u32 as i32);
     pub const REVISION_MISMATCH: Self = Self(0xC000_0059_u32 as i32);
     pub const INSUFFICIENT_RESOURCES: Self = Self(0xC000_009A_u32 as i32);
@@ -73,6 +85,21 @@ impl NtStatus {
 
     pub const fn raw(self) -> i32 {
         self.0
+    }
+
+    /// Restrict the outer DxgkDdiEscape return code after RM dispatch.
+    /// 621.01 0x1418900c3..0x14189017e preserves nonnegative results
+    /// and five specific failures. This does not alter the payload status.
+    pub const fn for_escape(self) -> Self {
+        match self {
+            Self::INVALID_PARAMETER
+            | Self::NO_MEMORY
+            | Self::ILLEGAL_INSTRUCTION
+            | Self::PRIVILEGED_INSTRUCTION
+            | Self::GRAPHICS_DRIVER_MISMATCH => self,
+            other if other.is_success() => other,
+            _ => Self::ILLEGAL_INSTRUCTION,
+        }
     }
 
     pub const fn from_nv_status(status: NvStatus) -> Self {
@@ -91,6 +118,37 @@ impl NtStatus {
 
 /// Windows target driver version string (aligned with 621.47 R620 primary baseline).
 pub const DRIVER_VERSION: &[u8] = b"621.47";
+
+/// `FILEVERSION` of the kernel driver: `20.0.16.2147` for `621.47`.
+///
+/// dxgkrnl returns it for `KMTQAITYPE_KMD_DRIVER_VERSION`, and NVML shows its last five digits as
+/// the driver version.
+///
+/// The stock file starts with 32, but this one must stay below 21. From 21 on, in this version or
+/// in the INF `DriverVer`, dxgkrnl refuses to start the adapter (code 31, `0xC0000182`) unless all
+/// four numbers of both are equal, and the INF carries the build number of this project.
+pub const KMD_FILE_VERSION: [u16; 4] = kmd_file_version(DRIVER_VERSION);
+
+const fn kmd_file_version(version: &[u8]) -> [u16; 4] {
+    assert!(version.len() == 6 && version[3] == b'.');
+    let mut digits = [0; 6];
+    let mut i = 0;
+    while i < 6 {
+        if i != 3 {
+            assert!(version[i].is_ascii_digit());
+            digits[i] = (version[i] - b'0') as u16;
+        }
+        i += 1;
+    }
+    let [_, tens, ones, _, tenths, hundredths] = digits;
+    // 621.47 -> 6|2147: the first digit follows the 1 of the third field.
+    [
+        20,
+        0,
+        10 + digits[0],
+        tens * 1000 + ones * 100 + tenths * 10 + hundredths,
+    ]
+}
 
 /// PCI location and device identity (layout-compatible with `nv-rs-abi::PciInfo`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -264,6 +322,14 @@ mod tests {
     use core::mem::{align_of, offset_of, size_of};
 
     #[test]
+    fn kmd_file_version_shows_the_driver_version_and_starts() {
+        assert_eq!(kmd_file_version(b"621.47"), [20, 0, 16, 2147]);
+        assert_eq!(kmd_file_version(b"560.94"), [20, 0, 15, 6094]);
+        // dxgkrnl compares it with the INF version from 21 on.
+        const { assert!(KMD_FILE_VERSION[0] < 21) };
+    }
+
+    #[test]
     fn rm_wire_layouts_match_nvdriver() {
         assert_eq!(size_of::<PciInfo>(), 12);
         assert_eq!(align_of::<PciInfo>(), 4);
@@ -302,6 +368,33 @@ mod tests {
         assert_eq!(offset_of!(RmFree, h_parent), 4);
         assert_eq!(offset_of!(RmFree, h_object), 8);
         assert_eq!(offset_of!(RmFree, status), 12);
+    }
+
+    #[test]
+    fn escape_boundary_preserves_only_supported_statuses() {
+        for status in [
+            NtStatus::SUCCESS,
+            NtStatus::PENDING,
+            NtStatus::INVALID_PARAMETER,
+            NtStatus::NO_MEMORY,
+            NtStatus::ILLEGAL_INSTRUCTION,
+            NtStatus::PRIVILEGED_INSTRUCTION,
+            NtStatus::GRAPHICS_DRIVER_MISMATCH,
+        ] {
+            assert_eq!(status.for_escape(), status);
+        }
+        for status in [
+            NtStatus::NOT_SUPPORTED,
+            NtStatus::UNSUCCESSFUL,
+            NtStatus::BUFFER_TOO_SMALL,
+            NtStatus(i32::MIN),
+        ] {
+            assert_eq!(status.for_escape().raw() as u32, 0xc000_001d);
+        }
+        assert_eq!(
+            NtStatus::from_nv_status(NvStatus::NOT_SUPPORTED).raw() as u32,
+            0xc000_00bb
+        );
     }
 
     #[test]

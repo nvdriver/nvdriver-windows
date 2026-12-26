@@ -1,0 +1,94 @@
+name: Offline Validation Gate
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  validate-offline:
+    name: Windows Offline Gate (6/6)
+    runs-on: windows-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+
+      - name: Ensure LLVM tools on PATH
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $requiredTools = @("llvm-objdump", "llvm-dlltool")
+          $missing = $requiredTools | Where-Object { -not (Get-Command $_ -ErrorAction SilentlyContinue) }
+          if ($missing) {
+            $vsGlobs = @(
+              "C:\Program Files\Microsoft Visual Studio\*\*\VC\Tools\Llvm\x64\bin",
+              "C:\Program Files (x86)\Microsoft Visual Studio\*\*\VC\Tools\Llvm\x64\bin"
+            )
+            $vsDirs = foreach ($pattern in $vsGlobs) {
+              Get-ChildItem -Path $pattern -Directory -ErrorAction SilentlyContinue |
+                Sort-Object FullName -Descending |
+                Select-Object -ExpandProperty FullName
+            }
+            $candidates = @("C:\Program Files\LLVM\bin") + @($vsDirs)
+            $selected = $candidates | Where-Object {
+              $dir = $_
+              (Test-Path -LiteralPath $dir) -and (
+                @($requiredTools | Where-Object { Test-Path -LiteralPath (Join-Path $dir "$_.exe") }).Count -eq $requiredTools.Count
+              )
+            } | Select-Object -First 1
+
+            if (-not $selected) {
+              throw "Could not locate directory containing $($requiredTools -join ', ')."
+            }
+            $pathEntries = $env:PATH -split ';' | ForEach-Object { $_.TrimEnd('\') }
+            if ($pathEntries -notcontains $selected.TrimEnd('\')) {
+              Add-Content -LiteralPath $env:GITHUB_PATH -Value $selected
+              $env:PATH = "$selected;$env:PATH"
+            }
+          }
+          foreach ($tool in $requiredTools) {
+            $cmd = Get-Command $tool -ErrorAction Stop
+            Write-Host "$tool -> $($cmd.Source)"
+          }
+          llvm-objdump --version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Set up Rust toolchain
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          rustup toolchain install --no-self-update
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          rustup show active-toolchain
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          rustc --version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo --version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo fmt --version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo clippy --version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Run offline validation gate
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          powershell -NoProfile -ExecutionPolicy Bypass -File tools\validate_all.ps1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

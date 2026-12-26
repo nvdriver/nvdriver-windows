@@ -7,11 +7,7 @@
 
 ## 1. Shared Dual-Branch `KMTQAITYPE_UMDRIVERPRIVATE` (`Type = 0`) Contract (`[A]`)
 
-All four primary user-mode stacks query `DxgkDdiQueryAdapterInfo(Type = 0)` using the identical `"NVDA"`/`"NV**"` envelope:
-- `nvwgf2umx.dll` (D3D11/12): **6** verified `NVDA`/`NV**` + `0xCDF8` builders (`0x528def`, `0x528e28`, `0xa370cd`, ...)
-- `nvoglv64.dll` (Vulkan/OpenGL): **12** verified `NVDA`/`NV**` + `0xCDF8` builders (`0xa655a6`, `0xa655cc`, `0xa65e66`, ...)
-- `nvd3dumx.dll` (D3D9): **6** verified `NVDA`/`NV**` + `0xCDF8` builders (`0x1bce31`, `0x1bcea5`, `0x1bcebe`, ...)
-- `nvcuda64.dll` (CUDA): **3** verified `NVDA`/`NV**` + `0xCDF8` builders (`0x494182`, `0x4941af`, `0x4941d7`)
+The outer query type and output size select the serializer. The incoming client tag varies. On 621.01 D3D12, the writers at `0x18051ebd3` and `0x180a2c3a1` use `NVDX`. Another at `0x180a5fdf0` uses `NV**`. [O] The first request from a live game and an offscreen D3D12 workload used `NVDX`. Counting occurrences of the size in a binary cannot establish a client tag. Some are offsets within unrelated objects. See the [workload comparison](wddm-submission-audit.md#observing-a-workload-query).
 
 Dual-branch buffer sizes supported simultaneously by `nvdriver_wddm.sys`:
 - **R620 (`621.47` / `621.14`):** `0xCDF8` bytes (52,728 B), version `0x00010004` (`1.4`)
@@ -22,10 +18,10 @@ Key verified fields:
 - `+0x0000`: `NVL_ESC_SIGNATURE` (`0x4E564441`, `"NVDA"`)
 - `+0x0004`: `UMDRIVERPRIVATE_VERSION_1_4` (`0x00010004`)
 - `+0x0008`: buffer size (`0xCDF8` or `0xC115` or `0x040D`)
-- `+0x000c`: `NVL_ESC_CLIENT_SIGNATURE` (`0x4E562A2A`, `"NV**"`)
-- `+0x001c`: `adapter_id / chip_id` (`0x1b2` for `GB202`, `0x140` for `GV100`)
-- `+0x3df8`: `gpu_count` (`1`) — present in both R580 (`0xC115`) and R620 (`0xCDF8`)
-- `+0x3e04`: `gpu_ids[0]` (`0x0100`) — present in both R580 (`0xC115`) and R620 (`0xCDF8`)
+- At `+0x000c` the request can use `0x4e564458` or `0x4e562a2a`. The full reply writes `0x4e564b4d` (`NVKM`).
+- At `+0x001c` the 621.01 writer selects adapter `+0xefc` or `+0x461c` at `0x141956240`. The port uses the zero-based adapter index.
+- `+0x3df8` is conditional. On 621.01 the writer at `0x1419566fb` publishes a separate physical count at `+0x3dfc`. The GB202 single-device D3D12 client received zero and one respectively.
+- `+0x3e04` is an independent 32-byte array. Its first DWORD was zero in that same query. The PCI-based board IDs were at `+0x3e24` and `+0x3e44`. See the [submission audit](wddm-submission-audit.md) for the 621.01 conditions. Do not infer fixed values for other releases from the offsets.
 
 ---
 

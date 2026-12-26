@@ -1,0 +1,9 @@
+.symopt+ 0x80000000
+.lines -d
+bu win32u!NtGdiDdDDIQueryAdapterInfo ".if ((dwo(@rcx+4)==0) & (dwo(@rcx+0x10)==0xcdf8) & (poi(@rcx+8)!=0)) { r @$t0=poi(@rcx+8);r @$t1=@$tid;r @$t2=@rsp;r @$t3=poi(@rsp) } .else {gc}"
+g
+bc *
+.printf "KMT begin %x %x %x %x %x %x\n", dwo(@$t0),dwo(@$t0+4),dwo(@$t0+8),dwo(@$t0+0xc),dwo(@$t0+0x10),dwo(@$t0+0x14)
+gu
+.if ((@$tid==@$t1) & (@rsp==(@$t2+8)) & (@rip==@$t3)) { .if (@eax==0) { .printf "KMT reply %x %x %x %x %x %x %x %x %x %x %x %x %x %x %x\n", dwo(@$t0+0x0),dwo(@$t0+0x4),dwo(@$t0+0x8),dwo(@$t0+0xc),dwo(@$t0+0x10),dwo(@$t0+0x20),dwo(@$t0+0x24),dwo(@$t0+0x30),dwo(@$t0+0x3c),dwo(@$t0+0x40),dwo(@$t0+0x44),dwo(@$t0+0x77ff),dwo(@$t0+0x14),dwo(@$t0+0x1763),dwo(@$t0+0xcca4) } .else { .printf "KMT status %x\n", @eax } } .else { .echo KMT ambiguous }
+qd

@@ -3,6 +3,19 @@
 //!
 //! Ported from `nvdriver/src/nvidia/src/mmu.rs`.
 
+pub mod activation;
+pub mod bar1;
+pub mod deadline;
+pub mod directory;
+pub mod flush;
+pub mod host_aperture;
+pub mod process;
+pub mod progress;
+pub mod root;
+pub mod update;
+pub mod wddm;
+pub mod window;
+
 use crate::gpu::chip_arch::ArchFamily;
 use crate::gpu::MmioAccess;
 
@@ -428,6 +441,17 @@ pub struct VaSpace {
     pub tlb_generation: u32,
 }
 
+/// WDK GetRootPageTableSize, 621.01 1419A03BF-3DB. The byte conversion
+/// is 32-bit, but the subsequent page round-up can produce 4 GiB on x64.
+/// The rounded count is part of the result, even for a partial first page.
+#[must_use]
+pub fn root_table_bytes(number_of_pte: &mut u32) -> usize {
+    let raw_bytes = number_of_pte.wrapping_mul(8);
+    let bytes = u64::from(raw_bytes).next_multiple_of(4096);
+    *number_of_pte = (bytes / 8) as u32;
+    bytes as usize
+}
+
 impl VaSpace {
     pub const fn empty() -> Self {
         Self {
@@ -442,6 +466,7 @@ impl VaSpace {
         }
     }
 
+    /// Internal architecture-specific PDB storage, independent of the WDK entry-count query.
     pub const fn root_page_table_size(&self) -> u32 {
         match self.arch.capability().format {
             1 => 0x1000,
@@ -508,6 +533,23 @@ impl VaSpace {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wddm_root_bytes_round_after_the_narrow_conversion() {
+        for (input, bytes, entries) in [
+            (0, 0, 0),
+            (1, 4096, 512),
+            (512, 4096, 512),
+            (513, 8192, 1024),
+            (0x1fff_fe01, 0x1_0000_0000, 0x2000_0000),
+            (0x2000_0000, 0, 0),
+            (u32::MAX, 0x1_0000_0000, 0x2000_0000),
+        ] {
+            let mut count = input;
+            assert_eq!(root_table_bytes(&mut count), bytes);
+            assert_eq!(count, entries);
+        }
+    }
 
     #[test]
     fn gmmu_v1_v2_v3_pte_roundtrip_and_v3_vaspace_map() {

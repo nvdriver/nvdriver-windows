@@ -1,5 +1,18 @@
 # REA Analysis: `621.47` Windows RM (`0x0500_xxxx`) & KMD (`0x01000001`) Escape Surface
 
+> **Version scope** — The historical 621.47 labels below are unverified for the 621.01 target. For the 621.01 KMD, see [parity observations 642–643](../../parity.md). The ordinary 050000xx carrier uses the following payloads. Sizes and offsets are hexadecimal bytes, excluding the 30-byte header.
+>
+> | Suffix | Operation | Size | Status offset |
+> |---|---|---|---|
+> | 0A, 22 | Allocate memory | 30 | 28 |
+> | 0B | Allocate object without parameters | 14 | 10 |
+> | 18 | Idle channels | 38 | 30 |
+> | 1B, 1C | Map and unmap CPU memory | 30, 20 | 28, 18 |
+> | 1D, 1E | Allocate and bind context DMA | 38, 10 | 30, 0C |
+> | 20, 21 | Map and unmap GPU memory | 40, 30 | 38, 28 |
+>
+> Sizes describe the packet layouts. Individual branches differ in how they check length. Live stock comparisons cover selected admission failures. Successful mapping and hardware effects remain open.
+
 Evidence tag: `[A]` Static REA inspection of `621.47` `nvcuda64.dll` and `nvlddmkm.sys` (located externally at `C:\Users\Eric\nvdriver-ref\621.47\Display.Driver\`). No proprietary source or disassembly copied into git.
 
 ---

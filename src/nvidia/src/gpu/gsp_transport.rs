@@ -4,19 +4,18 @@
 //!
 //! Pure `#![no_std]`, `#![forbid(unsafe_code)]`, zero heap allocation.
 
-use crate::gpu::chip_arch::{ArchFamily, BootId};
-use crate::gpu::fsp::{self, Fmc, COT_PACKET_BYTES, FMC_ARGS_BYTES, FRTS_BYTES};
-use crate::gpu::gsp_boot::{
-    calculate_wpr_heap_size, init_wpr_meta_gh100, Gh100WprInputs, GspFwWprMeta, GspRadix3Layout,
-    GB20X_PMU_RESERVED,
+use super::gsp_queue::{
+    receive_plaintext, CommandQueue, MessageCursor, NoWait, Registers, NO_MESSAGE,
 };
+use crate::gpu::chip_arch::{ArchFamily, BootId};
+use crate::gpu::fsp::{self, Fmc, COT_PACKET_BYTES, FMC_ARGS_R620_BYTES};
+use crate::gpu::gsp_boot::{wpr, GspFwWprMeta, GspRadix3Layout, GB20X_PMU_RESERVED};
 use crate::gpu::gsp_image::GspElfImage;
 use crate::gpu::gsp_rpc::{
-    cmdq_head_reg, event, func, msgq_head_reg, pack_message_620, pack_unlock_registry,
-    unpack_message_620, BootPhase, ContinuationAssembler, ContinuationSplitter, Error,
-    GspStaticConfigInfo, GspSystemInfo, GspUnlockRegistryConfig, RpcHeader,
-    GSP_SET_SYSTEM_INFO_BYTES, MSG_ELEM_HDR_620_NO_ENC, MSG_PAGE_BYTES, NVDM_TYPE_RM_RPC,
-    NV_PGSP_CMDQ_TAIL_0, NV_PGSP_MSGQ_TAIL_0, NV_PGSP_QUEUE_HEAD_0, RPC_HEADER_BYTES,
+    event, func, pack_message_620, pack_unlock_registry, unpack_message_620, BootPhase,
+    ContinuationAssembler, ContinuationSplitter, Error, GspStaticConfigInfo, GspSystemInfo,
+    GspUnlockRegistryConfig, RpcHeader, GSP_SET_SYSTEM_INFO_BYTES, MSG_ELEM_HDR_620_NO_ENC,
+    MSG_PAGE_BYTES, NVDM_TYPE_RM_RPC, NV_PGSP_MSGQ_TAIL_0, NV_PGSP_QUEUE_HEAD_0, RPC_HEADER_BYTES,
 };
 use crate::gpu::MmioAccess;
 use nv_win_abi::NvStatus;
@@ -26,9 +25,8 @@ pub const PRIMARY_QUEUE_ID: u32 = 0;
 /// Page-ring producer/consumer indices matching `NV_PGSP_QUEUE_HEAD`/`TAIL`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RingIndices {
-    pub ring_pages: u32,
-    pub tx_head: u32,
-    pub rx_tail: u32,
+    pub tx: CommandQueue,
+    pub rx: MessageCursor,
     pub next_seq: u32,
     pub phase: BootPhase,
 }
@@ -36,38 +34,10 @@ pub struct RingIndices {
 impl RingIndices {
     pub const fn new(ring_pages: u32) -> Self {
         Self {
-            ring_pages,
-            tx_head: 0,
-            rx_tail: 0,
+            tx: CommandQueue::new(ring_pages),
+            rx: MessageCursor::new(ring_pages),
             next_seq: 0,
             phase: BootPhase::Reset,
-        }
-    }
-
-    pub const fn tx_free_pages(&self, cmdq_tail: u32) -> u32 {
-        if self.ring_pages <= 1 {
-            return 0;
-        }
-        let h = self.tx_head % self.ring_pages;
-        let t = cmdq_tail % self.ring_pages;
-        let used = if h >= t {
-            h - t
-        } else {
-            self.ring_pages - t + h
-        };
-        self.ring_pages - 1 - used
-    }
-
-    pub const fn rx_pending_pages(&self, msgq_head: u32) -> u32 {
-        if self.ring_pages == 0 {
-            return 0;
-        }
-        let h = msgq_head % self.ring_pages;
-        let t = self.rx_tail % self.ring_pages;
-        if h >= t {
-            h - t
-        } else {
-            self.ring_pages - t + h
         }
     }
 }
@@ -91,14 +61,15 @@ pub fn write_ring_pages(
     if ring.len() < total_ring_bytes || ring_pages == 0 {
         return Err(Error::BufferTooSmall);
     }
-    let pages = bytes.len().div_ceil(MSG_PAGE_BYTES) as u32;
-    if pages == 0 || pages >= ring_pages {
+    let pages =
+        u32::try_from(bytes.len().div_ceil(MSG_PAGE_BYTES)).map_err(|_| Error::BadLength)?;
+    if pages == 0 || pages > ring_pages {
         return Err(Error::QueueFull);
     }
     let mut rem = bytes;
-    let mut page = start_page % ring_pages;
+    let mut page = start_page;
     while !rem.is_empty() {
-        let base = (page as usize) * MSG_PAGE_BYTES;
+        let base = ((page % ring_pages) as usize) * MSG_PAGE_BYTES;
         let chunk = rem.len().min(MSG_PAGE_BYTES);
         copy_bytes(&mut ring[base..base + chunk], &rem[..chunk]);
         if chunk < MSG_PAGE_BYTES {
@@ -107,9 +78,9 @@ pub fn write_ring_pages(
             }
         }
         rem = &rem[chunk..];
-        page = (page + 1) % ring_pages;
+        page = page.wrapping_add(1);
     }
-    Ok((start_page + pages) % ring_pages)
+    Ok(page)
 }
 
 /// Reads `pages` contiguous logical pages from a wrap-around page-ring buffer into `out`.
@@ -126,9 +97,9 @@ pub fn read_ring_pages(
     if ring_pages == 0 || pages > ring_pages || out.len() < total_bytes {
         return Err(Error::BufferTooSmall);
     }
-    let mut page = start_page % ring_pages;
+    let mut page = start_page;
     for i in 0..(pages as usize) {
-        let src_base = (page as usize) * MSG_PAGE_BYTES;
+        let src_base = ((page % ring_pages) as usize) * MSG_PAGE_BYTES;
         let dst_base = i * MSG_PAGE_BYTES;
         if src_base + MSG_PAGE_BYTES > ring.len() {
             return Err(Error::BufferTooSmall);
@@ -137,7 +108,7 @@ pub fn read_ring_pages(
             &mut out[dst_base..dst_base + MSG_PAGE_BYTES],
             &ring[src_base..src_base + MSG_PAGE_BYTES],
         );
-        page = (page + 1) % ring_pages;
+        page = page.wrapping_add(1);
     }
     Ok(total_bytes)
 }
@@ -154,30 +125,17 @@ pub fn send_rpc_620(
     payload: &[u8],
     gfid: u32,
 ) -> Result<u32, NvStatus> {
-    let head_reg = cmdq_head_reg(queue_id).ok_or(NvStatus::INVALID_ARGUMENT)?;
-    let tail_reg = NV_PGSP_CMDQ_TAIL_0 + queue_id * 8;
-    let cmdq_tail = io.read32(tail_reg);
-    if cmdq_tail == u32::MAX {
-        return Err(NvStatus::INSUFFICIENT_RESOURCES);
-    }
+    let mut port = Registers::commands(Some(io), queue_id)?;
     let seq = indices.next_seq;
     let rpc = RpcHeader::request(function, payload.len() as u32, seq, gfid);
-    let (total_len, elem_count) =
-        pack_message_620(scratch, NVDM_TYPE_RM_RPC, &rpc, payload, false, None)
-            .map_err(|_| NvStatus::INVALID_ARGUMENT)?;
-    if indices.tx_free_pages(cmdq_tail) < elem_count {
-        return Err(NvStatus::INSUFFICIENT_RESOURCES);
-    }
-    let new_head = write_ring_pages(
-        cmdq_ring,
-        indices.ring_pages,
-        indices.tx_head,
-        &scratch[..total_len],
-    )
-    .map_err(|_| NvStatus::INVALID_ARGUMENT)?;
-    io.write32(head_reg, new_head);
-    indices.tx_head = new_head;
+    let (total_len, _) = pack_message_620(scratch, NVDM_TYPE_RM_RPC, &rpc, payload, false, None)
+        .map_err(|_| NvStatus::INVALID_ARGUMENT)?;
+    // 1401b3560..6d reserves sequence before calling the sender.
+    // The page cursor still advances only on successful publication.
     indices.next_seq = seq.wrapping_add(1);
+    indices
+        .tx
+        .send(&mut port, cmdq_ring, &scratch[..total_len], &mut NoWait)?;
     if let Some(next_phase) = indices.phase.advance(function) {
         indices.phase = next_phase;
     }
@@ -190,46 +148,20 @@ pub fn recv_rpc_620(
     io: &mut impl MmioAccess,
     indices: &mut RingIndices,
     queue_id: u32,
-    msgq_ring: &[u8],
+    msgq_ring: &mut [u8],
     scratch: &mut [u8],
 ) -> Result<Option<(u8, RpcHeader, usize)>, NvStatus> {
-    let head_reg = msgq_head_reg(queue_id).ok_or(NvStatus::INVALID_ARGUMENT)?;
-    let tail_reg = NV_PGSP_MSGQ_TAIL_0 + queue_id * 8;
-    let msgq_head = io.read32(head_reg);
-    if msgq_head == u32::MAX {
-        return Err(NvStatus::INSUFFICIENT_RESOURCES);
-    }
-    let pending = indices.rx_pending_pages(msgq_head);
-    if pending == 0 {
-        return Ok(None);
-    }
-    read_ring_pages(msgq_ring, indices.ring_pages, indices.rx_tail, 1, scratch)
-        .map_err(|_| NvStatus::INVALID_ARGUMENT)?;
-    let mctp_size = u32::from_le_bytes([scratch[4], scratch[5], scratch[6], scratch[7]]) as usize;
-    if mctp_size < MSG_ELEM_HDR_620_NO_ENC {
-        return Err(NvStatus::INVALID_DATA);
-    }
-    let elem_count = mctp_size.div_ceil(MSG_PAGE_BYTES) as u32;
-    if elem_count == 0 || elem_count > pending {
-        return Err(NvStatus::INVALID_DATA);
-    }
-    if elem_count > 1 {
-        read_ring_pages(
-            msgq_ring,
-            indices.ring_pages,
-            indices.rx_tail,
-            elem_count,
-            scratch,
-        )
-        .map_err(|_| NvStatus::INVALID_ARGUMENT)?;
-    }
-    let frame_bytes = (elem_count as usize) * MSG_PAGE_BYTES;
+    let mut port = Registers::messages(io, queue_id)?;
+    let mut subtype = 0;
+    let length =
+        match receive_plaintext(&mut indices.rx, &mut port, msgq_ring, scratch, &mut subtype) {
+            Ok(n) => n,
+            Err(NO_MESSAGE) => return Ok(None),
+            Err(e) => return Err(e),
+        };
     let (nvdm_type, rpc, payload) =
-        unpack_message_620(&scratch[..frame_bytes], false).map_err(|_| NvStatus::INVALID_DATA)?;
+        unpack_message_620(&scratch[..length], false).map_err(|_| NvStatus::INVALID_DATA)?;
     let payload_len = payload.len();
-    let new_tail = (indices.rx_tail + elem_count) % indices.ring_pages;
-    io.write32(tail_reg, new_tail);
-    indices.rx_tail = new_tail;
     if let Some(next_phase) = indices.phase.advance(rpc.function) {
         indices.phase = next_phase;
     }
@@ -262,8 +194,9 @@ pub fn send_rpc_fragmented_620(
             scratch,
             hdr.function,
             chunk,
-            gfid,
-        )?;
+            hdr.cpu_rm_gfid,
+        )
+        .map_err(crate::gpu::gsp_rpc::send_status)?;
         packets += 1;
     }
     Ok((start_seq, packets))
@@ -275,7 +208,7 @@ pub fn recv_rpc_reassembled_620(
     io: &mut impl MmioAccess,
     indices: &mut RingIndices,
     queue_id: u32,
-    msgq_ring: &[u8],
+    msgq_ring: &mut [u8],
     scratch: &mut [u8],
     expected_func: u32,
     start_seq: u32,
@@ -287,10 +220,18 @@ pub fn recv_rpc_reassembled_620(
         let Some((_, rpc, plen)) = recv_rpc_620(io, indices, queue_id, msgq_ring, scratch)? else {
             return Err(NvStatus(0x65)); // NV_ERR_TIMEOUT
         };
+        // Consume unmatched frames without appending their
+        // payload to this response (1401b26de..2753).
+        if !asm.matches(&rpc) {
+            continue;
+        }
+        if rpc.function == func::GSP_RM_CONTROL && plen == 0 && rpc.rpc_result == 0x51 {
+            return Ok((NvStatus(0x51), 0));
+        }
         asm.push(&rpc, &scratch[pstart..pstart + plen], out_payload)
             .map_err(|_| NvStatus::INVALID_DATA)?;
     }
-    Ok((asm.primary_status(), asm.received_bytes()))
+    Ok((asm.result(), asm.received_bytes()))
 }
 
 /// Host abstraction driving both BAR0 MMIO and synchronized DMA command/message rings.
@@ -343,6 +284,9 @@ pub trait GspBootHost: MmioAccess {
 pub struct Gb202BootConfig {
     pub boot_id: BootId,
     pub fb_size: u64,
+    pub bootloader: wpr::Bootloader,
+    pub bootloader_dma: u64,
+    pub wpr: wpr::WprConfig,
     pub sysmem_flush_dma: u64,
     pub fmc_dma: u64,
     pub fmc_args_dma: u64,
@@ -363,12 +307,13 @@ pub struct Gb202BootConfig {
 pub struct Gb202BootOutcome {
     pub radix3: GspRadix3Layout,
     pub wpr_meta: GspFwWprMeta,
+    pub fmc_args: [u8; FMC_ARGS_R620_BYTES],
     pub indices: RingIndices,
     pub static_info: GspStaticConfigInfo,
     pub fsp_reply_task_id: u32,
 }
 
-/// Executes the complete `GB202` (RTX 5090, R620) boot state machine:
+/// Exercises the synthetic GB202 boot host with a legacy RPC peer:
 /// `ELF64 parse + Radix3 + WPR2 -> FSP CoT -> GSP release -> GSP_SET_SYSTEM_INFO ->`
 /// `SET_REGISTRY (unlocks) -> GSP_INIT_DONE -> GET_GSP_STATIC_INFO -> GSP_INIT_POST_OBJGPU -> Ready`.
 #[allow(clippy::too_many_arguments)]
@@ -384,7 +329,7 @@ pub fn boot_gb202_fsp_and_gsp_rm<H: GspBootHost>(
     if cfg.boot_id.arch_family() != Some(ArchFamily::Blackwell2) {
         return Err(NvStatus::NOT_SUPPORTED);
     }
-    if cfg.ring_pages < 2 || scratch.len() < MSG_PAGE_BYTES {
+    if cfg.ring_pages == 0 || scratch.len() < MSG_PAGE_BYTES {
         return Err(NvStatus::INVALID_ARGUMENT);
     }
 
@@ -393,26 +338,22 @@ pub fn boot_gb202_fsp_and_gsp_rm<H: GspBootHost>(
         .map_err(|_| NvStatus::INVALID_DATA)?;
     let radix3 =
         GspRadix3Layout::compute(img.fw_image.len() as u64).ok_or(NvStatus::INVALID_DATA)?;
-    let wpr_heap_size = calculate_wpr_heap_size(cfg.fb_size, 0, 96, 512, 512, 0, 0);
-    let wpr_meta = init_wpr_meta_gh100(&Gh100WprInputs {
-        pmu_reserved_size: GB20X_PMU_RESERVED as u32,
-        sysmem_addr_of_radix3_elf: cfg.radix3_elf_dma,
-        size_of_radix3_elf: img.fw_image.len() as u64,
-        sysmem_addr_of_bootloader: 0,
-        size_of_bootloader: 0,
-        bootloader_code_offset: 0,
-        bootloader_data_offset: 0,
-        bootloader_manifest_offset: 0,
-        sysmem_addr_of_signature: cfg.signature_dma,
-        size_of_signature: img.signature.len() as u64,
-        non_wpr_heap_size: 0x10_0000,
-        gsp_fw_heap_size: wpr_heap_size,
-        frts_size: u64::from(FRTS_BYTES),
-        vf_partition_count: 0,
-        sysmem_addr_of_crash_report: cfg.crash_report_dma,
-        size_of_crash_report: if cfg.crash_report_dma != 0 { 0x1000 } else { 0 },
-        sriov_enabled: false,
-    });
+    let mut wpr_meta = GspFwWprMeta::zeroed();
+    let mut policy = cfg.wpr;
+    policy.populate(
+        &mut wpr_meta,
+        true,
+        Some(cfg.bootloader),
+        img.fw_image.len() as u64,
+        &mut wpr::MappedSources {
+            bootloader: cfg.bootloader_dma,
+            radix3: cfg.radix3_elf_dma,
+            signature: (cfg.signature_dma != 0)
+                .then_some((cfg.signature_dma, img.signature.len() as u64)),
+            framebuffer_bytes: || cfg.fb_size,
+            crash_report: (cfg.crash_report_dma != 0).then_some((cfg.crash_report_dma, 0x1000)),
+        },
+    )?;
 
     // 2. Program FBHUB sysmem flush & verify FSP boot complete, then submit FSP CoT packet.
     fsp::program_sysmem_flush(host, cfg.sysmem_flush_dma);
@@ -420,8 +361,8 @@ pub fn boot_gb202_fsp_and_gsp_rm<H: GspBootHost>(
         return Err(NvStatus::STATE_IN_USE);
     }
 
-    let mut fmc_args_buf = [0u8; FMC_ARGS_BYTES];
-    fsp::write_fmc_args(&mut fmc_args_buf, cfg.wpr_meta_dma, cfg.libos_args_dma)
+    let mut fmc_args_buf = [0u8; FMC_ARGS_R620_BYTES];
+    fsp::write_fmc_args_r620(&mut fmc_args_buf, cfg.wpr_meta_dma, cfg.libos_args_dma)
         .map_err(|_| NvStatus::INVALID_ARGUMENT)?;
     let frts_off = fsp::frts_offset_from_fb_end(GB20X_PMU_RESERVED);
     fsp::write_cot_packet(
@@ -580,6 +521,7 @@ pub fn boot_gb202_fsp_and_gsp_rm<H: GspBootHost>(
     }
 
     Ok(Gb202BootOutcome {
+        fmc_args: fmc_args_buf,
         radix3,
         wpr_meta,
         indices,
@@ -598,7 +540,8 @@ mod tests {
     };
     use crate::gpu::gsp_boot::{page_run_bytes, PageRun};
     use crate::gpu::gsp_rpc::{
-        mctp_create_nvdm_header, GSP_STATIC_CONFIG_INFO_BYTES, NV_PGSP_QUEUE_TAIL_0,
+        mctp_create_nvdm_header, GSP_STATIC_CONFIG_INFO_BYTES, NV_PGSP_CMDQ_TAIL_0,
+        NV_PGSP_QUEUE_TAIL_0,
     };
     use core::cell::Cell;
     use std::collections::BTreeMap;
@@ -729,7 +672,7 @@ mod tests {
                 let (_, rpc, _payload) =
                     unpack_message_620(&rx_buf[..(elems as usize) * MSG_PAGE_BYTES], false)
                         .unwrap();
-                self.gsp_cmdq_tail = (self.gsp_cmdq_tail + elems) % self.ring_pages;
+                self.gsp_cmdq_tail = self.gsp_cmdq_tail.wrapping_add(elems);
                 self.regs.insert(NV_PGSP_CMDQ_TAIL_0, self.gsp_cmdq_tail);
 
                 match rpc.function {
@@ -869,7 +812,7 @@ mod tests {
             rpc.rpc_result = 0;
             let body_copy = body.to_vec();
             dev.push_msgq(&mut msgq, &rpc, &body_copy);
-            pos = (pos + 1) % 16;
+            pos = pos.wrapping_add(1);
         }
 
         let mut reassembled = vec![0u8; big_payload.len()];
@@ -877,7 +820,7 @@ mod tests {
             &mut dev,
             &mut rx_idx,
             PRIMARY_QUEUE_ID,
-            &msgq,
+            &mut msgq,
             &mut scratch,
             func::GSP_RM_CONTROL,
             start_seq,
@@ -900,6 +843,14 @@ mod tests {
         let cfg = Gb202BootConfig {
             boot_id: BootId::decode(0, (0x1b2 << 20) | (0xa << 16) | (0x1 << 12)),
             fb_size: 32u64 << 30,
+            bootloader: wpr::Bootloader {
+                bytes: 0x47009,
+                code: 0x200,
+                data: 0x1400,
+                manifest: 0x80,
+            },
+            bootloader_dma: 0x1_0060_0000,
+            wpr: wpr::WprConfig::default(),
             sysmem_flush_dma: 0x1_0000_0000,
             fmc_dma: 0x1_0010_0000,
             fmc_args_dma: 0x1_0020_0000,
@@ -939,7 +890,24 @@ mod tests {
         )
         .unwrap();
         assert_eq!(outcome.indices.phase, BootPhase::Ready);
-        assert_eq!(outcome.wpr_meta.gsp_fw_heap_size, 0x630_0000); // 99 MiB for 32 GiB RTX 5090
+        assert_eq!(&outcome.fmc_args[..6], b"FMC \x00\x01");
+        assert_eq!(outcome.fmc_args[0x40], 1);
+        assert_eq!(outcome.fmc_args[0x80], 2);
+        assert_eq!(
+            &outcome.fmc_args[0x48..0x50],
+            &cfg.wpr_meta_dma.to_le_bytes()
+        );
+        assert_eq!(
+            &outcome.fmc_args[0x88..0x90],
+            &cfg.libos_args_dma.to_le_bytes()
+        );
+        assert_eq!(outcome.wpr_meta.gsp_fw_heap_size, 50 << 20);
+        assert_eq!(outcome.wpr_meta.non_wpr_heap_size, 0x0135_0000);
+        assert_eq!(outcome.wpr_meta.size_of_bootloader, 0x47009);
+        assert_eq!(
+            outcome.wpr_meta.sysmem_addr_of_bootloader,
+            cfg.bootloader_dma
+        );
         assert_eq!(outcome.static_info.fb_length, 32u64 << 30);
         assert_eq!(outcome.static_info.sm_count, 170);
         assert_eq!(outcome.fsp_reply_task_id, 0x101);

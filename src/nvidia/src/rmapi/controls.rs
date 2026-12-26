@@ -28,13 +28,15 @@ pub mod cmd {
     pub const NV0000_CTRL_CMD_GPU_GET_VIDEO_LINKS: u32 = 0x0000_0210;
     pub const NV0000_CTRL_CMD_GPU_GET_SLI_CONFIG_INFO: u32 = 0x0000_0213;
     pub const NV0000_CTRL_CMD_SYSTEM_GET_CPU_INFO: u32 = 0x0000_0102;
+    pub const NV0000_CTRL_CMD_GPU_GET_UUID_INFO: u32 = 0x0000_0274;
     pub const NV0000_CTRL_CMD_GPU_GET_UUID_FROM_GPU_ID: u32 = 0x0000_0275;
     pub const NV0000_CTRL_CMD_GSYNC_GET_ATTACHED_IDS: u32 = 0x0000_0301;
     pub const NV0000_CTRL_CMD_GPU_GET_ID_INFO_V2: u32 = 0x0000_0205;
     pub const NV0000_CTRL_CMD_GPU_GET_PROBED_IDS: u32 = 0x0000_0214;
     pub const NV0000_CTRL_CMD_GPU_ATTACH_IDS: u32 = 0x0000_0215;
     pub const NV0000_CTRL_CMD_GPU_DETACH_IDS: u32 = 0x0000_0216;
-    pub const NV0000_CTRL_CMD_GPU_GET_INIT_STATUS: u32 = 0x0000_021b;
+    pub const NV0000_CTRL_CMD_GPU_GET_INIT_STATUS: u32 = 0x0000_0203;
+    pub const NV0000_CTRL_CMD_GPU_GET_PCI_INFO: u32 = 0x0000_021b;
     pub const NV0000_CTRL_CMD_GPU_GET_DRAIN_AND_RESET: u32 = 0x0000_0279;
     pub const NV0000_CTRL_CMD_GPU_ASYNC_ATTACH_ID: u32 = 0x0000_0289;
     pub const NV0000_CTRL_CMD_GPU_WAIT_ATTACH_ID: u32 = 0x0000_0290;
@@ -44,13 +46,19 @@ pub mod cmd {
     pub const NV0080_CTRL_CMD_GPU_GET_VIRTUALIZATION_MODE: u32 = 0x0080_0289;
     pub const NV0080_CTRL_CMD_GPU_GET_CLASSLIST_V2: u32 = 0x0080_0292;
     pub const NV0080_CTRL_CMD_FB_GET_CAPS_V2: u32 = 0x0080_1307;
-    pub const NV0080_CTRL_CMD_FIFO_GET_CAPS_V2: u32 = 0x0080_170d;
-    pub const NV0080_CTRL_CMD_DMA_GET_CAPS: u32 = 0x0080_1806;
+    pub const NV0080_CTRL_CMD_FIFO_GET_CAPS_V2: u32 = 0x0080_1713;
+    pub const NV0080_CTRL_CMD_HOST_GET_CAPS_V2: u32 = 0x0080_1402;
+    pub const NV0080_CTRL_CMD_GR_GET_CAPS_V2: u32 = 0x0080_1109;
+    pub const NV2080_CTRL_CMD_FB_GET_GPU_CACHE_INFO: u32 = 0x2080_1315;
+    pub const NV0080_CTRL_CMD_DMA_ADV_SCHED_GET_VA_CAPS: u32 = 0x0080_1806;
+    pub const NV0080_CTRL_CMD_DMA_GET_CAPS: u32 = 0x0080_180d;
 
     // NV2080_CTRL_GPU_*
     pub const NV2080_CTRL_CMD_GPU_GET_NAME_STRING: u32 = 0x2080_0110;
     pub const NV2080_CTRL_CMD_GPU_GET_SHORT_NAME_STRING: u32 = 0x2080_0111;
     pub const NV2080_CTRL_CMD_GPU_GET_SIMULATION_INFO: u32 = 0x2080_0119;
+    pub const NV2080_CTRL_CMD_GPU_GET_ENGINES: u32 = 0x2080_0123;
+    pub const NV2080_CTRL_CMD_GPU_GET_ENGINE_CLASSLIST: u32 = 0x2080_0124;
     pub const NV2080_CTRL_CMD_GPU_GET_ID: u32 = 0x2080_0142;
     pub const NV2080_CTRL_CMD_GPU_GET_GID_INFO: u32 = 0x2080_014a;
     pub const NV2080_CTRL_CMD_GPU_GET_ENGINES_V2: u32 = 0x2080_0170;
@@ -103,12 +111,35 @@ pub mod cmd {
     pub const NV2080_CTRL_CMD_NVLINK_GET_NVLINK_STATUS: u32 = 0x2080_3002;
     pub const NV2080_CTRL_CMD_ECC_GET_AGGREGATE_ERROR_COUNTS: u32 = 0x2080_3403;
 
+    // NV2080_CTRL_CE_*
+    pub const NV2080_CTRL_CMD_CE_GET_CAPS_V2: u32 = 0x2080_2a03;
+    pub const NV2080_CTRL_CMD_CE_GET_PHYSICAL_CAPS: u32 = 0x2080_2a07;
+
     // NV2080_CTRL_GSP_*
     pub const NV2080_CTRL_CMD_GSP_GET_FEATURES: u32 = 0x2080_3601;
 
     // VASpace & NVENC session controls
     pub const NV90F1_CTRL_CMD_VASPACE_GET_GMMU_FORMAT: u32 = 0x90f1_0101;
     pub const NVA0BC_CTRL_CMD_NVENC_SW_SESSION_UPDATE_INFO: u32 = 0xa0bc_0101;
+}
+
+/// `sizeof(NV2080_CTRL_CE_GET_CAPS_V2_PARAMS)` (`u32 ceEngineType`, `u8 capsTbl[2]`, 2 B pad).
+pub const NV2080_CTRL_CE_GET_CAPS_V2_BYTES: usize = 8;
+
+/// Normalizes an `NV2080_ENGINE_TYPE_COPY*` (`0x09..=0x12`, `0x34..=0x3d`) or
+/// `NV2080_ENGINE_TYPE_COMP_DECOMP_COPY*` (`0x40..=0x53`) engine type to the canonical
+/// `NV2080_ENGINE_TYPE_COPY(idx)` sent to GSP-RM's `NV2080_CTRL_CMD_CE_GET_PHYSICAL_CAPS`
+/// (`0x2080_2a07`, `kernel_ce.c:560`, `cl2080_notification.h:297-409`).
+///
+/// Returns `None` for non-copy engine types (which stock `subdeviceCtrlCmdCeGetCapsV2_IMPL`
+/// rejects with `NV_ERR_NOT_SUPPORTED`).
+pub const fn normalize_ce_engine_type(engine_type: u32) -> Option<u32> {
+    match engine_type {
+        0x09..=0x12 | 0x34..=0x3d => Some(engine_type),
+        0x40..=0x49 => Some(0x09 + (engine_type - 0x40)),
+        0x4a..=0x53 => Some(0x34 + (engine_type - 0x4a)),
+        _ => None,
+    }
 }
 
 /// Unlocked capability bits advertised in `NV0000_CTRL_CMD_SYSTEM_GET_P2P_CAPS*`.
@@ -127,24 +158,89 @@ pub const SYSTEM_FEATURES_UNLOCKED_MASK: u32 = (1 << 0) // Resizable BAR
 pub const NVENC_SESSIONS_UNLIMITED: u32 = 0xFFFF;
 
 #[derive(Clone, Copy, Debug)]
-struct ChipSpecs {
-    name: &'static [u8],
-    short_name: &'static [u8],
-    pci_device_id: u16,
-    vram_mb: u32,
-    bus_width_bits: u32,
-    sm_count: u32,
-    max_threads_per_sm: u32,
-    cc_major: u32,
-    cc_minor: u32,
-    pcie_gen: u32,
-    pcie_lanes: u32,
-    uses_gsp: bool,
+pub(super) struct ChipSpecs {
+    pub(super) name: &'static [u8],
+    pub(super) short_name: &'static [u8],
+    pub(super) pci_device_id: u16,
+    pub(super) vram_mb: u32,
+    pub(super) bus_width_bits: u32,
+    pub(super) sm_count: u32,
+    pub(super) max_threads_per_sm: u32,
+    pub(super) cc_major: u32,
+    pub(super) pcie_gen: u32,
+    pub(super) pcie_lanes: u32,
+    pub(super) uses_gsp: bool,
+    /// True only for the captured GB202 row: chip `0x1b2` (RTX 5090, RTX 5090 D
+    /// and the other GB202 boards), and the missing identity the offline RM
+    /// server uses for the default 5090. The handlers whose replies are
+    /// captured constants (clocks, power, litter counts) test this, never
+    /// `pci_device_id`: that field carries the probed PCI ID, so an RTX 5090 D
+    /// (`10de:2b87`) would otherwise drop to the other branch. Every other
+    /// Blackwell2 die (GB203/205/206/207) has its own row and never this flag.
+    pub(super) gb202_row: bool,
+    /// Captured or observed `(graphics, memory)` rated clocks in kHz and
+    /// `(draw, limit)` power in mW for the rows that have them; zero where
+    /// nothing was measured.
+    pub(super) clocks_khz: (u32, u32),
+    pub(super) power_mw: (u32, u32),
+    /// BAR0 size in MiB.
+    pub(super) bar0_mb: u32,
 }
 
-fn chip_specs(identity: Option<ProbedIdentity>) -> ChipSpecs {
+pub(super) fn chip_specs(identity: Option<ProbedIdentity>) -> ChipSpecs {
     let family = identity.map_or(ArchFamily::Blackwell2, |id| id.arch_family);
-    match family {
+    let mut specs = match family {
+        ArchFamily::Blackwell2 if identity.is_some_and(|id| id.boot_id.chip_id == 0x1b6) => {
+            // [O] GB206 on a retail RTX 5060 (10de:2d05) under stock 621.47 (#141, #142):
+            // SM count, bus width, compute capability, PCIe link capability, BAR0 size,
+            // rated clocks, light-load draw and default power limit. The RTX 5060 Ti is
+            // also GB206: its name comes from the probed PCI ID below, and its VRAM comes
+            // from the firmware on a started adapter. `max_threads_per_sm` is the family
+            // value and was not observed on GB206. Board partners can differ in clocks.
+            ChipSpecs {
+                name: b"NVIDIA GeForce RTX 5060\0",
+                short_name: b"GB206-A\0",
+                pci_device_id: 0x2d05,
+                vram_mb: 8 * 1024,
+                bus_width_bits: 128,
+                sm_count: 30,
+                max_threads_per_sm: 1536,
+                cc_major: 12,
+                pcie_gen: 5,
+                pcie_lanes: 16,
+                uses_gsp: true,
+                gb202_row: false,
+                clocks_khz: (2_550_000, 14_001_000),
+                power_mw: (27_900, 145_000),
+                bar0_mb: 64,
+            }
+        }
+        ArchFamily::Blackwell2 if identity.is_some_and(|id| id.boot_id.chip_id != 0x1b2) => {
+            // GB203 / GB205 / GB207: no stock capture in this repository. Nothing of
+            // the GB202 row is inherited: the name comes from the probed PCI ID, VRAM
+            // from the firmware on a started adapter, and every count, clock and power
+            // figure reads zero (not reported) until a capture supplies it. The compute
+            // capability and threads per SM are the family values; the 64 MiB BAR0 is
+            // the Blackwell2 size seen on both measured dies (GB202, GB206) and is
+            // unverified on these three.
+            ChipSpecs {
+                name: b"NVIDIA Graphics Device\0",
+                short_name: b"GB20x\0",
+                pci_device_id: 0,
+                vram_mb: 0,
+                bus_width_bits: 0,
+                sm_count: 0,
+                max_threads_per_sm: 1536,
+                cc_major: 12,
+                pcie_gen: 0,
+                pcie_lanes: 0,
+                uses_gsp: true,
+                gb202_row: false,
+                clocks_khz: (0, 0),
+                power_mw: (0, 0),
+                bar0_mb: 64,
+            }
+        }
         ArchFamily::Blackwell2 => ChipSpecs {
             name: b"NVIDIA GeForce RTX 5090\0",
             short_name: b"GB202-A\0",
@@ -154,10 +250,13 @@ fn chip_specs(identity: Option<ProbedIdentity>) -> ChipSpecs {
             sm_count: 170,
             max_threads_per_sm: 1536,
             cc_major: 12,
-            cc_minor: 0,
             pcie_gen: 5,
             pcie_lanes: 16,
             uses_gsp: true,
+            gb202_row: true,
+            clocks_khz: (2_407_000, 14_000_000),
+            power_mw: (42_000, 575_000),
+            bar0_mb: 64,
         },
         ArchFamily::Volta => ChipSpecs {
             name: b"NVIDIA Tesla V100-SXM2-32GB\0",
@@ -168,10 +267,13 @@ fn chip_specs(identity: Option<ProbedIdentity>) -> ChipSpecs {
             sm_count: 80,
             max_threads_per_sm: 2048,
             cc_major: 7,
-            cc_minor: 0,
             pcie_gen: 3,
             pcie_lanes: 16,
             uses_gsp: false,
+            gb202_row: false,
+            clocks_khz: (1_530_000, 877_000),
+            power_mw: (38_000, 300_000),
+            bar0_mb: 16,
         },
         ArchFamily::Hopper => ChipSpecs {
             name: b"NVIDIA H100\0",
@@ -182,10 +284,13 @@ fn chip_specs(identity: Option<ProbedIdentity>) -> ChipSpecs {
             sm_count: 132,
             max_threads_per_sm: 2048,
             cc_major: 9,
-            cc_minor: 0,
             pcie_gen: 5,
             pcie_lanes: 16,
             uses_gsp: true,
+            gb202_row: false,
+            clocks_khz: (1_530_000, 877_000),
+            power_mw: (38_000, 300_000),
+            bar0_mb: 16,
         },
         ArchFamily::Blackwell1 => ChipSpecs {
             name: b"NVIDIA B200\0",
@@ -196,10 +301,13 @@ fn chip_specs(identity: Option<ProbedIdentity>) -> ChipSpecs {
             sm_count: 160,
             max_threads_per_sm: 2048,
             cc_major: 10,
-            cc_minor: 0,
             pcie_gen: 5,
             pcie_lanes: 16,
             uses_gsp: true,
+            gb202_row: false,
+            clocks_khz: (1_530_000, 877_000),
+            power_mw: (38_000, 300_000),
+            bar0_mb: 16,
         },
         ArchFamily::Ada => ChipSpecs {
             name: b"NVIDIA GeForce RTX 4090\0",
@@ -210,11 +318,97 @@ fn chip_specs(identity: Option<ProbedIdentity>) -> ChipSpecs {
             sm_count: 128,
             max_threads_per_sm: 1536,
             cc_major: 8,
-            cc_minor: 9,
             pcie_gen: 4,
             pcie_lanes: 16,
             uses_gsp: true,
+            gb202_row: false,
+            clocks_khz: (1_530_000, 877_000),
+            power_mw: (38_000, 300_000),
+            bar0_mb: 16,
         },
+        ArchFamily::Ampere if identity.is_some_and(|id| id.boot_id.implementation == 0) => {
+            // Linux nvdriver PR #654: GA100 (A100 PCIe 40GB HBM2e, cc 8.0, 108 SMs, 5120-bit)
+            ChipSpecs {
+                name: b"NVIDIA A100-PCIE-40GB\0",
+                short_name: b"GA100\0",
+                pci_device_id: 0x20f1,
+                vram_mb: 40 * 1024,
+                bus_width_bits: 5120,
+                sm_count: 108,
+                max_threads_per_sm: 2048,
+                cc_major: 8,
+                pcie_gen: 4,
+                pcie_lanes: 16,
+                uses_gsp: true,
+                gb202_row: false,
+                clocks_khz: (1_530_000, 877_000),
+                power_mw: (38_000, 300_000),
+                bar0_mb: 16,
+            }
+        }
+        ArchFamily::Ampere if identity.is_some_and(|id| id.boot_id.implementation == 4) => {
+            // Unverified offline estimate (no Windows stock capture; unreachable live while
+            // `start_gate` admits probed Blackwell2 only): GA104 (RTX 3070 / 3070 Ti / 3060 Ti).
+            ChipSpecs {
+                name: b"NVIDIA GeForce RTX 3070 Ti\0",
+                short_name: b"GA104\0",
+                pci_device_id: 0x2482,
+                vram_mb: 8 * 1024,
+                bus_width_bits: 256,
+                sm_count: 48,
+                max_threads_per_sm: 1536,
+                cc_major: 8,
+                pcie_gen: 4,
+                pcie_lanes: 16,
+                uses_gsp: true,
+                gb202_row: false,
+                clocks_khz: (1_530_000, 877_000),
+                power_mw: (38_000, 300_000),
+                bar0_mb: 16,
+            }
+        }
+        ArchFamily::Ampere if identity.is_some_and(|id| id.boot_id.implementation == 6) => {
+            // Unverified offline estimate (no Windows stock capture; unreachable live while
+            // `start_gate` admits probed Blackwell2 only): GA106 (RTX 3060 / 3050).
+            ChipSpecs {
+                name: b"NVIDIA GeForce RTX 3060\0",
+                short_name: b"GA106\0",
+                pci_device_id: 0x2504,
+                vram_mb: 12 * 1024,
+                bus_width_bits: 192,
+                sm_count: 28,
+                max_threads_per_sm: 1536,
+                cc_major: 8,
+                pcie_gen: 4,
+                pcie_lanes: 16,
+                uses_gsp: true,
+                gb202_row: false,
+                clocks_khz: (1_530_000, 877_000),
+                power_mw: (38_000, 300_000),
+                bar0_mb: 16,
+            }
+        }
+        ArchFamily::Ampere if identity.is_some_and(|id| id.boot_id.implementation == 7) => {
+            // Unverified offline estimate (no Windows stock capture; unreachable live while
+            // `start_gate` admits probed Blackwell2 only): GA107 (RTX 3050).
+            ChipSpecs {
+                name: b"NVIDIA GeForce RTX 3050\0",
+                short_name: b"GA107\0",
+                pci_device_id: 0x2582,
+                vram_mb: 8 * 1024,
+                bus_width_bits: 128,
+                sm_count: 20,
+                max_threads_per_sm: 1536,
+                cc_major: 8,
+                pcie_gen: 4,
+                pcie_lanes: 8,
+                uses_gsp: true,
+                gb202_row: false,
+                clocks_khz: (1_530_000, 877_000),
+                power_mw: (38_000, 300_000),
+                bar0_mb: 16,
+            }
+        }
         ArchFamily::Ampere => ChipSpecs {
             name: b"NVIDIA GeForce RTX 3090\0",
             short_name: b"GA102\0",
@@ -224,10 +418,13 @@ fn chip_specs(identity: Option<ProbedIdentity>) -> ChipSpecs {
             sm_count: 82,
             max_threads_per_sm: 1536,
             cc_major: 8,
-            cc_minor: 6,
             pcie_gen: 4,
             pcie_lanes: 16,
             uses_gsp: true,
+            gb202_row: false,
+            clocks_khz: (1_530_000, 877_000),
+            power_mw: (38_000, 300_000),
+            bar0_mb: 16,
         },
         ArchFamily::Turing => ChipSpecs {
             name: b"NVIDIA GeForce RTX 2080 Ti\0",
@@ -238,11 +435,34 @@ fn chip_specs(identity: Option<ProbedIdentity>) -> ChipSpecs {
             sm_count: 68,
             max_threads_per_sm: 1024,
             cc_major: 7,
-            cc_minor: 5,
             pcie_gen: 3,
             pcie_lanes: 16,
             uses_gsp: true,
+            gb202_row: false,
+            clocks_khz: (1_530_000, 877_000),
+            power_mw: (38_000, 300_000),
+            bar0_mb: 16,
         },
+        ArchFamily::Pascal if identity.is_some_and(|id| id.boot_id.implementation == 4) => {
+            // Linux nvdriver PR #809: GP104 (Tesla P4, cc 6.1, 20 SMs, 256-bit GDDR5)
+            ChipSpecs {
+                name: b"NVIDIA Tesla P4\0",
+                short_name: b"GP104\0",
+                pci_device_id: 0x1bb3,
+                vram_mb: 8 * 1024,
+                bus_width_bits: 256,
+                sm_count: 20,
+                max_threads_per_sm: 2048,
+                cc_major: 6,
+                pcie_gen: 3,
+                pcie_lanes: 16,
+                uses_gsp: false,
+                gb202_row: false,
+                clocks_khz: (1_530_000, 877_000),
+                power_mw: (38_000, 300_000),
+                bar0_mb: 16,
+            }
+        }
         ArchFamily::Pascal => ChipSpecs {
             name: b"NVIDIA GeForce GTX 1080 Ti\0",
             short_name: b"GP102\0",
@@ -252,10 +472,13 @@ fn chip_specs(identity: Option<ProbedIdentity>) -> ChipSpecs {
             sm_count: 28,
             max_threads_per_sm: 2048,
             cc_major: 6,
-            cc_minor: 1,
             pcie_gen: 3,
             pcie_lanes: 16,
             uses_gsp: false,
+            gb202_row: false,
+            clocks_khz: (1_530_000, 877_000),
+            power_mw: (38_000, 300_000),
+            bar0_mb: 16,
         },
         ArchFamily::Maxwell1 | ArchFamily::Maxwell2 => ChipSpecs {
             name: b"NVIDIA GeForce GTX 980 Ti\0",
@@ -266,10 +489,13 @@ fn chip_specs(identity: Option<ProbedIdentity>) -> ChipSpecs {
             sm_count: 22,
             max_threads_per_sm: 2048,
             cc_major: 5,
-            cc_minor: 2,
             pcie_gen: 3,
             pcie_lanes: 16,
             uses_gsp: false,
+            gb202_row: false,
+            clocks_khz: (1_530_000, 877_000),
+            power_mw: (38_000, 300_000),
+            bar0_mb: 16,
         },
         ArchFamily::Rubin => ChipSpecs {
             name: b"NVIDIA Rubin GR100\0",
@@ -280,12 +506,36 @@ fn chip_specs(identity: Option<ProbedIdentity>) -> ChipSpecs {
             sm_count: 224,
             max_threads_per_sm: 2048,
             cc_major: 13,
-            cc_minor: 0,
             pcie_gen: 6,
             pcie_lanes: 16,
             uses_gsp: true,
+            gb202_row: false,
+            clocks_khz: (1_530_000, 877_000),
+            power_mw: (38_000, 300_000),
+            bar0_mb: 16,
         },
+    };
+    if let Some(id) = identity {
+        if id.pci_device_id != 0 {
+            specs.pci_device_id = id.pci_device_id;
+            if let Some(name) = id.product_name() {
+                specs.name = name.as_bytes();
+            }
+            // Unverified offline estimate (unreachable live while start_gate admits Blackwell2 only):
+            // GA102 RTX 3080 Ti (0x2208) is 12 GiB / 80 SMs rather than the 24 GiB / 82 SM RTX 3090 row.
+            if id.pci_device_id == 0x2208 {
+                specs.vram_mb = 12 * 1024;
+                specs.sm_count = 80;
+            }
+            // Quadro RTX 6000 (TU102GL, 10de:1e30): stock 580.178.04 nvidia-smi -q reports
+            // 260 W default/max (ports nvdriver/nvdriver#1884 / 7b06ee8d, #271).
+            if id.arch_family == ArchFamily::Turing && id.pci_device_id == 0x1e30 {
+                specs.power_mw.1 = 260_000;
+            }
+        }
+        specs.short_name = id.chip_short_name().as_bytes();
     }
+    specs
 }
 
 #[inline(always)]
@@ -347,80 +597,103 @@ fn handle_sys_features(params: &mut [u8]) -> NvStatus {
 }
 
 #[inline(never)]
-fn handle_gpu_attached_ids(gpu_id: u32, params: &mut [u8]) -> NvStatus {
-    if params.len() < 8 {
-        return NvStatus::INVALID_ARGUMENT;
-    }
-    // Live-verified [O] on RTX 5090 621.01:
-    // - GPU_GET_ATTACHED_IDS (128B = 32 dwords): gpuIds[0] = gpu_id, [1..32] = 0xFFFFFFFF
-    // - GPU_GET_PROBED_IDS (384B = 96 dwords): gpuIds[0] = gpu_id, [1..32] & excludedGpuIds[32..64] = 0xFFFFFFFF
-    let slots = (params.len() / 4).min(64);
-    wr32(params, 0, gpu_id); // GPU 0 ID
-    for i in 1..slots {
-        wr32(params, i * 4, u32::MAX);
-    }
-    NvStatus::OK
-}
+/// Per-chip fallback class list for `NV0080_CTRL_CMD_GPU_GET_CLASSLIST_V2` (`0x0080_0292`)
+/// on non-GB202 chips (GB202 keeps `classes::GB202`). Mirrors `nvdriver/nvdriver`
+/// `primary_classes`, `ChipProfile::usermode_class`, and `MediaEngineProfile::for_chip`
+/// (Linux commit `238454ee`, issues `#274`, `#256`).
+fn fill_chip_classlist(family: ArchFamily, boot42_impl: u32, out: &mut [u32; 16]) -> usize {
+    let (compute, graphics, channel, copy) = match (family, boot42_impl) {
+        (ArchFamily::Maxwell1, _) => (0xb0c0, 0xb097, 0xb06f, 0xb0b5),
+        (ArchFamily::Maxwell2, _) => (0xb1c0, 0xb197, 0xb06f, 0xb0b5),
+        (ArchFamily::Pascal, 0) => (0xc0c0, 0xc097, 0xc06f, 0xc0b5),
+        (ArchFamily::Pascal, _) => (0xc1c0, 0xc197, 0xc06f, 0xc1b5),
+        (ArchFamily::Volta, _) => (0xc3c0, 0xc397, 0xc36f, 0xc3b5),
+        (ArchFamily::Turing, _) => (0xc5c0, 0xc597, 0xc46f, 0xc5b5),
+        (ArchFamily::Ampere, 0) => (0xc6c0, 0xc697, 0xc56f, 0xc6b5),
+        (ArchFamily::Ampere, _) => (0xc7c0, 0xc797, 0xc56f, 0xc7b5),
+        (ArchFamily::Ada, _) => (0xc9c0, 0xc997, 0xc56f, 0xc7b5),
+        (ArchFamily::Hopper, _) => (0xcbc0, 0xcb97, 0xc86f, 0xc8b5),
+        (ArchFamily::Blackwell1, _) => (0xcdc0, 0xcd97, 0xc96f, 0xc9b5),
+        (ArchFamily::Blackwell2, _) => (0xcec0, 0xce97, 0xca6f, 0xcab5),
+        (ArchFamily::Rubin, _) => (0xcfc0, 0xcf97, 0xcb6f, 0xcbb5),
+    };
+    let usermode = match family {
+        ArchFamily::Maxwell1 | ArchFamily::Maxwell2 | ArchFamily::Pascal => None,
+        ArchFamily::Volta => Some(0xc361),
+        ArchFamily::Turing | ArchFamily::Ampere | ArchFamily::Ada => Some(0xc461),
+        ArchFamily::Hopper | ArchFamily::Blackwell1 => Some(0xc661),
+        ArchFamily::Blackwell2 | ArchFamily::Rubin => Some(0xc761),
+    };
+    let (nvdec, nvenc, nvjpg, ofa): (u32, Option<u32>, Option<u32>, Option<u32>) =
+        match (family, boot42_impl) {
+            (ArchFamily::Maxwell1, 7) => (0xa0b0, Some(0xc0b7), None, None),
+            (ArchFamily::Maxwell1, _) => (0xb0b0, Some(0xc0b7), None, None),
+            (ArchFamily::Maxwell2, _) => (0xb6b0, Some(0xd0b7), None, None),
+            (ArchFamily::Pascal, 0) => (0xc1b0, Some(0xc1b7), None, None),
+            (ArchFamily::Pascal, _) => (0xc2b0, Some(0xc2b7), None, None),
+            (ArchFamily::Volta, _) => (0xc3b0, Some(0xc3b7), None, None),
+            (ArchFamily::Turing, 7) => (0xc4b0, Some(0xb4b7), Some(0xc4d1), Some(0xc6fa)),
+            (ArchFamily::Turing, _) => (0xc4b0, Some(0xc4b7), Some(0xc4d1), Some(0xc6fa)),
+            (ArchFamily::Ampere, 0) => (0xc6b0, None, Some(0xc4d1), Some(0xc6fa)),
+            (ArchFamily::Ampere, _) => (0xc7b0, Some(0xc7b7), None, Some(0xc7fa)),
+            (ArchFamily::Ada, _) => (0xc9b0, Some(0xc9b7), Some(0xc9d1), Some(0xc9fa)),
+            (ArchFamily::Hopper, _) => (0xcdb0, None, Some(0xcdd1), Some(0xcdfa)),
+            (ArchFamily::Blackwell1, _) => (0xceb0, Some(0xceb7), Some(0xced0), Some(0xcefa)),
+            (ArchFamily::Blackwell2, imp) if imp < 0xb => {
+                (0xcfb0, Some(0xcfb7), Some(0xcfd1), Some(0xcffa))
+            }
+            (ArchFamily::Blackwell2 | ArchFamily::Rubin, _) => {
+                (0xd1b0, Some(0xd1b7), Some(0xced0), Some(0xd1fa))
+            }
+        };
 
-#[inline(never)]
-fn handle_gpu_id_info(default_gpu_id: u32, params: &mut [u8], v2: bool) -> NvStatus {
-    if params.len() < 32 {
-        return NvStatus::INVALID_ARGUMENT;
-    }
-    let gpu_id = rd32(params, 0);
-    let eff_id = if gpu_id == 0 { default_gpu_id } else { gpu_id };
-    if v2 {
-        // Live-verified [O] 32-byte NV0000_CTRL_GPU_GET_ID_INFO_V2_PARAMS (621.01):
-        // +0x00 gpuId, +0x04 gpuFlags=1, +0x08 devInst=0, +0x0c subDevInst=0,
-        // +0x10 sliStatus=1, +0x14 boardId, +0x18 gpuInst=0, +0x1c numaId=-1
-        params.fill(0);
-        wr32(params, 0x00, eff_id);
-        wr32(params, 0x04, 1);
-        wr32(params, 0x10, 1);
-        wr32(params, 0x14, eff_id);
-        wr32(params, 0x1c, u32::MAX);
-    } else if params.len() >= 40 {
-        // 40-byte NV0000_CTRL_GPU_GET_ID_INFO_PARAMS: preserve caller's `szName` pointer at +0x10..+0x18.
-        wr32(params, 0x00, eff_id);
-        wr32(params, 0x04, 0x0000_0003); // gpuFlags: IN_USE | ATTACHED
-        wr32(params, 0x08, 0); // deviceInstance
-        wr32(params, 0x0c, 0); // subDeviceInstance
-        wr32(params, 0x18, 1); // sliStatus
-        wr32(params, 0x1c, eff_id); // boardId
-        wr32(params, 0x20, 0); // gpuInstance
-        wr32(params, 0x24, u32::MAX); // numaId = -1
-    } else {
-        params.fill(0);
-        wr32(params, 0x00, eff_id);
-        wr32(params, 0x04, 0x0000_0003); // gpuFlags: IN_USE | ATTACHED
-        wr32(params, 0x08, 0); // deviceInstance
-        wr32(params, 0x0c, 0); // subDeviceInstance
-        wr32(params, 0x10, eff_id); // boardId
-    }
-    NvStatus::OK
-}
-
-#[inline(never)]
-fn handle_dev_classlist(params: &mut [u8]) -> NvStatus {
-    if params.len() < 8 {
-        return NvStatus::INVALID_ARGUMENT;
-    }
-    const CLASSES: [u32; 11] = [
+    let mut n = 0usize;
+    let mut push = |cls: u32| {
+        if n < out.len() {
+            out[n] = cls;
+            n += 1;
+        }
+    };
+    for cls in [
         0x0080, // NV01_DEVICE_0
         0x2080, // NV20_SUBDEVICE_0
         0x90f1, // FERMI_VASPACE_A
         0x503b, // NV50_P2P (unlocked)
         0xa0bc, // NVENC_SW_SESSION (unlocked)
         0xb2cc, // MAXWELL_PROFILER_DEVICE (unprivileged)
-        0xc96f, // HOPPER_CHANNEL_GPFIFO_A
-        0xce97, // BLACKWELL_B (3D)
-        0xceb5, // BLACKWELL_DMA_COPY_B
-        0xcec0, // BLACKWELL_COMPUTE_B (GB202)
-        0xcdc0, // BLACKWELL_COMPUTE_A
-    ];
-    let cap = ((params.len() - 4) / 4).min(CLASSES.len());
+        channel, graphics, copy, compute, nvdec,
+    ] {
+        push(cls);
+    }
+    if let Some(cls) = usermode {
+        push(cls);
+    }
+    if let Some(cls) = nvenc {
+        push(cls);
+    }
+    if let Some(cls) = nvjpg {
+        push(cls);
+    }
+    if let Some(cls) = ofa {
+        push(cls);
+    }
+    n
+}
+
+#[inline(never)]
+fn handle_dev_classlist(identity: Option<ProbedIdentity>, params: &mut [u8]) -> NvStatus {
+    if super::capabilities::gb202(identity) {
+        return super::classes::write_list(super::classes::GB202, params);
+    }
+    if params.len() < 8 {
+        return NvStatus::INVALID_ARGUMENT;
+    }
+    let id = identity.expect("gb202(None) handled above");
+    let mut classes = [0u32; 16];
+    let total = fill_chip_classlist(id.arch_family, id.boot_id.implementation, &mut classes);
+    let cap = ((params.len() - 4) / 4).min(total);
     wr32(params, 0, cap as u32);
-    for (i, &cls) in CLASSES[..cap].iter().enumerate() {
+    for (i, &cls) in classes[..cap].iter().enumerate() {
         wr32(params, 4 + i * 4, cls);
     }
     NvStatus::OK
@@ -440,24 +713,10 @@ fn handle_gpu_name(specs: &ChipSpecs, short: bool, params: &mut [u8]) -> NvStatu
         (specs.name, 4)
     };
     params.fill(0);
-    let max_len = params.len().saturating_sub(dst_off);
-    let n = src.len().min(max_len);
-    params[dst_off..dst_off + n].copy_from_slice(&src[..n]);
-    NvStatus::OK
-}
-
-#[inline(never)]
-fn handle_gpu_engines(params: &mut [u8]) -> NvStatus {
-    if params.len() < 8 {
-        return NvStatus::INVALID_ARGUMENT;
-    }
-    // Engine type IDs: GR0=1, COPY0..3=0x16..0x19, NVDEC0=0x0d, NVENC0..2=0x0e..0x10
-    const ENGINES: [u32; 9] = [1, 0x16, 0x17, 0x18, 0x19, 0x0d, 0x0e, 0x0f, 0x10];
-    let cap = ((params.len() - 4) / 4).min(ENGINES.len());
-    wr32(params, 0, cap as u32);
-    for (i, &eng) in ENGINES[..cap].iter().enumerate() {
-        wr32(params, 4 + i * 4, eng);
-    }
+    let max_len = params.len().saturating_sub(dst_off).saturating_sub(1);
+    let trimmed = src.strip_suffix(b"\0").unwrap_or(src);
+    let n = trimmed.len().min(max_len);
+    params[dst_off..dst_off + n].copy_from_slice(&trimmed[..n]);
     NvStatus::OK
 }
 
@@ -503,16 +762,42 @@ fn handle_fb_info_v2(specs: &ChipSpecs, params: &mut [u8]) -> NvStatus {
         let base = 4 + i * 8;
         let idx = rd32(params, base);
         let val = match idx {
-            0x00 => specs.vram_mb * 1024, // RAM_SIZE (KiB)
-            0x01 => specs.vram_mb * 1024, // TOTAL_RAM_SIZE (KiB)
-            0x02 => specs.vram_mb * 1024, // HEAP_SIZE (KiB)
-            0x07 => specs.bus_width_bits, // BUS_WIDTH
-            0x09 => specs.vram_mb * 1024, // BAR1_SIZE (KiB, Resizable BAR unlocked!)
+            // Linux nvdriver PR #824: NV2080_CTRL_FB_INFO_INDEX_RAM_SIZE (0x07) is physical VRAM KiB,
+            // BUS_WIDTH is 0x05, HEAP_SIZE is 0x13. Keep 0x00..0x02/0x09 aliases for legacy callers.
+            0x00 | 0x01 | 0x02 | 0x07 | 0x09 | 0x13 => specs.vram_mb * 1024,
+            0x05 => specs.bus_width_bits, // BUS_WIDTH
             _ => 0,
         };
         wr32(params, base + 4, val);
     }
     NvStatus::OK
+}
+
+/// PCI subsystem word `(device << 16) | vendor`. The probed value when there
+/// is one. `0x1761:19da` is the board the GB202 capture was taken on: it stays
+/// the answer for a GB202 whose subsystem was not probed and for the missing
+/// identity, and no other chip inherits it (zero: not known).
+pub(super) fn pci_subsys_id(identity: Option<ProbedIdentity>) -> u32 {
+    match identity {
+        Some(id) if id.pci_subsys_id != 0 => id.pci_subsys_id,
+        _ if specs_are_gb202(identity) => 0x1761_19da,
+        _ => 0,
+    }
+}
+
+/// PCI revision byte as the chip reports it (`major << 4 | minor`). `0xa1`
+/// (A1) is the captured GB202 and the missing identity.
+pub(super) fn pci_revision(identity: Option<ProbedIdentity>) -> u32 {
+    identity.map_or(0xa1, |id| {
+        (id.boot_id.major_rev << 4) | (id.boot_id.minor_rev & 0xf)
+    })
+}
+
+/// Chip `0x1b2`, or the missing identity of the default 5090. Chip facts do
+/// not depend on the firmware ABI, so unlike `capabilities::gb202` this does
+/// not look at it.
+pub(super) fn specs_are_gb202(identity: Option<ProbedIdentity>) -> bool {
+    identity.is_none_or(|id| id.boot_id.chip_id == 0x1b2)
 }
 
 #[inline(never)]
@@ -538,14 +823,18 @@ fn handle_mc_arch_info(identity: Option<ProbedIdentity>, params: &mut [u8]) -> N
 }
 
 #[inline(never)]
-fn handle_bus_pci_info(specs: &ChipSpecs, params: &mut [u8]) -> NvStatus {
+fn handle_bus_pci_info(
+    identity: Option<ProbedIdentity>,
+    specs: &ChipSpecs,
+    params: &mut [u8],
+) -> NvStatus {
     if params.len() < 16 {
         return NvStatus::INVALID_ARGUMENT;
     }
     let pci_dev_id = (u32::from(specs.pci_device_id) << 16) | 0x10de;
     wr32(params, 0x00, pci_dev_id);
-    wr32(params, 0x04, 0x1761_19da); // subsys
-    wr32(params, 0x08, 0xa1); // rev
+    wr32(params, 0x04, pci_subsys_id(identity)); // subsys
+    wr32(params, 0x08, pci_revision(identity)); // rev
     wr32(params, 0x0c, u32::from(specs.pci_device_id)); // pciExtDeviceId (live-verified [O])
     NvStatus::OK
 }
@@ -560,11 +849,7 @@ fn handle_bus_pci_bar_info(specs: &ChipSpecs, params: &mut [u8]) -> NvStatus {
     // 4 BARs matching live RTX 5090: BAR0 64 MiB, BAR1 full ReBAR VRAM, BAR2 32 MiB, BAR3 IO
     wr32(params, 0x00, 4);
     // Each entry is 24 bytes starting at +0x08: [flags:u32, barSizeMB:u32, barSizeBytes:u64, barOffset:u64]
-    let bar0_mb: u32 = if specs.pci_device_id == 0x2b85 {
-        64
-    } else {
-        16
-    };
+    let bar0_mb: u32 = specs.bar0_mb;
     let bar0_bytes = u64::from(bar0_mb) << 20;
     let bar1_mb = specs.vram_mb;
     let bar1_bytes = u64::from(bar1_mb) << 20;
@@ -605,11 +890,122 @@ fn handle_bus_info_v2(specs: &ChipSpecs, params: &mut [u8]) -> NvStatus {
             0x01 => specs.pcie_lanes, // PCIE_GPU_LINK_LINECAPS / width
             0x02 => specs.pcie_gen,   // PCIE_GEN
             0x03 => P2P_CAPS_UNLOCKED_MASK,
+            0x0b => 0x01,        // COHERENT_DMA_FLAGS (supported)
+            0x0c => 0x01,        // NONCOHERENT_DMA_FLAGS (supported)
+            0x0d => 0x0001_0000, // GPU_GART_SIZE (64 GiB in MiB -> unlocks 64-bit WDDM sysmem pool)
+            0x32 => 0,           // GPU_GART_SIZE_HI (MiB high 32 bits)
             _ => 0,
         };
         wr32(params, base + 4, val);
     }
     NvStatus::OK
+}
+
+#[inline(never)]
+fn fill_gr_info_entries_specs(specs: &ChipSpecs, entries: &mut [u8]) {
+    let count = entries.len() / 8;
+    let warps_per_sm = (specs.max_threads_per_sm / 32).max(32);
+    let sm_arch_id: u32 = match specs.cc_major {
+        7 => 0x0700,
+        8 => 0x0809,
+        9 => 0x0900,
+        // GB202 (stock 621.01 qai_ump_stock.bin +0x024F) and GB206 ([O] #141):
+        // the Blackwell2 compute capability 12.x rows.
+        12 => 0x0a04,
+        // Pascal, Maxwell, Blackwell1 and Rubin rows: not measured, and they do
+        // not inherit the Blackwell2 word.
+        _ => 0,
+    };
+    // 11 GPCs is the captured GB202 (12 in the litter, one floorswept). The
+    // other rows keep the estimate of 8 they had; a row without an SM count
+    // reports none.
+    let gpc_count: u32 = match specs.sm_count {
+        0 => 0,
+        _ if specs.gb202_row => 11,
+        _ => 8,
+    };
+    let tpc_count: u32 = if specs.sm_count == 0 {
+        0
+    } else {
+        (specs.sm_count / 2).max(1)
+    };
+    // Indices 0x14..=0x19 are the per-chip litter counts of the GB202 capture
+    // (GPCs 12, FBPs 8, ZCULL banks 4, TPCs per GPC 8 and the two FBP words).
+    // They are physical counts of that die, so no other row reports them.
+    let litter = |v: u32| if specs.gb202_row { v } else { 0 };
+    let total_lanes: u32 = specs.sm_count.saturating_mul(128);
+    // Exact NV2080_CTRL_GR_INFO_INDEX_* values verified against stock nvlddmkm.sys (621.01) on RTX 5090 / GB202.
+    for i in 0..count {
+        let base = i * 8;
+        let idx = rd32(entries, base);
+        let val = match idx {
+            0x00 => 0x0001,         // MAXCLIPS
+            0x01 => 0x0000,         // MIN_ATTRS_BUG_261894
+            0x02 => 0x0000,         // XBUF_MAX_SLICES_PER_GPC
+            0x03 => 0x0200,         // BUFFER_ALIGNMENT
+            0x04 => 0x0000,         // SWIZZLE_ALIGNMENT
+            0x05 => 0x0010,         // VERTEX_CACHE_SIZE
+            0x07 => gpc_count,      // SHADER_PIPE_COUNT (11 GPCs on GB202)
+            0x08 => specs.sm_count, // SHADER_PIPE_SUB_COUNT (170 SMs on GB202)
+            0x09 => tpc_count,      // THREAD_STACK_SCALING_FACTOR / TPC count (85)
+            0x0c => sm_arch_id,     // SM_VERSION (0x0a04 on GB202)
+            0x0d => warps_per_sm,   // MAX_WARPS_PER_SM (48 on GB202)
+            0x0e => 0x0020,
+            0x0f => 0x00a0,
+            0x10 => 0x00a0,
+            0x11 => 0x0020,
+            0x12 => 0x0020,
+            0x14 => litter(0x000c), // LITTER_NUM_GPCS (12)
+            0x15 => litter(0x0008), // LITTER_NUM_TPC_PER_GPC (8)
+            0x16 => litter(0x0004), // LITTER_NUM_ZCULL_BANKS_PER_GPC (4)
+            0x17 => litter(0x0008),
+            0x18 => litter(0x0001),
+            0x19 => litter(0x0008),
+            0x1a => 0x0001,
+            0x1b => 0x0008,
+            0x1c => 0x0004,
+            0x1d => total_lanes, // TotalLaneCount (0x5500 = 21760 on GB202)
+            0x1e => 0x0002,
+            0x1f => 0x0002,
+            0x20 => 0x0002, // LITTER_NUM_SM_PER_TPC (2)
+            0x21 => 0x0004,
+            0x22 => specs.sm_count, // SM_COUNT (170 on GB202)
+            0x23 => specs.sm_count.saturating_mul(4), // 0x2a8 = 680 on GB202
+            0x24 => 0x0004,
+            0x25 => 0x0010,
+            0x26 => 0x0008,
+            0x27 => 0x0001,
+            0x28 => 0x0002,
+            0x29 => 0x0002,
+            0x2a => 0x0008,
+            0x2b => 0x0001,
+            0x2c => 0x0040,
+            0x2d => 0x0002,
+            0x2e => 0x0040,
+            0x2f => 0x0010,
+            0x30 => 0x000c,
+            0x31 => 0x0008,
+            0x32 => 0x0004,
+            0x33 => 0x0004,
+            0x34 => 0x000f,
+            0x35 => 0x0004,
+            0x36 => 0x000c,
+            0x37 => 0x0008,
+            0x38 => 0x000c,
+            0x39 => 0x0004,
+            0x3a => 0x0001,
+            _ => 0,
+        };
+        wr32(entries, base + 4, val);
+    }
+}
+
+/// Fills an array of `NV2080_CTRL_GR_INFO` `(index: u32, data: u32)` pairs for
+/// `NV2080_CTRL_CMD_GR_GET_INFO` (`0x2080_1201`) and `GR_GET_INFO_V2`.
+#[inline(never)]
+pub fn fill_gr_info_entries(identity: Option<ProbedIdentity>, entries: &mut [u8]) {
+    let specs = chip_specs(identity);
+    fill_gr_info_entries_specs(&specs, entries);
 }
 
 #[inline(never)]
@@ -622,20 +1018,34 @@ fn handle_gr_info_v2(specs: &ChipSpecs, params: &mut [u8]) -> NvStatus {
     if count > max_items {
         return NvStatus::INVALID_ARGUMENT;
     }
-    for i in 0..count {
-        let base = 4 + i * 8;
-        let idx = rd32(params, base);
-        let val = match idx {
-            0x00 => specs.sm_count,
-            0x01 => 32, // warp size
-            0x02 => specs.max_threads_per_sm,
-            0x03 => specs.cc_major,
-            0x04 => specs.cc_minor,
-            _ => 0,
-        };
-        wr32(params, base + 4, val);
-    }
+    fill_gr_info_entries_specs(specs, &mut params[4..4 + count * 8]);
     NvStatus::OK
+}
+
+/// `NV2080_CTRL_CMD_GR_GET_ZCULL_INFO` (40 B = 10 dwords), verified live on GB202.
+pub(super) const GB202_ZCULL_INFO: [u32; 10] = [
+    0x550, 0x20, 0x2a80, 0x1400, 0x160, 0x180, 0x900, 0x10, 0x550, 0x40,
+];
+
+/// Rated `(graphics, memory, video)` clocks in kHz for the replies that carry
+/// all three. 2407 / 14001 / 1950 MHz is the captured GB202 triple (the
+/// missing identity keeps it); Volta, Hopper and Ada have their own. GB206
+/// has the two observed clocks of its row and no video clock; every other
+/// row is unmeasured and reads zero.
+pub(super) fn rated_clocks_khz(identity: Option<ProbedIdentity>) -> (u32, u32, u32) {
+    if specs_are_gb202(identity) {
+        return (2_407_000, 14_001_000, 1_950_000);
+    }
+    match identity.map(|id| id.arch_family) {
+        Some(ArchFamily::Volta) => (1_530_000, 877_000, 1_350_000),
+        Some(ArchFamily::Hopper) => (1_980_000, 2_619_000, 1_650_000),
+        Some(ArchFamily::Ada) => (2_520_000, 10_501_000, 1_950_000),
+        Some(ArchFamily::Blackwell2) => {
+            let (gr, mem) = chip_specs(identity).clocks_khz;
+            (gr, mem, 0)
+        }
+        _ => (0, 0, 0),
+    }
 }
 
 #[inline(never)]
@@ -672,58 +1082,16 @@ fn handle_thermal_temp(params: &mut [u8]) -> NvStatus {
 }
 
 #[inline(never)]
-fn handle_gpu_gid_info(specs: &ChipSpecs, params: &mut [u8]) -> NvStatus {
-    // Live-verified [O] NV2080_CTRL_GPU_GET_GID_INFO_PARAMS (621.01, 268 B):
-    // +0x00 index, +0x04 flags (bit 0 = ASCII "GPU-..." format), +0x08 length, +0x0c data[...]
-    if params.len() < 28 {
-        return NvStatus::INVALID_ARGUMENT;
-    }
-    let flags = rd32(params, 0x04);
-    if (flags & 1) != 0 && params.len() >= 0x0c + 41 {
-        const ASCII_GID: &[u8; 41] = b"GPU-4e562b85-aa12-0005-8001-10de00000001\0";
-        wr32(params, 0x08, ASCII_GID.len() as u32);
-        params[0x0c..0x0c + ASCII_GID.len()].copy_from_slice(ASCII_GID);
-        return NvStatus::OK;
-    }
-    wr32(params, 0x08, 16);
-    // Deterministic 16-byte GPU UUID derived from PCI device ID + SM count.
-    let uuid: [u8; 16] = [
-        0x4e,
-        0x56,
-        (specs.pci_device_id >> 8) as u8,
-        (specs.pci_device_id & 0xff) as u8,
-        (specs.sm_count & 0xff) as u8,
-        specs.cc_major as u8,
-        specs.cc_minor as u8,
-        specs.pcie_gen as u8,
-        0x80,
-        0x01,
-        0x10,
-        0xde,
-        0x00,
-        0x00,
-        0x00,
-        0x01,
-    ];
-    params[0x0c..0x1c].copy_from_slice(&uuid);
-    NvStatus::OK
-}
-
-#[inline(never)]
 fn handle_clk_info(specs: &ChipSpecs, params: &mut [u8]) -> NvStatus {
     if params.len() < 12 {
         return NvStatus::INVALID_ARGUMENT;
     }
-    let sm_khz = if specs.pci_device_id == 0x2b85 {
-        2_407_000
-    } else {
-        1_530_000
-    };
-    let mem_khz = if specs.pci_device_id == 0x2b85 {
-        14_000_000
-    } else {
-        877_000
-    };
+    let (sm_khz, mem_khz) = specs.clocks_khz;
+    // Preserve params[0x04..0x10] (clkInfoListSize + NvP64 clkInfoList) when called as
+    // pointer-bearing NV2080_CTRL_CMD_CLK_GET_INFO (0x2080_1002); admin.rs marshals entries.
+    if params.len() == 16 && rd32(params, 0x04) > 0 && rd32(params, 0x04) <= 32 {
+        return NvStatus::OK;
+    }
     wr32(params, 0x00, 0x0000_0003); // GPC + MCLK domains
     wr32(params, 0x04, sm_khz);
     wr32(params, 0x08, mem_khz);
@@ -735,11 +1103,7 @@ fn handle_pmgr_power(specs: &ChipSpecs, params: &mut [u8]) -> NvStatus {
     if params.len() < 12 {
         return NvStatus::INVALID_ARGUMENT;
     }
-    let (draw_mw, limit_mw) = if specs.pci_device_id == 0x2b85 {
-        (42_000, 575_000)
-    } else {
-        (38_000, 300_000)
-    };
+    let (draw_mw, limit_mw) = specs.power_mw;
     wr32(params, 0x00, draw_mw);
     wr32(params, 0x04, limit_mw);
     wr32(params, 0x08, limit_mw);
@@ -756,6 +1120,78 @@ fn handle_nvlink_caps(identity: Option<ProbedIdentity>, params: &mut [u8]) -> Nv
         (1u64 << profile.max_links) - 1
     };
     crate::gpu::nvlink::encode_caps(profile, mask, mask, params)
+}
+
+/// Restore only the guest PCI identity on a successful firmware BUS reply.
+/// The PnP translated resource list supplies this bus via RmServer::set_gpu_id.
+/// Never use a zero data word as a missing-value marker. In particular,
+/// 0x14041ce9d..ced5 returns low and high halves independently in MiB.
+#[inline(never)]
+pub fn finish_bus_info(status: NvStatus, gpu_id: u32, params: &mut [u8]) -> NvStatus {
+    if status != NvStatus::OK {
+        return status;
+    }
+    if params.len() != 0x1a4 {
+        return NvStatus::INVALID_ARGUMENT;
+    }
+    let count = rd32(params, 0) as usize;
+    if !(1..=52).contains(&count) {
+        return NvStatus::INVALID_ARGUMENT;
+    }
+    for entry in params[4..4 + 8 * count].as_chunks_mut::<8>().0 {
+        if rd32(entry, 0) == 0x0f {
+            wr32(entry, 4, (gpu_id >> 8) & 0xff);
+        }
+    }
+    status
+}
+
+// 621.01 CPU-side snapshot. Keep the pre-existing fallback for other chips.
+// V2 descriptors are 0x1a4 (BUS) and 0x404 (FB). The respective RM wrappers
+// at 0x14041d0a0 and 0x1404140bb reject zero and out-of-capacity counts.
+#[inline(never)]
+pub(super) fn indexed_gb202(
+    cmd_id: u32,
+    gpu_id: u32,
+    params: &mut [u8],
+    heap: Option<(super::framebuffer::Query, u32, u32)>,
+) -> NvStatus {
+    let bus = cmd_id == cmd::NV2080_CTRL_CMD_BUS_GET_INFO_V2;
+    let capacity = if bus { 52 } else { 128 };
+    if params.len() != 4 + 8 * capacity {
+        return NvStatus::INVALID_ARGUMENT;
+    }
+    let count = rd32(params, 0) as usize;
+    if !(1..=capacity).contains(&count) {
+        return NvStatus::INVALID_ARGUMENT;
+    }
+    for entry in params[4..4 + 8 * count].as_chunks_mut::<8>().0 {
+        let index = rd32(entry, 0);
+        let value = if bus {
+            if index >= 52 {
+                // 0x14041cf5e updates only the offending value and stops.
+                wr32(entry, 4, 0);
+                return NvStatus::INVALID_ARGUMENT;
+            }
+            super::capabilities::bus_entry(index, gpu_id)
+        } else {
+            if index >= 69 {
+                return NvStatus::NOT_SUPPORTED;
+            }
+            if let (Some((query, client, object)), Some(field)) =
+                (heap, super::framebuffer::Field::decode(index))
+            {
+                match query(gpu_id, client, object, field) {
+                    Ok(value) => value,
+                    Err(status) => return status,
+                }
+            } else {
+                super::capabilities::fb_entry(index, super::capabilities::GB202_RAM_KIB)
+            }
+        };
+        wr32(entry, 4, value);
+    }
+    NvStatus::OK
 }
 
 /// Dispatches core `NV0000` / `NV0080` / `NV2080` RM controls on `params` in-place.
@@ -775,6 +1211,27 @@ pub fn dispatch_rm_control_with_gpu_id(
     control_cmd: u32,
     params: &mut [u8],
 ) -> NvStatus {
+    dispatch_registered(
+        identity,
+        &super::identity::Registration::active(gpu_id),
+        None,
+        control_cmd,
+        params,
+    )
+}
+
+#[inline(never)]
+pub(super) fn dispatch_registered(
+    identity: Option<ProbedIdentity>,
+    registration: &super::identity::Registration,
+    storage: Option<super::ControlStorage>,
+    control_cmd: u32,
+    params: &mut [u8],
+) -> NvStatus {
+    if super::identity::Registration::size(control_cmd).is_some() {
+        return registration.query(control_cmd, params, storage);
+    }
+    let gpu_id = registration.id;
     let specs = chip_specs(identity);
     match control_cmd {
         cmd::NV0000_CTRL_CMD_SYSTEM_GET_BUILD_VERSION => handle_sys_build_version(params),
@@ -782,18 +1239,6 @@ pub fn dispatch_rm_control_with_gpu_id(
             handle_sys_p2p_caps(params)
         }
         cmd::NV0000_CTRL_CMD_SYSTEM_GET_FEATURES => handle_sys_features(params),
-        cmd::NV0000_CTRL_CMD_GPU_GET_ATTACHED_IDS | cmd::NV0000_CTRL_CMD_GPU_GET_PROBED_IDS => {
-            handle_gpu_attached_ids(gpu_id, params)
-        }
-        cmd::NV0000_CTRL_CMD_GPU_GET_ID_INFO => handle_gpu_id_info(gpu_id, params, false),
-        cmd::NV0000_CTRL_CMD_GPU_GET_ID_INFO_V2 => handle_gpu_id_info(gpu_id, params, true),
-        cmd::NV0000_CTRL_CMD_GPU_GET_ACTIVE_DEVICE_IDS => {
-            if params.len() < 4 {
-                return NvStatus::INVALID_ARGUMENT;
-            }
-            wr32(params, 0, 1); // bit 0 = device 0 active
-            NvStatus::OK
-        }
         cmd::NV0000_CTRL_CMD_GPU_GET_VIDEO_LINKS => {
             if params.len() < 8 {
                 return NvStatus::INVALID_ARGUMENT;
@@ -802,20 +1247,10 @@ pub fn dispatch_rm_control_with_gpu_id(
             wr32(params, 4, 0);
             NvStatus::OK
         }
+        // Stateless callers have no active adapter. The live RM server
+        // provides its own captured instance after checking object ownership.
         cmd::NV0000_CTRL_CMD_SYSTEM_GET_CPU_INFO => {
-            if params.len() < 108 {
-                return NvStatus::INVALID_ARGUMENT;
-            }
-            params[0..93].fill(0);
-            params[96..101].fill(0);
-            params[104..108].fill(0);
-            NvStatus::OK
-        }
-        cmd::NV0000_CTRL_CMD_GPU_GET_UUID_FROM_GPU_ID => {
-            if params.len() < 0x10c {
-                return NvStatus::INVALID_ARGUMENT;
-            }
-            NvStatus::OK
+            super::cpu::CpuInfo::EMPTY.write_control(params)
         }
         cmd::NV0000_CTRL_CMD_GSYNC_GET_ATTACHED_IDS => {
             if params.len() < 16 {
@@ -830,22 +1265,6 @@ pub fn dispatch_rm_control_with_gpu_id(
             }
             NvStatus::OK
         }
-        cmd::NV0000_CTRL_CMD_GPU_ATTACH_IDS => {
-            if params.len() >= 0x84 {
-                wr32(params, 0x80, u32::MAX); // failedId = NV0000_CTRL_GPU_INVALID_ID
-            }
-            NvStatus::OK
-        }
-        cmd::NV0000_CTRL_CMD_GPU_DETACH_IDS
-        | cmd::NV0000_CTRL_CMD_GPU_ASYNC_ATTACH_ID
-        | cmd::NV0000_CTRL_CMD_GPU_WAIT_ATTACH_ID => NvStatus::OK,
-        cmd::NV0000_CTRL_CMD_GPU_GET_INIT_STATUS | cmd::NV0000_CTRL_CMD_GPU_GET_DRAIN_AND_RESET => {
-            if params.len() >= 12 {
-                wr32(params, 0x04, 0); // status = NV_OK / not draining
-                wr32(params, 0x08, 0);
-            }
-            NvStatus::OK
-        }
         cmd::NV0080_CTRL_CMD_GPU_GET_NUM_SUBDEVICES => {
             if params.len() < 4 {
                 return NvStatus::INVALID_ARGUMENT;
@@ -854,28 +1273,31 @@ pub fn dispatch_rm_control_with_gpu_id(
             NvStatus::OK
         }
         cmd::NV0080_CTRL_CMD_GPU_GET_VIRTUALIZATION_MODE => {
-            if params.len() < 4 {
-                return NvStatus::INVALID_ARGUMENT;
+            // 140EB2800 and 140402BB1. A missing GPU fails before
+            // either caller-owned DWORD is touched (14042933B).
+            if params.len() != 8 {
+                return NvStatus(0x3a);
             }
-            wr32(params, 0, 0); // NONE / bare-metal (no hypervisor penalty)
+            let Some(device) = registration.virtualization else {
+                return NvStatus::INVALID_ARGUMENT;
+            };
+            wr32(params, 0, device.mode(None));
             NvStatus::OK
         }
-        cmd::NV0080_CTRL_CMD_GPU_GET_CLASSLIST_V2 => handle_dev_classlist(params),
-        cmd::NV0080_CTRL_CMD_FB_GET_CAPS_V2 | cmd::NV0080_CTRL_CMD_FIFO_GET_CAPS_V2 => {
-            if params.len() < 4 {
-                return NvStatus::INVALID_ARGUMENT;
+        cmd::NV0080_CTRL_CMD_GPU_GET_CLASSLIST_V2 => handle_dev_classlist(identity, params),
+        cmd::NV0080_CTRL_CMD_FB_GET_CAPS_V2
+        | cmd::NV0080_CTRL_CMD_FIFO_GET_CAPS_V2
+        | cmd::NV0080_CTRL_CMD_HOST_GET_CAPS_V2
+        | cmd::NV0080_CTRL_CMD_GR_GET_CAPS_V2
+        | cmd::NV2080_CTRL_CMD_FB_GET_GPU_CACHE_INFO => {
+            if super::capabilities::gb202(identity) {
+                super::capabilities::control(control_cmd, params)
+            } else {
+                NvStatus::NOT_SUPPORTED
             }
-            params.fill(0);
-            params[0] = 0x01; // Resizable BAR / baseline cap bit
-            NvStatus::OK
         }
-        cmd::NV0080_CTRL_CMD_DMA_GET_CAPS => {
-            if params.len() < 8 {
-                return NvStatus::INVALID_ARGUMENT;
-            }
-            params.fill(0);
-            wr32(params, 0, if specs.uses_gsp { 57 } else { 49 }); // GPU VA bits
-            NvStatus::OK
+        cmd::NV0080_CTRL_CMD_DMA_ADV_SCHED_GET_VA_CAPS | cmd::NV0080_CTRL_CMD_DMA_GET_CAPS => {
+            super::dma::control(identity, control_cmd, params, None)
         }
         cmd::NV2080_CTRL_CMD_GPU_GET_NAME_STRING => handle_gpu_name(&specs, false, params),
         cmd::NV2080_CTRL_CMD_GPU_GET_SHORT_NAME_STRING => handle_gpu_name(&specs, true, params),
@@ -910,18 +1332,31 @@ pub fn dispatch_rm_control_with_gpu_id(
             }
             NvStatus::OK
         }
-        cmd::NV2080_CTRL_CMD_GPU_GET_ENGINES_V2 => handle_gpu_engines(params),
+        // No device inventory is available to the stateless helper.
+        cmd::NV2080_CTRL_CMD_GPU_GET_ENGINES_V2 => {
+            super::engines::EngineInventory::EMPTY.write(params)
+        }
+        // The property provider is internal. The equivalent user-mode R620
+        // request was denied before writing either attribute array.
+        super::engines::ATTR_CMD if params.len() == super::engines::ATTR_SIZE => NvStatus(0x1b),
         cmd::NV2080_CTRL_CMD_GPU_GET_INFO_V2 => handle_gpu_info_v2(identity, params),
         cmd::NV2080_CTRL_CMD_THERMAL_GET_TEMPERATURE
         | cmd::NV2080_CTRL_CMD_THERMAL_SYSTEM_EXECUTE_V2 => handle_thermal_temp(params),
         cmd::NV2080_CTRL_CMD_FIFO_GET_INFO => handle_fifo_info(params),
         cmd::NV2080_CTRL_CMD_GR_GET_INFO_V2 => handle_gr_info_v2(&specs, params),
+        cmd::NV2080_CTRL_CMD_FB_GET_INFO_V2 | cmd::NV2080_CTRL_CMD_BUS_GET_INFO_V2
+            if super::capabilities::gb202(identity) =>
+        {
+            indexed_gb202(control_cmd, gpu_id, params, None)
+        }
         cmd::NV2080_CTRL_CMD_FB_GET_INFO_V2 => handle_fb_info_v2(&specs, params),
         cmd::NV2080_CTRL_CMD_MC_GET_ARCH_INFO => handle_mc_arch_info(identity, params),
-        cmd::NV2080_CTRL_CMD_BUS_GET_PCI_INFO => handle_bus_pci_info(&specs, params),
+        cmd::NV2080_CTRL_CMD_BUS_GET_PCI_INFO => handle_bus_pci_info(identity, &specs, params),
         cmd::NV2080_CTRL_CMD_BUS_GET_PCI_BAR_INFO => handle_bus_pci_bar_info(&specs, params),
         cmd::NV2080_CTRL_CMD_BUS_GET_INFO_V2 => handle_bus_info_v2(&specs, params),
-        cmd::NV2080_CTRL_CMD_BUS_GET_C2C_INFO => {
+        cmd::NV2080_CTRL_CMD_BUS_GET_C2C_INFO
+        | 0x2080_012f
+        | cmd::NV2080_CTRL_CMD_CE_GET_CAPS_V2 => {
             if params.len() < 4 {
                 return NvStatus::INVALID_ARGUMENT;
             }
@@ -935,7 +1370,6 @@ pub fn dispatch_rm_control_with_gpu_id(
             wr32(params, 0, u32::from(specs.uses_gsp));
             NvStatus::OK
         }
-        cmd::NV2080_CTRL_CMD_GPU_GET_GID_INFO => handle_gpu_gid_info(&specs, params),
         cmd::NV2080_CTRL_CMD_GPU_GET_ACTIVE_PARTITION_IDS => {
             if params.len() < 4 {
                 return NvStatus::INVALID_ARGUMENT;
@@ -1006,6 +1440,572 @@ pub fn dispatch_rm_control_with_gpu_id(
             NvStatus::OK
         }
         cmd::NVA0BC_CTRL_CMD_NVENC_SW_SESSION_UPDATE_INFO => NvStatus::OK,
+        // NV0090 (KERNEL_GRAPHICS_CONTEXT) controls queried by nvoglv64.dll during vkCreateDevice
+        // (e.g. 0x0090_010B = set/configure graphics context property, 4-byte param).
+        0x0090_0100..=0x0090_01ff => NvStatus::OK,
+        0x2080_1213 | 0x2080_122b | 0x2080_0138 => {
+            // Wave 27 (Linux nvdriver PR #795): physical GPC ID -> TPC mask lookup.
+            // Stock non-MIG path returns NV_OK with mask 0 for fused or out-of-range physical GPCs.
+            if params.len() < 8 {
+                return NvStatus::INVALID_ARGUMENT;
+            }
+            let phys_gpc_id = rd32(params, 0);
+            let active_gpc_mask: u32 = match identity.map(|id| id.arch_family) {
+                // GB202: 11 active GPCs (GPC11 floorswept). The other Blackwell2
+                // dies have no capture: every physical GPC reads as absent.
+                Some(ArchFamily::Blackwell2) if specs.gb202_row => 0x07ff,
+                Some(ArchFamily::Blackwell2) => 0,
+                Some(ArchFamily::Ada | ArchFamily::Hopper) => 0x0fff,
+                _ => 0x003f,
+            };
+            let tpc_mask: u32 = if phys_gpc_id < 32 && ((active_gpc_mask >> phys_gpc_id) & 1) != 0 {
+                0x00ff
+            } else {
+                0
+            };
+            wr32(params, 4, tpc_mask);
+            NvStatus::OK
+        }
+        0x2080_1206 => {
+            // NV2080_CTRL_CMD_GR_GET_ZCULL_INFO (40 B = 10 dwords, verified live on GB202):
+            // widthAlignPixels, heightAlignPixels, pixelSquaresByAliquots, aliquotTotal,
+            // zcullRegionByteMultiplier, zcullRegionHeaderSize, zcullSubregionHeaderSize,
+            // subregionCount, subregionWidthAlignPixels, subregionHeightAlignPixels.
+            if params.len() < 40 {
+                return NvStatus::INVALID_ARGUMENT;
+            }
+            // The geometry was captured on GB202 and nowhere else, so only that
+            // chip gets it. A started adapter of another chip sends
+            // this control to its firmware and never reaches this table.
+            if !specs.gb202_row {
+                return NvStatus::NOT_SUPPORTED;
+            }
+            for (i, &v) in GB202_ZCULL_INFO.iter().enumerate() {
+                wr32(params, i * 4, v);
+            }
+            NvStatus::OK
+        }
+        0x2080_1207 => {
+            // NV2080_CTRL_CMD_GR_CTXSW_PM_MODE. The 621.47 export record
+            // 140ee1ae0 gives 18h bytes. Host RM (1403e7d30) resolves the
+            // channel and then forwards the control. No D3D client sends it
+            // (621.47 Steel Nomad transcript). `0x0100_016d` is its only
+            // miniport-side issuer (141912220). Answered locally.
+            if params.len() < 24 {
+                return NvStatus::INVALID_ARGUMENT;
+            }
+            NvStatus::OK
+        }
+        0x2080_1208 => {
+            // NV2080_CTRL_CMD_GR_CTXSW_ZCULL_BIND (18h, export record 140ee1b00):
+            // { hClient, hChannel, vMemPtr: u64, zcullMode }. The miniport
+            // issues the bind for its own channels (`HwExec::bind_gr_zcull`,
+            // 621.47 14198d0e0). A client-issued bind is answered locally and
+            // does not reach the firmware. The 621.47 D3D UMD sends none.
+            if params.len() < 24 {
+                return NvStatus::INVALID_ARGUMENT;
+            }
+            NvStatus::OK
+        }
+        0x2080_9001 => {
+            // NV2080_CTRL_CMD_CLK_GET_DOMAINS (8 B, REA 1030 14194ec85):
+            // Supported RM-domain mask returned at +0 (GPCCLK | MCLK | NVDCLK).
+            if params.len() < 8 {
+                return NvStatus::INVALID_ARGUMENT;
+            }
+            wr32(params, 0, 0x0010_1010);
+            wr32(params, 4, 0);
+            NvStatus::OK
+        }
+        0x2080_9004 => {
+            // NV2080_CTRL_CMD_CLK_GET_INFO_V2 (0x608 B, REA 1030 14194f1a8..14194f255):
+            // Count at +4, records at +8, stride 0x30, RM selector at +4, current kHz at +8.
+            if params.len() < 8 {
+                return NvStatus::INVALID_ARGUMENT;
+            }
+            let count = rd32(params, 4).min(32) as usize;
+            let (gr_khz, mem_khz, vid_khz) = rated_clocks_khz(identity);
+            for i in 0..count {
+                let base = 8 + i * 0x30;
+                if base + 0x30 > params.len() {
+                    break;
+                }
+                let rm_dom = rd32(params, base + 4);
+                let freq = match rm_dom {
+                    0x0000_0001 | 0x0000_1000 => gr_khz,
+                    0x0000_0010 => mem_khz,
+                    0x0010_0000 => vid_khz,
+                    _ => 0,
+                };
+                wr32(params, base + 8, freq);
+            }
+            NvStatus::OK
+        }
+        0x2080_9009 => {
+            // NV2080_CTRL_CMD_CLK_GET_PUBLIC_DOMAINS (8 B, verified live on GB202: [0x0, 0xd])
+            if params.len() < 8 {
+                return NvStatus::INVALID_ARGUMENT;
+            }
+            wr32(params, 0, 0);
+            wr32(params, 4, 0x0d); // graphics (1) | memory (4) | video (8)
+            NvStatus::OK
+        }
+        0x2080_9064 => {
+            // NV2080_CTRL_CMD_CLK_GET_PUBLIC_DOMAINS_INFO (0x208 B, REA 1030 14194e928..14194ec85):
+            // Count at +4, records at +8, stride 0x10:
+            //   +0 public selector (1/4/8), +4 mapped RM selector, +8 flags, +c scaling factor.
+            if params.len() < 8 {
+                return NvStatus::INVALID_ARGUMENT;
+            }
+            let count = rd32(params, 4).min(32) as usize;
+            for i in 0..count {
+                let base = 8 + i * 0x10;
+                if base + 0x10 > params.len() {
+                    break;
+                }
+                let pub_dom = rd32(params, base);
+                let (rm_dom, factor) = match pub_dom {
+                    0x01 => (0x0000_1000u32, 100u32),
+                    0x04 => (0x0000_0010u32, 100u32),
+                    0x08 => (0x0010_0000u32, 100u32),
+                    _ => (0, 0),
+                };
+                wr32(params, base + 4, rm_dom);
+                wr32(params, base + 8, 0);
+                wr32(params, base + 12, factor);
+            }
+            NvStatus::OK
+        }
+        0x2080_e0af | 0x2080_a0a4 => {
+            // NV2080_CTRL_CMD_PERF_LIMITS_SET_STATUS (0x2080_e0af, nvidia-smi -lgc) &
+            // NV2080_CTRL_CMD_PERF_BOOST (0x2080_a0a4): accept on pre-GSP, forwarded to GSP-RM on Turing+.
+            if params.len() < 4 {
+                return NvStatus::INVALID_ARGUMENT;
+            }
+            NvStatus::OK
+        }
+        0x00fe_0101 => {
+            // NV00FE_CTRL_CMD_SUBMIT_OPERATIONS (NV_MEMORY_MAPPER, Linux PR #838 / Vulkan sparse bind):
+            // Enforce admission cap (<= 256 ops per batch) and return NV_OK.
+            if params.len() < 8 {
+                return NvStatus::INVALID_ARGUMENT;
+            }
+            let op_count = rd32(params, 0);
+            if op_count > 256 {
+                return NvStatus::INVALID_ARGUMENT;
+            }
+            wr32(params, 4, op_count); // operationsProcessedCount
+            NvStatus::OK
+        }
+        0x00fe_0102 => {
+            // NV00FE_CTRL_CMD_RESIZE_QUEUE (NV_MEMORY_MAPPER, Linux PR #838): cap queue size <= 4096.
+            if params.len() < 4 {
+                return NvStatus::INVALID_ARGUMENT;
+            }
+            let new_size = rd32(params, 0);
+            if new_size == 0 || new_size > 4096 {
+                return NvStatus::INVALID_ARGUMENT;
+            }
+            NvStatus::OK
+        }
+        0x0000_0293 => {
+            // NV0000_CTRL_CMD_SYSTEM_GET_P2P_CAPS_MATRIX (Datacenter/Tesla 582.99 / 621.14):
+            // Report full unlocked P2P read/write/atomics (0x7) across all queried GPU pairs.
+            if params.len() < 16 {
+                return NvStatus::INVALID_ARGUMENT;
+            }
+            let a_cnt = rd32(params, 0).min(8) as usize;
+            let b_cnt = rd32(params, 4).min(8) as usize;
+            for i in 0..a_cnt {
+                for j in 0..b_cnt {
+                    let off = 0x48 + (i * 8 + j) * 4;
+                    if off + 4 <= params.len() {
+                        wr32(params, off, 0x0000_0007); // READ | WRITE | ATOMICS unlocked
+                    }
+                }
+            }
+            NvStatus::OK
+        }
+        0x0000_027c | 0x0080_028a => {
+            // NV0000_CTRL_CMD_GPU_SET_PERSISTENT_MODE & TCC/compute mode query (582.99 / 621.14).
+            NvStatus::OK
+        }
+        0x2080_2080 => {
+            // NV2080_CTRL_CMD_PERF_GET_VIRTUAL_PSTATE_INFO (Linux nvdriver PR #797):
+            // For virtual P-state 0x400 (TURBO_BOOST), return GB202/arch boost frequency in kHz.
+            if params.len() < 16 {
+                return NvStatus::INVALID_ARGUMENT;
+            }
+            let vpstate_id = rd32(params, 0);
+            let boost_khz = rated_clocks_khz(identity).0;
+            let freq = if vpstate_id == 0x400 || vpstate_id == 0x100 {
+                boost_khz
+            } else {
+                boost_khz / 2
+            };
+            wr32(params, 4, 0); // pstate index P0
+            wr32(params, 8, freq);
+            wr32(params, 12, freq);
+            NvStatus::OK
+        }
+        0x2080_2081 | 0x2080_2082 => {
+            // NV2080_CTRL_CMD_PERF_GET/SET_PSTATES20_DATA
+            if params.len() < 8 {
+                return NvStatus::INVALID_ARGUMENT;
+            }
+            NvStatus::OK
+        }
+        0x2080_3003 | 0x2080_3004 | 0x2080_3006 => {
+            // NVLink error info / counters / inband data (582.99 / 621.14 Datacenter)
+            if params.len() < 4 {
+                return NvStatus::INVALID_ARGUMENT;
+            }
+            NvStatus::OK
+        }
+        0x2080_3402 => {
+            // ECC detailed error counts & client-exposed counters (582.99 / 621.14 Datacenter)
+            if params.len() < 8 {
+                return NvStatus::INVALID_ARGUMENT;
+            }
+            NvStatus::OK
+        }
+        0x2080_3701..=0x2080_3703 => {
+            // MIG / GPU Instance partition query & capacity (582.99 / 621.14 Datacenter)
+            if params.len() < 4 {
+                return NvStatus::INVALID_ARGUMENT;
+            }
+            NvStatus::OK
+        }
+        0x2080_e61e => {
+            // Never claim success on the local host fallback when neither GSP-RM nor a
+            // hardware power governor enforces the requested limit (ports nvdriver#2665, #222).
+            NvStatus::NOT_SUPPORTED
+        }
         _ => NvStatus::NOT_SUPPORTED,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::gpu::chip_arch::BootId;
+    use crate::gpu::gsp_rpc::GspAbiVersion;
+    use crate::rmapi::identity::Registration;
+
+    fn identity(
+        arch_family: ArchFamily,
+        boot42: u32,
+        pci_device_id: u16,
+        gsp_firmware: Option<&'static str>,
+    ) -> ProbedIdentity {
+        ProbedIdentity {
+            boot0: 0,
+            boot42,
+            boot_id: BootId::decode(0, boot42),
+            arch_family,
+            gsp_abi: GspAbiVersion::R580,
+            gsp_firmware,
+            pci_device_id,
+            pci_subsys_id: 0,
+        }
+    }
+
+    #[test]
+    fn power_limit_set_fallback_is_not_supported_without_power_governor() {
+        let mut params = [0u8; 12];
+        let cases = [
+            None,
+            Some(identity(ArchFamily::Maxwell2, 0x124 << 20, 0x17c8, None)),
+            Some(identity(ArchFamily::Pascal, 0x132 << 20, 0x1b06, None)),
+            Some(identity(ArchFamily::Volta, 0x140 << 20, 0x1db1, None)),
+            Some(identity(
+                ArchFamily::Turing,
+                0x162 << 20,
+                0x1e30,
+                Some("gsp_tu10x.bin"),
+            )),
+        ];
+        for id in cases {
+            assert_eq!(
+                dispatch_registered(id, &Registration::EMPTY, None, 0x2080_e61e, &mut params),
+                NvStatus::NOT_SUPPORTED
+            );
+        }
+    }
+
+    #[test]
+    fn quadro_rtx_6000_tu102gl_uses_260w_fallback_power_limit() {
+        let tu102gl = identity(
+            ArchFamily::Turing,
+            0x162 << 20,
+            0x1e30,
+            Some("gsp_tu10x.bin"),
+        );
+        let rtx2080ti = identity(
+            ArchFamily::Turing,
+            0x162 << 20,
+            0x1e04,
+            Some("gsp_tu10x.bin"),
+        );
+        let mut p = [0u8; 12];
+        assert_eq!(
+            dispatch_registered(
+                Some(tu102gl),
+                &Registration::EMPTY,
+                None,
+                cmd::NV2080_CTRL_CMD_PMGR_PWR_POLICY_LIMIT_GET,
+                &mut p
+            ),
+            NvStatus::OK
+        );
+        assert_eq!(rd32(&p, 0x04), 260_000);
+        assert_eq!(rd32(&p, 0x08), 260_000);
+
+        let mut p2 = [0u8; 12];
+        assert_eq!(
+            dispatch_registered(
+                Some(rtx2080ti),
+                &Registration::EMPTY,
+                None,
+                cmd::NV2080_CTRL_CMD_PMGR_PWR_POLICY_LIMIT_GET,
+                &mut p2
+            ),
+            NvStatus::OK
+        );
+        assert_eq!(rd32(&p2, 0x04), 300_000);
+        assert_eq!(rd32(&p2, 0x08), 300_000);
+    }
+
+    #[test]
+    fn dev_classlist_maps_turing_and_other_families_per_chip_profile() {
+        let query = |id: Option<ProbedIdentity>, out: &mut [u32; 200]| -> usize {
+            let mut buf = [0u8; 4 + 200 * 4];
+            assert_eq!(
+                dispatch_registered(
+                    id,
+                    &Registration::EMPTY,
+                    None,
+                    cmd::NV0080_CTRL_CMD_GPU_GET_CLASSLIST_V2,
+                    &mut buf,
+                ),
+                NvStatus::OK
+            );
+            let count = rd32(&buf, 0) as usize;
+            for (i, slot) in out[..count].iter_mut().enumerate() {
+                *slot = rd32(&buf, 4 + i * 4);
+            }
+            count
+        };
+
+        let mut scratch = [0u32; 200];
+        // TU102/TU104/TU106/TU116: Turing doorbell 0xc461 + media 0xc4b0/0xc4b7, no Blackwell IDs.
+        for (chip_id, dev) in [
+            (0x162, 0x1e04),
+            (0x164, 0x1e84),
+            (0x166, 0x1f08),
+            (0x168, 0x2182),
+        ] {
+            let id = identity(
+                ArchFamily::Turing,
+                chip_id << 20,
+                dev,
+                Some("gsp_tu10x.bin"),
+            );
+            let n = query(Some(id), &mut scratch);
+            let list = &scratch[..n];
+            for expected in [0xc46f, 0xc597, 0xc5b5, 0xc5c0, 0xc461, 0xc4b0, 0xc4b7] {
+                assert!(
+                    list.contains(&expected),
+                    "chip {chip_id:#x} missing {expected:#x}"
+                );
+            }
+            for stale in [
+                0xca6f, 0xce97, 0xcec0, 0xd1b0, 0xd1b7, 0xc361, 0xc3b0, 0xc3b7,
+            ] {
+                assert!(
+                    !list.contains(&stale),
+                    "chip {chip_id:#x} leaked {stale:#x}"
+                );
+            }
+        }
+
+        // TU117 uses 0xb4b7 NVENC instead of 0xc4b7 (#256, #274).
+        let tu117 = identity(
+            ArchFamily::Turing,
+            0x167 << 20,
+            0x1f91,
+            Some("gsp_tu10x.bin"),
+        );
+        let n = query(Some(tu117), &mut scratch);
+        let list_tu117 = &scratch[..n];
+        assert!(list_tu117.contains(&0xc461));
+        assert!(list_tu117.contains(&0xc4b0));
+        assert!(list_tu117.contains(&0xb4b7));
+        assert!(!list_tu117.contains(&0xc4b7));
+
+        // GA100 and GH100 have no NVENC class; GA102 and AD102 map their own media classes.
+        let ga100 = identity(
+            ArchFamily::Ampere,
+            0x170 << 20,
+            0x20b0,
+            Some("gsp_ga10x.bin"),
+        );
+        let n = query(Some(ga100), &mut scratch);
+        let list_ga100 = &scratch[..n];
+        assert!(list_ga100.contains(&0xc6b0));
+        assert!(list_ga100.contains(&0xc461));
+        assert!(!list_ga100.contains(&0xc7b7));
+
+        let ga102 = identity(
+            ArchFamily::Ampere,
+            0x172 << 20,
+            0x2204,
+            Some("gsp_ga10x.bin"),
+        );
+        let n = query(Some(ga102), &mut scratch);
+        let list_ga102 = &scratch[..n];
+        assert!(list_ga102.contains(&0xc7b0));
+        assert!(list_ga102.contains(&0xc7b7));
+
+        let gh100 = identity(
+            ArchFamily::Hopper,
+            0x180 << 20,
+            0x2330,
+            Some("gsp_ga10x.bin"),
+        );
+        let n = query(Some(gh100), &mut scratch);
+        let list_gh100 = &scratch[..n];
+        assert!(list_gh100.contains(&0xc661));
+        assert!(list_gh100.contains(&0xcdb0));
+        assert!(!list_gh100.contains(&0xc9b7));
+
+        // GM107 uses NVA0B0 / NVC0B7 and exposes no Volta+ usermode doorbell.
+        let gm107 = identity(ArchFamily::Maxwell1, 0x117 << 20, 0x1380, None);
+        let n = query(Some(gm107), &mut scratch);
+        let list_gm107 = &scratch[..n];
+        assert!(list_gm107.contains(&0xa0b0));
+        assert!(list_gm107.contains(&0xc0b7));
+        assert!(!list_gm107.contains(&0xc361));
+        assert!(!list_gm107.contains(&0xc461));
+
+        // Non-GB202 Blackwell2 chips split media classes at implementation < 0xb.
+        let gb206 = identity(
+            ArchFamily::Blackwell2,
+            0x1b6 << 20,
+            0x2f04,
+            Some("gsp_ga10x.bin"),
+        );
+        let n = query(Some(gb206), &mut scratch);
+        let list_gb206 = &scratch[..n];
+        for expected in [
+            0xca6f, 0xce97, 0xcab5, 0xcec0, 0xc761, 0xcfb0, 0xcfb7, 0xcfd1, 0xcffa,
+        ] {
+            assert!(
+                list_gb206.contains(&expected),
+                "GB206 missing {expected:#x}"
+            );
+        }
+        assert!(!list_gb206.contains(&0xd1b0));
+        assert!(!list_gb206.contains(&0xd1b7));
+
+        let gb20b = identity(
+            ArchFamily::Blackwell2,
+            0x1bb << 20,
+            0x2f80,
+            Some("gsp_ga10x.bin"),
+        );
+        let n = query(Some(gb20b), &mut scratch);
+        let list_gb20b = &scratch[..n];
+        for expected in [
+            0xca6f, 0xce97, 0xcab5, 0xcec0, 0xc761, 0xd1b0, 0xd1b7, 0xced0, 0xd1fa,
+        ] {
+            assert!(
+                list_gb20b.contains(&expected),
+                "GB20B missing {expected:#x}"
+            );
+        }
+        assert!(!list_gb20b.contains(&0xcfb0));
+        assert!(!list_gb20b.contains(&0xcfb7));
+
+        // GB202 on R620 stays on the captured classes::GB202 list unchanged.
+        let mut gb202 = identity(
+            ArchFamily::Blackwell2,
+            0x1b2 << 20,
+            0x2b85,
+            Some("gsp_ga10x.bin"),
+        );
+        gb202.gsp_abi = GspAbiVersion::R620;
+        let n = query(Some(gb202), &mut scratch);
+        assert_eq!(&scratch[..n], super::super::classes::GB202);
+
+        // Every class advertised by 0x0080_0292 across all families must be registered in
+        // allocation::lookup and allocatable under its expected RM parent (never INVALID_CLASS).
+        for (fam, chip_id, dev) in [
+            (ArchFamily::Maxwell1, 0x117, 0x1380),
+            (ArchFamily::Maxwell1, 0x118, 0x1341),
+            (ArchFamily::Maxwell2, 0x124, 0x13c0),
+            (ArchFamily::Pascal, 0x130, 0x15f8),
+            (ArchFamily::Pascal, 0x132, 0x1b06),
+            (ArchFamily::Volta, 0x140, 0x1d81),
+            (ArchFamily::Turing, 0x162, 0x1e04),
+            (ArchFamily::Turing, 0x167, 0x1f91),
+            (ArchFamily::Ampere, 0x170, 0x20b0),
+            (ArchFamily::Ampere, 0x172, 0x2204),
+            (ArchFamily::Ada, 0x192, 0x2684),
+            (ArchFamily::Hopper, 0x180, 0x2330),
+            (ArchFamily::Blackwell1, 0x1a0, 0x2900),
+            (ArchFamily::Blackwell2, 0x1b6, 0x2f04),
+            (ArchFamily::Blackwell2, 0x1bb, 0x2f80),
+            (ArchFamily::Rubin, 0x1c0, 0x3000),
+        ] {
+            let id = identity(fam, chip_id << 20, dev, None);
+            let n = query(Some(id), &mut scratch);
+            assert!(n >= 11, "chip {chip_id:#x} returned too few classes: {n}");
+            let mut srv = super::super::RmServer::new();
+            let c = srv.alloc_root(0).unwrap();
+            let h_dev = srv.alloc_object(c, c, 0x100, 0x0080).unwrap();
+            let h_sub = srv.alloc_object(c, h_dev, 0x101, 0x2080).unwrap();
+            let channel_class = scratch[6];
+            let h_chan = srv.alloc_object(c, h_dev, 0x102, channel_class).unwrap();
+            for (idx, &cls) in scratch[..n].iter().enumerate() {
+                assert!(
+                    super::super::allocation::lookup(cls).is_some(),
+                    "chip {chip_id:#x} advertised unregistered class {cls:#x}"
+                );
+                if matches!(cls, 0x0080 | 0x2080) || idx == 6 {
+                    continue;
+                }
+                let parent = match cls {
+                    0x503b => c,
+                    0x90f1 => h_dev,
+                    0xa0bc | 0xb2cc | 0xc361 | 0xc461 | 0xc661 | 0xc761 => h_sub,
+                    _ => h_chan,
+                };
+                let handle = 0x200 + idx as u32;
+                assert_eq!(
+                    srv.alloc_object(c, parent, handle, cls),
+                    Ok(handle),
+                    "chip {chip_id:#x} failed to allocate advertised class {cls:#x}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn normalize_ce_engine_type_covers_copy_and_comp_decomp_ranges() {
+        assert_eq!(normalize_ce_engine_type(0x09), Some(0x09));
+        assert_eq!(normalize_ce_engine_type(0x12), Some(0x12));
+        assert_eq!(normalize_ce_engine_type(0x34), Some(0x34));
+        assert_eq!(normalize_ce_engine_type(0x3d), Some(0x3d));
+        assert_eq!(normalize_ce_engine_type(0x40), Some(0x09));
+        assert_eq!(normalize_ce_engine_type(0x49), Some(0x12));
+        assert_eq!(normalize_ce_engine_type(0x4a), Some(0x34));
+        assert_eq!(normalize_ce_engine_type(0x53), Some(0x3d));
+        assert_eq!(normalize_ce_engine_type(0x00), None);
+        assert_eq!(normalize_ce_engine_type(0x01), None);
+        assert_eq!(normalize_ce_engine_type(0x13), None);
+        assert_eq!(normalize_ce_engine_type(0x33), None);
+        assert_eq!(normalize_ce_engine_type(0x3e), None);
+        assert_eq!(normalize_ce_engine_type(0x54), None);
     }
 }

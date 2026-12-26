@@ -23,7 +23,7 @@ def ntoskrnl_ffi_names(source: str) -> set[str]:
     in_extern = False
     depth = 0
     for line in source.splitlines():
-        if '#[link(name = "ntoskrnl")]' in line:
+        if 'link(name = "ntoskrnl")' in line:
             in_ntoskrnl = True
             continue
         if in_ntoskrnl and line.startswith("unsafe extern "):

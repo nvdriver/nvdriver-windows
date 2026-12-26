@@ -3,6 +3,14 @@
 //!
 //! Ported directly from `nvdriver/src/nvidia/src/gpu/gsp_boot.rs` (`#![no_std]`, `#![forbid(unsafe_code)]`).
 
+pub mod arguments;
+pub mod attempt;
+pub mod launch;
+pub mod radix;
+pub mod registry;
+pub mod request;
+pub mod wpr;
+
 use crate::gpu::chip_arch::ArchFamily;
 pub use crate::gpu::gsp_rpc::{GspAbiVersion, DEFAULT_GSP_ABI};
 
@@ -14,22 +22,29 @@ pub const GSP_FW_WPR_META_FLAG_BOOST_CLOCKS: u8 = 1 << 0;
 pub const GSP_FW_WPR_META_FLAG_SRIOV_ENABLED: u8 = 1 << 2;
 pub const GSP_FW_WPR_META_FLAG_MULTI_GPU_NVLE: u8 = 1 << 3;
 
+/// Registry key that turns [`boots_with_boost_clocks`] off with the value `0`
+/// (`NV_REG_STR_RM_BOOT_GSPRM_WITH_BOOST_CLOCKS`, `nvrm_registry.h`).
+pub const BOOST_CLOCKS_REGKEY: &[u8] = b"RmBootGspRmWithBoostClocks";
+
+/// `bBootGspRmWithBoostClocks` for a Booter boot (`kgspPopulateWprMeta_TU102`, identical across
+/// R580, R615, and R620; ports `nvdriver/nvdriver` `ee52b180`, issue `#234`):
+/// enabled for Turing, Ampere, and Ada chips unless the registry key is `0` or the board is
+/// `10de:20bb` with subsystem `10de:14a1`. IDs are packed as `device << 16 | vendor`.
+/// FMC boots (Hopper and later) never set the flag.
+pub const fn boots_with_boost_clocks(
+    regkey: Option<u32>,
+    pci_id: u32,
+    pci_subsystem_id: u32,
+) -> bool {
+    !matches!(regkey, Some(0)) && !(pci_id == 0x20bb_10de && pci_subsystem_id == 0x14a1_10de)
+}
+
 pub const DEFAULT_VGA_WORKSPACE_SIZE: u64 = 0x10_0000;
 pub const GH100_VGA_WORKSPACE_SIZE: u64 = 0x2_0000;
 pub const WPR2_META_GUARD_SIZE: u64 = 0x10_0000;
 /// `kpmuReservedMemorySizeGet` (`KernelPmu + 0x120`) on GB202..GB207 in R620 (`621.01`
 /// `0x1417e6f76` -> `0x1406a8060`): `0x0090_0000` (9 MiB, 128 KiB-aligned via `0x140327370`).
 pub const GB20X_PMU_RESERVED: u64 = 0x0090_0000;
-/// Bare-metal GB202..GB207 R620 (`621.01`) `nonWprHeapSize` (`0x0135_0000` = 19.3125 MiB,
-/// verified live against `621.01` on RTX 5090 `[H]`).
-pub const GB20X_NON_WPR_HEAP_SIZE: u64 = 0x0135_0000;
-/// Bare-metal GB202..GB207 R620 (`621.01`) `gspFwHeapSize` (`0x0320_0000` = 50 MiB,
-/// verified live against `621.01` on RTX 5090 `[H]`).
-pub const GB20X_WPR_HEAP_SIZE: u64 = 0x0320_0000;
-/// Bare-metal GB202..GB207 R620 (`621.01` `0x140642262` + `0x1406422d4`) WPR2 heap extra bytes
-/// (`0x120_0000` + `0x370_0000` = `0x490_0000` = 73 MiB).
-pub const GB20X_HEAP_EXTRA_BYTES: u32 = 0x490_0000;
-
 /// Key GSP RISC-V / Falcon & WPR2 MMIO register offsets (`GB202`).
 pub const NV_PGSP_FALCON_MAILBOX0: u32 = 0x0011_0040;
 pub const NV_PGSP_FALCON_MAILBOX1: u32 = 0x0011_0044;
@@ -185,6 +200,27 @@ impl GspFwWprMeta {
             && self.verified == GSP_FW_WPR_META_VERIFIED
     }
 
+    /// Updates `GSP_FW_WPR_META_FLAG_BOOST_CLOCKS` for Booter chips (`Turing`, `Ampere`, `Ada`)
+    /// using [`boots_with_boost_clocks`]; FMC boots (`Hopper`, `Blackwell1`, `Blackwell2`, `Rubin`)
+    /// and pre-GSP architectures always clear the bit (`#234`).
+    pub fn apply_booter_boost_clocks(
+        &mut self,
+        family: ArchFamily,
+        regkey: Option<u32>,
+        pci_id: u32,
+        pci_subsystem_id: u32,
+    ) {
+        let is_booter = matches!(
+            family,
+            ArchFamily::Turing | ArchFamily::Ampere | ArchFamily::Ada
+        );
+        if is_booter && boots_with_boost_clocks(regkey, pci_id, pci_subsystem_id) {
+            self.flags |= GSP_FW_WPR_META_FLAG_BOOST_CLOCKS;
+        } else {
+            self.flags &= !GSP_FW_WPR_META_FLAG_BOOST_CLOCKS;
+        }
+    }
+
     pub fn write_le_bytes(&self, out: &mut [u8]) -> Option<usize> {
         if out.len() < 256 {
             return None;
@@ -234,95 +270,6 @@ impl GspFwWprMeta {
         put32(out, 0xf4, self.pmu_reserved_size);
         put64(out, 0xf8, self.verified);
         Some(256)
-    }
-}
-
-/// Inputs for Hopper/Blackwell (`GB202` RTX 5090) FSP-booted WPR2 metadata (`_nv041391rm`).
-#[derive(Clone, Copy, Debug)]
-pub struct Gh100WprInputs {
-    pub pmu_reserved_size: u32,
-    pub sysmem_addr_of_radix3_elf: u64,
-    pub size_of_radix3_elf: u64,
-    pub sysmem_addr_of_bootloader: u64,
-    pub size_of_bootloader: u64,
-    pub bootloader_code_offset: u64,
-    pub bootloader_data_offset: u64,
-    pub bootloader_manifest_offset: u64,
-    pub sysmem_addr_of_signature: u64,
-    pub size_of_signature: u64,
-    pub non_wpr_heap_size: u64,
-    pub gsp_fw_heap_size: u64,
-    pub frts_size: u64,
-    pub vf_partition_count: u8,
-    pub sysmem_addr_of_crash_report: u64,
-    pub size_of_crash_report: u32,
-    pub sriov_enabled: bool,
-}
-
-/// Exact Hopper/Blackwell (`GB202`) WPR2 metadata initializer matching `_nv041391rm`.
-pub fn init_wpr_meta_gh100(inp: &Gh100WprInputs) -> GspFwWprMeta {
-    let mut m = GspFwWprMeta::zeroed();
-    m.vga_workspace_size = GH100_VGA_WORKSPACE_SIZE;
-    m.pmu_reserved_size = inp.pmu_reserved_size;
-    m.size_of_bootloader = inp.size_of_bootloader;
-    m.sysmem_addr_of_bootloader = inp.sysmem_addr_of_bootloader;
-    m.size_of_radix3_elf = inp.size_of_radix3_elf;
-    m.sysmem_addr_of_radix3_elf = inp.sysmem_addr_of_radix3_elf;
-    m.bootloader_code_offset = inp.bootloader_code_offset;
-    m.bootloader_data_offset = inp.bootloader_data_offset;
-    m.bootloader_manifest_offset = inp.bootloader_manifest_offset;
-    m.sysmem_addr_of_signature = inp.sysmem_addr_of_signature;
-    m.size_of_signature = inp.size_of_signature;
-    m.non_wpr_heap_size = inp.non_wpr_heap_size;
-    m.gsp_fw_heap_size = inp.gsp_fw_heap_size;
-    m.frts_size = inp.frts_size;
-    m.gsp_fw_heap_vf_partition_count = inp.vf_partition_count;
-    m.sysmem_addr_of_crash_report = inp.sysmem_addr_of_crash_report;
-    m.size_of_crash_report = inp.size_of_crash_report;
-    m.revision = GSP_FW_WPR_META_REVISION;
-    m.magic = GSP_FW_WPR_META_MAGIC;
-    if inp.sriov_enabled {
-        m.flags |= GSP_FW_WPR_META_FLAG_SRIOV_ENABLED;
-    }
-    m
-}
-
-/// Exact GSP-RM WPR heap size calculation matching `_nv041332rm` (`kgspCalculateWprHeapSize`).
-pub const fn calculate_wpr_heap_size(
-    fb_size: u64,
-    override_mb: u32,
-    min_mb: u32,
-    max_mb: u32,
-    cap_mb: u32,
-    extra_bytes: u32,
-    vgpu_extra_bytes: u32,
-) -> u64 {
-    if override_mb != 0 {
-        let upper = if max_mb < cap_mb { max_mb } else { cap_mb };
-        let clamped = if override_mb < min_mb {
-            min_mb
-        } else if override_mb > upper {
-            upper
-        } else {
-            override_mb
-        };
-        return (clamped as u64) << 20;
-    }
-
-    let fb_gib = fb_size.saturating_add(0x3fff_ffff) >> 30;
-    let fb_scale = (fb_gib.saturating_mul(0x1_8000).saturating_add(0xf_ffff)) & !0xf_ffff;
-    let raw = 0x600_0000_u64
-        .saturating_add(fb_scale)
-        .saturating_add(extra_bytes as u64)
-        .saturating_add(vgpu_extra_bytes as u64);
-    let min_bytes = (min_mb as u64) << 20;
-    let cap_bytes = (cap_mb as u64) << 20;
-    if raw < min_bytes {
-        min_bytes
-    } else if raw > cap_bytes {
-        cap_bytes
-    } else {
-        raw
     }
 }
 
@@ -587,29 +534,29 @@ mod tests {
             Some("gsp_ga10x.bin")
         );
 
-        // RTX 5090 (GB202, 32 GiB VRAM) WPR heap sizing & 256B WPR meta serialization
-        let heap = calculate_wpr_heap_size(32u64 << 30, 0, 96, 512, 512, 0, 0);
-        assert_eq!(heap, 0x630_0000); // 99 MiB
-
-        let meta = init_wpr_meta_gh100(&Gh100WprInputs {
-            pmu_reserved_size: 0x40_0000,
-            sysmem_addr_of_radix3_elf: 0x1_0000_0000,
-            size_of_radix3_elf: 0x117_28d8,
-            sysmem_addr_of_bootloader: 0x1_0200_0000,
-            size_of_bootloader: 0x1_0000,
-            bootloader_code_offset: 0x100,
-            bootloader_data_offset: 0x8000,
-            bootloader_manifest_offset: 0x0,
-            sysmem_addr_of_signature: 0x1_0202_0000,
-            size_of_signature: 0x1000,
-            non_wpr_heap_size: 0x10_0000,
-            gsp_fw_heap_size: heap,
-            frts_size: 0x10_0000,
-            vf_partition_count: 0,
-            sysmem_addr_of_crash_report: 0,
-            size_of_crash_report: 0,
-            sriov_enabled: false,
-        });
+        let mut meta = GspFwWprMeta::zeroed();
+        wpr::WprConfig::default()
+            .populate(
+                &mut meta,
+                true,
+                Some(wpr::Bootloader {
+                    bytes: 0x1_0000,
+                    code: 0x100,
+                    data: 0x8000,
+                    manifest: 0,
+                }),
+                0x117_28d8,
+                &mut wpr::MappedSources {
+                    bootloader: 0x1_0200_0000,
+                    radix3: 0x1_0000_0000,
+                    signature: Some((0x1_0202_0000, 0x1000)),
+                    framebuffer_bytes: || 32u64 << 30,
+                    crash_report: None,
+                },
+            )
+            .unwrap();
+        assert_eq!(meta.gsp_fw_heap_size, 50 << 20);
+        assert_eq!(meta.non_wpr_heap_size, 0x0135_0000);
         assert_eq!(meta.magic, GSP_FW_WPR_META_MAGIC);
         assert_eq!(meta.vga_workspace_size, GH100_VGA_WORKSPACE_SIZE);
         let mut wire = [0u8; 256];
@@ -667,5 +614,39 @@ mod tests {
         // Bus drop (`u32::MAX`) must not falsely trigger WPR2-up guard
         io.wpr2_hi = u32::MAX;
         assert!(!is_wpr2_up(&io));
+    }
+
+    #[test]
+    fn boost_clocks_policy_matches_booter_and_fmc_rules() {
+        assert_eq!(BOOST_CLOCKS_REGKEY, b"RmBootGspRmWithBoostClocks");
+        assert!(boots_with_boost_clocks(None, 0x1e87_10de, 0x12a4_10de));
+        assert!(boots_with_boost_clocks(Some(1), 0x1e87_10de, 0x12a4_10de));
+        assert!(!boots_with_boost_clocks(Some(0), 0x1e87_10de, 0x12a4_10de));
+        assert!(!boots_with_boost_clocks(None, 0x20bb_10de, 0x14a1_10de));
+        assert!(boots_with_boost_clocks(None, 0x20bb_10de, 0x1450_10de));
+
+        let mut meta = GspFwWprMeta::zeroed();
+        for booter_fam in [ArchFamily::Turing, ArchFamily::Ampere, ArchFamily::Ada] {
+            meta.apply_booter_boost_clocks(booter_fam, None, 0x1e87_10de, 0x12a4_10de);
+            assert_eq!(meta.flags, GSP_FW_WPR_META_FLAG_BOOST_CLOCKS);
+            meta.apply_booter_boost_clocks(booter_fam, Some(0), 0x1e87_10de, 0x12a4_10de);
+            assert_eq!(meta.flags, 0);
+            meta.apply_booter_boost_clocks(booter_fam, Some(1), 0x20bb_10de, 0x14a1_10de);
+            assert_eq!(meta.flags, 0);
+        }
+        // FMC chips (Hopper/Blackwell/Rubin) and pre-GSP chips never set BOOST_CLOCKS.
+        for non_booter_fam in [
+            ArchFamily::Maxwell1,
+            ArchFamily::Pascal,
+            ArchFamily::Volta,
+            ArchFamily::Hopper,
+            ArchFamily::Blackwell1,
+            ArchFamily::Blackwell2,
+            ArchFamily::Rubin,
+        ] {
+            meta.flags = GSP_FW_WPR_META_FLAG_BOOST_CLOCKS | GSP_FW_WPR_META_FLAG_SRIOV_ENABLED;
+            meta.apply_booter_boost_clocks(non_booter_fam, None, 0x2b85_10de, 0x1234_10de);
+            assert_eq!(meta.flags, GSP_FW_WPR_META_FLAG_SRIOV_ENABLED);
+        }
     }
 }

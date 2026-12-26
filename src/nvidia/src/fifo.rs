@@ -3,6 +3,7 @@
 
 use crate::gpu::MmioAccess;
 use crate::mmu::Aperture;
+pub mod runlist;
 
 /// Volta/legacy BAR0 user-mode work-submit doorbell (`NV_USERMODE_NOTIFY_CHANNEL_PENDING`).
 pub const NV_USERMODE_NOTIFY_CHANNEL_PENDING: u32 = 0x0081_0090;
@@ -37,6 +38,7 @@ pub fn ccsr_binding(instance: u64, aperture: Aperture) -> Result<u32, FifoError>
     Ok(0x8000_0000 | (target(aperture) << 28) | ((instance >> 12) as u32))
 }
 
+/// Legacy two-register FIFO format. The GB202 physical path uses runlist::Submission.
 /// Runlist submission register words `(base_word, submit_word)`.
 pub fn runlist_command(
     address: u64,

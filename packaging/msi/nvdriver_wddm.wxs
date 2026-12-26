@@ -1,0 +1,110 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<Wix xmlns="http://schemas.microsoft.com/wix/2006/wi"
+     xmlns:util="http://schemas.microsoft.com/wix/UtilExtension">
+
+  <?ifndef ProductVersion ?>
+    <?define ProductVersion = "0.3.0" ?>
+  <?endif?>
+
+  <Product Id="*"
+           Name="nvdriver-windows (Pure-Rust NVIDIA WDDM 3.3 Driver)"
+           Language="1033"
+           Version="$(var.ProductVersion)"
+           Manufacturer="nvdriver-windows"
+           UpgradeCode="7B2E6A4C-5F1A-4D88-9C3B-8E7A2D1F4B90">
+
+    <Package InstallerVersion="500"
+             Compressed="yes"
+             InstallScope="perMachine"
+             Platform="x64"
+             Description="nvdriver-windows Pure-Rust NVIDIA WDDM 3.3 Kernel Driver Installer"
+             Comments="Clean-room pure-Rust WDDM 3.3 driver (zero proprietary NVIDIA binaries)" />
+
+    <MajorUpgrade DowngradeErrorMessage="A newer version of [ProductName] is already installed." />
+
+    <!-- Install the .sys even when its file version is lower than the installed one. By default the
+         upgrade skips such a file, then removes the old one with the previous product. -->
+    <Property Id="REINSTALLMODE" Value="amus" />
+
+    <MediaTemplate EmbedCab="yes" CompressionLevel="high" />
+
+    <Condition Message="nvdriver-windows requires 64-bit Windows 10 or Windows 11.">
+      <![CDATA[Installed OR VersionNT64 >= 603]]>
+    </Condition>
+
+    <!-- Add/Remove Programs metadata -->
+    <Property Id="ARPURLINFOABOUT" Value="https://github.com/nvdriver/nvdriver-windows" />
+    <Property Id="ARPHELPLINK" Value="https://github.com/nvdriver/nvdriver-windows/issues" />
+    <Property Id="ARPCOMMENTS" Value="Pure-Rust clean-room NVIDIA WDDM 3.3 kernel-mode display driver." />
+
+    <!-- Standard consumer installer wizard UI -->
+    <UIRef Id="WixUI_Minimal" />
+    <WixVariable Id="WixUILicenseRtf" Value="$(var.MsiSrcDir)\License.rtf" />
+
+    <Directory Id="TARGETDIR" Name="SourceDir">
+      <Directory Id="ProgramFiles64Folder">
+        <Directory Id="INSTALLFOLDER" Name="nvdriver-windows" />
+      </Directory>
+    </Directory>
+
+    <ComponentGroup Id="DriverPackageComponents" Directory="INSTALLFOLDER">
+      <Component Id="CmpDriverSys" Guid="A3C1E8B0-11F4-4A22-8E91-2D6C5B4A1001" Win64="yes">
+        <File Id="FileDriverSys" Source="$(var.PkgDir)\nvdriver_wddm.sys" KeyPath="yes" />
+      </Component>
+      <Component Id="CmpDriverInf" Guid="A3C1E8B0-11F4-4A22-8E91-2D6C5B4A1002" Win64="yes">
+        <File Id="FileDriverInf" Source="$(var.PkgDir)\nvdriver_wddm.inf" KeyPath="yes" />
+      </Component>
+      <Component Id="CmpDriverCat" Guid="A3C1E8B0-11F4-4A22-8E91-2D6C5B4A1003" Win64="yes">
+        <File Id="FileDriverCat" Source="$(var.PkgDir)\nvdriver_wddm.cat" KeyPath="yes" />
+      </Component>
+      <Component Id="CmpTestCert" Guid="A3C1E8B0-11F4-4A22-8E91-2D6C5B4A1004" Win64="yes">
+        <File Id="FileTestCert" Source="$(var.PkgDir)\nvdriver_wddm_test.cer" KeyPath="yes" />
+      </Component>
+      <Component Id="CmpInstallScript" Guid="A3C1E8B0-11F4-4A22-8E91-2D6C5B4A1005" Win64="yes">
+        <File Id="FileInstallScript" Source="$(var.PkgDir)\install_driver.ps1" KeyPath="yes" />
+      </Component>
+      <Component Id="CmpUmdRegistry" Guid="A3C1E8B0-11F4-4A22-8E91-2D6C5B4A1007" Win64="yes">
+        <File Id="FileUmdRegistry" Source="$(var.PkgDir)\umd_registry.ps1" KeyPath="yes" />
+      </Component>
+      <Component Id="CmpReadme" Guid="A3C1E8B0-11F4-4A22-8E91-2D6C5B4A1006" Win64="yes">
+        <File Id="FileReadme" Source="$(var.PkgDir)\README.md" KeyPath="yes" />
+      </Component>
+    </ComponentGroup>
+
+    <Feature Id="ProductFeature" Title="nvdriver-windows WDDM 3.3 Driver" Level="1">
+      <ComponentGroupRef Id="DriverPackageComponents" />
+    </Feature>
+
+    <!-- Install Custom Action: trust cert, pnputil /add-driver /install, wire local DriverStore UMDs -->
+    <CustomAction Id="SetInstallDriverCmd"
+                  Property="InstallDriverAction"
+                  Value="&quot;[System64Folder]WindowsPowerShell\v1.0\powershell.exe&quot; -NoProfile -NonInteractive -ExecutionPolicy Bypass -File &quot;[INSTALLFOLDER]install_driver.ps1&quot; -PackageDir &quot;[INSTALLFOLDER].&quot; -SkipTestSigningCheck" />
+
+    <CustomAction Id="InstallDriverAction"
+                  BinaryKey="WixCA"
+                  DllEntry="WixQuietExec64"
+                  Execute="deferred"
+                  Impersonate="no"
+                  Return="check" />
+
+    <!-- Uninstall Custom Action: pnputil /delete-driver nvdriver_wddm.inf /uninstall /force + rescan -->
+    <CustomAction Id="SetUninstallDriverCmd"
+                  Property="UninstallDriverAction"
+                  Value="&quot;[System64Folder]WindowsPowerShell\v1.0\powershell.exe&quot; -NoProfile -NonInteractive -ExecutionPolicy Bypass -File &quot;[INSTALLFOLDER]install_driver.ps1&quot; -Uninstall" />
+
+    <CustomAction Id="UninstallDriverAction"
+                  BinaryKey="WixCA"
+                  DllEntry="WixQuietExec64"
+                  Execute="deferred"
+                  Impersonate="no"
+                  Return="ignore" />
+
+    <InstallExecuteSequence>
+      <Custom Action="SetInstallDriverCmd" After="CostFinalize">NOT Installed</Custom>
+      <Custom Action="InstallDriverAction" After="InstallFiles">NOT Installed</Custom>
+
+      <Custom Action="SetUninstallDriverCmd" After="CostFinalize">REMOVE="ALL" AND NOT UPGRADINGPRODUCTCODE</Custom>
+      <Custom Action="UninstallDriverAction" Before="RemoveFiles">REMOVE="ALL" AND NOT UPGRADINGPRODUCTCODE</Custom>
+    </InstallExecuteSequence>
+  </Product>
+</Wix>

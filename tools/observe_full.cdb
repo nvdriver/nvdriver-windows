@@ -1,0 +1,9 @@
+.symopt+ 0x80000000
+.lines -d
+bu win32u!NtGdiDdDDIQueryAdapterInfo ".if ((dwo(@rcx+4)==0) & (dwo(@rcx+0x10)==0xcdf8) & (poi(@rcx+8)!=0)) { r @$t0=poi(@rcx+8);r @$t1=@$tid;r @$t2=@rsp;r @$t3=poi(@rsp) } .else {gc}"
+g
+bc *
+.printf "KMT full %x\n", @$tpid; dd /c 8 @$t0 L0x337e; .echo KMT end
+gu
+.if ((@$tid==@$t1) & (@rsp==(@$t2+8)) & (@rip==@$t3)) { .printf "KMT result %x\n", @eax; .if (@eax==0) { dd /c 8 @$t0 L0x337e; .echo KMT end } } .else { .echo KMT ambiguous }
+qd

@@ -13,14 +13,17 @@ pub const DXGKDDI_INTERFACE_VERSION_WDDM2_0: u32 = 0x5023;
 pub const DXGKDDI_INTERFACE_VERSION_WDDM2_4: u32 = 0x9006;
 pub const DXGKDDI_INTERFACE_VERSION_WDDM2_5: u32 = 0xA00B;
 pub const DXGKDDI_INTERFACE_VERSION_WDDM2_6: u32 = 0xB004;
-pub const DXGKDDI_INTERFACE_VERSION_WDDM2_7: u32 = 0xB004;
-pub const DXGKDDI_INTERFACE_VERSION_WDDM3_0: u32 = 0xE003;
-pub const DXGKDDI_INTERFACE_VERSION_WDDM3_1: u32 = 0xF003;
-pub const DXGKDDI_INTERFACE_VERSION_WDDM3_2: u32 = 0x10004;
-pub const DXGKDDI_INTERFACE_VERSION_WDDM3_3: u32 = 0x11007;
+pub const DXGKDDI_INTERFACE_VERSION_WDDM2_7: u32 = 0xC004;
+pub const DXGKDDI_INTERFACE_VERSION_WDDM2_8: u32 = 0xD001;
+pub const DXGKDDI_INTERFACE_VERSION_WDDM2_9: u32 = 0xE003;
+pub const DXGKDDI_INTERFACE_VERSION_WDDM3_0: u32 = 0xF003;
+pub const DXGKDDI_INTERFACE_VERSION_WDDM3_1: u32 = 0x10004;
+/// 26100 DDI revision chosen by 621.01 at 1461e2570 and 1461e6ac1.
+/// The 28000 revision 11008h is also accepted by 1400e257c.
+pub const DXGKDDI_INTERFACE_VERSION_WDDM3_2: u32 = 0x11007;
 
-/// Exact `sizeof(DRIVER_INITIALIZATION_DATA)` zeroed and passed by `621.47` `nvlddmkm.sys`.
-pub const DRIVER_INITIALIZATION_DATA_SIZE_WDDM3_3: usize = 0x608;
+/// Size of the 621.01 DRIVER_INITIALIZATION_DATA registration buffer.
+pub const DRIVER_INITIALIZATION_DATA_SIZE_WDDM3_2: usize = 0x608;
 
 /// Internal IOCTLs sent to `\Device\DxgKrnl` by `displib!DxgkInitialize` (`0x1400e285c`/`0x1400e2c5e`)
 /// to retrieve the 8-byte `pfnDxgkInitialize` kernel function pointer.
@@ -65,19 +68,42 @@ pub enum QueryAdapterInfoType {
     QuerySegment2 = 4,
     QuerySegment3 = 5,
     NumPowerComponents = 6,
+    PowerComponentInfo = 7,
+    HistoryBufferPrecision = 10,
     QuerySegment4 = 11,
     SegmentMemoryState = 12,
     GpuMmuCaps = 13,
     PageTableLevelDesc = 14,
     PhysicalAdapterCaps = 15,
     DisplayDriverCapsExt = 16,
+    IntegratedDisplayDescriptor = 17,
+    UefiFramebufferRanges = 18,
     QueryColorimetryOverrides = 19,
+    DisplayIdDescriptor = 20,
+    FramebufferSaveSize = 21,
+    HardwareReservedRanges = 22,
+    IntegratedDisplayDescriptor2 = 23,
     NodePerfData = 24,
     AdapterPerfData = 25,
     AdapterPerfDataCaps = 26,
     GpuVersion = 27,
     DeviceTypeCaps = 28,
     WddmDeviceCaps = 29,
+    GpupCaps = 30,
+    QueryTargetGammaCaps = 31,
+    ScanoutCaps = 33,
+    PhysicalMemoryCaps = 34,
+    IommuCaps = 35,
+    HardwareReservedRanges2 = 36,
+    NativeFenceCaps = 37,
+    UserModeSubmissionCaps = 38,
+    DirtyBitTrackingCaps = 39,
+    DirtyBitTrackingSegmentCaps = 40,
+    QueryPagingBufferInfo = 42,
+    QuerySegmentCount = 43,
+    QuerySegment5 = 44,
+    QueryMmuCount = 45,
+    QueryMmus = 46,
 }
 
 impl QueryAdapterInfoType {
@@ -89,19 +115,42 @@ impl QueryAdapterInfoType {
             4 => Some(Self::QuerySegment2),
             5 => Some(Self::QuerySegment3),
             6 => Some(Self::NumPowerComponents),
+            7 => Some(Self::PowerComponentInfo),
+            10 => Some(Self::HistoryBufferPrecision),
             11 => Some(Self::QuerySegment4),
             12 => Some(Self::SegmentMemoryState),
             13 => Some(Self::GpuMmuCaps),
             14 => Some(Self::PageTableLevelDesc),
             15 => Some(Self::PhysicalAdapterCaps),
             16 => Some(Self::DisplayDriverCapsExt),
+            17 => Some(Self::IntegratedDisplayDescriptor),
+            18 => Some(Self::UefiFramebufferRanges),
             19 => Some(Self::QueryColorimetryOverrides),
+            20 => Some(Self::DisplayIdDescriptor),
+            21 => Some(Self::FramebufferSaveSize),
+            22 => Some(Self::HardwareReservedRanges),
+            23 => Some(Self::IntegratedDisplayDescriptor2),
             24 => Some(Self::NodePerfData),
             25 => Some(Self::AdapterPerfData),
             26 => Some(Self::AdapterPerfDataCaps),
             27 => Some(Self::GpuVersion),
             28 => Some(Self::DeviceTypeCaps),
             29 => Some(Self::WddmDeviceCaps),
+            30 => Some(Self::GpupCaps),
+            31 => Some(Self::QueryTargetGammaCaps),
+            33 => Some(Self::ScanoutCaps),
+            34 => Some(Self::PhysicalMemoryCaps),
+            35 => Some(Self::IommuCaps),
+            36 => Some(Self::HardwareReservedRanges2),
+            37 => Some(Self::NativeFenceCaps),
+            38 => Some(Self::UserModeSubmissionCaps),
+            39 => Some(Self::DirtyBitTrackingCaps),
+            40 => Some(Self::DirtyBitTrackingSegmentCaps),
+            42 => Some(Self::QueryPagingBufferInfo),
+            43 => Some(Self::QuerySegmentCount),
+            44 => Some(Self::QuerySegment5),
+            45 => Some(Self::QueryMmuCount),
+            46 => Some(Self::QueryMmus),
             _ => None,
         }
     }
@@ -195,8 +244,8 @@ pub mod esc_id {
     pub const KMD_GET_VRAM_MEMORY_INFO: u32 = 0x0100_0012;
     /// Backwards-compatible alias for `0x0100_0012`.
     pub const KMD_GET_DRIVER_VERSION: u32 = KMD_GET_VRAM_MEMORY_INFO;
-    /// KMD PCI location / bus topology query (`0x54` bytes, `nvcuda64.dll` `0x180493640`).
-    pub const KMD_GET_PCI_LOCATION: u32 = 0x0100_002b;
+    /// Adapter recovery counters and shared diagnostic sample (0x54 bytes).
+    pub const KMD_QUERY_RECOVERY_STATS: u32 = 0x0100_002b;
     /// KMD feature mask query (`0x3c` bytes, `nvapi64_impl.dll` `0x180041c50`).
     pub const KMD_QUERY_FEATURE_MASK: u32 = 0x0100_0046;
     /// KMD OpenGL/Vulkan device context cookie query (`0x38` bytes, `nvoglv64.dll` `0x180a6755f`).
@@ -219,6 +268,8 @@ pub mod esc_id {
     pub const KMD_D3D_QUERY_06B: u32 = 0x0100_006b;
     /// KMD NVENC session caps (`0x34` bytes, `nvapi64_impl.dll` `0x18004c217`).
     pub const KMD_QUERY_NVENC_CAPS: u32 = 0x0100_010e;
+    /// KMD NVAPI handshake (`0x3c` bytes, `nvapi64_impl.dll`).
+    pub const KMD_NVAPI_NOP_2D: u32 = 0x0100_002d;
     /// CUDA KMD unified virtual address (UVA) range query (`0x45` bytes, `nvcuda64.dll` `0x1804c5b75`).
     pub const KMD_CUDA_QUERY_UVA_RANGE: u32 = 0x0100_0113;
     /// KMD WDDM caps query (`0x34` bytes, `nvcuda64.dll` `0x1804c74bf`).
@@ -259,6 +310,22 @@ pub mod esc_id {
     pub const KMD_CUDA_RELEASE_CONTEXT: u32 = 0x0100_016d;
     /// CUDA KMD query context ID (`0x34` bytes, `nvcuda64.dll` `0x1804c6e05`).
     pub const KMD_CUDA_QUERY_CTX_ID: u32 = 0x0100_0170;
+    /// NVAPI attached physical GPU list (`0x238` bytes, `nvapi64_impl.dll`).
+    pub const NVAPI_ENUM_ATTACHED_GPUS: u32 = 0x0700_0002;
+    /// NVAPI unattached physical GPU list (`0x238` bytes, `nvapi64_impl.dll`).
+    pub const NVAPI_ENUM_UNATTACHED_GPUS: u32 = 0x0700_0003;
+    /// NVAPI logical (SLI) GPU table (`0x8538` bytes, `nvapi64_impl.dll`).
+    pub const NVAPI_ENUM_LOGICAL_GPUS: u32 = 0x0700_0004;
+    /// NVAPI physical GPU ID -> logical GPU handle (`0x38` bytes, `nvapi64_impl.dll`).
+    pub const NVAPI_GPU_TO_LOGICAL: u32 = 0x0700_0005;
+    /// NVAPI logical GPU handle -> physical GPU ID list (`0x138` bytes, `nvapi64_impl.dll`).
+    pub const NVAPI_LOGICAL_TO_GPUS: u32 = 0x0700_0006;
+    /// NVAPI display/topology probe (`0xd038` bytes, `nvapi64_impl.dll`).
+    pub const NVAPI_QUERY_TOPOLOGY_12: u32 = 0x0700_0012;
+    /// NVAPI physical GPU ID -> primary GPU ID of its logical GPU (`0x38` bytes, `nvapi64_impl.dll`).
+    pub const NVAPI_GPU_TO_PRIMARY: u32 = 0x0700_0016;
+    /// NVAPI adapter capability query (`0x3c` bytes, `nvapi64_impl.dll`).
+    pub const NVAPI_QUERY_CAPS_AD: u32 = 0x0700_00ad;
     /// CUDA KMD set context param (`0x34` bytes, `nvcuda64.dll` `0x1804c6f7b`).
     pub const KMD_CUDA_SET_CTX_PARAM: u32 = 0x0100_0171;
     /// NVML KMD query power state (`0x36` bytes, `nvml.dll` `0x18016d046`).
@@ -277,28 +344,30 @@ pub mod esc_id {
     pub const COMMON_GET_PROCESS_ADAPTER_INFO: u32 = 0x0200_0026;
     /// `NVOS21_PARAMETERS` `NvRmAlloc` (`0x50` bytes = `0x30` hdr + 32B payload, `0x1804136e1`).
     pub const RM_ALLOC_NVOS21: u32 = 0x0500_0003;
-    /// `NvRmConfigGet` / 20B payload (`0x44` bytes, `0x1804132f9`).
-    pub const RM_CONFIG_GET: u32 = 0x0500_000B;
+    /// `NvRmAllocObject` with no parameter block (621.01 14015C480).
+    pub const RM_ALLOC_OBJECT: u32 = 0x0500_000B;
     /// `NVOS00_PARAMETERS` `NvRmFree` (`0x40` bytes = `0x30` hdr + 16B payload, `0x1802853a9`).
     pub const RM_FREE: u32 = 0x0500_000C;
     /// `NvRmVidHeapControl` (`0xe8` bytes, `0x180413876`).
     pub const RM_VID_HEAP_CONTROL: u32 = 0x0500_0010;
     /// `NvRmI2cAccess` (`0x50` bytes = `0x30` hdr + 32B payload, `0x180413c2b`).
     pub const RM_I2C_ACCESS: u32 = 0x0500_0016;
-    /// `NvRmMapMemory` (`0x68` bytes = `0x30` hdr + 56B payload, `0x180413dc8`).
-    pub const RM_MAP_MEMORY: u32 = 0x0500_0018;
-    /// `NvRmMapMemoryDma` (`0x60` bytes = `0x30` hdr + 48B payload, `0x180413f56`).
-    pub const RM_MAP_MEMORY_DMA: u32 = 0x0500_001B;
-    /// `NvRmUnmapMemoryDma` (`0x50` bytes = `0x30` hdr + 32B payload, `0x1804140ae`).
-    pub const RM_UNMAP_MEMORY_DMA: u32 = 0x0500_001C;
+    /// 621.01, 1418C41A9. 48-byte allocation path.
+    pub const RM_ALLOC_MEMORY: u32 = 0x0500_000A;
+    /// 14015C770, root control 283h and three channel arrays.
+    pub const RM_IDLE_CHANNELS: u32 = 0x0500_0018;
+    /// 1418C406E, CPU address space.
+    pub const RM_MAP_MEMORY: u32 = 0x0500_001B;
+    pub const RM_UNMAP_MEMORY: u32 = 0x0500_001C;
     /// `NvRmAllocContextDma2` (`0x68` bytes = `0x30` hdr + 56B payload, `0x180414223`).
     pub const RM_ALLOC_CONTEXT_DMA2: u32 = 0x0500_001D;
     /// `NvRmBindContextDma` (`0x40` bytes = `0x30` hdr + 16B payload, `0x180414355`).
     pub const RM_BIND_CONTEXT_DMA: u32 = 0x0500_001E;
-    /// `NvRmAllocMemory64` (`0x70` bytes = `0x30` hdr + 64B payload, `0x18041448d`).
-    pub const RM_ALLOC_MEMORY64: u32 = 0x0500_0020;
-    /// `NVOS64_PARAMETERS` `NvRmAllocWithRights` (`0x60` bytes = `0x30` hdr + 48B `RmAlloc`, `0x1804146d9`).
-    pub const RM_ALLOC_WITH_RIGHTS: u32 = 0x0500_0021;
+    /// 1418C414D and 1418C419C, GPU address space.
+    pub const RM_MAP_MEMORY_DMA: u32 = 0x0500_0020;
+    pub const RM_UNMAP_MEMORY_DMA: u32 = 0x0500_0021;
+    /// Shares the 48-byte allocation path through 1418C41A9.
+    pub const RM_ALLOC_MEMORY64: u32 = 0x0500_0022;
     /// `NVOS54_PARAMETERS` `NvRmControl` (`0x50` bytes = `0x30` hdr + 32B `RmControl`, `0x180413abe`).
     pub const RM_CONTROL: u32 = 0x0500_0024;
     /// `NVOS55_PARAMETERS` `NvRmDupObject` (`0x4c` bytes = `0x30` hdr + 28B `RmDupObject`, `0x180414979`).
@@ -397,15 +466,21 @@ impl Wire for RmDupObject {
     }
 }
 
-/// 24-byte `NVOS57_PARAMETERS` (`RM_SHARE = 0x0500002C`) payload at `+0x30`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// 24-byte `NVOS57_PARAMETERS` (`RM_SHARE = 0x0500002C`) payload at `+0x30`:
+/// `hClient` (+0x00), `hObject` (+0x04), inline 12-byte `RS_SHARE_POLICY`
+/// (`target` +0x08, `accessMask` +0x0c, `type` +0x10, `action` +0x12, pad +0x13),
+/// and `status` (+0x14).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[repr(C)]
 pub struct RmShare {
     pub h_client: u32,
     pub h_object: u32,
-    pub share_policy: u64,
+    pub target: u32,
+    pub access_mask: u32,
+    pub share_type: u16,
+    pub action: u8,
+    pub _pad: u8,
     pub status: u32,
-    pub _pad: u32,
 }
 
 impl Wire for RmShare {
@@ -416,9 +491,12 @@ impl Wire for RmShare {
         Ok(Self {
             h_client: u32::from_le_bytes(bytes[0..4].try_into().unwrap()),
             h_object: u32::from_le_bytes(bytes[4..8].try_into().unwrap()),
-            share_policy: u64::from_le_bytes(bytes[8..16].try_into().unwrap()),
-            status: u32::from_le_bytes(bytes[16..20].try_into().unwrap()),
-            _pad: u32::from_le_bytes(bytes[20..24].try_into().unwrap()),
+            target: u32::from_le_bytes(bytes[8..12].try_into().unwrap()),
+            access_mask: u32::from_le_bytes(bytes[12..16].try_into().unwrap()),
+            share_type: u16::from_le_bytes(bytes[16..18].try_into().unwrap()),
+            action: bytes[18],
+            _pad: bytes[19],
+            status: u32::from_le_bytes(bytes[20..24].try_into().unwrap()),
         })
     }
 
@@ -427,9 +505,12 @@ impl Wire for RmShare {
         bytes.fill(0);
         bytes[0..4].copy_from_slice(&self.h_client.to_le_bytes());
         bytes[4..8].copy_from_slice(&self.h_object.to_le_bytes());
-        bytes[8..16].copy_from_slice(&self.share_policy.to_le_bytes());
-        bytes[16..20].copy_from_slice(&self.status.to_le_bytes());
-        bytes[20..24].copy_from_slice(&self._pad.to_le_bytes());
+        bytes[8..12].copy_from_slice(&self.target.to_le_bytes());
+        bytes[12..16].copy_from_slice(&self.access_mask.to_le_bytes());
+        bytes[16..18].copy_from_slice(&self.share_type.to_le_bytes());
+        bytes[18] = self.action;
+        bytes[19] = self._pad;
+        bytes[20..24].copy_from_slice(&self.status.to_le_bytes());
         Ok(())
     }
 }
@@ -576,27 +657,27 @@ impl Wire for NvAdminEnumAdapters {
     }
 }
 
-/// 20-byte `NVOS13_PARAMETERS` (`RM_CONFIG_GET = 0x0500000B`, total `0x44` B).
+/// 20-byte `NVOS05_PARAMETERS` (`RM_ALLOC_OBJECT = 0x0500000B`, total `0x44` B).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(C)]
-pub struct RmConfigGet {
+pub struct RmAllocObject {
     pub h_client: u32,
-    pub h_device: u32,
-    pub index: u32,
-    pub value: u32,
+    pub h_parent: u32,
+    pub h_new: u32,
+    pub class: u32,
     pub status: u32,
 }
 
-impl Wire for RmConfigGet {
+impl Wire for RmAllocObject {
     const SIZE: usize = 20;
 
     fn decode(bytes: &[u8]) -> Result<Self, WireError> {
         check(bytes, Self::SIZE)?;
         Ok(Self {
             h_client: u32::from_le_bytes(bytes[0..4].try_into().unwrap()),
-            h_device: u32::from_le_bytes(bytes[4..8].try_into().unwrap()),
-            index: u32::from_le_bytes(bytes[8..12].try_into().unwrap()),
-            value: u32::from_le_bytes(bytes[12..16].try_into().unwrap()),
+            h_parent: u32::from_le_bytes(bytes[4..8].try_into().unwrap()),
+            h_new: u32::from_le_bytes(bytes[8..12].try_into().unwrap()),
+            class: u32::from_le_bytes(bytes[12..16].try_into().unwrap()),
             status: u32::from_le_bytes(bytes[16..20].try_into().unwrap()),
         })
     }
@@ -604,9 +685,9 @@ impl Wire for RmConfigGet {
     fn encode(&self, bytes: &mut [u8]) -> Result<(), WireError> {
         check(bytes, Self::SIZE)?;
         bytes[0..4].copy_from_slice(&self.h_client.to_le_bytes());
-        bytes[4..8].copy_from_slice(&self.h_device.to_le_bytes());
-        bytes[8..12].copy_from_slice(&self.index.to_le_bytes());
-        bytes[12..16].copy_from_slice(&self.value.to_le_bytes());
+        bytes[4..8].copy_from_slice(&self.h_parent.to_le_bytes());
+        bytes[8..12].copy_from_slice(&self.h_new.to_le_bytes());
+        bytes[12..16].copy_from_slice(&self.class.to_le_bytes());
         bytes[16..20].copy_from_slice(&self.status.to_le_bytes());
         Ok(())
     }
@@ -707,24 +788,24 @@ impl Wire for RmI2cAccess {
     }
 }
 
-/// 56-byte `NVOS33_PARAMETERS` (`RM_MAP_MEMORY = 0x05000018`, total `0x68` B).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// 621.01 05000018. Preserve every unclassified word in both directions.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[repr(C)]
-pub struct RmMapMemory {
+pub struct RmIdleChannels {
     pub h_client: u32,
     pub h_device: u32,
-    pub h_memory: u32,
-    pub h_memory_ctx: u32,
-    pub offset: u64,
-    pub length: u64,
-    pub linear_address: u64,
+    pub h_channel: u32,
+    pub count: u32,
+    pub clients: u64,
+    pub devices: u64,
+    pub channels: u64,
     pub flags: u32,
-    pub reserved: u32,
+    pub timeout: u32,
     pub status: u32,
     pub _pad: u32,
 }
 
-impl Wire for RmMapMemory {
+impl Wire for RmIdleChannels {
     const SIZE: usize = 56;
 
     fn decode(bytes: &[u8]) -> Result<Self, WireError> {
@@ -732,13 +813,13 @@ impl Wire for RmMapMemory {
         Ok(Self {
             h_client: u32::from_le_bytes(bytes[0x00..0x04].try_into().unwrap()),
             h_device: u32::from_le_bytes(bytes[0x04..0x08].try_into().unwrap()),
-            h_memory: u32::from_le_bytes(bytes[0x08..0x0c].try_into().unwrap()),
-            h_memory_ctx: u32::from_le_bytes(bytes[0x0c..0x10].try_into().unwrap()),
-            offset: u64::from_le_bytes(bytes[0x10..0x18].try_into().unwrap()),
-            length: u64::from_le_bytes(bytes[0x18..0x20].try_into().unwrap()),
-            linear_address: u64::from_le_bytes(bytes[0x20..0x28].try_into().unwrap()),
+            h_channel: u32::from_le_bytes(bytes[0x08..0x0c].try_into().unwrap()),
+            count: u32::from_le_bytes(bytes[0x0c..0x10].try_into().unwrap()),
+            clients: u64::from_le_bytes(bytes[0x10..0x18].try_into().unwrap()),
+            devices: u64::from_le_bytes(bytes[0x18..0x20].try_into().unwrap()),
+            channels: u64::from_le_bytes(bytes[0x20..0x28].try_into().unwrap()),
             flags: u32::from_le_bytes(bytes[0x28..0x2c].try_into().unwrap()),
-            reserved: u32::from_le_bytes(bytes[0x2c..0x30].try_into().unwrap()),
+            timeout: u32::from_le_bytes(bytes[0x2c..0x30].try_into().unwrap()),
             status: u32::from_le_bytes(bytes[0x30..0x34].try_into().unwrap()),
             _pad: u32::from_le_bytes(bytes[0x34..0x38].try_into().unwrap()),
         })
@@ -748,21 +829,111 @@ impl Wire for RmMapMemory {
         check(bytes, Self::SIZE)?;
         bytes[0x00..0x04].copy_from_slice(&self.h_client.to_le_bytes());
         bytes[0x04..0x08].copy_from_slice(&self.h_device.to_le_bytes());
-        bytes[0x08..0x0c].copy_from_slice(&self.h_memory.to_le_bytes());
-        bytes[0x0c..0x10].copy_from_slice(&self.h_memory_ctx.to_le_bytes());
-        bytes[0x10..0x18].copy_from_slice(&self.offset.to_le_bytes());
-        bytes[0x18..0x20].copy_from_slice(&self.length.to_le_bytes());
-        bytes[0x20..0x28].copy_from_slice(&self.linear_address.to_le_bytes());
+        bytes[0x08..0x0c].copy_from_slice(&self.h_channel.to_le_bytes());
+        bytes[0x0c..0x10].copy_from_slice(&self.count.to_le_bytes());
+        bytes[0x10..0x18].copy_from_slice(&self.clients.to_le_bytes());
+        bytes[0x18..0x20].copy_from_slice(&self.devices.to_le_bytes());
+        bytes[0x20..0x28].copy_from_slice(&self.channels.to_le_bytes());
         bytes[0x28..0x2c].copy_from_slice(&self.flags.to_le_bytes());
-        bytes[0x2c..0x30].copy_from_slice(&self.reserved.to_le_bytes());
+        bytes[0x2c..0x30].copy_from_slice(&self.timeout.to_le_bytes());
         bytes[0x30..0x34].copy_from_slice(&self.status.to_le_bytes());
         bytes[0x34..0x38].copy_from_slice(&self._pad.to_le_bytes());
         Ok(())
     }
 }
 
-/// 48-byte `NVOS46_PARAMETERS` (`RM_MAP_MEMORY_DMA = 0x0500001B`, total `0x60` B).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// 621.01 0500001B. Preserve every unclassified word in both directions.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(C)]
+pub struct RmMapMemory {
+    pub h_client: u32,
+    pub h_device: u32,
+    pub h_memory: u32,
+    pub _pad: u32,
+    pub offset: u64,
+    pub length: u64,
+    pub linear_address: u64,
+    pub status: u32,
+    pub flags: u32,
+}
+
+impl Wire for RmMapMemory {
+    const SIZE: usize = 48;
+
+    fn decode(bytes: &[u8]) -> Result<Self, WireError> {
+        check(bytes, Self::SIZE)?;
+        Ok(Self {
+            h_client: u32::from_le_bytes(bytes[0x00..0x04].try_into().unwrap()),
+            h_device: u32::from_le_bytes(bytes[0x04..0x08].try_into().unwrap()),
+            h_memory: u32::from_le_bytes(bytes[0x08..0x0c].try_into().unwrap()),
+            _pad: u32::from_le_bytes(bytes[0x0c..0x10].try_into().unwrap()),
+            offset: u64::from_le_bytes(bytes[0x10..0x18].try_into().unwrap()),
+            length: u64::from_le_bytes(bytes[0x18..0x20].try_into().unwrap()),
+            linear_address: u64::from_le_bytes(bytes[0x20..0x28].try_into().unwrap()),
+            status: u32::from_le_bytes(bytes[0x28..0x2c].try_into().unwrap()),
+            flags: u32::from_le_bytes(bytes[0x2c..0x30].try_into().unwrap()),
+        })
+    }
+
+    fn encode(&self, bytes: &mut [u8]) -> Result<(), WireError> {
+        check(bytes, Self::SIZE)?;
+        bytes[0x00..0x04].copy_from_slice(&self.h_client.to_le_bytes());
+        bytes[0x04..0x08].copy_from_slice(&self.h_device.to_le_bytes());
+        bytes[0x08..0x0c].copy_from_slice(&self.h_memory.to_le_bytes());
+        bytes[0x0c..0x10].copy_from_slice(&self._pad.to_le_bytes());
+        bytes[0x10..0x18].copy_from_slice(&self.offset.to_le_bytes());
+        bytes[0x18..0x20].copy_from_slice(&self.length.to_le_bytes());
+        bytes[0x20..0x28].copy_from_slice(&self.linear_address.to_le_bytes());
+        bytes[0x28..0x2c].copy_from_slice(&self.status.to_le_bytes());
+        bytes[0x2c..0x30].copy_from_slice(&self.flags.to_le_bytes());
+        Ok(())
+    }
+}
+
+/// 621.01 0500001C. Preserve every unclassified word in both directions.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(C)]
+pub struct RmUnmapMemory {
+    pub h_client: u32,
+    pub h_device: u32,
+    pub h_memory: u32,
+    pub _pad: u32,
+    pub linear_address: u64,
+    pub status: u32,
+    pub flags: u32,
+}
+
+impl Wire for RmUnmapMemory {
+    const SIZE: usize = 32;
+
+    fn decode(bytes: &[u8]) -> Result<Self, WireError> {
+        check(bytes, Self::SIZE)?;
+        Ok(Self {
+            h_client: u32::from_le_bytes(bytes[0x00..0x04].try_into().unwrap()),
+            h_device: u32::from_le_bytes(bytes[0x04..0x08].try_into().unwrap()),
+            h_memory: u32::from_le_bytes(bytes[0x08..0x0c].try_into().unwrap()),
+            _pad: u32::from_le_bytes(bytes[0x0c..0x10].try_into().unwrap()),
+            linear_address: u64::from_le_bytes(bytes[0x10..0x18].try_into().unwrap()),
+            status: u32::from_le_bytes(bytes[0x18..0x1c].try_into().unwrap()),
+            flags: u32::from_le_bytes(bytes[0x1c..0x20].try_into().unwrap()),
+        })
+    }
+
+    fn encode(&self, bytes: &mut [u8]) -> Result<(), WireError> {
+        check(bytes, Self::SIZE)?;
+        bytes[0x00..0x04].copy_from_slice(&self.h_client.to_le_bytes());
+        bytes[0x04..0x08].copy_from_slice(&self.h_device.to_le_bytes());
+        bytes[0x08..0x0c].copy_from_slice(&self.h_memory.to_le_bytes());
+        bytes[0x0c..0x10].copy_from_slice(&self._pad.to_le_bytes());
+        bytes[0x10..0x18].copy_from_slice(&self.linear_address.to_le_bytes());
+        bytes[0x18..0x1c].copy_from_slice(&self.status.to_le_bytes());
+        bytes[0x1c..0x20].copy_from_slice(&self.flags.to_le_bytes());
+        Ok(())
+    }
+}
+
+/// 621.01 05000020. Preserve every unclassified word in both directions.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[repr(C)]
 pub struct RmMapMemoryDma {
     pub h_client: u32,
@@ -771,13 +942,17 @@ pub struct RmMapMemoryDma {
     pub h_memory: u32,
     pub offset: u64,
     pub length: u64,
+    pub flags: u32,
+    pub input_24: u32,
+    pub input_28: u32,
+    pub _pad0: u32,
     pub dma_offset: u64,
     pub status: u32,
-    pub flags: u32,
+    pub _pad1: u32,
 }
 
 impl Wire for RmMapMemoryDma {
-    const SIZE: usize = 48;
+    const SIZE: usize = 64;
 
     fn decode(bytes: &[u8]) -> Result<Self, WireError> {
         check(bytes, Self::SIZE)?;
@@ -788,9 +963,13 @@ impl Wire for RmMapMemoryDma {
             h_memory: u32::from_le_bytes(bytes[0x0c..0x10].try_into().unwrap()),
             offset: u64::from_le_bytes(bytes[0x10..0x18].try_into().unwrap()),
             length: u64::from_le_bytes(bytes[0x18..0x20].try_into().unwrap()),
-            dma_offset: u64::from_le_bytes(bytes[0x20..0x28].try_into().unwrap()),
-            status: u32::from_le_bytes(bytes[0x28..0x2c].try_into().unwrap()),
-            flags: u32::from_le_bytes(bytes[0x2c..0x30].try_into().unwrap()),
+            flags: u32::from_le_bytes(bytes[0x20..0x24].try_into().unwrap()),
+            input_24: u32::from_le_bytes(bytes[0x24..0x28].try_into().unwrap()),
+            input_28: u32::from_le_bytes(bytes[0x28..0x2c].try_into().unwrap()),
+            _pad0: u32::from_le_bytes(bytes[0x2c..0x30].try_into().unwrap()),
+            dma_offset: u64::from_le_bytes(bytes[0x30..0x38].try_into().unwrap()),
+            status: u32::from_le_bytes(bytes[0x38..0x3c].try_into().unwrap()),
+            _pad1: u32::from_le_bytes(bytes[0x3c..0x40].try_into().unwrap()),
         })
     }
 
@@ -802,28 +981,35 @@ impl Wire for RmMapMemoryDma {
         bytes[0x0c..0x10].copy_from_slice(&self.h_memory.to_le_bytes());
         bytes[0x10..0x18].copy_from_slice(&self.offset.to_le_bytes());
         bytes[0x18..0x20].copy_from_slice(&self.length.to_le_bytes());
-        bytes[0x20..0x28].copy_from_slice(&self.dma_offset.to_le_bytes());
-        bytes[0x28..0x2c].copy_from_slice(&self.status.to_le_bytes());
-        bytes[0x2c..0x30].copy_from_slice(&self.flags.to_le_bytes());
+        bytes[0x20..0x24].copy_from_slice(&self.flags.to_le_bytes());
+        bytes[0x24..0x28].copy_from_slice(&self.input_24.to_le_bytes());
+        bytes[0x28..0x2c].copy_from_slice(&self.input_28.to_le_bytes());
+        bytes[0x2c..0x30].copy_from_slice(&self._pad0.to_le_bytes());
+        bytes[0x30..0x38].copy_from_slice(&self.dma_offset.to_le_bytes());
+        bytes[0x38..0x3c].copy_from_slice(&self.status.to_le_bytes());
+        bytes[0x3c..0x40].copy_from_slice(&self._pad1.to_le_bytes());
         Ok(())
     }
 }
 
-/// 32-byte `NVOS47_PARAMETERS` (`RM_UNMAP_MEMORY_DMA = 0x0500001C`, total `0x50` B).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// 621.01 05000021. Preserve every unclassified word in both directions.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[repr(C)]
 pub struct RmUnmapMemoryDma {
     pub h_client: u32,
     pub h_device: u32,
     pub h_dma: u32,
     pub h_memory: u32,
-    pub dma_offset: u64,
-    pub status: u32,
     pub flags: u32,
+    pub _pad0: u32,
+    pub dma_offset: u64,
+    pub length: u64,
+    pub status: u32,
+    pub _pad1: u32,
 }
 
 impl Wire for RmUnmapMemoryDma {
-    const SIZE: usize = 32;
+    const SIZE: usize = 48;
 
     fn decode(bytes: &[u8]) -> Result<Self, WireError> {
         check(bytes, Self::SIZE)?;
@@ -832,9 +1018,12 @@ impl Wire for RmUnmapMemoryDma {
             h_device: u32::from_le_bytes(bytes[0x04..0x08].try_into().unwrap()),
             h_dma: u32::from_le_bytes(bytes[0x08..0x0c].try_into().unwrap()),
             h_memory: u32::from_le_bytes(bytes[0x0c..0x10].try_into().unwrap()),
-            dma_offset: u64::from_le_bytes(bytes[0x10..0x18].try_into().unwrap()),
-            status: u32::from_le_bytes(bytes[0x18..0x1c].try_into().unwrap()),
-            flags: u32::from_le_bytes(bytes[0x1c..0x20].try_into().unwrap()),
+            flags: u32::from_le_bytes(bytes[0x10..0x14].try_into().unwrap()),
+            _pad0: u32::from_le_bytes(bytes[0x14..0x18].try_into().unwrap()),
+            dma_offset: u64::from_le_bytes(bytes[0x18..0x20].try_into().unwrap()),
+            length: u64::from_le_bytes(bytes[0x20..0x28].try_into().unwrap()),
+            status: u32::from_le_bytes(bytes[0x28..0x2c].try_into().unwrap()),
+            _pad1: u32::from_le_bytes(bytes[0x2c..0x30].try_into().unwrap()),
         })
     }
 
@@ -844,9 +1033,12 @@ impl Wire for RmUnmapMemoryDma {
         bytes[0x04..0x08].copy_from_slice(&self.h_device.to_le_bytes());
         bytes[0x08..0x0c].copy_from_slice(&self.h_dma.to_le_bytes());
         bytes[0x0c..0x10].copy_from_slice(&self.h_memory.to_le_bytes());
-        bytes[0x10..0x18].copy_from_slice(&self.dma_offset.to_le_bytes());
-        bytes[0x18..0x1c].copy_from_slice(&self.status.to_le_bytes());
-        bytes[0x1c..0x20].copy_from_slice(&self.flags.to_le_bytes());
+        bytes[0x10..0x14].copy_from_slice(&self.flags.to_le_bytes());
+        bytes[0x14..0x18].copy_from_slice(&self._pad0.to_le_bytes());
+        bytes[0x18..0x20].copy_from_slice(&self.dma_offset.to_le_bytes());
+        bytes[0x20..0x28].copy_from_slice(&self.length.to_le_bytes());
+        bytes[0x28..0x2c].copy_from_slice(&self.status.to_le_bytes());
+        bytes[0x2c..0x30].copy_from_slice(&self._pad1.to_le_bytes());
         Ok(())
     }
 }
@@ -855,7 +1047,7 @@ impl Wire for RmUnmapMemoryDma {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(C)]
 pub struct RmAllocContextDma2 {
-    pub h_object_parent: u32,
+    pub h_client: u32,
     pub h_sub_device: u32,
     pub h_object_new: u32,
     pub h_class: u32,
@@ -875,7 +1067,7 @@ impl Wire for RmAllocContextDma2 {
     fn decode(bytes: &[u8]) -> Result<Self, WireError> {
         check(bytes, Self::SIZE)?;
         Ok(Self {
-            h_object_parent: u32::from_le_bytes(bytes[0x00..0x04].try_into().unwrap()),
+            h_client: u32::from_le_bytes(bytes[0x00..0x04].try_into().unwrap()),
             h_sub_device: u32::from_le_bytes(bytes[0x04..0x08].try_into().unwrap()),
             h_object_new: u32::from_le_bytes(bytes[0x08..0x0c].try_into().unwrap()),
             h_class: u32::from_le_bytes(bytes[0x0c..0x10].try_into().unwrap()),
@@ -892,7 +1084,7 @@ impl Wire for RmAllocContextDma2 {
 
     fn encode(&self, bytes: &mut [u8]) -> Result<(), WireError> {
         check(bytes, Self::SIZE)?;
-        bytes[0x00..0x04].copy_from_slice(&self.h_object_parent.to_le_bytes());
+        bytes[0x00..0x04].copy_from_slice(&self.h_client.to_le_bytes());
         bytes[0x04..0x08].copy_from_slice(&self.h_sub_device.to_le_bytes());
         bytes[0x08..0x0c].copy_from_slice(&self.h_object_new.to_le_bytes());
         bytes[0x0c..0x10].copy_from_slice(&self.h_class.to_le_bytes());
@@ -941,8 +1133,8 @@ impl Wire for RmBindContextDma {
     }
 }
 
-/// 64-byte `NVOS02_PARAMETERS` (`RM_ALLOC_MEMORY64 = 0x05000020`, total `0x70` B).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// 621.01 0500000A and 05000022. Preserve every unclassified word in both directions.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[repr(C)]
 pub struct RmAllocMemory64 {
     pub h_root: u32,
@@ -953,14 +1145,12 @@ pub struct RmAllocMemory64 {
     pub _pad0: u32,
     pub p_memory: u64,
     pub limit: u64,
-    pub reserved0: u64,
-    pub reserved1: u64,
     pub status: u32,
     pub _pad1: u32,
 }
 
 impl Wire for RmAllocMemory64 {
-    const SIZE: usize = 64;
+    const SIZE: usize = 48;
 
     fn decode(bytes: &[u8]) -> Result<Self, WireError> {
         check(bytes, Self::SIZE)?;
@@ -973,10 +1163,8 @@ impl Wire for RmAllocMemory64 {
             _pad0: u32::from_le_bytes(bytes[0x14..0x18].try_into().unwrap()),
             p_memory: u64::from_le_bytes(bytes[0x18..0x20].try_into().unwrap()),
             limit: u64::from_le_bytes(bytes[0x20..0x28].try_into().unwrap()),
-            reserved0: u64::from_le_bytes(bytes[0x28..0x30].try_into().unwrap()),
-            reserved1: u64::from_le_bytes(bytes[0x30..0x38].try_into().unwrap()),
-            status: u32::from_le_bytes(bytes[0x38..0x3c].try_into().unwrap()),
-            _pad1: u32::from_le_bytes(bytes[0x3c..0x40].try_into().unwrap()),
+            status: u32::from_le_bytes(bytes[0x28..0x2c].try_into().unwrap()),
+            _pad1: u32::from_le_bytes(bytes[0x2c..0x30].try_into().unwrap()),
         })
     }
 
@@ -990,10 +1178,8 @@ impl Wire for RmAllocMemory64 {
         bytes[0x14..0x18].copy_from_slice(&self._pad0.to_le_bytes());
         bytes[0x18..0x20].copy_from_slice(&self.p_memory.to_le_bytes());
         bytes[0x20..0x28].copy_from_slice(&self.limit.to_le_bytes());
-        bytes[0x28..0x30].copy_from_slice(&self.reserved0.to_le_bytes());
-        bytes[0x30..0x38].copy_from_slice(&self.reserved1.to_le_bytes());
-        bytes[0x38..0x3c].copy_from_slice(&self.status.to_le_bytes());
-        bytes[0x3c..0x40].copy_from_slice(&self._pad1.to_le_bytes());
+        bytes[0x28..0x2c].copy_from_slice(&self.status.to_le_bytes());
+        bytes[0x2c..0x30].copy_from_slice(&self._pad1.to_le_bytes());
         Ok(())
     }
 }
@@ -1112,7 +1298,7 @@ pub struct NvlEscapeHeader {
     pub client_signature: u32,
     /// `+0x10`: Escape opcode (`0x0100xxxx` / `0x0200xxxx` / `0x0500xxxx`)
     pub escape_id: u32,
-    /// `+0x14..+0x1f`: Reserved/header metadata
+    /// `+0x14..+0x1f`: Requestor mode followed by two reserved fields
     pub reserved0: [u32; 3],
     /// `+0x20`: Preserved context/GPU selector (`nvcuda64.dll` `0x180283f74`)
     pub context_id: u32,
@@ -1122,8 +1308,13 @@ pub struct NvlEscapeHeader {
 
 impl NvlEscapeHeader {
     pub const fn is_valid_signature(&self) -> bool {
-        // Real nvlddmkm.sys accepts "NVDA" + any "NV__" client signature ("NV**", "NVDX", "NVGL", "NVKM").
-        self.signature == NVL_ESC_SIGNATURE && (self.client_signature >> 16) == 0x4E56
+        // 621.01, 14192d4d0..53f. These are the distinct tags in the
+        // twelve section records. A wildcard is also a specific tag.
+        self.signature == NVL_ESC_SIGNATURE
+            && matches!(
+                self.client_signature,
+                NVL_ESC_CLIENT_SIGNATURE | 0x4E56_4458 | 0x4E56_474C | 0x4E56_4350
+            )
     }
 
     pub const fn category(&self) -> EscapeCategory {
@@ -1276,13 +1467,69 @@ mod tests {
     use core::mem::{align_of, offset_of, size_of};
 
     #[test]
+    fn memory_packets_preserve_nonzero_spare_fields() {
+        fn round_trip<T: Wire, const N: usize>() {
+            let input: [u8; N] =
+                core::array::from_fn(|i| (i as u8).wrapping_mul(37).wrapping_add(13));
+            let mut output = [0; N];
+            let packet = T::decode(&input).unwrap();
+            packet.encode(&mut output).unwrap();
+            assert_eq!(input, output);
+            assert!(T::decode(&input[..N - 1]).is_err());
+        }
+        round_trip::<RmIdleChannels, 56>();
+        round_trip::<RmMapMemory, 48>();
+        round_trip::<RmUnmapMemory, 32>();
+        round_trip::<RmMapMemoryDma, 64>();
+        round_trip::<RmUnmapMemoryDma, 48>();
+        round_trip::<RmAllocMemory64, 48>();
+    }
+
+    #[test]
+    fn registration_versions_match_the_26100_header_and_r620_dispatcher() {
+        assert_eq!(
+            [
+                DXGKDDI_INTERFACE_VERSION_WDDM2_0,
+                DXGKDDI_INTERFACE_VERSION_WDDM2_4,
+                DXGKDDI_INTERFACE_VERSION_WDDM2_5,
+                DXGKDDI_INTERFACE_VERSION_WDDM2_6,
+                DXGKDDI_INTERFACE_VERSION_WDDM2_7,
+                DXGKDDI_INTERFACE_VERSION_WDDM3_0,
+                DXGKDDI_INTERFACE_VERSION_WDDM3_1,
+                DXGKDDI_INTERFACE_VERSION_WDDM3_2
+            ],
+            [0x5023, 0x9006, 0xa00b, 0xb004, 0xc004, 0xf003, 0x10004, 0x11007]
+        );
+        assert_eq!(
+            [
+                DXGKDDI_INTERFACE_VERSION_WDDM2_8,
+                DXGKDDI_INTERFACE_VERSION_WDDM2_9
+            ],
+            [0xd001, 0xe003]
+        );
+        for v in [
+            0xc004,
+            0xd001,
+            0xe003,
+            0xf003,
+            0x10004,
+            0x11007,
+            0x11008,
+            u32::MAX,
+        ] {
+            assert!(is_supported_dxgk_interface_version(v));
+        }
+        for v in [0xb001, 0xc003, 0x10003, 0x11006] {
+            assert!(!is_supported_dxgk_interface_version(v));
+        }
+    }
+
+    #[test]
     fn wddm_and_rea_escape_layouts() {
         assert!(is_supported_dxgk_interface_version(
             DXGKDDI_INTERFACE_VERSION_WDDM3_2
         ));
-        assert!(is_supported_dxgk_interface_version(
-            DXGKDDI_INTERFACE_VERSION_WDDM3_3
-        ));
+        assert!(is_supported_dxgk_interface_version(0x11008));
         assert!(!is_supported_dxgk_interface_version(0x10002)); // pre-REA wrong guess
 
         assert_eq!(size_of::<PciResourceBar>(), 24);
@@ -1355,9 +1602,9 @@ mod tests {
         assert_eq!(offset_of!(NvAdminEnumAdapters, adapter_count), 0x04);
         assert_eq!(offset_of!(NvAdminEnumAdapters, adapter_ids), 0x08);
 
-        assert_eq!(size_of::<RmConfigGet>(), 20);
-        assert_eq!(offset_of!(RmConfigGet, value), 0x0c);
-        assert_eq!(offset_of!(RmConfigGet, status), 0x10);
+        assert_eq!(size_of::<RmAllocObject>(), 20);
+        assert_eq!(offset_of!(RmAllocObject, class), 0x0c);
+        assert_eq!(offset_of!(RmAllocObject, status), 0x10);
 
         assert_eq!(size_of::<RmVidHeapControl>(), 0xb8);
         assert_eq!(offset_of!(RmVidHeapControl, status), 0x14);
@@ -1369,19 +1616,24 @@ mod tests {
         assert_eq!(offset_of!(RmI2cAccess, param_struct_ptr), 0x10);
         assert_eq!(offset_of!(RmI2cAccess, status), 0x18);
 
-        assert_eq!(size_of::<RmMapMemory>(), 56);
+        assert_eq!(size_of::<RmIdleChannels>(), 56);
+        assert_eq!(offset_of!(RmIdleChannels, clients), 0x10);
+        assert_eq!(offset_of!(RmIdleChannels, status), 0x30);
+        assert_eq!(size_of::<RmMapMemory>(), 48);
         assert_eq!(offset_of!(RmMapMemory, offset), 0x10);
         assert_eq!(offset_of!(RmMapMemory, linear_address), 0x20);
-        assert_eq!(offset_of!(RmMapMemory, status), 0x30);
-
-        assert_eq!(size_of::<RmMapMemoryDma>(), 48);
+        assert_eq!(offset_of!(RmMapMemory, status), 0x28);
+        assert_eq!(size_of::<RmUnmapMemory>(), 32);
+        assert_eq!(offset_of!(RmUnmapMemory, linear_address), 0x10);
+        assert_eq!(offset_of!(RmUnmapMemory, status), 0x18);
+        assert_eq!(size_of::<RmMapMemoryDma>(), 64);
         assert_eq!(offset_of!(RmMapMemoryDma, offset), 0x10);
-        assert_eq!(offset_of!(RmMapMemoryDma, dma_offset), 0x20);
-        assert_eq!(offset_of!(RmMapMemoryDma, status), 0x28);
-
-        assert_eq!(size_of::<RmUnmapMemoryDma>(), 32);
-        assert_eq!(offset_of!(RmUnmapMemoryDma, dma_offset), 0x10);
-        assert_eq!(offset_of!(RmUnmapMemoryDma, status), 0x18);
+        assert_eq!(offset_of!(RmMapMemoryDma, flags), 0x20);
+        assert_eq!(offset_of!(RmMapMemoryDma, dma_offset), 0x30);
+        assert_eq!(offset_of!(RmMapMemoryDma, status), 0x38);
+        assert_eq!(size_of::<RmUnmapMemoryDma>(), 48);
+        assert_eq!(offset_of!(RmUnmapMemoryDma, dma_offset), 0x18);
+        assert_eq!(offset_of!(RmUnmapMemoryDma, status), 0x28);
 
         assert_eq!(size_of::<RmAllocContextDma2>(), 56);
         assert_eq!(offset_of!(RmAllocContextDma2, h_memory), 0x18);
@@ -1391,10 +1643,10 @@ mod tests {
         assert_eq!(size_of::<RmBindContextDma>(), 16);
         assert_eq!(offset_of!(RmBindContextDma, status), 0x0c);
 
-        assert_eq!(size_of::<RmAllocMemory64>(), 64);
+        assert_eq!(size_of::<RmAllocMemory64>(), 48);
         assert_eq!(offset_of!(RmAllocMemory64, p_memory), 0x18);
         assert_eq!(offset_of!(RmAllocMemory64, limit), 0x20);
-        assert_eq!(offset_of!(RmAllocMemory64, status), 0x38);
+        assert_eq!(offset_of!(RmAllocMemory64, status), 0x28);
 
         assert_eq!(size_of::<RmAllocInlineHeader>(), 24);
         assert_eq!(offset_of!(RmAllocInlineHeader, params_size), 0x10);
@@ -1415,10 +1667,35 @@ mod tests {
             dma_offset: 0x1_0000_0000,
             status: 0,
             flags: 0x10,
+            ..Default::default()
         };
-        let mut b48 = [0u8; RmMapMemoryDma::SIZE];
-        dma.encode(&mut b48).unwrap();
-        assert_eq!(RmMapMemoryDma::decode(&b48).unwrap(), dma);
+        let mut b64 = [0u8; RmMapMemoryDma::SIZE];
+        dma.encode(&mut b64).unwrap();
+        assert_eq!(RmMapMemoryDma::decode(&b64).unwrap(), dma);
+
+        assert_eq!(size_of::<RmShare>(), 24);
+        assert_eq!(offset_of!(RmShare, h_client), 0x00);
+        assert_eq!(offset_of!(RmShare, h_object), 0x04);
+        assert_eq!(offset_of!(RmShare, target), 0x08);
+        assert_eq!(offset_of!(RmShare, access_mask), 0x0c);
+        assert_eq!(offset_of!(RmShare, share_type), 0x10);
+        assert_eq!(offset_of!(RmShare, action), 0x12);
+        assert_eq!(offset_of!(RmShare, status), 0x14);
+
+        let share = RmShare {
+            h_client: 0xc1d0_0001,
+            h_object: 0x3001,
+            target: 0xc1d0_0002,
+            access_mask: 1,
+            share_type: 3,
+            action: 4,
+            _pad: 0,
+            status: 0x1f,
+        };
+        let mut b24 = [0u8; RmShare::SIZE];
+        share.encode(&mut b24).unwrap();
+        assert_eq!(RmShare::decode(&b24).unwrap(), share);
+        assert_eq!(u32::from_le_bytes(b24[20..24].try_into().unwrap()), 0x1f);
 
         let inline_ctrl = RmControlInlineHeader {
             h_client: 0xc1d0_0001,

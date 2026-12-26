@@ -6,79 +6,49 @@
 use crate::gpu::MmioAccess;
 use nv_win_abi::NvStatus;
 
-/// GSP RISC-V command/message queue doorbell registers (`NV_PGSP_QUEUE_HEAD/TAIL`).
-pub const NV_PGSP_QUEUE_HEAD_0: u32 = 0x0011_0c00;
-pub const NV_PGSP_QUEUE_TAIL_0: u32 = 0x0011_0c04;
+use super::gsp_queue::{CommandCursor, Registers};
+pub use super::gsp_rpc::{NV_PGSP_CMDQ_TAIL_0 as NV_PGSP_QUEUE_TAIL_0, NV_PGSP_QUEUE_HEAD_0};
 /// `NV_PFB_PRI_MMU_CC_CTL` (Hopper/Blackwell Confidential Compute hardware enable bit).
 pub const NV_PFB_PRI_MMU_CC_CTL: u32 = 0x0010_0e00;
 pub const MMU_CC_CTL_ENABLE_BIT: u32 = 1 << 0;
 
-/// Live `cmdq`/`msgq` shared-memory ring synchronization state (4 KiB elements).
+/// Command-only endpoint for already staged pages.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct GspLiveQueue {
-    pub elem_count: u32,
-    pub write_ptr: u32,
-    pub read_ptr: u32,
+    cursor: CommandCursor,
     pub tx_seq: u32,
 }
 
 impl GspLiveQueue {
     pub const fn new(elem_count: u32) -> Self {
         Self {
-            elem_count,
-            write_ptr: 0,
-            read_ptr: 0,
+            cursor: CommandCursor::new(elem_count),
             tx_seq: 0,
         }
     }
-
-    /// Number of free slots available in the ring.
     pub const fn free_slots(&self) -> u32 {
-        if self.elem_count <= 1 {
-            return 0;
-        }
-        let w = self.write_ptr % self.elem_count;
-        let r = self.read_ptr % self.elem_count;
-        let used = if w >= r {
-            w - r
-        } else {
-            self.elem_count - r + w
-        };
-        self.elem_count - 1 - used
+        self.cursor.available()
     }
 
-    /// Advances `write_ptr` by `elements` and rings the GSP hardware doorbell (`NV_PGSP_QUEUE_HEAD_0`).
     pub fn submit_and_ring(
         &mut self,
         io: &mut impl MmioAccess,
         elements: u32,
     ) -> Result<u32, NvStatus> {
-        if elements == 0 || elements > self.free_slots() {
+        let mut port = Registers::commands(Some(io), 0)?;
+        if elements == 0 || !self.cursor.advance(elements, &mut port) {
             return Err(NvStatus::INSUFFICIENT_RESOURCES);
         }
-        // Guard against PCIe bus drop before advancing ring indices.
-        if io.read32(NV_PGSP_QUEUE_TAIL_0) == u32::MAX {
-            return Err(NvStatus::INSUFFICIENT_RESOURCES);
-        }
-        let cur = self.write_ptr % self.elem_count;
-        let next_write =
-            ((u64::from(cur) + u64::from(elements)) % u64::from(self.elem_count)) as u32;
-        io.write32(NV_PGSP_QUEUE_HEAD_0, next_write);
-        self.write_ptr = next_write;
         self.tx_seq = self.tx_seq.wrapping_add(1);
         Ok(self.tx_seq)
     }
 
-    /// Synchronizes `read_ptr` from the GSP hardware tail register (`NV_PGSP_QUEUE_TAIL_0`).
     pub fn sync_tail(&mut self, io: &impl MmioAccess) -> Result<u32, NvStatus> {
-        let tail = io.read32(NV_PGSP_QUEUE_TAIL_0);
-        if tail == u32::MAX {
-            return Err(NvStatus::INSUFFICIENT_RESOURCES);
+        if self.cursor.capacity() == 0 {
+            return Err(NvStatus::INVALID_ARGUMENT);
         }
-        if self.elem_count > 0 {
-            self.read_ptr = tail % self.elem_count;
-        }
-        Ok(self.read_ptr)
+        self.cursor.refresh(io.read32(NV_PGSP_QUEUE_TAIL_0));
+        Ok(self.cursor.cached_peer())
     }
 }
 
@@ -220,12 +190,12 @@ mod tests {
             cc_ctl: MMU_CC_CTL_ENABLE_BIT,
         };
         let mut q = GspLiveQueue::new(16);
-        assert_eq!(q.free_slots(), 15);
+        assert_eq!(q.free_slots(), 16);
         assert_eq!(q.submit_and_ring(&mut regs, 3), Ok(1));
         assert_eq!(regs.head, 3);
         regs.tail = 2;
         assert_eq!(q.sync_tail(&regs), Ok(2));
-        assert_eq!(q.free_slots(), 14);
+        assert_eq!(q.free_slots(), 15);
 
         let mut ring = [0u8; 40];
         ring[0..8].copy_from_slice(&10u64.to_le_bytes());
@@ -250,7 +220,12 @@ mod tests {
         assert_eq!(cc.probe_hw(&regs), Ok(false));
         assert!(!cc.hw_cc_enabled);
 
+        // A valid all-ones peer can occur during rollover. It does not
+        // imply loss of the PCI device, and a cache hit skips the read.
         regs.tail = u32::MAX;
+        assert_eq!(q.submit_and_ring(&mut regs, 15), Ok(2));
+        assert_eq!(regs.head, 18);
+        // Now 18 - FFFFFFFFh is 19, which cannot fit in 16 slots.
         assert_eq!(
             q.submit_and_ring(&mut regs, 1),
             Err(NvStatus::INSUFFICIENT_RESOURCES)

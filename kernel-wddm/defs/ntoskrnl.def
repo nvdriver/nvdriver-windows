@@ -3,43 +3,83 @@ EXPORTS
     DbgPrintEx
     ExAllocatePool2
     ExFreePoolWithTag
+    IoAllocateIrp
     IoBuildDeviceIoControlRequest
+    IoBuildSynchronousFsdRequest
     IoCreateDevice
     IoCreateSymbolicLink
     IoDeleteDevice
     IoDeleteSymbolicLink
-    IoGetCurrentProcess
-    IoGetDeviceObjectPointer
-    IoAllocateIrp
+    IoEnumerateDeviceObjectList
     IoFreeIrp
+    IoGetAttachedDeviceReference
+    IoGetCurrentProcess
+    IoGetDeviceAttachmentBaseRef
+    IoGetDeviceObjectPointer
+    IoGetDeviceProperty
+    IoOpenDeviceRegistryKey
+    IoOpenDriverRegistryKey
+    IoQueryFullDriverPath
     IofCallDriver
     IofCompleteRequest
+    KeAcquireInStackQueuedSpinLock
     KeAcquireSpinLockAtDpcLevel
     KeAcquireSpinLockRaiseToDpc
     KeBugCheckEx
+    KeClearEvent
     KeDelayExecutionThread
     KeGetCurrentIrql
     KeInitializeEvent
+    KeInitializeMutex
     KeInitializeSpinLock
+    KeLowerIrql
+    KeQueryActiveProcessorCountEx
     KeQueryUnbiasedInterruptTime
+    KeReadStateEvent
+    KeReleaseInStackQueuedSpinLock
+    KeReleaseMutex
     KeReleaseSpinLock
     KeReleaseSpinLockFromDpcLevel
     KeSetEvent
+    KeSetPriorityThread
+    KeWaitForMultipleObjects
     KeWaitForSingleObject
+    KfRaiseIrql
     MmAllocateContiguousMemorySpecifyCache
     MmCopyVirtualMemory
     MmFreeContiguousMemory
     MmFreeContiguousMemorySpecifyCache
     MmGetPhysicalAddress
+    MmMapIoSpace
     MmMapIoSpaceEx
+    MmMapLockedPagesSpecifyCache
     MmUnmapIoSpace
+    MmUnmapLockedPages
     ObReferenceObjectByHandle
     ObfDereferenceObject
     PsCreateSystemThread
+    PsGetCurrentProcessId
+    PsGetCurrentThread
+    PsSetCreateProcessNotifyRoutineEx
     PsTerminateSystemThread
+    RtlAnsiStringToUnicodeString
+    RtlAppendUnicodeStringToString
+    RtlCmDecodeMemIoResource
+    RtlCopyUnicodeString
+    RtlFreeUnicodeString
+    RtlGetVersion
+    RtlInitAnsiString
     RtlInitUnicodeString
+    SeCaptureSubjectContext
+    SeReleaseSubjectContext
+    SeTokenIsAdmin
     ZwClose
     ZwCreateFile
+    ZwEnumerateValueKey
+    ZwFlushBuffersFile
+    ZwOpenKey
     ZwQueryInformationFile
+    ZwQueryKey
+    ZwQueryValueKey
     ZwReadFile
     ZwWriteFile

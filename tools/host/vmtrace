@@ -1,0 +1,54 @@
+#!/usr/bin/env python3
+"""vmtrace: host-side trace of the guest's GPU register (BAR) accesses through QEMU.
+The libvirt domain is $VM (default win10); the GPU is its first hostdev (alias hostdev0).
+
+  vmtrace arm       VM must be off. Makes QEMU trap every BAR access of the GPU (x-no-mmap), which
+                    is required for tracing and makes the GPU much slower. Not for benchmarks.
+  vmtrace disarm    VM must be off. Back to direct-mapped BARs (normal operation).
+  vmtrace on FILE   VM running and armed: start logging vfio_region_read/write to FILE
+  vmtrace off       stop logging
+  vmtrace status
+Lines look like: vfio_region_write  (0000:01:00.0:region0+0x110040, 0x1, 4)
+"""
+import subprocess, sys, os, tempfile, xml.etree.ElementTree as ET
+V = ["virsh", "-c", "qemu:///system"]; D = os.environ.get("VM", "win10"); NS = "http://libvirt.org/schemas/domain/qemu/1.0"
+ET.register_namespace("qemu", NS)
+def sh(*a): return subprocess.run(a, check=True, text=True, capture_output=True).stdout
+def hmp(c): return sh(*V, "qemu-monitor-command", D, "--hmp", c)
+def armed(root): return any(p.get("name") == "x-no-mmap" and p.get("value") == "true" for p in root.iter(f"{{{NS}}}property"))
+c = sys.argv[1] if len(sys.argv) > 1 else "status"
+if c in ("arm", "disarm"):
+    if sh(*V, "domstate", D).strip() != "shut off": sys.exit("shut the VM down first")
+    root = ET.fromstring(sh(*V, "dumpxml", D, "--inactive"))
+    # Touch only hostdev0's x-no-mmap property; every other override in the definition is kept.
+    q = lambda t: f"{{{NS}}}{t}"
+    ov = root.find(q("override"))
+    dev = fe = None
+    if ov is not None:
+        dev = next((d for d in ov.findall(q("device")) if d.get("alias") == "hostdev0"), None)
+        fe = dev.find(q("frontend")) if dev is not None else None
+    if fe is not None:
+        for p in [p for p in fe.findall(q("property")) if p.get("name") == "x-no-mmap"]: fe.remove(p)
+    if c == "arm":
+        if ov is None: ov = ET.SubElement(root, q("override"))
+        if dev is None: dev = ET.SubElement(ov, q("device"), {"alias": "hostdev0"})
+        if fe is None: fe = ET.SubElement(dev, q("frontend"))
+        ET.SubElement(fe, q("property"), {"name": "x-no-mmap", "type": "bool", "value": "true"})
+    else:   # drop the containers this tool may have created, only if they are empty now
+        if fe is not None and len(fe) == 0: dev.remove(fe)
+        if dev is not None and len(dev) == 0: ov.remove(dev)
+        if ov is not None and len(ov) == 0: root.remove(ov)
+    # A private temporary file (0600, exclusive creation), removed whatever happens.
+    fd, p = tempfile.mkstemp(prefix="vmtrace-", suffix=".xml")
+    try:
+        with os.fdopen(fd, "w") as fh: fh.write(ET.tostring(root, encoding="unicode"))
+        sh(*V, "define", p)
+    finally:
+        os.unlink(p)
+    print(c + "ed")
+elif c == "on":
+    print(hmp("logfile " + sys.argv[2]), hmp("trace-event vfio_region_write on"), hmp("trace-event vfio_region_read on"))
+elif c == "off":
+    print(hmp("trace-event vfio_region_write off"), hmp("trace-event vfio_region_read off"))
+else:
+    print("armed in definition:", armed(ET.fromstring(sh(*V, "dumpxml", D, "--inactive"))), "| VM", sh(*V, "domstate", D).strip())

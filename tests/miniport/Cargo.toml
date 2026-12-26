@@ -1,0 +1,16 @@
+# User-mode test target, deliberately independent of the kernel linker and build script.
+[workspace]
+
+[package]
+name = "nv-miniport-tests"
+edition = "2024"
+version = "0.1.0"
+publish = false
+
+[[test]]
+name = "callbacks"
+path = "../../kernel-wddm/src/lib.rs"
+
+[dependencies]
+nv-win-abi = { path = "../../src/common/abi" }
+nv-win-core = { path = "../../src/nvidia" }

@@ -164,3 +164,34 @@ pub fn build_default_4k_edid(out: &mut [u8; 128]) {
     let partial: u8 = out[..127].iter().fold(0u8, |acc, &b| acc.wrapping_add(b));
     out[127] = 0u8.wrapping_sub(partial);
 }
+
+/// Decodes an EDID 2-byte Standard Timing Descriptor `(byte0, byte1)` into `(width, height, refresh_hz)`.
+///
+/// Mirrors Linux `nvdriver` PR #828 (`847c73e6`): in EDID 1.2 and earlier (`version == 1 && revision < 3`),
+/// aspect ratio code `0` means `1:1` (historical VESA EDID 1.0–1.2), whereas EDID 1.3+ uses `16:10`.
+pub const fn decode_edid_standard_timing(
+    byte0: u8,
+    byte1: u8,
+    edid_version: u8,
+    edid_revision: u8,
+) -> Option<(u32, u32, u32)> {
+    if (byte0 == 0x01 && byte1 == 0x01) || (byte0 == 0x00 && byte1 == 0x00) {
+        return None;
+    }
+    let width = ((byte0 as u32) + 31) * 8;
+    let aspect = (byte1 >> 6) & 0x3;
+    let height = match aspect {
+        0 => {
+            if edid_version == 1 && edid_revision < 3 {
+                width // EDID 1.0..1.2 historical 1:1 aspect ratio
+            } else {
+                (width * 10) / 16 // EDID 1.3+ 16:10
+            }
+        }
+        1 => (width * 3) / 4,  // 4:3
+        2 => (width * 4) / 5,  // 5:4
+        _ => (width * 9) / 16, // 16:9
+    };
+    let refresh_hz = ((byte1 & 0x3f) as u32) + 60;
+    Some((width, height, refresh_hz))
+}
