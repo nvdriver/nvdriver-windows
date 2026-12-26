@@ -244,7 +244,7 @@ pub fn dup_address_space(
             Ok(Err(st))
         }
         Err(unavailable) => {
-            api.free(client, space.handle)?;
+            let _ = api.free(client, space.handle);
             Err(unavailable)
         }
     }
@@ -318,7 +318,7 @@ pub fn address_space_create(
     ) {
         Ok(result) => result,
         Err(unavailable) => {
-            api.free(client, space.handle)?;
+            let _ = api.free(client, space.handle);
             return Err(unavailable);
         }
     };

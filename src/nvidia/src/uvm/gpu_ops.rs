@@ -650,6 +650,7 @@ pub fn get_gpu_info(
                     return Err(unavailable);
                 }
             };
+            let mut cleanup_err: Option<Unavailable> = None;
             if result == status::OK {
                 result = match gpu_info_body(api, &gpu, uuid, client, out, scratch) {
                     Ok(result) => result,
@@ -661,9 +662,17 @@ pub fn get_gpu_info(
                         return Err(unavailable);
                     }
                 };
-                api.free(client, SUBDEVICE)?;
+                if let Err(err) = api.free(client, SUBDEVICE) {
+                    cleanup_err.get_or_insert(err);
+                }
             }
-            api.free(client, DEVICE)?;
+            if let Err(err) = api.free(client, DEVICE) {
+                cleanup_err.get_or_insert(err);
+            }
+            if let Err(err) = api.free(client, client) {
+                cleanup_err.get_or_insert(err);
+            }
+            return cleanup_err.map_or(Ok(result), Err);
         }
     }
     api.free(client, client)?;

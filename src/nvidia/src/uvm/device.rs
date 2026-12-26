@@ -374,7 +374,8 @@ impl<A: RmApi, O: Objects> Work<'_, A, O> {
         }
     }
 
-    /// gpuDeviceUnmapCpuFreeHandle (`_nv030307rm`).
+    /// gpuDeviceUnmapCpuFreeHandle (`_nv030307rm`). Continues freeing `handle` even if
+    /// `unmap_from_cpu` returns `Err(Unavailable)`.
     fn unmap_free(
         &mut self,
         device: &Device,
@@ -383,14 +384,21 @@ impl<A: RmApi, O: Objects> Work<'_, A, O> {
         flags: u32,
     ) -> Result<(), Unavailable> {
         let client = device.session.handle;
+        let mut first_err: Option<Unavailable> = None;
         if let Some(mapping) = mapping {
-            self.api
-                .unmap_from_cpu(client, device.subhandle, handle, mapping, flags)?;
+            if let Err(err) =
+                self.api
+                    .unmap_from_cpu(client, device.subhandle, handle, mapping, flags)
+            {
+                first_err.get_or_insert(err);
+            }
         }
         if handle != 0 {
-            self.api.free(client, handle)?;
+            if let Err(err) = self.api.free(client, handle) {
+                first_err.get_or_insert(err);
+            }
         }
-        Ok(())
+        first_err.map_or(Ok(()), Err)
     }
 
     /// gpuDeviceDestroyUsermodeRegion. The original does not clear the handle or the
@@ -594,30 +602,38 @@ impl<A: RmApi, O: Objects> Work<'_, A, O> {
         self.notification_setup(device, master, true, self.callbacks.ecc, scratch)
     }
 
-    /// gpuDeviceRmSubDeviceDeinitEcc (`_nv030305rm`).
+    /// gpuDeviceRmSubDeviceDeinitEcc (`_nv030305rm`). Continues releasing handles and
+    /// clearing state even if an earlier teardown step returns `Err(Unavailable)`.
     fn deinit_ecc(&mut self, device: &Device) -> Result<(), Unavailable> {
         let state = *self.state(device, true)?;
         if !(state.initialized && state.enabled) {
             return Ok(());
         }
         let client = device.session.handle;
+        let mut first_err: Option<Unavailable> = None;
         let mut notification = [0u8; 0x14];
         crate::le::idx::put_u32(&mut notification, 0, NOTIFIER_ECC_DBE);
-        self.api.control(
+        if let Err(err) = self.api.control(
             client,
             device.subhandle,
             EVENT_SET_NOTIFICATION,
             &mut notification,
-        )?;
-        self.unmap_free(device, state.master, state.mapping, MAP_READ_ONLY)?;
+        ) {
+            first_err.get_or_insert(err);
+        }
+        if let Err(err) = self.unmap_free(device, state.master, state.mapping, MAP_READ_ONLY) {
+            first_err.get_or_insert(err);
+        }
         if state.callback != 0 {
-            self.api.free(client, state.callback)?;
+            if let Err(err) = self.api.free(client, state.callback) {
+                first_err.get_or_insert(err);
+            }
         }
         let state = self.state(device, true)?;
         state.mapping = None;
         state.initialized = false;
         state.enabled = false;
-        Ok(())
+        first_err.map_or(Ok(()), Err)
     }
 
     /// gpuDeviceRmSubDeviceInitNvlink.
@@ -759,35 +775,20 @@ impl<A: RmApi, O: Objects> Work<'_, A, O> {
         Ok(status::OK)
     }
 
-    /// nvGpuOpsDeviceDestroy (`_nv046796rm`).
+    /// nvGpuOpsDeviceDestroy (`_nv046796rm`). Continues releasing remaining handles and
+    /// `Devices` table slots even if an earlier cleanup step returns `Err(Unavailable)`.
     fn destroy(&mut self, device: &Device) -> Result<(), Unavailable> {
         // nvGpuOpsFindAndDestroyP2pInfo: the session's P2P cache is empty on these paths.
         let subdevice = self.devices.subdevice(device.at)?;
         subdevice.ref_count -= 1;
         if subdevice.ref_count == 0 {
-            self.destroy_usermode_region(device)?;
-            self.deinit_ecc(device)?;
-            let handle = self.devices.subdevice(device.at)?.handle;
-            let rm_device = self.devices.device(device.at.0)?;
-            rm_device.sub_device_count -= 1;
-            rm_device.subdevices[device.at.1] = None;
-            self.api.free(device.session.handle, handle)?;
-            self.rm_device_destroy(device)?;
-        }
-        Ok(())
-    }
-
-    /// Best-effort teardown used when an earlier step already returned `Err(Unavailable)`
-    /// so `Devices` slots and RM handles are released even if an inner unmap/free is also
-    /// `Unavailable`.
-    fn destroy_best_effort(&mut self, device: &Device) {
-        let Ok(subdevice) = self.devices.subdevice(device.at) else {
-            return;
-        };
-        subdevice.ref_count -= 1;
-        if subdevice.ref_count == 0 {
-            let _ = self.destroy_usermode_region(device);
-            let _ = self.deinit_ecc(device);
+            let mut first_err: Option<Unavailable> = None;
+            if let Err(err) = self.destroy_usermode_region(device) {
+                first_err.get_or_insert(err);
+            }
+            if let Err(err) = self.deinit_ecc(device) {
+                first_err.get_or_insert(err);
+            }
             let handle = self
                 .devices
                 .subdevice(device.at)
@@ -798,10 +799,18 @@ impl<A: RmApi, O: Objects> Work<'_, A, O> {
                 rm_device.subdevices[device.at.1] = None;
             }
             if handle != 0 {
-                let _ = self.api.free(device.session.handle, handle);
+                if let Err(err) = self.api.free(device.session.handle, handle) {
+                    first_err.get_or_insert(err);
+                }
             }
-            let _ = self.rm_device_destroy(device);
+            if let Err(err) = self.rm_device_destroy(device) {
+                first_err.get_or_insert(err);
+            }
+            if let Some(err) = first_err {
+                return Err(err);
+            }
         }
+        Ok(())
     }
 }
 
@@ -965,17 +974,24 @@ fn create_tail<A: RmApi, O: Objects>(
     match outcome {
         Ok(result) if result == status::OK => Ok(status::OK),
         Ok(result) => {
+            let mut cleanup_err: Option<Unavailable> = None;
             if stage >= Stage::Ecc {
-                work.deinit_ecc(device)?;
+                if let Err(err) = work.deinit_ecc(device) {
+                    cleanup_err.get_or_insert(err);
+                }
             }
             if stage >= Stage::Usermode {
-                work.destroy_usermode_region(device)?;
+                if let Err(err) = work.destroy_usermode_region(device) {
+                    cleanup_err.get_or_insert(err);
+                }
             }
-            work.destroy(device)?;
-            Ok(result)
+            if let Err(err) = work.destroy(device) {
+                cleanup_err.get_or_insert(err);
+            }
+            cleanup_err.map_or(Ok(result), Err)
         }
         Err(unavailable) => {
-            work.destroy_best_effort(device);
+            let _ = work.destroy(device);
             Err(unavailable)
         }
     }
@@ -1157,6 +1173,74 @@ mod arch_tests {
         assert!(
             devices.slots.iter().all(Option::is_none),
             "Devices table must not retain partial device/subdevice entries on Unavailable"
+        );
+    }
+
+    #[test]
+    fn device_destroy_releases_remaining_handles_and_slots_when_unmap_fails() {
+        let mut api = TrackingApi {
+            next_handle: 0x200,
+            live_handles: std::vec![0x201, 0x202, 0x203],
+        };
+        let mut objects = VoltaObjects;
+        let mut devices = std::boxed::Box::new(Devices::EMPTY);
+        devices.slots[0] = Some(RmDevice {
+            key: 0,
+            handle: 0x201,
+            arch: 0x140,
+            implementation: 0,
+            gpu_id: 1,
+            sub_device_count: 1,
+            subdevices: [
+                Some(RmSubDevice {
+                    instance: 0,
+                    handle: 0x202,
+                    ref_count: 1,
+                    ecc: IntrState::default(),
+                    nvlink: IntrState::default(),
+                    client_region: 0x203,
+                    client_region_mapping: Some(CpuMapping(0xdead_0000)),
+                }),
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+            ],
+        });
+        let device = Device {
+            at: (0, 0),
+            session: Session {
+                handle: 0xc1d0_0001,
+            },
+            handle: 0x201,
+            subhandle: 0x202,
+            device_instance: 0,
+            subdevice_instance: 0,
+            gpu_id: 1,
+            classes: DeviceClasses::default(),
+            is_tcc_mode: false,
+            is_wddm_mode: true,
+            is_mig_device: false,
+            fb: FbInfo::default(),
+            info: GpuInfo([0; super::super::gpu_ops::GPU_INFO_SIZE]),
+            paging_channel_mutex: false,
+        };
+
+        // TrackingApi uses default RmApi::unmap_from_cpu which returns Err(Unavailable).
+        let err = device_destroy(&mut api, &mut objects, &mut devices, device)
+            .expect_err("unmap_from_cpu error must be surfaced");
+        assert!(err.0.contains("UnmapFromCpu"));
+        assert!(
+            api.live_handles.is_empty(),
+            "usermode, subdevice, and device handles must still be freed after unmap_from_cpu fails: {:?}",
+            api.live_handles
+        );
+        assert!(
+            devices.slots.iter().all(Option::is_none),
+            "Devices table must still clear its slots after unmap_from_cpu fails"
         );
     }
 }

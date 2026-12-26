@@ -104,9 +104,12 @@ pub fn release_channel(
     }
     let mut body = || {
         api.interface(Interface::GpuLockInternal)?;
+        let mut first_err: Option<Unavailable> = None;
         let count = (channel.resource_count as usize).min(MAX_RESOURCES);
         for descriptor in &channel.resources[..count] {
-            memory.release_descriptor(*descriptor)?;
+            if let Err(err) = memory.release_descriptor(*descriptor) {
+                first_err.get_or_insert(err);
+            }
         }
         for handle in [
             channel.retainer,
@@ -114,14 +117,16 @@ pub fn release_channel(
             channel.tsg_duplicate,
         ] {
             if handle != 0 {
-                api.free(client, handle)?;
+                if let Err(err) = api.free(client, handle) {
+                    first_err.get_or_insert(err);
+                }
             }
         }
-        Ok(())
+        first_err.map_or(Ok(()), Err)
     };
     let result = body();
-    locks.release()?;
-    result
+    let release_err = locks.release();
+    result.and(release_err)
 }
 
 /// Resource entry passed to `bind_channel_resources` (`UvmGpuChannelResourceBindParams`).
