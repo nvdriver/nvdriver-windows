@@ -20,6 +20,7 @@ pub mod gsp_rpc;
 pub mod gsp_sequencer;
 pub mod gsp_split_turing;
 pub mod gsp_transport;
+pub mod hwmon_12vhpwr;
 pub mod interrupts;
 pub mod intr_table;
 pub mod inventory;
