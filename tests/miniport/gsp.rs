@@ -2553,16 +2553,21 @@ fn graphics_group(g: u32, a: u32) -> std::vec::Vec<(u32, u32, u32)> {
     packets
 }
 
+const STATIC_GR: u32 = 0x2080_0a32;
+const GR_RESERVE: u64 = 30 << 30;
+
 fn gr_replies(
     f: &mut Fixture,
     g: u32,
     packets: &[(u32, u32, u32)],
     fail: Option<usize>,
     refusal: bool,
+    global_sizes: &[[u32; 3]],
 ) {
     use nv_win_core::gpu::gsp_rpc::{RmAllocHeader, RmControlHeader};
+    let mut sizes = global_sizes.iter();
     for (i, &(op, object, parent)) in packets.iter().enumerate() {
-        let mut body = [0; 0x280];
+        let mut body = [0; 0x700];
         let (function, len) = if parent != 0 {
             let h = RmAllocHeader {
                 client: 123,
@@ -2581,7 +2586,20 @@ fn gr_replies(
             )
         } else {
             let t;
+            let mut props;
             let p = match op {
+                STATIC_GR => {
+                    props = [0u8; 0x680];
+                    // Match gr_setup's MAIN after 64 subcontext headers and its PATCH.
+                    props[..4].copy_from_slice(&(0x201000u32 - 64 * 4096).to_le_bytes());
+                    props[0x80..0x84].copy_from_slice(&4096u32.to_le_bytes());
+                    for (pair, size) in props[0x88..].chunks_exact_mut(8).zip(sizes.next().unwrap())
+                    {
+                        pair[..4].copy_from_slice(&size.to_le_bytes());
+                    }
+                    props[0x8c..0x90].copy_from_slice(&65536u32.to_le_bytes());
+                    &props[..]
+                }
                 PROMOTE => &[0; 0x230][..],
                 TOKEN => {
                     t = (0x4000_0000 | (object - g)).to_le_bytes();
@@ -2639,6 +2657,16 @@ fn gr_setup(s: &mut GspRuntimeSession, hw: &mut crate::hw_exec::HwExecManager) {
 }
 
 fn gr_construction(stop: usize, release: Option<usize>, pending: Option<usize>, refusal: bool) {
+    gr_with_globals(stop, release, pending, refusal, None);
+}
+
+fn gr_with_globals(
+    stop: usize,
+    release: Option<usize>,
+    pending: Option<usize>,
+    refusal: bool,
+    global: Option<(u64, u64)>,
+) {
     use crate::hw_exec::HwExecManager;
     use nv_win_core::gpu::gsp_rpc::{unpack_message_620, RmAllocHeader, RmControlHeader};
     let mut f = Fixture::new();
@@ -2675,7 +2703,11 @@ fn gr_construction(stop: usize, release: Option<usize>, pending: Option<usize>, 
     if !default_layout {
         packets.retain(|p| p.0 != SHARE);
     }
-    let first_promotion = packets.iter().position(|p| p.0 == PROMOTE).unwrap() as u32;
+    let mut first_promotion = packets.iter().position(|p| p.0 == PROMOTE).unwrap() as u32;
+    if global.is_some() {
+        packets.insert(first_promotion as usize, (STATIC_GR, 999, 0));
+        first_promotion += 1;
+    }
     let cutoff = pending.unwrap_or_else(|| {
         packets
             .iter()
@@ -2693,10 +2725,16 @@ fn gr_construction(stop: usize, release: Option<usize>, pending: Option<usize>, 
         packets,
         Some(cutoff),
         pending.is_none() || refusal,
+        &[[4097, 0, 0]],
     );
     f.bar.write32(NV_PGSP_QUEUE_TAIL_0, count);
     let s = unsafe { &mut *f.session };
     gr_setup(s, hw);
+    if let Some((length, _)) = global {
+        hw.gr_global.queried = false;
+        s.static_info.fb_length = length;
+        hw.vaspaces[0].next_gr_va = crate::hw_exec::KMD_GR_VA_BASE;
+    }
     let video = MAIN_IN_VIDEO.get();
     if video {
         // Video memory behind a BAR0 window, with the instance block
@@ -2821,6 +2859,13 @@ fn gr_construction(stop: usize, release: Option<usize>, pending: Option<usize>, 
         s.static_info.fb_length = 0x7_f000_0000;
     }
     let result = unsafe { hw.ensure_channel_live(s, &mut f.bar, 11, node, 0, 9) };
+    if let Some((length, first)) = global {
+        let table = hw.vaspaces[0].kmd_gr_pts[0].as_ref().unwrap();
+        let words = unsafe { table.as_bytes() }.as_chunks::<8>().0;
+        for (i, expected) in [first, first + 4096, 0].into_iter().enumerate() {
+            assert_eq!(u64::from_le_bytes(words[i]), expected, "FB {length:#x}");
+        }
+    }
     for (table, index) in [(32, 0), (33, 512)] {
         let pt = hw.vaspaces[0].kmd_gr_pts[table].as_ref().unwrap();
         for (i, bytes) in unsafe { pt.as_bytes() }
@@ -2954,12 +2999,111 @@ fn gr_construction(stop: usize, release: Option<usize>, pending: Option<usize>, 
     if let Some(case) = HUNG_RELEASE.get() {
         hung_release(manager, &mut f, g, count, case);
     } else if let Some(fail) = release {
-        gr_release(hw, &mut f, g, count, fail);
+        let global_pages = if global.is_some() { 2 } else { 0 };
+        gr_release(hw, &mut f, g, count, fail, global_pages);
     }
     unsafe {
         core::ptr::drop_in_place(manager);
         ExFreePoolWithTag(manager.cast(), NVWIN_POOL_TAG);
     }
+}
+
+#[test]
+fn global_gr_max_wire_size_rounds_without_wrap_and_rejects_dma_overflow() {
+    let mut props = [0; 0xd0];
+    props[0x88..0x8c].copy_from_slice(&u32::MAX.to_le_bytes());
+    let spec = nv_win_core::wddm_state::GrBufferSpec::global(&props, 0).unwrap();
+    assert_eq!(spec.size, 1usize << 32);
+    assert_eq!(spec.aligned_base(u64::MAX - 4095, spec.size), None);
+}
+
+#[test]
+fn global_gr_pages_fit_the_reported_framebuffer_or_use_coherent_dma() {
+    const END: u64 = GR_RESERVE + 8192;
+    // The host gives DMA physical address 0x1000, aligned up to 64 KiB.
+    for (length, first) in [
+        (0, 0x10695),
+        (16 << 30, 0x10695),
+        (GR_RESERVE - 1, 0x10695),
+        (END - 1, 0x10695),
+        (END, GR_RESERVE | 0x691),
+        (32 << 30, GR_RESERVE | 0x691),
+        (u64::MAX, GR_RESERVE | 0x691),
+    ] {
+        let before = crate::host::pool_balance();
+        gr_with_globals(3, Some(15), None, false, Some((length, first)));
+        assert_eq!(crate::host::pool_balance(), before);
+    }
+}
+
+#[test]
+fn global_gr_retry_discards_unpublished_pages_after_dma_failure() {
+    use crate::hw_exec::{HwExecManager, EXP_GIVEN, EXP_OLD_LAYOUT, KMD_GR_VA_BASE};
+    let before = crate::host::pool_balance();
+    let mut f = Fixture::new();
+    let manager = unsafe { HwExecManager::alloc_uninit() };
+    assert!(!manager.is_null());
+    let hw = unsafe { &mut *manager };
+    let g = hw.next_rm_handle;
+    let packets = [
+        (0xa06c, g, 234),
+        (0xca6f, g + 1, g),
+        (STATIC_GR, 999, 0),
+        (0xa06c, g + 2, 234),
+        (0xca6f, g + 3, g + 2),
+        (STATIC_GR, 999, 0),
+        (PROMOTE, 999, 0),
+    ];
+    // The second channel needs two pages for ID 3 and no longer requests IDs 4 or 5.
+    gr_replies(
+        &mut f,
+        g,
+        &packets,
+        Some(6),
+        true,
+        &[[4096; 3], [4097, 0, 0]],
+    );
+    let s = unsafe { &mut *f.session };
+    gr_setup(s, hw);
+    hw.gr_global.queried = false;
+    hw.vaspaces[0].next_gr_va = KMD_GR_VA_BASE;
+    s.static_info.fb_length = GR_RESERVE + 8191;
+    let old = EXP_GIVEN.replace(Some(EXP_OLD_LAYOUT));
+    f.bar.write32(NV_PGSP_QUEUE_TAIL_0, 3);
+    // Ten allocations for the private queue, then ID 4 succeeds and ID 5 fails.
+    crate::host::fail_allocation(12);
+    assert_eq!(
+        unsafe { hw.ensure_channel_live(s, &mut f.bar, 11, 0, 0, 9) },
+        None
+    );
+    crate::host::fail_allocation(0);
+    assert_eq!(f.bar.read32(NV_PGSP_QUEUE_HEAD_0), 3);
+    assert!(!hw.gr_global.queried);
+    assert_eq!(hw.gr_global.vram_pa[0], GR_RESERVE);
+    assert!(hw.gr_global.bufs[1].is_some() && hw.gr_global.bufs[2].is_none());
+    assert!(hw.vaspaces[0].global_gr_vas.iter().all(|&va| va == 0));
+
+    f.bar.write32(NV_PGSP_QUEUE_TAIL_0, packets.len() as u32);
+    assert_eq!(
+        unsafe { hw.ensure_channel_live(s, &mut f.bar, 12, 0, 0, 9) },
+        None
+    );
+    EXP_GIVEN.set(old);
+    assert_eq!(f.bar.read32(NV_PGSP_QUEUE_HEAD_0), packets.len() as u32);
+    assert!(hw.gr_global.queried);
+    assert_eq!(hw.gr_global.vram_pa[0], 0);
+    assert!(hw.gr_global.bufs[0].is_some() && hw.gr_global.bufs[1].is_none());
+    assert_eq!(hw.vaspaces[0].global_gr_vas[0], KMD_GR_VA_BASE);
+    let pt = hw.vaspaces[0].kmd_gr_pts[0].as_ref().unwrap();
+    let words = unsafe { pt.as_bytes() }.as_chunks::<8>().0;
+    assert_eq!(u64::from_le_bytes(words[0]), 0x10695);
+    assert_eq!(u64::from_le_bytes(words[1]), 0x11695);
+    unsafe {
+        core::ptr::drop_in_place(manager);
+        ExFreePoolWithTag(manager.cast(), NVWIN_POOL_TAG);
+    }
+    drop(f);
+    assert_eq!(crate::host::pool_balance(), before);
 }
 
 #[test]
@@ -2996,6 +3140,7 @@ fn lazy_group_starts_only_after_both_tokens() {
             &packets,
             (case == DenySecond).then_some(second_token),
             true,
+            &[],
         );
         let s = unsafe { &mut *f.session };
         gr_setup(s, hw);
@@ -3210,6 +3355,7 @@ fn gr_release(
     group: u32,
     first: u32,
     fail: usize,
+    global_pages: usize,
 ) {
     use nv_win_core::gpu::gsp_rpc::{unpack_message_620, FreePayload, RmControlHeader};
     let a = group + 1;
@@ -3295,7 +3441,7 @@ fn gr_release(
         // of queue pages and MAIN/PATCH stay until the invalidate is
         // reported complete.
         assert_eq!(before - crate::host::pool_balance(), 4 + 2 * 3);
-        assert_eq!(queue_pages(hw), 0);
+        assert_eq!(queue_pages(hw), global_pages);
         let held = crate::host::pool_balance();
         hw.settle_private(0, &mut f.bar);
         assert_eq!(crate::host::pool_balance(), held);
@@ -3305,7 +3451,7 @@ fn gr_release(
         hw.settle_private(0, &mut Settled);
         assert_eq!(held - crate::host::pool_balance(), 3 + 2 + 2 * 3 + 1);
         assert_eq!(hw.slot_reservations(0), (0, 0));
-        retire_private_directory(hw, f, 0);
+        retire_private_directory(hw, f, global_pages);
     }
 }
 
