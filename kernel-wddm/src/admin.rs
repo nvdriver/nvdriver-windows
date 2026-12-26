@@ -760,37 +760,50 @@ unsafe fn handle_admin_rm_control_nvos54(
                 && nv_win_core::gpu::gsp_pointer_controls::forwards_flat(
                     nv_win_core::gpu::gsp_rpc::GspAbiVersion::R620,
                     req.cmd,
-                );
+                )
+                && !nv_win_core::rmapi::stock_local::keeps_local_for(identity, req.cmd);
             if can_gsp {
                 let gsp = unsafe { &mut *gsp_ptr };
                 if gsp.ready {
-                    // The host range check applies to administrators as well (#204).
-                    let vetted = gsp.vet_set_control(&mut bar0, req.cmd, params_slice);
-                    match vetted.and_then(|()| {
-                        gsp.forward_rm_control_live(&mut bar0, req.cmd, params_slice)
-                    }) {
-                        Err(st) if vetted.is_err() => st,
-                        Ok(st) if req.cmd == 0x2080_1823 => {
-                            nv_win_core::rmapi::controls::finish_bus_info(
-                                st,
-                                rm_server.gpu_id(),
+                    // The list walk of host RM comes first, as on the KMT escape path.
+                    let host_done = if req.cmd == nv_win_core::rmapi::gpu_info::CMD {
+                        let uptime_s = rm_server.uptime_seconds();
+                        gsp.gpu_info_host_pass(&mut bar0, params_slice, uptime_s)
+                    } else {
+                        None
+                    };
+                    if let Some(st) = host_done {
+                        st
+                    } else {
+                        nv_win_core::rmapi::stock_local::prepare_forward(req.cmd, params_slice);
+                        // The host range check applies to administrators as well (#204).
+                        let vetted = gsp.vet_set_control(&mut bar0, req.cmd, params_slice);
+                        match vetted.and_then(|()| {
+                            gsp.forward_rm_control_live(&mut bar0, req.cmd, params_slice)
+                        }) {
+                            Err(st) if vetted.is_err() => st,
+                            Ok(st) if req.cmd == 0x2080_1823 => {
+                                nv_win_core::rmapi::controls::finish_bus_info(
+                                    st,
+                                    rm_server.gpu_id(),
+                                    params_slice,
+                                )
+                            }
+                            Ok(st) => st,
+                            Err(st)
+                                if matches!(req.cmd, 0x2080_1823 | 0x2080_1303)
+                                    && st != NvStatus::NOT_SUPPORTED =>
+                            {
+                                st
+                            }
+                            Err(_) => rm_server.dispatch_control_params(
+                                identity,
+                                req.h_client,
+                                req.h_object,
+                                req.cmd,
                                 params_slice,
-                            )
+                            ),
                         }
-                        Ok(st) => st,
-                        Err(st)
-                            if matches!(req.cmd, 0x2080_1823 | 0x2080_1303)
-                                && st != NvStatus::NOT_SUPPORTED =>
-                        {
-                            st
-                        }
-                        Err(_) => rm_server.dispatch_control_params(
-                            identity,
-                            req.h_client,
-                            req.h_object,
-                            req.cmd,
-                            params_slice,
-                        ),
                     }
                 } else {
                     rm_server.dispatch_control_params(

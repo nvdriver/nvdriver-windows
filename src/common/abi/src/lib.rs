@@ -35,6 +35,8 @@ pub struct NvStatus(pub u32);
 
 impl NvStatus {
     pub const OK: Self = Self(0);
+    // 621.47 1401ba10e: a wait on a GPU that is gone ends with this.
+    pub const GPU_IS_LOST: Self = Self(0x0f);
     pub const INSUFFICIENT_RESOURCES: Self = Self(0x1a);
     pub const INVALID_ARGUMENT: Self = Self(0x1f);
     pub const INVALID_CLASS: Self = Self(0x22);
@@ -46,6 +48,8 @@ impl NvStatus {
     // 14027bc87 returns this for a missing object, independently of class.
     pub const OBJECT_NOT_FOUND: Self = Self(0x57);
     pub const NOT_SUPPORTED: Self = Self(0x56);
+    // 621.47 1401ba3cc / 1401ba91d: GSP-RM is marked fatal.
+    pub const RESET_REQUIRED: Self = Self(0x62);
     pub const STATE_IN_USE: Self = Self(0x63);
     pub const TIMEOUT: Self = Self(0x65);
 }
