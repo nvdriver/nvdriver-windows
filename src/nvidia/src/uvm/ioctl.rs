@@ -392,11 +392,48 @@ pub fn route_580(command: u32) -> Option<&'static Route> {
     })
 }
 
+/// Verified R615+/R620+ UVM route overrides and additions (from `615.71.09` `uvm_ioctl.h`).
+pub const R615_ROUTES: [Route; 13] = [
+    route(0xa, "UVM_ADD_SESSION", 0x8, 0x4, true, false),
+    route(0xc, "UVM_ENABLE_COUNTERS", 0x388, 0x384, true, false),
+    route(0xd, "UVM_MAP_COUNTER", 0x28, 0x20, true, false),
+    route(0xe, "UVM_CREATE_EVENT_QUEUE", 0x28, 0x24, true, false),
+    route(0xf, "UVM_REMOVE_EVENT_QUEUE", 0x8, 0x4, true, false),
+    route(0x11, "UVM_EVENT_CTRL", 0x10, 0xc, true, false),
+    route(0x1c, "UVM_UNREGISTER_CHANNEL", 0xc, 0x8, true, false),
+    route(0x22, "UVM_FREE", 0x10, 0x8, true, false),
+    route(0x51, "UVM_QUERY_RESIDENCY", 0x50, 0x4c, true, false),
+    route(
+        0x52,
+        "UVM_IS_DMA_BUF_IMPORT_SUPPORTED",
+        0x8,
+        0x4,
+        true,
+        false,
+    ),
+    route(0x53, "UVM_IMPORT_DMA_BUF", 0x18, 0x14, true, false),
+    route(0x54, "UVM_MAP_DMA_BUF", 0x28, 0x20, true, false),
+    route(0x55, "UVM_UNMAP_DMA_BUF", 0x28, 0x20, true, false),
+];
+
+/// Verified R615+/R620+ removed UVM ioctl command numbers (range groups and retired legacy ops).
+pub const R615_REMOVED: [u32; 12] = [
+    0x09, 0x0b, 0x12, 0x13, 0x17, 0x18, 0x1f, 0x28, 0x29, 0x35, 0x36, 0x37,
+];
+
 /// Profile-specific UVM route overrides and removals for GMCAPI-generation releases (R615+/R620+).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct UvmProfile<'a> {
     pub routes: &'a [Route],
     pub removed: &'a [u32],
+}
+
+impl UvmProfile<'static> {
+    /// Standard R615+/R620+ GMCAPI UVM profile.
+    pub const R615: Self = Self {
+        routes: &R615_ROUTES,
+        removed: &R615_REMOVED,
+    };
 }
 
 /// Active UVM ioctl routing ABI (explicitly supplied by the caller; no hidden global state).
@@ -406,6 +443,11 @@ pub enum UvmAbi<'a> {
     R580,
     /// GMCAPI-generation routing table (R615+/R620+) with profile-specific overrides and removals.
     Gmc(UvmProfile<'a>),
+}
+
+impl UvmAbi<'static> {
+    /// Standard R615+/R620+ GMCAPI UVM routing ABI.
+    pub const R615: Self = Self::Gmc(UvmProfile::R615);
 }
 
 /// The route of `command` under the caller-selected [`UvmAbi`].

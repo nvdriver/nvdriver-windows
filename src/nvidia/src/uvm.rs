@@ -34,16 +34,9 @@ pub mod r620_service;
 pub mod range_cursor;
 pub mod replayable_faults;
 pub mod status;
-
-/// Core UVM VA-space protection flags shared by `mmu_v2` and `mmu_v3`.
-pub mod va_space {
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    pub enum Protection {
-        ReadOnly,
-        ReadWrite,
-        ReadWriteAtomic,
-    }
-}
+pub mod table;
+pub mod tools;
+pub mod va_space;
 
 #[cfg(test)]
 mod gp100_fault_ring_tests;
@@ -65,3 +58,7 @@ mod r620_nonreplay_tests;
 mod r620_poll_tests;
 #[cfg(test)]
 mod r620_service_tests;
+#[cfg(test)]
+mod tools_tests;
+#[cfg(test)]
+mod va_space_tests;
