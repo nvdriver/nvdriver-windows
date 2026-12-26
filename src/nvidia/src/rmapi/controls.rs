@@ -502,6 +502,11 @@ pub(super) fn chip_specs(identity: Option<ProbedIdentity>) -> ChipSpecs {
                 specs.vram_mb = 12 * 1024;
                 specs.sm_count = 80;
             }
+            // Quadro RTX 6000 (TU102GL, 10de:1e30): stock 580.178.04 nvidia-smi -q reports
+            // 260 W default/max (ports nvdriver/nvdriver#1884 / 7b06ee8d, #271).
+            if id.arch_family == ArchFamily::Turing && id.pci_device_id == 0x1e30 {
+                specs.power_mw.1 = 260_000;
+            }
         }
         specs.short_name = id.chip_short_name().as_bytes();
     }
@@ -1581,13 +1586,102 @@ pub(super) fn dispatch_registered(
             NvStatus::OK
         }
         0x2080_e61e => {
-            // Wave 27 (Linux nvdriver PR #796): refuse local power-limit mutation on GSP-RM GPUs.
-            if identity.is_none_or(|id| id.gsp_firmware.is_some()) {
-                NvStatus::NOT_SUPPORTED
-            } else {
-                NvStatus::OK
-            }
+            // Never claim success on the local host fallback when neither GSP-RM nor a
+            // hardware power governor enforces the requested limit (ports nvdriver#2665, #222).
+            NvStatus::NOT_SUPPORTED
         }
         _ => NvStatus::NOT_SUPPORTED,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::gpu::chip_arch::BootId;
+    use crate::gpu::gsp_rpc::GspAbiVersion;
+    use crate::rmapi::identity::Registration;
+
+    fn identity(
+        arch_family: ArchFamily,
+        boot42: u32,
+        pci_device_id: u16,
+        gsp_firmware: Option<&'static str>,
+    ) -> ProbedIdentity {
+        ProbedIdentity {
+            boot0: 0,
+            boot42,
+            boot_id: BootId::decode(0, boot42),
+            arch_family,
+            gsp_abi: GspAbiVersion::R580,
+            gsp_firmware,
+            pci_device_id,
+            pci_subsys_id: 0,
+        }
+    }
+
+    #[test]
+    fn power_limit_set_fallback_is_not_supported_without_power_governor() {
+        let mut params = [0u8; 12];
+        let cases = [
+            None,
+            Some(identity(ArchFamily::Maxwell2, 0x124 << 20, 0x17c8, None)),
+            Some(identity(ArchFamily::Pascal, 0x132 << 20, 0x1b06, None)),
+            Some(identity(ArchFamily::Volta, 0x140 << 20, 0x1db1, None)),
+            Some(identity(
+                ArchFamily::Turing,
+                0x162 << 20,
+                0x1e30,
+                Some("gsp_tu10x.bin"),
+            )),
+        ];
+        for id in cases {
+            assert_eq!(
+                dispatch_registered(id, &Registration::EMPTY, None, 0x2080_e61e, &mut params),
+                NvStatus::NOT_SUPPORTED
+            );
+        }
+    }
+
+    #[test]
+    fn quadro_rtx_6000_tu102gl_uses_260w_fallback_power_limit() {
+        let tu102gl = identity(
+            ArchFamily::Turing,
+            0x162 << 20,
+            0x1e30,
+            Some("gsp_tu10x.bin"),
+        );
+        let rtx2080ti = identity(
+            ArchFamily::Turing,
+            0x162 << 20,
+            0x1e04,
+            Some("gsp_tu10x.bin"),
+        );
+        let mut p = [0u8; 12];
+        assert_eq!(
+            dispatch_registered(
+                Some(tu102gl),
+                &Registration::EMPTY,
+                None,
+                cmd::NV2080_CTRL_CMD_PMGR_PWR_POLICY_LIMIT_GET,
+                &mut p
+            ),
+            NvStatus::OK
+        );
+        assert_eq!(rd32(&p, 0x04), 260_000);
+        assert_eq!(rd32(&p, 0x08), 260_000);
+
+        let mut p2 = [0u8; 12];
+        assert_eq!(
+            dispatch_registered(
+                Some(rtx2080ti),
+                &Registration::EMPTY,
+                None,
+                cmd::NV2080_CTRL_CMD_PMGR_PWR_POLICY_LIMIT_GET,
+                &mut p2
+            ),
+            NvStatus::OK
+        );
+        assert_eq!(rd32(&p2, 0x04), 300_000);
+        assert_eq!(rd32(&p2, 0x08), 300_000);
     }
 }
