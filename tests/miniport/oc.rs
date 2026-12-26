@@ -210,6 +210,55 @@ fn delayed_block_refuses_only_after_step_two() {
     }
 }
 
+/// Step 2 pending until its bound under the delayed refusal: nothing was refused while it
+/// was asked again, and submissions are refused from the next step on.
+#[test]
+fn delayed_block_refuses_when_step_two_runs_out_of_time() {
+    with_adapter(|ctx| {
+        let mut rt = Runtime::new();
+        let arming = test_arming(FORCE_SENSOR_LOST | FORCE_BLOCK_AFTER_STEP2);
+        let mut t = 1000;
+        for _ in 0..7 {
+            unsafe { rt.tick(ctx, t, &arming) };
+            t += 100;
+        }
+        assert_eq!(report(ctx)[W_STATE], State::Preempting as u32);
+        // SAFETY: the mutex is resident in the fixture for the whole closure.
+        let held =
+            unsafe { crate::sync::DispatchMutex::acquire_resident(&raw const ctx.dispatch_mutex) };
+        assert!(held.is_some());
+        let mut pending = 0;
+        for _ in 0..20 {
+            unsafe { rt.tick(ctx, t, &arming) };
+            t += 100;
+            let words = report(ctx);
+            if words[W_STATE] != State::Preempting as u32 {
+                break;
+            }
+            assert_eq!(
+                words[W_LAST_ACTION],
+                Action::PreemptChannels as u32 | 1 << 8
+            );
+            assert!(!ctx.oc.blocked());
+            pending += 1;
+        }
+        assert!(pending >= 1);
+        assert_eq!(report(ctx)[W_STATE], State::AdapterReset as u32);
+        // The step after the one that ran out of time begins the refusal.
+        unsafe { rt.tick(ctx, t, &arming) };
+        assert!(ctx.oc.blocked());
+        for _ in 0..4 {
+            t += 100;
+            unsafe { rt.tick(ctx, t, &arming) };
+        }
+        let words = report(ctx);
+        assert_eq!(words[W_STATE], State::Unknown as u32);
+        assert_eq!(words[W_BLOCKED], 1);
+        drop(held);
+        unsafe { rt.release() };
+    });
+}
+
 /// `Trial\OcHoldMs` replaces the hold of a back off inside its bounds, with the test bit only.
 #[test]
 fn test_hold_reaches_the_limits_only_with_the_test_bit() {

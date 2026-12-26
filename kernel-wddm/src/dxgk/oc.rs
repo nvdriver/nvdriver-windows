@@ -385,8 +385,14 @@ impl Runtime {
             }
             // NOT AVAILABLE, see the head of this file. The state machine goes on to the
             // next step, and from step 4 to step 5.
-            Action::AdapterReset | Action::BusReset => StepResult::NotAvailable,
+            Action::AdapterReset | Action::BusReset => {
+                // Reached with step 2 still pending at its bound, the delayed refusal
+                // of `FORCE_BLOCK_AFTER_STEP2` has not begun yet: it begins here.
+                ctx.oc.blocked.store(1, Ordering::Release);
+                StepResult::NotAvailable
+            }
             Action::DeclareUnknown => {
+                ctx.oc.blocked.store(1, Ordering::Release);
                 klog::record(
                     b"OcUnknown",
                     u64::from(self.watchdog.reason() as u8),
