@@ -70,8 +70,11 @@ impl Window {
     }
     fn current(&mut self, io: &mut impl Registers) -> Result<u64, Error> {
         if self.cached_base == 0 {
-            self.cached_base =
-                u64::from(io.read32(WINDOW).map_err(Error::Register)? & 0xffffff) << 16;
+            let raw = io.read32(WINDOW).map_err(Error::Register)?;
+            if raw & 0x0300_0000 != 0 {
+                return Err(Error::Address);
+            }
+            self.cached_base = u64::from(raw & 0xffffff) << 16;
         }
         Ok(self.cached_base)
     }
@@ -82,6 +85,7 @@ impl Window {
         }
         if self.current(io)? != base {
             let previous = io.read32(WINDOW).map_err(Error::Register)?;
+            self.cached_base = 0;
             io.write32(WINDOW, (previous & 0xff000000) | ((base >> 16) as u32))
                 .map_err(Error::Register)?;
             let selected = io.read32(WINDOW).map_err(Error::Register)?;
@@ -345,5 +349,59 @@ mod tests {
         assert_eq!(window.pending_restore(), None);
         assert_eq!(io.raw & 0x00ff_ffff, 0x0000_5678);
         assert_eq!(window.base(&mut io).unwrap(), 0x5678_0000);
+    }
+
+    #[test]
+    fn non_vid_initial_window_is_rejected_without_touching_pramin() {
+        for raw in [0xa100_0020u32, 0xa200_0020, 0xa300_0020] {
+            let mut io = io();
+            io.raw = raw;
+            let mut window = Window::new();
+
+            assert_eq!(window.base(&mut io), Err(Error::Address));
+            assert_eq!(window.set_base(&mut io, 0x20_0000), Err(Error::Address));
+            assert_eq!(
+                window.write(&mut io, 0x20_fff8, &[0x55; 4]),
+                Err(Error::Address)
+            );
+            let mut buf = [0u8; 4];
+            assert_eq!(
+                window.read(&mut io, 0x20_fff8, &mut buf),
+                Err(Error::Address)
+            );
+            assert!(!window.recovery_required());
+            assert_eq!(io.raw, raw);
+            assert!(
+                io.events.iter().all(|&(o, v)| o == WINDOW && v.is_none()),
+                "non-VID window must never be written or dereferenced via PRAMIN"
+            );
+        }
+    }
+
+    #[test]
+    fn set_base_mid_rmw_failure_invalidates_cache_so_restore_writes_hardware() {
+        // After warming cached_base (1 read), set_base(0x10_0000) performs:
+        // call 2: read32(WINDOW) -> previous
+        // call 3: write32(WINDOW, base) -> mutates hardware to 0xa000_0010
+        // call 4: read32(WINDOW) -> selected
+        // call 5: write32(WINDOW, selected & 0xfcffffff)
+        for fail_call in [3usize, 4, 5] {
+            let mut io = io();
+            let mut window = Window::new();
+            assert_eq!(window.base(&mut io).unwrap(), 0x20_0000);
+
+            io.fail = Some(fail_call);
+            assert!(matches!(
+                window.set_base(&mut io, 0x10_0000),
+                Err(Error::Register(_))
+            ));
+            // Hardware WINDOW was mutated by call 3 even though set_base failed.
+            assert_eq!(io.raw & 0x00ff_ffff, 0x0000_0010);
+
+            io.fail = None;
+            window.set_base(&mut io, 0x20_0000).unwrap();
+            assert_eq!(io.raw, 0xa000_0020);
+            assert_eq!(window.base(&mut io).unwrap(), 0x20_0000);
+        }
     }
 }
