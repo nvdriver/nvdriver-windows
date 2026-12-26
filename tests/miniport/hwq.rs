@@ -444,17 +444,34 @@ fn a_reset_takes_the_channel_and_the_queue_refuses_work_after_it() {
 }
 
 #[test]
-fn present_on_a_tracked_queue_is_refused() {
+fn present_on_a_tracked_queue_succeeds_and_writes_nothing() {
     with_adapter(Some(TRACK), |ctx| {
         let mut c = context(ctx, 1, 0);
         let queue = create(&mut c);
-        let mut args = 0u64;
+        // `DXGKARG_PRESENT` up to its flags.
+        let mut args = [0u64; 16];
+        args[0] = 0x1234_0000;
+        args[1] = 0x1000;
+        let before = args;
         let status = unsafe {
-            crate::dxgk::dxgk_ddi_present_to_hw_queue(queue.cast(), from_mut(&mut args).cast())
+            crate::dxgk::dxgk_ddi_present_to_hw_queue(queue.cast(), args.as_mut_ptr().cast())
         };
-        assert_eq!(status, NOT_SUPPORTED);
+        assert_eq!(status, 0);
+        assert_eq!(args, before);
         unsafe { dxgk_ddi_destroy_hw_queue(queue.cast()) };
     });
+}
+
+/// The path of a present: `DxgkDdiSignalMonitoredFence` writes the record and
+/// the release into the buffer, and the queue submission takes that record.
+#[test]
+fn a_present_buffer_with_the_signal_record_is_admitted() {
+    let mut private = [0xffu8; nv_win_core::scheduler::monitored_fence::PRIVATE_BYTES];
+    assert!(!run::admits_kernel(&private));
+    nv_win_core::scheduler::monitored_fence::initialize_private(&mut private, 0x1000, 0x2000, 1, 2);
+    assert!(run::admits_kernel(&private));
+    // As a user-mode record it has no header.
+    assert!(!run::admits(&private));
 }
 
 #[test]
