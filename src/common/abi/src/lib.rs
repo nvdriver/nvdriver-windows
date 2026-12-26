@@ -35,6 +35,7 @@ pub struct NvStatus(pub u32);
 
 impl NvStatus {
     pub const OK: Self = Self(0);
+    pub const BUFFER_TOO_SMALL: Self = Self(0x02);
     // 621.47 1401ba10e: a wait on a GPU that is gone ends with this.
     pub const GPU_IS_LOST: Self = Self(0x0f);
     pub const INSUFFICIENT_RESOURCES: Self = Self(0x1a);

@@ -1311,6 +1311,12 @@ impl RmServer {
         if cmd == controls::cmd::NV2080_CTRL_CMD_GPU_GET_ENGINES_V2 {
             return self.engines.write(params);
         }
+        if cmd == controls::cmd::NV2080_CTRL_CMD_GPU_GET_ENGINES {
+            return self.engines.write_v1(params);
+        }
+        if cmd == controls::cmd::NV2080_CTRL_CMD_GPU_GET_ENGINE_CLASSLIST {
+            return self.engines.check_engine_classlist(params);
+        }
         if cmd == controls::cmd::NV0000_CTRL_CMD_SYSTEM_GET_CPU_INFO {
             return self.cpu.write_control(params);
         }

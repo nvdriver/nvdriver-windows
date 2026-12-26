@@ -253,6 +253,10 @@ impl EngineInventory {
         bits
     }
 
+    /// Wire size of both `NV2080_CTRL_GPU_GET_ENGINES_PARAMS` (`0x2080_0123`) and
+    /// `NV2080_CTRL_GPU_GET_ENGINE_CLASSLIST_PARAMS` (`0x2080_0124`): 16 bytes.
+    pub const V1_SIZE: usize = 16;
+
     pub fn write(&self, out: &mut [u8]) -> NvStatus {
         if out.len() != SIZE {
             return NvStatus::INVALID_ARGUMENT;
@@ -265,6 +269,62 @@ impl EngineInventory {
             slot.copy_from_slice(&u32::from(id).to_le_bytes());
         }
         NvStatus::OK
+    }
+
+    /// Snapshots discovered engine IDs as little-endian `u32` words for the
+    /// `PASSIVE_LEVEL` `NV2080_CTRL_CMD_GPU_GET_ENGINES` (`0x2080_0123`) user-copy path (#297).
+    pub fn write_v1_list_bytes(&self, out: &mut [u8; CAPACITY * 4]) -> Result<usize, NvStatus> {
+        if self.status != NvStatus::OK {
+            return Err(self.status);
+        }
+        let n = usize::from(self.count);
+        for (slot, &id) in out.as_chunks_mut::<4>().0.iter_mut().zip(&self.ids[..n]) {
+            *slot = u32::from(id).to_le_bytes();
+        }
+        Ok(n)
+    }
+
+    /// Stock `subdeviceCtrlCmdGpuGetEngines_IMPL` (`0x2080_0123`, 16 B: `+0x00 engineCount`,
+    /// `+0x08 engineList NvP64`, issue `#297`):
+    /// - `engineList == 0`: writes `engineCount` and returns `OK`.
+    /// - `engineList != 0 && engineCount < count`: returns `BUFFER_TOO_SMALL` (`0x02`) untouched.
+    /// - `engineList != 0 && engineCount >= count`: caller must marshal `engineList` at `PASSIVE_LEVEL`.
+    pub fn write_v1(&self, params: &mut [u8]) -> NvStatus {
+        if params.len() != Self::V1_SIZE {
+            return NvStatus(0x3a);
+        }
+        if self.status != NvStatus::OK {
+            return self.status;
+        }
+        let count = u32::from(self.count);
+        let requested = u32::from_le_bytes(params[0..4].try_into().unwrap());
+        let list_ptr = u64::from_le_bytes(params[8..16].try_into().unwrap());
+        if list_ptr == 0 {
+            params[0..4].copy_from_slice(&count.to_le_bytes());
+            return NvStatus::OK;
+        }
+        if requested < count {
+            return NvStatus::BUFFER_TOO_SMALL;
+        }
+        NvStatus::NOT_SUPPORTED
+    }
+
+    /// Stock `subdeviceCtrlCmdGpuGetEngineClasslist_IMPL` (`0x2080_0124`, 16 B:
+    /// `+0x00 engineType`, `+0x04 numClasses`, `+0x08 classList NvP64`, issue `#297`):
+    /// `NV2080_ENGINE_TYPE_NULL` (`0`), out-of-range engine IDs, and engines absent from the
+    /// discovered inventory return `INVALID_ARGUMENT` (`0x1f`) via `gpuXlateClientEngineIdToEngDesc`.
+    pub fn check_engine_classlist(&self, params: &[u8]) -> NvStatus {
+        if params.len() != Self::V1_SIZE {
+            return NvStatus(0x3a);
+        }
+        let engine_type = u32::from_le_bytes(params[0..4].try_into().unwrap());
+        if engine_type == 0 || engine_type >= CAPACITY as u32 {
+            return NvStatus::INVALID_ARGUMENT;
+        }
+        if self.status == NvStatus::OK && !self.registered(internal_id(engine_type)) {
+            return NvStatus::INVALID_ARGUMENT;
+        }
+        NvStatus::NOT_SUPPORTED
     }
 
     /// CPU comparison only. A separate compact KMT query supplies membership,
@@ -510,4 +570,87 @@ fn compact_response_and_user_controls_share_an_inventory() {
     assert_eq!(attrs, [0xcc; ATTR_SIZE]);
     server.init_zeroed();
     assert_eq!(server.engines.mask(), [0, 0]);
+}
+
+#[test]
+fn get_engines_v1_and_engine_classlist_match_stock() {
+    let mut server = super::RmServer::new();
+    let cmd_v2 = super::controls::cmd::NV2080_CTRL_CMD_GPU_GET_ENGINES_V2;
+    let cmd_v1 = super::controls::cmd::NV2080_CTRL_CMD_GPU_GET_ENGINES;
+    let cmd_cls = super::controls::cmd::NV2080_CTRL_CMD_GPU_GET_ENGINE_CLASSLIST;
+
+    let mut inv_reply = [0u8; SIZE];
+    inv_reply[0..4].copy_from_slice(&3u32.to_le_bytes());
+    inv_reply[4..8].copy_from_slice(&1u32.to_le_bytes()); // GR0
+    inv_reply[8..12].copy_from_slice(&9u32.to_le_bytes()); // COPY0
+    inv_reply[12..16].copy_from_slice(&13u32.to_le_bytes()); // COPY4
+    assert_eq!(
+        server.engines.discover(|c, out| {
+            if c == STUBBED_CE_CMD {
+                out.copy_from_slice(&0u32.to_le_bytes());
+            } else if c == cmd_v2 {
+                out.copy_from_slice(&inv_reply);
+            }
+            Ok(NvStatus::OK)
+        }),
+        NvStatus::OK
+    );
+
+    // 0x2080_0123 with engineList == NULL returns engineCount = 3 and status OK.
+    let mut p = [0u8; EngineInventory::V1_SIZE];
+    assert_eq!(
+        server.dispatch_control_params(None, 0, 0, cmd_v1, &mut p),
+        NvStatus::OK
+    );
+    assert_eq!(u32::from_le_bytes(p[0..4].try_into().unwrap()), 3);
+
+    // 0x2080_0123 with engineList != NULL and engineCount = 2 < 3 returns BUFFER_TOO_SMALL (0x02) untouched.
+    let mut small = [0u8; EngineInventory::V1_SIZE];
+    small[0..4].copy_from_slice(&2u32.to_le_bytes());
+    small[8..16].copy_from_slice(&0x20000u64.to_le_bytes());
+    let before = small;
+    assert_eq!(
+        server.dispatch_control_params(None, 0, 0, cmd_v1, &mut small),
+        NvStatus::BUFFER_TOO_SMALL
+    );
+    assert_eq!(small, before);
+
+    // Wrong parameter size returns INVALID_PARAM_STRUCT (0x3a).
+    let mut short = [0u8; 8];
+    assert_eq!(
+        server.dispatch_control_params(None, 0, 0, cmd_v1, &mut short),
+        NvStatus(0x3a)
+    );
+
+    // write_v1_list_bytes exports the 3 engine IDs in order.
+    let mut list_bytes = [0u8; CAPACITY * 4];
+    assert_eq!(server.engines.write_v1_list_bytes(&mut list_bytes), Ok(3));
+    assert_eq!(
+        [
+            u32::from_le_bytes(list_bytes[0..4].try_into().unwrap()),
+            u32::from_le_bytes(list_bytes[4..8].try_into().unwrap()),
+            u32::from_le_bytes(list_bytes[8..12].try_into().unwrap()),
+        ],
+        [1, 9, 13]
+    );
+
+    // 0x2080_0124 with zero input (NV2080_ENGINE_TYPE_NULL) or absent engine returns INVALID_ARGUMENT (0x1f).
+    let mut zero_cls = [0u8; EngineInventory::V1_SIZE];
+    assert_eq!(
+        server.dispatch_control_params(None, 0, 0, cmd_cls, &mut zero_cls),
+        NvStatus::INVALID_ARGUMENT
+    );
+    let mut missing_cls = [0u8; EngineInventory::V1_SIZE];
+    missing_cls[0..4].copy_from_slice(&10u32.to_le_bytes());
+    assert_eq!(
+        server.dispatch_control_params(None, 0, 0, cmd_cls, &mut missing_cls),
+        NvStatus::INVALID_ARGUMENT
+    );
+    // Registered engine returns NOT_SUPPORTED (class list query not yet populated).
+    let mut present_cls = [0u8; EngineInventory::V1_SIZE];
+    present_cls[0..4].copy_from_slice(&1u32.to_le_bytes());
+    assert_eq!(
+        server.dispatch_control_params(None, 0, 0, cmd_cls, &mut present_cls),
+        NvStatus::NOT_SUPPORTED
+    );
 }

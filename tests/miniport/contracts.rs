@@ -7839,3 +7839,172 @@ fn admin_gr_get_info_enforces_client_handle_scoping() {
         assert_eq!(&out_entry[0..4], &0x10u32.to_le_bytes());
     });
 }
+
+#[test]
+fn admin_gpu_get_engines_v1_copies_list_and_enforces_bounds_and_handles() {
+    use nv_win_abi::wddm::{
+        esc_id, NvlEscapeHeader, RmAlloc21, NVL_ESC_CLIENT_SIGNATURE, NVL_ESC_HEADER_BYTES,
+        NVL_ESC_SIGNATURE, NVL_ESC_VERSION_1_2,
+    };
+    use nv_win_abi::{NvStatus, Wire};
+    use nv_win_core::rmapi::engines::{SIZE, STUBBED_CE_CMD};
+    use nv_win_core::rmapi::{rm_class, RmServer};
+
+    let alloc = |rm: &mut RmServer, h_root: u32, h_parent: u32, h_new: u32, class: u32| -> u32 {
+        let total = NVL_ESC_HEADER_BYTES + RmAlloc21::SIZE;
+        let mut buf = std::vec![0u8; total];
+        NvlEscapeHeader {
+            signature: NVL_ESC_SIGNATURE,
+            version: NVL_ESC_VERSION_1_2,
+            size: total as u32,
+            client_signature: NVL_ESC_CLIENT_SIGNATURE,
+            escape_id: esc_id::RM_ALLOC_NVOS21,
+            reserved0: [0; 3],
+            context_id: 0,
+            reserved1: [0; 3],
+        }
+        .encode(&mut buf[..NVL_ESC_HEADER_BYTES])
+        .unwrap();
+        RmAlloc21 {
+            h_root,
+            h_parent,
+            h_new,
+            class,
+            params: 0,
+            status: 0,
+            _pad: 0,
+        }
+        .encode(&mut buf[NVL_ESC_HEADER_BYTES..])
+        .unwrap();
+        rm.dispatch_nvl_escape(None, &mut buf).unwrap();
+        let out = RmAlloc21::decode(&buf[NVL_ESC_HEADER_BYTES..]).unwrap();
+        assert_eq!(out.status, NvStatus::OK.0);
+        out.h_new
+    };
+
+    with_adapter(|ctx| {
+        let mut inv = [0u8; SIZE];
+        inv[0..4].copy_from_slice(&3u32.to_le_bytes());
+        inv[4..8].copy_from_slice(&1u32.to_le_bytes());
+        inv[8..12].copy_from_slice(&9u32.to_le_bytes());
+        inv[12..16].copy_from_slice(&27u32.to_le_bytes());
+        assert_eq!(
+            ctx.rm_server.engines.discover(|cmd, out| {
+                if cmd == STUBBED_CE_CMD {
+                    out.copy_from_slice(&0u32.to_le_bytes());
+                } else {
+                    out.copy_from_slice(&inv);
+                }
+                Ok(NvStatus::OK)
+            }),
+            NvStatus::OK
+        );
+
+        let client_a = alloc(&mut ctx.rm_server, 0, 0, 0, rm_class::NV01_ROOT_CLIENT);
+        let dev_a = alloc(
+            &mut ctx.rm_server,
+            client_a,
+            client_a,
+            0x0080_0001,
+            rm_class::NV01_DEVICE_0,
+        );
+        let sub_a = alloc(
+            &mut ctx.rm_server,
+            client_a,
+            dev_a,
+            0x2080_0001,
+            rm_class::NV20_SUBDEVICE_0,
+        );
+        let client_b = alloc(&mut ctx.rm_server, 0, 0, 0, rm_class::NV01_ROOT_CLIENT);
+        let ctx_ptr = core::ptr::from_mut(ctx);
+
+        // Cross-client query is rejected with OBJECT_NOT_FOUND (0x57) and zero copies.
+        let mut p = [0u8; 16];
+        p[0..4].copy_from_slice(&4u32.to_le_bytes());
+        p[8..16].copy_from_slice(&0x20000u64.to_le_bytes());
+        let mut copied = false;
+        assert_eq!(
+            unsafe {
+                crate::admin::admin_gpu_get_engines_v1(ctx_ptr, client_b, sub_a, &mut p, |_, _| {
+                    copied = true;
+                    true
+                })
+            },
+            NvStatus::OBJECT_NOT_FOUND
+        );
+        assert!(!copied);
+
+        // NULL engineList returns count = 3 with status OK and zero copies.
+        let mut count_only = [0u8; 16];
+        assert_eq!(
+            unsafe {
+                crate::admin::admin_gpu_get_engines_v1(
+                    ctx_ptr,
+                    client_a,
+                    sub_a,
+                    &mut count_only,
+                    |_, _| {
+                        copied = true;
+                        true
+                    },
+                )
+            },
+            NvStatus::OK
+        );
+        assert!(!copied);
+        assert_eq!(u32::from_le_bytes(count_only[0..4].try_into().unwrap()), 3);
+
+        // Non-NULL engineList with count = 2 < 3 returns BUFFER_TOO_SMALL (0x02) untouched.
+        let mut too_small = [0u8; 16];
+        too_small[0..4].copy_from_slice(&2u32.to_le_bytes());
+        too_small[8..16].copy_from_slice(&0x20000u64.to_le_bytes());
+        assert_eq!(
+            unsafe {
+                crate::admin::admin_gpu_get_engines_v1(
+                    ctx_ptr,
+                    client_a,
+                    sub_a,
+                    &mut too_small,
+                    |_, _| {
+                        copied = true;
+                        true
+                    },
+                )
+            },
+            NvStatus::BUFFER_TOO_SMALL
+        );
+        assert!(!copied);
+        assert_eq!(u32::from_le_bytes(too_small[0..4].try_into().unwrap()), 2);
+
+        // Non-NULL engineList with count = 4 >= 3 copies all 3 engine IDs and sets count = 3.
+        let mut full = [0u8; 16];
+        full[0..4].copy_from_slice(&4u32.to_le_bytes());
+        full[8..16].copy_from_slice(&0x20000u64.to_le_bytes());
+        let mut dst = [0u8; 12];
+        assert_eq!(
+            unsafe {
+                crate::admin::admin_gpu_get_engines_v1(
+                    ctx_ptr,
+                    client_a,
+                    sub_a,
+                    &mut full,
+                    |va, src| {
+                        assert_eq!(va, 0x20000);
+                        dst.copy_from_slice(src);
+                        true
+                    },
+                )
+            },
+            NvStatus::OK
+        );
+        assert_eq!(u32::from_le_bytes(full[0..4].try_into().unwrap()), 3);
+        assert_eq!(
+            [
+                u32::from_le_bytes(dst[0..4].try_into().unwrap()),
+                u32::from_le_bytes(dst[4..8].try_into().unwrap()),
+                u32::from_le_bytes(dst[8..12].try_into().unwrap()),
+            ],
+            [1, 9, 27]
+        );
+    });
+}

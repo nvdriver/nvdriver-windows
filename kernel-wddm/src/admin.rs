@@ -698,6 +698,58 @@ pub(crate) unsafe fn admin_gr_get_info(
     st_gr
 }
 
+/// Validates `(h_client, h_object)` ownership and answers `NV2080_CTRL_CMD_GPU_GET_ENGINES`
+/// (`0x2080_0123`, 16 B) at `PASSIVE_LEVEL`, copying the discovered engine IDs out via
+/// `copy_out` outside any spinlock (#297).
+#[inline(never)]
+pub(crate) unsafe fn admin_gpu_get_engines_v1(
+    ctx_ptr: *mut WddmAdapterContext,
+    h_client: u32,
+    h_object: u32,
+    params: &mut [u8],
+    copy_out: impl FnOnce(u64, &[u8]) -> bool,
+) -> NvStatus {
+    use nv_win_core::rmapi::engines::{EngineInventory, CAPACITY};
+
+    if params.len() != EngineInventory::V1_SIZE {
+        return NvStatus(0x3a);
+    }
+    let mut list_bytes = [0u8; CAPACITY * 4];
+    let snapshot = if !ctx_ptr.is_null() {
+        let _state_guard = unsafe { (&*(&raw const (*ctx_ptr).state_lock)).lock_raise_to_dpc() };
+        let rm_server = unsafe { &*(&raw const (*ctx_ptr).rm_server) };
+        rm_server
+            .check_control_handles(h_client, h_object)
+            .and_then(|()| rm_server.engines.write_v1_list_bytes(&mut list_bytes))
+    } else {
+        let srv_ptr = ADMIN_RM_SERVER.load(Ordering::Acquire);
+        if srv_ptr.is_null() {
+            Err(NvStatus::INVALID_CLIENT)
+        } else {
+            let _guard = unsafe { ADMIN_LOCK.lock_raise_to_dpc() };
+            let srv = unsafe { &*srv_ptr };
+            srv.check_control_handles(h_client, h_object)
+                .and_then(|()| srv.engines.write_v1_list_bytes(&mut list_bytes))
+        }
+    };
+    let count = match snapshot {
+        Ok(n) => n,
+        Err(st) => return st,
+    };
+    let requested = u32::from_le_bytes(params[0..4].try_into().unwrap()) as usize;
+    let list_ptr = u64::from_le_bytes(params[8..16].try_into().unwrap());
+    if list_ptr != 0 {
+        if requested < count {
+            return NvStatus::BUFFER_TOO_SMALL;
+        }
+        if !copy_out(list_ptr, &list_bytes[..count * 4]) {
+            return NvStatus::INVALID_ARGUMENT;
+        }
+    }
+    params[0..4].copy_from_slice(&(count as u32).to_le_bytes());
+    NvStatus::OK
+}
+
 /// Marshals `NVOS54_PARAMETERS` (`RM_CONTROL = 0x05000024`) over `\\.\NvAdminDevice` at
 /// `PASSIVE_LEVEL`, safely copying user-mode `params` in/out via `MmCopyVirtualMemory` outside
 /// any spinlock so `nvml.dll` / `nvidia-smi` controls execute without IRQL or SEH hazards.
@@ -794,6 +846,24 @@ unsafe fn handle_admin_rm_control_nvos54(
         };
         unsafe { ExFreePoolWithTag(bounce_raw, NVWIN_POOL_TAG) };
         req.status = st_gr.0;
+        let _ = req.encode(&mut buf[NVL_ESC_HEADER_BYTES..NVL_ESC_HEADER_BYTES + 0x20]);
+        buf[0x2c..0x30].copy_from_slice(&NVL_ESC_STATUS_SUCCESS.to_le_bytes());
+        return Ok(hdr.size as usize);
+    }
+    // Handle pointer-bearing `NV2080_CTRL_CMD_GPU_GET_ENGINES` (`0x2080_0123`, 16 B) at
+    // PASSIVE_LEVEL (#297).
+    if req.cmd == 0x2080_0123 && !bounce_raw.is_null() && psize == 16 {
+        let bslice = unsafe { core::slice::from_raw_parts_mut(bounce_raw.cast::<u8>(), psize) };
+        let mut st_eng = unsafe {
+            admin_gpu_get_engines_v1(ctx_ptr, req.h_client, req.h_object, bslice, |va, src| {
+                copy_to_user(va, src)
+            })
+        };
+        if st_eng == NvStatus::OK && !unsafe { copy_to_user(req.params, bslice) } {
+            st_eng = NvStatus::INVALID_ARGUMENT;
+        }
+        unsafe { ExFreePoolWithTag(bounce_raw, NVWIN_POOL_TAG) };
+        req.status = st_eng.0;
         let _ = req.encode(&mut buf[NVL_ESC_HEADER_BYTES..NVL_ESC_HEADER_BYTES + 0x20]);
         buf[0x2c..0x30].copy_from_slice(&NVL_ESC_STATUS_SUCCESS.to_le_bytes());
         return Ok(hdr.size as usize);

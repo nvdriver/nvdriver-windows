@@ -8606,6 +8606,60 @@ unsafe extern "system" fn dxgk_ddi_escape(
             }
         }
     }
+    // Handle pointer-bearing `NV2080_CTRL_CMD_GPU_GET_ENGINES` (`0x2080_0123`, 16 B) at
+    // PASSIVE_LEVEL before raising to DISPATCH_LEVEL (both 0x0500_002b and 0x0500_0024, #297).
+    if buf.len() >= 0x50 {
+        let eid = u32::from_le_bytes(buf[0x10..0x14].try_into().unwrap());
+        let cmd = u32::from_le_bytes(buf[0x38..0x3c].try_into().unwrap());
+        if cmd == 0x2080_0123 {
+            let h_client = u32::from_le_bytes(buf[0x30..0x34].try_into().unwrap());
+            let h_object = u32::from_le_bytes(buf[0x34..0x38].try_into().unwrap());
+            if eid == 0x0500_002b && buf.len() >= 0x54 {
+                let psize = u32::from_le_bytes(buf[0x3c..0x40].try_into().unwrap()) as usize;
+                if psize == 16 {
+                    let rm_st = unsafe {
+                        crate::admin::admin_gpu_get_engines_v1(
+                            ctx_ptr,
+                            h_client,
+                            h_object,
+                            &mut buf[0x44..0x54],
+                            |va, src| crate::nt::copy_to_user(va, src),
+                        )
+                    };
+                    buf[0x40..0x44].copy_from_slice(&rm_st.0.to_le_bytes());
+                    buf[0x2c..0x30].copy_from_slice(&0u32.to_le_bytes());
+                    return NtStatus::SUCCESS.raw();
+                }
+            } else if eid == 0x0500_0024 {
+                let params_uptr = u64::from_le_bytes(buf[0x40..0x48].try_into().unwrap());
+                let psize = u32::from_le_bytes(buf[0x48..0x4c].try_into().unwrap()) as usize;
+                if psize == 16 {
+                    let mut p16 = [0u8; 16];
+                    let mut rm_st = if unsafe { crate::nt::copy_from_user(params_uptr, &mut p16) } {
+                        unsafe {
+                            crate::admin::admin_gpu_get_engines_v1(
+                                ctx_ptr,
+                                h_client,
+                                h_object,
+                                &mut p16,
+                                |va, src| crate::nt::copy_to_user(va, src),
+                            )
+                        }
+                    } else {
+                        nv_win_abi::NvStatus::INVALID_ARGUMENT
+                    };
+                    if rm_st == nv_win_abi::NvStatus::OK
+                        && !unsafe { crate::nt::copy_to_user(params_uptr, &p16) }
+                    {
+                        rm_st = nv_win_abi::NvStatus::INVALID_ARGUMENT;
+                    }
+                    buf[0x4c..0x50].copy_from_slice(&rm_st.0.to_le_bytes());
+                    buf[0x2c..0x30].copy_from_slice(&0u32.to_le_bytes());
+                    return NtStatus::SUCCESS.raw();
+                }
+            }
+        }
+    }
     // Handle pointer-bearing `NV2080_CTRL_CMD_BUS_GET_INFO` (`0x2080_1802`) and
     // `NV2080_CTRL_CMD_CLK_GET_INFO` (`0x2080_1002`) at PASSIVE_LEVEL for D3DKMTEscape callers
     // (such as `nvml.dll` / `nvidia-smi` / `nvcuda64.dll`).

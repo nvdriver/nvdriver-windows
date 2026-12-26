@@ -264,6 +264,31 @@ extern "system" fn MmGetPhysicalAddress(_: crate::nt::Pvoid) -> u64 {
 }
 
 #[unsafe(no_mangle)]
+extern "system" fn IoGetCurrentProcess() -> crate::nt::Pvoid {
+    1usize as crate::nt::Pvoid
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "system" fn MmCopyVirtualMemory(
+    _source_process: crate::nt::Pvoid,
+    source_address: *const u8,
+    _target_process: crate::nt::Pvoid,
+    target_address: *mut u8,
+    buffer_size: usize,
+    _previous_mode: u8,
+    return_size: *mut usize,
+) -> crate::nt::NtStatusRaw {
+    if source_address.is_null() || target_address.is_null() || return_size.is_null() {
+        return nv_win_abi::NtStatus::INVALID_PARAMETER.raw();
+    }
+    unsafe {
+        core::ptr::copy_nonoverlapping(source_address, target_address, buffer_size);
+        *return_size = buffer_size;
+    }
+    0
+}
+
+#[unsafe(no_mangle)]
 extern "system" fn KfRaiseIrql(level: Kirql) -> Kirql {
     assert!(level >= TEST_IRQL.get());
     TEST_IRQL.replace(level)
