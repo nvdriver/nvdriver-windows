@@ -572,6 +572,90 @@ fn handle_sys_features(params: &mut [u8]) -> NvStatus {
 }
 
 #[inline(never)]
+/// Per-chip fallback class list for `NV0080_CTRL_CMD_GPU_GET_CLASSLIST_V2` (`0x0080_0292`)
+/// on non-GB202 chips (GB202 keeps `classes::GB202`). Mirrors `nvdriver/nvdriver`
+/// `primary_classes`, `ChipProfile::usermode_class`, and `MediaEngineProfile::for_chip`
+/// (Linux commit `238454ee`, issues `#274`, `#256`).
+fn fill_chip_classlist(family: ArchFamily, boot42_impl: u32, out: &mut [u32; 16]) -> usize {
+    let (compute, graphics, channel, copy) = match (family, boot42_impl) {
+        (ArchFamily::Maxwell1, _) => (0xb0c0, 0xb097, 0xb06f, 0xb0b5),
+        (ArchFamily::Maxwell2, _) => (0xb1c0, 0xb197, 0xb06f, 0xb0b5),
+        (ArchFamily::Pascal, 0) => (0xc0c0, 0xc097, 0xc06f, 0xc0b5),
+        (ArchFamily::Pascal, _) => (0xc1c0, 0xc197, 0xc06f, 0xc1b5),
+        (ArchFamily::Volta, _) => (0xc3c0, 0xc397, 0xc36f, 0xc3b5),
+        (ArchFamily::Turing, _) => (0xc5c0, 0xc597, 0xc46f, 0xc5b5),
+        (ArchFamily::Ampere, 0) => (0xc6c0, 0xc697, 0xc56f, 0xc6b5),
+        (ArchFamily::Ampere, _) => (0xc7c0, 0xc797, 0xc56f, 0xc7b5),
+        (ArchFamily::Ada, _) => (0xc9c0, 0xc997, 0xc56f, 0xc7b5),
+        (ArchFamily::Hopper, _) => (0xcbc0, 0xcb97, 0xc86f, 0xc8b5),
+        (ArchFamily::Blackwell1, _) => (0xcdc0, 0xcd97, 0xc96f, 0xc9b5),
+        (ArchFamily::Blackwell2, _) => (0xcec0, 0xce97, 0xca6f, 0xcab5),
+        (ArchFamily::Rubin, _) => (0xcfc0, 0xcf97, 0xcb6f, 0xcbb5),
+    };
+    let usermode = match family {
+        ArchFamily::Maxwell1 | ArchFamily::Maxwell2 | ArchFamily::Pascal => None,
+        ArchFamily::Volta => Some(0xc361),
+        ArchFamily::Turing | ArchFamily::Ampere | ArchFamily::Ada => Some(0xc461),
+        ArchFamily::Hopper | ArchFamily::Blackwell1 => Some(0xc661),
+        ArchFamily::Blackwell2 | ArchFamily::Rubin => Some(0xc761),
+    };
+    let (nvdec, nvenc, nvjpg, ofa): (u32, Option<u32>, Option<u32>, Option<u32>) =
+        match (family, boot42_impl) {
+            (ArchFamily::Maxwell1, 7) => (0xa0b0, Some(0xc0b7), None, None),
+            (ArchFamily::Maxwell1, _) => (0xb0b0, Some(0xc0b7), None, None),
+            (ArchFamily::Maxwell2, _) => (0xb6b0, Some(0xd0b7), None, None),
+            (ArchFamily::Pascal, 0) => (0xc1b0, Some(0xc1b7), None, None),
+            (ArchFamily::Pascal, _) => (0xc2b0, Some(0xc2b7), None, None),
+            (ArchFamily::Volta, _) => (0xc3b0, Some(0xc3b7), None, None),
+            (ArchFamily::Turing, 7) => (0xc4b0, Some(0xb4b7), Some(0xc4d1), Some(0xc6fa)),
+            (ArchFamily::Turing, _) => (0xc4b0, Some(0xc4b7), Some(0xc4d1), Some(0xc6fa)),
+            (ArchFamily::Ampere, 0) => (0xc6b0, None, Some(0xc4d1), Some(0xc6fa)),
+            (ArchFamily::Ampere, _) => (0xc7b0, Some(0xc7b7), None, Some(0xc7fa)),
+            (ArchFamily::Ada, _) => (0xc9b0, Some(0xc9b7), Some(0xc9d1), Some(0xc9fa)),
+            (ArchFamily::Hopper, _) => (0xcdb0, None, Some(0xcdd1), Some(0xcdfa)),
+            (ArchFamily::Blackwell1, _) => (0xceb0, Some(0xceb7), Some(0xced0), Some(0xcefa)),
+            (ArchFamily::Blackwell2, imp) if imp < 0xb => {
+                (0xcfb0, Some(0xcfb7), Some(0xcfd1), Some(0xcffa))
+            }
+            (ArchFamily::Blackwell2 | ArchFamily::Rubin, _) => {
+                (0xd1b0, Some(0xd1b7), Some(0xced0), Some(0xd1fa))
+            }
+        };
+
+    let mut n = 0usize;
+    let mut push = |cls: u32| {
+        if n < out.len() {
+            out[n] = cls;
+            n += 1;
+        }
+    };
+    for cls in [
+        0x0080, // NV01_DEVICE_0
+        0x2080, // NV20_SUBDEVICE_0
+        0x90f1, // FERMI_VASPACE_A
+        0x503b, // NV50_P2P (unlocked)
+        0xa0bc, // NVENC_SW_SESSION (unlocked)
+        0xb2cc, // MAXWELL_PROFILER_DEVICE (unprivileged)
+        channel, graphics, copy, compute, nvdec,
+    ] {
+        push(cls);
+    }
+    if let Some(cls) = usermode {
+        push(cls);
+    }
+    if let Some(cls) = nvenc {
+        push(cls);
+    }
+    if let Some(cls) = nvjpg {
+        push(cls);
+    }
+    if let Some(cls) = ofa {
+        push(cls);
+    }
+    n
+}
+
+#[inline(never)]
 fn handle_dev_classlist(identity: Option<ProbedIdentity>, params: &mut [u8]) -> NvStatus {
     if super::capabilities::gb202(identity) {
         return super::classes::write_list(super::classes::GB202, params);
@@ -579,32 +663,12 @@ fn handle_dev_classlist(identity: Option<ProbedIdentity>, params: &mut [u8]) -> 
     if params.len() < 8 {
         return NvStatus::INVALID_ARGUMENT;
     }
-    const CLASSES: [u32; 21] = [
-        0x0080, // NV01_DEVICE_0
-        0x2080, // NV20_SUBDEVICE_0
-        0x90f1, // FERMI_VASPACE_A
-        0x503b, // NV50_P2P (unlocked)
-        0xa0bc, // NVENC_SW_SESSION (unlocked)
-        0xb2cc, // MAXWELL_PROFILER_DEVICE (unprivileged)
-        0xc96f, // HOPPER_CHANNEL_GPFIFO_A
-        0xca6f, // BLACKWELL_CHANNEL_GPFIFO_B
-        0xce97, // BLACKWELL_B (3D)
-        0xcab5, // BLACKWELL_DMA_COPY_A
-        0xceb5, // BLACKWELL_DMA_COPY_B
-        0xcec0, // BLACKWELL_COMPUTE_B (GB202)
-        0xcdc0, // BLACKWELL_COMPUTE_A
-        0xd1b0, // NVD1B0_VIDEO_DECODER (Blackwell NVDEC)
-        0xcfb0, // NVCFB0_VIDEO_DECODER
-        0xceb0, // NVCEB0_VIDEO_DECODER
-        0xd1b7, // NVD1B7_VIDEO_ENCODER (Blackwell NVENC)
-        0xcfb7, // NVCFB7_VIDEO_ENCODER
-        0xceb7, // NVCEB7_VIDEO_ENCODER
-        0xcefa, // NVCEFA_VIDEO_OFA (Blackwell OFA)
-        0xc9d1, // NVC9D1_VIDEO_NVJPG (NVJPG)
-    ];
-    let cap = ((params.len() - 4) / 4).min(CLASSES.len());
+    let id = identity.expect("gb202(None) handled above");
+    let mut classes = [0u32; 16];
+    let total = fill_chip_classlist(id.arch_family, id.boot_id.implementation, &mut classes);
+    let cap = ((params.len() - 4) / 4).min(total);
     wr32(params, 0, cap as u32);
-    for (i, &cls) in CLASSES[..cap].iter().enumerate() {
+    for (i, &cls) in classes[..cap].iter().enumerate() {
         wr32(params, 4 + i * 4, cls);
     }
     NvStatus::OK
@@ -1683,5 +1747,129 @@ mod tests {
         );
         assert_eq!(rd32(&p2, 0x04), 300_000);
         assert_eq!(rd32(&p2, 0x08), 300_000);
+    }
+
+    #[test]
+    fn dev_classlist_maps_turing_and_other_families_per_chip_profile() {
+        let query = |id: Option<ProbedIdentity>, out: &mut [u32; 200]| -> usize {
+            let mut buf = [0u8; 4 + 200 * 4];
+            assert_eq!(
+                dispatch_registered(
+                    id,
+                    &Registration::EMPTY,
+                    None,
+                    cmd::NV0080_CTRL_CMD_GPU_GET_CLASSLIST_V2,
+                    &mut buf,
+                ),
+                NvStatus::OK
+            );
+            let count = rd32(&buf, 0) as usize;
+            for (i, slot) in out[..count].iter_mut().enumerate() {
+                *slot = rd32(&buf, 4 + i * 4);
+            }
+            count
+        };
+
+        let mut scratch = [0u32; 200];
+        // TU102/TU104/TU106/TU116: Turing doorbell 0xc461 + media 0xc4b0/0xc4b7, no Blackwell IDs.
+        for (chip_id, dev) in [
+            (0x162, 0x1e04),
+            (0x164, 0x1e84),
+            (0x166, 0x1f08),
+            (0x168, 0x2182),
+        ] {
+            let id = identity(
+                ArchFamily::Turing,
+                chip_id << 20,
+                dev,
+                Some("gsp_tu10x.bin"),
+            );
+            let n = query(Some(id), &mut scratch);
+            let list = &scratch[..n];
+            for expected in [0xc46f, 0xc597, 0xc5b5, 0xc5c0, 0xc461, 0xc4b0, 0xc4b7] {
+                assert!(
+                    list.contains(&expected),
+                    "chip {chip_id:#x} missing {expected:#x}"
+                );
+            }
+            for stale in [
+                0xca6f, 0xce97, 0xcec0, 0xd1b0, 0xd1b7, 0xc361, 0xc3b0, 0xc3b7,
+            ] {
+                assert!(
+                    !list.contains(&stale),
+                    "chip {chip_id:#x} leaked {stale:#x}"
+                );
+            }
+        }
+
+        // TU117 uses 0xb4b7 NVENC instead of 0xc4b7 (#256, #274).
+        let tu117 = identity(
+            ArchFamily::Turing,
+            0x167 << 20,
+            0x1f91,
+            Some("gsp_tu10x.bin"),
+        );
+        let n = query(Some(tu117), &mut scratch);
+        let list_tu117 = &scratch[..n];
+        assert!(list_tu117.contains(&0xc461));
+        assert!(list_tu117.contains(&0xc4b0));
+        assert!(list_tu117.contains(&0xb4b7));
+        assert!(!list_tu117.contains(&0xc4b7));
+
+        // GA100 and GH100 have no NVENC class; GA102 and AD102 map their own media classes.
+        let ga100 = identity(
+            ArchFamily::Ampere,
+            0x170 << 20,
+            0x20b0,
+            Some("gsp_ga10x.bin"),
+        );
+        let n = query(Some(ga100), &mut scratch);
+        let list_ga100 = &scratch[..n];
+        assert!(list_ga100.contains(&0xc6b0));
+        assert!(list_ga100.contains(&0xc461));
+        assert!(!list_ga100.contains(&0xc7b7));
+
+        let ga102 = identity(
+            ArchFamily::Ampere,
+            0x172 << 20,
+            0x2204,
+            Some("gsp_ga10x.bin"),
+        );
+        let n = query(Some(ga102), &mut scratch);
+        let list_ga102 = &scratch[..n];
+        assert!(list_ga102.contains(&0xc7b0));
+        assert!(list_ga102.contains(&0xc7b7));
+
+        let gh100 = identity(
+            ArchFamily::Hopper,
+            0x180 << 20,
+            0x2330,
+            Some("gsp_ga10x.bin"),
+        );
+        let n = query(Some(gh100), &mut scratch);
+        let list_gh100 = &scratch[..n];
+        assert!(list_gh100.contains(&0xc661));
+        assert!(list_gh100.contains(&0xcdb0));
+        assert!(!list_gh100.contains(&0xc9b7));
+
+        // GM107 uses NVA0B0 / NVC0B7 and exposes no Volta+ usermode doorbell.
+        let gm107 = identity(ArchFamily::Maxwell1, 0x117 << 20, 0x1380, None);
+        let n = query(Some(gm107), &mut scratch);
+        let list_gm107 = &scratch[..n];
+        assert!(list_gm107.contains(&0xa0b0));
+        assert!(list_gm107.contains(&0xc0b7));
+        assert!(!list_gm107.contains(&0xc361));
+        assert!(!list_gm107.contains(&0xc461));
+
+        // GB202 on R620 stays on the captured classes::GB202 list unchanged.
+        let mut gb202 = identity(
+            ArchFamily::Blackwell2,
+            0x1b2 << 20,
+            0x2b85,
+            Some("gsp_ga10x.bin"),
+        );
+        gb202.gsp_abi = GspAbiVersion::R620;
+        let n = query(Some(gb202), &mut scratch);
+        assert_eq!(&scratch[..n], super::super::classes::GB202);
     }
 }
