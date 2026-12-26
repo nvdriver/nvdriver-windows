@@ -32,6 +32,22 @@ impl MigProfile {
             Self::SevenG => 8,
         }
     }
+
+    /// Maps `(profile, slice_start)` to the Ampere/Hopper hardware `swizzId` (`0..=13`).
+    /// Returns `None` when the hardware layout at `slice_start` lacks the GPCs required by `self`.
+    pub const fn swizz_id_for_start(self, start: u8) -> Option<u8> {
+        match (self, start) {
+            (Self::SevenG, 0) => Some(0),
+            (Self::FourG, 0) => Some(1),
+            (Self::ThreeG, 0) => Some(1),
+            (Self::ThreeG, 4) => Some(2),
+            (Self::TwoG, 0) => Some(3),
+            (Self::TwoG, 2) => Some(4),
+            (Self::TwoG, 4) => Some(5),
+            (Self::OneG, 0..=6) => Some(7 + start),
+            _ => None,
+        }
+    }
 }
 
 /// Active MIG GPU Instance (`0xc637` `AMPERE_SMC_PARTITION_REF`).
@@ -74,24 +90,25 @@ impl MigManager {
         let width = profile.slice_count();
         let mask_template: u8 = if width >= 8 { 0xff } else { (1u8 << width) - 1 };
 
-        // Find first aligned free slice window (1, 2, 4, or 8 slices).
+        // Find first aligned free slice window with a valid hardware swizzId for `profile`.
         let mut start = 0u8;
-        let mut chosen_mask = 0u8;
+        let mut chosen = None;
         while start < 8 {
-            let candidate = mask_template.wrapping_shl(start as u32);
-            if (self.used_slice_mask & candidate) == 0 {
-                chosen_mask = candidate;
-                break;
+            if let Some(swizz_id) = profile.swizz_id_for_start(start) {
+                let candidate = mask_template.wrapping_shl(start as u32);
+                if (self.used_slice_mask & candidate) == 0 {
+                    chosen = Some((swizz_id, candidate));
+                    break;
+                }
             }
             start = start.saturating_add(width);
         }
-        if chosen_mask == 0 {
+        let Some((swizz_id, chosen_mask)) = chosen else {
             return Err(NvStatus(0x1a)); // NV_ERR_INSUFFICIENT_RESOURCES
-        }
+        };
 
-        for (slot, entry) in self.instances.iter_mut().enumerate() {
+        for entry in self.instances.iter_mut() {
             if entry.is_none() {
-                let swizz_id = (slot as u8) + 1;
                 *entry = Some(MigGpuInstance {
                     swizz_id,
                     profile,
@@ -262,7 +279,14 @@ mod tests {
         mig.mig_enabled = true;
 
         let gi1 = mig.create_gpu_instance(MigProfile::FourG).unwrap();
-        let gi2 = mig.create_gpu_instance(MigProfile::FourG).unwrap();
+        assert_eq!(gi1, 1);
+        // Second FourG cannot fit in upper half (only 3 GPCs available there); ThreeG gets swizzId 2.
+        assert_eq!(
+            mig.create_gpu_instance(MigProfile::FourG),
+            Err(NvStatus(0x1a))
+        );
+        let gi2 = mig.create_gpu_instance(MigProfile::ThreeG).unwrap();
+        assert_eq!(gi2, 2);
         assert_eq!(mig.used_slice_mask, 0xff);
         assert_eq!(
             mig.create_gpu_instance(MigProfile::OneG),
@@ -291,6 +315,16 @@ mod tests {
         assert_eq!(mig.destroy_compute_instance(gi1, 0), NvStatus(0x57));
         assert_eq!(mig.destroy_gpu_instance(gi1), NvStatus::OK);
         assert_eq!(mig.used_slice_mask, 0);
+
+        // Fresh manager: SevenG gets swizzId 0, OneG gets 7..=13, TwoG gets 3..=5.
+        let full = mig.create_gpu_instance(MigProfile::SevenG).unwrap();
+        assert_eq!(full, 0);
+        assert_eq!(mig.destroy_gpu_instance(full), NvStatus::OK);
+        let one0 = mig.create_gpu_instance(MigProfile::OneG).unwrap();
+        let one1 = mig.create_gpu_instance(MigProfile::OneG).unwrap();
+        assert_eq!((one0, one1), (7, 8));
+        let two = mig.create_gpu_instance(MigProfile::TwoG).unwrap();
+        assert_eq!(two, 4); // slices 0..1 occupied, next aligned 2g window is slices 2..3 -> swizzId 4
 
         assert_eq!(
             imex.export_fabric_memory(0xdead_beef, 0x2000_0000_0000, 1 << 30),

@@ -291,25 +291,37 @@ pub struct RowRemapperTable {
 }
 
 impl RowRemapperTable {
-    pub const fn new(max_entries: usize) -> Self {
+    /// All-zero inert table suitable for zeroed static or non-paged pool storage
+    /// initialized via [`Self::init_in_place`].
+    pub const ZEROED: Self = Self {
+        entries: [RowRemapEntry {
+            fbpa: 0,
+            subpartition: 0,
+            bank: 0,
+            row: 0,
+            column: 0,
+            cause: 0,
+            pending_activation: false,
+            is_reserved: false,
+            timestamp_sec: 0,
+        }; 64],
+        count: 0,
+        max_entries: 0,
+        remapping_pending: false,
+        remapping_failure: false,
+    };
+
+    /// Initializes caller-owned non-paged storage in place without constructing a large
+    /// stack temporary.
+    pub fn init_in_place(&mut self, max_entries: usize) {
         let cap = if max_entries > 64 { 64 } else { max_entries };
-        Self {
-            entries: [RowRemapEntry {
-                fbpa: 0,
-                subpartition: 0,
-                bank: 0,
-                row: 0,
-                column: 0,
-                cause: 0,
-                pending_activation: false,
-                is_reserved: false,
-                timestamp_sec: 0,
-            }; 64],
-            count: 0,
-            max_entries: cap,
-            remapping_pending: false,
-            remapping_failure: false,
+        for entry in self.entries.iter_mut() {
+            *entry = RowRemapEntry::default();
         }
+        self.count = 0;
+        self.max_entries = cap;
+        self.remapping_pending = false;
+        self.remapping_failure = false;
     }
 
     /// Evaluates `_nv037111rm` + `_nv036978rm` rules to mark a DRAM row for remapping.
@@ -524,25 +536,23 @@ impl PcieAerTracker {
             )
         } else if (uncorr_status & aer_uncorr::FATAL_MASK) != 0 {
             self.fatal_count = self.fatal_count.saturating_add(1);
-            self.recovery_state = 2; // NeedReset
-            (
-                PcieAerSeverity::UncorrectableFatal,
-                PcieAerRecoveryState::NeedReset,
-            )
+            if self.recovery_state != 5 {
+                self.recovery_state = 2; // NeedReset
+            }
+            (PcieAerSeverity::UncorrectableFatal, self.state())
         } else if uncorr_status != 0 {
             self.nonfatal_count = self.nonfatal_count.saturating_add(1);
-            self.recovery_state = 2; // NeedReset
-            (
-                PcieAerSeverity::UncorrectableNonFatal,
-                PcieAerRecoveryState::NeedReset,
-            )
+            if self.recovery_state != 5 {
+                self.recovery_state = 2; // NeedReset
+            }
+            (PcieAerSeverity::UncorrectableNonFatal, self.state())
         } else if corr_status != 0 {
             self.correctable_count = self.correctable_count.saturating_add(1);
-            self.recovery_state = 1; // CorrectableCleared
-            (
-                PcieAerSeverity::Correctable,
-                PcieAerRecoveryState::CorrectableCleared,
-            )
+            // Never cancel a pending reset/disconnect or in-progress slot-reset recovery.
+            if !matches!(self.recovery_state, 2 | 3 | 5) {
+                self.recovery_state = 1; // CorrectableCleared
+            }
+            (PcieAerSeverity::Correctable, self.state())
         } else {
             (PcieAerSeverity::Correctable, self.state())
         }
@@ -686,6 +696,25 @@ impl KernelMigManager {
         }
     }
 
+    /// Returns `(mem_slice_mask, gpc_mask)` when `profile` is valid for hardware `swizzle_id`,
+    /// guaranteeing the assigned GPC count matches `profile`.
+    pub const fn profile_resources(swizzle_id: u32, profile: MigGiProfile) -> Option<(u8, u32)> {
+        match (swizzle_id, profile) {
+            (0, MigGiProfile::Profile7g) => Some((0xff, 0x7f)), // 8 slices, 7 GPCs
+            (1, MigGiProfile::Profile4g) => Some((0x0f, 0x0f)), // 4 slices, 4 GPCs
+            (1, MigGiProfile::Profile3g) => Some((0x0f, 0x07)), // 4 slices, 3 GPCs
+            (2, MigGiProfile::Profile3g) => Some((0xf0, 0x70)), // 4 slices, 3 GPCs
+            (3, MigGiProfile::Profile2g) => Some((0x03, 0x03)), // 2 slices, 2 GPCs
+            (4, MigGiProfile::Profile2g) => Some((0x0c, 0x0c)), // 2 slices, 2 GPCs
+            (5, MigGiProfile::Profile2g) => Some((0x30, 0x30)), // 2 slices, 2 GPCs
+            (7..=13, MigGiProfile::Profile1g) => {
+                let idx = swizzle_id - 7;
+                Some((1u8 << idx, 1u32 << idx))
+            }
+            _ => None,
+        }
+    }
+
     /// Enables MIG mode (returns `NV_ERR_NOT_SUPPORTED` `0x56` on GV100).
     pub fn set_mig_mode(&mut self, enable: bool) -> Result<(), u32> {
         if !self.hw_supported {
@@ -713,7 +742,7 @@ impl KernelMigManager {
         if self.instance_count >= 8 {
             return Err(0x1a);
         }
-        let Some((slice_mask, gpc_mask)) = Self::swizzle_id_resources(swizzle_id) else {
+        let Some((slice_mask, gpc_mask)) = Self::profile_resources(swizzle_id, profile) else {
             return Err(0x1f);
         };
         if (self.used_mem_slices & slice_mask) != 0 {
@@ -766,7 +795,8 @@ impl KernelMigManager {
         Err(0x57) // NV_ERR_OBJECT_NOT_FOUND
     }
 
-    /// Creates a Compute Instance inside an existing GPU Instance.
+    /// Creates a Compute Instance inside an existing GPU Instance, allocating a disjoint
+    /// subset of `gpc_count` unused GPC bits from the parent GPU Instance.
     pub fn create_compute_instance(
         &mut self,
         gi_swizzle_id: u32,
@@ -791,30 +821,38 @@ impl KernelMigManager {
             return Err(0x1f);
         }
         let gi = self.instances[gi_idx];
-        let available_gpcs = gi.gpc_mask.count_ones() as u8;
-        let mut used_gpcs = 0u8;
+        let mut used_gpc_mask = 0u32;
         let mut slot_idx = None;
         let mut j = 0usize;
         while j < self.compute_instances.len() {
             let c = self.compute_instances[j];
             if c.valid && c.gi_swizzle_id == gi_swizzle_id {
-                used_gpcs = used_gpcs.saturating_add(c.gpc_count);
+                used_gpc_mask |= c.gpc_mask;
             } else if !c.valid && slot_idx.is_none() {
                 slot_idx = Some(j);
             }
             j += 1;
         }
-        if used_gpcs.saturating_add(gpc_count) > available_gpcs {
+        let mut free_gpc_mask = gi.gpc_mask & !used_gpc_mask;
+        if (free_gpc_mask.count_ones() as u8) < gpc_count {
             return Err(0x1a);
         }
         let Some(ci_slot) = slot_idx else {
             return Err(0x1a);
         };
+        let mut allocated_gpc_mask = 0u32;
+        let mut remaining = gpc_count;
+        while remaining > 0 {
+            let lsb = 1u32 << free_gpc_mask.trailing_zeros();
+            allocated_gpc_mask |= lsb;
+            free_gpc_mask &= !lsb;
+            remaining -= 1;
+        }
         let ci = MigComputeInstance {
             ci_id: ci_slot as u32,
             gi_swizzle_id,
             gpc_count,
-            gpc_mask: gi.gpc_mask,
+            gpc_mask: allocated_gpc_mask,
             valid: true,
         };
         self.compute_instances[ci_slot] = ci;
@@ -823,7 +861,7 @@ impl KernelMigManager {
         Ok(ci)
     }
 
-    /// Destroys a Compute Instance belonging to `gi_swizzle_id`.
+    /// Destroys a Compute Instance belonging to `gi_swizzle_id`, releasing its GPC subset.
     pub fn destroy_compute_instance(&mut self, gi_swizzle_id: u32, ci_id: u32) -> Result<(), u32> {
         let mut found = None;
         let mut i = 0usize;
@@ -839,6 +877,8 @@ impl KernelMigManager {
             return Err(0x57);
         };
         self.compute_instances[ci_slot].valid = false;
+        self.compute_instances[ci_slot].gpc_count = 0;
+        self.compute_instances[ci_slot].gpc_mask = 0;
         self.ci_count = self.ci_count.saturating_sub(1);
         let mut g = 0usize;
         while g < self.instances.len() {
@@ -905,29 +945,41 @@ pub struct GpuDirectRdmaRegistry {
     pub next_token: u64,
 }
 
-impl Default for GpuDirectRdmaRegistry {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 impl GpuDirectRdmaRegistry {
-    pub const fn new() -> Self {
-        Self {
-            tables: [RdmaPageTable {
-                token: 0,
-                va_space: 0,
-                gpu_va: 0,
-                page_size: 0,
-                persistent: false,
-                page_count: 0,
-                phys_pages: [0; 32],
-                dma_mapped: false,
-                dma_addrs: [0; 32],
-                active: false,
-            }; 8],
-            next_token: 1,
+    /// All-zero inert registry suitable for static or zeroed non-paged pool storage
+    /// initialized via [`Self::init_in_place`].
+    pub const ZEROED: Self = Self {
+        tables: [RdmaPageTable {
+            token: 0,
+            va_space: 0,
+            gpu_va: 0,
+            page_size: 0,
+            persistent: false,
+            page_count: 0,
+            phys_pages: [0; 32],
+            dma_mapped: false,
+            dma_addrs: [0; 32],
+            active: false,
+        }; 8],
+        next_token: 1,
+    };
+
+    /// Initializes caller-owned non-paged storage in place without constructing a large
+    /// stack temporary.
+    pub fn init_in_place(&mut self) {
+        for table in self.tables.iter_mut() {
+            table.token = 0;
+            table.va_space = 0;
+            table.gpu_va = 0;
+            table.page_size = 0;
+            table.persistent = false;
+            table.page_count = 0;
+            table.phys_pages.fill(0);
+            table.dma_mapped = false;
+            table.dma_addrs.fill(0);
+            table.active = false;
         }
+        self.next_token = 1;
     }
 
     /// Pins GPU VRAM pages for GPUDirect RDMA (`rm_p2p_get_pages` / `rm_p2p_get_pages_persistent`).
@@ -984,14 +1036,18 @@ impl GpuDirectRdmaRegistry {
     /// - Expands each `page_size` page into `pages_per_entry = page_size / os_page_size` OS pages,
     ///   maps each via `map_os_page`, verifies DMA contiguity within each `page_size` entry
     ///   (`next != prev + os_page_size => 0x40 NV_ERR_INVALID_STATE`), and records base DMA addresses.
-    pub fn dma_map_pages<F>(
+    /// - On any failure or non-contiguous mapping, unwinds every previously mapped OS page in
+    ///   exact reverse order via `unmap_os_page` and clears recorded DMA addresses.
+    pub fn dma_map_pages<F, U>(
         &mut self,
         token: u64,
         os_page_size: u64,
         mut map_os_page: F,
+        mut unmap_os_page: U,
     ) -> Result<usize, u32>
     where
         F: FnMut(u64) -> Result<u64, u32>,
+        U: FnMut(u64),
     {
         if os_page_size == 0 || !os_page_size.is_power_of_two() {
             return Err(0x1f);
@@ -1014,15 +1070,42 @@ impl GpuDirectRdmaRegistry {
         }
         let sub_pages = t.page_size / os_page_size;
         t.dma_mapped = false;
+
+        let unwind = |dma_addrs: &mut [u64],
+                      completed: usize,
+                      partial_base: Option<(u64, u64)>,
+                      extra_dma: Option<u64>,
+                      unmap: &mut U| {
+            if let Some(addr) = extra_dma {
+                unmap(addr);
+            }
+            if let Some((base, count)) = partial_base {
+                let mut k = count;
+                while k > 0 {
+                    k -= 1;
+                    unmap(base + k * os_page_size);
+                }
+            }
+            let mut q = completed;
+            while q > 0 {
+                q -= 1;
+                let base = dma_addrs[q];
+                let mut k = sub_pages;
+                while k > 0 {
+                    k -= 1;
+                    unmap(base + k * os_page_size);
+                }
+                dma_addrs[q] = 0;
+            }
+        };
+
         let mut p = 0usize;
         while p < t.page_count {
             let base_phys = t.phys_pages[p];
             let first_dma = match map_os_page(base_phys) {
                 Ok(v) => v,
                 Err(e) => {
-                    for slot in &mut t.dma_addrs[..p] {
-                        *slot = 0;
-                    }
+                    unwind(&mut t.dma_addrs, p, None, None, &mut unmap_os_page);
                     return Err(e);
                 }
             };
@@ -1033,24 +1116,36 @@ impl GpuDirectRdmaRegistry {
                     .checked_mul(os_page_size)
                     .and_then(|off| base_phys.checked_add(off))
                 else {
-                    for slot in &mut t.dma_addrs[..p] {
-                        *slot = 0;
-                    }
+                    unwind(
+                        &mut t.dma_addrs,
+                        p,
+                        Some((first_dma, s)),
+                        None,
+                        &mut unmap_os_page,
+                    );
                     return Err(0x1f);
                 };
                 let next_dma = match map_os_page(phys) {
                     Ok(v) => v,
                     Err(e) => {
-                        for slot in &mut t.dma_addrs[..p] {
-                            *slot = 0;
-                        }
+                        unwind(
+                            &mut t.dma_addrs,
+                            p,
+                            Some((first_dma, s)),
+                            None,
+                            &mut unmap_os_page,
+                        );
                         return Err(e);
                     }
                 };
                 if prev_dma.checked_add(os_page_size) != Some(next_dma) {
-                    for slot in &mut t.dma_addrs[..p] {
-                        *slot = 0;
-                    }
+                    unwind(
+                        &mut t.dma_addrs,
+                        p,
+                        Some((first_dma, s)),
+                        Some(next_dma),
+                        &mut unmap_os_page,
+                    );
                     return Err(0x40); // NV_ERR_INVALID_STATE (non-contiguous DMA range)
                 }
                 prev_dma = next_dma;
@@ -1081,7 +1176,10 @@ impl GpuDirectRdmaRegistry {
 
 #[cfg(test)]
 mod tests {
+    extern crate alloc;
     use super::*;
+    use alloc::boxed::Box;
+    use alloc::vec::Vec;
 
     #[test]
     fn mmu_fault_follows_channel_reset_sequence() {
@@ -1145,7 +1243,8 @@ mod tests {
         let meta = RowRemapEntry::encode_inforom_meta(7, 2);
         assert_eq!(RowRemapEntry::decode_inforom_meta(meta, 3), (7, 2, 3));
 
-        let mut tbl = RowRemapperTable::new(16);
+        let mut tbl = Box::new(RowRemapperTable::ZEROED);
+        tbl.init_in_place(16);
         for r in 0..8u32 {
             let out =
                 tbl.mark_row_for_remap(1, 0, 3, 100 + r, RowRemapCause::DoubleBitEcc, 1000 + r);
@@ -1194,6 +1293,17 @@ mod tests {
                 PcieAerRecoveryState::NeedReset
             )
         );
+        // Subsequent correctable BAD_TLP must keep counting but must NOT cancel NeedReset.
+        let prev_corr = aer.correctable_count;
+        assert_eq!(
+            aer.on_error_detected(0, aer_corr::BAD_TLP),
+            (
+                PcieAerSeverity::Correctable,
+                PcieAerRecoveryState::NeedReset
+            )
+        );
+        assert_eq!(aer.correctable_count, prev_corr + 1);
+        assert_eq!(aer.on_resume(), PcieAerRecoveryState::NeedReset);
         assert_eq!(aer.on_slot_reset(), PcieAerRecoveryState::SlotResetDone);
         assert_eq!(aer.on_resume(), PcieAerRecoveryState::Recovered);
         assert_eq!(
@@ -1203,6 +1313,15 @@ mod tests {
                 PcieAerRecoveryState::Disconnected
             )
         );
+        // Correctable or non-fatal events after SURPRISE_DOWN must preserve Disconnected.
+        assert_eq!(
+            aer.on_error_detected(0, aer_corr::BAD_TLP),
+            (
+                PcieAerSeverity::Correctable,
+                PcieAerRecoveryState::Disconnected
+            )
+        );
+        assert_eq!(aer.on_resume(), PcieAerRecoveryState::Disconnected);
     }
 
     #[test]
@@ -1213,8 +1332,28 @@ mod tests {
 
         let mut mig = KernelMigManager::new(true);
         assert_eq!(mig.set_mig_mode(true), Ok(()));
+        // Incompatible (swizzle_id, profile) pairs must be rejected before mutating state.
+        assert_eq!(
+            mig.create_gpu_instance(7, MigGiProfile::Profile7g),
+            Err(0x1f)
+        );
+        assert_eq!(
+            mig.create_gpu_instance(2, MigGiProfile::Profile4g),
+            Err(0x1f)
+        );
+        assert_eq!(
+            mig.create_gpu_instance(6, MigGiProfile::Profile2g),
+            Err(0x1f)
+        );
+        assert_eq!(
+            mig.create_gpu_instance(14, MigGiProfile::Profile1g),
+            Err(0x1f)
+        );
+        assert!(!mig.is_mig_active());
+
         let gi1 = mig.create_gpu_instance(3, MigGiProfile::Profile2g).unwrap();
         assert_eq!(gi1.mem_slice_mask, 0x03);
+        assert_eq!(gi1.gpc_mask, 0x03);
         assert!(mig.is_mig_active());
         assert_eq!(mig.get_partition_by_swizzle_id(3), Ok(gi1));
         assert_eq!(mig.get_partition_by_swizzle_id(4), Err(0x57));
@@ -1225,8 +1364,17 @@ mod tests {
         );
         let ci = mig.create_compute_instance(3, 2).unwrap();
         assert_eq!(ci.gpc_count, 2);
+        assert_eq!(ci.gpc_mask, 0x03);
 
-        let mut rdma = GpuDirectRdmaRegistry::new();
+        // Profile3g at swizzle ID 1 assigns 3 GPCs (0x07), matching Profile3g.
+        assert_eq!(mig.destroy_compute_instance(3, ci.ci_id), Ok(()));
+        assert_eq!(mig.destroy_gpu_instance(3), Ok(()));
+        let gi3 = mig.create_gpu_instance(1, MigGiProfile::Profile3g).unwrap();
+        assert_eq!(gi3.gpc_mask.count_ones(), 3);
+        assert_eq!(gi3.gpc_mask, 0x07);
+
+        let mut rdma = Box::new(GpuDirectRdmaRegistry::ZEROED);
+        rdma.init_in_place();
         let tok = rdma
             .get_pages(
                 1,
@@ -1238,13 +1386,29 @@ mod tests {
             .unwrap();
         // Contiguous 64 KiB DMA mapping succeeds
         assert_eq!(
-            rdma.dma_map_pages(tok, 0x1000, |p| Ok(p + 0x8000_0000)),
+            rdma.dma_map_pages(tok, 0x1000, |p| Ok(p + 0x8000_0000), |_| {}),
             Ok(2)
         );
-        // Non-contiguous DMA mapping fails with 0x40 matching rm_p2p_dma_map_pages
-        assert_eq!(rdma.dma_map_pages(tok, 0x1000, |p| Ok(p * 2)), Err(0x40));
+        // Non-contiguous DMA mapping fails with 0x40 and unmaps every mapped OS page in reverse.
+        let mut mapped = Vec::new();
+        let mut unmapped = Vec::new();
+        assert_eq!(
+            rdma.dma_map_pages(
+                tok,
+                0x1000,
+                |p| {
+                    let dma = p * 2;
+                    mapped.push(dma);
+                    Ok(dma)
+                },
+                |dma| unmapped.push(dma),
+            ),
+            Err(0x40)
+        );
+        mapped.reverse();
+        assert_eq!(unmapped, mapped);
         // Sub-OS page size fails with 0x1f
-        assert_eq!(rdma.dma_map_pages(tok, 0x20000, Ok), Err(0x1f));
+        assert_eq!(rdma.dma_map_pages(tok, 0x20000, Ok, |_| {}), Err(0x1f));
         assert_eq!(rdma.put_pages(tok), Ok(()));
         assert_eq!(rdma.put_pages(tok), Err(0x57));
     }
@@ -1259,23 +1423,32 @@ mod tests {
         );
         assert_eq!(aer.correctable_count, 0);
 
-        // MIG cumulative GPC budget & GI/CI destruction lifecycle.
+        // MIG disjoint CI GPC allocation & GI/CI destruction lifecycle.
         let mut mig = KernelMigManager::new(true);
         assert_eq!(mig.set_mig_mode(true), Ok(()));
-        let _gi = mig.create_gpu_instance(3, MigGiProfile::Profile2g).unwrap(); // 2 GPCs
+        let _gi = mig.create_gpu_instance(3, MigGiProfile::Profile2g).unwrap(); // 2 GPCs: 0x03
         let ci0 = mig.create_compute_instance(3, 1).unwrap();
         let ci1 = mig.create_compute_instance(3, 1).unwrap();
+        assert_eq!(ci0.gpc_mask, 0x01);
+        assert_eq!(ci1.gpc_mask, 0x02);
+        assert_eq!(ci0.gpc_mask & ci1.gpc_mask, 0);
         // 3rd GPC exceeds GI's 2-GPC budget -> INSUFFICIENT_RESOURCES (0x1a).
         assert_eq!(mig.create_compute_instance(3, 1), Err(0x1a));
+        // Destroying ci0 releases bit 0 so a replacement 1-GPC CI gets 0x01 without overlapping ci1.
+        assert_eq!(mig.destroy_compute_instance(3, ci0.ci_id), Ok(()));
+        let ci2 = mig.create_compute_instance(3, 1).unwrap();
+        assert_eq!(ci2.gpc_mask, 0x01);
+        assert_eq!(ci2.gpc_mask & ci1.gpc_mask, 0);
         // GI cannot be destroyed while CIs exist -> STATE_IN_USE (0x63).
         assert_eq!(mig.destroy_gpu_instance(3), Err(0x63));
-        assert_eq!(mig.destroy_compute_instance(3, ci0.ci_id), Ok(()));
+        assert_eq!(mig.destroy_compute_instance(3, ci2.ci_id), Ok(()));
         assert_eq!(mig.destroy_compute_instance(3, ci1.ci_id), Ok(()));
         assert_eq!(mig.destroy_gpu_instance(3), Ok(()));
         assert_eq!(mig.set_mig_mode(false), Ok(()));
 
-        // RDMA dma_map_pages clears partial state on non-contiguous failure and rejects overflow.
-        let mut rdma = GpuDirectRdmaRegistry::new();
+        // RDMA dma_map_pages unwinds all mapped OS pages in reverse order on overflow or error.
+        let mut rdma = Box::new(GpuDirectRdmaRegistry::ZEROED);
+        rdma.init_in_place();
         let tok = rdma
             .get_pages(
                 1,
@@ -1285,8 +1458,50 @@ mod tests {
                 false,
             )
             .unwrap();
-        assert_eq!(rdma.dma_map_pages(tok, 0x1000, Ok), Err(0x1f));
+        let mut mapped = Vec::new();
+        let mut unmapped = Vec::new();
+        assert_eq!(
+            rdma.dma_map_pages(
+                tok,
+                0x1000,
+                |p| {
+                    mapped.push(p);
+                    Ok(p)
+                },
+                |dma| unmapped.push(dma),
+            ),
+            Err(0x1f)
+        );
         assert!(!rdma.tables[0].dma_mapped);
         assert_eq!(rdma.tables[0].dma_addrs[0], 0);
+        // 16 sub-pages from entry 0 + 2 sub-pages (s=0, s=1) from entry 1 before overflow at s=2.
+        assert_eq!(mapped.len(), 18);
+        mapped.reverse();
+        assert_eq!(unmapped, mapped);
+
+        // Non-contiguous DMA mapping also unwinds the offending extra_dma plus prior sub-pages.
+        let tok2 = rdma
+            .get_pages(2, 0x7f00_0002_0000, 0x10000, &[0x2_0000_0000], false)
+            .unwrap();
+        mapped.clear();
+        unmapped.clear();
+        let mut calls = 0u64;
+        assert_eq!(
+            rdma.dma_map_pages(
+                tok2,
+                0x1000,
+                |p| {
+                    calls += 1;
+                    let dma = if calls == 3 { p + 0x2000 } else { p };
+                    mapped.push(dma);
+                    Ok(dma)
+                },
+                |dma| unmapped.push(dma),
+            ),
+            Err(0x40)
+        );
+        assert_eq!(mapped.len(), 3);
+        mapped.reverse();
+        assert_eq!(unmapped, mapped);
     }
 }

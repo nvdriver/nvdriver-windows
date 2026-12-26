@@ -388,7 +388,8 @@ impl SriovVgpuManager {
         {
             return Err(NvStatus(0x1a)); // NV_ERR_INSUFFICIENT_RESOURCES
         }
-        for (idx, slot) in self.vfs.iter_mut().enumerate() {
+        let limit = usize::from(self.max_vfs).min(self.vfs.len());
+        for (idx, slot) in self.vfs[..limit].iter_mut().enumerate() {
             if slot.is_none() {
                 let gfid = (idx as u8) + 1;
                 let off = self.next_vram_offset;
@@ -422,12 +423,17 @@ impl SriovVgpuManager {
         NvStatus(0x57) // NV_ERR_OBJECT_NOT_FOUND
     }
 
-    /// Marks a guest page index dirty during live migration and returns the bitmap.
+    /// Marks a guest page index (`0..64`) dirty during live migration and returns the bitmap.
+    /// Rejects page indices `>= 64` with `NV_ERR_INVALID_ARGUMENT` (`0x1f`) so untrackable
+    /// updates are never silently dropped.
     pub fn mark_dirty_page(&mut self, gfid: u8, page_idx: u8) -> Result<u64, NvStatus> {
+        if page_idx >= 64 {
+            return Err(NvStatus(0x1f)); // NV_ERR_INVALID_ARGUMENT
+        }
         for slot in self.vfs.iter_mut() {
             if let Some(vf) = slot.as_mut() {
                 if vf.gfid == gfid {
-                    if vf.dirty_tracking_enabled && page_idx < 64 {
+                    if vf.dirty_tracking_enabled {
                         vf.dirty_page_bitmap |= 1u64 << page_idx;
                     }
                     return Ok(vf.dirty_page_bitmap);
@@ -777,8 +783,24 @@ mod tests {
         assert_eq!(vf1, 1);
         assert_eq!(mgr.set_dirty_page_tracking(vf1, true), NvStatus::OK);
         assert_eq!(mgr.mark_dirty_page(vf1, 3).unwrap(), 1 << 3);
+        // Unsupported dirty-page indices (>= 64) are explicitly rejected instead of silently dropped.
+        assert_eq!(mgr.mark_dirty_page(vf1, 64), Err(NvStatus(0x1f)));
+        assert_eq!(mgr.mark_dirty_page(vf1, 255), Err(NvStatus(0x1f)));
         assert_eq!(mgr.destroy_vf(vf1), NvStatus::OK);
         // Destroying the sole VF reclaims VRAM watermark so a full 16 GiB VF fits.
         assert_eq!(mgr.create_vf(16 * 1024 * 1024 * 1024).unwrap(), 1);
+    }
+
+    #[test]
+    fn sriov_create_vf_enforces_configured_max_vfs_limit() {
+        let mut mgr = SriovVgpuManager::new(16 * 1024 * 1024 * 1024);
+        mgr.set_mode(SriovMode::Standard);
+        mgr.max_vfs = 1;
+        assert_eq!(mgr.create_vf(2 * 1024 * 1024 * 1024), Ok(1));
+        // Even with 14 GiB of VRAM remaining, a second VF must fail when max_vfs == 1.
+        assert_eq!(mgr.create_vf(2 * 1024 * 1024 * 1024), Err(NvStatus(0x1a)));
+        mgr.max_vfs = 0;
+        assert_eq!(mgr.destroy_vf(1), NvStatus::OK);
+        assert_eq!(mgr.create_vf(2 * 1024 * 1024 * 1024), Err(NvStatus(0x1a)));
     }
 }
