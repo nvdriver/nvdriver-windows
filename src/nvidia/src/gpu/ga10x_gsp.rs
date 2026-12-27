@@ -24,6 +24,8 @@ use crate::gpu::gsp_boot::{riscv_reg, GspFirmwareChipFamily};
 use crate::gpu::gsp_hs_falcon::{flcn_off, FalconRegs};
 use crate::gpu::msix::{GFW_BOOT, GFW_BOOT_PLM};
 
+pub use super::ga10x_gsp_rpc::*;
+
 pub const fn is_turing(family: GspFirmwareChipFamily) -> bool {
     matches!(
         family,
