@@ -29,11 +29,14 @@
 //!     `NV_ERR_INVALID_LOCK_STATE` (`0x2f`) and leaves the element unconsumed.
 
 use super::gsp_rpc::{
-    cmdq_head_reg, message_checksum, msgq_head_reg, pack_message, BootPhase, ContinuationAssembler,
-    ContinuationSplitter, RpcHeader, MSG_ELEM_HEADER_BYTES, MSG_ELEM_MAX_BYTES, MSG_PAGE_BYTES,
-    NV_PGSP_CMDQ_TAIL_0, NV_PGSP_MSGQ_TAIL_0, RPC_HEADER_BYTES, RPC_MAX_LENGTH,
+    cmdq_head_reg, event, message_checksum, msgq_head_reg, pack_message, BootPhase,
+    ContinuationAssembler, ContinuationSplitter, GspPostNocatRecord, RpcHeader,
+    MSG_ELEM_HEADER_BYTES, MSG_ELEM_MAX_BYTES, MSG_PAGE_BYTES, NV_PGSP_CMDQ_TAIL_0,
+    NV_PGSP_MSGQ_TAIL_0, RPC_HEADER_BYTES, RPC_MAX_LENGTH,
 };
+use super::gsp_sequencer::{execute_rpc_sequencer, SequencerHost};
 use super::gsp_transport::{read_ring_pages, write_ring_pages};
+use super::registers::RegisterIo;
 use super::MmioAccess;
 use nv_win_abi::NvStatus;
 
@@ -287,9 +290,6 @@ fn read_status_element(
         }
         if i == 0 {
             elem_count = rd32(staging, 0x28);
-            if elem_count == 0 {
-                return Ok(StatusRead::Unstaged);
-            }
         }
         i += 1;
     }
@@ -579,6 +579,214 @@ pub fn recv_rpc_reassembled_580(
         out_payload,
         GSP_CMDQ_SPACE_TIMEOUT_US,
     )
+}
+
+/// Adapts a [`SequencerHost`] + [`RegisterIo`] to [`R580QueueHost`].
+pub struct SequencerR580Host<'a, H: SequencerHost + RegisterIo>(pub &'a mut H);
+
+impl<H: SequencerHost + RegisterIo> R580QueueHost for SequencerR580Host<'_, H> {
+    fn read_reg(&mut self, offset: u32) -> Result<u32, NvStatus> {
+        RegisterIo::read32(self.0, offset)
+    }
+
+    fn write_reg(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+        RegisterIo::write32(self.0, offset, value)
+    }
+
+    fn delay_us(&mut self, us: u32) {
+        self.0.delay_us(us);
+    }
+
+    fn publish_cmdq(&mut self, cmdq_ring: &[u8]) -> Result<(), NvStatus> {
+        RegisterIo::publish_cmdq(self.0, cmdq_ring)
+    }
+
+    fn refresh_msgq(&mut self, msgq_ring: &mut [u8]) -> Result<(), NvStatus> {
+        RegisterIo::refresh_msgq(self.0, msgq_ring)
+    }
+}
+
+/// Adapts a [`RegisterIo`] (no delay needed on receive) to [`R580QueueHost`].
+pub struct RegisterR580Host<'a, H: RegisterIo>(pub &'a mut H);
+
+impl<H: RegisterIo> R580QueueHost for RegisterR580Host<'_, H> {
+    fn read_reg(&mut self, offset: u32) -> Result<u32, NvStatus> {
+        self.0.read32(offset)
+    }
+
+    fn write_reg(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+        self.0.write32(offset, value)
+    }
+
+    fn delay_us(&mut self, _us: u32) {}
+
+    fn publish_cmdq(&mut self, cmdq_ring: &[u8]) -> Result<(), NvStatus> {
+        self.0.publish_cmdq(cmdq_ring)
+    }
+
+    fn refresh_msgq(&mut self, msgq_ring: &mut [u8]) -> Result<(), NvStatus> {
+        self.0.refresh_msgq(msgq_ring)
+    }
+}
+
+/// Sends one R580 RPC over `cmdq_ring` through a [`SequencerHost`] + [`RegisterIo`].
+#[allow(clippy::too_many_arguments)]
+pub fn send_rpc(
+    io: &mut (impl SequencerHost + RegisterIo),
+    indices: &mut R580RingIndices,
+    queue_id: u32,
+    cmdq_ring: &mut [u8],
+    scratch: &mut [u8],
+    function: u32,
+    payload: &[u8],
+    gfid: u32,
+) -> Result<u32, NvStatus> {
+    let mut host = SequencerR580Host(io);
+    send_rpc_580(
+        &mut host, indices, queue_id, cmdq_ring, scratch, function, payload, gfid,
+    )
+}
+
+/// Receives one R580 status element from `msgq_ring` through a [`RegisterIo`].
+pub fn recv_rpc<'a>(
+    io: &mut impl RegisterIo,
+    indices: &mut R580RingIndices,
+    queue_id: u32,
+    msgq_ring: &mut [u8],
+    scratch: &'a mut [u8],
+) -> Result<Option<ReceivedRpc<'a>>, NvStatus> {
+    let mut host = RegisterR580Host(io);
+    recv_rpc_580(&mut host, indices, queue_id, msgq_ring, scratch)
+}
+
+/// Sends a large R580 RPC split into primary + `CONTINUATION_RECORD` (`0x47`) frames through a
+/// [`SequencerHost`] + [`RegisterIo`].
+#[allow(clippy::too_many_arguments)]
+pub fn send_rpc_fragmented(
+    io: &mut (impl SequencerHost + RegisterIo),
+    indices: &mut R580RingIndices,
+    queue_id: u32,
+    cmdq_ring: &mut [u8],
+    scratch: &mut [u8],
+    function: u32,
+    payload: &[u8],
+    gfid: u32,
+    max_rpc_bytes: usize,
+) -> Result<(u32, u32), NvStatus> {
+    let mut host = SequencerR580Host(io);
+    send_rpc_fragmented_580(
+        &mut host,
+        indices,
+        queue_id,
+        cmdq_ring,
+        scratch,
+        function,
+        payload,
+        gfid,
+        max_rpc_bytes,
+    )
+}
+
+/// Receives and reassembles an R580 RPC reply + zero or more `CONTINUATION_RECORD` (`0x47`) frames
+/// from `msgq_ring` through a [`RegisterIo`], returning `NV_ERR_TIMEOUT` (`0x65`) if the queue runs
+/// empty or exceeds 64 elements before completion.
+#[allow(clippy::too_many_arguments)]
+pub fn recv_rpc_reassembled(
+    io: &mut impl RegisterIo,
+    indices: &mut R580RingIndices,
+    queue_id: u32,
+    msgq_ring: &mut [u8],
+    scratch: &mut [u8],
+    expected_func: u32,
+    start_seq: u32,
+    out_payload: &mut [u8],
+) -> Result<(NvStatus, usize), NvStatus> {
+    let mut asm = ContinuationAssembler::new(expected_func, start_seq, out_payload.len());
+    for _ in 0..64 {
+        if asm.is_complete() {
+            return Ok((asm.result(), asm.received_bytes()));
+        }
+        let Some(received) = recv_rpc(io, indices, queue_id, msgq_ring, scratch)? else {
+            return Err(TIMEOUT);
+        };
+        let rpc = received.rpc;
+        if !asm.matches(&rpc) {
+            continue;
+        }
+        asm.push(&rpc, received.payload, out_payload)
+            .map_err(|_| INVALID_DATA)?;
+        if asm.is_complete() {
+            return Ok((asm.result(), asm.received_bytes()));
+        }
+    }
+    Err(TIMEOUT)
+}
+
+/// Result of [`wait_for_rm_init_done`] (`_nv041450rm`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct InitDoneSummary {
+    pub sequencer_cmds_executed: u32,
+    pub nocat_records_seen: u32,
+    pub last_nocat: Option<GspPostNocatRecord>,
+}
+
+/// Dispatches an inbound `GSP_RUN_CPU_SEQUENCER` (`0x1002`) payload (`0x28`-byte header followed
+/// by packed `gsp_sequencer` command stream, matching `_nv041260rm`) against `host`.
+pub fn dispatch_sequencer_event(
+    host: &mut impl SequencerHost,
+    rpc: &RpcHeader,
+    payload: &[u8],
+) -> Result<u32, NvStatus> {
+    if rpc.function != event::GSP_RUN_CPU_SEQUENCER {
+        return Err(NvStatus::INVALID_ARGUMENT);
+    }
+    execute_rpc_sequencer(host, payload)
+}
+
+/// Polls the R580 GSP status queue for `GSP_INIT_DONE` (`0x1001`) matching `_nv041450rm`
+/// (`kgspWaitForRmInitDone` `[A]`), dispatching any intervening `GSP_RUN_CPU_SEQUENCER` (`0x1002`)
+/// and decoding any `GSP_POST_NOCAT_RECORD` (`0x1020`) events.
+#[inline(never)]
+pub fn wait_for_rm_init_done<H: SequencerHost + RegisterIo>(
+    host: &mut H,
+    indices: &mut R580RingIndices,
+    queue_id: u32,
+    msgq_ring: &mut [u8],
+    scratch: &mut [u8],
+    max_polls: u32,
+) -> Result<InitDoneSummary, NvStatus> {
+    let mut sequencer_cmds_executed = 0u32;
+    let mut nocat_records_seen = 0u32;
+    let mut last_nocat = None;
+    let polls = max_polls.max(1);
+    for _ in 0..polls {
+        match recv_rpc(host, indices, queue_id, msgq_ring, scratch)? {
+            Some(received) => {
+                let rpc = received.rpc;
+                let payload = received.payload;
+                if rpc.function == event::GSP_RUN_CPU_SEQUENCER {
+                    let ran = dispatch_sequencer_event(host, &rpc, payload)?;
+                    sequencer_cmds_executed = sequencer_cmds_executed.saturating_add(ran);
+                } else if rpc.function == event::GSP_POST_NOCAT_RECORD {
+                    if let Ok(rec) = GspPostNocatRecord::decode(payload) {
+                        last_nocat = Some(rec);
+                    }
+                    nocat_records_seen = nocat_records_seen.saturating_add(1);
+                } else if rpc.function == event::GSP_INIT_DONE {
+                    if rpc.rpc_result != 0 {
+                        return Err(NvStatus(rpc.rpc_result));
+                    }
+                    return Ok(InitDoneSummary {
+                        sequencer_cmds_executed,
+                        nocat_records_seen,
+                        last_nocat,
+                    });
+                }
+            }
+            None => host.delay_us(10),
+        }
+    }
+    Err(TIMEOUT)
 }
 
 #[cfg(test)]
@@ -956,14 +1164,17 @@ mod tests {
     }
 
     #[test]
-    fn recv_rejects_malformed_zero_elem_count_without_advancing_rx_seq() {
+    fn recv_zero_elem_count_stages_first_page_matches_stock_342rm() {
         let ring_pages = 4u32;
         let mut msgq = vec![0u8; ring_pages as usize * MSG_PAGE_BYTES];
         let mut scratch = vec![0u8; MSG_ELEM_MAX_BYTES];
         let mut idx = R580RingIndices::new(ring_pages);
         let mut host = MockHost::new();
 
-        // Malformed status page with elem_count == 0 at +0x28.
+        // Status page with elem_count == 0 at +0x28 and zeroed RPC header (length == 0):
+        // stock `_nv000342rm` stages the first page, rejects `rpc.length < 0x20` with
+        // `NV_ERR_INVALID_PARAM_STRUCT` (0x3a), consumes 0 pages (`rx_tail == 0`), and
+        // advances `rx_seq` (message_queue_cpu.c:636-782).
         let mut bad = vec![0u8; MSG_PAGE_BYTES];
         bad[0x24..0x28].copy_from_slice(&0u32.to_le_bytes());
         bad[0x28..0x2c].copy_from_slice(&0u32.to_le_bytes());
@@ -971,9 +1182,9 @@ mod tests {
 
         assert_eq!(
             recv_rpc_580(&mut host, &mut idx, 0, &mut msgq, &mut scratch),
-            Err(INVALID_LOCK_STATE)
+            Err(INVALID_PARAM_STRUCT)
         );
-        assert_eq!(idx.rx_seq, 0);
+        assert_eq!(idx.rx_seq, 1);
         assert_eq!(idx.rx_tail, 0);
     }
 

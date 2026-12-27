@@ -746,6 +746,212 @@ impl GcxSupport {
     }
 }
 
+/// `NV_UFLUSH_FB_FLUSH` (`0x7_0000`) framebuffer write-posting flush register.
+pub const UFLUSH_FB_FLUSH: u32 = 0x7_0000;
+
+/// Wire size of `GSP_SET_SYSTEM_INFO` (`0x3a8` bytes).
+pub const SYSTEM_INFO_BYTES: usize = 0x3a8;
+
+/// `HYPERVISOR_UNKNOWN` (`nv-hypervisor.h`).
+pub const HYPERVISOR_UNKNOWN: u32 = 4;
+
+/// Offsets inside `GET_GSP_STATIC_INFO` (`GspStaticConfigInfo`, `0x700` bytes).
+pub mod static_info {
+    pub const BYTES: usize = 0x700;
+    pub const GID: usize = 0x18;
+    pub const FB_REGIONS: usize = 0x158;
+    pub const FB_REGION_BYTES: usize = 0x38;
+    pub const ENGINE_CAPS: usize = 0x534;
+    pub const FB_LENGTH: usize = 0x548;
+    pub const BAR1_PDE: usize = 0x680;
+    pub const BAR2_PDE: usize = 0x688;
+    pub const IS_MOBILE: usize = 0x674;
+    pub const GC6_RTD3: usize = 0x675;
+    pub const GCOFF_RTD3: usize = 0x677;
+    pub const GCOFF_LEGACY: usize = 0x678;
+    pub const MIG_SUPPORTED: usize = 0x679;
+    pub const SPLIT_VAS: usize = 0x69d;
+    pub const INTERNAL_CLIENT: usize = 0x6c0;
+    pub const INTERNAL_DEVICE: usize = 0x6c4;
+    pub const INTERNAL_SUBDEVICE: usize = 0x6c8;
+    pub const NON_WPR_HEAP_OFFSET: usize = 0x6e8;
+    pub const FRTS_OFFSET: usize = 0x6f0;
+}
+
+fn hex_digit(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// Decodes a `gidInfo` payload (either 16-byte binary UUID or ASCII `"GPU-xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx"`).
+pub fn decode_gid_uuid(length: usize, data: &[u8]) -> Option<[u8; 16]> {
+    if length > 256 || data.len() < length {
+        return None;
+    }
+    let slice = &data[..length];
+    if length == 16 {
+        let mut u = [0u8; 16];
+        u.copy_from_slice(slice);
+        return Some(u);
+    }
+    if length >= 40 && slice[0] == b'G' && slice[1] == b'P' && slice[2] == b'U' && slice[3] == b'-'
+    {
+        if slice[12] != b'-' || slice[17] != b'-' || slice[22] != b'-' || slice[27] != b'-' {
+            return None;
+        }
+        for &c in &slice[40..] {
+            if c != 0 {
+                return None;
+            }
+        }
+        let mut u = [0u8; 16];
+        let mut n = 0usize;
+        let mut idx = 4usize;
+        while idx < 40 {
+            if idx == 12 || idx == 17 || idx == 22 || idx == 27 {
+                idx += 1;
+                continue;
+            }
+            let v = hex_digit(slice[idx])?;
+            u[n / 2] |= v << if n & 1 == 0 { 4 } else { 0 };
+            n += 1;
+            idx += 1;
+        }
+        return Some(u);
+    }
+    None
+}
+
+/// `BUSINFO` (`g_chipset_nvoc.h:220-227`): PCI IDs of first host bridge (`+0x8a`) and chipset (`+0x94`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct BusInfo {
+    pub device_id: u16,
+    pub vendor_id: u16,
+    pub subdevice_id: u16,
+    pub subvendor_id: u16,
+    pub revision_id: u8,
+}
+
+/// What `GSP_SET_SYSTEM_INFO` carries from the PCI device (`rpcGspSetSystemInfo_v17_00`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SystemInfo {
+    pub bar0: u64,
+    pub bar1: u64,
+    pub bar3: u64,
+    pub io: u64,
+    pub bdf: u64,
+    pub console_mem_size: u64,
+    pub max_user_va: u64,
+    pub pci_config_mirror_base: u32,
+    pub pci_config_mirror_size: u32,
+    pub vendor: u16,
+    pub device: u16,
+    pub subsystem_vendor: u16,
+    pub subsystem_device: u16,
+    pub revision: u8,
+    pub oor_arch: u8,
+    pub cl_pdb_properties: u64,
+    pub chipset: u32,
+    pub chipset_l1ss_enable: u32,
+    pub behind_bridge: bool,
+    pub flr_supported: bool,
+    pub bar0_64b: bool,
+    pub upstream_l0s_unsupported: bool,
+    pub upstream_l1_unsupported: bool,
+    pub upstream_address_valid: bool,
+    pub fhb_bus_info: BusInfo,
+    pub chipset_id_info: BusInfo,
+    pub hypervisor_type: u32,
+    pub is_passthru: bool,
+    pub link_cap: u32,
+    pub host_page_size: u64,
+}
+
+impl Default for SystemInfo {
+    fn default() -> Self {
+        Self {
+            bar0: 0,
+            bar1: 0,
+            bar3: 0,
+            io: 0,
+            bdf: 0,
+            console_mem_size: 0,
+            max_user_va: 0,
+            pci_config_mirror_base: 0,
+            pci_config_mirror_size: 0,
+            vendor: 0,
+            device: 0,
+            subsystem_vendor: 0,
+            subsystem_device: 0,
+            revision: 0,
+            oor_arch: 0,
+            cl_pdb_properties: 1,
+            chipset: 0,
+            chipset_l1ss_enable: 0,
+            behind_bridge: false,
+            flr_supported: false,
+            bar0_64b: false,
+            upstream_l0s_unsupported: false,
+            upstream_l1_unsupported: false,
+            upstream_address_valid: false,
+            fhb_bus_info: BusInfo::default(),
+            chipset_id_info: BusInfo::default(),
+            hypervisor_type: HYPERVISOR_UNKNOWN,
+            is_passthru: false,
+            link_cap: 0,
+            host_page_size: 0,
+        }
+    }
+}
+
+fn write_bus_info(out: &mut [u8], off: usize, b: &BusInfo) -> Result<()> {
+    wr16(out, off, b.device_id)?;
+    wr16(out, off + 2, b.vendor_id)?;
+    wr16(out, off + 4, b.subdevice_id)?;
+    wr16(out, off + 6, b.subvendor_id)?;
+    wr8(out, off + 8, b.revision_id)
+}
+
+pub fn write_system_info(out: &mut [u8], s: &SystemInfo) -> Result<()> {
+    span(out, 0, SYSTEM_INFO_BYTES)?;
+    wr64(out, 0x00, s.bar0)?;
+    wr64(out, 0x08, s.bar1)?;
+    wr64(out, 0x10, s.bar3)?;
+    wr64(out, 0x18, s.io)?;
+    wr64(out, 0x20, s.bdf)?;
+    wr64(out, 0x40, s.console_mem_size)?;
+    wr64(out, 0x48, s.max_user_va)?;
+    wr32(out, 0x50, s.pci_config_mirror_base)?;
+    wr32(out, 0x54, s.pci_config_mirror_size)?;
+    wr32(out, 0x58, u32::from(s.device) << 16 | u32::from(s.vendor))?;
+    wr32(
+        out,
+        0x5c,
+        u32::from(s.subsystem_device) << 16 | u32::from(s.subsystem_vendor),
+    )?;
+    wr32(out, 0x60, u32::from(s.revision))?;
+    wr8(out, 0x68, s.oor_arch)?;
+    wr64(out, 0x70, s.cl_pdb_properties)?;
+    wr32(out, 0x78, s.chipset)?;
+    wr8(out, 0x7c, u8::from(s.behind_bridge))?;
+    wr8(out, 0x7d, u8::from(s.flr_supported))?;
+    wr8(out, 0x7e, u8::from(s.bar0_64b))?;
+    wr32(out, 0x80, s.chipset_l1ss_enable)?;
+    wr8(out, 0x84, u8::from(s.upstream_l0s_unsupported))?;
+    wr8(out, 0x85, u8::from(s.upstream_l1_unsupported))?;
+    wr8(out, 0x89, u8::from(s.upstream_address_valid))?;
+    write_bus_info(out, 0x8a, &s.fhb_bus_info)?;
+    write_bus_info(out, 0x94, &s.chipset_id_info)?;
+    wr32(out, 0x344, s.hypervisor_type)?;
+    wr8(out, 0x34a, u8::from(s.is_passthru))?;
+    wr32(out, 0x384, s.link_cap)?;
+    wr64(out, 0x398, s.host_page_size)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

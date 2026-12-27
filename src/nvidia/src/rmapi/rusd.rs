@@ -33,6 +33,11 @@ pub const SHARED_DATA_BYTES_580: usize = 2608;
 /// `sizeof(NV00DE_SHARED_DATA)` in R620 (`620.85.02` / `621.47`).
 pub const SHARED_DATA_BYTES_620: usize = 3184;
 
+/// Active profile's `sizeof(NV00DE_SHARED_DATA)` in bytes.
+pub fn shared_data_bytes() -> u64 {
+    u64::from(crate::profile::current().rusd.shared_data_bytes)
+}
+
 /// Shadow buffer geometry: offset 0 holds the R620 copy mapped by userspace, offset `0x1000`
 /// holds the R580 buffer written by GSP-RM 580.
 pub const SHADOW_PAGES: u64 = 2;
