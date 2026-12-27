@@ -1,0 +1,10601 @@
+//! Tests of the channel classes and the events (`rmapi::channel`, `rmapi::event`).
+//!
+//! [`RecordingEngine`] is the hardware side for every test: it writes each call down in
+//! order and keeps the words written to each instance block, so that sequences and images
+//! can be compared. `compare_original_channel` replays the record of the original
+//! (`tools/check_rmapi_channel_binary.py`, `target/rmapi/original-rmapi-channel.txt`).
+//!
+//! The images are compared with the words of the three traced kernel channels (fifo.md
+//! 3.5) where the layout is common: those channels are privileged (HCE_CTRL 0x20), which a
+//! client channel is not, and the trace artifact about GP_PUT and GP_GET applies (both are
+//! stored as 0).
+use super::channel::{
+    self, ContextBuffer, Engine, GrObject, Instance, KernelIds, MemoryInfo, PageDir, Phase,
+    RamfcPolicy, Resolver, RunlistOwner, SchedulePending, SpaceInfo, Table, CONTEXT_BUFFERS,
+    RUNQUEUES,
+};
+use super::channel_image as image;
+use super::client::UserWrites;
+use super::escape;
+use super::event;
+use super::gpu::{self, GpuFacts};
+use super::memory::{self, MappingContext, MemBacking as Backing, OsMemory, OsToken, VideoRegion};
+use super::node::{Call, ControlNode, Step};
+use super::providers::class_db::DisplayFuse;
+use super::providers::kernel_ce::{self, CeMapping};
+use super::server::Caller;
+use super::status;
+use super::system::Gpu;
+use super::vaspace::{self, VaSpace};
+use crate::fifo::{self, RamfcParameters, RamfcServices, RunlistChannel};
+use crate::gpu::sm_errors::SmError;
+use crate::mmu::{vram, Aperture};
+use nv_win_abi::{CardInfo, NvStatus, PciInfo};
+extern crate std;
+use std::{
+    boxed::Box,
+    collections::{BTreeMap, VecDeque},
+    format,
+    string::String,
+    vec,
+    vec::Vec,
+};
+
+#[path = "channel_model_tests.rs"]
+mod channel_model_tests;
+#[path = "group_copy_tests.rs"]
+mod group_copy_tests;
+
+type Node = ControlNode<8, 256>;
+
+const GPU: u32 = 0xb300;
+/// Runlists of the test engine table: graphics and the two graphics copy engines on 0,
+/// copy engine n on n.
+fn test_runlist(engine: u32) -> Option<u32> {
+    match engine {
+        1 | 9 | 10 => Some(0),
+        11..=16 => Some(engine - 9),
+        _ => None,
+    }
+}
+
+/// The hardware side for tests: a log of every effect, in order.
+pub(super) struct RecordingEngine {
+    pub present: bool,
+    pub kernel: KernelIds,
+    pub policy: RamfcPolicy,
+    pub time: u64,
+    /// When set, [`Engine::read_ptimer_checked`] fails with it instead of returning `time`.
+    pub ptimer_error: Option<NvStatus>,
+    /// The PTIMER read of this GPU fails with `GPU_IS_LOST`.
+    pub lost_gpu: Option<u32>,
+    /// The next clock reads, in order: 0 and the PTIMER, or a CPU clock and its time.
+    pub clocks: VecDeque<(u8, u64)>,
+    pub log: Vec<String>,
+    /// Words of each instance block, by (address, offset).
+    pub words: BTreeMap<(u64, u32), u32>,
+    pub buffers: Vec<ContextBuffer>,
+    /// The call with this name fails with the status.
+    pub fail: Option<(&'static str, NvStatus)>,
+    /// The unbind of this channel fails.
+    fail_unbind: Option<u32>,
+    /// The disable of this channel fails.
+    fail_disable: Option<u32>,
+    /// A preempt on this runlist confirms nothing.
+    unconfirmed_runlist: Option<u32>,
+    pub gr_reset: bool,
+    /// SM errors that the interrupt found, with their instance block.
+    pub sm_errors: Vec<(u64, SmError)>,
+    /// The SMs whose error the recovery could not keep.
+    pub lost_sm_errors: Vec<u32>,
+    /// The instance blocks of the channels so far.
+    pub sm_error_starts: Vec<u64>,
+    pub scrub_rebuild_runlist: Option<u32>,
+    pub runlist_prefix: usize,
+    pub timeslice: Option<(u8, u8)>,
+    pub dummy: Option<u64>,
+    /// The engine has no serviced replayable fault buffer (the legacy Pascal runtime).
+    pub no_replayable_faults: bool,
+    pascal_pool: Option<u64>,
+    ce2_runlist: Option<u32>,
+    unavailable_userd_block: Option<u32>,
+    pinned_userd_block_owner: Option<(u32, u64)>,
+    instances: u64,
+    /// Method buffers the core handed back for reuse.
+    pub reused: Vec<u64>,
+    /// The BAR0 registers a control can read; every other one is refused.
+    pub bar0: BTreeMap<u32, u32>,
+    /// The number of the GPU's interrupt.
+    pub irq: Option<u32>,
+    /// The peer ids the next P2P link gets on its two GPUs; `None` refuses it.
+    pub peer_ids: Option<(u8, u8)>,
+    /// The P2P link: (local GPU, remote GPU, peer id) of each side.
+    pub p2p_link: Option<[(u32, u32, u8); 2]>,
+}
+
+impl Default for RecordingEngine {
+    fn default() -> Self {
+        Self {
+            present: true,
+            kernel: KernelIds {
+                channel_blocks: 0,
+                groups: 0,
+                channels: 0x1000,
+            },
+            policy: RamfcPolicy {
+                flag_3f9: false,
+                engine_mode_84c: None,
+                subdevice: 0,
+            },
+            time: 0x1122_3344_5566_7788,
+            ptimer_error: None,
+            lost_gpu: None,
+            clocks: VecDeque::new(),
+            log: Vec::new(),
+            words: BTreeMap::new(),
+            buffers: Vec::new(),
+            fail: None,
+            fail_unbind: None,
+            fail_disable: None,
+            unconfirmed_runlist: None,
+            gr_reset: false,
+            sm_errors: Vec::new(),
+            lost_sm_errors: Vec::new(),
+            sm_error_starts: Vec::new(),
+            scrub_rebuild_runlist: None,
+            runlist_prefix: 0,
+            timeslice: None,
+            dummy: None,
+            no_replayable_faults: false,
+            pascal_pool: None,
+            ce2_runlist: None,
+            unavailable_userd_block: None,
+            reused: Vec::new(),
+            pinned_userd_block_owner: None,
+            instances: 0,
+            bar0: BTreeMap::new(),
+            irq: None,
+            peer_ids: None,
+            p2p_link: None,
+        }
+    }
+}
+
+impl RecordingEngine {
+    fn result(&self, name: &str) -> NvStatus {
+        match self.fail {
+            Some((failing, status)) if failing.split('|').any(|step| step == name) => status,
+            _ => status::OK,
+        }
+    }
+    pub fn word(&self, instance: u64, offset: u32) -> Option<u32> {
+        self.words.get(&(instance, offset)).copied()
+    }
+    pub fn take(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.log)
+    }
+}
+
+impl Engine for RecordingEngine {
+    fn present(&self, _: u32) -> bool {
+        self.present
+    }
+    fn read_bar0(&mut self, _: u32, register: u32) -> Result<u32, NvStatus> {
+        self.bar0
+            .get(&register)
+            .copied()
+            .ok_or(status::NOT_SUPPORTED)
+    }
+    fn write_bar0(&mut self, _: u32, register: u32, value: u32) -> Result<(), NvStatus> {
+        self.log.push(format!("bar0 {register:#x} = {value:#x}"));
+        Ok(())
+    }
+    fn irq_line(&mut self, _: u32) -> Option<u32> {
+        self.irq
+    }
+    fn kernel_ids(&mut self, _: u32) -> KernelIds {
+        self.kernel
+    }
+    fn engine_runlist(&mut self, _: u32, engine: u32) -> Option<u32> {
+        self.ce2_runlist
+            .filter(|_| engine == channel::ENGINE_COPY0 + 2)
+            .or_else(|| test_runlist(engine))
+    }
+    fn ramfc_policy(&mut self, _: u32) -> RamfcPolicy {
+        self.policy
+    }
+    fn timestamp(&mut self, _: u32) -> [u32; 2] {
+        [(self.time >> 32) as u32, self.time as u32]
+    }
+    fn read_ptimer_checked(&mut self, gpu: u32) -> Result<u64, NvStatus> {
+        match self.ptimer_error {
+            _ if self.lost_gpu == Some(gpu) => Err(crate::gpu::stage::GPU_IS_LOST),
+            Some(st) => Err(st),
+            None => Ok(self.clocks.pop_front().map_or(self.time, |(clock, time)| {
+                assert_eq!(clock, 0, "a CPU clock is next");
+                time
+            })),
+        }
+    }
+    fn p2p_mailbox_setup(
+        &mut self,
+        gpu_a: u32,
+        _: u64,
+        _: u64,
+        gpu_b: u32,
+        _: u64,
+        _: u64,
+    ) -> Option<(u8, u8)> {
+        let (a, b) = self.peer_ids?;
+        self.p2p_link = Some([(gpu_a, gpu_b, a), (gpu_b, gpu_a, b)]);
+        Some((a, b))
+    }
+    fn p2p_mailbox_teardown(&mut self, _: u32, _: u32) {
+        self.p2p_link = None;
+    }
+    fn p2p_peer_id(&self, local: u32, remote: u32) -> Option<u8> {
+        self.p2p_link?
+            .into_iter()
+            .find_map(|(from, to, id)| (from == local && to == remote).then_some(id))
+    }
+    fn cpu_clock(&mut self, clock: u8) -> Option<u64> {
+        let (next, time) = self.clocks.pop_front()?;
+        assert_eq!(clock, next);
+        Some(time)
+    }
+    fn map_default_sysmem(
+        &mut self,
+        _: u32,
+        _: u64,
+        pages: OsToken,
+        start: u64,
+        count: u64,
+        read_only: bool,
+    ) -> NvStatus {
+        self.log.push(format!(
+            "map-default-sysmem {pages:x} {start:x} {count:x} ro={}",
+            u8::from(read_only)
+        ));
+        status::OK
+    }
+    fn dummy_page(&mut self, _: u32) -> Option<u64> {
+        self.dummy
+    }
+    fn services_replayable_faults(&mut self, _: u32) -> bool {
+        !self.no_replayable_faults
+    }
+    fn instance_begin(&mut self, _: u32, instance: Instance, phase: Phase) -> NvStatus {
+        self.log
+            .push(format!("begin {:x} {phase:?}", instance.address));
+        self.result("begin")
+    }
+    fn instance_end(&mut self, _: u32, instance: Instance, phase: Phase) {
+        self.log
+            .push(format!("end {:x} {phase:?}", instance.address));
+    }
+    fn instance_flush(&mut self, _: u32, _: Instance) {}
+    fn instance_write64(
+        &mut self,
+        _: u32,
+        instance: Instance,
+        offset: u32,
+        value: u64,
+    ) -> NvStatus {
+        self.log.push(format!(
+            "write64 {:x}+{offset:x} = {value:x}",
+            instance.address
+        ));
+        self.words.insert((instance.address, offset), value as u32);
+        self.words
+            .insert((instance.address, offset + 4), (value >> 32) as u32);
+        self.result("write")
+    }
+    fn bus_flush(&mut self, _: u32) {
+        self.log.push("bus-flush".into());
+    }
+    fn evict_sysmem_from_l2(&mut self, gpu: u32) -> Result<(), NvStatus> {
+        self.log.push(format!("evict-sysmem-l2 {gpu:#x}"));
+        match self.result("evict") {
+            status::OK => Ok(()),
+            st => Err(st),
+        }
+    }
+    fn runlist_flush(&mut self, _: u32) {
+        self.log.push("runlist-flush".into());
+    }
+    fn method_buffers_alloc(&mut self, _: u32, group: u32) -> Result<[u64; RUNQUEUES], NvStatus> {
+        let result = self.result("method-buffers-alloc");
+        if result != status::OK {
+            return Err(result);
+        }
+        let base = 0x204_1000 + 0x1_0000 * u64::from(group);
+        self.log
+            .push(format!("method-buffers-alloc group={group:x}"));
+        Ok([base, base + 0x8000])
+    }
+    fn method_buffers_free(&mut self, _: u32, group: u32) {
+        self.log
+            .push(format!("method-buffers-free group={group:x}"));
+    }
+    fn method_buffers_reuse(&mut self, _: u32, buffers: [u64; RUNQUEUES]) {
+        self.reused.extend_from_slice(&buffers);
+    }
+    fn instance_alloc(&mut self, _: u32, channel: u32) -> Result<Instance, NvStatus> {
+        let result = self.result("instance-alloc");
+        if result != status::OK {
+            return Err(result);
+        }
+        let address = 0x7_fdb9_6000 - 0x1000 * self.instances;
+        self.instances += 1;
+        self.log
+            .push(format!("instance-alloc ch={channel:x} = {address:x}"));
+        Ok(Instance {
+            address,
+            aperture: Aperture::Video,
+        })
+    }
+    fn instance_free(&mut self, _: u32, channel: u32, instance: Instance) {
+        self.log.push(format!(
+            "instance-free ch={channel:x} {:x}",
+            instance.address
+        ));
+    }
+    fn instance_zero(&mut self, _: u32, instance: Instance, offset: u32, bytes: u32) -> NvStatus {
+        self.log
+            .push(format!("zero {:x}+{offset:x} {bytes:x}", instance.address));
+        for word in (offset..offset + bytes).step_by(4) {
+            self.words.insert((instance.address, word), 0);
+        }
+        self.result("zero")
+    }
+    fn instance_write(&mut self, _: u32, instance: Instance, words: &[(u32, u32)]) -> NvStatus {
+        for (offset, value) in words {
+            self.log.push(format!(
+                "write {:x}+{offset:x} = {value:x}",
+                instance.address
+            ));
+            self.words.insert((instance.address, *offset), *value);
+        }
+        self.result("write")
+    }
+    fn instance_write_checked(
+        &mut self,
+        gpu: u32,
+        instance: Instance,
+        offset: u32,
+        value: u32,
+    ) -> NvStatus {
+        let before = self.word(instance.address, offset);
+        let result = self.instance_write(gpu, instance, &[(offset, value)]);
+        if let (true, Some(before)) = (result != status::OK, before) {
+            self.words.insert((instance.address, offset), before);
+        }
+        result
+    }
+    fn instance_modify(
+        &mut self,
+        _: u32,
+        instance: Instance,
+        offset: u32,
+        clear: u32,
+        set: u32,
+    ) -> NvStatus {
+        self.log.push(format!(
+            "modify {:x}+{offset:x} clear={clear:x} set={set:x}",
+            instance.address
+        ));
+        let word = self.words.entry((instance.address, offset)).or_insert(0);
+        *word = *word & !clear | set;
+        self.result("modify")
+    }
+    fn userd_block_available(&self, _: u32, block: u32, owner: u64) -> bool {
+        if self.unavailable_userd_block == Some(block) {
+            return false;
+        }
+        if let Some((pinned_block, pinned_owner)) = self.pinned_userd_block_owner
+            && pinned_block == block
+            && pinned_owner != owner
+        {
+            return false;
+        }
+        true
+    }
+
+    fn pascal_userd_slot(&self, _: u32, id: u32) -> Result<Option<(u64, u64)>, NvStatus> {
+        Ok(self
+            .pascal_pool
+            .map(|base| (base, base + u64::from(id) * 0x200)))
+    }
+
+    fn clear_pascal_userd_block(&mut self, _: u32, address: u64) -> NvStatus {
+        self.log.push(format!("userd-scrub {address:x}"));
+        self.result("userd-scrub")
+    }
+
+    fn userd_clear(&mut self, _: u32, address: u64, bytes: u32) -> NvStatus {
+        self.log.push(format!("userd-clear {address:x} {bytes:x}"));
+        self.result("userd-clear")
+    }
+    fn bind(&mut self, _: u32, channel: u32, word: u32) -> NvStatus {
+        self.log.push(format!("bind ch={channel:x} {word:x}"));
+        self.result("bind")
+    }
+    fn enable(&mut self, _: u32, channel: u32) -> NvStatus {
+        self.log.push(format!("enable ch={channel:x}"));
+        self.result("enable")
+    }
+    fn disable(&mut self, _: u32, channel: u32) -> NvStatus {
+        self.log.push(format!("disable ch={channel:x}"));
+        if self.fail_disable == Some(channel) {
+            return status::INVALID_STATE;
+        }
+        self.result("disable")
+    }
+    fn channel_idle(&mut self, _: u32, channel: u32) {
+        self.log.push(format!("idle ch={channel:x}"));
+    }
+    fn unbind(&mut self, _: u32, channel: u32) -> NvStatus {
+        let step = format!("unbind ch={channel:x}");
+        let result = self.result(&step);
+        self.log.push(step);
+        if self.fail_unbind == Some(channel) {
+            return status::INVALID_STATE;
+        }
+        if result != status::OK {
+            return result;
+        }
+        self.result("unbind")
+    }
+    fn channel_status(&mut self, _: u32, channel: u32) -> u32 {
+        self.log.push(format!("status ch={channel:x}"));
+        0
+    }
+    fn runlist_begin(&mut self, _: u32, runlist: u32) -> NvStatus {
+        self.log.push(format!("runlist-begin rl={runlist:x}"));
+        self.result("runlist-begin")
+    }
+    fn runlist_prefix_entries(&self, _: u32, _: u32) -> usize {
+        self.runlist_prefix
+    }
+    fn runlist_group(&mut self, _: u32, header: [u32; 4]) -> NvStatus {
+        self.log.push(format!(
+            "runlist-group {:x} {:x} {:x} {:x}",
+            header[0], header[1], header[2], header[3]
+        ));
+        status::OK
+    }
+    fn runlist_channel(&mut self, _: u32, entry: [u32; 4]) -> NvStatus {
+        self.log.push(format!(
+            "runlist-channel {:x} {:x} {:x} {:x}",
+            entry[0], entry[1], entry[2], entry[3]
+        ));
+        status::OK
+    }
+    fn runlist_submit(&mut self, _: u32, runlist: u32) -> NvStatus {
+        self.log.push(format!("runlist-submit rl={runlist:x}"));
+        self.result("runlist-submit")
+    }
+    fn timeslice_fields(&mut self, _: u32, _: u64) -> Result<(u8, u8), NvStatus> {
+        self.timeslice.ok_or(status::NOT_SUPPORTED)
+    }
+    fn set_timeslice(
+        &mut self,
+        _: u32,
+        runlist: Option<u32>,
+        group: u32,
+        microseconds: u64,
+    ) -> NvStatus {
+        self.log.push(format!(
+            "set-timeslice rl={runlist:x?} group={group:x} us={microseconds:x}"
+        ));
+        self.result("set-timeslice")
+    }
+    fn preempt_group(
+        &mut self,
+        _: u32,
+        group: u32,
+        wait: bool,
+        timeout_us: Option<u32>,
+    ) -> NvStatus {
+        self.log.push(format!(
+            "preempt group={group:x} wait={} timeout={timeout_us:x?}",
+            u8::from(wait)
+        ));
+        self.result("preempt")
+    }
+    fn preempt_faulted_group(&mut self, gpu: u32, group: u32) -> NvStatus {
+        match self.result("preempt-faulted") {
+            status::OK => self.preempt_group(gpu, group, true, None),
+            failed => failed,
+        }
+    }
+    fn promote_ctx(
+        &mut self,
+        _: u32,
+        _: u32,
+        _: u32,
+        _: Instance,
+        _: &[super::channel::PromoteEntry],
+    ) -> NvStatus {
+        self.result("promote-ctx")
+    }
+    fn evict_ctx(&mut self, _: u32, _: u32, _: u32, _: Instance) -> NvStatus {
+        self.result("evict-ctx")
+    }
+    fn confirms_preempt(&mut self, _: u32, runlist: u32) -> bool {
+        self.unconfirmed_runlist != Some(runlist)
+    }
+    fn gr_reset_in_flight(&self, _: u32) -> bool {
+        self.gr_reset
+    }
+    fn start_sm_errors(&mut self, _: u32, at: u64) -> u64 {
+        self.sm_error_starts.push(at);
+        self.sm_error_starts.len() as u64
+    }
+    fn take_sm_errors(
+        &mut self,
+        _: u32,
+        at: u64,
+        since: u64,
+        each: &mut dyn FnMut(SmError) -> bool,
+    ) {
+        assert_eq!(self.sm_error_starts[since as usize - 1], at);
+        for (_, error) in self.sm_errors.extract_if(.., |error| error.0 == at) {
+            if !each(error) {
+                self.lost_sm_errors.push(error.sm);
+            }
+        }
+    }
+    fn gr_object_alloc(&mut self, _: u32, object: &GrObject) -> NvStatus {
+        self.log.push(format!(
+            "gr-alloc group={:x} ch={:x} veid={:x} external={} first={}",
+            object.group,
+            object.channel,
+            object.veid,
+            u8::from(object.external_space),
+            u8::from(object.first_in_group)
+        ));
+        self.result("gr-alloc")
+    }
+    fn gr_object_free(&mut self, _: u32, object: &GrObject) {
+        self.log.push(format!(
+            "gr-free group={:x} ch={:x} last={}",
+            object.group,
+            object.channel,
+            u8::from(object.first_in_group)
+        ));
+    }
+    fn gr_context_buffers(
+        &mut self,
+        _: u32,
+        _: u32,
+        buffers: &mut [ContextBuffer; CONTEXT_BUFFERS],
+    ) -> Result<usize, NvStatus> {
+        if self.buffers.is_empty() {
+            return Err(status::INVALID_STATE);
+        }
+        buffers[..self.buffers.len()].copy_from_slice(&self.buffers);
+        Ok(self.buffers.len())
+    }
+    fn scrub_video_memory(
+        &mut self,
+        gpu: u32,
+        offset: u64,
+        bytes: u64,
+        runlists: &dyn RunlistOwner,
+    ) -> NvStatus {
+        if let Some(rl) = self.scrub_rebuild_runlist {
+            self.log.push(format!("scrub {offset:x} {bytes:x}"));
+            let _ = runlists.submit_runlist(self, gpu, rl);
+        }
+        self.result("scrub")
+    }
+}
+
+/// The operating-system side for tests: page allocations are numbered, and what the
+/// channel code stores through a kernel mapping is kept.
+#[derive(Default)]
+pub(super) struct TestOs {
+    pub ce_reads: Vec<(u32, u32)>,
+    tokens: u64,
+    pub stored: BTreeMap<(OsToken, u64), Vec<u8>>,
+    pub busy_write: bool,
+    /// Where the doorbell page is in BAR1; `None`: only in BAR0.
+    pub bar1_doorbell: Option<u64>,
+    pub freed: Vec<OsToken>,
+    userd_calls: Vec<String>,
+    /// `lock_user_pages` and `register_user_pages` succeed (class 0x71 objects).
+    pub user_pages: bool,
+    /// `(BAR1 offset, length)` of each user video map.
+    pub video_maps: Vec<(u64, u64)>,
+    /// Owner token of the GPU file a user video map records itself on (0: none).
+    pub file_owner: u64,
+    /// The caller's PID namespace view of global PIDs; empty: the init namespace.
+    pub ns_pids: BTreeMap<u32, u32>,
+}
+
+impl OsMemory for TestOs {
+    fn gp104_ce_config(&mut self, gpu: u32) -> Option<u32> {
+        let (id, value) = self.ce_reads.pop()?;
+        assert_eq!(gpu, id);
+        Some(value)
+    }
+
+    fn alloc_pages(
+        &mut self,
+        _: u32,
+        _: u64,
+        _: u64,
+        _: bool,
+        _: u32,
+        _: i32,
+    ) -> Result<OsToken, NvStatus> {
+        self.tokens += 1;
+        Ok(self.tokens)
+    }
+    fn free_pages(&mut self, _: u32, pages: OsToken, _: u64, _: bool, _: u32) {
+        self.freed.push(pages);
+    }
+    fn kernel_map(&mut self, _: u32, _: OsToken, _: u64) -> Result<(), NvStatus> {
+        Ok(())
+    }
+    fn kernel_unmap(&mut self, _: u32, _: OsToken) {}
+    fn user_map(&mut self, _: OsToken, _: u64, _: u32, _: u64, _: u32) -> Result<u64, NvStatus> {
+        Ok(0x7000_0000)
+    }
+    fn user_unmap(&mut self, _: OsToken, _: u64) {}
+    fn match_offset(&mut self, _: OsToken, _: u64) -> Option<u64> {
+        Some(0)
+    }
+    fn add_context(&mut self, _: &MappingContext) -> NvStatus {
+        status::OK
+    }
+    fn lock_user_pages(&mut self, _: u64, _: u64, _: bool) -> Result<OsToken, NvStatus> {
+        if !self.user_pages {
+            return Err(status::NOT_SUPPORTED);
+        }
+        self.tokens += 1;
+        Ok(self.tokens)
+    }
+    fn unlock_user_pages(&mut self, _: OsToken, _: u64, _: bool) {}
+    fn lookup_user_io(&mut self, _: u64, _: u64) -> NvStatus {
+        status::NOT_SUPPORTED
+    }
+    fn register_user_pages(
+        &mut self,
+        _: u32,
+        lock: OsToken,
+        _: u64,
+        _: bool,
+    ) -> Result<OsToken, NvStatus> {
+        if !self.user_pages {
+            return Err(status::NOT_SUPPORTED);
+        }
+        Ok(lock)
+    }
+    fn unregister_user_pages(&mut self, _: u32, _: OsToken, _: u64) {}
+    fn reserve_page_tables(&mut self, _: u32, _: u64, _: u64) -> NvStatus {
+        status::OK
+    }
+    fn flush_gpu_cache(&mut self, _: u32) -> Result<(), nv_win_abi::NvStatus> {
+        Ok(())
+    }
+    fn map_video(&mut self, _: u32, offset: u64, length: u64, _: i32) -> Result<u64, NvStatus> {
+        self.video_maps.push((offset, length));
+        Ok(0xd000_0000 + offset)
+    }
+    fn map_video_with_cookie(
+        &mut self,
+        gpu: u32,
+        offset: u64,
+        length: u64,
+        _: bool,
+        descriptor: i32,
+    ) -> Result<(u64, u64, u64), NvStatus> {
+        let address = self.map_video(gpu, offset, length, descriptor)?;
+        Ok((address, 0, self.file_owner))
+    }
+    fn map_video_scatter_with_cookie(
+        &mut self,
+        _: u32,
+        extents: &[memory::Extent],
+        _: bool,
+        _: i32,
+    ) -> Result<(u64, u64, u64), NvStatus> {
+        for ext in extents {
+            self.video_maps.push((ext.base, ext.last - ext.base + 1));
+        }
+        Ok((0xd000_0000 + extents[0].base, 0, self.file_owner))
+    }
+    fn map_pascal_userd(
+        &mut self,
+        gpu: u32,
+        address: u64,
+        length: u64,
+        fd: i32,
+        owner: u64,
+        block: u32,
+    ) -> Result<(u64, u64), NvStatus> {
+        self.userd_calls.push(format!(
+            "map {gpu:x} {address:x} {length:x} {fd} {owner:x} {block}"
+        ));
+        Ok((0xbe20_0000 + (address & 0xfff), 1))
+    }
+
+    fn unmap_pascal_userd(&mut self, cookie: u64) {
+        self.userd_calls.push(format!("revoke {cookie}"));
+    }
+
+    fn unmap_video(&mut self, _: u32, _: u64) {}
+    fn caller_ns_pid(&self, pid: u32) -> u32 {
+        if self.ns_pids.is_empty() {
+            pid
+        } else {
+            self.ns_pids.get(&pid).copied().unwrap_or(0)
+        }
+    }
+    /// Descriptor 7 is the test's second `/dev/nvidiactl` file, owner `0x3000`.
+    fn ctl_fd_owner(&self, fd: i32) -> Option<u64> {
+        (fd == 7).then_some(0x3000)
+    }
+    fn map_register(
+        &mut self,
+        _: u32,
+        offset: u64,
+        _length: u64,
+        _write_only: bool,
+        _descriptor: i32,
+    ) -> Result<u64, NvStatus> {
+        Ok(0xec00_0000 + offset)
+    }
+    fn map_doorbell(
+        &mut self,
+        _: u32,
+        offset: u64,
+        _length: u64,
+        _descriptor: i32,
+    ) -> Result<u64, NvStatus> {
+        self.bar1_doorbell
+            .map(|base| base + offset)
+            .ok_or(status::NOT_SUPPORTED)
+    }
+    fn kernel_write(&mut self, _: u32, pages: OsToken, offset: u64, bytes: &[u8]) -> NvStatus {
+        if self.busy_write {
+            return status::BUSY_RETRY;
+        }
+        self.stored.insert((pages, offset), bytes.to_vec());
+        status::OK
+    }
+    fn page_dma(&mut self, _: u32, pages: OsToken, page_index: u64) -> Result<u64, NvStatus> {
+        0x8000_0000u64
+            .checked_add(
+                pages
+                    .checked_mul(0x0100_0000)
+                    .ok_or(status::INVALID_ADDRESS)?,
+            )
+            .and_then(|base| base.checked_add(page_index.checked_mul(0x1000)?))
+            .ok_or(status::INVALID_ADDRESS)
+    }
+}
+
+fn word(bytes: &[u8], offset: usize) -> u32 {
+    u32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap())
+}
+fn put(bytes: &mut [u8], offset: usize, value: u32) {
+    bytes[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+}
+fn hex(text: &str) -> Vec<u8> {
+    (0..text.len() / 2)
+        .map(|index| u8::from_str_radix(&text[2 * index..2 * index + 2], 16).unwrap())
+        .collect()
+}
+
+fn group_params(error: u32, space: u32, engine: u32) -> Vec<u8> {
+    let mut params = vec![0u8; channel::GROUP_PARAMS];
+    put(&mut params, 0, error);
+    put(&mut params, 8, space);
+    put(&mut params, 12, engine);
+    params
+}
+fn share_params(space: u32, flags: u32, id: u32) -> Vec<u8> {
+    let mut params = vec![0u8; channel::SHARE_PARAMS];
+    put(&mut params, 0, space);
+    put(&mut params, 4, flags);
+    put(&mut params, 8, id);
+    params
+}
+struct ChannelParams {
+    error: u32,
+    gpfifo: u64,
+    flags: u32,
+    share: u32,
+    space: u32,
+    userd: u32,
+    userd_offset: u64,
+}
+impl ChannelParams {
+    /// Channel n of the workload: GPFIFO at 0x200400000 + 0x3000 n, USERD one page after
+    /// it inside the 2 MiB block, 1,024 entries.
+    fn workload(n: u64, error: u32, share: u32) -> Self {
+        Self {
+            error,
+            gpfifo: 0x2_0040_0000 + 0x3000 * n,
+            flags: 0,
+            share,
+            space: 0,
+            userd: USERD,
+            userd_offset: 0x2000 + 0x3000 * n,
+        }
+    }
+    fn bytes(&self) -> Vec<u8> {
+        let mut params = vec![0u8; channel::CHANNEL_PARAMS];
+        put(&mut params, 0, self.error);
+        put(&mut params, 4, self.userd);
+        params[8..16].copy_from_slice(&self.gpfifo.to_le_bytes());
+        put(&mut params, 0x10, 0x400);
+        put(&mut params, 0x14, self.flags);
+        put(&mut params, 0x18, self.share);
+        put(&mut params, 0x1c, self.space);
+        put(&mut params, 0x20, self.userd);
+        params[0x40..0x48].copy_from_slice(&self.userd_offset.to_le_bytes());
+        params
+    }
+}
+
+const DEVICE: u32 = 0x5c00_0001;
+const SUBDEVICE: u32 = 0x5c00_0002;
+const SPACE: u32 = 0x5c00_0003;
+const USERD: u32 = 0x5c00_0004;
+const NOTIFIER: u32 = 0x5c00_0005;
+/// The page directory the tests register for the channel address space.
+const DIRECTORY: PageDir = PageDir {
+    address: 0x7_fdf6_4000,
+    entries: 4,
+    sysmem: false,
+};
+
+/// A node with one attached V100 and one client that holds what libcuda holds before its
+/// first channel group: device (VA mode 2), subdevice, the externally owned address space
+/// with its directory registered, the 2 MiB GPFIFO/USERD block and one 4 KiB notifier.
+struct World {
+    node: Box<Node>,
+    engine: RecordingEngine,
+    os: TestOs,
+    who: Caller,
+    client: u32,
+}
+
+fn v100() -> Gpu {
+    let mut facts = GpuFacts::new(0x1400_00a1, 0x1db5_10de, 0x1249_10de, 0xa1);
+    facts.display_fuse = Some(DisplayFuse { jtag: 0xa, fuse: 1 });
+    facts.video = Some(VideoRegion {
+        base: 0,
+        last: 0x7_eef5_ffff,
+    });
+    Gpu {
+        card: CardInfo {
+            valid: 0,
+            pci_info: PciInfo {
+                domain: 0,
+                bus: 0xb3,
+                slot: 0,
+                function: 0,
+                vendor_id: 0x10de,
+                device_id: 0x1db5,
+            },
+            gpu_id: GPU,
+            interrupt_line: 0xd3,
+            reg_address: 0xa900_0000,
+            reg_size: 0x100_0000,
+            fb_address: 0x3870_0000_0000,
+            fb_size: 0x8_0000_0000,
+            minor_number: 0,
+            dev_name: [0; 10],
+        },
+        extra: 0,
+        excluded: false,
+        attached: None,
+        facts: Some(facts),
+        opens: 0,
+    }
+}
+
+impl World {
+    fn bare() -> Self {
+        let mut node = Box::new(Node::new());
+        node.gpus.add(v100()).unwrap();
+        node.gpu_open(0).unwrap();
+        let mut world = Self {
+            node,
+            engine: RecordingEngine::default(),
+            os: TestOs::default(),
+            who: Caller {
+                owner: 0x1000,
+                pid: 0,
+                admin: false,
+                gpu_access: 1,
+                pinned: false,
+            },
+            client: 0,
+        };
+        world.client = world.root(0x1000);
+        world
+    }
+
+    fn new() -> Self {
+        let mut world = Self::bare();
+        let client = world.client;
+        world.populate(client);
+        world
+    }
+
+    /// Device, subdevice, address space, USERD block and notifier under `client`.
+    fn populate(&mut self, client: u32) {
+        let mut device = [0u8; 56];
+        put(&mut device, 4, client);
+        device[48] = 2;
+        assert_eq!(self.alloc_in(client, client, DEVICE, 0x80, &device).0, 0);
+        assert_eq!(
+            self.alloc_in(client, DEVICE, SUBDEVICE, 0x2080, &[0; 4]).0,
+            0
+        );
+        // The workload's address space: externally owned, replayable faults.
+        let space = hex("0000000048000000000000000000000000000000000000000000000000000000000000000000000000100000000000000000000000000000");
+        assert_eq!(
+            self.alloc_in(client, DEVICE, SPACE, vaspace::CLASS_VASPACE, &space)
+                .0,
+            0
+        );
+        assert_eq!(
+            self.node
+                .classes
+                .set_page_directory(client, SPACE, Some(DIRECTORY)),
+            status::OK
+        );
+        // The workload's 2 MiB video memory request (capture record 724).
+        let mut video = hex("6303d0c10000000001c101000000000000000000000000000000001800000000000000000000000000000000000000000000000000000000000000000000000000002000000000000000200000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000");
+        put(&mut video, 0, client);
+        assert_eq!(
+            self.alloc_in(client, DEVICE, USERD, memory::CLASS_VIDEO, &video)
+                .0,
+            0
+        );
+        assert_eq!(self.notifier(client, NOTIFIER, 0x1000), 0);
+    }
+
+    /// A system memory object of `size` bytes as libcuda allocates its error notifiers
+    /// (capture record 735).
+    fn notifier(&mut self, client: u32, handle: u32, size: u64) -> u32 {
+        let mut params = hex("3300005c0d00000001c000000000000000000000000000000000003a00000000000000000000000000000000000000000000000000000000000000000000000000100000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000");
+        put(&mut params, 0, DEVICE);
+        params[64..72].copy_from_slice(&size.to_le_bytes());
+        self.alloc_in(client, DEVICE, handle, memory::CLASS_SYSTEM, &params)
+            .0
+    }
+
+    fn call(
+        &mut self,
+        who: &Caller,
+        escape: u32,
+        control_node: bool,
+        top: &[u8],
+        params: &[u8],
+        nested: &mut [u8],
+    ) -> (i32, Vec<u8>, Vec<u8>) {
+        let call = Call {
+            caller: *who,
+            escape,
+            control_node,
+        };
+        let mut top = top.to_vec();
+        let mut params = params.to_vec();
+        let mut writes = UserWrites::default();
+        let result = match self.node.prepare(&call, &mut top) {
+            Step::Finish(result) => result,
+            Step::Copy { len, .. } => {
+                params.resize(params.len().max(len), 0);
+                self.node.execute_test_ioctl(
+                    &mut self.os,
+                    &mut self.engine,
+                    &call,
+                    &mut top,
+                    &mut params[..len],
+                    nested,
+                    &mut writes,
+                )
+            }
+        };
+        (result, top, params)
+    }
+
+    fn root(&mut self, owner: u64) -> u32 {
+        let who = Caller { owner, ..self.who };
+        let (result, top, _) = self.call(&who, escape::RM_ALLOC, true, &[0u8; 0x30], &[], &mut []);
+        assert_eq!((result, word(&top, 40)), (0, 0));
+        word(&top, 8)
+    }
+
+    /// An allocation under `client` by the file that owns it; returns the status and the
+    /// parameter block afterwards.
+    fn alloc_in(
+        &mut self,
+        client: u32,
+        parent: u32,
+        handle: u32,
+        class: u32,
+        params: &[u8],
+    ) -> (u32, Vec<u8>) {
+        let owner = self.node.server.client_owner(client).unwrap();
+        let who = Caller { owner, ..self.who };
+        let mut top = [0u8; 0x30];
+        put(&mut top, 0, client);
+        put(&mut top, 4, parent);
+        put(&mut top, 8, handle);
+        put(&mut top, 12, class);
+        if !params.is_empty() {
+            top[16..24].copy_from_slice(&0x1000u64.to_le_bytes());
+        }
+        let (result, top, params) = self.call(&who, escape::RM_ALLOC, true, &top, params, &mut []);
+        assert_eq!(result, 0);
+        (word(&top, 40), params)
+    }
+    fn alloc(&mut self, parent: u32, handle: u32, class: u32, params: &[u8]) -> (u32, Vec<u8>) {
+        self.alloc_in(self.client, parent, handle, class, params)
+    }
+
+    fn control_nested(
+        &mut self,
+        object: u32,
+        cmd: u32,
+        params: &[u8],
+        nested: &mut [u8],
+    ) -> (u32, Vec<u8>) {
+        let mut top = [0u8; 0x20];
+        put(&mut top, 0, self.client);
+        put(&mut top, 4, object);
+        put(&mut top, 8, cmd);
+        top[16..24].copy_from_slice(&0x1000u64.to_le_bytes());
+        put(&mut top, 24, params.len() as u32);
+        let who = self.who;
+        let (result, top, params) = self.call(&who, escape::RM_CONTROL, true, &top, params, nested);
+        assert_eq!(result, 0);
+        (word(&top, 28), params)
+    }
+    fn control(&mut self, object: u32, cmd: u32, params: &[u8]) -> (u32, Vec<u8>) {
+        self.control_nested(object, cmd, params, &mut [])
+    }
+
+    fn free(&mut self, object: u32) -> u32 {
+        let mut top = [0u8; 0x10];
+        put(&mut top, 0, self.client);
+        put(&mut top, 8, object);
+        let who = self.who;
+        let (result, top, _) = self.call(&who, escape::RM_FREE, true, &top, &[], &mut []);
+        assert_eq!(result, 0);
+        word(&top, 12)
+    }
+
+    /// A compute-style group: no address space on the group, one ASYNC context share.
+    fn compute_group(&mut self, group: u32, share: u32) {
+        assert_eq!(
+            self.alloc(DEVICE, group, channel::CLASS_GROUP, &group_params(0, 0, 1))
+                .0,
+            0
+        );
+        assert_eq!(
+            self.alloc(
+                group,
+                share,
+                channel::CLASS_SHARE,
+                &share_params(SPACE, 1, 0)
+            )
+            .0,
+            0
+        );
+    }
+    fn channel(&mut self, group: u32, handle: u32, params: &ChannelParams) -> (u32, Vec<u8>) {
+        self.alloc(group, handle, channel::CLASS_CHANNEL, &params.bytes())
+    }
+    fn id(&self, handle: u32) -> u32 {
+        self.node
+            .classes
+            .channels
+            .channel(self.client, handle)
+            .unwrap()
+            .id
+    }
+}
+
+const TSG: u32 = 0x5c00_0010;
+const SHARE: u32 = 0x5c00_0011;
+const CH0: u32 = 0x5c00_0020;
+const CH1: u32 = 0x5c00_0021;
+const COPY_TSG: u32 = 0x5c00_0030;
+
+#[test]
+fn group_validation_and_ids() {
+    let mut world = World::new();
+    world.engine.kernel.groups = 0b1011;
+    // A graphics engine other than GR0.
+    for engine in 2..=8 {
+        assert_eq!(
+            world
+                .alloc(
+                    DEVICE,
+                    TSG,
+                    channel::CLASS_GROUP,
+                    &group_params(0, 0, engine)
+                )
+                .0,
+            status::INVALID_ARGUMENT.0
+        );
+    }
+    // A handle that names no address space.
+    assert_eq!(
+        world
+            .alloc(
+                DEVICE,
+                TSG,
+                channel::CLASS_GROUP,
+                &group_params(0, USERD, 1)
+            )
+            .0,
+        status::INVALID_OBJECT_HANDLE.0
+    );
+    assert!(world.engine.log.is_empty());
+    // The first group gets the least id no kernel group holds, and the first unique id.
+    assert_eq!(
+        world
+            .alloc(DEVICE, TSG, channel::CLASS_GROUP, &group_params(0, 0, 1))
+            .0,
+        0
+    );
+    let group = world
+        .node
+        .classes
+        .channels
+        .group(world.client, TSG)
+        .unwrap();
+    assert_eq!(
+        (
+            group.id,
+            group.unique_id,
+            group.space,
+            group.runlist_assigned
+        ),
+        (2, 1, None, false)
+    );
+    assert_eq!(group.timeslice_us, 1024);
+    assert_eq!(world.engine.take(), ["method-buffers-alloc group=2"]);
+    // A copy group names its address space; an invalid engine type is not looked at on a
+    // GV100.
+    assert_eq!(
+        world
+            .alloc(
+                DEVICE,
+                COPY_TSG,
+                channel::CLASS_GROUP,
+                &group_params(0, SPACE, 0x7777)
+            )
+            .0,
+        0
+    );
+    let copy = world
+        .node
+        .classes
+        .channels
+        .group(world.client, COPY_TSG)
+        .unwrap();
+    assert_eq!((copy.id, copy.unique_id, copy.space), (4, 2, Some(SPACE)));
+    // Freeing returns the id.
+    assert_eq!(world.free(TSG), 0);
+    assert_eq!(world.engine.take()[1], "method-buffers-free group=2");
+    assert_eq!(
+        world
+            .alloc(DEVICE, TSG, channel::CLASS_GROUP, &group_params(0, 0, 1))
+            .0,
+        0
+    );
+    let group = world
+        .node
+        .classes
+        .channels
+        .group(world.client, TSG)
+        .unwrap();
+    assert_eq!((group.id, group.unique_id), (2, 3));
+}
+
+#[test]
+fn share_ids_and_the_page_directory_precondition() {
+    let mut world = World::new();
+    assert_eq!(
+        world
+            .alloc(DEVICE, TSG, channel::CLASS_GROUP, &group_params(0, 0, 1))
+            .0,
+        0
+    );
+    // An externally owned space without a registered directory.
+    world
+        .node
+        .classes
+        .set_page_directory(world.client, SPACE, None);
+    assert_eq!(
+        world
+            .alloc(TSG, SHARE, channel::CLASS_SHARE, &share_params(SPACE, 1, 0))
+            .0,
+        status::INVALID_STATE.0
+    );
+    // No handle and a device without a default space.
+    assert_eq!(
+        world
+            .alloc(TSG, SHARE, channel::CLASS_SHARE, &share_params(0, 1, 0))
+            .0,
+        status::INVALID_STATE.0
+    );
+    world
+        .node
+        .classes
+        .set_page_directory(world.client, SPACE, Some(DIRECTORY));
+    // Unknown flags.
+    assert_eq!(
+        world
+            .alloc(TSG, SHARE, channel::CLASS_SHARE, &share_params(SPACE, 4, 0))
+            .0,
+        status::INVALID_ARGUMENT.0
+    );
+    // ASYNC grows down from 0x3f (the captured reply), SYNC is 0, SPECIFIED is its input.
+    let mut handle = SHARE;
+    let mut share = |world: &mut World, flags: u32, id: u32| {
+        handle += 1;
+        let (result, params) = world.alloc(
+            TSG,
+            handle,
+            channel::CLASS_SHARE,
+            &share_params(SPACE, flags, id),
+        );
+        (result, word(&params, 8), handle)
+    };
+    assert_eq!(share(&mut world, 1, 0), (0, 0x3f, SHARE + 1));
+    assert_eq!(share(&mut world, 1, 0), (0, 0x3e, SHARE + 2));
+    let (result, id, first_sync) = share(&mut world, 0, 0x55);
+    assert_eq!((result, id), (0, 0));
+    assert_eq!(share(&mut world, 0, 0).0, status::NO_MEMORY.0);
+    assert_eq!(share(&mut world, 2, 5).1, 5);
+    assert_eq!(share(&mut world, 2, 5).0, status::NO_MEMORY.0);
+    assert_eq!(share(&mut world, 2, 0x40).0, status::NO_MEMORY.0);
+    assert_eq!(share(&mut world, 1, 0).1, 0x3d);
+    // ASYNC_PREFER_LOWER: lowest free non-zero VEID with bit 31 set.
+    assert_eq!(share(&mut world, 3, 0).1, 0x8000_0001);
+    // A freed id is available again.
+    assert_eq!(world.free(first_sync), 0);
+    assert_eq!(share(&mut world, 0, 0).1, 0);
+    assert!(world.engine.take().len() == 1);
+}
+
+#[test]
+fn channel_validation_order() {
+    let mut world = World::new();
+    world.compute_group(TSG, SHARE);
+    world.engine.take();
+    let good = || ChannelParams::workload(0, NOTIFIER, SHARE);
+    // Not a physical channel: before the unique id is taken.
+    let (result, params) = world.channel(TSG, CH0, &ChannelParams { flags: 1, ..good() });
+    assert_eq!((result, word(&params, 0x84)), (status::NOT_SUPPORTED.0, 0));
+    assert_eq!(world.node.classes.channels.unique, 1);
+    // From here on every attempt consumes a unique id (device-parented also allocates an
+    // internal group); cid is only written back on NV_OK.
+    let attempt = |world: &mut World, parent: u32, params: ChannelParams| {
+        let before = world.node.classes.channels.unique;
+        let (result, reply) = world.channel(parent, CH0, &params);
+        assert!(world.node.classes.channels.unique > before);
+        assert_eq!(word(&reply, 0x84), if result == 0 { before + 1 } else { 0 });
+        result
+    };
+    // A context share and an address space together.
+    assert_eq!(
+        attempt(
+            &mut world,
+            TSG,
+            ChannelParams {
+                space: SPACE,
+                ..good()
+            }
+        ),
+        status::INVALID_ARGUMENT.0
+    );
+    // Under a device with a context share; without one RM allocates an internal group,
+    // which needs a VA space on a device with vaMode == 2.
+    assert_eq!(
+        attempt(&mut world, DEVICE, good()),
+        status::INVALID_ARGUMENT.0
+    );
+    assert_eq!(
+        attempt(&mut world, DEVICE, ChannelParams { share: 0, ..good() }),
+        status::INVALID_STATE.0
+    );
+    // An address space under a group.
+    assert_eq!(
+        attempt(
+            &mut world,
+            TSG,
+            ChannelParams {
+                share: 0,
+                space: SPACE,
+                ..good()
+            }
+        ),
+        status::INVALID_ARGUMENT.0
+    );
+    // SCG THREAD_ONE (compute) requires runqueue 1 (kfifoValidateSCGTypeAndRunqueue_GP102).
+    assert_eq!(
+        attempt(
+            &mut world,
+            TSG,
+            ChannelParams {
+                flags: 1 << 28,
+                ..good()
+            }
+        ),
+        status::INVALID_ARGUMENT.0
+    );
+    // A context share that does not exist, and one of another group.
+    assert_eq!(
+        attempt(
+            &mut world,
+            TSG,
+            ChannelParams {
+                share: 0x1234,
+                ..good()
+            }
+        ),
+        status::OBJECT_NOT_FOUND.0
+    );
+    world.compute_group(COPY_TSG, 0x5c00_0031);
+    assert_eq!(
+        attempt(
+            &mut world,
+            TSG,
+            ChannelParams {
+                share: 0x5c00_0031,
+                ..good()
+            }
+        ),
+        status::INVALID_OBJECT_PARENT.0
+    );
+    // USERD: a handle that is no memory object, and an offset outside the object.
+    assert_eq!(
+        attempt(
+            &mut world,
+            TSG,
+            ChannelParams {
+                userd: SPACE,
+                ..good()
+            }
+        ),
+        status::OBJECT_NOT_FOUND.0
+    );
+    assert_eq!(
+        attempt(
+            &mut world,
+            TSG,
+            ChannelParams {
+                userd_offset: 0x20_0000,
+                ..good()
+            }
+        ),
+        status::INVALID_ARGUMENT.0
+    );
+    // Nothing reached the hardware side so far (the RM-group probe and second group's buffers aside).
+    let log = world.engine.take();
+    assert!(log.iter().all(|entry| entry.starts_with("method-buffers-")));
+    assert_eq!(attempt(&mut world, TSG, good()), 0);
+    let made = world
+        .node
+        .classes
+        .channels
+        .channel(world.client, CH0)
+        .unwrap();
+    assert_eq!((made.veid, made.share, made.space), (0x3f, SHARE, SPACE));
+    assert_eq!((made.gpfifo, made.entries), (0x2_0040_0000, 0x400));
+    assert!(made.notifier.is_some() && !made.context_bound);
+    // A missing notifier does not fail the allocation.
+    let (result, _) = world.channel(
+        TSG,
+        CH1,
+        &ChannelParams {
+            error: 0x4444,
+            ..ChannelParams::workload(1, 0, SHARE)
+        },
+    );
+    assert_eq!(result, 0);
+    assert!(world
+        .node
+        .classes
+        .channels
+        .channel(world.client, CH1)
+        .unwrap()
+        .notifier
+        .is_none());
+}
+
+#[test]
+fn channel_ids_keep_blocks_of_eight_per_owner() {
+    let mut world = World::new();
+    // Kernel channels hold the first two blocks, as in the capture (first token 0x10).
+    world.engine.kernel.channel_blocks = 0b11;
+    world.compute_group(TSG, SHARE);
+    // A second client of another file, with the same objects.
+    let other = world.root(0x2000);
+    world.populate(other);
+    assert_eq!(
+        world
+            .alloc_in(
+                other,
+                DEVICE,
+                TSG,
+                channel::CLASS_GROUP,
+                &group_params(0, 0, 1)
+            )
+            .0,
+        0
+    );
+    assert_eq!(
+        world
+            .alloc_in(
+                other,
+                TSG,
+                SHARE,
+                channel::CLASS_SHARE,
+                &share_params(SPACE, 1, 0)
+            )
+            .0,
+        0
+    );
+    let mut mine = Vec::new();
+    let mut theirs = Vec::new();
+    for n in 0..10u32 {
+        let params = ChannelParams::workload(u64::from(n), 0, SHARE).bytes();
+        assert_eq!(
+            world.alloc(TSG, CH0 + n, channel::CLASS_CHANNEL, &params).0,
+            0
+        );
+        mine.push(world.id(CH0 + n));
+        if n < 3 {
+            assert_eq!(
+                world
+                    .alloc_in(other, TSG, CH0 + n, channel::CLASS_CHANNEL, &params)
+                    .0,
+                0
+            );
+            theirs.push(
+                world
+                    .node
+                    .classes
+                    .channels
+                    .channel(other, CH0 + n)
+                    .unwrap()
+                    .id,
+            );
+        }
+    }
+    // The first client fills 0x10..0x17, the second owns 0x18..0x1f, so the first
+    // continues in the next free block.
+    assert_eq!(
+        mine,
+        [0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x20, 0x21]
+    );
+    assert_eq!(theirs, [0x18, 0x19, 0x1a]);
+    // The lowest free id of an own block is reused.
+    assert_eq!(world.free(CH0 + 2), 0);
+    let params = ChannelParams::workload(10, 0, SHARE).bytes();
+    assert_eq!(
+        world
+            .alloc(TSG, CH0 + 10, channel::CLASS_CHANNEL, &params)
+            .0,
+        0
+    );
+    assert_eq!(world.id(CH0 + 10), 0x12);
+    // The unique ids come from one counter for groups and channels of both clients.
+    assert_eq!(world.node.classes.channels.unique, 2 + 13 + 1);
+}
+
+/// The other objects for tests that drive the channel table directly.
+struct Fixed {
+    space: SpaceInfo,
+    memory: MemoryInfo,
+}
+impl Resolver for Fixed {
+    fn space(&self, _: u32, handle: u32) -> Result<SpaceInfo, NvStatus> {
+        if handle == self.space.handle {
+            Ok(self.space)
+        } else {
+            Err(status::OBJECT_NOT_FOUND)
+        }
+    }
+    fn memory(&self, _: u32, _: u32) -> Option<MemoryInfo> {
+        Some(self.memory)
+    }
+}
+
+/// Kernel channel 1 of the transcript (fifo.md 3.5): instance block 0x7fdb96000, page
+/// directory 0x7fdf64000 in video memory, GPFIFO at 0x1_00064000 with 4,096 entries,
+/// USERD 0x7eee30000, method buffer 0x2049000, VEID 0 in a legacy-mode group.
+#[test]
+fn image_has_the_words_of_the_traced_kernel_channel() {
+    let mut table = Table::new();
+    let mut engine = RecordingEngine {
+        policy: RamfcPolicy {
+            flag_3f9: true,
+            engine_mode_84c: Some(2),
+            subdevice: 0,
+        },
+        ..Default::default()
+    };
+    let resolver = Fixed {
+        space: SpaceInfo {
+            handle: 7,
+            space: VaSpace {
+                externally_owned: true,
+                ..VaSpace::DEVICE_DEFAULT
+            },
+            directory: Some(DIRECTORY),
+        },
+        memory: MemoryInfo {
+            handle: 9,
+            gpu: GPU,
+            size: 0x20_0000,
+            window: (0, 0x20_0000),
+            backing: Backing::Video {
+                offset: 0x7_eee0_0000,
+                bytes: 0x20_0000,
+                page: 0x20_0000,
+                pte_kind: 0,
+                scatter_id: 0,
+            },
+        },
+    };
+    // A kernel group holds id 0, so this group is 1.
+    engine.kernel.groups = 1;
+    assert_eq!(
+        table.group_alloc(
+            &mut engine,
+            &resolver,
+            &channel::GroupRequest {
+                client: 1,
+                handle: 0x10,
+                gpu: GPU,
+                va_mode: 2,
+                params: &group_params(0, 7, 0),
+                internal: &generated,
+            },
+        ),
+        status::OK
+    );
+    let owner_of = |_: u32| Some(1u64);
+    let build = |table: &mut Table, engine: &mut RecordingEngine, handle: u32, n: u64| {
+        let mut params = ChannelParams {
+            error: 0,
+            gpfifo: 0x1_0006_4000,
+            flags: 0,
+            share: 0,
+            space: 0,
+            userd: 9,
+            userd_offset: 0x2_0000 + 0x1_0000 * n,
+        }
+        .bytes();
+        put(&mut params, 0x10, 0x1000);
+        let mut os = TestOs::default();
+        table.channel_alloc(
+            engine,
+            &mut os,
+            &resolver,
+            &owner_of,
+            &mut channel::ChannelRequest {
+                class: channel::CLASS_CHANNEL,
+                client: 1,
+                handle,
+                parent: 0x10,
+                parent_is_group: true,
+                va_mode: 0,
+                gpu: GPU,
+                admin: false,
+                allow_sysmem_userd: false,
+                owner: channel::IsolationId(1),
+                userd_owner: channel::UserdFileOwner(1),
+                params: &mut params,
+                internal: &generated,
+            },
+        )
+    };
+    engine.instances = 1;
+    assert_eq!(build(&mut table, &mut engine, 0x20, 0), status::OK);
+    engine.instances = 0;
+    engine.take();
+    assert_eq!(build(&mut table, &mut engine, 0x21, 1), status::OK);
+    let made = table.channel(1, 0x21).unwrap();
+    assert_eq!((made.id, made.veid, made.userd), (1, 0, 0x7_eee3_0000));
+    let block = 0x7_fdb9_6000;
+    let traced: [(u32, u32); 28] = [
+        (0x200, 0xfdf6_4c00),
+        (0x204, 7),
+        (0x208, 0xffff_ffff),
+        (0x20c, 0x1_ffff),
+        (0x2a0, 0xfdf6_4c00),
+        (0x2a4, 7),
+        (0x2b0, 0xfdf6_4c00),
+        (0x2b4, 7),
+        (0x2c0, 1),
+        (0x2c4, 1),
+        (0x690, 1),
+        (0x694, 1),
+        (0x298, 3),
+        (0x29c, 0),
+        (0x48, 0x6_4000),
+        (0x4c, 0xc_0001),
+        (0x00, 0),
+        (0x14, 0),
+        (0x10, 0xface),
+        (0x84, 0x2040_0000),
+        (0x94, 0x3000_0001),
+        (0x30, 0x7fff_f902),
+        (0xf8, 0x1000_3080),
+        (0xe8, 1),
+        (0xfc, 0),
+        (0xf4, 0x1120),
+        (0xac, 0x2_0000),
+        (0x08, 0xeee3_0000),
+    ];
+    for (offset, value) in traced {
+        assert_eq!(engine.word(block, offset), Some(value), "word {offset:#x}");
+    }
+    assert_eq!(engine.word(block, 0x0c), Some(7));
+    assert_eq!(engine.word(block, 0x218), Some(0));
+    // The method buffer of the group, runqueue 0.
+    assert_eq!(engine.word(block, 0x220), Some(0x205_1000));
+    assert_eq!(engine.word(block, 0x224), Some(0));
+    // The one field that differs from the kernel channels: a client channel is not
+    // privileged.
+    assert_eq!(engine.word(block, 0xe4), Some(0));
+    // Order of the construction: directory words, subcontext table, RAMFC, USERD.
+    let log = engine.take();
+    assert_eq!(log[0], "instance-alloc ch=1 = 7fdb96000");
+    assert_eq!(
+        log[1..5],
+        [
+            "begin 7fdb96000 Directory",
+            "write64 7fdb96000+208 = 1ffffffffffff",
+            "write 7fdb96000+204 = 7",
+            "write 7fdb96000+200 = fdf64c00",
+        ]
+    );
+    let position = |line: &str| log.iter().position(|entry| entry == line).unwrap();
+    let zero = position("zero 7fdb96000+0 200");
+    assert!(position("write 7fdb96000+298 = 3") < zero);
+    assert_eq!(log[zero + 1], "write 7fdb96000+48 = 64000");
+    let config: Vec<&String> = log.iter().filter(|line| line.contains("+f4 =")).collect();
+    assert_eq!(
+        config,
+        [
+            "write 7fdb96000+f4 = 100",
+            "write 7fdb96000+f4 = 1100",
+            "write 7fdb96000+f4 = 1120"
+        ]
+    );
+    let clear = position("userd-clear 7eee30000 200");
+    assert!(position("write 7fdb96000+ac = 20000") < clear);
+    assert_eq!(
+        log[clear + 1..],
+        [
+            "begin 7fdb96000 Userd",
+            "write 7fdb96000+8 = eee30000",
+            "write 7fdb96000+c = 7",
+            "end 7fdb96000 Userd",
+        ]
+    );
+    // Schedule: the bind word and the runlist entry of the transcript
+    // (`eee30000 7 fdb96001 7` after the header `80030001 n tsgid`).
+    assert_eq!(
+        table.schedule(&mut engine, &resolver, 1, 0x10, &[1, 0, 0]),
+        status::INVALID_STATE,
+        "no engine object: the default runlist is the graphics one, which needs UVM's bind"
+    );
+    assert!(table.set_context_bound(1, 0x20, true) && table.set_context_bound(1, 0x21, true));
+    assert_eq!(
+        table.schedule(&mut engine, &resolver, 1, 0x10, &[1, 0, 0]),
+        status::OK
+    );
+    assert_eq!(
+        engine.take(),
+        [
+            "bind ch=0 807fdb95",
+            "enable ch=0",
+            "bind ch=1 807fdb96",
+            "enable ch=1",
+            "runlist-begin rl=0",
+            "runlist-group 80030001 2 1 0",
+            "runlist-channel eee20000 7 fdb95000 7",
+            "runlist-channel eee30000 7 fdb96001 7",
+            "runlist-submit rl=0"
+        ]
+    );
+}
+
+/// An engine that services no replayable faults (legacy Pascal: no GP10x fault buffer) gets
+/// a channel without the fault-replay bits even in a fault-capable space, in the base and
+/// the subcontext copy, so a bad access is a fatal MMU fault instead of a silent stall (#2037).
+#[test]
+fn channel_without_serviced_replayable_faults_has_no_fault_replay_bits() {
+    let mut world = World::new();
+    world.engine.no_replayable_faults = true;
+    world.compute_group(TSG, SHARE);
+    world.engine.take();
+    assert_eq!(
+        world
+            .channel(TSG, CH0, &ChannelParams::workload(0, NOTIFIER, SHARE))
+            .0,
+        0
+    );
+    let block = world
+        .node
+        .classes
+        .channels
+        .channel(world.client, CH0)
+        .unwrap()
+        .instance
+        .address;
+    assert_eq!(world.engine.word(block, 0x200), Some(0xfdf6_4c00));
+    assert_eq!(
+        world.engine.word(block, 0x2a0 + 16 * 0x3f),
+        Some(0xfdf6_4c00)
+    );
+}
+
+#[test]
+fn compute_channel_image_carries_its_subcontext() {
+    let mut world = World::new();
+    world.compute_group(TSG, SHARE);
+    world.engine.take();
+    assert_eq!(
+        world
+            .channel(TSG, CH0, &ChannelParams::workload(0, NOTIFIER, SHARE))
+            .0,
+        0
+    );
+    let made = world
+        .node
+        .classes
+        .channels
+        .channel(world.client, CH0)
+        .unwrap();
+    let block = made.instance.address;
+    // The space takes replayable faults: both fault-replay bits beside the format bits.
+    let lo = 0xfdf6_4c30;
+    assert_eq!(world.engine.word(block, 0x200), Some(lo));
+    assert_eq!(world.engine.word(block, 0x2a0 + 16 * 0x3f), Some(lo));
+    assert_eq!(world.engine.word(block, 0x2a4 + 16 * 0x3f), Some(7));
+    assert_eq!(world.engine.word(block, 0x2a0), Some(1));
+    assert_eq!(world.engine.word(block, 0x298), Some(0));
+    assert_eq!(world.engine.word(block, 0x29c), Some(0x8000_0000));
+    // GP_BASE of the workload: 0x2_00400000, 1,024 entries; the VEID in both words.
+    assert_eq!(world.engine.word(block, 0x48), Some(0x40_0000));
+    assert_eq!(world.engine.word(block, 0x4c), Some(0xa_0002));
+    assert_eq!(world.engine.word(block, 0xfc), Some(0x3f00));
+    assert_eq!(world.engine.word(block, 0x218), Some(0x3f));
+    assert_eq!(world.engine.word(block, 0xe8), Some(made.id));
+    // The address limit of the space the client asked for.
+    let limit = world.node.classes.space(world.client, SPACE).unwrap().limit;
+    assert_eq!(world.engine.word(block, 0x208), Some(limit as u32 | 0xfff));
+    assert_eq!(world.engine.word(block, 0x20c), Some((limit >> 32) as u32));
+    // USERD is cleared at its framebuffer address: the block's offset plus 0x2000.
+    let base = match world
+        .node
+        .classes
+        .memory
+        .find(world.client, USERD)
+        .unwrap()
+        .backing
+    {
+        Backing::Video { offset, .. } => offset,
+        _ => unreachable!(),
+    };
+    assert!(world
+        .engine
+        .log
+        .contains(&format!("userd-clear {:x} 200", base + 0x2000)));
+}
+
+#[test]
+fn video_userd_clears_the_aligned_slot() {
+    let mut world = World::new();
+    world.compute_group(TSG, SHARE);
+    let memory = world.node.classes.memory.find(world.client, USERD).unwrap();
+    let Backing::Video { offset, .. } = memory.backing else {
+        unreachable!();
+    };
+    let mut params = ChannelParams::workload(0, NOTIFIER, SHARE);
+    params.userd_offset = 0x2004;
+    assert_eq!(world.channel(TSG, CH0, &params).0, 0);
+    assert!(world
+        .engine
+        .log
+        .contains(&format!("userd-clear {:x} 200", offset + 0x2000)));
+}
+
+#[test]
+fn video_userd_bounds_check_the_unaligned_offset() {
+    let mut world = World::new();
+    world.compute_group(TSG, SHARE);
+    let memory = world.node.classes.memory.find(world.client, USERD).unwrap();
+    let mut params = ChannelParams::workload(0, NOTIFIER, SHARE);
+    params.userd_offset = memory.size - 4;
+    assert_eq!(
+        world.channel(TSG, CH0, &params).0,
+        status::INVALID_ARGUMENT.0
+    );
+}
+
+#[test]
+fn channel_retains_every_installed_root_until_retirement() {
+    for sysmem in [true, false] {
+        channel_retains_installed_roots(sysmem);
+    }
+}
+
+/// A channel holds the root of each space it was built with, in that root's aperture, until it is retired.
+fn channel_retains_installed_roots(sysmem: bool) {
+    const SPACE_B: u32 = 0x5c00_0060;
+    const SHARE_B: u32 = 0x5c00_0061;
+    let mut world = World::new();
+    let client = world.client;
+    let mut params = [0; 0x38];
+    put(&mut params, 4, vaspace::FLAG_EXTERNALLY_OWNED);
+    assert_eq!(
+        world
+            .alloc(DEVICE, SPACE_B, vaspace::CLASS_VASPACE, &params)
+            .0,
+        0
+    );
+    let root_a = PageDir {
+        address: 0x1_0000_0000,
+        sysmem,
+        ..DIRECTORY
+    };
+    let root_b = PageDir {
+        address: 0x2_0000_0000,
+        ..root_a
+    };
+    assert_eq!(
+        world
+            .node
+            .classes
+            .set_page_directory(client, SPACE, Some(root_a)),
+        status::OK
+    );
+    assert_eq!(
+        world
+            .node
+            .classes
+            .set_page_directory(client, SPACE_B, Some(root_b)),
+        status::OK
+    );
+
+    world.compute_group(TSG, SHARE);
+    assert_eq!(
+        world
+            .alloc(
+                TSG,
+                SHARE_B,
+                channel::CLASS_SHARE,
+                &share_params(SPACE_B, 1, 0)
+            )
+            .0,
+        0
+    );
+    assert_eq!(
+        world
+            .channel(TSG, CH0, &ChannelParams::workload(0, 0, SHARE))
+            .0,
+        0
+    );
+    let block = world
+        .node
+        .classes
+        .channels
+        .channel(client, CH0)
+        .unwrap()
+        .instance
+        .address;
+    assert_eq!(world.engine.word(block, 0x2a4 + 16 * 0x3f), Some(1));
+    assert_eq!(world.engine.word(block, 0x2a4 + 16 * 0x3e), Some(2));
+
+    assert!(world
+        .node
+        .classes
+        .channels
+        .set_context_bound(client, CH0, true));
+    assert_eq!(world.control(TSG, channel::CMD_SCHEDULE, &[1, 0, 0]).0, 0);
+
+    for (space, root) in [(SPACE, root_a), (SPACE_B, root_b)] {
+        assert_eq!(
+            world.node.classes.set_page_directory(client, space, None),
+            status::OK
+        );
+        let space_id = world.node.classes.space_id_of(client, space);
+        assert!(world
+            .node
+            .classes
+            .root_in_use(space_id, GPU, root.address, sysmem));
+        assert!(!world
+            .node
+            .classes
+            .root_in_use(space_id, GPU, root.address, !sysmem));
+    }
+    assert_eq!(world.free(SHARE_B), 0);
+    assert!(world
+        .node
+        .classes
+        .root_in_use(0, GPU, root_b.address, sysmem));
+    world.engine.fail = Some(("runlist-begin", NvStatus(0x65)));
+    assert_eq!(world.free(CH0), 0);
+    for root in [root_a, root_b] {
+        assert!(world.node.classes.root_in_use(0, GPU, root.address, sysmem));
+    }
+
+    world.engine.fail = None;
+    world
+        .node
+        .classes
+        .channels
+        .recover_retired_channels(&mut world.engine, GPU);
+    for root in [root_a, root_b] {
+        assert!(!world.node.classes.root_in_use(0, GPU, root.address, sysmem));
+    }
+}
+
+/// `kchangrpapiSetLegacyMode` allocates the group's SYNC and ASYNC shares through `pRmApi->Alloc`, and the group stays
+/// in legacy mode whatever happens to the channel afterwards. A channel refused after that transition (here its
+/// subDeviceId) leaves the shares recorded under the group, so a retry takes the legacy branch and finds them, and a
+/// free of the group frees them in both tables.
+#[test]
+fn a_channel_refused_after_the_legacy_transition_leaves_the_shares_recorded() {
+    let mut world = World::new();
+    assert_eq!(
+        world
+            .alloc(
+                DEVICE,
+                COPY_TSG,
+                channel::CLASS_GROUP,
+                &group_params(0, SPACE, 0xb)
+            )
+            .0,
+        0
+    );
+    let mut refused = ChannelParams::workload(0, 0, 0).bytes();
+    put(&mut refused, 0x88, 2);
+    assert_eq!(
+        world
+            .alloc(COPY_TSG, CH0, channel::CLASS_CHANNEL, &refused)
+            .0,
+        status::INVALID_ARGUMENT.0
+    );
+    assert!(world
+        .node
+        .classes
+        .channels
+        .channel(world.client, CH0)
+        .is_none());
+    assert!(world.node.server.object(world.client, CH0).is_none());
+    let group = world
+        .node
+        .classes
+        .channels
+        .group(world.client, COPY_TSG)
+        .unwrap();
+    assert!(group.legacy && group.subcontexts == 3);
+    for share in group.legacy_shares {
+        assert!(world
+            .node
+            .classes
+            .channels
+            .share(world.client, share)
+            .is_some());
+        assert_eq!(
+            world
+                .node
+                .server
+                .object(world.client, share)
+                .map(|object| (object.parent, object.class)),
+            Some((COPY_TSG, channel::CLASS_SHARE))
+        );
+    }
+
+    // The retry finds the group legacy and its shares in place.
+    assert_eq!(
+        world
+            .channel(COPY_TSG, CH0, &ChannelParams::workload(0, 0, 0))
+            .0,
+        0
+    );
+    let retried = world
+        .node
+        .classes
+        .channels
+        .channel(world.client, CH0)
+        .unwrap();
+    assert_eq!((retried.veid, retried.share), (0, group.legacy_shares[0]));
+
+    assert_eq!(world.free(COPY_TSG), 0);
+    for share in group.legacy_shares {
+        assert!(world
+            .node
+            .classes
+            .channels
+            .share(world.client, share)
+            .is_none());
+        assert!(world.node.server.object(world.client, share).is_none());
+    }
+}
+
+/// A client may free one of a legacy group's shares on its own (`kctxshareapiDestruct_IMPL` leaves
+/// `hLegacykCtxShareSync/Async` and the legacy mode in place). A later channel on that thread then fails as stock's
+/// `clientGetResourceRefByType` of the freed handle does, and no channel is published without its share; the other
+/// thread's share still serves.
+#[test]
+fn a_channel_on_a_freed_legacy_share_is_refused() {
+    let mut world = World::new();
+    assert_eq!(
+        world
+            .alloc(
+                DEVICE,
+                COPY_TSG,
+                channel::CLASS_GROUP,
+                &group_params(0, SPACE, 0xb)
+            )
+            .0,
+        0
+    );
+    assert_eq!(
+        world
+            .channel(COPY_TSG, CH0, &ChannelParams::workload(0, 0, 0))
+            .0,
+        0
+    );
+    let shares = world
+        .node
+        .classes
+        .channels
+        .group(world.client, COPY_TSG)
+        .unwrap()
+        .legacy_shares;
+    assert_eq!(world.free(CH0), 0);
+    assert_eq!(world.free(shares[0]), 0);
+    assert!(world.node.server.object(world.client, shares[0]).is_none());
+    let group = world
+        .node
+        .classes
+        .channels
+        .group(world.client, COPY_TSG)
+        .unwrap();
+    assert!(group.legacy);
+    assert_eq!(
+        world
+            .channel(COPY_TSG, CH0, &ChannelParams::workload(0, 0, 0))
+            .0,
+        status::OBJECT_NOT_FOUND.0
+    );
+    assert!(world
+        .node
+        .classes
+        .channels
+        .channel(world.client, CH0)
+        .is_none());
+    assert!(world.node.server.object(world.client, CH0).is_none());
+    // the ASYNC share is still there for thread 1
+    assert_eq!(
+        world
+            .channel(
+                COPY_TSG,
+                CH1,
+                &ChannelParams {
+                    flags: (1 << 28) | (1 << 4),
+                    ..ChannelParams::workload(1, 0, 0)
+                }
+            )
+            .0,
+        0
+    );
+    assert_eq!(
+        world
+            .node
+            .classes
+            .channels
+            .channel(world.client, CH1)
+            .map(|channel| (channel.veid, channel.share)),
+        Some((1, shares[1]))
+    );
+}
+
+#[test]
+fn legacy_and_subcontext_modes_do_not_mix() {
+    let mut world = World::new();
+    // A copy-style group: its own address space, channels without a context share.
+    assert_eq!(
+        world
+            .alloc(
+                DEVICE,
+                COPY_TSG,
+                channel::CLASS_GROUP,
+                &group_params(0, SPACE, 0xb)
+            )
+            .0,
+        0
+    );
+    assert_eq!(
+        world
+            .channel(COPY_TSG, CH0, &ChannelParams::workload(0, 0, 0))
+            .0,
+        0
+    );
+    let group = world
+        .node
+        .classes
+        .channels
+        .group(world.client, COPY_TSG)
+        .unwrap();
+    assert!(group.legacy && group.subcontexts == 3);
+    let first = world
+        .node
+        .classes
+        .channels
+        .channel(world.client, CH0)
+        .unwrap();
+    assert_eq!((first.veid, first.share), (0, group.legacy_shares[0]));
+    // Both legacy subcontexts are valid in the instance block.
+    assert_eq!(world.engine.word(first.instance.address, 0x298), Some(3));
+    // Thread 1 (compute) with runqueue 1 selects the ASYNC share.
+    assert_eq!(
+        world
+            .channel(
+                COPY_TSG,
+                CH1,
+                &ChannelParams {
+                    flags: (1 << 28) | (1 << 4),
+                    ..ChannelParams::workload(1, 0, 0)
+                }
+            )
+            .0,
+        0
+    );
+    assert_eq!(
+        world
+            .node
+            .classes
+            .channels
+            .channel(world.client, CH1)
+            .unwrap()
+            .veid,
+        1
+    );
+    // A context share in a legacy-mode group finds its heap full, and a channel may not
+    // name one.
+    assert_eq!(
+        world
+            .alloc(
+                COPY_TSG,
+                SHARE,
+                channel::CLASS_SHARE,
+                &share_params(SPACE, 1, 0)
+            )
+            .0,
+        status::NO_MEMORY.0
+    );
+    world.compute_group(TSG, SHARE);
+    assert_eq!(
+        world
+            .channel(COPY_TSG, CH0 + 5, &ChannelParams::workload(2, 0, SHARE))
+            .0,
+        status::INVALID_ARGUMENT.0
+    );
+    // A group with a context share but no channel cannot enter legacy mode; one with
+    // channels in subcontext mode refuses a channel without a share first.
+    assert_eq!(
+        world
+            .channel(TSG, CH0 + 6, &ChannelParams::workload(3, 0, 0))
+            .0,
+        status::INVALID_STATE.0
+    );
+    assert_eq!(
+        world
+            .channel(TSG, CH0 + 6, &ChannelParams::workload(3, 0, SHARE))
+            .0,
+        0
+    );
+    assert_eq!(
+        world
+            .channel(TSG, CH0 + 7, &ChannelParams::workload(4, 0, 0))
+            .0,
+        status::INVALID_ARGUMENT.0
+    );
+    // A group without an address space has nowhere to put legacy shares.
+    assert_eq!(
+        world
+            .alloc(
+                DEVICE,
+                0x5c00_0040,
+                channel::CLASS_GROUP,
+                &group_params(0, 0, 1)
+            )
+            .0,
+        0
+    );
+    assert_eq!(
+        world
+            .channel(0x5c00_0040, CH0 + 8, &ChannelParams::workload(5, 0, 0))
+            .0,
+        status::INVALID_STATE.0
+    );
+}
+
+fn copy_params(version: u32, value: u32) -> Vec<u8> {
+    let mut params = vec![0u8; 8];
+    put(&mut params, 0, version);
+    put(&mut params, 4, value);
+    params
+}
+
+#[test]
+fn engine_objects_fix_the_runlist() {
+    let mut world = World::new();
+    world.compute_group(TSG, SHARE);
+    for n in 0..2 {
+        assert_eq!(
+            world
+                .channel(
+                    TSG,
+                    CH0 + n,
+                    &ChannelParams::workload(u64::from(n), 0, SHARE)
+                )
+                .0,
+            0
+        );
+    }
+    world.engine.take();
+    let state = |world: &World, handle: u32| {
+        let channel = world
+            .node
+            .classes
+            .channels
+            .channel(world.client, handle)
+            .unwrap();
+        let group = world
+            .node
+            .classes
+            .channels
+            .group(world.client, channel.group)
+            .unwrap();
+        (
+            channel.runlist,
+            channel.runlist_set,
+            group.runlist,
+            group.runlist_assigned,
+        )
+    };
+    assert_eq!(state(&world, CH0), (0, false, 0, false));
+    // 0xc3c0: the uninitialised size and caps words of libcuda are not looked at.
+    let compute = hex("000000000000000070c8d168fd7f0000");
+    assert_eq!(
+        world
+            .alloc(CH0, 0x5c00_0050, channel::CLASS_COMPUTE, &compute)
+            .0,
+        0
+    );
+    assert_eq!(state(&world, CH0), (0, true, 0, true));
+    assert_eq!(
+        world.engine.take(),
+        ["gr-alloc group=0 ch=0 veid=3f external=1 first=1"]
+    );
+    // 0xc3b5 version 0: the field is the copy-engine index. Index 1 shares runlist 0.
+    assert_eq!(
+        world
+            .alloc(CH0, 0x5c00_0051, channel::CLASS_COPY, &copy_params(0, 1))
+            .0,
+        0
+    );
+    // An engine on another runlist (and non-GR on a subcontext-mode group).
+    assert_eq!(
+        world
+            .alloc(CH0, 0x5c00_0052, channel::CLASS_COPY, &copy_params(0, 2))
+            .0,
+        status::INVALID_ARGUMENT.0
+    );
+    // 0x906f0101: class in both words, the NV2080 engine type.
+    let query = |world: &mut World, channel: u32, object: u32| {
+        let mut params = vec![0u8; 16];
+        put(&mut params, 0, object);
+        let (result, reply) = world.control(channel, channel::CMD_CLASS_ENGINE_ID, &params);
+        (result, word(&reply, 4), word(&reply, 8), word(&reply, 12))
+    };
+    assert_eq!(query(&mut world, CH0, 0x5c00_0050), (0, 0xc3c0, 0xc3c0, 1));
+    assert_eq!(
+        query(&mut world, CH0, 0x5c00_0051),
+        (0, 0xc3b5, 0xc3b5, 0xa)
+    );
+    assert_eq!(query(&mut world, CH0, 0).0, status::OBJECT_NOT_FOUND.0);
+    let client = world.client;
+    assert_eq!(query(&mut world, CH0, client).0, status::INVALID_ARGUMENT.0);
+    // An object of another channel is no child of this one.
+    assert_eq!(
+        query(&mut world, CH1, 0x5c00_0050).0,
+        status::OBJECT_NOT_FOUND.0
+    );
+    // The second channel of the group: a copy engine of another runlist conflicts with
+    // the group's.
+    assert_eq!(state(&world, CH1), (0, false, 0, true));
+    assert_eq!(
+        world
+            .alloc(CH1, 0x5c00_0053, channel::CLASS_COPY, &copy_params(0, 3))
+            .0,
+        status::INVALID_ARGUMENT.0
+    );
+    assert_eq!(
+        world
+            .alloc(CH1, 0x5c00_0053, channel::CLASS_COMPUTE, &compute)
+            .0,
+        0
+    );
+    assert_eq!(
+        world.engine.take(),
+        ["gr-alloc group=0 ch=1 veid=3f external=1 first=0"]
+    );
+    // A copy group: the first object fixes runlist 2; a later channel inherits it.
+    assert_eq!(
+        world
+            .alloc(
+                DEVICE,
+                COPY_TSG,
+                channel::CLASS_GROUP,
+                &group_params(0, SPACE, 0xb)
+            )
+            .0,
+        0
+    );
+    assert_eq!(
+        world
+            .channel(COPY_TSG, CH0 + 8, &ChannelParams::workload(8, 0, 0))
+            .0,
+        0
+    );
+    // Version 1: the field is an NV2080 engine type (0xb = COPY2).
+    assert_eq!(
+        world
+            .alloc(
+                CH0 + 8,
+                0x5c00_0060,
+                channel::CLASS_COPY,
+                &copy_params(1, 0xb)
+            )
+            .0,
+        0
+    );
+    assert_eq!(query(&mut world, CH0 + 8, 0x5c00_0060).3, 0xb);
+    assert_eq!(state(&world, CH0 + 8), (2, true, 2, true));
+    assert_eq!(
+        world
+            .channel(COPY_TSG, CH0 + 9, &ChannelParams::workload(9, 0, 0))
+            .0,
+        0
+    );
+    assert_eq!(state(&world, CH0 + 9), (2, true, 2, true));
+    assert_eq!(
+        world
+            .alloc(CH0 + 9, 0x5c00_0061, channel::CLASS_COMPUTE, &compute)
+            .0,
+        status::INVALID_STATE.0
+    );
+    // A stubbed copy engine has no class record: INVALID_CLASS.
+    let mut mapping = CeMapping {
+        pce2lce: [0xf; kernel_ce::PCE_COUNT],
+        grce: [0; kernel_ce::GRCE_COUNT],
+    };
+    mapping.pce2lce[0] = 2;
+    world.node.gpus.facts_mut(GPU).unwrap().ce = gpu::CeState::Loaded(mapping);
+    assert_eq!(
+        world
+            .alloc(
+                CH0 + 9,
+                0x5c00_0061,
+                channel::CLASS_COPY,
+                &copy_params(0, 3)
+            )
+            .0,
+        status::INVALID_CLASS.0
+    );
+    assert_eq!(
+        world
+            .alloc(
+                CH0 + 9,
+                0x5c00_0061,
+                channel::CLASS_COPY,
+                &copy_params(0, 2)
+            )
+            .0,
+        0
+    );
+    // An empty group loses its runlist.
+    assert_eq!(world.free(CH0 + 9), 0);
+    assert_eq!(world.free(CH0 + 8), 0);
+    assert!(
+        !world
+            .node
+            .classes
+            .channels
+            .group(world.client, COPY_TSG)
+            .unwrap()
+            .runlist_assigned
+    );
+}
+
+#[test]
+fn schedule_needs_bound_graphics_channels() {
+    let mut world = World::new();
+    world.compute_group(TSG, SHARE);
+    for n in 0..2 {
+        assert_eq!(
+            world
+                .channel(
+                    TSG,
+                    CH0 + n,
+                    &ChannelParams::workload(u64::from(n), 0, SHARE)
+                )
+                .0,
+            0
+        );
+        assert_eq!(
+            world
+                .alloc(CH0 + n, 0x5c00_0050 + n, channel::CLASS_COMPUTE, &[0; 16])
+                .0,
+            0
+        );
+    }
+    world.engine.take();
+    // Not one register access before every graphics channel is context-bound.
+    assert_eq!(
+        world.control(TSG, channel::CMD_SCHEDULE, &[1, 0, 0]).0,
+        status::INVALID_STATE.0
+    );
+    let client = world.client;
+    assert!(world
+        .node
+        .classes
+        .channels
+        .set_context_bound(client, CH0, true));
+    assert_eq!(
+        world.control(TSG, channel::CMD_SCHEDULE, &[1, 0, 0]).0,
+        status::INVALID_STATE.0
+    );
+    assert!(world.engine.log.is_empty());
+    assert!(world
+        .node
+        .classes
+        .channels
+        .set_context_bound(client, CH1, true));
+    // Both skips with an enable.
+    assert_eq!(
+        world.control(TSG, channel::CMD_SCHEDULE, &[1, 1, 1]).0,
+        status::INVALID_ARGUMENT.0
+    );
+    let (result, reply) = world.control(TSG, channel::CMD_SCHEDULE, &[1, 0, 0]);
+    assert_eq!((result, reply), (0, vec![1, 0, 0]));
+    let log = world.engine.take();
+    assert_eq!(
+        log[..5],
+        [
+            "bind ch=0 807fdb96",
+            "enable ch=0",
+            "bind ch=1 807fdb95",
+            "enable ch=1",
+            "runlist-begin rl=0"
+        ]
+    );
+    assert_eq!(log[5], "runlist-group 80030001 2 0 0");
+    assert_eq!(log.len(), 9);
+    assert_eq!(log[8], "runlist-submit rl=0");
+    // stop_channel clears the flag again.
+    assert!(world
+        .node
+        .classes
+        .channels
+        .set_context_bound(client, CH0, false));
+    assert_eq!(
+        world.control(TSG, channel::CMD_SCHEDULE, &[1, 0, 0]).0,
+        status::INVALID_STATE.0
+    );
+    assert!(!world
+        .node
+        .classes
+        .channels
+        .set_context_bound(client, 0x999, true));
+    // A copy group needs no bind: its runlist is not the graphics one.
+    assert_eq!(
+        world
+            .alloc(
+                DEVICE,
+                COPY_TSG,
+                channel::CLASS_GROUP,
+                &group_params(0, SPACE, 0xb)
+            )
+            .0,
+        0
+    );
+    assert_eq!(
+        world
+            .channel(COPY_TSG, CH0 + 8, &ChannelParams::workload(8, 0, 0))
+            .0,
+        0
+    );
+    assert_eq!(
+        world
+            .alloc(
+                CH0 + 8,
+                0x5c00_0060,
+                channel::CLASS_COPY,
+                &copy_params(0, 2)
+            )
+            .0,
+        0
+    );
+    world.engine.take();
+    assert_eq!(
+        world.control(COPY_TSG, channel::CMD_SCHEDULE, &[1, 0, 0]).0,
+        0
+    );
+    let log = world.engine.take();
+    assert_eq!(log[2], "runlist-begin rl=2");
+    assert_eq!(log[3], "runlist-group 80030001 1 1 0");
+    // What UVM's retain reads.
+    let info = world
+        .node
+        .classes
+        .channels
+        .channel_info(client, CH0 + 8)
+        .unwrap();
+    assert_eq!(
+        (
+            info.id,
+            info.runlist,
+            info.runlist_set,
+            info.group_id,
+            info.veid
+        ),
+        (2, 2, true, 1, 0)
+    );
+    let copy_group = world.node.classes.channels.group(client, COPY_TSG).unwrap();
+    assert_eq!(
+        (info.share, info.space, info.context_bound),
+        (copy_group.legacy_shares[0], SPACE, false)
+    );
+}
+
+/// The 580 Vulkan driver names a context DMA (class 0x0002) at 0x50 into a system-memory page
+/// as its channels' `hObjectError`. Notifications go into the context DMA's window, not to the
+/// start of the page, where the driver never looks (a faulted Vulkan channel then waited forever
+/// instead of reporting VK_ERROR_DEVICE_LOST).
+#[test]
+fn a_context_dma_error_notifier_is_written_at_its_offset() {
+    const PAGE: u32 = 0x5c00_0007;
+    const CTXDMA: u32 = 0x5c00_000c;
+    let mut world = World::new();
+    world.engine.kernel.channel_blocks = 0b11;
+    world.compute_group(TSG, SHARE);
+    assert_eq!(world.notifier(world.client, PAGE, 0x1000), 0);
+    // NV_CONTEXT_DMA_ALLOCATION_PARAMS: flags +4, hMemory +8, offset +16, limit +24.
+    let mut ctxdma = [0u8; 32];
+    put(&mut ctxdma, 4, 0x2010_0002);
+    put(&mut ctxdma, 8, PAGE);
+    ctxdma[16..24].copy_from_slice(&0x50u64.to_le_bytes());
+    ctxdma[24..32].copy_from_slice(&0xfafu64.to_le_bytes());
+    let client = world.client;
+    assert_eq!(world.alloc_in(client, client, CTXDMA, 0x2, &ctxdma).0, 0);
+    assert_eq!(
+        world
+            .channel(TSG, CH0, &ChannelParams::workload(0, CTXDMA, SHARE))
+            .0,
+        0
+    );
+    let notifier = world
+        .node
+        .classes
+        .channels
+        .channel(client, CH0)
+        .unwrap()
+        .notifier
+        .unwrap();
+    assert_eq!((notifier.base, notifier.size), (0x50, 0xfb0));
+    let (result, _) = world.control(CH0, channel::CMD_WORK_SUBMIT_TOKEN, &[0; 4]);
+    assert_eq!(result, 0);
+    // Record 1 of the window: info32 = token at 0x50 + 0x18, status at 0x50 + 0x1e.
+    assert_eq!(
+        world.os.stored[&(notifier.pages, 0x68)],
+        0x10u32.to_le_bytes()
+    );
+    assert_eq!(
+        world.os.stored[&(notifier.pages, 0x6e)],
+        0xffffu16.to_le_bytes()
+    );
+    assert!(!world.os.stored.contains_key(&(notifier.pages, 0x18)));
+}
+
+/// A context DMA's limit is inclusive also when it is 0 (`ctxdmaConstruct` covers `limit + 1`
+/// bytes): a one-byte window holds no record, so nothing is written past it. Freeing the memory
+/// frees the context DMA that depends on it and the channel that names that as its notifier, so
+/// no notification can land in memory that has been given back.
+#[test]
+fn a_context_dma_notifier_keeps_its_limit_and_dies_with_its_memory() {
+    const PAGE: u32 = 0x5c00_0007;
+    const CTXDMA: u32 = 0x5c00_000c;
+    let mut world = World::new();
+    world.engine.kernel.channel_blocks = 0b11;
+    world.compute_group(TSG, SHARE);
+    assert_eq!(world.notifier(world.client, PAGE, 0x1000), 0);
+    let mut ctxdma = [0u8; 32];
+    put(&mut ctxdma, 4, 0x2010_0002);
+    put(&mut ctxdma, 8, PAGE);
+    ctxdma[16..24].copy_from_slice(&0x50u64.to_le_bytes());
+    let client = world.client;
+    assert_eq!(world.alloc_in(client, client, CTXDMA, 0x2, &ctxdma).0, 0);
+    assert_eq!(
+        world
+            .channel(TSG, CH0, &ChannelParams::workload(0, CTXDMA, SHARE))
+            .0,
+        0
+    );
+    let notifier = world
+        .node
+        .classes
+        .channels
+        .channel(client, CH0)
+        .unwrap()
+        .notifier
+        .unwrap();
+    assert_eq!((notifier.base, notifier.size), (0x50, 1));
+    let (result, _) = world.control(CH0, channel::CMD_WORK_SUBMIT_TOKEN, &[0; 4]);
+    assert_eq!(result, 0);
+    assert!(world.os.stored.is_empty(), "{:x?}", world.os.stored);
+    // A context DMA naming another context DMA depends on nothing: freeing that one leaves it.
+    const ALIAS: u32 = 0x5c00_000d;
+    put(&mut ctxdma, 8, CTXDMA);
+    assert_eq!(world.alloc_in(client, client, ALIAS, 0x2, &ctxdma).0, 0);
+    world.free(PAGE);
+    assert!(world.node.classes.find(client, CTXDMA).is_none());
+    assert!(world.node.classes.channels.channel(client, CH0).is_none());
+    assert!(world.node.classes.find(client, ALIAS).is_some());
+}
+
+/// USERD in video memory through a context DMA alias: the offset counts from the window's start,
+/// and the 512-byte slot USERD is cleared through has to lie in the window, also when the window
+/// starts inside a slot.
+#[test]
+fn video_userd_through_a_context_dma_lies_in_its_window() {
+    const CTX_WIN: u32 = 0x5c00_0078;
+    let mut world = World::new();
+    world.engine.kernel.channel_blocks = 0b11;
+    world.compute_group(TSG, SHARE);
+    let client = world.client;
+    let Backing::Video { offset: base, .. } = world
+        .node
+        .classes
+        .memory
+        .find(client, USERD)
+        .unwrap()
+        .backing
+    else {
+        panic!("video memory");
+    };
+    let mut win = [0u8; 32];
+    put(&mut win, 8, USERD);
+    win[16..24].copy_from_slice(&0x1001u64.to_le_bytes());
+    win[24..32].copy_from_slice(&0x3ffu64.to_le_bytes());
+    assert_eq!(world.alloc_in(client, client, CTX_WIN, 0x2, &win).0, 0);
+    let params = |userd_offset| ChannelParams {
+        userd: CTX_WIN,
+        userd_offset,
+        ..ChannelParams::workload(0, NOTIFIER, SHARE)
+    };
+    // Offset 0 is at 0x1001, inside the window, but its slot starts at 0x1000.
+    assert_eq!(
+        world.channel(TSG, CH0, &params(0)).0,
+        status::INVALID_ARGUMENT.0
+    );
+    // 0x200 past the window's end.
+    assert_eq!(
+        world.channel(TSG, CH0, &params(0x300)).0,
+        status::INVALID_ARGUMENT.0
+    );
+    assert_eq!(world.channel(TSG, CH0, &params(0x1ff)).0, 0);
+    let channel = world.node.classes.channels.channel(client, CH0).unwrap();
+    assert_eq!(channel.userd, base + 0x1200);
+}
+
+/// A copy of an unbound context DMA stays unbound: one created before its memory existed doesn't
+/// pick up the memory its handle names in the copy's client either.
+#[test]
+fn a_copy_of_an_unbound_context_dma_stays_unbound() {
+    const PAGE: u32 = 0x5c00_0007;
+    const CTXDMA: u32 = 0x5c00_000c;
+    let mut world = World::new();
+    world.engine.kernel.channel_blocks = 0b11;
+    let a = world.client;
+    let mut ctxdma = [0u8; 32];
+    put(&mut ctxdma, 4, 0x2010_0002);
+    put(&mut ctxdma, 8, PAGE);
+    ctxdma[24..32].copy_from_slice(&0xfffu64.to_le_bytes());
+    assert_eq!(world.alloc_in(a, a, CTXDMA, 0x2, &ctxdma).0, 0);
+    assert_eq!(world.notifier(a, PAGE, 0x1000), 0);
+    assert_eq!(world.node.classes.context_dma_memory(a, CTXDMA), None);
+
+    let b = world.root(world.who.owner);
+    world.populate(b);
+    let who = world.who;
+    for (parent, handle) in [(DEVICE, PAGE), (b, CTXDMA)] {
+        let mut top = [0u8; 28];
+        put(&mut top, 0, b);
+        put(&mut top, 4, parent);
+        put(&mut top, 8, handle);
+        put(&mut top, 12, a);
+        put(&mut top, 16, handle);
+        let (rc, reply, _) = world.call(&who, escape::RM_DUP_OBJECT, true, &top, &[], &mut []);
+        assert_eq!((rc, word(&reply, 24)), (0, 0), "dup {handle:#x}");
+    }
+    assert_eq!(world.node.classes.context_dma_memory(b, CTXDMA), None);
+}
+
+/// An import batch (`NV0000_CTRL_CMD_OS_UNIX_IMPORT_OBJECTS_FROM_FD`) that brings a context DMA
+/// before its memory binds the context DMA to that memory once the batch has it: a channel of the
+/// importing client gets its notifier through the context DMA.
+#[test]
+fn a_context_dma_imported_before_its_memory_binds_to_it() {
+    const PAGE: u32 = 0x5c00_0007;
+    const CTXDMA: u32 = 0x5c00_000c;
+    let mut world = World::new();
+    world.engine.kernel.channel_blocks = 0b11;
+    let a = world.client;
+    assert_eq!(world.notifier(a, PAGE, 0x1000), 0);
+    let mut ctxdma = [0u8; 32];
+    put(&mut ctxdma, 4, 0x2010_0002);
+    put(&mut ctxdma, 8, PAGE);
+    ctxdma[16..24].copy_from_slice(&0x40u64.to_le_bytes());
+    ctxdma[24..32].copy_from_slice(&0xfffu64.to_le_bytes());
+    assert_eq!(world.alloc_in(a, a, CTXDMA, 0x2, &ctxdma).0, 0);
+    // Export the context DMA in slot 0 and its memory in slot 1.
+    let mut export = vec![0u8; 2128];
+    put(&mut export, 0, 7);
+    put(&mut export, 4, DEVICE);
+    export[8] = 4;
+    put(&mut export, 0x4c, CTXDMA);
+    put(&mut export, 0x50, PAGE);
+    export[0x84c] = 2;
+    assert_eq!(world.control(a, 0x0000_3d0b, &export).0, 0);
+
+    let b = world.root(world.who.owner);
+    world.populate(b);
+    let mut import = vec![0u8; 652];
+    put(&mut import, 0, 7);
+    put(&mut import, 4, DEVICE);
+    put(&mut import, 8, CTXDMA);
+    put(&mut import, 12, PAGE);
+    import[0x288] = 2;
+    world.client = b;
+    let (st, import) = world.control(b, 0x0000_3d0c, &import);
+    assert_eq!(st, 0);
+    assert!(import[0x208] != 0 && import[0x209] != 0);
+    assert_eq!(world.node.classes.context_dma_memory(b, CTXDMA), Some(PAGE));
+    world.compute_group(TSG, SHARE);
+    assert_eq!(
+        world
+            .channel(TSG, CH0, &ChannelParams::workload(0, CTXDMA, SHARE))
+            .0,
+        0
+    );
+    let notifier = world
+        .node
+        .classes
+        .channels
+        .channel(b, CH0)
+        .unwrap()
+        .notifier;
+    assert_eq!(notifier.map(|n| n.base), Some(0x40));
+}
+
+/// Freeing a memory object frees the context DMA naming it and, through it, every channel naming
+/// that context DMA as notifier. Channels allocated straight under the device each have a group the
+/// RM allocated for them outside the memory's subtree: every one of those groups goes too, not just
+/// the last channel's.
+#[test]
+fn a_memory_free_frees_the_rm_groups_of_every_channel_it_takes() {
+    const PAGE: u32 = 0x5c00_0007;
+    const CTXDMA: u32 = 0x5c00_000c;
+    let mut world = World::new();
+    world.engine.kernel.channel_blocks = 0b11;
+    let client = world.client;
+    assert_eq!(world.notifier(client, PAGE, 0x1000), 0);
+    let mut ctxdma = [0u8; 32];
+    put(&mut ctxdma, 4, 0x2010_0002);
+    put(&mut ctxdma, 8, PAGE);
+    ctxdma[24..32].copy_from_slice(&0xfffu64.to_le_bytes());
+    assert_eq!(world.alloc_in(client, client, CTXDMA, 0x2, &ctxdma).0, 0);
+    let groups = |world: &World| world.node.classes.channels.groups.iter().flatten().count();
+    let before = groups(&world);
+    let mut rm_groups = [0u32; 2];
+    for (i, ch) in [CH0, CH1].into_iter().enumerate() {
+        let params = ChannelParams {
+            space: SPACE,
+            ..ChannelParams::workload(i as u64, CTXDMA, 0)
+        };
+        let (result, _) = world.channel(DEVICE, ch, &params);
+        assert_eq!(result, 0, "channel {ch:#x}");
+        let channel = world.node.classes.channels.channel(client, ch).unwrap();
+        assert!(channel.notifier.is_some());
+        assert_ne!(channel.rm_group, 0);
+        rm_groups[i] = channel.rm_group;
+    }
+    assert_ne!(rm_groups[0], rm_groups[1]);
+    assert_eq!(groups(&world), before + 2);
+    world.free(PAGE);
+    assert!(world.node.classes.channels.channel(client, CH0).is_none());
+    assert!(world.node.classes.channels.channel(client, CH1).is_none());
+    for group in rm_groups {
+        assert!(
+            world.node.classes.find(client, group).is_none(),
+            "group {group:#x}"
+        );
+    }
+    assert_eq!(groups(&world), before);
+    assert!(world.node.classes.find(client, CTXDMA).is_none());
+}
+
+/// A context DMA copied into another client (`NV_ESC_RM_DUP_OBJECT`) binds to the memory object its
+/// handle names there, a duplicate of the source's memory: a channel of that client naming the copy
+/// gets its notifier at the context DMA's offset, and freeing that memory takes the copy and the
+/// channel with it, leaving the source client alone.
+#[test]
+fn a_copied_context_dma_binds_to_the_memory_its_handle_names_in_the_copy_client() {
+    const PAGE: u32 = 0x5c00_0007;
+    const CTXDMA: u32 = 0x5c00_000c;
+    let mut world = World::new();
+    world.engine.kernel.channel_blocks = 0b11;
+    let a = world.client;
+    assert_eq!(world.notifier(a, PAGE, 0x1000), 0);
+    let mut ctxdma = [0u8; 32];
+    put(&mut ctxdma, 4, 0x2010_0002);
+    put(&mut ctxdma, 8, PAGE);
+    ctxdma[16..24].copy_from_slice(&0x50u64.to_le_bytes());
+    ctxdma[24..32].copy_from_slice(&0xfffu64.to_le_bytes());
+    assert_eq!(world.alloc_in(a, a, CTXDMA, 0x2, &ctxdma).0, 0);
+
+    let b = world.root(world.who.owner);
+    world.populate(b);
+    let who = world.who;
+    let dup = |world: &mut World, parent: u32, handle: u32| {
+        let mut top = [0u8; 28];
+        put(&mut top, 0, b);
+        put(&mut top, 4, parent);
+        put(&mut top, 8, handle);
+        put(&mut top, 12, a);
+        put(&mut top, 16, handle);
+        let (rc, reply, _) = world.call(&who, escape::RM_DUP_OBJECT, true, &top, &[], &mut []);
+        assert_eq!((rc, word(&reply, 24)), (0, 0), "dup {handle:#x}");
+    };
+    dup(&mut world, DEVICE, PAGE);
+    dup(&mut world, b, CTXDMA);
+
+    world.client = b;
+    world.compute_group(TSG, SHARE);
+    assert_eq!(
+        world
+            .channel(TSG, CH0, &ChannelParams::workload(0, CTXDMA, SHARE))
+            .0,
+        0
+    );
+    let notifier = world
+        .node
+        .classes
+        .channels
+        .channel(b, CH0)
+        .unwrap()
+        .notifier;
+    assert_eq!(
+        notifier.map(|n| (n.base, n.size)),
+        Some((0x50, 0x1000 - 0x50))
+    );
+    world.free(PAGE);
+    assert!(world.node.classes.find(b, CTXDMA).is_none());
+    assert!(world.node.classes.channels.channel(b, CH0).is_none());
+    assert!(world.node.classes.find(a, CTXDMA).is_some());
+    assert!(world.node.classes.memory.find(a, PAGE).is_some());
+}
+
+/// A context DMA is bound to the memory object it named when it was constructed. One created while
+/// its handle named nothing doesn't pick up a memory object later allocated under that handle:
+/// a channel naming it gets no notifier (its writes would land in an unrelated object), and
+/// freeing that object doesn't take the context DMA with it.
+#[test]
+fn a_context_dma_is_bound_to_the_memory_it_named_at_construction() {
+    const PAGE: u32 = 0x5c00_0007;
+    const CTXDMA: u32 = 0x5c00_000c;
+    let mut world = World::new();
+    world.engine.kernel.channel_blocks = 0b11;
+    world.compute_group(TSG, SHARE);
+    let client = world.client;
+    let mut ctxdma = [0u8; 32];
+    put(&mut ctxdma, 4, 0x2010_0002);
+    put(&mut ctxdma, 8, PAGE);
+    ctxdma[24..32].copy_from_slice(&0xfffu64.to_le_bytes());
+    assert_eq!(world.alloc_in(client, client, CTXDMA, 0x2, &ctxdma).0, 0);
+    // Only now does PAGE become a memory object.
+    assert_eq!(world.notifier(client, PAGE, 0x1000), 0);
+    assert_eq!(
+        world
+            .channel(TSG, CH0, &ChannelParams::workload(0, CTXDMA, SHARE))
+            .0,
+        0
+    );
+    let channel = world.node.classes.channels.channel(client, CH0).unwrap();
+    assert_eq!(channel.notifier, None);
+    world.free(PAGE);
+    assert!(world.node.classes.find(client, CTXDMA).is_some());
+}
+
+#[test]
+fn work_submit_token_writes_the_notifier() {
+    let mut world = World::new();
+    world.engine.kernel.channel_blocks = 0b11;
+    world.compute_group(TSG, SHARE);
+    // A notifier of one record is too small for record 1.
+    assert_eq!(world.notifier(world.client, 0x5c00_0006, 0x1000), 0);
+    assert_eq!(
+        world
+            .channel(TSG, CH0, &ChannelParams::workload(0, NOTIFIER, SHARE))
+            .0,
+        0
+    );
+    assert_eq!(
+        world
+            .channel(TSG, CH1, &ChannelParams::workload(1, 0, SHARE))
+            .0,
+        0
+    );
+    let (result, reply) = world.control(CH0, channel::CMD_WORK_SUBMIT_TOKEN, &[0; 4]);
+    assert_eq!((result, word(&reply, 0)), (0, 0x10));
+    let pages = world
+        .node
+        .classes
+        .channels
+        .channel(world.client, CH0)
+        .unwrap()
+        .notifier
+        .unwrap()
+        .pages;
+    // Record 1: timestamp (0x10, 0x14), info32 = token (0x18), info16 = 0 (0x1c), status = 0xffff (0x1e).
+    assert_eq!(
+        world.os.stored[&(pages, 0x10)],
+        0x1122_3344u32.to_le_bytes()
+    );
+    assert_eq!(
+        world.os.stored[&(pages, 0x14)],
+        0x5566_7788u32.to_le_bytes()
+    );
+    assert_eq!(world.os.stored[&(pages, 0x18)], 0x10u32.to_le_bytes());
+    assert_eq!(world.os.stored[&(pages, 0x1c)], 0u16.to_le_bytes());
+    assert_eq!(world.os.stored[&(pages, 0x1e)], 0xffffu16.to_le_bytes());
+    assert_eq!(world.os.stored.len(), 5);
+    // No notifier: the token alone.
+    let (result, reply) = world.control(CH1, channel::CMD_WORK_SUBMIT_TOKEN, &[0; 4]);
+    assert_eq!((result, word(&reply, 0)), (0, 0x11));
+    assert_eq!(world.os.stored.len(), 5);
+    // A notifier that cannot hold record 1 is skipped silently.
+    let mut table = Table::new();
+    let mut engine = RecordingEngine::default();
+    let resolver = Fixed {
+        space: SpaceInfo {
+            handle: 7,
+            space: VaSpace {
+                externally_owned: true,
+                ..VaSpace::DEVICE_DEFAULT
+            },
+            directory: Some(DIRECTORY),
+        },
+        memory: MemoryInfo {
+            handle: 9,
+            gpu: GPU,
+            size: 0x18,
+            window: (0, 0x18),
+            backing: Backing::System {
+                pages: 9,
+                contiguous: false,
+                cache: 0,
+                gpu_cacheable: false,
+                kernel_mapped: true,
+                shared: false,
+                pte_kind: 0,
+                spilled: false,
+            },
+        },
+    };
+    assert_eq!(
+        table.group_alloc(
+            &mut engine,
+            &resolver,
+            &channel::GroupRequest {
+                client: 1,
+                handle: 0x10,
+                gpu: GPU,
+                va_mode: 2,
+                params: &group_params(5, 7, 0),
+                internal: &generated,
+            },
+        ),
+        status::OK
+    );
+    // The channel names no notifier of its own and takes the group's; its USERD handle
+    // resolves to system memory here, which is not established.
+    let mut params = ChannelParams::workload(0, 0, 0).bytes();
+    assert_eq!(
+        table.channel_alloc(
+            &mut engine,
+            &mut TestOs::default(),
+            &resolver,
+            &|_| Some(1),
+            &mut channel::ChannelRequest {
+                class: channel::CLASS_CHANNEL,
+                client: 1,
+                handle: 0x20,
+                parent: 0x10,
+                parent_is_group: true,
+                va_mode: 0,
+                gpu: GPU,
+                admin: false,
+                allow_sysmem_userd: false,
+                owner: channel::IsolationId(1),
+                userd_owner: channel::UserdFileOwner(1),
+                params: &mut params,
+                internal: &generated,
+            },
+        ),
+        status::NOT_SUPPORTED
+    );
+    // The stores of one record: info16, info32, the two time words, status.
+    assert_eq!(
+        image::notification(0x10, [1, 2], 3, 4, 5),
+        [
+            (0x1c, 4, 2),
+            (0x18, 3, 4),
+            (0x10, 1, 4),
+            (0x14, 2, 4),
+            (0x1e, 5, 2)
+        ]
+    );
+}
+
+/// Scattered video memory stays refused as an error notifier also when a context DMA names a
+/// window past its end (which, in plain memory, only leaves the channel without a notifier), and
+/// so is video memory of another GPU or a window that is not 4-byte aligned.
+#[test]
+fn a_scattered_video_notifier_is_refused_whatever_its_window() {
+    type Lookup = Table<super::slab::DefaultAlloc>;
+    let resolver = |window: (u64, u64), scatter_id: u32| Fixed {
+        space: SpaceInfo {
+            handle: 7,
+            space: VaSpace::DEVICE_DEFAULT,
+            directory: Some(DIRECTORY),
+        },
+        memory: MemoryInfo {
+            handle: 9,
+            gpu: GPU,
+            size: 0x800,
+            window,
+            backing: Backing::Video {
+                offset: 0x7_eee0_0000,
+                bytes: 0x800,
+                page: 0x1000,
+                pte_kind: 0,
+                scatter_id,
+            },
+        },
+    };
+    for window in [(0, 0x800), (0x1000, 0x100)] {
+        assert_eq!(
+            Lookup::notifier(&resolver(window, 1), 1, GPU, 5),
+            Err(status::NOT_SUPPORTED),
+            "{window:x?}"
+        );
+    }
+    assert_eq!(
+        Lookup::notifier(&resolver((0x1000, 0x100), 0), 1, GPU, 5),
+        Ok(None)
+    );
+    let contiguous = Lookup::notifier(&resolver((0x50, 0x100), 0), 1, GPU, 5)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (contiguous.video, contiguous.size),
+        (Some(0x7_eee0_0050), 0x100)
+    );
+    // Video memory of another GPU, or an array that is not 4-byte aligned (its first and last
+    // words would be shared with bytes outside the window), is refused too.
+    assert_eq!(
+        Lookup::notifier(&resolver((0x50, 0x100), 0), 1, GPU + 0x100, 5),
+        Err(status::NOT_SUPPORTED)
+    );
+    assert_eq!(
+        Lookup::notifier(&resolver((0x52, 0x100), 0), 1, GPU, 5),
+        Err(status::NOT_SUPPORTED)
+    );
+}
+
+#[test]
+fn channel_list_and_context_buffer_size() {
+    let mut world = World::new();
+    world.engine.kernel.channel_blocks = 0b11;
+    world.compute_group(TSG, SHARE);
+    for n in 0..2 {
+        assert_eq!(
+            world
+                .channel(
+                    TSG,
+                    CH0 + n,
+                    &ChannelParams::workload(u64::from(n), 0, SHARE)
+                )
+                .0,
+            0
+        );
+    }
+    let request = |count: u32| {
+        let mut params = vec![0u8; 24];
+        put(&mut params, 0, count);
+        params[8..16].copy_from_slice(&0x7ffd_68d1_c84cu64.to_le_bytes());
+        params[16..24].copy_from_slice(&0x7f8e_005a_9098u64.to_le_bytes());
+        params
+    };
+    // The adapter's plan: numChannels words in and out at the two pointers.
+    let mut top = [0u8; 0x20];
+    put(&mut top, 8, channel::CMD_CHANNEL_LIST);
+    let plan = Node::nested_plan(&top, &request(3)).unwrap();
+    assert_eq!(
+        (plan.input, plan.output, plan.len),
+        (0x7ffd_68d1_c84c, 0x7f8e_005a_9098, 12)
+    );
+    assert!(Node::nested_plan(&top, &request(0)).is_none());
+    let mut nested = Vec::new();
+    for handle in [CH1, 0x1234, CH0] {
+        nested.extend_from_slice(&handle.to_le_bytes());
+    }
+    let (result, reply) =
+        world.control_nested(DEVICE, channel::CMD_CHANNEL_LIST, &request(3), &mut nested);
+    // The top-level block is unchanged, pointers included.
+    assert_eq!((result, reply), (0, request(3)));
+    assert_eq!(
+        (word(&nested, 0), word(&nested, 4), word(&nested, 8)),
+        (0x11, 0xffff_ffff, 0x10)
+    );
+    assert_eq!(
+        world
+            .control(DEVICE, channel::CMD_CHANNEL_LIST, &request(0))
+            .0,
+        status::INVALID_ARGUMENT.0
+    );
+    // Without the nested buffers the request cannot be answered.
+    assert_eq!(
+        world
+            .control(DEVICE, channel::CMD_CHANNEL_LIST, &request(1))
+            .0,
+        status::NOT_SUPPORTED.0
+    );
+    // 0x20801218: the provider's buffer list, summed by the original's rule.
+    let mut params = vec![0u8; 16];
+    put(&mut params, 0, CH0);
+    assert_eq!(
+        world
+            .control(SUBDEVICE, channel::CMD_CTX_BUFFER_SIZE, &params)
+            .0,
+        status::INVALID_STATE.0
+    );
+    world.engine.buffers = vec![
+        ContextBuffer {
+            size: 0x11_1800,
+            alignment: 0x1000,
+        },
+        ContextBuffer {
+            size: 0xb300,
+            alignment: 0x1000,
+        },
+        ContextBuffer {
+            size: 0x2_0000,
+            alignment: 0x1_0000,
+        },
+        ContextBuffer {
+            size: 0x123,
+            alignment: 0,
+        },
+    ];
+    let (result, reply) = world.control(SUBDEVICE, channel::CMD_CTX_BUFFER_SIZE, &params);
+    assert_eq!(result, 0);
+    assert_eq!(
+        u64::from_le_bytes(reply[8..16].try_into().unwrap()),
+        0x1000 + 0x11_2000 + 0xc000 + 0x1_0000 + 0x2_0000 + 0x123
+    );
+    put(&mut params, 0, TSG);
+    assert_eq!(
+        world
+            .control(SUBDEVICE, channel::CMD_CTX_BUFFER_SIZE, &params)
+            .0,
+        status::INVALID_CHANNEL.0
+    );
+    put(&mut params, 0, 0x1234);
+    assert_eq!(
+        world
+            .control(SUBDEVICE, channel::CMD_CTX_BUFFER_SIZE, &params)
+            .0,
+        status::OBJECT_NOT_FOUND.0
+    );
+}
+
+#[test]
+fn timeslice_and_preempt() {
+    let mut world = World::new();
+    world.compute_group(TSG, SHARE);
+    world.engine.take();
+    let (result, reply) = world.control(TSG, channel::CMD_SET_TIMESLICE, &0x800u64.to_le_bytes());
+    assert_eq!((result, reply), (0, 0x800u64.to_le_bytes().to_vec()));
+    assert_eq!(
+        world
+            .node
+            .classes
+            .channels
+            .group(world.client, TSG)
+            .unwrap()
+            .timeslice_us,
+        0x800
+    );
+    // bWait = 1, no manual timeout: the captured request.
+    assert_eq!(
+        world
+            .control(TSG, channel::CMD_PREEMPT, &[1, 0, 0, 0, 0, 0, 0, 0])
+            .0,
+        0
+    );
+    // A manual timeout above one second.
+    let mut params = vec![0u8, 1, 0, 0, 0, 0, 0, 0];
+    put(&mut params, 4, 1_000_001);
+    assert_eq!(
+        world.control(TSG, channel::CMD_PREEMPT, &params).0,
+        status::INVALID_ARGUMENT.0
+    );
+    put(&mut params, 4, 500);
+    assert_eq!(world.control(TSG, channel::CMD_PREEMPT, &params).0, 0);
+    assert_eq!(
+        world.engine.take(),
+        [
+            "preempt group=0 wait=1 timeout=None",
+            "preempt group=0 wait=0 timeout=Some(1f4)"
+        ]
+    );
+    // Scheduling encodes the updated timeslice (0x800 us -> timeout=0x80, scale=4) into the TSG header.
+    assert_eq!(
+        world
+            .channel(TSG, CH0, &ChannelParams::workload(0, 0, SHARE))
+            .0,
+        0
+    );
+    let client = world.client;
+    world
+        .node
+        .classes
+        .channels
+        .set_context_bound(client, CH0, true);
+    world.engine.take();
+    assert_eq!(world.control(TSG, channel::CMD_SCHEDULE, &[1, 0, 0]).0, 0);
+    assert!(world
+        .engine
+        .log
+        .contains(&String::from("runlist-group 80040001 1 0 0")));
+    // Updating timeslice while scheduled resubmits the runlist with the new encoding.
+    world.engine.take();
+    assert_eq!(
+        world
+            .control(TSG, channel::CMD_SET_TIMESLICE, &0x1000u64.to_le_bytes())
+            .0,
+        0
+    );
+    assert!(world
+        .engine
+        .log
+        .contains(&String::from("runlist-group 80050001 1 0 0")));
+    // Updating scheduling (timeslice + interleave) resubmits runlist ordered by interleave (HIGH -> MED -> LOW).
+    world.engine.take();
+    assert_eq!(
+        world
+            .node
+            .classes
+            .channels
+            .set_scheduling(&mut world.engine, client, TSG, 0x1000, 2)
+            .0,
+        0
+    );
+    assert_eq!(
+        world
+            .node
+            .classes
+            .channels
+            .group(client, TSG)
+            .unwrap()
+            .interleave_level,
+        2
+    );
+    // The commands of the group without a body.
+    for cmd in [0xa06c_0102u32, 0xa06c_0104, 0xa06c_0106, 0xa06c_0107] {
+        let size = super::server::control_info(cmd).unwrap().param_size as usize;
+        assert_eq!(
+            world.control(TSG, cmd, &vec![0u8; size]).0,
+            status::NOT_SUPPORTED.0
+        );
+    }
+}
+
+#[test]
+fn runlist_interleave_preserves_default_order_and_applies_weighted_frequency() {
+    let mut world = World::new();
+    const TSG_LOW: u32 = 0x5c00_0021;
+    const TSG_MED: u32 = 0x5c00_0022;
+    const TSG_HIGH: u32 = 0x5c00_0023;
+    const CH_LOW: u32 = 0x5c00_0031;
+    const CH_MED: u32 = 0x5c00_0032;
+    const CH_HIGH: u32 = 0x5c00_0033;
+
+    for (tsg, ch, off) in [
+        (TSG_LOW, CH_LOW, 0u64),
+        (TSG_MED, CH_MED, 1),
+        (TSG_HIGH, CH_HIGH, 2),
+    ] {
+        world.compute_group(tsg, SHARE + off as u32);
+        assert_eq!(
+            world
+                .channel(
+                    tsg,
+                    ch,
+                    &ChannelParams::workload(off, 0, SHARE + off as u32)
+                )
+                .0,
+            0
+        );
+        assert_eq!(
+            world
+                .alloc(
+                    ch,
+                    0x5c00_0050 + off as u32,
+                    channel::CLASS_COMPUTE,
+                    &[0; 16]
+                )
+                .0,
+            0
+        );
+        let client = world.client;
+        world
+            .node
+            .classes
+            .channels
+            .set_context_bound(client, ch, true);
+        assert_eq!(world.control(tsg, channel::CMD_SCHEDULE, &[1, 0, 0]).0, 0);
+    }
+
+    let client = world.client;
+    let grp_low = world.node.classes.channels.group(client, TSG_LOW).unwrap();
+    let gpu = grp_low.gpu;
+    let id_low = grp_low.id;
+    let rl = grp_low.runlist;
+    let id_med = world
+        .node
+        .classes
+        .channels
+        .group(client, TSG_MED)
+        .unwrap()
+        .id;
+    let id_high = world
+        .node
+        .classes
+        .channels
+        .group(client, TSG_HIGH)
+        .unwrap()
+        .id;
+
+    // 1. Default uniform MED level -> each TSG emitted once in ascending group.id order
+    world.engine.take();
+    assert_eq!(
+        world
+            .node
+            .classes
+            .channels
+            .submit_runlist_with_capacity(&mut world.engine, gpu, rl, 64),
+        status::OK
+    );
+    let default_groups: Vec<u32> = world
+        .engine
+        .log
+        .iter()
+        .filter_map(|line| {
+            line.strip_prefix("runlist-group ")
+                .and_then(|rest| rest.split_whitespace().nth(2))
+                .and_then(|hex| u32::from_str_radix(hex, 16).ok())
+        })
+        .collect();
+    assert_eq!(default_groups, vec![id_low, id_med, id_high]);
+
+    // 2. Mixed levels with 0 LOW, 1 MED, 1 HIGH -> stock emits each once (HIGH then MED).
+    assert_eq!(
+        world
+            .node
+            .classes
+            .channels
+            .set_scheduling(&mut world.engine, client, TSG_LOW, 1024, 1),
+        status::OK
+    );
+    world.engine.take();
+    assert_eq!(
+        world
+            .node
+            .classes
+            .channels
+            .set_scheduling(&mut world.engine, client, TSG_HIGH, 4000, 2),
+        status::OK
+    );
+    let med_high_groups: Vec<u32> = world
+        .engine
+        .log
+        .iter()
+        .filter_map(|line| {
+            line.strip_prefix("runlist-group ")
+                .and_then(|rest| rest.split_whitespace().nth(2))
+                .and_then(|hex| u32::from_str_radix(hex, 16).ok())
+        })
+        .collect();
+    // 2 MED (TSG_LOW temporarily MED + TSG_MED) + 1 HIGH -> HIGH=2, each MED=1
+    assert_eq!(med_high_groups, vec![id_high, id_low, id_med, id_high]);
+
+    // 2b. Single MED + single HIGH (0 LOW, 1 MED, 1 HIGH) -> emits each once
+    assert_eq!(
+        world
+            .node
+            .classes
+            .channels
+            .set_scheduling(&mut world.engine, client, TSG_LOW, 4000, 2),
+        status::OK
+    );
+    // Now 2 HIGH, 1 MED, 0 LOW -> each emitted once
+    world.engine.take();
+    assert_eq!(
+        world
+            .node
+            .classes
+            .channels
+            .submit_runlist_with_capacity(&mut world.engine, gpu, rl, 64),
+        status::OK
+    );
+    let single_med_two_high: Vec<u32> = world
+        .engine
+        .log
+        .iter()
+        .filter_map(|line| {
+            line.strip_prefix("runlist-group ")
+                .and_then(|rest| rest.split_whitespace().nth(2))
+                .and_then(|hex| u32::from_str_radix(hex, 16).ok())
+        })
+        .collect();
+    assert_eq!(single_med_two_high, vec![id_low, id_high, id_med]);
+
+    // 2c. Mixed levels (1 LOW, 1 MED, 1 HIGH) -> stock 580.178.04 emits HIGH 2x, MED 1x, LOW 1x
+    assert_eq!(
+        world
+            .node
+            .classes
+            .channels
+            .set_scheduling(&mut world.engine, client, TSG_LOW, 256, 0),
+        status::OK
+    );
+    world.engine.take();
+    assert_eq!(
+        world
+            .node
+            .classes
+            .channels
+            .submit_runlist_with_capacity(&mut world.engine, gpu, rl, 64),
+        status::OK
+    );
+    let weighted_groups: Vec<u32> = world
+        .engine
+        .log
+        .iter()
+        .filter_map(|line| {
+            line.strip_prefix("runlist-group ")
+                .and_then(|rest| rest.split_whitespace().nth(2))
+                .and_then(|hex| u32::from_str_radix(hex, 16).ok())
+        })
+        .collect();
+    assert_eq!(weighted_groups, vec![id_high, id_med, id_low, id_high]);
+    assert_eq!(
+        weighted_groups.iter().filter(|&&id| id == id_high).count(),
+        2
+    );
+    assert_eq!(
+        weighted_groups.iter().filter(|&&id| id == id_med).count(),
+        1
+    );
+    assert_eq!(
+        weighted_groups.iter().filter(|&&id| id == id_low).count(),
+        1
+    );
+
+    // 3. Capacity-bounded fallback -> falls back cleanly to 1x ascending group.id order
+    world.engine.take();
+    assert_eq!(
+        world
+            .node
+            .classes
+            .channels
+            .submit_runlist_with_capacity(&mut world.engine, gpu, rl, 6),
+        status::OK
+    );
+    let capped_groups: Vec<u32> = world
+        .engine
+        .log
+        .iter()
+        .filter_map(|line| {
+            line.strip_prefix("runlist-group ")
+                .and_then(|rest| rest.split_whitespace().nth(2))
+                .and_then(|hex| u32::from_str_radix(hex, 16).ok())
+        })
+        .collect();
+    assert_eq!(capped_groups, vec![id_low, id_med, id_high]);
+
+    // 4. `runlist_begin` prefix entries count toward mixed-weight and uniform capacity checks
+    world.engine.runlist_prefix = 2;
+    world.engine.take();
+    // Weighted table (1 LOW, 1 MED, 1 HIGH) = 8 entries; +2 prefix = 10 > 9 -> falls back to uniform (2 + 6 = 8 <= 9)
+    assert_eq!(
+        world
+            .node
+            .classes
+            .channels
+            .submit_runlist_with_capacity(&mut world.engine, gpu, rl, 9),
+        status::OK
+    );
+    let prefix_fallback: Vec<u32> = world
+        .engine
+        .log
+        .iter()
+        .filter_map(|line| {
+            line.strip_prefix("runlist-group ")
+                .and_then(|rest| rest.split_whitespace().nth(2))
+                .and_then(|hex| u32::from_str_radix(hex, 16).ok())
+        })
+        .collect();
+    assert_eq!(prefix_fallback, vec![id_low, id_med, id_high]);
+
+    // When prefix + uniform (2 + 6 = 8) exceeds capacity (7), reject before emitting any groups
+    world.engine.take();
+    assert_eq!(
+        world
+            .node
+            .classes
+            .channels
+            .submit_runlist_with_capacity(&mut world.engine, gpu, rl, 7),
+        status::INSUFFICIENT_RESOURCES
+    );
+    assert!(!world
+        .engine
+        .log
+        .iter()
+        .any(|line| line.starts_with("runlist-group ") || line.starts_with("runlist-submit")));
+    world.engine.runlist_prefix = 0;
+
+    // 5. Failed `set_scheduling` on an in-use group rolls back staged timeslice/interleave,
+    // while an idle group keeps its staged policy for its first submit.
+    let before_low = world.node.classes.channels.group(client, TSG_LOW).unwrap();
+    world.engine.fail = Some(("runlist-submit", NvStatus(0x65)));
+    assert_eq!(
+        world
+            .node
+            .classes
+            .channels
+            .set_scheduling(&mut world.engine, client, TSG_LOW, 4000, 2),
+        NvStatus(0x65)
+    );
+    let after_fail = world.node.classes.channels.group(client, TSG_LOW).unwrap();
+    assert_eq!(after_fail.timeslice_us, before_low.timeslice_us);
+    assert_eq!(after_fail.interleave_level, before_low.interleave_level);
+    // Failed `set_timeslice` on an in-use group also rolls back staged `timeslice_us`.
+    assert_eq!(
+        world.node.classes.channels.set_timeslice(
+            &mut world.engine,
+            client,
+            TSG_LOW,
+            &4000u64.to_le_bytes()
+        ),
+        NvStatus(0x65)
+    );
+    let after_ts_fail = world.node.classes.channels.group(client, TSG_LOW).unwrap();
+    assert_eq!(after_ts_fail.timeslice_us, before_low.timeslice_us);
+    world.engine.fail = None;
+
+    const TSG_IDLE: u32 = 0x5c00_0024;
+    world.compute_group(TSG_IDLE, SHARE + 10);
+    assert_eq!(
+        world
+            .node
+            .classes
+            .channels
+            .set_scheduling(&mut world.engine, client, TSG_IDLE, 256, 0),
+        status::OK
+    );
+    let idle_grp = world.node.classes.channels.group(client, TSG_IDLE).unwrap();
+    assert_eq!(idle_grp.timeslice_us, 256);
+    assert_eq!(idle_grp.interleave_level, 0);
+    assert_eq!(
+        world.node.classes.channels.set_timeslice(
+            &mut world.engine,
+            client,
+            TSG_IDLE,
+            &512u64.to_le_bytes()
+        ),
+        status::OK
+    );
+    assert_eq!(
+        world
+            .node
+            .classes
+            .channels
+            .group(client, TSG_IDLE)
+            .unwrap()
+            .timeslice_us,
+        512
+    );
+
+    // 6. Capacity rejection during `schedule` rolls back bound/enabled/on_runlist/in_use so a
+    //    retry resubmits instead of falsely reporting OK.
+    assert_eq!(
+        world
+            .channel(
+                TSG_IDLE,
+                0x5c00_0034,
+                &ChannelParams::workload(3, 0, SHARE + 10)
+            )
+            .0,
+        0
+    );
+    assert_eq!(
+        world
+            .alloc(0x5c00_0034, 0x5c00_0054, channel::CLASS_COMPUTE, &[0; 16])
+            .0,
+        0
+    );
+    world
+        .node
+        .classes
+        .channels
+        .set_context_bound(client, 0x5c00_0034, true);
+    world.engine.runlist_prefix = channel::Table::<super::slab::DefaultAlloc>::MAX_RUNLIST_ENTRIES;
+    assert_eq!(
+        world.control(TSG_IDLE, channel::CMD_SCHEDULE, &[1, 0, 0]).0,
+        status::INSUFFICIENT_RESOURCES.0
+    );
+    let failed_grp = world.node.classes.channels.group(client, TSG_IDLE).unwrap();
+    assert!(!failed_grp.in_use);
+    let failed_ch = world
+        .node
+        .classes
+        .channels
+        .channel(client, 0x5c00_0034)
+        .unwrap();
+    assert!(!failed_ch.bound);
+    assert!(!failed_ch.enabled);
+    assert!(!failed_ch.on_runlist);
+
+    // Retry while prefix still overflows must return INSUFFICIENT_RESOURCES again (not OK).
+    assert_eq!(
+        world.control(TSG_IDLE, channel::CMD_SCHEDULE, &[1, 0, 0]).0,
+        status::INSUFFICIENT_RESOURCES.0
+    );
+    // Clearing prefix overflow allows the retry to submit and succeed.
+    world.engine.runlist_prefix = 0;
+    assert_eq!(
+        world.control(TSG_IDLE, channel::CMD_SCHEDULE, &[1, 0, 0]).0,
+        0
+    );
+    assert!(
+        world
+            .node
+            .classes
+            .channels
+            .group(client, TSG_IDLE)
+            .unwrap()
+            .in_use
+    );
+
+    // 7. Capacity-forced uniform fallback is reported separately and cleared once weighted fits.
+    world.engine.take();
+    let (st_fb, mode_fb) = world
+        .node
+        .classes
+        .channels
+        .submit_runlist_with_capacity_report(&mut world.engine, gpu, rl, 8);
+    assert_eq!(st_fb, status::OK);
+    assert_eq!(mode_fb, channel::RunlistInterleaveMode::UniformFallback);
+    assert!(world
+        .node
+        .classes
+        .channels
+        .runlist_interleave_fallback(gpu, rl));
+
+    let (st_ok, mode_ok) = world
+        .node
+        .classes
+        .channels
+        .submit_runlist_with_capacity_report(&mut world.engine, gpu, rl, 64);
+    assert_eq!(st_ok, status::OK);
+    assert_eq!(mode_ok, channel::RunlistInterleaveMode::Weighted);
+    assert!(!world
+        .node
+        .classes
+        .channels
+        .runlist_interleave_fallback(gpu, rl));
+
+    // 8. Mixed LOW + MED with 0 HIGH skips empty slots while preserving emission order/counts.
+    assert_eq!(
+        world
+            .node
+            .classes
+            .channels
+            .set_scheduling(&mut world.engine, client, TSG_HIGH, 1024, 1),
+        status::OK
+    );
+    assert_eq!(
+        world
+            .node
+            .classes
+            .channels
+            .set_scheduling(&mut world.engine, client, TSG_IDLE, 256, 0),
+        status::OK
+    );
+    world.engine.take();
+    let (st_no_high, mode_no_high) = world
+        .node
+        .classes
+        .channels
+        .submit_runlist_with_capacity_report(&mut world.engine, gpu, rl, 64);
+    assert_eq!(st_no_high, status::OK);
+    assert_eq!(mode_no_high, channel::RunlistInterleaveMode::Weighted);
+    let no_high_groups: Vec<u32> = world
+        .engine
+        .log
+        .iter()
+        .filter_map(|line| {
+            line.strip_prefix("runlist-group ")
+                .and_then(|rest| rest.split_whitespace().nth(2))
+                .and_then(|hex| u32::from_str_radix(hex, 16).ok())
+        })
+        .collect();
+    let id_idle = world
+        .node
+        .classes
+        .channels
+        .group(client, TSG_IDLE)
+        .unwrap()
+        .id;
+    // L=2 (TSG_LOW, TSG_IDLE), M=2 (TSG_MED, TSG_HIGH) -> MED=2x, LOW=1x in slot order
+    assert_eq!(
+        no_high_groups,
+        vec![id_med, id_high, id_low, id_idle, id_med, id_high]
+    );
+}
+
+#[test]
+fn rc_retry_delivers_the_latest_recovery_record() {
+    let mut world = World::new();
+    world.compute_group(TSG, SHARE);
+    assert_eq!(
+        world
+            .channel(TSG, CH0, &ChannelParams::workload(0, NOTIFIER, SHARE))
+            .0,
+        0
+    );
+    let channel = world
+        .node
+        .classes
+        .channels
+        .channel(world.client, CH0)
+        .unwrap();
+    let pages = channel.notifier.unwrap().pages;
+    let group = world
+        .node
+        .classes
+        .channels
+        .group(world.client, TSG)
+        .unwrap();
+    let channels = &mut world.node.classes.channels;
+
+    world.os.busy_write = true;
+    let time = 0x8877_6655_4433_2211_u64;
+    for (code, engine_type, timestamp) in [(31, 1, 1), (43, 2, time)] {
+        world.engine.time = timestamp;
+        assert_eq!(
+            channels.rc_recover_by_instance(
+                &mut world.engine,
+                &mut world.os,
+                channel.gpu,
+                channel.instance.address,
+                code,
+                engine_type,
+            ),
+            Some((channel.id, group.id, channel.runlist, 0))
+        );
+    }
+    assert!(!world.os.stored.contains_key(&(pages, 8)));
+
+    world.os.busy_write = false;
+    world.engine.time = 3;
+    channels.retry_xid_notifications(&mut world.os);
+    assert_eq!(
+        world.os.stored[&(pages, 0)],
+        ((time >> 32) as u32).to_le_bytes()
+    );
+    assert_eq!(world.os.stored[&(pages, 4)], (time as u32).to_le_bytes());
+    assert_eq!(world.os.stored[&(pages, 8)], 43u32.to_le_bytes());
+    assert_eq!(world.os.stored[&(pages, 12)], 2u16.to_le_bytes());
+    assert_eq!(world.os.stored[&(pages, 14)], 0xffffu16.to_le_bytes());
+}
+
+/// A channel whose disable failed can be loaded again after the preempt. The recovery does not
+/// confirm the stop of its group: nothing is unbound, and a later recovery completes it.
+#[test]
+fn rc_recovery_keeps_a_channel_whose_disable_failed() {
+    let mut world = f17_world();
+    let channel = world.id(CH0);
+    let unbind = format!("unbind ch={channel:x}");
+    let recover = |world: &mut World| {
+        let channels = &mut world.node.classes.channels;
+        let faulted = channels.channel(world.client, CH0).unwrap();
+        world.engine.take();
+        let recovered = channels.rc_recover_by_instance(
+            &mut world.engine,
+            &mut world.os,
+            faulted.gpu,
+            faulted.instance.address,
+            31,
+            1,
+        );
+        assert!(recovered.is_some());
+        let in_use = channels.group(world.client, TSG).unwrap().in_use;
+        (world.engine.take().contains(&unbind), in_use)
+    };
+    world.engine.fail = Some(("disable", NvStatus(0x65)));
+    assert_eq!(recover(&mut world), (false, true));
+    // The recovery stops the group with the preempt for a faulted one.
+    world.engine.fail = Some(("preempt-faulted", NvStatus(0x65)));
+    assert_eq!(recover(&mut world), (false, true));
+    world.engine.fail = None;
+    assert_eq!(recover(&mut world), (true, false));
+}
+
+#[test]
+fn schedule_pending_submission_timeout_keeps_bindings_until_recovery() {
+    let mut world = World::new();
+    world.compute_group(TSG, SHARE);
+    assert_eq!(
+        world
+            .channel(TSG, CH0, &ChannelParams::workload(0, 0, SHARE))
+            .0,
+        0
+    );
+    assert_eq!(
+        world
+            .alloc(CH0, 0x5c00_0050, channel::CLASS_COMPUTE, &[0; 16])
+            .0,
+        0
+    );
+    let client = world.client;
+    world
+        .node
+        .classes
+        .channels
+        .set_context_bound(client, CH0, true);
+
+    // Timeout during runlist_submit (hardware command already written): must NOT unbind!
+    world.engine.take();
+    world.engine.fail = Some(("runlist-submit", NvStatus(0x65)));
+    assert_eq!(
+        world.control(TSG, channel::CMD_SCHEDULE, &[1, 0, 0]).0,
+        0x65
+    );
+    let log_fail = world.engine.take();
+    assert!(
+        !log_fail.iter().any(|l| l.starts_with("unbind")),
+        "must not unbind on pending runlist_submit timeout: {log_fail:?}"
+    );
+    let ch = world.node.classes.channels.channel(client, CH0).unwrap();
+    assert!(ch.bound);
+    assert!(ch.enabled);
+    assert!(ch.on_runlist);
+    let grp = world.node.classes.channels.group(client, TSG).unwrap();
+    assert!(grp.in_use);
+    assert_eq!(grp.schedule_pending, SchedulePending::Stage);
+
+    // Retry while hardware is still pending (runlist-begin returns 0x65) must NOT return OK or unbind.
+    world.engine.fail = Some(("runlist-begin", NvStatus(0x65)));
+    assert_eq!(
+        world.control(TSG, channel::CMD_SCHEDULE, &[1, 0, 0]).0,
+        0x65
+    );
+    let log_pending = world.engine.take();
+    assert!(!log_pending.iter().any(|l| l.starts_with("unbind")));
+    assert!(
+        world
+            .node
+            .classes
+            .channels
+            .channel(client, CH0)
+            .unwrap()
+            .bound
+    );
+    let grp = world.node.classes.channels.group(client, TSG).unwrap();
+    assert_eq!(grp.schedule_pending, SchedulePending::Stage);
+
+    // Once hardware retires/replaces the image, retry succeeds and clears schedule_pending.
+    world.engine.fail = None;
+    assert_eq!(world.control(TSG, channel::CMD_SCHEDULE, &[1, 0, 0]).0, 0);
+    let grp = world.node.classes.channels.group(client, TSG).unwrap();
+    assert_eq!(grp.schedule_pending, SchedulePending::None);
+    let log_recover = world.engine.take();
+    assert!(log_recover.iter().any(|l| l.starts_with("runlist-submit")));
+    // Retry did not re-bind or re-enable already bound channel.
+    assert!(!log_recover.iter().any(|l| l.starts_with("bind")));
+}
+
+/// The fence of a GR reset is for the runlist that the group gets. An emptied group still has its
+/// old copy runlist in the record, and the schedule of its next channel moves it to runlist 0.
+#[test]
+fn an_emptied_copy_group_waits_for_the_gr_reset_before_runlist_0() {
+    let mut world = World::new();
+    let params = group_params(0, SPACE, 0xb);
+    assert_eq!(
+        world
+            .alloc(DEVICE, COPY_TSG, channel::CLASS_GROUP, &params)
+            .0,
+        0
+    );
+    let first = ChannelParams::workload(0, 0, 0);
+    assert_eq!(world.channel(COPY_TSG, CH0, &first).0, 0);
+    let copy = 0xbu32.to_le_bytes();
+    let bound = world.control(CH0, channel::CMD_CHANNEL_BIND, &copy);
+    assert_eq!(bound.0, 0);
+    assert_eq!(world.free(CH0), 0);
+    let next = ChannelParams::workload(1, 0, 0);
+    assert_eq!(world.channel(COPY_TSG, CH1, &next).0, 0);
+    let client = world.client;
+    let channels = &mut world.node.classes.channels;
+    assert!(channels.set_context_bound(client, CH1, true));
+
+    world.engine.take();
+    world.engine.gr_reset = true;
+    let schedule = |world: &mut World| world.control(COPY_TSG, channel::CMD_SCHEDULE, &[1, 0, 0]).0;
+    let result = schedule(&mut world);
+    let log = world.engine.take();
+    assert_eq!(result, status::BUSY_RETRY.0, "{log:?}");
+    assert!(log.is_empty(), "{log:?}");
+    world.engine.gr_reset = false;
+    assert_eq!(schedule(&mut world), 0);
+    assert_eq!(world.engine.take().last().unwrap(), "runlist-submit rl=0");
+}
+
+#[test]
+fn teardown_follows_the_original_order() {
+    let mut world = World::new();
+    world.compute_group(TSG, SHARE);
+    for n in 0..2 {
+        assert_eq!(
+            world
+                .channel(
+                    TSG,
+                    CH0 + n,
+                    &ChannelParams::workload(u64::from(n), 0, SHARE)
+                )
+                .0,
+            0
+        );
+        assert_eq!(
+            world
+                .alloc(CH0 + n, 0x5c00_0050 + n, channel::CLASS_COMPUTE, &[0; 16])
+                .0,
+            0
+        );
+        let client = world.client;
+        world
+            .node
+            .classes
+            .channels
+            .set_context_bound(client, CH0 + n, true);
+    }
+    assert_eq!(world.control(TSG, channel::CMD_SCHEDULE, &[1, 0, 0]).0, 0);
+    world.engine.take();
+    world.node.classes.destroyed.clear();
+    let ch0_phys = world
+        .node
+        .classes
+        .channels
+        .channel(world.client, CH0)
+        .unwrap()
+        .physical;
+    let other = world
+        .node
+        .classes
+        .channels
+        .channel(world.client, CH1)
+        .unwrap();
+    let ch1_phys = other.physical;
+    let group = world
+        .node
+        .classes
+        .channels
+        .group(world.client, TSG)
+        .unwrap();
+    let (ctx_93, gr_90) = (group.context, group.graphics_context);
+    let entry = image::runlist_entry(other.userd, other.instance, other.id, 0).unwrap();
+    // A channel free: its engine objects first, then its physical channel (0xc572), then the channel.
+    assert_eq!(world.free(CH0), 0);
+    assert_eq!(world.node.classes.destroyed, [0x5c00_0050, ch0_phys, CH0]);
+    let log = world.engine.take();
+    assert_eq!(log[0], "gr-free group=0 ch=0 last=0");
+    let expected_entry = format!(
+        "runlist-channel {:x} {:x} {:x} {:x}",
+        entry[0], entry[1], entry[2], entry[3]
+    );
+    for step in [
+        "disable ch=0",
+        "preempt group=0 wait=1 timeout=None",
+        "runlist-begin rl=0",
+        "runlist-group 80030001 1 0 0",
+        expected_entry.as_str(),
+        "runlist-submit rl=0",
+        "unbind ch=0",
+        "instance-free ch=0 7fdb96000",
+    ] {
+        assert!(log.iter().any(|l| l == step), "missing {step} in {log:?}");
+    }
+    // The channel took its physical channel along: the handle is gone with it.
+    assert!(world.node.server.object(world.client, ch0_phys).is_none());
+    // A group free takes its remaining channel (and objects + physical), context share,
+    // internal context objects, then the group.
+    world.node.classes.destroyed.clear();
+    assert_eq!(world.free(TSG), 0);
+    assert_eq!(
+        world.node.classes.destroyed,
+        [0x5c00_0051, ch1_phys, CH1, SHARE, ctx_93, gr_90, TSG]
+    );
+    let log = world.engine.take();
+    assert_eq!(log[0], "gr-free group=0 ch=1 last=1");
+    // The last member leaves an empty runlist, which is still submitted.
+    let rl = log.iter().position(|l| l == "runlist-begin rl=0").unwrap();
+    assert_eq!(log[rl + 1], "runlist-submit rl=0");
+    assert_eq!(log.last().unwrap(), "method-buffers-free group=0");
+    assert_eq!(world.node.classes.len(), 5);
+}
+
+#[test]
+fn client_free_destroys_channels_and_groups_first() {
+    let mut world = World::new();
+    world.compute_group(TSG, SHARE);
+    assert_eq!(
+        world
+            .channel(TSG, CH0, &ChannelParams::workload(0, NOTIFIER, SHARE))
+            .0,
+        0
+    );
+    assert_eq!(
+        world
+            .alloc(CH0, 0x5c00_0050, channel::CLASS_COMPUTE, &[0; 16])
+            .0,
+        0
+    );
+    let ch0_phys = world
+        .node
+        .classes
+        .channels
+        .channel(world.client, CH0)
+        .unwrap()
+        .physical;
+    let group = world
+        .node
+        .classes
+        .channels
+        .group(world.client, TSG)
+        .unwrap();
+    let (ctx_93, gr_90) = (group.context, group.graphics_context);
+    world.node.classes.destroyed.clear();
+    let client = world.client;
+    assert_eq!(world.free(client), 0);
+    let order = world.node.classes.destroyed.clone();
+    let position = |handle: u32| order.iter().position(|entry| *entry == handle).unwrap();
+    // freePriority 1 (0xa06c, 0xc36f, 0xc572): the channel with its object and physical
+    // channel, then the group with its context share and internal contexts, before priority-0 objects.
+    assert_eq!(
+        order[..7],
+        [0x5c00_0050, ch0_phys, CH0, SHARE, ctx_93, gr_90, TSG]
+    );
+    for other in [NOTIFIER, USERD, SPACE, SUBDEVICE, DEVICE] {
+        assert!(position(other) > position(TSG));
+    }
+    assert_eq!(*order.last().unwrap(), client);
+    assert_eq!(world.node.classes.len(), 0);
+    assert!(world.node.classes.channels.channel(client, CH0).is_none());
+}
+
+#[test]
+fn dependants_are_invalidated_with_their_subtrees() {
+    let mut world = World::new();
+    world.compute_group(TSG, SHARE);
+    for n in 0..2 {
+        assert_eq!(
+            world
+                .channel(
+                    TSG,
+                    CH0 + n,
+                    &ChannelParams::workload(
+                        u64::from(n),
+                        if n == 0 { NOTIFIER } else { 0 },
+                        SHARE
+                    )
+                )
+                .0,
+            0
+        );
+        assert_eq!(
+            world
+                .alloc(CH0 + n, 0x5c00_0050 + n, channel::CLASS_COMPUTE, &[0; 16])
+                .0,
+            0
+        );
+    }
+    let ch0_phys = world
+        .node
+        .classes
+        .channels
+        .channel(world.client, CH0)
+        .unwrap()
+        .physical;
+    let ch1_phys = world
+        .node
+        .classes
+        .channels
+        .channel(world.client, CH1)
+        .unwrap()
+        .physical;
+    world.engine.take();
+    world.node.classes.destroyed.clear();
+    // The notifier goes first: its channel is torn down, object and physical first, and keeps its handle.
+    assert_eq!(world.free(NOTIFIER), 0);
+    assert_eq!(
+        world.node.classes.destroyed,
+        [0x5c00_0050, ch0_phys, CH0, NOTIFIER]
+    );
+    assert_eq!(world.engine.log[0], "gr-free group=0 ch=0 last=0");
+    assert!(world.engine.log.contains(&String::from("unbind ch=0")));
+    assert_eq!(
+        world
+            .control(CH0, channel::CMD_WORK_SUBMIT_TOKEN, &[0; 4])
+            .0,
+        status::RESOURCE_LOST.0
+    );
+    // The handle is still assigned, and the channel list no longer knows it.
+    assert_eq!(
+        world
+            .channel(TSG, CH0, &ChannelParams::workload(5, 0, SHARE))
+            .0,
+        status::INSERT_DUPLICATE_NAME.0
+    );
+    let mut nested = CH0.to_le_bytes().to_vec();
+    let mut request = vec![0u8; 24];
+    put(&mut request, 0, 1);
+    world.control_nested(DEVICE, channel::CMD_CHANNEL_LIST, &request, &mut nested);
+    assert_eq!(word(&nested, 0), channel::INVALID_CHANNEL);
+    // Freeing the invalidated channel takes the handles of its whole subtree, the physical channel's too.
+    world.node.classes.destroyed.clear();
+    assert_eq!(world.free(CH0), 0);
+    assert_eq!(world.node.classes.destroyed, [ch0_phys, 0x5c00_0050, CH0]);
+    assert!(world.node.server.object(world.client, ch0_phys).is_none());
+    // The context share goes: the channel that uses it is invalidated.
+    world.node.classes.destroyed.clear();
+    assert_eq!(world.free(SHARE), 0);
+    assert_eq!(
+        world.node.classes.destroyed,
+        [0x5c00_0051, ch1_phys, CH1, SHARE]
+    );
+    // The address space goes: a context share and a group bound to it are invalidated.
+    assert_eq!(
+        world
+            .alloc(TSG, SHARE, channel::CLASS_SHARE, &share_params(SPACE, 0, 0))
+            .0,
+        0
+    );
+    assert_eq!(
+        world
+            .alloc(
+                DEVICE,
+                COPY_TSG,
+                channel::CLASS_GROUP,
+                &group_params(0, SPACE, 0xb)
+            )
+            .0,
+        0
+    );
+    let copy_group = world
+        .node
+        .classes
+        .channels
+        .group(world.client, COPY_TSG)
+        .unwrap();
+    let (copy_ctx, copy_gr) = (copy_group.context, copy_group.graphics_context);
+    world.node.classes.destroyed.clear();
+    assert_eq!(world.free(SPACE), 0);
+    assert_eq!(
+        world.node.classes.destroyed,
+        [copy_ctx, copy_gr, COPY_TSG, SHARE, SPACE]
+    );
+    assert_eq!(
+        world.control(COPY_TSG, channel::CMD_PREEMPT, &[0; 8]).0,
+        status::RESOURCE_LOST.0
+    );
+    assert!(world
+        .node
+        .classes
+        .channels
+        .group(world.client, TSG)
+        .is_some());
+}
+
+/// A channel allocated straight under the device leaves nothing behind when it is freed: its physical channel is its
+/// child, and the group that the RM allocated for it goes with it. The device lives on, so whatever stayed under it
+/// would pile up, one object per channel, until the client goes.
+#[test]
+fn a_freed_device_parented_channel_leaves_no_object_behind() {
+    let mut world = World::new();
+    let client = world.client;
+    let before = world.node.server.resource_count();
+    for round in 0..3 {
+        let params = ChannelParams {
+            space: SPACE,
+            ..ChannelParams::workload(round, NOTIFIER, 0)
+        };
+        assert_eq!(world.channel(DEVICE, CH0, &params).0, 0);
+        assert_eq!(
+            world
+                .alloc(CH0, 0x5c00_0050, channel::CLASS_COMPUTE, &[0; 16])
+                .0,
+            0
+        );
+        let channel = world.node.classes.channels.channel(client, CH0).unwrap();
+        let (physical, group) = (channel.physical, channel.rm_group);
+        assert_ne!(group, 0);
+        world.node.classes.destroyed.clear();
+        assert_eq!(world.free(CH0), 0);
+        for handle in [physical, group] {
+            assert!(
+                world.node.server.object(client, handle).is_none(),
+                "round {round}: {handle:#x} left"
+            );
+        }
+        assert_eq!(world.node.server.resource_count(), before, "round {round}");
+        // the engine object, the physical channel it depends on, then the channel
+        assert_eq!(
+            world.node.classes.destroyed[..3],
+            [0x5c00_0050, physical, CH0]
+        );
+    }
+}
+
+#[test]
+fn userd_frames_outlive_their_memory_object() {
+    let mut world = World::new();
+    world.compute_group(TSG, SHARE);
+    assert_eq!(
+        world
+            .channel(TSG, CH0, &ChannelParams::workload(0, 0, SHARE))
+            .0,
+        0
+    );
+    let extents = |world: &World| {
+        (0..8)
+            .filter_map(|index| world.node.classes.memory.video_extent(GPU, index))
+            .count()
+    };
+    assert_eq!(extents(&world), 1);
+    // Freeing the USERD memory object immediately returns its frames (chan-channel-free line 38818).
+    assert_eq!(world.free(USERD), 0);
+    assert!(world.node.classes.find(world.client, USERD).is_none());
+    assert_eq!(extents(&world), 0);
+    assert_eq!(
+        world
+            .node
+            .classes
+            .channels
+            .channel(world.client, CH0)
+            .unwrap()
+            .userd_memory,
+        0
+    );
+    assert_eq!(world.free(CH0), 0);
+    assert_eq!(extents(&world), 0);
+}
+
+/// Stock `os_desc_mem.c:75-86`: NVOS02 USER_READ_ONLY makes the surface DEVICE_READ_ONLY;
+/// `mapping.c:177` refuses any NVOS46 ACCESS other than READ_ONLY on it. A read-only pin of a
+/// page-cache page must never get a writable GPU PTE.
+#[test]
+fn read_only_user_pages_never_get_a_writable_dma_map() {
+    const RO_PAGES: u32 = 0x5c00_0071;
+    const RW_PAGES: u32 = 0x5c00_0072;
+    let mut world = World::new();
+    world.os.user_pages = true;
+    let os_desc = |world: &mut World, handle: u32, flags: u32| {
+        let mut top = [0u8; 0x38];
+        put(&mut top, 0, world.client);
+        put(&mut top, 4, DEVICE);
+        put(&mut top, 8, handle);
+        put(&mut top, 12, memory::CLASS_OS_DESCRIPTOR);
+        // NVOS02: SYSMEM, NONCONTIGUOUS, CACHED, MAPPING_NO_MAP (30 = 1).
+        put(&mut top, 16, 0x4000_1010 | flags);
+        top[0x18..0x20].copy_from_slice(&0x7f00_0000u64.to_le_bytes());
+        top[0x20..0x28].copy_from_slice(&0x1fffu64.to_le_bytes());
+        let who = world.who;
+        let (result, top, _) = world.call(&who, escape::RM_ALLOC_MEMORY, false, &top, &[], &mut []);
+        assert_eq!(result, 0);
+        word(&top, 0x28)
+    };
+    assert_eq!(os_desc(&mut world, RO_PAGES, 0x20_0000), 0); // USER_READ_ONLY
+    assert_eq!(os_desc(&mut world, RW_PAGES, 0), 0);
+    assert!(matches!(
+        world
+            .node
+            .classes
+            .memory
+            .find(world.client, RO_PAGES)
+            .map(|m| m.backing),
+        Some(Backing::UserPages {
+            writable: false,
+            ..
+        })
+    ));
+    let map = |world: &mut World, handle: u32, flags: u32| {
+        let mut top = [0u8; 0x40];
+        put(&mut top, 0, world.client);
+        put(&mut top, 4, DEVICE);
+        put(&mut top, 8, SPACE);
+        put(&mut top, 12, handle);
+        top[0x18..0x20].copy_from_slice(&0x1000u64.to_le_bytes());
+        put(&mut top, 0x20, flags);
+        let who = world.who;
+        let (result, top, _) = world.call(&who, 0x57, true, &top, &[], &mut []);
+        assert_eq!(result, 0);
+        word(&top, 0x38)
+    };
+    world.engine.take();
+    // NVOS46_FLAGS_ACCESS (1:0): 0 READ_WRITE, 2 WRITE_ONLY are refused, nothing is mapped.
+    assert_eq!(map(&mut world, RO_PAGES, 0), status::INVALID_ARGUMENT.0);
+    assert_eq!(map(&mut world, RO_PAGES, 2), status::INVALID_ARGUMENT.0);
+    assert!(world.engine.take().is_empty());
+    // READ_ONLY is accepted, and the PTEs are read-only.
+    assert_eq!(map(&mut world, RO_PAGES, 1), 0);
+    let log = world.engine.take();
+    assert_eq!(log.len(), 1);
+    assert!(log[0].starts_with("map-default-sysmem ") && log[0].ends_with(" ro=1"));
+    // A writable descriptor still maps read-write.
+    assert_eq!(map(&mut world, RW_PAGES, 0), 0);
+    let log = world.engine.take();
+    assert_eq!(log.len(), 1);
+    assert!(log[0].ends_with(" ro=0"));
+}
+
+/// The shared decision: only DEVICE_READ_ONLY backing refuses; ACCESS READ_ONLY gives
+/// read-only PTEs on any backing.
+#[test]
+fn dma_map_read_only_decision() {
+    let ro = Backing::UserPages {
+        lock: 1,
+        pages: 1,
+        writable: false,
+        gpu_cacheable: false,
+    };
+    let rw = Backing::UserPages {
+        lock: 1,
+        pages: 1,
+        writable: true,
+        gpu_cacheable: false,
+    };
+    for flags in [0u32, 2, 3, 0x8_0000] {
+        assert_eq!(
+            memory::dma_map_read_only(&ro, flags),
+            Err(status::INVALID_ARGUMENT)
+        );
+        assert_eq!(memory::dma_map_read_only(&rw, flags), Ok(false));
+    }
+    assert_eq!(memory::dma_map_read_only(&ro, 0x8_0001), Ok(true));
+    assert_eq!(memory::dma_map_read_only(&rw, 1), Ok(true));
+}
+
+/// NVOS32 FREE (3, FREE_HANDLE_PROVIDED) and HW_FREE (20) name the handle to free; stock
+/// `_nvos32FunctionFree` / `_nvos32FunctionHwFree` free any handle with RmFree.
+#[test]
+fn vid_heap_free_handle_decode() {
+    let mut top = [0u8; 0xb8];
+    put(&mut top, 8, 3);
+    put(&mut top, 0x2c, 0x1234);
+    assert_eq!(super::node::vid_heap_free_handle(&top), None); // no FREE_HANDLE_PROVIDED
+    put(&mut top, 0x30, 1);
+    assert_eq!(super::node::vid_heap_free_handle(&top), Some(0x1234));
+    put(&mut top, 8, 20);
+    put(&mut top, 0x28, 0x5678);
+    assert_eq!(super::node::vid_heap_free_handle(&top), Some(0x5678));
+    for func in [0u32, 2, 5, 27] {
+        put(&mut top, 8, func);
+        assert_eq!(super::node::vid_heap_free_handle(&top), None);
+    }
+    assert_eq!(super::node::vid_heap_free_handle(&top[..0x20]), None);
+    // the heap of a guest: the call is refused
+    put(&mut top, 8, 20);
+    put(&mut top, 0x10, 1);
+    assert_eq!(super::node::vid_heap_free_handle(&top), None);
+    put(&mut top, 0x10, 0xffff);
+    assert_eq!(super::node::vid_heap_free_handle(&top), Some(0x5678));
+}
+
+#[test]
+fn vid_heap_free_requires_the_whole_parameter_block() {
+    let mut top = [0u8; 0xb8];
+    put(&mut top, 8, 20);
+    put(&mut top, 0x28, 0x5678);
+    assert_eq!(super::node::vid_heap_free_handle(&top[..0xb7]), None);
+    assert_eq!(super::node::vid_heap_free_handle(&top), Some(0x5678));
+}
+
+fn os_event(client: u32, fd: u32) -> [u8; 16] {
+    let mut top = [0u8; 16];
+    put(&mut top, 0, client);
+    put(&mut top, 4, SUBDEVICE);
+    put(&mut top, 8, fd);
+    top
+}
+fn event_params(client: u32, index: u32, fd: u32) -> Vec<u8> {
+    let mut params = vec![0u8; event::PARAMS];
+    put(&mut params, 0, client);
+    put(&mut params, 8, 0x79);
+    put(&mut params, 12, index);
+    put(&mut params, 16, fd);
+    params
+}
+
+#[test]
+fn os_event_escapes() {
+    let mut world = World::new();
+    let client = world.client;
+    // The record remembers the file of the request (a device file here).
+    let file = Caller {
+        owner: 0x3000,
+        ..world.who
+    };
+    let escape = |world: &mut World, number: u32, top: &[u8]| {
+        let (result, top, _) = world.call(&file, number, false, top, &[], &mut []);
+        (result, top)
+    };
+    let (result, top) = escape(
+        &mut world,
+        event::ESC_ALLOC_OS_EVENT,
+        &os_event(client, 0x24),
+    );
+    assert_eq!((result, word(&top, 12)), (0, 0));
+    // The same (client, descriptor) again.
+    let (result, top) = escape(
+        &mut world,
+        event::ESC_ALLOC_OS_EVENT,
+        &os_event(client, 0x24),
+    );
+    assert_eq!((result, word(&top, 12)), (0, 0x1a));
+    // Another descriptor of the same file; a client handle nobody checks.
+    assert_eq!(
+        word(
+            &escape(
+                &mut world,
+                event::ESC_ALLOC_OS_EVENT,
+                &os_event(client, 0x25)
+            )
+            .1,
+            12
+        ),
+        0
+    );
+    assert_eq!(
+        word(
+            &escape(
+                &mut world,
+                event::ESC_ALLOC_OS_EVENT,
+                &os_event(0x1234, 0x24)
+            )
+            .1,
+            12
+        ),
+        0
+    );
+    assert_eq!(world.node.classes.events.os_event_count(), 3);
+    // A wrong size fails the ioctl and leaves the block alone.
+    assert_eq!(
+        escape(&mut world, event::ESC_ALLOC_OS_EVENT, &[0u8; 12]),
+        (-22, vec![0u8; 12])
+    );
+    assert_eq!(
+        escape(&mut world, event::ESC_FREE_OS_EVENT, &[0u8; 20]).0,
+        -22
+    );
+    // Free: found once, then INVALID_EVENT.
+    let (result, top) = escape(
+        &mut world,
+        event::ESC_FREE_OS_EVENT,
+        &os_event(client, 0x24),
+    );
+    assert_eq!((result, word(&top, 12)), (0, 0));
+    let (result, top) = escape(
+        &mut world,
+        event::ESC_FREE_OS_EVENT,
+        &os_event(client, 0x24),
+    );
+    assert_eq!((result, word(&top, 12)), (0, 0x28));
+    // Closing the file purges its records; freeing a client purges that client's.
+    assert_eq!(world.node.classes.events.os_event_count(), 2);
+    let control = world.who;
+    world.call(
+        &control,
+        event::ESC_ALLOC_OS_EVENT,
+        true,
+        &os_event(client, 0x30),
+        &[],
+        &mut [],
+    );
+    world
+        .node
+        .close_full(&mut world.os, &mut world.engine, 0x3000);
+    assert_eq!(world.node.classes.events.os_event_count(), 1);
+    assert_eq!(world.free(client), 0);
+    assert_eq!(world.node.classes.events.os_event_count(), 0);
+}
+
+#[test]
+fn event_class_rules() {
+    let mut world = World::new();
+    let client = world.client;
+    world.compute_group(TSG, SHARE);
+    assert_eq!(
+        world
+            .channel(TSG, CH0, &ChannelParams::workload(0, 0, SHARE))
+            .0,
+        0
+    );
+    assert_eq!(
+        world
+            .alloc(CH0, 0x5c00_0050, channel::CLASS_COMPUTE, &[0; 16])
+            .0,
+        0
+    );
+    // The request arrives on a device file that registered the control file: the adapter
+    // passes the control file as the owner, so the client check passes.
+    let who = world.who;
+    let event = |world: &mut World, parent: u32, handle: u32, class: u32, params: &[u8]| {
+        let mut top = [0u8; 0x30];
+        put(&mut top, 0, client);
+        put(&mut top, 4, parent);
+        put(&mut top, 8, handle);
+        put(&mut top, 12, class);
+        top[16..24].copy_from_slice(&0x1000u64.to_le_bytes());
+        let (result, top, params) =
+            world.call(&who, escape::RM_ALLOC, false, &top, params, &mut []);
+        assert_eq!(result, 0);
+        (word(&top, 40), word(&top, 12), params)
+    };
+    let graphics = 0x3800_000c;
+    // No OS event record for the descriptor: hSrcResource is still written back.
+    let (result, _, reply) = event(
+        &mut world,
+        SUBDEVICE,
+        0x5c00_0070,
+        0x79,
+        &event_params(client, graphics, 0x24),
+    );
+    assert_eq!(
+        (result, word(&reply, 4)),
+        (status::OBJECT_NOT_FOUND.0, SUBDEVICE)
+    );
+    world.call(
+        &who,
+        event::ESC_ALLOC_OS_EVENT,
+        false,
+        &os_event(client, 0x24),
+        &[],
+        &mut [],
+    );
+    // The workload's subdevice event: NONSTALL, index 12 (graphics).
+    let (result, class, reply) = event(
+        &mut world,
+        SUBDEVICE,
+        0x5c00_0070,
+        0x79,
+        &event_params(client, graphics, 0x24),
+    );
+    assert_eq!((result, class, word(&reply, 4)), (0, 0x79, SUBDEVICE));
+    // `data` comes back as an opaque non-zero cookie, not the descriptor.
+    let cookie = u64::from_le_bytes(reply[16..24].try_into().unwrap());
+    assert!(cookie != 0 && cookie != 0x24);
+    assert_eq!(&reply[..4], &client.to_le_bytes());
+    assert_eq!((word(&reply, 8), word(&reply, 12)), (0x79, graphics));
+    let registered = world
+        .node
+        .classes
+        .events
+        .event(client, 0x5c00_0070)
+        .unwrap();
+    assert!(registered.nonstall && registered.source == SUBDEVICE);
+    // The copy-engine indexes of the workload (25..30) and class 0x05 naming 0x79.
+    for (n, index) in (25..=30).enumerate() {
+        let (result, class, _) = event(
+            &mut world,
+            SUBDEVICE,
+            0x5c00_0071 + n as u32,
+            if n == 0 { 0x05 } else { 0x79 },
+            &event_params(client, 0x3800_0000 | index, 0x24),
+        );
+        assert_eq!((result, class), (0, if n == 0 { 0x05 } else { 0x79 }));
+    }
+    // An index that names no engine; NONSTALL on something that is no subdevice.
+    assert_eq!(
+        event(
+            &mut world,
+            SUBDEVICE,
+            0x5c00_0080,
+            0x79,
+            &event_params(client, 0x3800_0001, 0x24)
+        )
+        .0,
+        status::NOT_SUPPORTED.0
+    );
+    assert_eq!(
+        event(
+            &mut world,
+            0x5c00_0050,
+            0x5c00_0080,
+            0x79,
+            &event_params(client, graphics, 0x24)
+        )
+        .0,
+        status::INVALID_ARGUMENT.0
+    );
+    // The workload's object events: indexes 1..4 on the compute object, no NONSTALL.
+    for index in 1..=4u32 {
+        let (result, _, reply) = event(
+            &mut world,
+            0x5c00_0050,
+            0x5c00_0080 + index,
+            0x79,
+            &event_params(client, 0x3000_0000 | index, 0x24),
+        );
+        assert_eq!((result, word(&reply, 4)), (0, 0x5c00_0050));
+    }
+    assert_eq!(
+        event(
+            &mut world,
+            CH0,
+            0x5c00_0090,
+            0x79,
+            &event_params(client, 0x3000_0001, 0x24)
+        )
+        .0,
+        0
+    );
+    // A source that implements no notifier interface.
+    for source in [DEVICE, TSG, SHARE, USERD, SPACE] {
+        assert_eq!(
+            event(
+                &mut world,
+                source,
+                0x5c00_0091,
+                0x79,
+                &event_params(client, 0x3000_0001, 0x24)
+            )
+            .0,
+            status::INVALID_OBJECT.0,
+            "source {source:#x}"
+        );
+    }
+    // A parent that does not exist; kernel callbacks; a class 0x05 that names no event
+    // class.
+    assert_eq!(
+        event(
+            &mut world,
+            0x4321,
+            0x5c00_0091,
+            0x79,
+            &event_params(client, graphics, 0x24)
+        )
+        .0,
+        status::OBJECT_NOT_FOUND.0
+    );
+    assert_eq!(
+        event(
+            &mut world,
+            SUBDEVICE,
+            0x5c00_0091,
+            0x78,
+            &event_params(client, graphics, 0x24)
+        )
+        .0,
+        status::ILLEGAL_ACTION.0
+    );
+    let mut wrong = event_params(client, graphics, 0x24);
+    put(&mut wrong, 8, 0x80);
+    assert_eq!(
+        event(&mut world, SUBDEVICE, 0x5c00_0091, 0x05, &wrong).0,
+        status::INVALID_CLASS.0
+    );
+    // hParentClient 0: the object is re-parented under the client itself.
+    let (result, _, reply) = event(
+        &mut world,
+        SUBDEVICE,
+        0x5c00_0092,
+        0x79,
+        &event_params(0, graphics, 0x24),
+    );
+    assert_eq!((result, word(&reply, 4)), (0, SUBDEVICE));
+    assert_eq!(
+        world
+            .node
+            .server
+            .object(client, 0x5c00_0092)
+            .unwrap()
+            .parent,
+        client
+    );
+    let count = world.node.classes.events.event_count();
+    assert_eq!(count, 1 + 6 + 4 + 1 + 1);
+    // Events go with their own free and with the object they hang under.
+    assert_eq!(world.free(0x5c00_0070), 0);
+    assert_eq!(world.node.classes.events.event_count(), count - 1);
+    assert_eq!(world.free(0x5c00_0050), 0);
+    assert_eq!(world.node.classes.events.event_count(), count - 5);
+    // Freeing the OS event record leaves registered events alone.
+    world.call(
+        &who,
+        event::ESC_FREE_OS_EVENT,
+        false,
+        &os_event(client, 0x24),
+        &[],
+        &mut [],
+    );
+    assert_eq!(world.node.classes.events.event_count(), count - 5);
+    assert_eq!(world.free(client), 0);
+    assert_eq!(world.node.classes.events.event_count(), 0);
+}
+
+/// An OS event on an `NV01_CONTEXT_DMA` (0x0002): 580.178.04 `ContextDma` is an `INotifier`, so
+/// the event registers against it and the registration goes with it (`CliDelObjectEvents`).
+#[test]
+fn event_on_a_context_dma_source() {
+    const CTXDMA: u32 = 0x5c00_00c0;
+    const EVENT: u32 = 0x5c00_00c1;
+    let mut world = World::new();
+    let client = world.client;
+    let who = world.who;
+    world.call(
+        &who,
+        event::ESC_ALLOC_OS_EVENT,
+        false,
+        &os_event(client, 0x24),
+        &[],
+        &mut [],
+    );
+    let mut top = [0u8; 0x30];
+    put(&mut top, 0, client);
+    put(&mut top, 4, CTXDMA);
+    put(&mut top, 8, EVENT);
+    put(&mut top, 12, 0x79);
+    top[16..24].copy_from_slice(&0x1000u64.to_le_bytes());
+    // hParentClient 0 puts the event object under the client: it outlives its source.
+    for notifier_client in [client, 0] {
+        assert_eq!(world.alloc(DEVICE, CTXDMA, 0x0002, &[0u8; 0x20]).0, 0);
+        let params = event_params(notifier_client, 0, 0x24);
+        // A failed object insert takes the registration back.
+        world.node.classes.fail_entry_insert = true;
+        let (_, out, _) = world.call(&who, escape::RM_ALLOC, false, &top, &params, &mut []);
+        world.node.classes.fail_entry_insert = false;
+        assert_eq!(word(&out, 40), status::INSUFFICIENT_RESOURCES.0);
+        assert!(world.node.classes.events.event(client, EVENT).is_none());
+        let (result, out, _) = world.call(&who, escape::RM_ALLOC, false, &top, &params, &mut []);
+        assert_eq!((result, word(&out, 40)), (0, 0));
+        let registered = world.node.classes.events.event(client, EVENT).unwrap();
+        assert_eq!((registered.source, registered.notify_index), (CTXDMA, 0));
+        assert_eq!(world.free(CTXDMA), 0);
+        assert!(world.node.classes.events.event(client, EVENT).is_none());
+        assert_eq!(
+            world.node.server.object(client, EVENT).map(|o| o.parent),
+            (notifier_client == 0).then_some(client)
+        );
+    }
+    assert_eq!(world.free(EVENT), 0);
+    assert_eq!(world.free(client), 0);
+}
+
+/// The kernel node has no hardware side: after their parameter checks the channel classes
+/// answer NOT_SUPPORTED and leave nothing behind.
+#[test]
+fn without_an_engine_the_classes_are_unavailable() {
+    let mut world = World::new();
+    world.engine.present = false;
+    let before = world.node.server.resource_count();
+    assert_eq!(
+        world
+            .alloc(DEVICE, TSG, channel::CLASS_GROUP, &group_params(0, 0, 2))
+            .0,
+        status::INVALID_ARGUMENT.0
+    );
+    assert_eq!(
+        world
+            .alloc(DEVICE, TSG, channel::CLASS_GROUP, &group_params(0, 0, 1))
+            .0,
+        status::NOT_SUPPORTED.0
+    );
+    // A channel directly under the device: unique id advances, cid is not written on failure.
+    let (result, reply) = world.channel(DEVICE, CH0, &ChannelParams::workload(0, 0, 0));
+    assert_eq!((result, word(&reply, 0x84)), (status::NOT_SUPPORTED.0, 0));
+    assert_eq!(world.node.classes.channels.unique, 1);
+    // The classes below a group or a channel find no parent.
+    assert_eq!(
+        world
+            .alloc(TSG, SHARE, channel::CLASS_SHARE, &share_params(SPACE, 1, 0))
+            .0,
+        status::OBJECT_NOT_FOUND.0
+    );
+    assert_eq!(
+        world
+            .alloc(
+                DEVICE,
+                SHARE,
+                channel::CLASS_SHARE,
+                &share_params(SPACE, 1, 0)
+            )
+            .0,
+        status::INVALID_OBJECT_PARENT.0
+    );
+    for class in [channel::CLASS_COMPUTE, channel::CLASS_COPY] {
+        assert_eq!(
+            world.alloc(DEVICE, 0x5c00_0050, class, &[0; 8]).0,
+            status::INVALID_OBJECT_PARENT.0
+        );
+    }
+    assert!(world.engine.log.is_empty());
+    assert_eq!(world.node.server.resource_count(), before);
+    assert_eq!(
+        world.node.classes.channels.groups.iter().flatten().count(),
+        0
+    );
+    // The plain entry points of the node use no engine at all.
+    let mut top = [0u8; 0x30];
+    put(&mut top, 0, world.client);
+    put(&mut top, 4, DEVICE);
+    put(&mut top, 8, TSG);
+    put(&mut top, 12, channel::CLASS_GROUP);
+    top[16..24].copy_from_slice(&0x1000u64.to_le_bytes());
+    let call = Call {
+        caller: world.who,
+        escape: escape::RM_ALLOC,
+        control_node: true,
+    };
+    let mut params = group_params(0, 0, 1);
+    let mut writes = UserWrites::default();
+    assert_eq!(
+        world
+            .node
+            .execute_with(&mut world.os, &call, &mut top, &mut params, &mut writes),
+        0
+    );
+    assert_eq!(word(&top, 40), status::NOT_SUPPORTED.0);
+}
+
+#[test]
+fn channel_root_record_out_of_memory_leaves_no_object() {
+    use crate::rmapi::slab::fail;
+    let mut world = World::new();
+    world.compute_group(TSG, SHARE);
+    // The channel's root list, then its entry in the roots slab.
+    for pattern in ["Vec<(u64, bool)>", "slab::DynVec<(u64, bool)"] {
+        fail::set(Some(pattern));
+        let st = world
+            .channel(TSG, CH0, &ChannelParams::workload(0, 0, SHARE))
+            .0;
+        let hits = fail::hits();
+        fail::set(None);
+        assert_eq!(st, status::NO_MEMORY.0, "{pattern}");
+        assert!(hits > 0, "{pattern}");
+        assert!(
+            world
+                .node
+                .classes
+                .channels
+                .channel(world.client, CH0)
+                .is_none(),
+            "{pattern}"
+        );
+        assert!(
+            world
+                .engine
+                .log
+                .last()
+                .unwrap()
+                .starts_with("instance-free"),
+            "{pattern}"
+        );
+    }
+    assert_eq!(
+        world
+            .channel(TSG, CH0, &ChannelParams::workload(0, 0, SHARE))
+            .0,
+        0
+    );
+}
+
+#[test]
+fn provider_failures_leave_no_object() {
+    let mut world = World::new();
+    world.compute_group(TSG, SHARE);
+    for (name, failure) in [
+        ("instance-alloc", status::NO_MEMORY),
+        ("write", status::INVALID_STATE),
+        ("zero", status::INVALID_STATE),
+        ("modify", status::INVALID_STATE),
+        ("userd-clear", status::NOT_SUPPORTED),
+    ] {
+        world.engine.fail = Some((name, failure));
+        assert_eq!(
+            world
+                .channel(TSG, CH0, &ChannelParams::workload(0, 0, SHARE))
+                .0,
+            failure.0,
+            "{name}"
+        );
+        assert!(world
+            .node
+            .classes
+            .channels
+            .channel(world.client, CH0)
+            .is_none());
+        if name != "instance-alloc" {
+            assert!(world
+                .engine
+                .log
+                .last()
+                .unwrap()
+                .starts_with("instance-free"));
+        }
+    }
+    world.engine.fail = Some(("method-buffers-alloc", status::NO_MEMORY));
+    assert_eq!(
+        world
+            .alloc(
+                DEVICE,
+                COPY_TSG,
+                channel::CLASS_GROUP,
+                &group_params(0, SPACE, 0)
+            )
+            .0,
+        status::NO_MEMORY.0
+    );
+    world.engine.fail = None;
+    assert_eq!(
+        world
+            .channel(TSG, CH0, &ChannelParams::workload(0, 0, SHARE))
+            .0,
+        0
+    );
+    // A graphics object the provider refuses.
+    world.engine.fail = Some(("gr-alloc", status::NOT_SUPPORTED));
+    assert_eq!(
+        world
+            .alloc(CH0, 0x5c00_0050, channel::CLASS_COMPUTE, &[0; 16])
+            .0,
+        status::NOT_SUPPORTED.0
+    );
+    assert!(world
+        .node
+        .classes
+        .channels
+        .object(world.client, 0x5c00_0050)
+        .is_none());
+}
+
+/// Rules taken from the REA notes (Q3.1, Q3.3, Q4.2, Q4.4).
+#[test]
+fn rules_of_the_physical_side() {
+    let mut world = World::new();
+    // A copy group that is scheduled: a channel that joins it is bound, enabled and put
+    // on the runlist by its own allocation.
+    assert_eq!(
+        world
+            .alloc(
+                DEVICE,
+                COPY_TSG,
+                channel::CLASS_GROUP,
+                &group_params(0, SPACE, 0xb)
+            )
+            .0,
+        0
+    );
+    assert_eq!(
+        world
+            .channel(COPY_TSG, CH0, &ChannelParams::workload(0, 0, 0))
+            .0,
+        0
+    );
+    assert_eq!(
+        world
+            .alloc(CH0, 0x5c00_0060, channel::CLASS_COPY, &copy_params(0, 2))
+            .0,
+        0
+    );
+    assert_eq!(
+        world.control(COPY_TSG, channel::CMD_SCHEDULE, &[1, 0, 0]).0,
+        0
+    );
+    world.engine.take();
+    assert_eq!(
+        world
+            .channel(COPY_TSG, CH1, &ChannelParams::workload(1, 0, 0))
+            .0,
+        0
+    );
+    let log = world.engine.take();
+    let bind = log
+        .iter()
+        .position(|line| line.starts_with("bind ch=1"))
+        .unwrap();
+    assert!(log[bind - 1].starts_with("end ") && log[bind + 1] == "enable ch=1");
+    assert_eq!(log[bind + 2], "runlist-begin rl=2");
+    assert_eq!(log[bind + 3], "runlist-group 80030001 2 0 0");
+    assert_eq!(log.last().unwrap(), "runlist-submit rl=2");
+    // Flags bit 6 (physical channel +0x3b0): accepted and skips schedule_joined.
+    world.engine.take();
+    assert_eq!(
+        world
+            .channel(
+                COPY_TSG,
+                CH0 + 2,
+                &ChannelParams {
+                    flags: 1 << 6,
+                    ..ChannelParams::workload(2, 0, 0)
+                }
+            )
+            .0,
+        0
+    );
+    assert!(!world
+        .engine
+        .take()
+        .iter()
+        .any(|line| line.starts_with("bind ")));
+    // A copy object that goes waits for its channel to idle; the channel free follows.
+    world.engine.take();
+    assert_eq!(world.free(0x5c00_0060), 0);
+    assert_eq!(world.engine.take(), ["idle ch=0"]);
+    // A graphics channel that joins a scheduled group: not established, refused, and
+    // nothing of it is left.
+    world.compute_group(TSG, SHARE);
+    assert_eq!(
+        world
+            .channel(TSG, CH0 + 3, &ChannelParams::workload(3, 0, SHARE))
+            .0,
+        0
+    );
+    let client = world.client;
+    world
+        .node
+        .classes
+        .channels
+        .set_context_bound(client, CH0 + 3, true);
+    assert_eq!(world.control(TSG, channel::CMD_SCHEDULE, &[1, 0, 0]).0, 0);
+    assert_eq!(
+        world
+            .channel(TSG, CH0 + 4, &ChannelParams::workload(4, 0, SHARE))
+            .0,
+        status::NOT_SUPPORTED.0
+    );
+    assert!(world
+        .node
+        .classes
+        .channels
+        .channel(client, CH0 + 4)
+        .is_none());
+    assert_eq!(world.node.classes.channels.member_count(client, TSG), 1);
+    // A context share for a group that already has channels would rewrite their instance
+    // blocks: not implemented, and its subcontext id is not consumed.
+    assert_eq!(
+        world
+            .alloc(
+                TSG,
+                0x5c00_0012,
+                channel::CLASS_SHARE,
+                &share_params(SPACE, 1, 0)
+            )
+            .0,
+        status::NOT_SUPPORTED.0
+    );
+    assert_eq!(
+        world
+            .node
+            .classes
+            .channels
+            .group(client, TSG)
+            .unwrap()
+            .subcontexts,
+        1 << 0x3f
+    );
+    // No group id left: 0x4f.
+    world.engine.kernel.channels = 2;
+    assert_eq!(
+        world
+            .alloc(
+                DEVICE,
+                0x5c00_0041,
+                channel::CLASS_GROUP,
+                &group_params(0, 0, 1)
+            )
+            .0,
+        status::NO_FREE_FIFOS.0
+    );
+}
+
+/// An emptied group is still in use, but has no runlist assigned. A channel that joins it starts on
+/// the group's old runlist, and its free takes it off that one before the instance is freed.
+#[test]
+fn a_channel_that_joins_an_emptied_group_is_freed_from_its_runlist() {
+    let mut world = World::new();
+    let params = group_params(0, SPACE, 0xb);
+    assert_eq!(
+        world
+            .alloc(DEVICE, COPY_TSG, channel::CLASS_GROUP, &params)
+            .0,
+        0
+    );
+    let first = ChannelParams::workload(0, 0, 0);
+    assert_eq!(world.channel(COPY_TSG, CH0, &first).0, 0);
+    let copy = 0xbu32.to_le_bytes();
+    let bound = world.control(CH0, channel::CMD_CHANNEL_BIND, &copy);
+    assert_eq!(bound.0, 0);
+    let schedule = |world: &mut World| world.control(COPY_TSG, channel::CMD_SCHEDULE, &[1, 0, 0]).0;
+    assert_eq!(schedule(&mut world), 0);
+    assert_eq!(world.free(CH0), 0);
+    world.engine.take();
+    let joined = ChannelParams::workload(1, 0, 0);
+    assert_eq!(world.channel(COPY_TSG, CH1, &joined).0, 0);
+    assert_eq!(world.engine.take().last().unwrap(), "runlist-submit rl=2");
+
+    let client = world.client;
+    let channels = &mut world.node.classes.channels;
+    assert!(channels.set_context_bound(client, CH1, true));
+    assert_eq!(schedule(&mut world), 0);
+    world.engine.take();
+    assert_eq!(world.free(CH1), 0);
+    let mut log = world.engine.take();
+    log.retain(|line| line.starts_with("runlist-submit") || line.starts_with("instance-free"));
+    assert_eq!(log[0], "runlist-submit rl=2", "{log:?}");
+    assert!(log[1].starts_with("instance-free"), "{log:?}");
+}
+
+/// The sequence of the guest test (`tests/vm/rmapi_user_test.c`, slice 6 block): what the
+/// kernel node answers without an engine side, statuses in the same order.
+#[test]
+fn kernel_node_exposure_sequence() {
+    let mut world = World::new();
+    world.engine.present = false;
+    let client = world.client;
+    let who = world.who;
+    let mut tsg = group_params(0, 0, 1);
+    let group = |world: &mut World, parent: u32, params: &[u8]| {
+        world
+            .alloc(parent, 0x5c00_0030, channel::CLASS_GROUP, params)
+            .0
+    };
+    assert_eq!(group(&mut world, DEVICE, &tsg), 0x56);
+    put(&mut tsg, 12, 2);
+    assert_eq!(group(&mut world, DEVICE, &tsg), 0x1f);
+    put(&mut tsg, 12, 1);
+    put(&mut tsg, 8, SUBDEVICE);
+    assert_eq!(group(&mut world, DEVICE, &tsg), 0x33);
+    put(&mut tsg, 8, 0);
+    assert_eq!(group(&mut world, SUBDEVICE, &tsg), 0x36);
+    assert_eq!(group(&mut world, DEVICE, &[]), 0x1f);
+    assert_eq!(
+        world
+            .alloc(
+                DEVICE,
+                0x5c00_0031,
+                channel::CLASS_SHARE,
+                &share_params(0, 1, 0)
+            )
+            .0,
+        0x36
+    );
+    let mut chan = vec![0u8; channel::CHANNEL_PARAMS];
+    let (result, reply) = world.alloc(DEVICE, 0x5c00_0032, channel::CLASS_CHANNEL, &chan);
+    assert_eq!((result, word(&reply, 0x84)), (0x56, 0));
+    let (result, reply) = world.alloc(DEVICE, 0x5c00_0032, channel::CLASS_CHANNEL, &chan);
+    assert_eq!((result, word(&reply, 0x84)), (0x56, 0));
+    put(&mut chan, 0x14, 1);
+    let (result, reply) = world.alloc(DEVICE, 0x5c00_0032, channel::CLASS_CHANNEL, &chan);
+    assert_eq!((result, word(&reply, 0x84)), (0x56, 0));
+    put(&mut chan, 0x14, 0);
+    put(&mut chan, 0x18, 1);
+    put(&mut chan, 0x1c, 1);
+    let (result, reply) = world.alloc(DEVICE, 0x5c00_0032, channel::CLASS_CHANNEL, &chan);
+    assert_eq!((result, word(&reply, 0x84)), (0x1f, 0));
+    for class in [channel::CLASS_COMPUTE, channel::CLASS_COPY] {
+        assert_eq!(world.alloc(DEVICE, 0x5c00_0033, class, &[0; 16]).0, 0x36);
+    }
+    let mut listing = vec![0u8; 24];
+    assert_eq!(
+        world.control(DEVICE, channel::CMD_CHANNEL_LIST, &listing).0,
+        0x1f
+    );
+    put(&mut listing, 0, 1);
+    assert_eq!(
+        world.control(DEVICE, channel::CMD_CHANNEL_LIST, &listing).0,
+        0x56
+    );
+    let mut query = vec![0u8; 16];
+    put(&mut query, 0, 0x1234);
+    assert_eq!(
+        world
+            .control(SUBDEVICE, channel::CMD_CTX_BUFFER_SIZE, &query)
+            .0,
+        0x57
+    );
+    assert_eq!(
+        world.control(DEVICE, channel::CMD_SCHEDULE, &[0; 3]).0,
+        0x56
+    );
+    // Events through a device file. The file that issues the OS event escapes is the
+    // device file itself; the class requests arrive with the control file as owner.
+    let device_file = Caller {
+        owner: 0x7000,
+        ..who
+    };
+    let fd = 5;
+    let os = |world: &mut World, number: u32, top: &[u8]| {
+        let (result, top, _) = world.call(&device_file, number, false, top, &[], &mut []);
+        (result, if top.len() == 16 { word(&top, 12) } else { 0 })
+    };
+    let record = os_event(client, fd);
+    assert_eq!(os(&mut world, event::ESC_ALLOC_OS_EVENT, &record), (0, 0));
+    assert_eq!(
+        os(&mut world, event::ESC_ALLOC_OS_EVENT, &record),
+        (0, 0x1a)
+    );
+    assert_eq!(
+        os(&mut world, event::ESC_ALLOC_OS_EVENT, &record[..12]).0,
+        -22
+    );
+    let make = |world: &mut World,
+                control_node: bool,
+                parent: u32,
+                handle: u32,
+                class: u32,
+                params: &[u8]| {
+        let mut top = [0u8; 0x30];
+        put(&mut top, 0, client);
+        put(&mut top, 4, parent);
+        put(&mut top, 8, handle);
+        put(&mut top, 12, class);
+        top[16..24].copy_from_slice(&0x1000u64.to_le_bytes());
+        let (result, top, params) =
+            world.call(&who, escape::RM_ALLOC, control_node, &top, params, &mut []);
+        assert_eq!(result, 0);
+        (
+            word(&top, 40),
+            word(&params, 4),
+            u64::from_le_bytes(params[16..24].try_into().unwrap()),
+        )
+    };
+    let hev = 0x5c00_0040;
+    let (result, source, data) = make(
+        &mut world,
+        false,
+        SUBDEVICE,
+        hev,
+        0x79,
+        &event_params(client, 0x3800_000c, fd),
+    );
+    assert!(result == 0 && source == SUBDEVICE && data != 0 && data != u64::from(fd));
+    assert_eq!(
+        make(
+            &mut world,
+            false,
+            SUBDEVICE,
+            hev + 1,
+            0x79,
+            &event_params(client, 0x3800_000c, 9999)
+        ),
+        (0x57, SUBDEVICE, 9999)
+    );
+    assert_eq!(
+        make(
+            &mut world,
+            false,
+            SUBDEVICE,
+            hev + 1,
+            0x79,
+            &event_params(client, 0x3800_0001, fd)
+        )
+        .0,
+        0x56
+    );
+    let (result, source, _) = make(
+        &mut world,
+        false,
+        DEVICE,
+        hev + 1,
+        0x79,
+        &event_params(client, 0x3000_000c, fd),
+    );
+    assert_eq!((result, source), (0x31, DEVICE));
+    let (result, _, data) = make(
+        &mut world,
+        true,
+        SUBDEVICE,
+        hev + 1,
+        0x05,
+        &event_params(client, 0x3800_0019, fd),
+    );
+    assert!(result == 0 && data != u64::from(fd));
+    assert_eq!(os(&mut world, event::ESC_FREE_OS_EVENT, &record), (0, 0));
+    assert_eq!(os(&mut world, event::ESC_FREE_OS_EVENT, &record), (0, 0x28));
+    assert_eq!(
+        make(
+            &mut world,
+            false,
+            SUBDEVICE,
+            hev + 2,
+            0x79,
+            &event_params(client, 0x3800_000c, fd)
+        )
+        .0,
+        0x57
+    );
+    assert_eq!(world.free(hev), 0);
+    assert_eq!(
+        os(&mut world, event::ESC_ALLOC_OS_EVENT, &os_event(client, 77)),
+        (0, 0)
+    );
+    // The device file closes with a record left; then the GPU goes with an event left.
+    world.node.close_with(&mut world.os, 0x7000);
+    assert_eq!(world.node.classes.events.os_event_count(), 0);
+    assert_eq!(world.node.classes.events.event_count(), 1);
+    world.node.gpu_release_with(&mut world.os, 0);
+    assert_eq!(world.node.classes.events.event_count(), 0);
+    assert!(world.engine.log.is_empty());
+}
+
+#[test]
+fn gpu_release_full_stops_and_unbinds_scheduled_channel() {
+    let mut world = World::new();
+    world.compute_group(TSG, SHARE);
+    assert_eq!(
+        world
+            .channel(TSG, CH0, &ChannelParams::workload(0, NOTIFIER, SHARE))
+            .0,
+        0
+    );
+    assert_eq!(
+        world
+            .alloc(CH0, 0x5c00_0050, channel::CLASS_COMPUTE, &[0; 16])
+            .0,
+        0
+    );
+    let client = world.client;
+    assert!(world
+        .node
+        .classes
+        .channels
+        .set_context_bound(client, CH0, true));
+    assert_eq!(world.control(TSG, channel::CMD_SCHEDULE, &[1, 0, 0]).0, 0);
+    world.engine.log.clear();
+
+    let freed = world
+        .node
+        .gpu_release_full(&mut world.os, &mut world.engine, 0);
+    assert!(freed > 0);
+    assert!(
+        world.engine.log.iter().any(|e| e.contains("disable ch=0")),
+        "gpu_release_full must disable scheduled channel hardware on last device-node close: {:?}",
+        world.engine.log
+    );
+    assert!(
+        world
+            .engine
+            .log
+            .iter()
+            .any(|e| e.contains("preempt group=0")),
+        "gpu_release_full must preempt scheduled group on last device-node close: {:?}",
+        world.engine.log
+    );
+    assert!(
+        world.engine.log.iter().any(|e| e.contains("unbind ch=0")),
+        "gpu_release_full must unbind scheduled channel hardware on last device-node close: {:?}",
+        world.engine.log
+    );
+}
+
+/// Generated handles for tests that drive the channel table without a resource server.
+fn generated(_: u32, _: u32) -> Option<u32> {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    static NEXT: AtomicU32 = AtomicU32::new(0xcaf0_0000);
+    Some(NEXT.fetch_add(1, Ordering::Relaxed))
+}
+
+struct NoServices;
+impl RamfcServices for NoServices {
+    fn register_timeslice(&mut self) -> Result<NvStatus, NvStatus> {
+        Ok(status::OK)
+    }
+    fn resolve_copy_engine_runlist(&mut self) -> Result<NvStatus, NvStatus> {
+        Ok(status::OK)
+    }
+    fn flush_system_memory(&mut self, _: &[u8]) -> Result<NvStatus, NvStatus> {
+        Ok(status::OK)
+    }
+}
+
+/// Applying the RAMFC write list to zeroed memory gives the image of the verified
+/// encoder, for every combination of the optional inputs.
+#[test]
+fn ramfc_write_list_reproduces_the_encoder() {
+    for (flag_3f9, mode, buffer, veid) in [
+        (false, None, None, 0u8),
+        (true, Some(2), Some(0x2_0490_0000u64), 0x3f),
+        (true, Some(1), Some(0x204_1000), 1),
+        (false, Some(2), None, 7),
+    ] {
+        let parameters = RamfcParameters {
+            gpfifo_va: 0x2_0040_3000,
+            gpfifo_entries: 0x400,
+            channel_id: 0x2f,
+            veid,
+            device_mask: 0,
+            default_device: 0,
+            acquire_timeout_ms: 0,
+            acquire_timeout_enabled: false,
+            privileged: false,
+            flag_3f9,
+            engine_mode_84c: mode,
+            method_buffer: buffer,
+        };
+        let mut expected = [0u8; image::RAMFC_IMAGE_BYTES];
+        fifo::initialize_ramfc(&mut expected, parameters, &mut NoServices).unwrap();
+        let mut built = [0u8; image::RAMFC_IMAGE_BYTES];
+        let mut order = Vec::new();
+        let result = image::ramfc_words(&expected, &parameters, &mut |op| {
+            match op {
+                image::Op::Write(words) => {
+                    for (offset, value) in words {
+                        order.push(*offset);
+                        built[*offset as usize..*offset as usize + 4]
+                            .copy_from_slice(&value.to_le_bytes());
+                    }
+                }
+                image::Op::Write64 { .. } | image::Op::Flush => unreachable!(),
+                image::Op::Modify { offset, clear, set } => {
+                    order.push(offset);
+                    let at = offset as usize;
+                    let old = word(&built, at);
+                    put(&mut built, at, old & !clear | set);
+                }
+            }
+            status::OK
+        });
+        assert_eq!(result, status::OK);
+        assert_eq!(built[..], expected[..]);
+        // The slot order of `_nv028300rm`.
+        let mut slots = vec![
+            0x48, 0x4c, 0x00, 0x14, 0x10, 0x84, 0x94, 0x30, 0xf8, 0xe8, 0xe4, 0xfc, 0x218, 0xf4,
+        ];
+        if buffer.is_some() {
+            slots.extend([0x220, 0x224]);
+        }
+        slots.extend([0xf4, 0xf4, 0xac]);
+        assert_eq!(order, slots);
+    }
+}
+
+#[test]
+fn runlist_words_match_the_fifo_encoder() {
+    let instance = Instance {
+        address: 0x7_fdb9_6000,
+        aperture: Aperture::Video,
+    };
+    let whole = fifo::single_channel_runlist(RunlistChannel {
+        tsg: 5,
+        channel: 1,
+        runqueue: 1,
+        instance_address: instance.address,
+        instance_aperture: instance.aperture,
+        userd_address: 0x7_eee3_0000,
+        userd_aperture: Aperture::Video,
+        timeslice_scale: 3,
+        timeslice_timeout: 0x80,
+    })
+    .unwrap();
+    assert_eq!(image::runlist_header(0x80, 3, 1, 5), whole[..4]);
+    assert_eq!(
+        image::runlist_entry(0x7_eee3_0000, instance, 1, 1).unwrap(),
+        whole[4..]
+    );
+    assert_eq!(image::runlist_header(0x80, 3, 1, 0)[0], 0x8003_0001);
+    // An instance block that is not page-aligned has no entry.
+    assert!(image::runlist_entry(
+        0x7_eee3_0000,
+        Instance {
+            address: 0x123,
+            aperture: Aperture::Video
+        },
+        1,
+        0
+    )
+    .is_none());
+}
+
+#[test]
+fn context_buffer_total_rule() {
+    let buffer = |size, alignment| ContextBuffer { size, alignment };
+    assert_eq!(image::context_buffer_total(&[]), 0);
+    // The workload's reply 0xea7000 from one buffer list that sums to it.
+    assert_eq!(
+        image::context_buffer_total(&[buffer(0xea_5800, 0x1000)]),
+        0xea_7000
+    );
+    // One extra alignment at every change, none for a repeat.
+    assert_eq!(
+        image::context_buffer_total(&[
+            buffer(0x1000, 0x1000),
+            buffer(0x1001, 0x1000),
+            buffer(0x10, 0x2_0000),
+            buffer(0x10, 0x1000)
+        ]),
+        0x1000 + 0x1000 + 0x2000 + 0x2_0000 + 0x2_0000 + 0x1000 + 0x1000
+    );
+}
+
+#[test]
+fn nonstall_indexes() {
+    for index in [12, 23, 25, 30, 32, 35, 146, 153, 166, 175, 180, 183] {
+        assert!(event::nonstall_engine_exists(index), "{index}");
+    }
+    for index in [
+        0, 1, 11, 33, 34, 36, 37, 41, 114, 134, 145, 154, 165, 176, 0xffff,
+    ] {
+        assert!(!event::nonstall_engine_exists(index), "{index}");
+    }
+}
+
+#[test]
+fn pascal_channel_reports_framebuffer_userd_address_space() {
+    let mut world = World::bare();
+    let mut facts = GpuFacts::new(0x1300_00a1, 0x15f8_10de, 0x0000_10de, 0xa1);
+    facts.video = v100().facts.unwrap().video;
+    world.node.gpus.set_facts(GPU, facts).unwrap();
+    let client = world.client;
+    world.populate(client);
+    world.compute_group(TSG, SHARE);
+    let mut params = ChannelParams::workload(0, NOTIFIER, SHARE);
+    params.userd = 0;
+    params.userd_offset = 0;
+    assert_eq!(
+        world
+            .alloc(TSG, CH0, channel::CLASS_CHANNEL_PASCAL, &params.bytes())
+            .0,
+        0
+    );
+    let mut info = [0u8; 12];
+    put(&mut info, 0, CH0);
+    let (result, reply) = world.control(client, memory::CMD_ADDR_SPACE_TYPE, &info);
+    assert_eq!((result, word(&reply, 8)), (0, memory::ADDR_SPACE_FBMEM));
+    world
+        .node
+        .gpus
+        .set_facts(GPU, v100().facts.unwrap())
+        .unwrap();
+    assert_eq!(
+        world.control(client, memory::CMD_ADDR_SPACE_TYPE, &info).0,
+        status::NOT_SUPPORTED.0
+    );
+}
+
+#[test]
+fn pascal_video_classes_are_reported_but_allocation_is_unsupported() {
+    // Chip, PCI device and the numbers of decoders and encoders with the GP100 and the GP10x classes.
+    for (boot0, pci, gp100, gp10x) in [
+        (0x1300_00a1, 0x15f8_10de, [1, 3], [0, 0]),
+        (0x1320_00a1, 0x1b06_10de, [0, 0], [1, 2]),
+        (0x1340_00a1, 0x1bb3_10de, [0, 0], [1, 2]),
+        (0x1360_00a1, 0x1c03_10de, [0, 0], [1, 1]),
+        (0x1370_00a1, 0x1c82_10de, [0, 0], [1, 1]),
+        (0x1380_00a1, 0x1d01_10de, [0, 0], [1, 0]),
+    ] {
+        let mut world = World::bare();
+        let mut facts = GpuFacts::new(boot0, pci, 0, 0xa1);
+        facts.video = v100().facts.unwrap().video;
+        world.node.gpus.set_facts(GPU, facts).unwrap();
+        world.populate(world.client);
+        assert_eq!(
+            world
+                .alloc(
+                    DEVICE,
+                    TSG,
+                    channel::CLASS_GROUP,
+                    &group_params(0, SPACE, 1)
+                )
+                .0,
+            0
+        );
+        let channel = ChannelParams::workload(0, NOTIFIER, 0).bytes();
+        assert_eq!(
+            world
+                .alloc(TSG, CH0, channel::CLASS_CHANNEL_PASCAL, &channel)
+                .0,
+            0
+        );
+        world.engine.take();
+        let handle = 0x5c00_0050;
+        for (class, instances) in [
+            (channel::CLASS_NVDEC_GP100, gp100[0]),
+            (channel::CLASS_NVENC_GP100, gp100[1]),
+            (channel::CLASS_NVDEC_GP104, gp10x[0]),
+            (channel::CLASS_NVENC_GP104, gp10x[1]),
+            // The Volta classes belong to GV100 only.
+            (channel::CLASS_NVDEC, 0),
+            (channel::CLASS_NVENC, 0),
+        ] {
+            for instance in 0..3 {
+                let expected = if instance < instances {
+                    status::NOT_SUPPORTED
+                } else {
+                    status::INVALID_CLASS
+                };
+                let mut params = [0u8; 12];
+                put(&mut params, 8, instance);
+                assert_eq!(
+                    world.alloc(CH0, handle, class, &params).0,
+                    expected.0,
+                    "{boot0:#x} {class:#x} {instance}"
+                );
+                let table = &world.node.classes.channels;
+                assert!(table.object(world.client, handle).is_none());
+                assert!(!table.channel(world.client, CH0).unwrap().runlist_set);
+                assert!(!table.group(world.client, TSG).unwrap().runlist_assigned);
+                assert!(world.engine.take().is_empty());
+            }
+        }
+    }
+}
+
+#[test]
+fn gm107_video_classes_are_reported_but_allocation_is_unsupported() {
+    let mut world = World::bare();
+    let mut facts = GpuFacts::new(0x1171_10a2, 0x1391_10de, 0x178d_1043, 0xa2);
+    facts.video = v100().facts.unwrap().video;
+    world.node.gpus.set_facts(GPU, facts).unwrap();
+    world.populate(world.client);
+    assert_eq!(
+        world
+            .alloc(
+                DEVICE,
+                TSG,
+                channel::CLASS_GROUP,
+                &group_params(0, SPACE, 1)
+            )
+            .0,
+        0
+    );
+    let channel = ChannelParams::workload(0, NOTIFIER, 0).bytes();
+    assert_eq!(
+        world
+            .alloc(TSG, CH0, channel::CLASS_CHANNEL_MAXWELL, &channel)
+            .0,
+        0
+    );
+    world.engine.take();
+    let handle = 0x5c00_0050;
+    for (class, instance, expected) in [
+        (channel::CLASS_NVDEC_GM107, 0, status::NOT_SUPPORTED),
+        (channel::CLASS_NVENC_GM107, 0, status::NOT_SUPPORTED),
+        (channel::CLASS_NVENC_GM107, 1, status::INVALID_CLASS),
+        (channel::CLASS_NVDEC, 0, status::INVALID_CLASS),
+        (channel::CLASS_NVENC, 0, status::INVALID_CLASS),
+    ] {
+        let mut params = [0u8; 12];
+        put(&mut params, 8, instance);
+        assert_eq!(world.alloc(CH0, handle, class, &params).0, expected.0);
+        let table = &world.node.classes.channels;
+        assert!(table.object(world.client, handle).is_none());
+        assert!(world.engine.take().is_empty());
+    }
+}
+
+#[test]
+fn pascal_group_refuses_the_sixty_fourth_channel_before_touching_the_engine() {
+    let gp100 = GpuFacts::new(0x1300_00a1, 0x15f8_10de, 0x0000_10de, 0xa1);
+    group_refuses_one_channel_more_than(63, gp100, channel::CLASS_CHANNEL_PASCAL);
+}
+
+#[test]
+fn maxwell_group_refuses_the_thirty_third_channel_before_touching_the_engine() {
+    let gm107 = GpuFacts::new(0x1170_00a2, 0x13bd_10de, 0x0000_10de, 0xa2);
+    group_refuses_one_channel_more_than(32, gm107, channel::CLASS_CHANNEL_MAXWELL);
+}
+
+fn group_refuses_one_channel_more_than(limit: u32, mut facts: GpuFacts, class: u32) {
+    let mut world = World::bare();
+    facts.video = v100().facts.unwrap().video;
+    world.node.gpus.set_facts(GPU, facts).unwrap();
+    world.populate(world.client);
+    world.compute_group(TSG, SHARE);
+    let mut params = ChannelParams::workload(0, NOTIFIER, SHARE);
+    params.userd = 0;
+    params.userd_offset = 0;
+    let params = params.bytes();
+    for index in 0..limit {
+        assert_eq!(world.alloc(TSG, CH0 + index, class, &params).0, 0);
+    }
+    world.engine.take();
+    assert_eq!(
+        world.alloc(TSG, CH0 + limit, class, &params).0,
+        status::INSUFFICIENT_RESOURCES.0
+    );
+    assert!(world.engine.take().is_empty());
+    assert_eq!(world.free(CH0), 0);
+    assert_eq!(world.alloc(TSG, CH0 + limit, class, &params).0, 0);
+}
+
+#[test]
+fn gp100_ce2_allocation_preserves_the_compute_channel_runlist() {
+    let mut world = World::bare();
+    let mut facts = GpuFacts::new(0x1300_00a1, 0x15f8_10de, 0x0000_10de, 0xa1);
+    facts.video = v100().facts.unwrap().video;
+    world.node.gpus.set_facts(GPU, facts).unwrap();
+    world.populate(world.client);
+    assert_eq!(
+        world
+            .alloc(
+                DEVICE,
+                TSG,
+                channel::CLASS_GROUP,
+                &group_params(0, SPACE, 0xb)
+            )
+            .0,
+        0
+    );
+    let mut params = ChannelParams::workload(0, 0, 0);
+    params.userd = 0;
+    params.userd_offset = 0;
+    assert_eq!(
+        world
+            .alloc(TSG, CH0, channel::CLASS_CHANNEL_PASCAL, &params.bytes())
+            .0,
+        0
+    );
+    assert_eq!(
+        world
+            .alloc(CH0, CH0 + 1, channel::CLASS_COMPUTE_PASCAL_A, &[])
+            .0,
+        0
+    );
+
+    let mut ce_params = [0; 8];
+    put(&mut ce_params, 4, 2);
+    world.engine.ce2_runlist = Some(6);
+    assert_eq!(
+        world
+            .alloc(CH0, CH0 + 2, channel::CLASS_COPY_PASCAL_A, &ce_params)
+            .0,
+        status::INVALID_STATE.0
+    );
+
+    world.engine.ce2_runlist = Some(0);
+    assert_eq!(
+        world
+            .alloc(CH0, CH0 + 2, channel::CLASS_COPY_PASCAL_A, &ce_params)
+            .0,
+        0
+    );
+    let channel = world
+        .node
+        .classes
+        .channels
+        .channel(world.client, CH0)
+        .unwrap();
+    assert!(channel.runlist_set);
+    assert_eq!(channel.runlist, 0);
+}
+
+#[test]
+fn pascal_userd_map_requires_owned_backing_and_revokes_the_mapping_cookie() {
+    for boot0 in [0x1300_00a1, 0x1340_00a1] {
+        let mut world = World::bare();
+        let mut facts = GpuFacts::new(boot0, 0x15f8_10de, 0x0000_10de, 0xa1);
+        facts.video = v100().facts.unwrap().video;
+        world.node.gpus.set_facts(GPU, facts).unwrap();
+        let client = world.client;
+        let who = world.who;
+        world.populate(client);
+        world.compute_group(TSG, SHARE);
+        let mut params = ChannelParams::workload(0, NOTIFIER, SHARE);
+        params.userd = 0;
+        params.userd_offset = 0;
+        let allocate = |world: &mut World| {
+            world
+                .alloc(TSG, CH0, channel::CLASS_CHANNEL_PASCAL, &params.bytes())
+                .0
+        };
+
+        let mut map = [0u8; 0x38];
+        put(&mut map, 0, client);
+        put(&mut map, 4, DEVICE);
+        put(&mut map, 8, CH0);
+        put(&mut map, 24, 0x200);
+        put(&mut map, 48, 17);
+        let map_userd = |world: &mut World, map: &[u8]| {
+            let (rc, reply, _) = world.call(&who, escape::RM_MAP_MEMORY, true, map, &[], &mut []);
+            assert_eq!(rc, 0);
+            word(&reply, 40)
+        };
+
+        world.engine.unavailable_userd_block = Some(0);
+        assert_eq!(allocate(&mut world), 0);
+        assert_eq!(map_userd(&mut world, &map), status::NOT_SUPPORTED.0);
+        assert!(world.os.userd_calls.is_empty());
+        assert_eq!(world.free(CH0), 0);
+
+        world.engine.pascal_pool = Some(0x3_fce0_0000);
+        assert_eq!(allocate(&mut world), 0);
+        let channel = world.node.classes.channels.channel(client, CH0).unwrap();
+        assert_eq!(channel.id, channel::CHID_BLOCK);
+        assert_eq!(channel.userd, 0x3_fce0_1000);
+        assert!(world
+            .engine
+            .log
+            .iter()
+            .any(|entry| entry == "userd-scrub 3fce01000"));
+        put(&mut map, 16, 1);
+        assert_ne!(map_userd(&mut world, &map), 0);
+        assert!(world.os.userd_calls.is_empty());
+        put(&mut map, 16, 0);
+        let mut foreign = who;
+        foreign.owner += 1;
+        let (rc, reply, _) = world.call(&foreign, escape::RM_MAP_MEMORY, true, &map, &[], &mut []);
+        assert_eq!((rc, word(&reply, 40)), (0, status::INVALID_CLIENT.0));
+        assert!(world.os.userd_calls.is_empty());
+        assert_eq!(map_userd(&mut world, &map), 0);
+        assert_eq!(
+            world.os.userd_calls,
+            [format!("map {GPU:x} 3fce01000 200 17 1000 1")]
+        );
+
+        let mut unmap = [0u8; 0x20];
+        put(&mut unmap, 0, client);
+        put(&mut unmap, 4, DEVICE);
+        put(&mut unmap, 8, CH0);
+        put(&mut unmap, 16, 0xbe20_0000);
+        let (rc, reply, _) = world.call(&who, escape::RM_UNMAP_MEMORY, true, &unmap, &[], &mut []);
+        assert_eq!((rc, word(&reply, 24)), (0, 0));
+        assert_eq!(world.os.userd_calls.last().unwrap(), "revoke 1");
+
+        // Eight distinct channel handles on a single page and GPU fd. The OS
+        // returns one page cookie with a different address for each slot.
+        for slot in 0..channel::CHID_BLOCK {
+            let handle = CH0 + slot;
+            if slot != 0 {
+                assert_eq!(
+                    world
+                        .alloc(TSG, handle, channel::CLASS_CHANNEL_PASCAL, &params.bytes())
+                        .0,
+                    0
+                );
+            }
+            put(&mut map, 8, handle);
+            assert_eq!(map_userd(&mut world, &map), 0);
+        }
+        let release_start = world.os.userd_calls.len();
+        // One explicit unmap, including the slot's nonzero page displacement.
+        put(&mut unmap, 8, CH0 + 1);
+        put(&mut unmap, 16, 0xbe20_0200);
+        let (rc, reply, _) = world.call(&who, escape::RM_UNMAP_MEMORY, true, &unmap, &[], &mut []);
+        assert_eq!((rc, word(&reply, 24)), (0, 0));
+        for slot in 0..channel::CHID_BLOCK {
+            assert_eq!(world.free(CH0 + slot), 0);
+        }
+        assert_eq!(&world.os.userd_calls[release_start..], ["revoke 1"; 8]);
+    }
+}
+
+/// 0xa06c0103 on GP102..GP108 answers 0x56 below 60 us and leaves the group alone; the GP100, GV100
+/// and Maxwell take any value (580.178.04 `_nv040216rm`, KernelFifo slot 0x130).
+#[test]
+fn timeslice_minimum_on_gp102_to_gp108() {
+    for (boot0, device_id, minimum) in [
+        (0x1320_00a1, 0x1b06_10de, true),
+        (0x1340_00a1, 0x1b80_10de, true),
+        (0x1360_00a1, 0x1c03_10de, true),
+        (0x1370_00a1, 0x1c82_10de, true),
+        (0x1380_00a1, 0x1d01_10de, true),
+        (0x1300_00a1, 0x15f8_10de, false),
+        (0x1400_00a1, 0x1db4_10de, false),
+        (0x1170_00a2, 0x1380_10de, false),
+    ] {
+        for running in [false, true] {
+            let mut world = World::bare();
+            let mut facts = GpuFacts::new(boot0, device_id, 0x0000_10de, boot0 as u8);
+            facts.video = v100().facts.unwrap().video;
+            world.node.gpus.set_facts(GPU, facts).unwrap();
+            let client = world.client;
+            world.populate(client);
+            world.compute_group(TSG, SHARE);
+            if running {
+                let class = match boot0 >> 24 {
+                    0x11 => channel::CLASS_CHANNEL_MAXWELL,
+                    0x13 => channel::CLASS_CHANNEL_PASCAL,
+                    _ => channel::CLASS_CHANNEL,
+                };
+                let mut params = ChannelParams::workload(0, NOTIFIER, SHARE);
+                if class != channel::CLASS_CHANNEL {
+                    params.userd = 0;
+                    params.userd_offset = 0;
+                }
+                assert_eq!(
+                    world.alloc(TSG, CH0, class, &params.bytes()).0,
+                    0,
+                    "{boot0:#x}"
+                );
+                let channels = &mut world.node.classes.channels;
+                channels.set_context_bound(client, CH0, true);
+                assert_eq!(world.control(TSG, channel::CMD_SCHEDULE, &[1, 0, 0]).0, 0);
+            }
+            let slice = |world: &World| {
+                let group = world.node.classes.channels.group(client, TSG);
+                group.unwrap().timeslice_us
+            };
+            assert_eq!(slice(&world), 1024, "{boot0:#x}");
+            for us in [1024u64, 60, 0, 59] {
+                let before = slice(&world);
+                world.engine.take();
+                let rc = world
+                    .control(TSG, channel::CMD_SET_TIMESLICE, &us.to_le_bytes())
+                    .0;
+                let steps = world.engine.take();
+                if minimum && us < 60 {
+                    assert_eq!(
+                        (rc, slice(&world)),
+                        (status::NOT_SUPPORTED.0, before),
+                        "{boot0:#x} {us}"
+                    );
+                    assert!(steps.is_empty(), "{boot0:#x} {us} {steps:?}");
+                } else {
+                    assert_eq!((rc, slice(&world)), (0, us), "{boot0:#x} {us}");
+                    assert_eq!(!steps.is_empty(), running, "{boot0:#x} {us} {steps:?}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn gp102_channel_zero_maps_userd_with_default_flags() {
+    let mut world = World::bare();
+    let mut facts = GpuFacts::new(0x1320_00a1, 0x1b06_10de, 0x0000_10de, 0xa1);
+    facts.video = v100().facts.unwrap().video;
+    world.node.gpus.set_facts(GPU, facts).unwrap();
+    let client = world.client;
+    let who = world.who;
+    world.populate(client);
+    world.compute_group(TSG, SHARE);
+
+    let mut params = ChannelParams::workload(0, NOTIFIER, SHARE);
+    params.userd = 0;
+    params.userd_offset = 0;
+    assert_eq!(
+        world
+            .alloc(TSG, CH0, channel::CLASS_CHANNEL_PASCAL, &params.bytes())
+            .0,
+        0
+    );
+    let ch0 = world.node.classes.channels.channel(client, CH0).unwrap();
+    assert_eq!((ch0.id, ch0.userd, ch0.pascal_bar1_userd), (0, 0, false));
+
+    let mut info = [0u8; 12];
+    put(&mut info, 0, CH0);
+    let (rc, reply) = world.control(client, memory::CMD_ADDR_SPACE_TYPE, &info);
+    assert_eq!((rc, word(&reply, 8)), (0, memory::ADDR_SPACE_FBMEM));
+
+    let mut map = [0u8; 0x38];
+    put(&mut map, 0, client);
+    put(&mut map, 4, DEVICE);
+    put(&mut map, 8, CH0);
+    put(&mut map, 24, fifo::USERD_BYTES as u32);
+    put(&mut map, 48, 17);
+    let (rc, reply, _) = world.call(&who, escape::RM_MAP_MEMORY, true, &map, &[], &mut []);
+    assert_eq!(
+        (rc, word(&reply, 40), word(&reply, 44)),
+        (0, 0, 0x0300_0000)
+    );
+    let mapped = u64::from_le_bytes(reply[32..40].try_into().unwrap());
+    assert_eq!(mapped, 0xd000_0000);
+
+    let mut oversize = map;
+    put(&mut oversize, 24, fifo::USERD_BYTES as u32 + 1);
+    let (rc, reply, _) = world.call(&who, escape::RM_MAP_MEMORY, true, &oversize, &[], &mut []);
+    assert_eq!((rc, word(&reply, 40)), (0, status::INVALID_LIMIT.0));
+
+    let mut update = [0u8; 0x28];
+    put(&mut update, 0, client);
+    put(&mut update, 4, DEVICE);
+    put(&mut update, 8, CH0);
+    update[16..24].copy_from_slice(&mapped.to_le_bytes());
+    let moved = 0x7f00_0000_1000u64;
+    update[24..32].copy_from_slice(&moved.to_le_bytes());
+    let (rc, reply, _) = world.call(
+        &who,
+        escape::RM_UPDATE_DEVICE_MAPPING_INFO,
+        true,
+        &update,
+        &[],
+        &mut [],
+    );
+    assert_eq!((rc, word(&reply, 32)), (0, 0));
+
+    let mut unmap = [0u8; 0x20];
+    put(&mut unmap, 0, client);
+    put(&mut unmap, 4, DEVICE);
+    put(&mut unmap, 8, CH0);
+    unmap[16..24].copy_from_slice(&moved.to_le_bytes());
+    let (rc, reply, _) = world.call(&who, escape::RM_UNMAP_MEMORY, true, &unmap, &[], &mut []);
+    assert_eq!((rc, word(&reply, 24)), (0, 0));
+
+    let mut fifo_map = [0u8; 0x38];
+    put(&mut fifo_map, 0, client);
+    put(&mut fifo_map, 4, DEVICE);
+    put(&mut fifo_map, 8, CH0);
+    put(&mut fifo_map, 44, 1 << 17);
+    put(&mut fifo_map, 48, 17);
+    let (rc, reply, _) = world.call(&who, escape::RM_MAP_MEMORY, true, &fifo_map, &[], &mut []);
+    assert_eq!(
+        (rc, word(&reply, 40), word(&reply, 44)),
+        (0, 0, 0x0302_0000)
+    );
+    let fifo_mapped = u64::from_le_bytes(reply[32..40].try_into().unwrap());
+    assert_eq!(fifo_mapped, 0xd000_0000);
+
+    unmap[16..24].copy_from_slice(&fifo_mapped.to_le_bytes());
+    let (rc, reply, _) = world.call(&who, escape::RM_UNMAP_MEMORY, true, &unmap, &[], &mut []);
+    assert_eq!((rc, word(&reply, 24)), (0, 0));
+}
+
+#[test]
+fn gp102_allocates_pascal_dma_copy_a_under_grouped_and_direct_channels() {
+    use crate::rmapi::providers::class_db::DisplayFuse;
+    use crate::rmapi::providers::kernel_ce::CeMapping;
+
+    let mut world = World::bare();
+    let mut facts = GpuFacts::new(0x1320_00a1, 0x1b06_10de, 0x0000_10de, 0xa1);
+    facts.video = v100().facts.unwrap().video;
+    facts.swept = true;
+    facts.display_fuse = Some(DisplayFuse { jtag: 0xa, fuse: 0 });
+    facts.ce = gpu::CeState::Loaded(CeMapping::default_for_arch([0x130, 2, 0xa1]).unwrap());
+    world.node.gpus.set_facts(GPU, facts).unwrap();
+    let client = world.client;
+    world.populate(client);
+
+    let (rc, reply) = world.control(DEVICE, gpu::CMD_CLASS_LIST, &[0u8; 804]);
+    assert_eq!(rc, 0);
+    let count = word(&reply, 0) as usize;
+    let classes: Vec<u32> = (0..count).map(|i| word(&reply, 4 + i * 4)).collect();
+    assert_eq!(classes.iter().filter(|&&c| c == 0xc0b5).count(), 1);
+    assert_eq!(classes.iter().filter(|&&c| c == 0xc1b5).count(), 1);
+
+    // Grouped 0xc06f channel under 0xa06c: 0xc1c0 compute + 0xc0b5 GRCE0 (#369, #424).
+    world.compute_group(TSG, SHARE);
+    let mut params = ChannelParams::workload(0, NOTIFIER, SHARE);
+    params.userd = 0;
+    params.userd_offset = 0;
+    assert_eq!(
+        world
+            .alloc(TSG, CH0, channel::CLASS_CHANNEL_PASCAL, &params.bytes())
+            .0,
+        0
+    );
+    let compute_obj = 0x5c00_0018;
+    let copy_obj = 0x5c00_0019;
+    assert_eq!(
+        world
+            .alloc(CH0, compute_obj, channel::CLASS_COMPUTE_PASCAL_B, &[0; 16])
+            .0,
+        0
+    );
+    let mut query = vec![0u8; 16];
+    put(&mut query, 0, compute_obj);
+    let (rc, reply) = world.control(CH0, channel::CMD_CLASS_ENGINE_ID, &query);
+    assert_eq!(
+        (rc, word(&reply, 4), word(&reply, 8), word(&reply, 12)),
+        (0, 0xc1c0, 0xc1c0, 1)
+    );
+    assert_eq!(
+        world
+            .alloc(
+                CH0,
+                copy_obj,
+                channel::CLASS_COPY_PASCAL_A,
+                &copy_params(0, 0)
+            )
+            .0,
+        0
+    );
+    put(&mut query, 0, copy_obj);
+    let (rc, reply) = world.control(CH0, channel::CMD_CLASS_ENGINE_ID, &query);
+    assert_eq!(
+        (rc, word(&reply, 4), word(&reply, 8), word(&reply, 12)),
+        (0, 0xc0b5, 0xc0b5, 9)
+    );
+
+    // Direct 0xc06f channel under DEVICE: 0xc0b5 on async CE2 (runlist 5 on GP102) (#424).
+    let direct_ch = CH0 + 1;
+    let direct_copy = 0x5c00_0030;
+    let stubbed_copy = 0x5c00_0031;
+    world.engine.ce2_runlist = Some(5);
+    let mut direct_params = ChannelParams::workload(1, NOTIFIER, 0);
+    direct_params.space = SPACE;
+    direct_params.userd = 0;
+    direct_params.userd_offset = 0;
+    assert_eq!(
+        world
+            .alloc(
+                DEVICE,
+                direct_ch,
+                channel::CLASS_CHANNEL_PASCAL,
+                &direct_params.bytes()
+            )
+            .0,
+        0
+    );
+    assert_eq!(
+        world
+            .alloc(
+                direct_ch,
+                direct_copy,
+                channel::CLASS_COPY_PASCAL_A,
+                &copy_params(0, 2)
+            )
+            .0,
+        0
+    );
+    let ch = world
+        .node
+        .classes
+        .channels
+        .channel(client, direct_ch)
+        .unwrap();
+    assert!(ch.runlist_set);
+    assert_eq!(ch.runlist, 5);
+    put(&mut query, 0, direct_copy);
+    let (rc, reply) = world.control(direct_ch, channel::CMD_CLASS_ENGINE_ID, &query);
+    assert_eq!(
+        (rc, word(&reply, 4), word(&reply, 8), word(&reply, 12)),
+        (0, 0xc0b5, 0xc0b5, 11)
+    );
+
+    // Stubbed CE4 must still be rejected with NV_ERR_INVALID_CLASS (0x22).
+    assert_eq!(
+        world
+            .alloc(
+                direct_ch,
+                stubbed_copy,
+                channel::CLASS_COPY_PASCAL_A,
+                &copy_params(0, 4)
+            )
+            .0,
+        status::INVALID_CLASS.0
+    );
+}
+
+#[test]
+fn register_windows_usermode_and_subdevice_master() {
+    let mut world = World::new();
+    let client = world.client;
+    let usermode = 0x5c00_0080;
+    let master = 0x5c00_0081;
+    // 0xc361 VOLTA_USERMODE_A and 0x90e6 GF100_SUBDEVICE_MASTER under subdevice.
+    assert_eq!(
+        world
+            .alloc(SUBDEVICE, usermode, memory::CLASS_USERMODE, &[])
+            .0,
+        0
+    );
+    assert_eq!(
+        world
+            .alloc(SUBDEVICE, master, memory::CLASS_SUBDEVICE_MASTER, &[])
+            .0,
+        0
+    );
+    // 0xd01 reports ADDR_SPACE_REGMEM (3) for both.
+    for handle in [usermode, master] {
+        let mut params = [0u8; 12];
+        put(&mut params, 0, handle);
+        let (result, reply) = world.control(client, memory::CMD_ADDR_SPACE_TYPE, &params);
+        assert_eq!((result, word(&reply, 8)), (0, memory::ADDR_SPACE_REGMEM));
+    }
+    // 0x90e60101 returns NV_PMC_INTR_0 (0x100), ECC mask (0x0200_3000), NVLINK mask (0x0040_0000).
+    let (result, reply) = world.control(master, memory::CMD_MASTER_ERROR_INTR, &[0u8; 16]);
+    assert_eq!(
+        (
+            result,
+            word(&reply, 0),
+            word(&reply, 4),
+            word(&reply, 8),
+            word(&reply, 12)
+        ),
+        (0, 0x100, 0x0200_3000, 0x0200_3000, 0x0040_0000)
+    );
+    // RM_MAP_MEMORY and RM_UNMAP_MEMORY for 0xc361 (BAR0+0x810000, 64 KiB) and 0x90e6 (BAR0+0, 4 KiB).
+    for (handle, len, expected_addr) in [
+        (usermode, 0x1_0000u64, 0xec81_0000u64),
+        (master, 0x1000u64, 0xec00_0000u64),
+    ] {
+        let mut map = [0u8; 0x38];
+        put(&mut map, 0, client);
+        put(&mut map, 4, SUBDEVICE);
+        put(&mut map, 8, handle);
+        map[24..32].copy_from_slice(&len.to_le_bytes());
+        put(&mut map, 48, 5);
+        let (rc, out, _) = world.call(
+            &world.who.clone(),
+            escape::RM_MAP_MEMORY,
+            true,
+            &map,
+            &[],
+            &mut [],
+        );
+        assert_eq!(rc, 0);
+        assert_eq!(word(&out, 40), 0);
+        assert_eq!(
+            u64::from_le_bytes(out[32..40].try_into().unwrap()),
+            expected_addr
+        );
+        assert_eq!((word(&out, 44) >> 23) & 7, 6);
+        let mut unmap = [0u8; 0x20];
+        put(&mut unmap, 0, client);
+        put(&mut unmap, 4, SUBDEVICE);
+        put(&mut unmap, 8, handle);
+        unmap[16..24].copy_from_slice(&expected_addr.to_le_bytes());
+        let (rc, out, _) = world.call(
+            &world.who.clone(),
+            escape::RM_UNMAP_MEMORY,
+            true,
+            &unmap,
+            &[],
+            &mut [],
+        );
+        assert_eq!((rc, word(&out, 24)), (0, 0));
+    }
+}
+
+/// `NV_HOPPER_USERMODE_A_PARAMS.bBar1Mapping`: the doorbell is mapped from BAR1 where there is one, else from BAR0.
+#[test]
+fn usermode_doorbell_in_bar1() {
+    for (bar1_mapping, bar1_doorbell, expected) in [
+        (1u8, Some(0xd000_0000u64), 0xd000_0000u64),
+        (0, Some(0xd000_0000), 0xec81_0000),
+        (1, None, 0xec81_0000),
+    ] {
+        let mut world = World::new();
+        world.os.bar1_doorbell = bar1_doorbell;
+        let usermode = 0x5c00_0080;
+        assert_eq!(
+            world
+                .alloc(SUBDEVICE, usermode, 0xc761, &[bar1_mapping, 0])
+                .0,
+            0
+        );
+        let mut map = [0u8; 0x38];
+        put(&mut map, 0, world.client);
+        put(&mut map, 4, SUBDEVICE);
+        put(&mut map, 8, usermode);
+        map[24..32].copy_from_slice(&0x1_0000u64.to_le_bytes());
+        put(&mut map, 48, 5);
+        let (rc, out, _) = world.call(
+            &world.who.clone(),
+            escape::RM_MAP_MEMORY,
+            true,
+            &map,
+            &[],
+            &mut [],
+        );
+        assert_eq!((rc, word(&out, 40)), (0, 0));
+        assert_eq!(
+            u64::from_le_bytes(out[32..40].try_into().unwrap()),
+            expected
+        );
+        // a register mapping either way: uncached
+        assert_eq!((word(&out, 44) >> 23) & 7, 6);
+    }
+}
+
+/// When CE scrubbing times out during `NV01_MEMORY_LOCAL_USER` (`0x40`) allocation,
+/// rebuilding the shared CE3 runlist through `RunlistOwner` preserves already-scheduled RM
+/// CE3 channels (keeping `on_runlist` / `group.in_use` consistent), and `video_memory`
+/// fails closed without registering the memory object.
+#[test]
+fn scrub_teardown_preserves_scheduled_rm_ce3_channel_and_fails_closed() {
+    let mut world = World::new();
+    let client = world.client;
+    // Engine 12 = CE3 -> runlist 3 in `test_runlist`.
+    let ce3_rl = test_runlist(12).unwrap();
+    assert_eq!(
+        world
+            .alloc(
+                DEVICE,
+                TSG,
+                channel::CLASS_GROUP,
+                &group_params(0, SPACE, 12)
+            )
+            .0,
+        0
+    );
+    assert_eq!(
+        world.channel(TSG, CH0, &ChannelParams::workload(0, 0, 0)).0,
+        0
+    );
+    assert_eq!(
+        world
+            .alloc(CH0, 0x5c00_0060, channel::CLASS_COPY, &copy_params(1, 0xc))
+            .0,
+        0
+    );
+    assert_eq!(world.control(TSG, channel::CMD_SCHEDULE, &[1, 0, 0]).0, 0);
+    let sched_log = world.engine.take();
+    let expected_group = sched_log
+        .iter()
+        .find(|line| line.starts_with("runlist-group "))
+        .cloned()
+        .expect("scheduled CE3 group entry");
+    let expected_channel = sched_log
+        .iter()
+        .find(|line| line.starts_with("runlist-channel "))
+        .cloned()
+        .expect("scheduled CE3 channel entry");
+
+    // Simulate a CE scrub timeout that rebuilds the shared CE3 runlist through RunlistOwner.
+    world.engine.scrub_rebuild_runlist = Some(ce3_rl);
+    world.engine.fail = Some(("scrub", NvStatus(0x65)));
+    let mut video = hex("6303d0c10000000001c101000000000000000000000000000000001800000000000000000000000000000000000000000000000000000000000000000000000000002000000000000000200000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000");
+    put(&mut video, 0, client);
+    let scrub_handle = 0x5555_0040;
+    assert_eq!(
+        world
+            .alloc_in(client, DEVICE, scrub_handle, memory::CLASS_VIDEO, &video)
+            .0,
+        0x65
+    );
+    // The failed allocation must not have registered a memory object.
+    assert!(world
+        .node
+        .classes
+        .memory
+        .find(client, scrub_handle)
+        .is_none());
+    // The rebuilt runlist must still include the scheduled RM CE3 group & channel.
+    let rebuild_log = world.engine.take();
+    assert_eq!(
+        rebuild_log[1..],
+        [
+            format!("runlist-begin rl={ce3_rl:x}"),
+            expected_group,
+            expected_channel,
+            format!("runlist-submit rl={ce3_rl:x}"),
+        ]
+    );
+    assert!(
+        world
+            .node
+            .classes
+            .channels
+            .group(client, TSG)
+            .unwrap()
+            .in_use
+    );
+}
+
+fn gv11b() -> Gpu {
+    let mut facts = GpuFacts::new(0x15b0_00a2, 0x15b0_10de, 0x15b0_10de, 0xa2);
+    facts.video = Some(VideoRegion {
+        base: 0,
+        last: 0x7_ffff_ffff,
+    });
+    Gpu {
+        card: CardInfo {
+            valid: 0,
+            pci_info: PciInfo {
+                domain: 0,
+                bus: 0xb3,
+                slot: 0,
+                function: 0,
+                vendor_id: 0x10de,
+                device_id: 0x15b0,
+            },
+            gpu_id: GPU,
+            interrupt_line: 0xd3,
+            reg_address: 0xa900_0000,
+            reg_size: 0x100_0000,
+            fb_address: 0,
+            fb_size: 0x8_0000_0000,
+            minor_number: 0,
+            dev_name: [0; 10],
+        },
+        extra: 0,
+        excluded: false,
+        attached: None,
+        facts: Some(facts),
+        opens: 0,
+    }
+}
+
+#[test]
+fn gv11b_channel_and_engine_lifecycle_succeeds() {
+    let mut node = Box::new(Node::new());
+    node.gpus.add(gv11b()).unwrap();
+    node.gpu_open(0).unwrap();
+    let mut world = World {
+        node,
+        engine: RecordingEngine::default(),
+        os: TestOs::default(),
+        who: Caller {
+            owner: 0x1000,
+            pid: 0,
+            admin: false,
+            gpu_access: 1,
+            pinned: false,
+        },
+        client: 0,
+    };
+    world.client = world.root(0x1000);
+    let client = world.client;
+    world.populate(client);
+    world.engine.kernel.channel_blocks = 0b11;
+
+    world.compute_group(TSG, SHARE);
+    assert_eq!(
+        world
+            .channel(TSG, CH0, &ChannelParams::workload(0, NOTIFIER, SHARE))
+            .0,
+        0
+    );
+    assert_eq!(
+        world
+            .channel(TSG, CH1, &ChannelParams::workload(1, 0, SHARE))
+            .0,
+        0
+    );
+
+    let compute_obj = 0x5c00_0050;
+    let copy_obj = 0x5c00_0051;
+    let usermode_obj = 0x5c00_0080;
+    assert_eq!(
+        world
+            .alloc(CH0, compute_obj, channel::CLASS_COMPUTE, &[0; 16])
+            .0,
+        0
+    );
+    assert_eq!(
+        world
+            .alloc(CH1, copy_obj, channel::CLASS_COPY, &copy_params(0, 1))
+            .0,
+        0
+    );
+    assert_eq!(
+        world
+            .alloc(SUBDEVICE, usermode_obj, memory::CLASS_USERMODE, &[])
+            .0,
+        0
+    );
+
+    let mut q_comp = vec![0u8; 16];
+    put(&mut q_comp, 0, compute_obj);
+    let (rc, reply) = world.control(CH0, channel::CMD_CLASS_ENGINE_ID, &q_comp);
+    assert_eq!(
+        (rc, word(&reply, 4), word(&reply, 8), word(&reply, 12)),
+        (0, 0xc3c0, 0xc3c0, 1)
+    );
+
+    let mut q_copy = vec![0u8; 16];
+    put(&mut q_copy, 0, copy_obj);
+    let (rc, reply) = world.control(CH1, channel::CMD_CLASS_ENGINE_ID, &q_copy);
+    assert_eq!(
+        (rc, word(&reply, 4), word(&reply, 8), word(&reply, 12)),
+        (0, 0xc3b5, 0xc3b5, 0xa)
+    );
+
+    let (rc, tok0) = world.control(CH0, channel::CMD_WORK_SUBMIT_TOKEN, &[0; 4]);
+    assert_eq!((rc, word(&tok0, 0)), (0, 0x10));
+    let (rc, tok1) = world.control(CH1, channel::CMD_WORK_SUBMIT_TOKEN, &[0; 4]);
+    assert_eq!((rc, word(&tok1, 0)), (0, 0x11));
+
+    assert_eq!(world.free(usermode_obj), 0);
+    assert_eq!(world.free(copy_obj), 0);
+    assert_eq!(world.free(compute_obj), 0);
+    assert_eq!(world.free(CH1), 0);
+    assert_eq!(world.free(CH0), 0);
+    assert_eq!(world.free(TSG), 0);
+}
+
+#[test]
+fn gv11b_3d_and_twod_gr_classes_share_group_lifecycle() {
+    let mut node = Box::new(Node::new());
+    node.gpus.add(gv11b()).unwrap();
+    node.gpu_open(0).unwrap();
+    let mut world = World {
+        node,
+        engine: RecordingEngine::default(),
+        os: TestOs::default(),
+        who: Caller {
+            owner: 0x1000,
+            pid: 0,
+            admin: false,
+            gpu_access: 1,
+            pinned: false,
+        },
+        client: 0,
+    };
+    world.client = world.root(0x1000);
+    let client = world.client;
+    world.populate(client);
+    world.engine.kernel.channel_blocks = 0b11;
+
+    world.compute_group(TSG, SHARE);
+    assert_eq!(
+        world
+            .channel(TSG, CH0, &ChannelParams::workload(0, NOTIFIER, SHARE))
+            .0,
+        0
+    );
+    assert_eq!(
+        world
+            .channel(TSG, CH1, &ChannelParams::workload(1, 0, SHARE))
+            .0,
+        0
+    );
+
+    let obj_3d = 0x5c00_0060;
+    let obj_2d = 0x5c00_0061;
+    let obj_comp = 0x5c00_0062;
+    let obj_bad = 0x5c00_0063;
+    let obj_i2m = 0x5c00_0064;
+    assert_eq!(world.alloc(CH0, obj_3d, channel::CLASS_3D_VOLTA, &[]).0, 0);
+    assert_eq!(world.alloc(CH0, obj_2d, channel::CLASS_TWOD, &[]).0, 0);
+    assert_eq!(
+        world
+            .alloc(CH1, obj_comp, channel::CLASS_COMPUTE, &[0; 16])
+            .0,
+        0
+    );
+    // KEPLER_INLINE_TO_MEMORY_B: a graphics object like 0x902d, with the same context set-up.
+    assert_eq!(world.alloc(CH0, obj_i2m, 0xa140, &[]).0, 0);
+    assert_eq!(
+        world.alloc(CH0, obj_bad, 0xc097, &[]).0,
+        status::NOT_SUPPORTED.0
+    );
+
+    let gr_allocs: Vec<bool> = world
+        .engine
+        .take()
+        .into_iter()
+        .filter(|s| s.starts_with("gr-alloc "))
+        .map(|s| s.ends_with("first=1"))
+        .collect();
+    assert_eq!(gr_allocs, vec![true, false, false, false]);
+
+    assert_eq!(world.free(obj_i2m), 0);
+    assert_eq!(world.free(obj_3d), 0);
+    assert_eq!(world.free(obj_2d), 0);
+    assert_eq!(world.free(obj_comp), 0);
+    let gr_frees: Vec<bool> = world
+        .engine
+        .take()
+        .into_iter()
+        .filter(|s| s.starts_with("gr-free "))
+        .map(|s| s.ends_with("last=1"))
+        .collect();
+    assert_eq!(gr_frees, vec![false, false, false, true]);
+
+    assert_eq!(world.free(CH1), 0);
+    assert_eq!(world.free(CH0), 0);
+    assert_eq!(world.free(TSG), 0);
+}
+
+#[test]
+fn gv11b_sysmem_userd_channel_lifecycle_succeeds() {
+    let mut gpu = gv11b();
+    gpu.card.fb_size = 0;
+    gpu.facts.as_mut().unwrap().video = None;
+
+    let mut node = Box::new(Node::new());
+    node.gpus.add(gpu).unwrap();
+    node.gpu_open(0).unwrap();
+    let mut world = World {
+        node,
+        engine: RecordingEngine::default(),
+        os: TestOs::default(),
+        who: Caller {
+            owner: 0x1000,
+            pid: 0,
+            admin: false,
+            gpu_access: 1,
+            pinned: false,
+        },
+        client: 0,
+    };
+    world.client = world.root(0x1000);
+    let client = world.client;
+    world.engine.kernel.channel_blocks = 0b11;
+
+    let mut device = [0u8; 56];
+    put(&mut device, 4, client);
+    device[48] = 2;
+    assert_eq!(world.alloc_in(client, client, DEVICE, 0x80, &device).0, 0);
+    assert_eq!(
+        world.alloc_in(client, DEVICE, SUBDEVICE, 0x2080, &[0; 4]).0,
+        0
+    );
+    let space = hex("0000000048000000000000000000000000000000000000000000000000000000000000000000000000100000000000000000000000000000");
+    assert_eq!(
+        world
+            .alloc_in(client, DEVICE, SPACE, vaspace::CLASS_VASPACE, &space)
+            .0,
+        0
+    );
+    assert_eq!(
+        world
+            .node
+            .classes
+            .set_page_directory(client, SPACE, Some(DIRECTORY)),
+        status::OK
+    );
+    // GV11B has no dedicated VRAM: USERD and notifier both come from CLASS_SYSTEM.
+    assert_eq!(world.notifier(client, USERD, 0x20_0000), 0);
+    assert_eq!(world.notifier(client, NOTIFIER, 0x1000), 0);
+
+    world.compute_group(TSG, SHARE);
+    assert_eq!(
+        world
+            .channel(TSG, CH0, &ChannelParams::workload(0, NOTIFIER, SHARE))
+            .0,
+        0
+    );
+    let compute_obj = 0x5c00_0050;
+    let usermode_obj = 0x5c00_0080;
+    assert_eq!(
+        world
+            .alloc(CH0, compute_obj, channel::CLASS_COMPUTE, &[0; 16])
+            .0,
+        0
+    );
+    assert_eq!(
+        world
+            .alloc(SUBDEVICE, usermode_obj, memory::CLASS_USERMODE, &[])
+            .0,
+        0
+    );
+    assert!(world
+        .node
+        .classes
+        .channels
+        .set_context_bound(client, CH0, true));
+    assert_eq!(world.control(TSG, channel::CMD_SCHEDULE, &[1, 0, 0]).0, 0);
+
+    let ch = world.node.classes.channels.channel(client, CH0).unwrap();
+    let expected_userd = 0x8100_2000u64;
+    assert_eq!(ch.userd, expected_userd);
+    assert_eq!(ch.userd_aperture, Aperture::SystemCoherent);
+    assert_eq!(ch.userd_pages, 1);
+
+    let expected_words = fifo::userd_words(expected_userd, Aperture::SystemCoherent).unwrap();
+    assert_eq!(
+        world.engine.word(ch.instance.address, 0x08),
+        Some(expected_words[0])
+    );
+    assert_eq!(
+        world.engine.word(ch.instance.address, 0x0c),
+        Some(expected_words[1])
+    );
+    assert_eq!(
+        world.os.stored.get(&(1, 0x2000)).map(Vec::as_slice),
+        Some([0u8; fifo::USERD_BYTES].as_slice()),
+        "GV11B sysmem USERD slot must be zeroed via OsMemory kernel mapping"
+    );
+
+    let (rc, tok0) = world.control(CH0, channel::CMD_WORK_SUBMIT_TOKEN, &[0; 4]);
+    assert_eq!((rc, word(&tok0, 0)), (0, 0x10));
+
+    let log = world.engine.take();
+    assert!(
+        log.iter().all(|line| !line.starts_with("userd-clear")),
+        "GV11B sysmem USERD must not invoke BAR2 userd_clear: {log:?}"
+    );
+    let rl_line = log
+        .iter()
+        .find(|line| line.starts_with("runlist-channel "))
+        .expect("runlist-channel entry recorded");
+    let word0 = u32::from_str_radix(rl_line.split_whitespace().nth(1).unwrap(), 16).unwrap();
+    assert_eq!(
+        word0 & 0xc0,
+        0x80,
+        "expected SystemCoherent USERD aperture bits"
+    );
+
+    // Direct NV_ESC_RM_MAP_MEMORY on a sysmem USERD channel handle must fail cleanly
+    // instead of synthesizing a bogus Backing::Video BAR1 mapping.
+    let mut map = [0u8; 0x38];
+    put(&mut map, 0, client);
+    put(&mut map, 4, SUBDEVICE);
+    put(&mut map, 8, CH0);
+    map[24..32].copy_from_slice(&(fifo::USERD_BYTES as u64).to_le_bytes());
+    let (rc, out, _) = world.call(
+        &world.who.clone(),
+        escape::RM_MAP_MEMORY,
+        true,
+        &map,
+        &[],
+        &mut [],
+    );
+    assert_eq!(rc, 0);
+    assert_eq!(word(&out, 40), status::NOT_SUPPORTED.0);
+
+    assert_eq!(world.free(usermode_obj), 0);
+    assert_eq!(world.free(compute_obj), 0);
+    assert_eq!(world.free(CH0), 0);
+    assert_eq!(world.free(TSG), 0);
+}
+
+#[test]
+fn gv11b_sysmem_userd_resolves_distinct_dma_and_retains_pages_until_channel_free() {
+    let mut gpu = gv11b();
+    gpu.card.fb_size = 0;
+    gpu.facts.as_mut().unwrap().video = None;
+
+    let mut node = Box::new(Node::new());
+    node.gpus.add(gpu).unwrap();
+    node.gpu_open(0).unwrap();
+    let mut world = World {
+        node,
+        engine: RecordingEngine::default(),
+        os: TestOs::default(),
+        who: Caller {
+            owner: 0x1000,
+            pid: 0,
+            admin: false,
+            gpu_access: 1,
+            pinned: false,
+        },
+        client: 0,
+    };
+    world.client = world.root(0x1000);
+    let client = world.client;
+    world.engine.kernel.channel_blocks = 0b11;
+
+    let mut device = [0u8; 56];
+    put(&mut device, 4, client);
+    device[48] = 2;
+    assert_eq!(world.alloc_in(client, client, DEVICE, 0x80, &device).0, 0);
+    assert_eq!(
+        world.alloc_in(client, DEVICE, SUBDEVICE, 0x2080, &[0; 4]).0,
+        0
+    );
+    let space = hex("0000000048000000000000000000000000000000000000000000000000000000000000000000000000100000000000000000000000000000");
+    assert_eq!(
+        world
+            .alloc_in(client, DEVICE, SPACE, vaspace::CLASS_VASPACE, &space)
+            .0,
+        0
+    );
+    assert_eq!(
+        world
+            .node
+            .classes
+            .set_page_directory(client, SPACE, Some(DIRECTORY)),
+        status::OK
+    );
+
+    const USERD_B: u32 = 0x5c00_0099;
+    assert_eq!(world.notifier(client, USERD, 0x4000), 0); // token 1
+    assert_eq!(world.notifier(client, USERD_B, 0x4000), 0); // token 2
+    assert_eq!(world.notifier(client, NOTIFIER, 0x1000), 0); // token 3
+
+    world.compute_group(TSG, SHARE);
+
+    let p0 = ChannelParams {
+        error: 0,
+        gpfifo: 0x1_0000_0000,
+        flags: 0,
+        share: SHARE,
+        space: 0,
+        userd: USERD,
+        userd_offset: 0x2000,
+    }
+    .bytes();
+    let p1 = ChannelParams {
+        error: 0,
+        gpfifo: 0x1_0002_0000,
+        flags: 0,
+        share: SHARE,
+        space: 0,
+        userd: USERD_B,
+        userd_offset: 0x2000,
+    }
+    .bytes();
+    let p2 = ChannelParams {
+        error: 0,
+        gpfifo: 0x1_0004_0000,
+        flags: 0,
+        share: SHARE,
+        space: 0,
+        userd: USERD,
+        userd_offset: 0x2200,
+    }
+    .bytes();
+
+    assert_eq!(world.alloc(TSG, CH0, channel::CLASS_CHANNEL, &p0).0, 0);
+    assert_eq!(world.alloc(TSG, CH1, channel::CLASS_CHANNEL, &p1).0, 0);
+    const CH2: u32 = CH1 + 1;
+    assert_eq!(world.alloc(TSG, CH2, channel::CLASS_CHANNEL, &p2).0, 0);
+
+    let c0 = world.node.classes.channels.channel(client, CH0).unwrap();
+    let c1 = world.node.classes.channels.channel(client, CH1).unwrap();
+    let c2 = world.node.classes.channels.channel(client, CH2).unwrap();
+    assert_eq!(c0.userd, 0x8100_2000);
+    assert_eq!(c1.userd, 0x8200_2000);
+    assert_eq!(c2.userd, 0x8100_2200);
+    assert_ne!(c0.userd, c1.userd);
+    assert_eq!(
+        world.os.stored.get(&(1, 0x2000)).map(Vec::as_slice),
+        Some([0u8; fifo::USERD_BYTES].as_slice())
+    );
+    assert_eq!(
+        world.os.stored.get(&(2, 0x2000)).map(Vec::as_slice),
+        Some([0u8; fifo::USERD_BYTES].as_slice())
+    );
+
+    // Freeing USERD while CH0 and CH2 are still alive must retain token 1 as an orphan.
+    assert_eq!(world.free(USERD), 0);
+    assert!(!world.os.freed.contains(&1));
+
+    // Freeing CH0 still leaves CH2 holding token 1.
+    assert_eq!(world.free(CH0), 0);
+    assert!(!world.os.freed.contains(&1));
+
+    // Freeing CH2 releases the retained orphan pages for token 1 once.
+    assert_eq!(world.free(CH2), 0);
+    assert_eq!(world.os.freed.iter().filter(|&&t| t == 1).count(), 1);
+
+    assert_eq!(world.free(CH1), 0);
+    assert_eq!(world.free(TSG), 0);
+}
+
+#[test]
+fn gv11b_sysmem_userd_fails_when_page_dma_is_unsupported() {
+    let mut table = Table::new();
+    let mut engine = RecordingEngine::default();
+    let resolver = Fixed {
+        space: SpaceInfo {
+            handle: SPACE,
+            space: VaSpace {
+                externally_owned: true,
+                ..VaSpace::DEVICE_DEFAULT
+            },
+            directory: Some(DIRECTORY),
+        },
+        memory: MemoryInfo {
+            handle: USERD,
+            gpu: GPU,
+            size: 0x4000,
+            window: (0, 0x4000),
+            backing: Backing::System {
+                pages: 7,
+                contiguous: false,
+                cache: 0,
+                gpu_cacheable: false,
+                kernel_mapped: false,
+                shared: false,
+                pte_kind: 0,
+                spilled: false,
+            },
+        },
+    };
+    let group_params = group_params(0, SPACE, channel::ENGINE_GR0);
+    let generated = |_: u32, class: u32| Some(0x9900_0000 + class);
+    assert_eq!(
+        table.group_alloc(
+            &mut engine,
+            &resolver,
+            &channel::GroupRequest {
+                client: 1,
+                handle: 0x10,
+                gpu: GPU,
+                va_mode: 2,
+                params: &group_params,
+                internal: &generated,
+            },
+        ),
+        status::OK
+    );
+
+    let mut params = ChannelParams {
+        error: 0,
+        gpfifo: 0x1_0000_0000,
+        flags: 0,
+        share: 0,
+        space: 0,
+        userd: USERD,
+        userd_offset: 0,
+    }
+    .bytes();
+    let mut no_os = memory::NoOs;
+    assert_eq!(
+        table.channel_alloc(
+            &mut engine,
+            &mut no_os,
+            &resolver,
+            &|_| Some(1),
+            &mut channel::ChannelRequest {
+                class: channel::CLASS_CHANNEL,
+                client: 1,
+                handle: 0x20,
+                parent: 0x10,
+                parent_is_group: true,
+                va_mode: 0,
+                gpu: GPU,
+                admin: false,
+                allow_sysmem_userd: true,
+                owner: channel::IsolationId(1),
+                userd_owner: channel::UserdFileOwner(1),
+                params: &mut params,
+                internal: &generated,
+            },
+        ),
+        status::NOT_SUPPORTED
+    );
+}
+
+#[test]
+fn gv11b_sysmem_userd_context_dma_alias_retains_pages_until_channel_free() {
+    let mut gpu = gv11b();
+    gpu.card.fb_size = 0;
+    gpu.facts.as_mut().unwrap().video = None;
+
+    let mut node = Box::new(Node::new());
+    node.gpus.add(gpu).unwrap();
+    node.gpu_open(0).unwrap();
+    let mut world = World {
+        node,
+        engine: RecordingEngine::default(),
+        os: TestOs::default(),
+        who: Caller {
+            owner: 0x1000,
+            pid: 0,
+            admin: false,
+            gpu_access: 1,
+            pinned: false,
+        },
+        client: 0,
+    };
+    world.client = world.root(0x1000);
+    let client = world.client;
+    world.engine.kernel.channel_blocks = 0b11;
+
+    let mut device = [0u8; 56];
+    put(&mut device, 4, client);
+    device[48] = 2;
+    assert_eq!(world.alloc_in(client, client, DEVICE, 0x80, &device).0, 0);
+    assert_eq!(
+        world.alloc_in(client, DEVICE, SUBDEVICE, 0x2080, &[0; 4]).0,
+        0
+    );
+    let space = hex("0000000048000000000000000000000000000000000000000000000000000000000000000000000000100000000000000000000000000000");
+    assert_eq!(
+        world
+            .alloc_in(client, DEVICE, SPACE, vaspace::CLASS_VASPACE, &space)
+            .0,
+        0
+    );
+    assert_eq!(
+        world
+            .node
+            .classes
+            .set_page_directory(client, SPACE, Some(DIRECTORY)),
+        status::OK
+    );
+
+    assert_eq!(world.notifier(client, USERD, 0x4000), 0); // token 1
+    assert_eq!(world.notifier(client, NOTIFIER, 0x1000), 0); // token 2
+
+    // Bind a ContextDma (class 0x2) alias covering all of USERD (offset 0, limit 0x3fff) and pass
+    // the alias to the channel.
+    const CTX_DMA: u32 = 0x5c00_0077;
+    let mut ctx_params = [0u8; 32];
+    put(&mut ctx_params, 8, USERD);
+    ctx_params[24..32].copy_from_slice(&0x3fffu64.to_le_bytes());
+    assert_eq!(world.alloc(DEVICE, CTX_DMA, 0x2, &ctx_params).0, 0);
+
+    world.compute_group(TSG, SHARE);
+    let ch_params = ChannelParams {
+        error: 0,
+        gpfifo: 0x1_0000_0000,
+        flags: 0,
+        share: SHARE,
+        space: 0,
+        userd: CTX_DMA,
+        userd_offset: 0x2000,
+    }
+    .bytes();
+    assert_eq!(
+        world.alloc(TSG, CH0, channel::CLASS_CHANNEL, &ch_params).0,
+        0
+    );
+    let ch = world.node.classes.channels.channel(client, CH0).unwrap();
+    assert_eq!(ch.userd_memory, USERD);
+    assert_eq!(ch.userd, 0x8100_2000);
+
+    // An alias of a window of USERD (offset 0x1000, limit 0x1fff): the USERD offset counts from the
+    // window's start, and the record has to fit the window.
+    const CTX_WIN: u32 = 0x5c00_0078;
+    let mut win_params = [0u8; 32];
+    put(&mut win_params, 8, USERD);
+    win_params[16..24].copy_from_slice(&0x1000u64.to_le_bytes());
+    win_params[24..32].copy_from_slice(&0x1fffu64.to_le_bytes());
+    assert_eq!(world.alloc(DEVICE, CTX_WIN, 0x2, &win_params).0, 0);
+    let in_window = |userd_offset| {
+        ChannelParams {
+            error: 0,
+            gpfifo: 0x1_0000_0000,
+            flags: 0,
+            share: SHARE,
+            space: 0,
+            userd: CTX_WIN,
+            userd_offset,
+        }
+        .bytes()
+    };
+    // 0x1f00 + 512 bytes passes the window's end (and would fit USERD itself).
+    assert_eq!(
+        world
+            .alloc(TSG, CH1, channel::CLASS_CHANNEL, &in_window(0x1f00))
+            .0,
+        status::INVALID_ARGUMENT.0
+    );
+    assert_eq!(
+        world
+            .alloc(TSG, CH1, channel::CLASS_CHANNEL, &in_window(0x1200))
+            .0,
+        0
+    );
+    let ch = world.node.classes.channels.channel(client, CH1).unwrap();
+    assert_eq!(ch.userd_memory, USERD);
+    assert_eq!(ch.userd, 0x8100_2200);
+    assert_eq!(world.free(CH1), 0);
+    assert_eq!(world.free(CTX_WIN), 0);
+    // A window that starts inside a 512-byte slot: offset 0 lies in the window, but the slot
+    // USERD is cleared through (0x1000) starts before it, so the channel is refused.
+    put(&mut win_params, 8, USERD);
+    win_params[16..24].copy_from_slice(&0x1100u64.to_le_bytes());
+    assert_eq!(world.alloc(DEVICE, CTX_WIN, 0x2, &win_params).0, 0);
+    assert_eq!(
+        world
+            .alloc(TSG, CH1, channel::CLASS_CHANNEL, &in_window(0))
+            .0,
+        status::INVALID_ARGUMENT.0
+    );
+    assert_eq!(
+        world
+            .alloc(TSG, CH1, channel::CLASS_CHANNEL, &in_window(0x100))
+            .0,
+        0
+    );
+    assert_eq!(
+        world
+            .node
+            .classes
+            .channels
+            .channel(client, CH1)
+            .unwrap()
+            .userd,
+        0x8100_1200
+    );
+    assert_eq!(world.free(CH1), 0);
+    assert_eq!(world.free(CTX_WIN), 0);
+
+    // Freeing the underlying USERD object directly (while CTX_DMA and CH0 exist) must retain token 1.
+    assert_eq!(world.free(USERD), 0);
+    assert!(!world.os.freed.contains(&1));
+
+    // Freeing CTX_DMA must still keep token 1 alive for CH0.
+    assert_eq!(world.free(CTX_DMA), 0);
+    assert!(!world.os.freed.contains(&1));
+
+    // Freeing CH0 releases token 1 once.
+    assert_eq!(world.free(CH0), 0);
+    assert_eq!(world.os.freed.iter().filter(|&&t| t == 1).count(), 1);
+    assert_eq!(world.free(TSG), 0);
+}
+
+#[test]
+fn gv11b_sysmem_userd_cross_gpu_orphan_releases_on_channel_free() {
+    let mut gpu0 = v100();
+    gpu0.card.minor_number = 0;
+
+    let mut gpu1 = gv11b();
+    gpu1.card.gpu_id = GPU + 1;
+    gpu1.card.pci_info.bus = 0xb4;
+    gpu1.card.minor_number = 1;
+    gpu1.card.fb_size = 0;
+    gpu1.facts.as_mut().unwrap().video = None;
+
+    let mut node = Box::new(Node::new());
+    node.gpus.add(gpu0).unwrap();
+    node.gpus.add(gpu1).unwrap();
+    node.gpu_open(0).unwrap();
+    node.gpu_open(1).unwrap();
+    let mut world = World {
+        node,
+        engine: RecordingEngine::default(),
+        os: TestOs::default(),
+        who: Caller {
+            owner: 0x1000,
+            pid: 0,
+            admin: false,
+            gpu_access: 0b11,
+            pinned: false,
+        },
+        client: 0,
+    };
+    world.client = world.root(0x1000);
+    let client = world.client;
+    world.engine.kernel.channel_blocks = 0b11;
+
+    // GPU 0 (V100): device + sysmem USERD allocation.
+    let mut device0 = [0u8; 56];
+    put(&mut device0, 4, client);
+    device0[48] = 2;
+    assert_eq!(world.alloc_in(client, client, DEVICE, 0x80, &device0).0, 0);
+    assert_eq!(world.notifier(client, USERD, 0x4000), 0); // token 1 (gpu0)
+
+    // GPU 1 (GV11B): device, subdevice, space, TSG, share, and channel using GPU 0's sysmem USERD.
+    const DEVICE_B: u32 = 0x5c00_0101;
+    const SUBDEVICE_B: u32 = 0x5c00_0102;
+    const SPACE_B: u32 = 0x5c00_0103;
+    const TSG_B: u32 = 0x5c00_0110;
+    const SHARE_B: u32 = 0x5c00_0111;
+    const CH_B: u32 = 0x5c00_0120;
+
+    let mut device1 = [0u8; 56];
+    put(&mut device1, 0, 1);
+    put(&mut device1, 4, client);
+    device1[48] = 2;
+    assert_eq!(
+        world.alloc_in(client, client, DEVICE_B, 0x80, &device1).0,
+        0
+    );
+    assert_eq!(
+        world
+            .alloc_in(client, DEVICE_B, SUBDEVICE_B, 0x2080, &[0; 4])
+            .0,
+        0
+    );
+    let space = hex("0000000048000000000000000000000000000000000000000000000000000000000000000000000000100000000000000000000000000000");
+    assert_eq!(
+        world
+            .alloc_in(client, DEVICE_B, SPACE_B, vaspace::CLASS_VASPACE, &space)
+            .0,
+        0
+    );
+    assert_eq!(
+        world
+            .node
+            .classes
+            .set_page_directory(client, SPACE_B, Some(DIRECTORY)),
+        status::OK
+    );
+
+    let gp = group_params(0, SPACE_B, channel::ENGINE_GR0);
+    assert_eq!(world.alloc(DEVICE_B, TSG_B, channel::CLASS_GROUP, &gp).0, 0);
+    let sp = share_params(SPACE_B, 0, 0);
+    assert_eq!(world.alloc(TSG_B, SHARE_B, channel::CLASS_SHARE, &sp).0, 0);
+
+    let ch_params = ChannelParams {
+        error: 0,
+        gpfifo: 0x1_0000_0000,
+        flags: 0,
+        share: SHARE_B,
+        space: 0,
+        userd: USERD,
+        userd_offset: 0x2000,
+    }
+    .bytes();
+    assert_eq!(
+        world
+            .alloc(TSG_B, CH_B, channel::CLASS_CHANNEL, &ch_params)
+            .0,
+        0
+    );
+
+    // Freeing GPU 0's USERD retains the orphan across GPUs while GPU 1's channel is live.
+    assert_eq!(world.free(USERD), 0);
+    assert!(!world.os.freed.contains(&1));
+
+    // Freeing GPU 1's channel releases token 1 once cleanly.
+    assert_eq!(world.free(CH_B), 0);
+    assert_eq!(world.os.freed.iter().filter(|&&t| t == 1).count(), 1);
+    assert_eq!(world.free(TSG_B), 0);
+}
+
+#[test]
+fn gv100_rejects_sysmem_userd() {
+    let mut world = World::bare();
+    let client = world.client;
+    world.engine.kernel.channel_blocks = 0b11;
+
+    let mut device = [0u8; 56];
+    put(&mut device, 4, client);
+    device[48] = 2;
+    assert_eq!(world.alloc_in(client, client, DEVICE, 0x80, &device).0, 0);
+    assert_eq!(
+        world.alloc_in(client, DEVICE, SUBDEVICE, 0x2080, &[0; 4]).0,
+        0
+    );
+    let space = hex("0000000048000000000000000000000000000000000000000000000000000000000000000000000000100000000000000000000000000000");
+    assert_eq!(
+        world
+            .alloc_in(client, DEVICE, SPACE, vaspace::CLASS_VASPACE, &space)
+            .0,
+        0
+    );
+    assert_eq!(
+        world
+            .node
+            .classes
+            .set_page_directory(client, SPACE, Some(DIRECTORY)),
+        status::OK
+    );
+    assert_eq!(world.notifier(client, USERD, 0x20_0000), 0);
+    assert_eq!(world.notifier(client, NOTIFIER, 0x1000), 0);
+
+    world.compute_group(TSG, SHARE);
+    assert_eq!(
+        world
+            .channel(TSG, CH0, &ChannelParams::workload(0, NOTIFIER, SHARE))
+            .0,
+        status::NOT_SUPPORTED.0
+    );
+}
+
+#[test]
+fn gv11b_sysmem_userd_orphan_retained_while_retire_pending_and_released_on_recovery() {
+    let mut gpu = gv11b();
+    gpu.card.fb_size = 0;
+    gpu.facts.as_mut().unwrap().video = None;
+
+    let mut node = Box::new(Node::new());
+    node.gpus.add(gpu).unwrap();
+    node.gpu_open(0).unwrap();
+    let mut world = World {
+        node,
+        engine: RecordingEngine::default(),
+        os: TestOs::default(),
+        who: Caller {
+            owner: 0x1000,
+            pid: 0,
+            admin: false,
+            gpu_access: 1,
+            pinned: false,
+        },
+        client: 0,
+    };
+    world.client = world.root(0x1000);
+    let client = world.client;
+    world.engine.kernel.channel_blocks = 0b11;
+
+    let mut device = [0u8; 56];
+    put(&mut device, 4, client);
+    device[48] = 2;
+    assert_eq!(world.alloc_in(client, client, DEVICE, 0x80, &device).0, 0);
+    assert_eq!(
+        world.alloc_in(client, DEVICE, SUBDEVICE, 0x2080, &[0; 4]).0,
+        0
+    );
+    let space = hex("0000000048000000000000000000000000000000000000000000000000000000000000000000000000100000000000000000000000000000");
+    assert_eq!(
+        world
+            .alloc_in(client, DEVICE, SPACE, vaspace::CLASS_VASPACE, &space)
+            .0,
+        0
+    );
+    assert_eq!(
+        world
+            .node
+            .classes
+            .set_page_directory(client, SPACE, Some(DIRECTORY)),
+        status::OK
+    );
+
+    assert_eq!(world.notifier(client, USERD, 0x4000), 0); // token 1
+    assert_eq!(world.notifier(client, NOTIFIER, 0x1000), 0); // token 2
+
+    world.compute_group(TSG, SHARE);
+    let p0 = ChannelParams {
+        error: 0,
+        gpfifo: 0x1_0000_0000,
+        flags: 0,
+        share: SHARE,
+        space: 0,
+        userd: USERD,
+        userd_offset: 0x2000,
+    }
+    .bytes();
+    assert_eq!(world.alloc(TSG, CH0, channel::CLASS_CHANNEL, &p0).0, 0);
+    assert!(world
+        .node
+        .classes
+        .channels
+        .set_context_bound(client, CH0, true));
+    assert_eq!(world.control(TSG, channel::CMD_SCHEDULE, &[1, 0, 0]).0, 0);
+
+    // Free USERD before channel teardown; orphan pages for token 1 stay retained.
+    assert_eq!(world.free(USERD), 0);
+    assert!(world.node.classes.memory.has_system_orphan(1));
+    assert!(!world.os.freed.contains(&1));
+
+    // Pending runlist blocks confirmation during channel teardown -> channel becomes retire_pending.
+    world.engine.fail = Some(("runlist-begin", NvStatus(0x65)));
+    assert_eq!(world.free(CH0), 0);
+    assert!(world
+        .node
+        .classes
+        .channels
+        .channels
+        .iter()
+        .flatten()
+        .any(|c| c.retire_pending && c.userd_pages == 1));
+    assert!(world.node.classes.memory.has_system_orphan(1));
+    assert!(!world.os.freed.contains(&1));
+
+    // Once pending runlist clears, reaping via subsequent control drains the orphaned USERD.
+    world.engine.fail = None;
+    let mut timeslice = [0u8; 8];
+    timeslice[..8].copy_from_slice(&1024u64.to_le_bytes());
+    assert_eq!(
+        world.control(TSG, channel::CMD_SET_TIMESLICE, &timeslice).0,
+        0
+    );
+    assert!(
+        world
+            .node
+            .classes
+            .channels
+            .channels
+            .iter()
+            .flatten()
+            .count()
+            == 0
+    );
+    assert!(!world.node.classes.memory.has_system_orphan(1));
+    assert_eq!(world.os.freed.iter().filter(|&&t| t == 1).count(), 1);
+}
+
+/// A GV11B world with one compute group TSG and one channel CH0 in it, not scheduled.
+fn f17_base() -> World {
+    let mut gpu = gv11b();
+    gpu.card.fb_size = 0;
+    gpu.facts.as_mut().unwrap().video = None;
+    let mut node = Box::new(Node::new());
+    node.gpus.add(gpu).unwrap();
+    node.gpu_open(0).unwrap();
+    let mut world = World {
+        node,
+        engine: RecordingEngine::default(),
+        os: TestOs::default(),
+        who: Caller {
+            owner: 0x1000,
+            pid: 0,
+            admin: false,
+            gpu_access: 1,
+            pinned: false,
+        },
+        client: 0,
+    };
+    world.client = world.root(0x1000);
+    let client = world.client;
+    world.engine.kernel.channel_blocks = 0b11;
+    let mut device = [0u8; 56];
+    put(&mut device, 4, client);
+    device[48] = 2;
+    assert_eq!(world.alloc_in(client, client, DEVICE, 0x80, &device).0, 0);
+    assert_eq!(
+        world.alloc_in(client, DEVICE, SUBDEVICE, 0x2080, &[0; 4]).0,
+        0
+    );
+    let space = hex("0000000048000000000000000000000000000000000000000000000000000000000000000000000000100000000000000000000000000000");
+    assert_eq!(
+        world
+            .alloc_in(client, DEVICE, SPACE, vaspace::CLASS_VASPACE, &space)
+            .0,
+        0
+    );
+    assert_eq!(
+        world
+            .node
+            .classes
+            .set_page_directory(client, SPACE, Some(DIRECTORY)),
+        status::OK
+    );
+    assert_eq!(world.notifier(client, USERD, 0x4000), 0);
+    world.compute_group(TSG, SHARE);
+    let p0 = ChannelParams {
+        error: 0,
+        gpfifo: 0x1_0000_0000,
+        flags: 0,
+        share: SHARE,
+        space: 0,
+        userd: USERD,
+        userd_offset: 0x2000,
+    }
+    .bytes();
+    assert_eq!(world.alloc(TSG, CH0, channel::CLASS_CHANNEL, &p0).0, 0);
+    world
+}
+
+/// [`f17_base`] with CH0 context-bound and the group scheduled.
+fn f17_world() -> World {
+    let mut world = f17_base();
+    let client = world.client;
+    assert!(world
+        .node
+        .classes
+        .channels
+        .set_context_bound(client, CH0, true));
+    assert_eq!(world.control(TSG, channel::CMD_SCHEDULE, &[1, 0, 0]).0, 0);
+    world
+}
+
+fn f17_group_buffers(world: &World) -> Vec<u64> {
+    let group = world
+        .node
+        .classes
+        .channels
+        .group(world.client, TSG)
+        .unwrap();
+    group.method_buffers.to_vec()
+}
+
+// A freed group's method buffers go back to the engine, so an alloc/free loop
+// cannot drain the internal VRAM arena.
+#[test]
+fn group_free_hands_its_method_buffers_back_for_reuse() {
+    let mut world = f17_world();
+    let buffers = f17_group_buffers(&world);
+    assert_eq!(world.free(CH0), 0);
+    assert_eq!(world.free(TSG), 0);
+    assert_eq!(world.engine.reused, buffers);
+}
+
+// While a retired channel may still be on an in-flight runlist, its RAMFC still
+// names the group's method buffers; they must not be reused.
+#[test]
+fn group_free_keeps_method_buffers_while_a_retired_channel_may_reach_them() {
+    let mut world = f17_world();
+    world.engine.fail = Some(("runlist-begin", NvStatus(0x65)));
+    assert_eq!(world.free(CH0), 0);
+    assert!(world
+        .node
+        .classes
+        .channels
+        .channels
+        .iter()
+        .flatten()
+        .any(|c| c.retire_pending));
+    assert_eq!(world.free(TSG), 0);
+    assert!(world.engine.reused.is_empty());
+}
+
+/// A free whose preempt timed out keeps the instance. A later runlist without the channel does not
+/// show that the group left the GPU: the instance is freed only after a confirmed preempt.
+#[test]
+fn a_retired_channel_keeps_its_instance_until_a_preempt_is_confirmed() {
+    let mut world = f17_world();
+    world.compute_group(OTHER_TSG, 0x5c00_0041);
+    let schedule = |world: &mut World| {
+        let result = world.control(OTHER_TSG, channel::CMD_SCHEDULE, &[1, 0, 0]);
+        assert_eq!(result.0, 0);
+        let mut log = world.engine.take();
+        log.retain(|line| {
+            ["runlist-submit", "preempt", "unbind", "instance-free"]
+                .iter()
+                .any(|step| line.starts_with(step))
+        });
+        log
+    };
+    world.engine.fail = Some(("preempt", NvStatus(0x65)));
+    assert_eq!(world.free(CH0), 0);
+    world.engine.take();
+    let log = schedule(&mut world);
+    assert_eq!(log.len(), 2, "{log:?}");
+    assert_eq!(log[0], "runlist-submit rl=0");
+    assert!(log[1].starts_with("preempt"), "{log:?}");
+
+    world.engine.fail = None;
+    let log = schedule(&mut world);
+    assert_eq!(log.len(), 4, "{log:?}");
+    assert_eq!(log[0], "runlist-submit rl=0");
+    assert!(log[1].starts_with("preempt"), "{log:?}");
+    assert!(log[2].starts_with("unbind"), "{log:?}");
+    assert!(log[3].starts_with("instance-free"), "{log:?}");
+}
+
+const OTHER_TSG: u32 = 0x5c00_0040;
+
+/// Allocates a channel of a group that can be scheduled, and gives its hardware id.
+fn ready_member(world: &mut World, group: u32, share: u32, handle: u32, slot: u64) -> u32 {
+    let params = ChannelParams::workload(slot, 0, share);
+    assert_eq!(world.channel(group, handle, &params).0, 0);
+    let channels = &mut world.node.classes.channels;
+    assert!(channels.set_context_bound(world.client, handle, true));
+    channels.channel(world.client, handle).unwrap().id
+}
+
+/// Retired channels are unbound while the members that still run are off. A failed disable, or
+/// unbinds that all fail, keep both of them.
+#[test]
+fn retired_channels_are_unbound_before_their_group_runs_again() {
+    let mut world = World::new();
+    let ids = two_retired_and_a_live_member(&mut world);
+    let live = ids[2];
+    let schedule = |world: &mut World, fail: Option<(&'static str, NvStatus)>| {
+        world.engine.fail = fail;
+        world.control(OTHER_TSG, channel::CMD_SCHEDULE, &[1, 0, 0]);
+        let log = world.engine.take();
+        let submit = log
+            .iter()
+            .position(|line| line.starts_with("runlist-submit"));
+        log[submit.expect("a submission")..].to_vec()
+    };
+    for step in ["preempt", "disable", "unbind"] {
+        let log = schedule(&mut world, Some((step, NvStatus(0x65))));
+        assert!(
+            !log.iter().any(|line| line.starts_with("instance-free")),
+            "{step}: {log:?}"
+        );
+        assert_eq!(
+            log.iter().any(|line| line.starts_with("unbind")),
+            step == "unbind",
+            "{step}: {log:?}"
+        );
+    }
+    let log = schedule(&mut world, None);
+    let at = |prefix: &str| {
+        let line = log.iter().position(|line| line.starts_with(prefix));
+        line.unwrap_or_else(|| panic!("no {prefix}: {log:?}"))
+    };
+    let (off, on) = (
+        format!("disable ch={live:x}"),
+        format!("enable ch={live:x}"),
+    );
+    assert!(at(&off) < at("preempt"), "{log:?}");
+    assert!(at("preempt") < at("unbind"), "{log:?}");
+    assert!(at(&format!("unbind ch={:x}", ids[0])) < at(&on), "{log:?}");
+    assert!(at(&format!("unbind ch={:x}", ids[1])) < at(&on), "{log:?}");
+    let count = |prefix: &str| log.iter().filter(|line| line.starts_with(prefix)).count();
+    assert_eq!(count("instance-free"), 2, "{log:?}");
+}
+
+/// Two channels of `TSG` that are retired, one that still runs, and `OTHER_TSG` with no channel. Gives
+/// the hardware ids of the three.
+fn two_retired_and_a_live_member(world: &mut World) -> [u32; 3] {
+    world.compute_group(TSG, SHARE);
+    world.compute_group(OTHER_TSG, 0x5c00_0041);
+    let mut slot = 0;
+    let ids = [CH0, CH1, 0x5c00_0028].map(|handle| {
+        slot += 1;
+        ready_member(world, TSG, SHARE, handle, slot - 1)
+    });
+    assert_eq!(world.control(TSG, channel::CMD_SCHEDULE, &[1, 0, 0]).0, 0);
+    world.engine.fail = Some(("preempt", NvStatus(0x65)));
+    assert_eq!(world.free(CH0), 0);
+    assert_eq!(world.free(CH1), 0);
+    world.engine.fail = None;
+    ids
+}
+
+/// A schedule of `OTHER_TSG`, and what it does to the channels after the runlist submission.
+fn cleanup_steps(world: &mut World) -> Vec<String> {
+    world.engine.take();
+    world.control(OTHER_TSG, channel::CMD_SCHEDULE, &[1, 0, 0]);
+    let mut log = world.engine.take();
+    let submit = log
+        .iter()
+        .position(|line| line.starts_with("runlist-submit"));
+    log.drain(..=submit.expect("a submission"));
+    log.retain(|line| {
+        ["disable", "preempt", "unbind", "enable", "instance-free"]
+            .iter()
+            .any(|step| line.starts_with(step))
+    });
+    // The step and its channel or group, without the address and the wait.
+    log.iter()
+        .map(|line| line.split(' ').take(2).collect::<Vec<_>>().join(" "))
+        .collect()
+}
+
+/// A retired channel whose unbind fails does not keep the others of its group. It waits for the
+/// next submission, and the group is stopped one time in each pass.
+#[test]
+fn a_failed_unbind_keeps_only_its_own_retired_channel() {
+    for failing in [0, 1] {
+        let mut world = World::new();
+        let ids = two_retired_and_a_live_member(&mut world);
+        let (kept, freed, live) = (ids[failing], ids[1 - failing], ids[2]);
+        world.engine.fail_unbind = Some(kept);
+        assert_eq!(
+            cleanup_steps(&mut world),
+            [
+                format!("disable ch={live:x}"),
+                "preempt group=0".into(),
+                format!("unbind ch={:x}", ids[0]),
+                format!("unbind ch={:x}", ids[1]),
+                format!("enable ch={live:x}"),
+                format!("instance-free ch={freed:x}"),
+            ]
+        );
+        world.engine.fail_unbind = None;
+        assert_eq!(
+            cleanup_steps(&mut world),
+            [
+                format!("disable ch={live:x}"),
+                "preempt group=0".into(),
+                format!("unbind ch={kept:x}"),
+                format!("enable ch={live:x}"),
+                format!("instance-free ch={kept:x}"),
+            ]
+        );
+    }
+}
+
+/// Where a preempt confirms nothing, the cleanup leaves the group alone: the retired channels are
+/// unbound and released after the submission, and one whose unbind fails stays.
+#[test]
+fn a_runlist_without_a_confirmed_preempt_only_unbinds_its_retired_channels() {
+    let mut world = World::new();
+    let ids = two_retired_and_a_live_member(&mut world);
+    world.engine.unconfirmed_runlist = Some(0);
+    world.engine.fail_unbind = Some(ids[0]);
+    assert_eq!(
+        cleanup_steps(&mut world),
+        [
+            format!("unbind ch={:x}", ids[0]),
+            format!("unbind ch={:x}", ids[1]),
+            format!("instance-free ch={:x}", ids[1]),
+        ]
+    );
+    world.engine.fail_unbind = None;
+    assert_eq!(
+        cleanup_steps(&mut world),
+        [
+            format!("unbind ch={:x}", ids[0]),
+            format!("instance-free ch={:x}", ids[0]),
+        ]
+    );
+}
+
+/// The free of a channel also releases a retired channel of its group. The member that still runs
+/// is enabled only after both are unbound.
+#[test]
+fn a_free_that_releases_a_retired_channel_keeps_its_group_off() {
+    let mut world = World::new();
+    world.compute_group(TSG, SHARE);
+    const CH2: u32 = 0x5c00_0028;
+    let ids: Vec<u32> = [CH0, CH1, CH2]
+        .iter()
+        .zip(0..)
+        .map(|(&handle, slot)| ready_member(&mut world, TSG, SHARE, handle, slot))
+        .collect();
+    assert_eq!(world.control(TSG, channel::CMD_SCHEDULE, &[1, 0, 0]).0, 0);
+    world.engine.fail = Some(("preempt", NvStatus(0x65)));
+    assert_eq!(world.free(CH0), 0);
+    world.engine.fail = None;
+    world.engine.take();
+
+    assert_eq!(world.free(CH1), 0);
+    let log = world.engine.take();
+    let at = |line: String| {
+        let found = log.iter().position(|entry| *entry == line);
+        found.unwrap_or_else(|| panic!("no {line}: {log:?}"))
+    };
+    let on = at(format!("enable ch={:x}", ids[2]));
+    assert!(at(format!("unbind ch={:x}", ids[0])) < on, "{log:?}");
+    assert!(at(format!("unbind ch={:x}", ids[1])) < on, "{log:?}");
+}
+
+/// The retired channels of two groups alternate in the table. Each submission preempts each of the
+/// groups one time, also when the preempt fails.
+#[test]
+fn retired_channels_of_alternating_groups_need_one_preempt_for_each_group() {
+    let mut world = World::new();
+    const GROUPS: [(u32, u32); 3] = [
+        (TSG, SHARE),
+        (0x5c00_0040, 0x5c00_0041),
+        (0x5c00_0050, 0x5c00_0051),
+    ];
+    for (group, share) in GROUPS {
+        world.compute_group(group, share);
+    }
+    let handles = [CH0, CH1, 0x5c00_0028, 0x5c00_0029];
+    for (slot, handle) in (0..).zip(handles) {
+        let (group, share) = GROUPS[slot as usize % 2];
+        ready_member(&mut world, group, share, handle, slot);
+    }
+    for (group, _) in &GROUPS[..2] {
+        let scheduled = world.control(*group, channel::CMD_SCHEDULE, &[1, 0, 0]);
+        assert_eq!(scheduled.0, 0);
+    }
+    world.engine.fail = Some(("preempt", NvStatus(0x65)));
+    for handle in handles {
+        assert_eq!(world.free(handle), 0);
+    }
+    for (fail, freed) in [(world.engine.fail, 0), (None, 4)] {
+        world.engine.fail = fail;
+        world.engine.take();
+        world.control(GROUPS[2].0, channel::CMD_SCHEDULE, &[1, 0, 0]);
+        let log = world.engine.take();
+        let count = |prefix: &str| log.iter().filter(|line| line.starts_with(prefix)).count();
+        assert_eq!(count("preempt"), 2, "{log:?}");
+        assert_eq!(count("instance-free"), freed, "{log:?}");
+    }
+}
+
+// The engine takes a freed block back only if the arena handed it out and it is
+// not free already (a double free would give one block to two channels).
+#[test]
+fn reusable_block_takes_only_an_arena_block_that_is_not_free() {
+    let low = 0x7_e000_0000;
+    assert!(channel::reusable_block(0x7_e000_1000, low, &[]));
+    assert!(channel::reusable_block(low, low, &[0x7_e000_1000]));
+    assert!(!channel::reusable_block(
+        0x7_e000_1000,
+        low,
+        &[0x7_e000_1000]
+    ));
+    assert!(!channel::reusable_block(0x7_e000_1800, low, &[]));
+    assert!(!channel::reusable_block(low - 0x1000, low, &[]));
+    assert!(!channel::reusable_block(0, low, &[]));
+}
+
+#[test]
+fn reusable_block_refuses_zero_at_the_arena_floor() {
+    assert!(!channel::reusable_block(0, 0, &[]));
+}
+
+// FECS can hold the instance of any member of the faulting TSG; RC must treat a
+// sibling as the faulting context and another group's channel as not.
+#[test]
+fn same_group_instance_matches_siblings_only() {
+    let mut world = f17_base();
+    let ch = |offset: u64| {
+        ChannelParams {
+            error: 0,
+            gpfifo: 0x1_0000_0000 + offset * 0x10,
+            flags: 0,
+            share: SHARE,
+            space: 0,
+            userd: USERD,
+            userd_offset: offset,
+        }
+        .bytes()
+    };
+    assert_eq!(
+        world.alloc(TSG, CH1, channel::CLASS_CHANNEL, &ch(0x3000)).0,
+        0
+    );
+    const TSG_B: u32 = 0x5c00_0040;
+    const SHARE_B: u32 = 0x5c00_0041;
+    const CH_B: u32 = 0x5c00_0042;
+    world.compute_group(TSG_B, SHARE_B);
+    let pb = ChannelParams {
+        error: 0,
+        gpfifo: 0x1_0001_0000,
+        flags: 0,
+        share: SHARE_B,
+        space: 0,
+        userd: USERD,
+        userd_offset: 0x1000,
+    }
+    .bytes();
+    assert_eq!(world.alloc(TSG_B, CH_B, channel::CLASS_CHANNEL, &pb).0, 0);
+    let table = &world.node.classes.channels;
+    let inst = |h| table.channel(world.client, h).unwrap().instance.address;
+    let (a, b, other) = (inst(CH0), inst(CH1), inst(CH_B));
+    let gpu = table.channel(world.client, CH0).unwrap().gpu;
+    assert!(table.same_group_instance(gpu, a, a));
+    assert!(table.same_group_instance(gpu, b, a));
+    assert!(!table.same_group_instance(gpu, other, a));
+    assert!(!table.same_group_instance(gpu, 0x1234_5000, a));
+    assert!(!table.same_group_instance(gpu + 1, b, a));
+    // An instance the table does not know is still the faulting one when equal.
+    assert!(table.same_group_instance(gpu, 0x1234_5000, 0x1234_5000));
+    // Group 0 is no group (a retire_pending record has client 0 and group 0): two such
+    // channels are not siblings.
+    for ch in world.node.classes.channels.channels.iter_mut().flatten() {
+        ch.group = 0;
+    }
+    let table = &world.node.classes.channels;
+    assert!(!table.same_group_instance(gpu, b, a));
+}
+
+#[test]
+fn same_group_instance_distinguishes_clients_with_the_same_group_handle() {
+    let mut world = World::bare();
+    let clients = [world.client, world.root(0x2000)];
+    let [first, other] = clients.map(|client| {
+        world.client = client;
+        world.populate(client);
+        world.compute_group(TSG, SHARE);
+        let params = ChannelParams::workload(0, 0, SHARE);
+        assert_eq!(world.channel(TSG, CH0, &params).0, 0);
+        world.node.classes.channels.channel(client, CH0).unwrap()
+    });
+    assert!(!world.node.classes.channels.same_group_instance(
+        first.gpu,
+        first.instance.address,
+        other.instance.address
+    ));
+}
+
+fn f17_instance_frees(world: &World) -> usize {
+    world
+        .engine
+        .log
+        .iter()
+        .filter(|l| l.starts_with("instance-free"))
+        .count()
+}
+
+// Follow-up: nvidia-uvm keeps instance_ptr -> channel while it retains the channel
+// (stock pins the instance memdesc: uvm_channel_retainer.c:75-83). The block of a
+// retained channel must not go back to the pool on RM free, or the next channel gets
+// that address and its faults route to the old va_space.
+#[test]
+fn uvm_retained_channel_keeps_its_instance_block_on_free() {
+    let mut world = f17_base();
+    let client = world.client;
+    assert_eq!(
+        world.node.classes.channels.uvm_pin(7, client, CH0),
+        status::OK
+    );
+    assert_eq!(world.free(CH0), 0);
+    assert_eq!(f17_instance_frees(&world), 0);
+    // Release after free: the deferred instance block is now recycled back to the pool.
+    world
+        .node
+        .classes
+        .channels
+        .uvm_unpin_with_engine(&mut world.engine, 7);
+    assert_eq!(f17_instance_frees(&world), 1);
+}
+
+#[test]
+fn uvm_pin_reports_no_memory_when_the_pin_slab_is_full() {
+    let world = f17_base();
+    let ch = world
+        .node
+        .classes
+        .channels
+        .channel(world.client, CH0)
+        .unwrap();
+    let mut table = Table::<super::slab::LimitedAlloc<1>>::new_in();
+    table.channels.insert(ch).unwrap();
+    assert_eq!(table.uvm_pin(1, world.client, CH0), status::OK);
+    assert_eq!(table.uvm_pin(2, world.client, CH0), status::NO_MEMORY);
+}
+
+// Follow-up: after UVM releases the channel, RM free gives the block back.
+#[test]
+fn uvm_released_channel_gives_its_instance_block_back_on_free() {
+    let mut world = f17_base();
+    let client = world.client;
+    assert_eq!(
+        world.node.classes.channels.uvm_pin(7, client, CH0),
+        status::OK
+    );
+    world.node.classes.channels.uvm_unpin(7);
+    assert_eq!(world.free(CH0), 0);
+    assert_eq!(f17_instance_frees(&world), 1);
+}
+
+// Follow-up: the deferred free of a retire_pending channel also keeps a retained block.
+#[test]
+fn uvm_retained_retired_channel_keeps_its_instance_block_on_recovery() {
+    let mut world = f17_world();
+    let client = world.client;
+    assert_eq!(
+        world.node.classes.channels.uvm_pin(7, client, CH0),
+        status::OK
+    );
+    world.engine.fail = Some(("runlist-begin", NvStatus(0x65)));
+    assert_eq!(world.free(CH0), 0);
+    world.engine.fail = None;
+    let mut timeslice = [0u8; 8];
+    timeslice[..8].copy_from_slice(&1024u64.to_le_bytes());
+    assert_eq!(
+        world.control(TSG, channel::CMD_SET_TIMESLICE, &timeslice).0,
+        0
+    );
+    assert_eq!(
+        world
+            .node
+            .classes
+            .channels
+            .channels
+            .iter()
+            .flatten()
+            .count(),
+        0
+    );
+    assert_eq!(f17_instance_frees(&world), 0);
+}
+
+/// The record of the original (`tools/check_rmapi_channel_binary.py`). Until that record
+/// exists this only checks that the path is given.
+#[test]
+#[ignore = "needs NV_RS_RMAPI_CHANNEL_ORACLE (target/rmapi/original-rmapi-channel.txt)"]
+fn compare_original_channel() {
+    let path = std::env::var("NV_RS_RMAPI_CHANNEL_ORACLE").expect("NV_RS_RMAPI_CHANNEL_ORACLE");
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert!(!text.is_empty(), "{path} is empty");
+    panic!(
+        "the record at {path} exists but its replay is not written yet: see \
+         rmapi-implementation-notes.md 11.8"
+    );
+}
+
+/// The modeset scanout fallback hands video memory to user space (DRM render-node
+/// GEM mmap). Its grant goes through the same scrub as class 0x40; when the scrub fails
+/// the grant is refused and nothing is recorded.
+#[test]
+fn kernel_video_grant_is_scrubbed_or_refused() {
+    let mut world = World::new();
+    let region = VideoRegion {
+        base: 0,
+        last: 0x7_eef5_ffff,
+    };
+    let block = || {
+        let mut b = vec![0u8; memory::PARAMS];
+        put(&mut b, 0, super::server::INTERNAL_CLIENT_MODESET_VRAM);
+        put(&mut b, 8, memory::FLAG_ALIGNMENT_FORCE);
+        put(&mut b, 24, (2 << 27) | (2 << 23));
+        b[64..72].copy_from_slice(&0x20_0000u64.to_le_bytes());
+        b[72..80].copy_from_slice(&0x1_0000u64.to_le_bytes());
+        b
+    };
+    world.engine.fail = Some(("scrub", NvStatus(0x65)));
+    assert_eq!(
+        world
+            .node
+            .classes
+            .alloc_scrubbed_video(&mut world.engine, GPU, &mut block(), &region)
+            .map(|v| v.size),
+        Err(NvStatus(0x65)),
+        "a grant whose scrub failed was handed out"
+    );
+    world.engine.fail = None;
+    let granted = world
+        .node
+        .classes
+        .alloc_scrubbed_video(&mut world.engine, GPU, &mut block(), &region)
+        .expect("scrubbed grant");
+    assert_eq!(granted.size, 0x20_0000);
+}
+
+#[test]
+fn failed_video_scrub_releases_the_scatter_segments() {
+    let mut world = World::new();
+    let mut block = [0u8; memory::PARAMS];
+    put(&mut block, 0, world.client);
+    block[64..72].copy_from_slice(&0x20_0000u64.to_le_bytes());
+    // Keep the second 2 MiB occupied and free the first (USERD).
+    assert_eq!(
+        world
+            .alloc(DEVICE, 0x5c00_0090, memory::CLASS_VIDEO, &block)
+            .0,
+        0
+    );
+    assert_eq!(world.free(USERD), 0);
+    let region = VideoRegion {
+        base: 0,
+        last: 0x5f_ffff,
+    };
+    put(&mut block, 24, 1 << 27); // NONCONTIGUOUS
+    block[64..72].copy_from_slice(&0x40_0000u64.to_le_bytes());
+    world.engine.fail = Some(("scrub", NvStatus(0x65)));
+    assert_eq!(
+        world
+            .node
+            .classes
+            .alloc_scrubbed_video(&mut world.engine, GPU, &mut block, &region),
+        Err(NvStatus(0x65))
+    );
+    assert_eq!(world.node.classes.memory.scatter_segment_count(), 0);
+}
+
+/// A Volta channel map with client USERD stays inside the USERD memory object, after the
+/// page rounding of the BAR1 map: a slot in the last 0x1000 bytes cannot reach the next
+/// frame.
+#[test]
+fn volta_channel_map_stays_inside_userd_memory() {
+    let mut world = World::new();
+    let client = world.client;
+    let who = world.who;
+    world.compute_group(TSG, SHARE);
+    let userd = world.node.classes.memory.find(client, USERD).unwrap();
+    let Backing::Video { offset: base, .. } = userd.backing else {
+        panic!("USERD is video memory");
+    };
+    let end = base + userd.size;
+    // CH0: the last slot of the object. CH1: a slot of the first pages (USERD sits at VRAM
+    // offset 0 here, and a zero USERD address has no map).
+    let mut last = ChannelParams::workload(0, NOTIFIER, SHARE);
+    last.userd_offset = userd.size - 0x200;
+    assert_eq!(world.channel(TSG, CH0, &last).0, 0);
+    let mut first = ChannelParams::workload(1, NOTIFIER, SHARE);
+    first.userd_offset = 0xe00;
+    assert_eq!(world.channel(TSG, CH1, &first).0, 0);
+    let map_status = |world: &mut World, handle: u32, length: u64, flags: u32| {
+        let mut map = [0u8; 0x38];
+        put(&mut map, 0, client);
+        put(&mut map, 4, DEVICE);
+        put(&mut map, 8, handle);
+        map[24..32].copy_from_slice(&length.to_le_bytes());
+        put(&mut map, 44, flags);
+        put(&mut map, 48, 17);
+        let (rc, reply, _) = world.call(&who, escape::RM_MAP_MEMORY, true, &map, &[], &mut []);
+        assert_eq!(rc, 0);
+        word(&reply, 40)
+    };
+    // Past the end of the object: refused, and the OS is not asked.
+    assert_eq!(
+        map_status(&mut world, CH0, 0x1000, 0),
+        status::INVALID_LIMIT.0
+    );
+    assert!(world.os.video_maps.is_empty());
+    // The legitimate maps still work.
+    assert_eq!(map_status(&mut world, CH0, 0x200, 0), 0);
+    assert_eq!(map_status(&mut world, CH0, 0, 1 << 17), 0);
+    assert_eq!(map_status(&mut world, CH1, 0x1000, 0), 0);
+    assert_eq!(world.os.video_maps.len(), 3);
+    for &(phys, length) in &world.os.video_maps {
+        let window = (phys & !0xfff, (phys + length + 0xfff) & !0xfff);
+        assert!(
+            window.0 >= base && window.1 <= end,
+            "map {phys:#x}+{length:#x} leaves USERD [{base:#x}, {end:#x})"
+        );
+    }
+    // Once the object is freed there is no extent to bound the map to.
+    assert_eq!(world.free(USERD), 0);
+    assert_eq!(
+        map_status(&mut world, CH1, 0x200, 0),
+        status::NOT_SUPPORTED.0
+    );
+    assert_eq!(world.os.video_maps.len(), 3);
+}
+
+fn user_video_map_status<A: super::slab::RmAlloc>(
+    node: &mut ControlNode<8, 256, A>,
+    os: &mut dyn OsMemory,
+    caller: Caller,
+    client: u32,
+    handle: u32,
+    length: u64,
+) -> NvStatus {
+    let mut top = [0u8; 0x38];
+    put(&mut top, 0, client);
+    put(&mut top, 4, DEVICE);
+    put(&mut top, 8, handle);
+    top[24..32].copy_from_slice(&length.to_le_bytes());
+    put(&mut top, 48, 17);
+    let call = Call {
+        caller,
+        escape: escape::RM_MAP_MEMORY,
+        control_node: true,
+    };
+    assert_eq!(
+        node.execute_with(os, &call, &mut top, &mut [], &mut UserWrites::default()),
+        0
+    );
+    NvStatus(word(&top, 40))
+}
+
+#[test]
+fn channel_map_refuses_userd_memory_on_another_gpu() {
+    let mut world = World::new();
+    world.compute_group(TSG, SHARE);
+    let mut channel = ChannelParams::workload(0, NOTIFIER, SHARE);
+    channel.userd_offset = 0xe00;
+    assert_eq!(world.channel(TSG, CH0, &channel).0, 0);
+    world
+        .node
+        .classes
+        .memory
+        .find_mut(world.client, USERD)
+        .unwrap()
+        .gpu = GPU + 1;
+
+    assert_eq!(
+        user_video_map_status(
+            &mut world.node,
+            &mut world.os,
+            world.who,
+            world.client,
+            CH0,
+            0x200
+        ),
+        status::NOT_SUPPORTED
+    );
+    assert!(world.os.video_maps.is_empty());
+}
+
+#[test]
+fn video_map_refuses_an_exhausted_cpu_pin_slab() {
+    let world = World::new();
+    let client = world.client;
+    let mut node = Box::new(ControlNode::<8, 256, super::slab::LimitedAlloc<2>>::new());
+    let call = Call {
+        caller: world.who,
+        escape: escape::RM_ALLOC,
+        control_node: true,
+    };
+    let mut root = [0u8; 0x30];
+    put(&mut root, 0, client);
+    put(&mut root, 8, client);
+    put(&mut root, 12, 0x41);
+    assert_eq!(
+        node.execute(&call, &mut root, &mut [], &mut UserWrites::default()),
+        0
+    );
+    assert_eq!(word(&root, 40), 0);
+    for handle in [DEVICE, USERD] {
+        node.classes
+            .insert_entry(world.node.classes.find(client, handle).unwrap())
+            .unwrap();
+    }
+    let object = world.node.classes.memory.find(client, USERD).unwrap();
+    node.classes.memory.insert(object).unwrap();
+    for owner in [1, 2] {
+        let slot = node.classes.memory.reserve_cpu_map_pin().unwrap();
+        node.classes
+            .memory
+            .commit_cpu_map_pin(slot, owner, GPU, object.backing);
+    }
+
+    let mut os = TestOs::default();
+    assert_eq!(
+        user_video_map_status(&mut node, &mut os, world.who, client, USERD, 0x1000),
+        status::INSUFFICIENT_RESOURCES
+    );
+    assert!(os.video_maps.is_empty());
+}
+
+#[test]
+fn contiguous_video_map_refuses_a_wrapping_physical_window() {
+    let mut world = World::new();
+    let handle = 0x5c00_0090;
+    assert_eq!(
+        world.node.register_external_video_memory(
+            world.client,
+            DEVICE,
+            handle,
+            GPU,
+            u64::MAX - 0xfff,
+            0x1000,
+            0,
+        ),
+        status::OK
+    );
+    assert_eq!(
+        user_video_map_status(
+            &mut world.node,
+            &mut memory::NoOs,
+            world.who,
+            world.client,
+            handle,
+            0x1000
+        ),
+        status::INVALID_LIMIT
+    );
+}
+
+#[test]
+fn cpu_map_window_pins_the_whole_last_partial_page() {
+    let Some(Backing::Video { offset, bytes, .. }) = memory::cpu_map_window(0x2800, 0x801) else {
+        panic!("expected a video window");
+    };
+    assert_eq!((offset, bytes), (0x2000, 0x2000));
+}
+
+/// The page-rounded window of a USERD channel map never leaves the object.
+#[test]
+fn userd_map_bytes_keeps_the_page_window_inside_the_object() {
+    let (base, size) = (0x10_0000u64, 0x1_0000u64);
+    assert_eq!(memory::userd_map_bytes(base, base, size), 0x1000);
+    assert_eq!(memory::userd_map_bytes(base + 0xe00, base, size), 0x1000);
+    assert_eq!(
+        memory::userd_map_bytes(base + size - 0x200, base, size),
+        0x200
+    );
+    assert_eq!(memory::userd_map_bytes(base + size, base, size), 0);
+    assert_eq!(memory::userd_map_bytes(base - 0x200, base, size), 0);
+    // An object that does not start or end on a page: no partial page is mapped.
+    assert_eq!(memory::userd_map_bytes(base + 0x200, base + 0x200, size), 0);
+    assert_eq!(
+        memory::userd_map_bytes(base + 0x1000, base + 0x200, size),
+        0x1000
+    );
+    assert_eq!(
+        memory::userd_map_bytes(base + size - 0x200, base + 0x200, size),
+        0x200
+    );
+    assert_eq!(memory::userd_map_bytes(base + size, base + 0x200, size), 0);
+    assert_eq!(memory::userd_map_bytes(0, u64::MAX, 2), 0);
+}
+
+/// A user BAR1 map of video memory leaves an mmap record on the GPU file that outlives
+/// `NV_ESC_RM_UNMAP_MEMORY` and `NV_ESC_RM_FREE`. The frames stay out of the allocator
+/// until that file is released, so no later allocation can be reached through the old
+/// record or VMA.
+#[test]
+fn video_map_frames_stay_reserved_until_the_gpu_file_is_released() {
+    const FILE: u64 = 0xf11e;
+    const V: u32 = 0x5c00_0090;
+    const W: u32 = 0x5c00_0091;
+    const X: u32 = 0x5c00_0092;
+    let mut world = World::new();
+    world.os.file_owner = FILE;
+    let client = world.client;
+    let who = world.who;
+    let mut video = hex("6303d0c10000000001c101000000000000000000000000000000001800000000000000000000000000000000000000000000000000000000000000000000000000002000000000000000200000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000");
+    put(&mut video, 0, client);
+    let offset_of = |world: &World, handle: u32| match world
+        .node
+        .classes
+        .memory
+        .find(client, handle)
+        .unwrap()
+        .backing
+    {
+        Backing::Video { offset, .. } => offset,
+        _ => panic!("video memory"),
+    };
+    // Map and unmap, then free; and map, then free with the map still made.
+    for unmap_first in [true, false] {
+        assert_eq!(world.alloc(DEVICE, V, memory::CLASS_VIDEO, &video).0, 0);
+        let freed = offset_of(&world, V);
+        let mut map = [0u8; 0x38];
+        put(&mut map, 0, client);
+        put(&mut map, 4, DEVICE);
+        put(&mut map, 8, V);
+        map[24..32].copy_from_slice(&0x20_0000u64.to_le_bytes());
+        put(&mut map, 48, 17);
+        let (rc, reply, _) = world.call(&who, escape::RM_MAP_MEMORY, true, &map, &[], &mut []);
+        assert_eq!((rc, word(&reply, 40)), (0, 0));
+        if unmap_first {
+            let mut unmap = [0u8; 0x20];
+            put(&mut unmap, 0, client);
+            put(&mut unmap, 4, DEVICE);
+            put(&mut unmap, 8, V);
+            unmap[16..24].copy_from_slice(&reply[32..40]);
+            let (rc, reply, _) =
+                world.call(&who, escape::RM_UNMAP_MEMORY, true, &unmap, &[], &mut []);
+            assert_eq!((rc, word(&reply, 24)), (0, 0));
+        }
+        assert_eq!(world.free(V), 0);
+        // The record on FILE still names the frames: a new allocation must not get them.
+        assert_eq!(world.alloc(DEVICE, W, memory::CLASS_VIDEO, &video).0, 0);
+        assert_ne!(
+            offset_of(&world, W),
+            freed,
+            "freed frames that FILE can still map went to a new allocation"
+        );
+        assert_eq!(world.free(W), 0);
+        // The release of another file does not end the record.
+        world.node.close_with(&mut world.os, 0x7777);
+        assert_eq!(world.alloc(DEVICE, X, memory::CLASS_VIDEO, &video).0, 0);
+        assert_ne!(offset_of(&world, X), freed);
+        assert_eq!(world.free(X), 0);
+        // The release of FILE does: then the frames are free again.
+        world.node.close_with(&mut world.os, FILE);
+        assert_eq!(world.alloc(DEVICE, X, memory::CLASS_VIDEO, &video).0, 0);
+        assert_eq!(offset_of(&world, X), freed);
+        assert_eq!(world.free(X), 0);
+    }
+}
+
+/// The same for a discontiguous (scatter) object mapped through the scatter BAR1 path.
+#[test]
+fn scatter_video_map_frames_stay_reserved_until_the_gpu_file_is_released() {
+    const FILE: u64 = 0xf11e;
+    const A: u32 = 0x5c00_0090;
+    const B: u32 = 0x5c00_0091;
+    const S: u32 = 0x5c00_0092;
+    const W: u32 = 0x5c00_0093;
+    let mut world = World::new();
+    world.os.file_owner = FILE;
+    let client = world.client;
+    let who = world.who;
+    let mut video = hex("6303d0c10000000001c101000000000000000000000000000000001800000000000000000000000000000000000000000000000000000000000000000000000000002000000000000000200000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000");
+    put(&mut video, 0, client);
+    let backing_of = |world: &World, handle: u32| {
+        world
+            .node
+            .classes
+            .memory
+            .find(client, handle)
+            .unwrap()
+            .backing
+    };
+    // Limit the scatter request to the 2 MiB hole, B, and 2 MiB above B.
+    assert_eq!(world.alloc(DEVICE, A, memory::CLASS_VIDEO, &video).0, 0);
+    assert_eq!(world.alloc(DEVICE, B, memory::CLASS_VIDEO, &video).0, 0);
+    let Backing::Video { offset: hole, .. } = backing_of(&world, A) else {
+        panic!("video memory");
+    };
+    assert_eq!(world.free(A), 0);
+    let mut scatter = video.clone();
+    let flags = word(&video, 8) | memory::FLAG_USE_BEGIN_END;
+    put(&mut scatter, 8, flags);
+    put(&mut scatter, 24, 1 << 27);
+    scatter[48..56].copy_from_slice(&hole.to_le_bytes());
+    scatter[56..64].copy_from_slice(&(hole + 0x60_0000).to_le_bytes());
+    scatter[64..72].copy_from_slice(&0x40_0000u64.to_le_bytes());
+    assert_eq!(world.alloc(DEVICE, S, memory::CLASS_VIDEO, &scatter).0, 0);
+    let Backing::Video { scatter_id, .. } = backing_of(&world, S) else {
+        panic!("video memory");
+    };
+    assert_ne!(scatter_id, 0);
+    let mut map = [0u8; 0x38];
+    put(&mut map, 0, client);
+    put(&mut map, 4, DEVICE);
+    put(&mut map, 8, S);
+    map[24..32].copy_from_slice(&0x40_0000u64.to_le_bytes());
+    put(&mut map, 48, 17);
+    let (rc, reply, _) = world.call(&who, escape::RM_MAP_MEMORY, true, &map, &[], &mut []);
+    assert_eq!((rc, word(&reply, 40)), (0, 0));
+    assert!(
+        world.os.video_maps.len() > 1,
+        "the scatter path made the map"
+    );
+    assert!(world.os.video_maps.iter().any(|&(base, _)| base == hole));
+    assert_eq!(world.free(S), 0);
+    // The hole is still named by the record on FILE.
+    assert_eq!(world.alloc(DEVICE, W, memory::CLASS_VIDEO, &video).0, 0);
+    let Backing::Video { offset, .. } = backing_of(&world, W) else {
+        panic!("video memory");
+    };
+    assert_ne!(
+        offset, hole,
+        "freed scatter frames went to a new allocation"
+    );
+    assert_eq!(world.free(W), 0);
+    world.node.close_with(&mut world.os, FILE);
+    assert_eq!(world.alloc(DEVICE, W, memory::CLASS_VIDEO, &video).0, 0);
+    let Backing::Video { offset, .. } = backing_of(&world, W) else {
+        panic!("video memory");
+    };
+    assert_eq!(offset, hole);
+}
+
+/// `NV0000_CTRL_CMD_OS_UNIX_EXPORT_OBJECTS_TO_FD` (0x3d0b) into a used slot must release the
+/// old export's system pages once nothing else holds them (stock `os.c`
+/// `cliresCtrlCmdOsUnixExportObjectsToFd`: "If the handle already exists in this position,
+/// free it"). Before the fix the overwrite dropped the pin and the pages leaked.
+#[test]
+fn export_slot_overwrite_releases_orphaned_sysmem() {
+    const M: u32 = 0x5c00_0070;
+    const N: u32 = 0x5c00_0071;
+    let mut world = World::new();
+    let client = world.client;
+    assert_eq!(world.notifier(client, M, 0x2000), 0);
+    assert_eq!(world.notifier(client, N, 0x1000), 0);
+    let pages_of =
+        |world: &World, h: u32| match world.node.classes.memory.find(client, h).unwrap().backing {
+            Backing::System { pages, .. } => pages,
+            _ => panic!("not system memory"),
+        };
+    let (m_pages, n_pages) = (pages_of(&world, M), pages_of(&world, N));
+    let export = |world: &mut World, h: u32| {
+        let mut p = vec![0u8; 2128];
+        put(&mut p, 0, 7); // fd
+        put(&mut p, 4, DEVICE);
+        p[8] = 4; // maxObjects
+        put(&mut p, 0x4c, h);
+        p[0x84c] = 1; // numObjects
+        world.control(client, 0x0000_3d0b, &p).0
+    };
+    // A live source keeps its pages across an overwrite of its slot.
+    assert_eq!(export(&mut world, M), 0);
+    assert_eq!(export(&mut world, M), 0);
+    assert!(!world.os.freed.contains(&m_pages));
+    // RM_FREE of the source: the export pin keeps the pages.
+    assert_eq!(world.free(M), 0);
+    assert!(!world.os.freed.contains(&m_pages));
+    // Overwrite the slot: the orphaned pages go back once, the new export stays.
+    assert_eq!(export(&mut world, N), 0);
+    assert_eq!(world.os.freed.iter().filter(|&&t| t == m_pages).count(), 1);
+    assert!(!world.os.freed.contains(&n_pages));
+    // Closing the export file frees nothing more while N lives.
+    world
+        .node
+        .close_full(&mut world.os, &mut world.engine, 0x3000);
+    assert_eq!(world.os.freed.iter().filter(|&&t| t == m_pages).count(), 1);
+    assert!(!world.os.freed.contains(&n_pages));
+}
+
+/// `GET_PIDS` and `GET_PID_INFO` answer in the caller's PID namespace (stock `gpu_rmapi.c`
+/// `_gpuConvertPid` / `os_find_ns_pid` = `pid_vnr`): a process the caller cannot see is left
+/// out, a visible one shows its namespace PID, and a request by a raw global PID matches
+/// nothing. Before the fix both controls gave the init-namespace TGIDs of every process.
+#[test]
+fn get_pids_and_pid_info_answer_in_the_callers_pid_namespace() {
+    use super::pid_info as pi;
+    let mut world = World::bare();
+    // Two GPU processes: global TGID 100 (seen as 7 in the caller's namespace) and 200
+    // (outside it).
+    let mut clients = [0u32; 2];
+    for (slot, (owner, pid)) in clients.iter_mut().zip([(0x2000u64, 100u32), (0x4000, 200)]) {
+        world.who.pid = pid;
+        *slot = world.root(owner);
+        world.populate(*slot);
+    }
+    world.client = clients[0];
+    world.who.owner = 0x2000;
+    world.os.ns_pids.insert(100, 7);
+
+    let mut pids = vec![0u8; pi::GET_PIDS_PARAMS];
+    put(&mut pids, 4, 0x2080);
+    let (st, pids) = world.control(SUBDEVICE, pi::CMD_GET_PIDS, &pids);
+    assert_eq!(st, 0);
+    assert_eq!((word(&pids, 8), word(&pids, 12)), (1, 7));
+
+    let mut info = vec![0u8; pi::GET_PID_INFO_PARAMS];
+    put(&mut info, 0, 2);
+    put(&mut info, 8, 7);
+    put(&mut info, 80, 100);
+    let (st, info) = world.control(SUBDEVICE, pi::CMD_GET_PID_INFO, &info);
+    assert_eq!(st, 0);
+    let private = |at: usize| u64::from_le_bytes(info[at..at + 8].try_into().unwrap());
+    assert!(private(24) > 0, "namespace PID 7 gets its VRAM use");
+    assert_eq!(private(96), 0, "raw global PID 100 matches nothing");
+
+    // The init namespace (no mapping) still sees every process by its global TGID.
+    world.os.ns_pids.clear();
+    let mut pids = vec![0u8; pi::GET_PIDS_PARAMS];
+    put(&mut pids, 4, 0x2080);
+    let (_, pids) = world.control(SUBDEVICE, pi::CMD_GET_PIDS, &pids);
+    let mut got = [word(&pids, 12), word(&pids, 16)];
+    got.sort();
+    assert_eq!((word(&pids, 8), got), (2, [100, 200]));
+}
+
+#[test]
+fn mps_compute_alloc_and_get_pids_match_stock() {
+    use super::pid_info as pi;
+    const MPS_H1: u32 = 0x5c00_9001;
+    const MPS_H2: u32 = 0x5c00_9002;
+
+    let mut world = World::bare();
+    world.who.pid = 4242;
+    let client = world.root(0x3000);
+    world.client = client;
+    world.who.owner = 0x3000;
+    world.populate(client);
+
+    // Stock MpsApi (0x900e): non-privileged root-client child with zero-byte params.
+    assert_eq!(world.alloc(client, MPS_H1, 0x900e, &[]).0, 0);
+    // Multi-instance is false: a second 0x900e under the same client fails.
+    assert_ne!(world.alloc(client, MPS_H2, 0x900e, &[]).0, 0);
+
+    // GET_PIDS with id == MPS_COMPUTE (0x900e) returns clients holding 0x900e on this GPU.
+    let mut pids = vec![0u8; pi::GET_PIDS_PARAMS];
+    put(&mut pids, 4, 0x900e);
+    let (st, reply) = world.control(SUBDEVICE, pi::CMD_GET_PIDS, &pids);
+    assert_eq!(st, 0);
+    assert_eq!((word(&reply, 8), word(&reply, 12)), (1, 4242));
+
+    // Freeing 0x900e removes the client from GET_PIDS(0x900e) and allows re-allocation.
+    assert_eq!(world.free(MPS_H1), 0);
+    let (st, reply) = world.control(SUBDEVICE, pi::CMD_GET_PIDS, &pids);
+    assert_eq!(st, 0);
+    assert_eq!(word(&reply, 8), 0);
+    assert_eq!(world.alloc(client, MPS_H1, 0x900e, &[]).0, 0);
+}
+
+#[test]
+fn compute_objects_offer_an_empty_mmio_page_for_dma_mapping() {
+    const COMPUTE: u32 = 0x5c00_0050;
+    const COPY: u32 = 0x5c00_0051;
+    let mut world = World::new();
+    world.compute_group(TSG, SHARE);
+    assert_eq!(
+        world
+            .channel(TSG, CH0, &ChannelParams::workload(0, 0, SHARE))
+            .0,
+        0
+    );
+    let compute = hex("000000000000000070c8d168fd7f0000");
+    assert_eq!(
+        world
+            .alloc(CH0, COMPUTE, channel::CLASS_COMPUTE, &compute)
+            .0,
+        0
+    );
+    assert_eq!(
+        world
+            .alloc(CH0, COPY, channel::CLASS_COPY, &copy_params(0, 1))
+            .0,
+        0
+    );
+    // `kgrobjSetComputeMmio`: one 4 KiB SMSKED_MESSAGE page that owns no video memory.
+    let mmio = world
+        .node
+        .compute_mmio_object(world.client, COMPUTE, COMPUTE, Some(1))
+        .unwrap();
+    assert_eq!(mmio.size, memory::COMPUTE_MMIO_BYTES);
+    assert!(memory::backing_is_empty(mmio.backing));
+    assert!(matches!(
+        mmio.backing,
+        Backing::Video {
+            pte_kind: memory::KIND_SMSKED_MESSAGE_VOLTA,
+            scatter_id: 0,
+            ..
+        }
+    ));
+    // Nothing to pin, so no later unmap can scrub or release frames on its behalf.
+    assert!(!world.node.classes.memory.has_backing_ref(1, mmio.backing));
+    assert!(!memory::backing_shares_resource(
+        1,
+        mmio.backing,
+        1,
+        mmio.backing
+    ));
+    // Other engine objects, context-DMA resolutions and unknown handles keep failing.
+    assert!(world
+        .node
+        .compute_mmio_object(world.client, COPY, COPY, Some(1))
+        .is_none());
+    assert!(world
+        .node
+        .compute_mmio_object(world.client, COMPUTE, 0x5c00_0099, Some(1))
+        .is_none());
+    assert!(world
+        .node
+        .compute_mmio_object(world.client, 0x5c00_0099, 0x5c00_0099, Some(1))
+        .is_none());
+    assert!(!channel::is_compute_mmio_class(0xb0c0));
+    assert!(!channel::is_compute_mmio_class(0xb1c0));
+    assert!(channel::is_compute_mmio_class(0xc0c0));
+    assert!(channel::is_compute_mmio_class(0xc1c0));
+    assert!(channel::is_compute_mmio_class(0xc3c0));
+    assert!(channel::is_compute_mmio_class(0xc9c0));
+    assert!(!channel::is_compute_mmio_class(0xc997));
+    assert!(!channel::is_compute_mmio_class(0xc197));
+    assert!(!channel::is_compute_mmio_class(0xa0c0));
+}
+
+#[test]
+fn pascal_userd_block_availability_uses_caller_file_owner() {
+    let mut world = World::bare();
+    // Create the client with a nonzero PID distinct from the RM control file owner so the
+    // server records `isolation_of(client) == Some(pid)` while `caller.owner` stays `0x1000`.
+    world.who.pid = 42;
+    let file_owner = world.who.owner;
+    assert_ne!(u64::from(world.who.pid), file_owner);
+    let client = world.root(file_owner);
+    world.client = client;
+    world.populate(client);
+    world.compute_group(TSG, SHARE);
+    // Pin block 0 to the caller's RM control file owner (distinct from the isolation/PID key).
+    // Before #833, allocate_channel_id passed the isolation id (PID 42) to userd_block_available,
+    // which mismatched `file_owner` (0x1000) and forced every channel into a fresh block of 8.
+    world.engine.pinned_userd_block_owner = Some((0, file_owner));
+    assert_eq!(
+        world
+            .channel(TSG, CH0, &ChannelParams::workload(0, 0, SHARE))
+            .0,
+        0
+    );
+    assert_eq!(
+        world
+            .channel(TSG, CH1, &ChannelParams::workload(0, 0, SHARE))
+            .0,
+        0
+    );
+    let ids: Vec<u32> = world
+        .node
+        .classes
+        .channels
+        .channels
+        .iter()
+        .flatten()
+        .map(|c| c.id)
+        .collect();
+    assert_eq!(ids, vec![0, 1]);
+}
+
+fn delayed_params(index: u64, share: u32) -> ChannelParams {
+    ChannelParams {
+        flags: 1 << 6,
+        ..ChannelParams::workload(index, 0, share)
+    }
+}
+
+/// A scheduled copy group with `CH0` in it.
+fn running_copy_group(world: &mut World) {
+    assert_eq!(
+        world
+            .alloc(
+                DEVICE,
+                COPY_TSG,
+                channel::CLASS_GROUP,
+                &group_params(0, SPACE, 0xb)
+            )
+            .0,
+        0
+    );
+    assert_eq!(
+        world
+            .channel(COPY_TSG, CH0, &ChannelParams::workload(0, 0, 0))
+            .0,
+        0
+    );
+    assert_eq!(
+        world
+            .alloc(CH0, 0x5c00_0060, channel::CLASS_COPY, &copy_params(0, 2))
+            .0,
+        0
+    );
+    assert_eq!(
+        world.control(COPY_TSG, channel::CMD_SCHEDULE, &[1, 0, 0]).0,
+        0
+    );
+}
+
+/// `CH0` runs in a scheduled copy group; `CH1` joined it with delayed scheduling.
+fn delayed_copy_channel_in_a_running_group() -> World {
+    let mut world = World::new();
+    running_copy_group(&mut world);
+    assert_eq!(world.channel(COPY_TSG, CH1, &delayed_params(1, 0)).0, 0);
+    world.engine.take();
+    world
+}
+
+fn channel_schedule(world: &mut World, handle: u32, params: [u8; 3]) -> u32 {
+    world
+        .control(handle, channel::CMD_CHANNEL_SCHEDULE, &params)
+        .0
+}
+
+fn bind_context(world: &mut World, handle: u32) {
+    let client = world.client;
+    let channels = &mut world.node.classes.channels;
+    assert!(channels.set_context_bound(client, handle, true));
+}
+
+fn record(world: &World, handle: u32) -> super::channel::Channel {
+    let channels = &world.node.classes.channels;
+    channels.channel(world.client, handle).unwrap()
+}
+
+const SET_CHANNEL_PROPERTIES: u32 = 0x0080_170f;
+
+/// NV0080_CTRL_CMD_FIFO_SET_CHANNEL_PROPERTIES on a channel that is not scheduled. The words are
+/// those of stock 580.178.04: `_nv019355rm` executed offline for GM107, GP102 and GV100.
+#[test]
+fn channel_properties_set_the_timeslice_of_an_idle_channel() {
+    const RAMFC_TIMESLICE: u32 = 0xf8;
+    let request = |channel: u32, property: u32, value: u64| {
+        let mut params = [0u8; 16];
+        put(&mut params, 0, channel);
+        put(&mut params, 4, property);
+        params[8..].copy_from_slice(&value.to_le_bytes());
+        params
+    };
+    let set = |world: &mut World, channel, property, value| {
+        let params = request(channel, property, value);
+        world.control(DEVICE, SET_CHANNEL_PROPERTIES, &params).0
+    };
+    for (boot, pci, minimum) in [
+        (0x1170_00a2, 0x1380, 0),
+        (0x1320_00a1, 0x1b38, 60),
+        (0x1400_00a1, 0x1db5, 0),
+    ] {
+        let mut world = World::new();
+        world.compute_group(TSG, SHARE);
+        let params = ChannelParams::workload(0, NOTIFIER, SHARE);
+        assert_eq!(world.channel(TSG, CH0, &params).0, 0);
+        let other = world.root(0x1000);
+        world.populate(other);
+        // The channel is the same on each chip; only the minimum depends on it.
+        *world.node.gpus.facts_mut(GPU).unwrap() =
+            GpuFacts::new(boot, pci << 16 | 0x10de, 0x10de, boot as u8);
+        let instance = record(&world, CH0).instance.address;
+        assert_eq!(
+            world.engine.word(instance, RAMFC_TIMESLICE),
+            Some(0x1000_3080)
+        );
+        world.engine.take();
+        for (property, value, stock) in [
+            (0, 2000, 0x1000_30fa),
+            (0, 60, 0x1000_003c),
+            (2, 0, 0),
+            (0, 0x7f_8000, 0x1000_f0ff),
+            (0, 1024, 0x1000_3080),
+        ] {
+            assert_eq!(set(&mut world, CH0, property, value), 0, "{boot:#x}");
+            assert_eq!(
+                world.engine.word(instance, RAMFC_TIMESLICE),
+                Some(stock),
+                "{boot:#x} property {property} value {value}"
+            );
+        }
+        // Only the instance block is touched.
+        assert!(world
+            .engine
+            .take()
+            .iter()
+            .all(|step| step.contains(&format!("{instance:x}"))));
+
+        // Refused requests keep the word.
+        for (property, value) in [(1, 2000), (3, 2000), (6, 2000)] {
+            assert_eq!(set(&mut world, CH0, property, value), 0x56);
+        }
+        assert_eq!(set(&mut world, SHARE, 0, 2000), 0x21);
+        assert_eq!(set(&mut world, CH1, 0, 2000), 0x21);
+        let client = world.client;
+        world.client = other;
+        assert_eq!(set(&mut world, CH0, 0, 2000), 0x21);
+        world.client = client;
+        world.engine.fail = Some(("begin", NvStatus(0x65)));
+        assert_eq!(set(&mut world, CH0, 0, 2000), 0x65);
+        world.engine.fail = None;
+        assert_eq!(
+            world.engine.word(instance, RAMFC_TIMESLICE),
+            Some(0x1000_3080)
+        );
+        let (status, word) = if minimum > 59 {
+            (0x56, 0x1000_3080)
+        } else {
+            (0, 0x1000_003b)
+        };
+        assert_eq!(set(&mut world, CH0, 0, 59), status, "{boot:#x}");
+        assert_eq!(world.engine.word(instance, RAMFC_TIMESLICE), Some(word));
+    }
+}
+
+/// Sets the timeslice of `CH0`: the status, the timeslice word after it and the engine steps.
+fn set_timeslice_word(world: &mut World, value: u32) -> (u32, u32, Vec<String>) {
+    let mut params = [0u8; 16];
+    put(&mut params, 0, CH0);
+    put(&mut params, 8, value);
+    world.engine.take();
+    let instance = record(world, CH0).instance.address;
+    let status = world.control(DEVICE, SET_CHANNEL_PROPERTIES, &params).0;
+    let word = world.engine.word(instance, 0xf8).unwrap();
+    (status, word, world.engine.take())
+}
+
+/// A group of `CH0` and `CH1` that runs.
+fn running_pair() -> World {
+    let mut world = World::new();
+    world.compute_group(TSG, SHARE);
+    for (n, handle) in [CH0, CH1].into_iter().enumerate() {
+        let params = ChannelParams::workload(n as u64, NOTIFIER, SHARE);
+        assert_eq!(world.channel(TSG, handle, &params).0, 0);
+        bind_context(&mut world, handle);
+    }
+    assert_eq!(world.control(TSG, channel::CMD_SCHEDULE, &[1, 0, 0]).0, 0);
+    world
+}
+
+/// Like stock `_nv027720rm`, a scheduled channel is off the GPU while its timeslice is written. The
+/// write comes after the confirmed preempt, and the whole group runs again after it, also when the
+/// write failed.
+#[test]
+fn channel_properties_stop_a_scheduled_channel_for_the_write() {
+    let mut world = running_pair();
+    let (first, second) = (world.id(CH0), world.id(CH1));
+    let (instance, group) = (
+        record(&world, CH0).instance.address,
+        record(&world, CH0).group_id,
+    );
+    let stop = [
+        format!("disable ch={first:x}"),
+        format!("disable ch={first:x}"),
+        format!("disable ch={second:x}"),
+        format!("preempt group={group:x} wait=1 timeout=None"),
+    ];
+    let write = [
+        format!("begin {instance:x} Ramfc"),
+        format!("write {instance:x}+f8 = 100030fa"),
+        format!("end {instance:x} Ramfc"),
+    ];
+    let start = [
+        format!("enable ch={first:x}"),
+        format!("enable ch={second:x}"),
+    ];
+    let steps = [&stop[..], &write, &start].concat();
+    assert_eq!(
+        set_timeslice_word(&mut world, 2000),
+        (0, 0x1000_30fa, steps)
+    );
+    for handle in [CH0, CH1] {
+        let channel = record(&world, handle);
+        assert!(channel.enabled && channel.bound && channel.on_runlist && !channel.enable_owed);
+    }
+
+    world.engine.fail = Some(("begin", NvStatus(0x65)));
+    let steps = [&stop[..], &write[..1], &start].concat();
+    assert_eq!(
+        set_timeslice_word(&mut world, 60),
+        (0x65, 0x1000_30fa, steps)
+    );
+    assert!(record(&world, CH0).enabled && record(&world, CH1).enabled);
+
+    // A write that did not arrive: the error, the old word, and both channels run again.
+    world.engine.fail = Some(("write", status::INVALID_STATE));
+    let steps = [&stop[..], &write, &start].concat();
+    let failed = set_timeslice_word(&mut world, 2000);
+    assert_eq!(failed, (0x40, 0x1000_30fa, steps));
+    assert!(record(&world, CH0).enabled && record(&world, CH1).enabled);
+
+    // The disable of the other channel fails. This channel is off and the preempt is confirmed, so
+    // the word is written. The client gets the error, and both channels run again.
+    world.engine.fail = None;
+    world.engine.fail_disable = Some(second);
+    let (status, word, steps) = set_timeslice_word(&mut world, 60);
+    assert_eq!((status, word), (0x40, 0x1000_003c));
+    assert!(steps.ends_with(&start));
+    assert!(record(&world, CH0).enabled && record(&world, CH1).enabled);
+    world.engine.fail_disable = None;
+
+    // A channel that was off before stays off. The other one still runs again.
+    let channels = &mut world.node.classes.channels;
+    let channel = channels.channels.iter_mut().flatten();
+    for channel in channel.filter(|channel| channel.handle == CH0) {
+        channel.enabled = false;
+    }
+    let (status, word, steps) = set_timeslice_word(&mut world, 1024);
+    assert_eq!((status, word), (0, 0x1000_3080));
+    assert!(steps.contains(&start[1]) && !steps.contains(&start[0]));
+    assert!(!record(&world, CH0).enabled);
+}
+
+/// The submission of the group's schedule failed after its channels were enabled, so the next
+/// schedule enables none of them again. A timeslice request in between, whose preempt fails, must
+/// leave all of them on: else that schedule answers OK for a channel that is off.
+#[test]
+fn channel_properties_leave_a_pending_schedule_complete() {
+    let on = |steps: &[String], id: u32| {
+        let last = steps
+            .iter()
+            .rev()
+            .find(|step| step.ends_with(&format!("able ch={id:x}")));
+        last.is_none_or(|step| step.starts_with("enable"))
+    };
+    for (failing, answer) in [(None, 0), (Some(("preempt", NvStatus(0x65))), 0x65)] {
+        let mut world = World::new();
+        world.compute_group(TSG, SHARE);
+        for (n, handle) in [CH0, CH1].into_iter().enumerate() {
+            let params = ChannelParams::workload(n as u64, NOTIFIER, SHARE);
+            assert_eq!(world.channel(TSG, handle, &params).0, 0);
+            bind_context(&mut world, handle);
+        }
+        let ids = [CH0, CH1].map(|handle| world.id(handle));
+        world.engine.fail = Some(("runlist-submit", NvStatus(0x65)));
+        assert_eq!(
+            world.control(TSG, channel::CMD_SCHEDULE, &[1, 0, 0]).0,
+            0x65
+        );
+        assert!(ids.iter().all(|&id| on(&world.engine.log, id)));
+
+        world.engine.fail = failing;
+        let (status, word, mut steps) = set_timeslice_word(&mut world, 2000);
+        let expected = if answer == 0 {
+            0x1000_30fa
+        } else {
+            0x1000_3080
+        };
+        assert_eq!((status, word), (answer, expected));
+
+        world.engine.fail = None;
+        assert_eq!(world.control(TSG, channel::CMD_SCHEDULE, &[1, 0, 0]).0, 0);
+        steps.extend(world.engine.take());
+        assert!(steps.iter().any(|step| step.starts_with("runlist-submit")));
+        for (handle, id) in [CH0, CH1].into_iter().zip(ids) {
+            assert!(on(&steps, id), "{answer:#x} {id}: {steps:?}");
+            assert!(record(&world, handle).enabled);
+        }
+    }
+}
+
+/// Nothing is written while the host can still have the channel.
+#[test]
+fn channel_properties_write_nothing_without_a_confirmed_stop() {
+    const DEFAULT: u32 = 0x1000_3080;
+    // The preempt fails: both channels run again, as before the request.
+    let mut world = running_pair();
+    let start = [CH0, CH1].map(|handle| format!("enable ch={:x}", world.id(handle)));
+    world.engine.fail = Some(("preempt", NvStatus(0x65)));
+    let (status, word, steps) = set_timeslice_word(&mut world, 2000);
+    assert_eq!((status, word), (0x65, DEFAULT));
+    assert!(steps.ends_with(&start));
+    let (channel, other) = (record(&world, CH0), record(&world, CH1));
+    assert!(channel.enabled && !channel.enable_owed && other.enabled);
+    world.engine.fail = None;
+    assert_eq!(world.free(CH0), 0);
+    assert!(record(&world, CH1).enabled);
+
+    // The disable fails: no stop, and the channel is enabled again.
+    let mut world = running_pair();
+    let start = [CH0, CH1].map(|handle| format!("enable ch={:x}", world.id(handle)));
+    world.engine.fail = Some(("disable", NvStatus(0x40)));
+    let (status, word, steps) = set_timeslice_word(&mut world, 2000);
+    assert_eq!((status, word), (0x40, DEFAULT));
+    assert_eq!(steps[1..], start[..1]);
+    assert!(record(&world, CH0).enabled);
+
+    // A runlist whose preempt confirms nothing, and no running engine: nothing is touched.
+    world.engine.fail = None;
+    world.engine.unconfirmed_runlist = Some(record(&world, CH0).runlist);
+    let refused = set_timeslice_word(&mut world, 2000);
+    assert_eq!(refused, (0x56, DEFAULT, Vec::new()));
+    world.engine.unconfirmed_runlist = None;
+    world.engine.present = false;
+    let refused = set_timeslice_word(&mut world, 2000);
+    assert_eq!(refused, (0x40, DEFAULT, Vec::new()));
+    world.engine.present = true;
+
+    // An enable that fails after the write is reported and owed.
+    world.engine.fail = Some(("enable", NvStatus(0x40)));
+    let (status, word, _) = set_timeslice_word(&mut world, 2000);
+    assert_eq!((status, word), (0x40, 0x1000_30fa));
+    assert!(record(&world, CH0).enable_owed && record(&world, CH1).enable_owed);
+    // The next stop of the group tries them again, like any other stop.
+    world.engine.fail = None;
+    assert_eq!(set_timeslice_word(&mut world, 60).0, 0);
+    assert!(!record(&world, CH0).enable_owed && !record(&world, CH1).enable_owed);
+
+    // A freed channel whose stop was not confirmed has no handle any more.
+    let mut world = running_pair();
+    let instance = record(&world, CH0).instance.address;
+    world.engine.fail = Some(("runlist-begin", NvStatus(0x65)));
+    assert_eq!(world.free(CH0), 0);
+    let mut channels = world.node.classes.channels.channels.iter().flatten();
+    assert!(channels.any(|channel| channel.retire_pending));
+    let mut params = [0u8; 16];
+    put(&mut params, 0, CH0);
+    put(&mut params, 8, 2000);
+    let status = world.control(DEVICE, SET_CHANNEL_PROPERTIES, &params).0;
+    assert_eq!(
+        (status, world.engine.word(instance, 0xf8)),
+        (0x21, Some(DEFAULT))
+    );
+}
+
+/// EVICT_CTX for the group of `CH0`. Only a kernel client may send this control and the next.
+fn evict_context(world: &mut World) {
+    let mut params = [0u8; 20];
+    params[16..20].copy_from_slice(&CH0.to_le_bytes());
+    let channels = &mut world.node.classes.channels;
+    let result = channels.evict_ctx(&mut world.engine, world.client, &params);
+    assert_eq!(result, status::OK);
+}
+
+/// PROMOTE_CTX with a main context buffer for the group of `CH0`.
+fn promote_context(world: &mut World) {
+    let mut params = [0u8; 560];
+    params[16..20].copy_from_slice(&CH0.to_le_bytes());
+    params[40] = 1;
+    let channels = &mut world.node.classes.channels;
+    let result = channels.promote_ctx(&mut world.engine, world.client, &params);
+    assert_eq!(result, status::OK);
+}
+
+/// INFO of a write to an address without a PDE, by GPC client T1_0 (`NV_PFAULT_*` of GP100).
+const WRITE_FAULT_INFO: u32 = 0x0001_0100;
+
+/// Recovery from an MMU fault of the group of `CH0`.
+fn recover(world: &mut World) {
+    let faulted = record(world, CH0);
+    let recovered = world.node.classes.channels.rc_recover_by_instance(
+        &mut world.engine,
+        &mut world.os,
+        faulted.gpu,
+        faulted.instance.address,
+        31,
+        1,
+    );
+    assert!(recovered.is_some());
+    let channels = &mut world.node.classes.channels;
+    channels.keep_mmu_fault(faulted.gpu, faulted.instance.address, WRITE_FAULT_INFO);
+}
+
+/// The logged engine steps that start or stop a channel, without the runlist image.
+fn steps(world: &mut World) -> Vec<String> {
+    let mut log = world.engine.take();
+    log.retain(|line| {
+        ["bind", "enable", "disable", "unbind", "preempt"]
+            .iter()
+            .any(|step| line.starts_with(step))
+            || line.starts_with("runlist-submit")
+    });
+    for line in log.iter_mut().filter(|line| line.starts_with("bind")) {
+        line.truncate(line.rfind(' ').unwrap());
+    }
+    log
+}
+
+/// What stock's one-channel schedule does (`_nv019339rm`, `_nv028267rm`).
+fn start_of(world: &World, handle: u32) -> [String; 3] {
+    let (id, runlist) = (world.id(handle), record(world, handle).runlist);
+    [
+        format!("bind ch={id:x}"),
+        format!("enable ch={id:x}"),
+        format!("runlist-submit rl={runlist:x}"),
+    ]
+}
+
+/// A delayed channel that its own schedule started is stopped (disable, preempt, unbind) before
+/// its instance, the group's method buffers and the USERD frames are released.
+#[test]
+fn a_delayed_channels_free_stops_it_before_releasing_its_memory() {
+    let mut world = World::new();
+    world.compute_group(TSG, SHARE);
+    assert_eq!(world.channel(TSG, CH0, &delayed_params(0, SHARE)).0, 0);
+    bind_context(&mut world, CH0);
+    assert_eq!(channel_schedule(&mut world, CH0, [1, 0, 0]), 0);
+    world.engine.take();
+    assert_eq!(world.free(CH0), 0);
+    assert_eq!(world.free(TSG), 0);
+    let log = world.engine.take();
+    let positions = [
+        "disable ch=",
+        "preempt",
+        "unbind ch=",
+        "instance-free",
+        "method-buffers-free",
+    ]
+    .map(|step| {
+        log.iter()
+            .position(|line| line.starts_with(step))
+            .unwrap_or_else(|| panic!("no {step} in {log:?}"))
+    });
+    assert!(positions.is_sorted(), "{log:?}");
+}
+
+/// `_nv028267rm` leaves a channel with +0x3b0 set out of a group schedule. The channel's own
+/// schedule starts that channel only; when it is on the runlist, a repeat does nothing.
+#[test]
+fn a_delayed_channel_in_a_running_group_starts_with_its_own_schedule() {
+    // The channel joins before or after the group schedule.
+    for joins_first in [true, false] {
+        let mut world = World::new();
+        world.compute_group(TSG, SHARE);
+        let workload = ChannelParams::workload(0, 0, SHARE);
+        assert_eq!(world.channel(TSG, CH0, &workload).0, 0);
+        bind_context(&mut world, CH0);
+        for join in [true, false] {
+            if join == joins_first {
+                assert_eq!(world.channel(TSG, CH1, &delayed_params(1, SHARE)).0, 0);
+                bind_context(&mut world, CH1);
+            } else {
+                assert_eq!(world.control(TSG, channel::CMD_SCHEDULE, &[1, 0, 0]).0, 0);
+            }
+        }
+        let id = world.id(CH1);
+        let log = steps(&mut world);
+        assert!(!log.contains(&format!("bind ch={id:x}")), "{log:?}");
+        assert!(!log.contains(&format!("enable ch={id:x}")), "{log:?}");
+
+        assert_eq!(channel_schedule(&mut world, CH1, [1, 0, 0]), 0);
+        assert_eq!(steps(&mut world), start_of(&world, CH1));
+        assert_eq!(channel_schedule(&mut world, CH1, [1, 0, 0]), 0);
+        assert!(steps(&mut world).is_empty());
+    }
+}
+
+/// EVICT_CTX and PROMOTE_CTX change `bound` for the started members of the group. They do not
+/// change which channels started: a started one does not start again, a delayed one still can.
+#[test]
+fn a_context_eviction_or_promotion_does_not_change_which_channels_can_start() {
+    let mut world = delayed_copy_channel_in_a_running_group();
+    evict_context(&mut world);
+    assert!(!record(&world, CH0).bound);
+    world.engine.take();
+    assert_eq!(channel_schedule(&mut world, CH0, [1, 0, 0]), 0);
+    assert!(steps(&mut world).is_empty());
+
+    promote_context(&mut world);
+    assert!(record(&world, CH0).bound && !record(&world, CH1).bound);
+    world.engine.take();
+    assert_eq!(channel_schedule(&mut world, CH1, [1, 0, 0]), 0);
+    assert_eq!(steps(&mut world), start_of(&world, CH1));
+}
+
+/// `kchannelIsSchedulable` comes first: a graphics channel in an external space that is not
+/// context-bound gets INVALID_STATE. After the binding, the same call starts it.
+#[test]
+fn a_delayed_graphics_channels_schedule_needs_the_context_binding() {
+    let mut world = World::new();
+    world.compute_group(TSG, SHARE);
+    let workload = ChannelParams::workload(0, 0, SHARE);
+    assert_eq!(world.channel(TSG, CH0, &workload).0, 0);
+    bind_context(&mut world, CH0);
+    assert_eq!(world.control(TSG, channel::CMD_SCHEDULE, &[1, 0, 0]).0, 0);
+    assert_eq!(world.channel(TSG, CH1, &delayed_params(1, SHARE)).0, 0);
+    world.engine.take();
+    let refused = status::INVALID_STATE.0;
+    // The check comes before the answer of the other forms (SD-103).
+    for form in [[1, 0, 0], [1, 0, 1], [1, 1, 0], [1, 1, 1], [0, 0, 0]] {
+        assert_eq!(channel_schedule(&mut world, CH1, form), refused, "{form:?}");
+        assert!(steps(&mut world).is_empty(), "{form:?}");
+    }
+    bind_context(&mut world, CH1);
+    assert_eq!(channel_schedule(&mut world, CH1, [1, 0, 0]), 0);
+    assert_eq!(steps(&mut world), start_of(&world, CH1));
+}
+
+/// A start that fails before the runlist submission leaves the channel out of later runlist
+/// images, and its free still stops it. The next schedule does the whole start.
+#[test]
+fn a_failed_start_of_a_delayed_channel_is_undone_and_can_be_retried() {
+    for step in ["bind", "enable", "runlist-begin"] {
+        for retry in [true, false] {
+            let mut world = delayed_copy_channel_in_a_running_group();
+            world.engine.fail = Some((step, NvStatus(0x66)));
+            assert_eq!(channel_schedule(&mut world, CH1, [1, 0, 0]), 0x66, "{step}");
+            world.engine.fail = None;
+            world.engine.take();
+            let timeslice = 0x800u64.to_le_bytes();
+            let slice = world.control(COPY_TSG, channel::CMD_SET_TIMESLICE, &timeslice);
+            assert_eq!(slice.0, 0);
+            let log = world.engine.take();
+            let listed = log
+                .iter()
+                .filter(|line| line.starts_with("runlist-channel"));
+            assert_eq!(listed.count(), 1, "{step}: {log:?}");
+            if retry {
+                assert_eq!(channel_schedule(&mut world, CH1, [1, 0, 0]), 0, "{step}");
+                assert_eq!(steps(&mut world), start_of(&world, CH1), "{step}");
+            } else {
+                let unbind = format!("unbind ch={:x}", world.id(CH1));
+                assert_eq!(world.free(CH1), 0);
+                let log = steps(&mut world);
+                assert!(log.contains(&unbind), "{step}: {log:?}");
+            }
+        }
+    }
+}
+
+/// When the submission itself timed out, the channel can be on the runlist. The next schedule
+/// submits again and does not repeat the bind or the enable.
+#[test]
+fn a_start_whose_submission_timed_out_only_submits_again() {
+    let mut world = delayed_copy_channel_in_a_running_group();
+    world.engine.fail = Some(("runlist-submit", NvStatus(0x65)));
+    assert_eq!(channel_schedule(&mut world, CH1, [1, 0, 0]), 0x65);
+    world.engine.fail = None;
+    let [_, _, submit] = start_of(&world, CH1);
+    assert_eq!(steps(&mut world), start_of(&world, CH1));
+    assert_eq!(channel_schedule(&mut world, CH1, [1, 0, 0]), 0);
+    assert_eq!(steps(&mut world), [submit]);
+    assert_eq!(channel_schedule(&mut world, CH1, [1, 0, 0]), 0);
+    assert!(steps(&mut world).is_empty());
+}
+
+/// The skip and disable forms start nothing in a running group. After one of them, the next plain
+/// schedule starts the channel, and a free without a start leaves the running channel alone.
+#[test]
+fn a_skip_or_disable_form_does_not_start_a_delayed_channel() {
+    for first in [None, Some([1, 0, 1]), Some([1, 1, 0]), Some([0, 0, 0])] {
+        for start in [true, false] {
+            let mut world = delayed_copy_channel_in_a_running_group();
+            if let Some(first) = first {
+                assert_eq!(channel_schedule(&mut world, CH1, first), 0, "{first:?}");
+            }
+            assert!(steps(&mut world).is_empty(), "{first:?}");
+            if start {
+                assert_eq!(channel_schedule(&mut world, CH1, [1, 0, 0]), 0);
+                assert_eq!(steps(&mut world), start_of(&world, CH1), "{first:?}");
+            } else {
+                assert_eq!(world.free(CH1), 0);
+                let log = world.engine.take();
+                assert!(log.iter().any(|line| line.starts_with("instance-free")));
+                world.engine.log = log;
+                assert!(steps(&mut world).is_empty(), "{first:?}");
+            }
+        }
+    }
+}
+
+/// Recorded behaviour, not stock's: a channel schedule of a group that is not in use schedules
+/// every member. The delayed member that asked for it is one of them.
+#[test]
+fn a_channel_schedule_before_the_group_schedule_schedules_the_group() {
+    let mut world = World::new();
+    world.compute_group(TSG, SHARE);
+    let workload = ChannelParams::workload(0, 0, SHARE);
+    assert_eq!(world.channel(TSG, CH0, &workload).0, 0);
+    assert_eq!(world.channel(TSG, CH1, &delayed_params(1, SHARE)).0, 0);
+    bind_context(&mut world, CH0);
+    bind_context(&mut world, CH1);
+    assert_eq!(channel_schedule(&mut world, CH1, [1, 0, 0]), 0);
+    for handle in [CH0, CH1] {
+        let channel = record(&world, handle);
+        assert!(channel.bound && channel.enabled && channel.on_runlist);
+    }
+}
+
+/// The schedule of `CH1` in a group that is not in use fails at the first step for `CH0`. The client
+/// asked for the start of `CH1`, so the delay is over and the next group schedule starts it (SD-103).
+#[test]
+fn a_channel_schedule_that_fails_at_a_sibling_ends_the_delay() {
+    let mut world = delayed_copy_channel_in_a_running_group();
+    recover(&mut world);
+    failing(&mut world, "bind", |world| {
+        world.engine.take();
+        assert_eq!(channel_schedule(world, CH1, [1, 0, 0]), 0x65);
+        let log = steps(world);
+        assert_eq!(log[0], format!("bind ch={:x}", world.id(CH0)));
+        let own = format!("bind ch={:x}", world.id(CH1));
+        assert!(!log.contains(&own), "{log:?}");
+    });
+    world.engine.take();
+    assert_eq!(group_schedule(&mut world, [1, 0, 0]), 0);
+    let [bind, ..] = start_of(&world, CH1);
+    let log = steps(&mut world);
+    assert!(log.contains(&bind), "{log:?}");
+}
+
+/// A scheduled group whose last channel is freed stays scheduled but has no assigned runlist.
+/// A new channel still joins it, and a delayed one still starts with its own schedule.
+#[test]
+fn a_scheduled_group_that_was_emptied_still_takes_channels() {
+    for flags in [0u32, 1 << 6] {
+        let mut world = World::new();
+        running_copy_group(&mut world);
+        assert_eq!(world.free(CH0), 0);
+        let params = ChannelParams {
+            flags,
+            ..ChannelParams::workload(1, 0, 0)
+        };
+        assert_eq!(world.channel(COPY_TSG, CH1, &params).0, 0, "{flags:x}");
+        if flags != 0 {
+            let object = world.alloc(CH1, 0x5c00_0061, channel::CLASS_COPY, &copy_params(0, 2));
+            assert_eq!(object.0, 0);
+            assert_eq!(channel_schedule(&mut world, CH1, [1, 0, 0]), 0);
+        }
+        let channel = record(&world, CH1);
+        assert!(
+            channel.bound && channel.enabled && channel.on_runlist,
+            "{flags:x}"
+        );
+    }
+}
+
+/// While recovery has not confirmed that the group left the hardware, no channel schedule starts
+/// a member: not one that ran, not a delayed one, and not a delayed one that joins later.
+#[test]
+fn no_channel_schedule_starts_a_member_of_a_group_whose_recovery_is_unconfirmed() {
+    for failing in ["preempt", "runlist-submit", "unbind"] {
+        let mut world = delayed_copy_channel_in_a_running_group();
+        world.engine.fail = Some((failing, NvStatus(0x65)));
+        recover(&mut world);
+        world.engine.fail = None;
+        const LATER: u32 = CH1 + 1;
+        assert_eq!(world.channel(COPY_TSG, LATER, &delayed_params(2, 0)).0, 0);
+        world.engine.take();
+        for handle in [CH0, CH1, LATER] {
+            channel_schedule(&mut world, handle, [1, 0, 0]);
+            assert!(steps(&mut world).is_empty(), "{failing}");
+        }
+        // A later recovery that is confirmed ends this: the group can be scheduled again.
+        recover(&mut world);
+        world.engine.take();
+        assert_eq!(
+            world.control(COPY_TSG, channel::CMD_SCHEDULE, &[1, 0, 0]).0,
+            0
+        );
+        world.engine.take();
+        assert_eq!(channel_schedule(&mut world, CH1, [1, 0, 0]), 0);
+        assert_eq!(steps(&mut world), start_of(&world, CH1), "{failing}");
+    }
+}
+
+/// An ordinary channel can't join a group whose recovery is not confirmed. No engine step was tried
+/// for it, so its free does not stop the group and releases its instance at once.
+#[test]
+fn a_channel_that_is_refused_before_its_start_is_freed_without_engine_work() {
+    let mut world = delayed_copy_channel_in_a_running_group();
+    failing(&mut world, "unbind", recover);
+    world.engine.take();
+    // An unconfirmed stop would keep the record.
+    failing(&mut world, "preempt", |world| {
+        let joined = ChannelParams::workload(2, 0, 0);
+        let refused = world.channel(COPY_TSG, CH2, &joined);
+        assert_eq!(refused.0, status::BUSY_RETRY.0);
+    });
+    let log = world.engine.take();
+    assert!(log.iter().any(|line| line.starts_with("instance-free")));
+    world.engine.log = log;
+    assert_eq!(steps(&mut world), [""; 0]);
+}
+
+/// `_nv028267rm` leaves a channel with +0x3b0 set out of its disable direction too, so such a
+/// channel has no disable to undo: its first schedule enables it after any number of recoveries.
+#[test]
+fn completed_recoveries_do_not_disable_a_channel_that_never_started() {
+    let mut world = delayed_copy_channel_in_a_running_group();
+    for _ in 0..2 {
+        recover(&mut world);
+        assert_eq!(
+            world.control(COPY_TSG, channel::CMD_SCHEDULE, &[1, 0, 0]).0,
+            0
+        );
+    }
+    world.engine.take();
+    assert_eq!(channel_schedule(&mut world, CH1, [1, 0, 0]), 0);
+    assert_eq!(steps(&mut world), start_of(&world, CH1));
+}
+
+/// Stock's stop (`_nv019370rm`) changes nothing on a channel with +0x3b0 set except
+/// `bIsContextBound`. So a copy channel can still start, and a graphics channel in an external
+/// space needs a new context binding first.
+#[test]
+fn a_uvm_stop_before_the_start_only_takes_the_context_binding() {
+    let mut world = delayed_copy_channel_in_a_running_group();
+    let client = world.client;
+    assert!(world.node.classes.channels.mark_stopped(client, CH1));
+    assert_eq!(channel_schedule(&mut world, CH1, [1, 0, 0]), 0);
+    assert_eq!(steps(&mut world), start_of(&world, CH1));
+
+    let mut world = World::new();
+    world.compute_group(TSG, SHARE);
+    let workload = ChannelParams::workload(0, 0, SHARE);
+    assert_eq!(world.channel(TSG, CH0, &workload).0, 0);
+    bind_context(&mut world, CH0);
+    assert_eq!(world.control(TSG, channel::CMD_SCHEDULE, &[1, 0, 0]).0, 0);
+    assert_eq!(world.channel(TSG, CH1, &delayed_params(1, SHARE)).0, 0);
+    bind_context(&mut world, CH1);
+    assert!(world.node.classes.channels.mark_stopped(client, CH1));
+    world.engine.take();
+    let refused = status::INVALID_STATE.0;
+    assert_eq!(channel_schedule(&mut world, CH1, [1, 0, 0]), refused);
+    assert!(steps(&mut world).is_empty());
+}
+
+/// Without its physical channel (stock refuses the schedule then) a channel is not started.
+#[test]
+fn a_delayed_channel_without_its_physical_channel_does_not_start() {
+    let mut world = delayed_copy_channel_in_a_running_group();
+    let (client, physical) = (world.client, record(&world, CH1).physical);
+    let channels = &mut world.node.classes.channels;
+    channels.internal_free(&mut world.engine, client, physical);
+    world.engine.take();
+    channel_schedule(&mut world, CH1, [1, 0, 0]);
+    assert!(steps(&mut world).is_empty());
+}
+
+/// The client frees the physical channel only, and the stop is not confirmed. The record keeps
+/// `physical` for the retry at the free, but the channel must not start again.
+#[test]
+fn a_channel_whose_stop_was_not_confirmed_does_not_start_again() {
+    for step in ["preempt", "runlist-submit", "unbind"] {
+        let mut world = delayed_copy_channel_in_a_running_group();
+        assert_eq!(channel_schedule(&mut world, CH1, [1, 0, 0]), 0);
+        let (client, physical) = (world.client, record(&world, CH1).physical);
+        world.engine.fail = Some((step, NvStatus(0x65)));
+        let channels = &mut world.node.classes.channels;
+        channels.internal_free(&mut world.engine, client, physical);
+        world.engine.fail = None;
+        assert_ne!(record(&world, CH1).physical, 0, "{step}");
+        world.engine.take();
+        channel_schedule(&mut world, CH1, [1, 0, 0]);
+        assert!(steps(&mut world).is_empty(), "{step}");
+    }
+}
+
+/// The physical channel of `CH1` is gone, so a group schedule starts the other channel only: in a
+/// group that recovery stopped, and in one whose runlist submission is repeated.
+#[test]
+fn a_group_schedule_leaves_out_a_channel_whose_stop_began() {
+    for recovered in [true, false] {
+        let mut world = delayed_copy_channel_in_a_running_group();
+        if !recovered {
+            world.engine.fail = Some(("runlist-submit", NvStatus(0x65)));
+        }
+        channel_schedule(&mut world, CH1, [1, 0, 0]);
+        world.engine.fail = None;
+        let (client, physical) = (world.client, record(&world, CH1).physical);
+        let channels = &mut world.node.classes.channels;
+        channels.internal_free(&mut world.engine, client, physical);
+        if recovered {
+            recover(&mut world);
+        }
+        world.engine.take();
+        let schedule = world.control(COPY_TSG, channel::CMD_SCHEDULE, &[1, 0, 0]);
+        assert_eq!(schedule.0, 0);
+        let id = world.id(CH1);
+        let log = steps(&mut world);
+        assert!(!log.contains(&format!("bind ch={id:x}")), "{log:?}");
+        assert!(!log.contains(&format!("enable ch={id:x}")), "{log:?}");
+        assert!(log.iter().any(|line| line.starts_with("runlist-submit")));
+    }
+}
+
+/// A group schedule whose enable fails gives back the disable count that it took
+/// (`_nv027689rm`), so a channel that was disabled twice still needs two enables.
+#[test]
+fn a_failed_group_enable_gives_the_disable_count_back() {
+    let mut world = World::new();
+    running_copy_group(&mut world);
+    recover(&mut world);
+    assert_eq!(record(&world, CH0).disables, 1);
+    world.engine.fail = Some(("enable", NvStatus(0x67)));
+    assert_eq!(
+        world.control(COPY_TSG, channel::CMD_SCHEDULE, &[1, 0, 0]).0,
+        0x67
+    );
+    assert_eq!(record(&world, CH0).disables, 1);
+}
+
+const CH2: u32 = CH1 + 1;
+
+/// A step of the engine fails with a timeout while `action` runs.
+fn failing(world: &mut World, step: &'static str, action: impl FnOnce(&mut World)) {
+    world.engine.fail = Some((step, NvStatus(0x65)));
+    action(world);
+    world.engine.fail = None;
+}
+
+fn group_schedule(world: &mut World, params: [u8; 3]) -> u32 {
+    world.control(COPY_TSG, channel::CMD_SCHEDULE, &params).0
+}
+
+/// A group schedule with bSkipEnable timed out at the submission, so `CH0` is listed and not
+/// enabled. The next schedule completes it: the own schedule of a delayed member does that in
+/// the same submission, and does not lose the enable of `CH0`.
+#[test]
+fn a_start_completes_a_group_schedule_whose_submission_timed_out() {
+    for start_times_out in [false, true] {
+        let mut world = delayed_copy_channel_in_a_running_group();
+        recover(&mut world);
+        // The recovery left one disable, which this enable takes back.
+        assert_eq!(record(&world, CH0).disables, 1);
+        failing(&mut world, "runlist-submit", |world| {
+            assert_eq!(group_schedule(world, [1, 0, 1]), 0x65);
+        });
+        world.engine.take();
+        let [bind, enable, submit] = start_of(&world, CH1);
+        let sibling = format!("enable ch={:x}", world.id(CH0));
+        let expected = [sibling, bind, enable, submit.clone()];
+        if start_times_out {
+            failing(&mut world, "runlist-submit", |world| {
+                assert_eq!(channel_schedule(world, CH1, [1, 0, 0]), 0x65);
+            });
+            assert_eq!(steps(&mut world), expected);
+            assert_eq!(channel_schedule(&mut world, CH0, [1, 0, 0]), 0);
+            assert_eq!(steps(&mut world), [submit]);
+        } else {
+            assert_eq!(channel_schedule(&mut world, CH1, [1, 0, 0]), 0);
+            assert_eq!(steps(&mut world), expected);
+        }
+        for handle in [CH0, CH1] {
+            assert!(record(&world, handle).enabled);
+            assert_eq!(channel_schedule(&mut world, handle, [1, 0, 0]), 0);
+        }
+        assert!(steps(&mut world).is_empty());
+    }
+}
+
+/// `_nv019339rm` works on one channel. So the retry of a start whose submission timed out does
+/// not enable a sibling that a group schedule listed with bSkipEnable, and does not bind one
+/// whose context was evicted.
+#[test]
+fn the_retry_of_a_start_leaves_the_other_channels_alone() {
+    for retry in [CH1, CH0, COPY_TSG] {
+        let mut world = delayed_copy_channel_in_a_running_group();
+        recover(&mut world);
+        assert_eq!(group_schedule(&mut world, [1, 0, 1]), 0);
+        world.engine.take();
+        failing(&mut world, "runlist-submit", |world| {
+            assert_eq!(channel_schedule(world, CH1, [1, 0, 0]), 0x65);
+        });
+        assert_eq!(steps(&mut world), start_of(&world, CH1));
+        evict_context(&mut world);
+        world.engine.take();
+        let result = if retry == COPY_TSG {
+            group_schedule(&mut world, [1, 0, 0])
+        } else {
+            channel_schedule(&mut world, retry, [1, 0, 0])
+        };
+        assert_eq!(result, 0);
+        let [_, _, submit] = start_of(&world, CH1);
+        assert_eq!(steps(&mut world), [submit], "{retry:x}");
+        assert!(!record(&world, CH0).enabled);
+    }
+}
+
+/// The block after a recovery that was not confirmed ends with the confirmed teardown of the
+/// members that ran: for a delayed channel that waited, and for one in the emptied group.
+#[test]
+fn a_delayed_channel_starts_after_the_teardown_of_the_unrecovered_members() {
+    for step in ["preempt", "runlist-submit", "unbind"] {
+        for (waited, physical_only) in [(true, false), (true, true), (false, false)] {
+            let mut world = World::new();
+            running_copy_group(&mut world);
+            if waited {
+                assert_eq!(world.channel(COPY_TSG, CH1, &delayed_params(1, 0)).0, 0);
+            }
+            failing(&mut world, step, recover);
+            if physical_only {
+                let (client, physical) = (world.client, record(&world, CH0).physical);
+                let channels = &mut world.node.classes.channels;
+                channels.internal_free(&mut world.engine, client, physical);
+                assert_eq!(record(&world, CH0).physical, 0);
+            } else {
+                assert_eq!(world.free(CH0), 0);
+            }
+            if !waited {
+                assert_eq!(world.channel(COPY_TSG, CH1, &delayed_params(1, 0)).0, 0);
+                let object = world.alloc(CH1, 0x5c00_0061, channel::CLASS_COPY, &copy_params(0, 2));
+                assert_eq!(object.0, 0);
+            }
+            world.engine.take();
+            let context = format!("{step} {waited} {physical_only}");
+            assert_eq!(channel_schedule(&mut world, CH1, [1, 0, 0]), 0, "{context}");
+            assert_eq!(steps(&mut world), start_of(&world, CH1), "{context}");
+        }
+    }
+}
+
+/// The same teardown, not confirmed: the freed channel is still retiring, so nothing starts.
+/// The schedule that can retire it then starts the delayed channel.
+#[test]
+fn a_delayed_channel_waits_until_the_unrecovered_members_are_retired() {
+    for step in ["runlist-submit", "unbind"] {
+        let mut world = World::new();
+        running_copy_group(&mut world);
+        failing(&mut world, step, |world| {
+            recover(world);
+            assert_eq!(world.free(CH0), 0);
+            assert_eq!(world.channel(COPY_TSG, CH1, &delayed_params(1, 0)).0, 0);
+            let object = world.alloc(CH1, 0x5c00_0061, channel::CLASS_COPY, &copy_params(0, 2));
+            assert_eq!(object.0, 0);
+            world.engine.take();
+            assert_eq!(channel_schedule(world, CH1, [1, 0, 0]), 0);
+        });
+        let id = world.id(CH1);
+        let log = steps(&mut world);
+        assert!(!log.contains(&format!("bind ch={id:x}")), "{step}: {log:?}");
+        assert_eq!(channel_schedule(&mut world, CH1, [1, 0, 0]), 0);
+        let log = steps(&mut world);
+        assert!(log[0].starts_with("runlist-submit"), "{step}: {log:?}");
+        assert!(log[1].starts_with("disable"), "{step}: {log:?}");
+        assert!(log[2].starts_with("preempt"), "{step}: {log:?}");
+        assert!(log[3].starts_with("unbind"), "{step}: {log:?}");
+        assert_eq!(log[4..], start_of(&world, CH1), "{step}");
+    }
+}
+
+/// `kchannelIsSchedulable` judges the runlist that the channel then runs on. A channel allocated
+/// into an emptied copy group has no runlist yet; it gets the one a sibling gave the group, or
+/// the default. Both are the graphics runlist here, so the context binding is needed, and a
+/// reset of the graphics engine has to end first.
+#[test]
+fn a_delayed_channel_is_checked_for_the_runlist_that_it_gets() {
+    for in_use in [true, false] {
+        for sibling in [true, false] {
+            let mut world = World::new();
+            running_copy_group(&mut world);
+            let copy = record(&world, CH0).runlist;
+            if !in_use {
+                recover(&mut world);
+            }
+            assert_eq!(world.free(CH0), 0);
+            assert_eq!(world.channel(COPY_TSG, CH1, &delayed_params(1, 0)).0, 0);
+            assert!(!record(&world, CH1).runlist_set);
+            if sibling {
+                assert_eq!(world.channel(COPY_TSG, CH2, &delayed_params(2, 0)).0, 0);
+                bind_context(&mut world, CH2);
+                let engine = channel::ENGINE_GR0.to_le_bytes();
+                let bound = world.control(CH2, channel::CMD_CHANNEL_BIND, &engine);
+                assert_eq!(bound.0, 0);
+            }
+            world.engine.take();
+            let refused = status::INVALID_STATE.0;
+            let context = format!("in use {in_use}, sibling {sibling}");
+            assert_eq!(
+                channel_schedule(&mut world, CH1, [1, 0, 0]),
+                refused,
+                "{context}"
+            );
+            assert!(steps(&mut world).is_empty(), "{context}");
+            assert!(record(&world, CH1).flag_3b0, "{context}");
+            bind_context(&mut world, CH1);
+            world.engine.gr_reset = true;
+            let busy = status::BUSY_RETRY.0;
+            assert_eq!(
+                channel_schedule(&mut world, CH1, [1, 0, 0]),
+                busy,
+                "{context}"
+            );
+            world.engine.gr_reset = false;
+            assert_eq!(channel_schedule(&mut world, CH1, [1, 0, 0]), 0, "{context}");
+            assert_ne!(record(&world, CH1).runlist, copy);
+            assert_eq!(steps(&mut world), start_of(&world, CH1), "{context}");
+        }
+    }
+}
+
+/// An ordinary channel that joined an emptied group runs on the group's old runlist. A delayed
+/// member starts on that one too, and can't be bound to another: a group runs on one runlist.
+#[test]
+fn a_delayed_channel_starts_on_the_runlist_of_the_running_members() {
+    for other_engine in [false, true] {
+        let mut world = World::new();
+        running_copy_group(&mut world);
+        assert_eq!(world.free(CH0), 0);
+        let joined = ChannelParams::workload(1, 0, 0);
+        assert_eq!(world.channel(COPY_TSG, CH1, &joined).0, 0);
+        assert_eq!(world.channel(COPY_TSG, CH2, &delayed_params(2, 0)).0, 0);
+        bind_context(&mut world, CH2);
+        if other_engine {
+            let engine = channel::ENGINE_GR0.to_le_bytes();
+            let bound = world.control(CH2, channel::CMD_CHANNEL_BIND, &engine);
+            assert_eq!(bound.0, status::INVALID_STATE.0);
+        }
+        world.engine.take();
+        assert_eq!(channel_schedule(&mut world, CH2, [1, 0, 0]), 0);
+        assert_eq!(steps(&mut world), start_of(&world, CH2));
+        assert_eq!(record(&world, CH1).runlist, record(&world, CH2).runlist);
+    }
+}
+
+/// A form that is refused does no work and does not end the delay: a later group schedule still
+/// leaves the channel out, and its own schedule starts it.
+#[test]
+fn a_refused_schedule_does_not_end_the_delay() {
+    for (form, refused) in [
+        ([0, 0, 0], status::NOT_SUPPORTED),
+        ([0, 1, 1], status::NOT_SUPPORTED),
+        ([1, 1, 0], status::NOT_SUPPORTED),
+        ([1, 1, 1], status::INVALID_ARGUMENT),
+    ] {
+        let mut world = delayed_copy_channel_in_a_running_group();
+        recover(&mut world);
+        world.engine.take();
+        assert_eq!(
+            channel_schedule(&mut world, CH1, form),
+            refused.0,
+            "{form:?}"
+        );
+        assert!(steps(&mut world).is_empty(), "{form:?}");
+        assert_eq!(group_schedule(&mut world, [1, 0, 0]), 0);
+        let id = world.id(CH1);
+        let log = steps(&mut world);
+        assert!(
+            !log.contains(&format!("bind ch={id:x}")),
+            "{form:?}: {log:?}"
+        );
+        assert_eq!(channel_schedule(&mut world, CH1, [1, 0, 0]), 0);
+        assert_eq!(steps(&mut world), start_of(&world, CH1), "{form:?}");
+    }
+}
+
+/// PROMOTE_CTX for the group does not bind a channel that never started, so its free releases
+/// the instance at once and has no engine work.
+#[test]
+fn a_promotion_does_not_give_the_free_of_a_delayed_channel_engine_work() {
+    let mut world = delayed_copy_channel_in_a_running_group();
+    promote_context(&mut world);
+    world.engine.take();
+    assert_eq!(world.free(CH1), 0);
+    let log = world.engine.take();
+    assert!(log.iter().any(|line| line.starts_with("instance-free")));
+    world.engine.log = log;
+    assert!(steps(&mut world).is_empty());
+}
+
+/// A schedule retires the channels whose removal was not confirmed before, also when it starts
+/// one delayed channel.
+#[test]
+fn the_start_of_a_delayed_channel_retires_freed_channels() {
+    let mut world = delayed_copy_channel_in_a_running_group();
+    let joined = ChannelParams::workload(2, 0, 0);
+    assert_eq!(world.channel(COPY_TSG, CH2, &joined).0, 0);
+    let freed = world.id(CH2);
+    failing(&mut world, "runlist-submit", |world| {
+        assert_eq!(world.free(CH2), 0);
+    });
+    world.engine.take();
+    assert_eq!(channel_schedule(&mut world, CH1, [1, 0, 0]), 0);
+    let log = steps(&mut world);
+    assert!(log.contains(&format!("unbind ch={freed:x}")), "{log:?}");
+    assert_eq!(log[log.len() - 3..], start_of(&world, CH1));
+}
+
+/// The undo of a failed start that can't confirm its unbind leaves the channel in the hardware. A
+/// free that can't confirm it either keeps the instance, until a later schedule retires the channel.
+#[test]
+fn a_failed_start_whose_undo_is_unconfirmed_keeps_the_instance() {
+    let mut world = delayed_copy_channel_in_a_running_group();
+    let unbind = format!("unbind ch={:x}", world.id(CH1));
+    world.engine.fail = Some(("enable|unbind", NvStatus(0x66)));
+    assert_eq!(channel_schedule(&mut world, CH1, [1, 0, 0]), 0x66);
+    world.engine.take();
+    assert_eq!(world.free(CH1), 0);
+    world.engine.fail = None;
+    let freed = |log: &[String]| log.iter().any(|line| line.starts_with("instance-free"));
+    let log = world.engine.take();
+    assert!(log.contains(&unbind) && !freed(&log), "{log:?}");
+    assert_eq!(group_schedule(&mut world, [1, 0, 0]), 0);
+    let log = world.engine.take();
+    assert!(log.contains(&unbind) && freed(&log), "{log:?}");
+}
+
+/// The retry of a start whose submission timed out binds and enables nothing, so a delayed member
+/// that can't be scheduled yet does not stop it.
+#[test]
+fn the_retry_of_a_start_does_not_check_the_other_delayed_channels() {
+    for retry in [CH2, CH0, TSG] {
+        let mut world = World::new();
+        world.compute_group(TSG, SHARE);
+        let workload = ChannelParams::workload(0, 0, SHARE);
+        assert_eq!(world.channel(TSG, CH0, &workload).0, 0);
+        bind_context(&mut world, CH0);
+        assert_eq!(world.control(TSG, channel::CMD_SCHEDULE, &[1, 0, 0]).0, 0);
+        assert_eq!(world.channel(TSG, CH1, &delayed_params(1, SHARE)).0, 0);
+        assert_eq!(world.channel(TSG, CH2, &delayed_params(2, SHARE)).0, 0);
+        bind_context(&mut world, CH2);
+        failing(&mut world, "runlist-submit", |world| {
+            assert_eq!(channel_schedule(world, CH2, [1, 0, 0]), 0x65);
+        });
+        world.engine.take();
+        let result = if retry == TSG {
+            world.control(TSG, channel::CMD_SCHEDULE, &[1, 0, 0]).0
+        } else {
+            channel_schedule(&mut world, retry, [1, 0, 0])
+        };
+        assert_eq!(result, 0, "{retry:x}");
+        let [_, _, submit] = start_of(&world, CH2);
+        assert_eq!(steps(&mut world), [submit], "{retry:x}");
+        let refused = status::INVALID_STATE.0;
+        assert_eq!(channel_schedule(&mut world, CH1, [1, 0, 0]), refused);
+    }
+}
+
+/// A recovery that can't unbind one member confirms the others. The teardown of that member then
+/// ends the block for the delayed channel.
+#[test]
+fn a_recovery_only_blocks_for_the_member_that_it_could_not_unbind() {
+    let mut world = World::new();
+    running_copy_group(&mut world);
+    let joined = ChannelParams::workload(1, 0, 0);
+    assert_eq!(world.channel(COPY_TSG, CH1, &joined).0, 0);
+    assert_eq!(world.channel(COPY_TSG, CH2, &delayed_params(2, 0)).0, 0);
+    assert_eq!(world.id(CH0), 0);
+    failing(&mut world, "unbind ch=0", recover);
+    world.engine.take();
+    assert_eq!(channel_schedule(&mut world, CH2, [1, 0, 0]), 0);
+    assert!(steps(&mut world).is_empty());
+    assert_eq!(world.free(CH0), 0);
+    world.engine.take();
+    assert_eq!(channel_schedule(&mut world, CH2, [1, 0, 0]), 0);
+    assert_eq!(steps(&mut world), start_of(&world, CH2));
+}
+
+/// The group schedule judges the runlist that it gives to a member, not the one that an emptied
+/// group left in the member's record.
+#[test]
+fn a_group_schedule_checks_the_runlist_that_it_gives() {
+    let mut world = World::new();
+    running_copy_group(&mut world);
+    let copy = record(&world, CH0).runlist;
+    recover(&mut world);
+    assert_eq!(world.free(CH0), 0);
+    let joined = ChannelParams::workload(1, 0, 0);
+    assert_eq!(world.channel(COPY_TSG, CH1, &joined).0, 0);
+    assert!(!record(&world, CH1).runlist_set);
+    world.engine.take();
+    assert_eq!(
+        group_schedule(&mut world, [1, 0, 0]),
+        status::INVALID_STATE.0
+    );
+    assert!(steps(&mut world).is_empty());
+    bind_context(&mut world, CH1);
+    assert_eq!(group_schedule(&mut world, [1, 0, 0]), 0);
+    assert_ne!(record(&world, CH1).runlist, copy);
+}
+
+/// While the submission of a start is still to confirm, bSkipEnable alone submits the runlist
+/// again (SD-103). The forms without a submission are refused and change nothing.
+#[test]
+fn a_skip_enable_form_repeats_a_submission_that_timed_out() {
+    let mut world = delayed_copy_channel_in_a_running_group();
+    failing(&mut world, "runlist-submit", |world| {
+        assert_eq!(channel_schedule(world, CH1, [1, 0, 0]), 0x65);
+    });
+    let [_, _, submit] = start_of(&world, CH1);
+    world.engine.take();
+    for (form, answer) in [
+        ([1, 1, 1], status::INVALID_ARGUMENT),
+        ([1, 1, 0], status::NOT_SUPPORTED),
+        ([0, 0, 0], status::NOT_SUPPORTED),
+    ] {
+        assert_eq!(channel_schedule(&mut world, CH1, form), answer.0);
+        assert!(steps(&mut world).is_empty(), "{form:?}");
+    }
+    assert_eq!(channel_schedule(&mut world, CH1, [1, 0, 1]), 0);
+    assert_eq!(steps(&mut world), [submit]);
+    // The group runs now.
+    let invalid = status::INVALID_ARGUMENT.0;
+    assert_eq!(channel_schedule(&mut world, CH1, [1, 1, 1]), invalid);
+    assert_eq!(channel_schedule(&mut world, CH1, [1, 0, 1]), 0);
+    assert!(steps(&mut world).is_empty());
+}
+
+/// The fence of a GR reset is for the runlist that the group gets. An emptied copy group still has
+/// its old runlist in the record, and its new graphics channel moves it to runlist 0.
+#[test]
+fn a_group_that_moves_to_the_graphics_runlist_waits_for_the_gr_reset() {
+    let mut world = World::new();
+    running_copy_group(&mut world);
+    recover(&mut world);
+    assert_eq!(world.free(CH0), 0);
+    world.engine.gr_reset = true;
+    let joined = ChannelParams::workload(1, 0, 0);
+    assert_eq!(world.channel(COPY_TSG, CH1, &joined).0, 0);
+    bind_context(&mut world, CH1);
+    world.engine.take();
+    let busy = status::BUSY_RETRY.0;
+    assert_eq!(group_schedule(&mut world, [1, 0, 0]), busy);
+    assert_eq!(channel_schedule(&mut world, CH1, [1, 0, 0]), busy);
+    assert!(steps(&mut world).is_empty());
+    world.engine.gr_reset = false;
+    assert_eq!(group_schedule(&mut world, [1, 0, 0]), 0);
+    assert_eq!(steps(&mut world), start_of(&world, CH1));
+    assert_eq!(record(&world, CH1).runlist, 0);
+}
+
+/// The start of `CH1` failed and its undo could not unbind it: no runlist lists it, but it is bound.
+/// A recovery that can't unbind it either keeps `CH2` off until its teardown is confirmed.
+#[test]
+fn a_member_that_is_only_bound_blocks_the_group_after_a_recovery() {
+    let mut world = delayed_copy_channel_in_a_running_group();
+    assert_eq!(world.channel(COPY_TSG, CH2, &delayed_params(2, 0)).0, 0);
+    failing(&mut world, "enable|unbind", |world| {
+        assert_eq!(channel_schedule(world, CH1, [1, 0, 0]), 0x65);
+    });
+    let left = record(&world, CH1);
+    assert!(left.bound && !left.on_runlist);
+    failing(&mut world, "unbind", |world| {
+        recover(world);
+        assert_eq!(world.free(CH0), 0);
+    });
+    // The teardown of `CH0` alone does not end the block.
+    world.engine.take();
+    assert_eq!(channel_schedule(&mut world, CH2, [1, 0, 0]), 0);
+    let start = start_of(&world, CH2);
+    let log = steps(&mut world);
+    assert!(!log.contains(&start[0]), "{log:?}");
+    assert_eq!(world.free(CH1), 0);
+    world.engine.take();
+    assert_eq!(channel_schedule(&mut world, CH2, [1, 0, 0]), 0);
+    assert_eq!(steps(&mut world), start);
+}
+
+/// A free whose preempt timed out does not release the instance. The schedule of the next channel
+/// submits a runlist without the freed one, but the group can still be on the GPU: the instance
+/// stays until a preempt is confirmed.
+#[test]
+fn a_successors_schedule_keeps_the_instance_of_a_channel_whose_preempt_failed() {
+    let mut world = delayed_copy_channel_in_a_running_group();
+    let freed = format!("instance-free ch={:x}", world.id(CH0));
+    let unbind = format!("unbind ch={:x}", world.id(CH0));
+    failing(&mut world, "preempt", |world| {
+        assert_eq!(world.free(CH0), 0);
+        channel_schedule(world, CH1, [1, 0, 0]);
+        let log = world.engine.take();
+        assert!(log.iter().any(|line| line.starts_with("runlist-submit")));
+        assert!(!log.contains(&unbind), "{log:?}");
+        assert!(!log.iter().any(|line| line.starts_with(&freed)), "{log:?}");
+    });
+    // The next submission on the runlist finds the preempt confirmed.
+    assert_eq!(world.free(CH1), 0);
+    let log = world.engine.take();
+    let at = |step: &str| log.iter().rposition(|line| line.starts_with(step));
+    let preempt = log.iter().position(|line| line.starts_with("preempt"));
+    assert!(preempt.is_some() && preempt < at(&unbind), "{log:?}");
+    assert!(at(&unbind) < at(&freed), "{log:?}");
+}
+
+/// A group is on one runlist. While a freed member can still be on the old one, a delayed channel
+/// does not start on another. The schedule that can retire that member then starts it.
+#[test]
+fn a_delayed_channel_waits_until_the_group_left_its_old_runlist() {
+    let mut world = World::new();
+    running_copy_group(&mut world);
+    let (copy, freed) = (record(&world, CH0).runlist, world.id(CH0));
+    failing(&mut world, "runlist-submit", |world| {
+        assert_eq!(world.free(CH0), 0);
+        assert_eq!(world.channel(COPY_TSG, CH1, &delayed_params(1, 0)).0, 0);
+        bind_context(world, CH1);
+        world.engine.take();
+        let busy = status::BUSY_RETRY.0;
+        assert_eq!(channel_schedule(world, CH1, [1, 0, 0]), busy);
+    });
+    let retry = [format!("runlist-submit rl={copy:x}")];
+    assert_eq!(steps(&mut world), retry);
+    assert!(record(&world, CH1).flag_3b0);
+    assert_eq!(channel_schedule(&mut world, CH1, [1, 0, 0]), 0);
+    assert_ne!(record(&world, CH1).runlist, copy);
+    let log = steps(&mut world);
+    assert_eq!(log[..1], retry);
+    assert_eq!(log[1], format!("disable ch={:x}", world.id(CH1)));
+    assert!(log[2].starts_with("preempt"), "{log:?}");
+    assert_eq!(log[3], format!("unbind ch={freed:x}"));
+    assert_eq!(log[4..], start_of(&world, CH1));
+}
+
+/// The world of `World::bare` on another chip, with its device and subdevice.
+fn chip_world(boot: u32, pci: u32, channels: u32) -> World {
+    let mut world = World::bare();
+    *world.node.gpus.facts_mut(GPU).unwrap() =
+        GpuFacts::new(boot, pci << 16 | 0x10de, 0x10de, boot as u8);
+    world.engine.kernel.channels = channels;
+    let mut device = [0u8; 56];
+    put(&mut device, 4, world.client);
+    device[48] = 2;
+    assert_eq!(world.alloc(world.client, DEVICE, 0x80, &device).0, 0);
+    assert_eq!(world.alloc(DEVICE, SUBDEVICE, 0x2080, &[0; 4]).0, 0);
+    world
+}
+
+/// NV2080_CTRL_CMD_FIFO_GET_INFO of stock 580.178.04. GP102: `_nv057711rm` executed offline with a
+/// Tesla P40 trace. GM107 and GV100: read from the functions it calls; the GV100 channel and
+/// subcontext counts are registers 0x2008 and 0x404030 of the traced V100.
+#[test]
+fn fifo_info_gives_the_capacities_of_stock() {
+    const FIFO_GET_INFO: u32 = 0x2080_1109;
+    const INDICES: [u32; 5] = [1, 2, 3, 5, 10];
+    for (boot, pci, stock) in [
+        (0x1170_00a2, 0x1380, [0x800, 32, 1, 1024, 1]),
+        (0x1320_00a1, 0x1b38, [0x1000, 32, 2, 1024, 2]),
+        (0x1400_00a1, 0x1db5, [0x1000, 128, 64, 1024, 64]),
+    ] {
+        let mut world = chip_world(boot, pci, stock[0]);
+        let mut params = [0u8; 2056];
+        put(&mut params, 0, INDICES.len() as u32);
+        for (entry, index) in INDICES.into_iter().enumerate() {
+            put(&mut params, 4 + 8 * entry, index);
+            put(&mut params, 8 + 8 * entry, 0xa5a5_a5a5);
+        }
+        let (status, reply) = world.control(SUBDEVICE, FIFO_GET_INFO, &params);
+        let values = [0, 1, 2, 3, 4].map(|entry| word(&reply, 8 + 8 * entry));
+        assert_eq!((status, values), (0, stock), "{boot:#x}");
+
+        // An unknown index stops the list, a count above 0x100 the request.
+        put(&mut params, 4 + 8 * 2, 11);
+        let (status, reply) = world.control(SUBDEVICE, FIFO_GET_INFO, &params);
+        let values = [0, 1, 2].map(|entry| word(&reply, 8 + 8 * entry));
+        assert_eq!(status, 0x1f);
+        assert_eq!(values, [stock[0], stock[1], 0xa5a5_a5a5], "{boot:#x}");
+        put(&mut params, 0, 0x101);
+        assert_eq!(world.control(SUBDEVICE, FIFO_GET_INFO, &params).0, 0x3a);
+    }
+}
+
+/// NV2080_CTRL_CMD_FB_GET_FB_REGION_INFO: replies of stock 580.178.04 (`_nv057663rm`) to a block of
+/// 0xa5 bytes, executed offline after stock's start, with the number of L2 partitions and `HEAP_SIZE`
+/// in KiB that stock gives in 0x20801303 (indices 0x22 and 9). GV100: 16 partitions as in stock, but
+/// the heap of nvdriver, because stock's heap was not executed there.
+#[test]
+fn fb_region_is_the_client_heap_as_in_stock() {
+    const REGION_INFO: u32 = 0x2080_1320;
+    let fb_info = |world: &mut World, index: u32| {
+        let mut params = [0u8; 1028];
+        put(&mut params, 0, 1);
+        put(&mut params, 4, index);
+        let (status, reply) = world.control(SUBDEVICE, 0x2080_1303, &params);
+        assert_eq!(status, 0);
+        word(&reply, 8)
+    };
+    let geometry = |ltc_count| gpu::FbGeometry {
+        ltc_count,
+        ..gpu::FbGeometry::gv100_default()
+    };
+    for (boot, pci, total, ltcs, heap_kib) in [
+        (0x1170_00a2, 0x1380, 0x8000_0000u64, 2, 0x1f_26c0u32),
+        (0x1320_00a1, 0x1b38, 0x5_a000_0000, 12, 0x165_e7c0),
+        (0x1400_00a1, 0x1db5, 0x8_0000_0000, 16, 0x1fb_b000),
+    ] {
+        let mut world = chip_world(boot, pci, 0);
+        // No engine yet: no region, and nothing but the count is written.
+        let (status, reply) = world.control(SUBDEVICE, REGION_INFO, &[0xa5; 904]);
+        assert_eq!(
+            (status, word(&reply, 0), word(&reply, 0x380)),
+            (0x56, 0, 0xa5a5_a5a5)
+        );
+
+        let last = (u64::from(heap_kib) << 10) - 1;
+        let facts = world.node.gpus.facts_mut(GPU).unwrap();
+        facts.vram_total_bytes = total;
+        facts.video = Some(VideoRegion { base: 0, last });
+        facts.fb_geo = Some(geometry(ltcs));
+        facts.bars = Some(gpu::PciBars {
+            bar0: 0,
+            bar0_size: 0x100_0000,
+            bar1: 0,
+            bar1_size: 0x1000_0000,
+            bar2: 0,
+            bar2_size: 0x200_0000,
+        });
+        let mut stock = [0xa5u8; 904];
+        put(&mut stock, 0, 1);
+        for entry in stock[8..].as_chunks_mut::<0x38>().0 {
+            entry[..0x1f].fill(0);
+            entry[0x1f..0x31].fill(1);
+        }
+        stock[0x10..0x18].copy_from_slice(&last.to_le_bytes());
+        put(&mut stock, 0x20, ltcs);
+        stock[0x24..0x26].fill(1);
+        stock[0x27..0x39].fill(0);
+        let (status, reply) = world.control(SUBDEVICE, REGION_INFO, &[0xa5; 904]);
+        assert_eq!(status, 0);
+        assert_eq!(reply[..], stock[..], "{boot:#x}");
+        assert_eq!(
+            (fb_info(&mut world, 9), fb_info(&mut world, 0x22)),
+            (heap_kib, ltcs)
+        );
+        assert_eq!(world.control(SUBDEVICE, REGION_INFO, &[0; 903]).0, 0x1f);
+
+        // nvdriver's own heap: all memory, a P40 without ECC, `vram_limit_mb`, the UVM window.
+        for (memory, limit_mb, uvm) in [
+            (total, 0, false),
+            (0x6_0000_0000, 0, false),
+            (total, 1024, false),
+            (total, 300, false),
+            (total, 0, true),
+        ] {
+            let memory = vram::clamp_vram_bytes(memory, limit_mb);
+            let (_, floor, last) = if ltcs == 16 {
+                vram::gv100_vram_window(memory)
+            } else {
+                vram::legacy_vram_window(crate::gpu::chip_arch::LegacyChipId::Gp102, memory)
+            };
+            let last = vram::uvm_pma_layout(uvm, floor, last).0;
+            let facts = world.node.gpus.facts_mut(GPU).unwrap();
+            facts.vram_total_bytes = memory;
+            facts.video = Some(VideoRegion { base: 0, last });
+            let (status, reply) = world.control(SUBDEVICE, REGION_INFO, &[0; 904]);
+            let limit = u64::from(word(&reply, 0x14)) << 32 | u64::from(word(&reply, 0x10));
+            assert_eq!((status, limit), (0, last));
+            assert_eq!(limit + 1, u64::from(fb_info(&mut world, 9)) << 10);
+        }
+
+        // Stopped again.
+        world.node.gpus.facts_mut(GPU).unwrap().video = None;
+        let (status, reply) = world.control(SUBDEVICE, REGION_INFO, &[0; 904]);
+        assert_eq!((status, word(&reply, 0)), (0x56, 0));
+    }
+
+    // GM108, GM200 and GP100: the reply of stock is not proven.
+    for (boot, pci) in [
+        (0x1180_00a2, 0x1340),
+        (0x1200_00a1, 0x17c2),
+        (0x1300_00a1, 0x15f8),
+    ] {
+        let mut world = chip_world(boot, pci, 0);
+        let facts = world.node.gpus.facts_mut(GPU).unwrap();
+        facts.vram_total_bytes = 0x8000_0000;
+        facts.video = Some(VideoRegion {
+            base: 0,
+            last: 0x6fff_ffff,
+        });
+        facts.fb_geo = Some(geometry(2));
+        let (status, reply) = world.control(SUBDEVICE, REGION_INFO, &[0; 904]);
+        assert_eq!((status, word(&reply, 0)), (0x56, 0), "{boot:#x}");
+    }
+}
+
+/// NV2080_CTRL_CMD_FIFO_GET_PHYSICAL_CHANNEL_COUNT: stock `_nv057760rm` gives the channel ids of
+/// the GPU and the group ids in use, the ids that `_nv040225rm` took and `_nv040229rm` did not free.
+#[test]
+fn physical_channel_count_follows_the_channel_table() {
+    let count = |world: &mut World| {
+        let (status, reply) = world.control(SUBDEVICE, 0x2080_1108, &[0xa5; 8]);
+        assert_eq!(status, 0);
+        (word(&reply, 0), word(&reply, 4))
+    };
+    for (boot, pci, channels) in [
+        (0x1170_00a2, 0x1380, 0x800),
+        (0x1320_00a1, 0x1b38, 0x1000),
+        (0x1400_00a1, 0x1db5, 0x1000),
+    ] {
+        let mut world = chip_world(boot, pci, channels);
+        assert_eq!(count(&mut world), (channels, 0), "{boot:#x}");
+    }
+
+    let mut world = World::new();
+    world.compute_group(TSG, SHARE);
+    world.compute_group(COPY_TSG, 0x5c00_0031);
+    assert_eq!(count(&mut world), (0x1000, 2));
+    // Two channels of one group take no further group id. A channel without a group takes one.
+    for (n, handle) in [CH0, CH1].into_iter().enumerate() {
+        let params = ChannelParams::workload(n as u64, NOTIFIER, SHARE);
+        assert_eq!(world.channel(TSG, handle, &params).0, 0);
+    }
+    assert_eq!(count(&mut world), (0x1000, 2));
+    let alone = ChannelParams {
+        space: SPACE,
+        ..ChannelParams::workload(2, NOTIFIER, 0)
+    };
+    assert_eq!(world.channel(DEVICE, 0x5c00_0022, &alone).0, 0);
+    assert_eq!(count(&mut world), (0x1000, 3));
+    assert_eq!(world.free(0x5c00_0022), 0);
+    assert_eq!(world.free(COPY_TSG), 0);
+    assert_eq!(count(&mut world), (0x1000, 1));
+    // Kernel groups count too.
+    world.engine.kernel.groups = 0b110;
+    assert_eq!(count(&mut world), (0x1000, 3));
+    world.engine.kernel.groups = 0;
+    assert_eq!(world.free(TSG), 0);
+    assert_eq!(count(&mut world), (0x1000, 0));
+
+    // The id of a freed group stays in use while a channel of it can still be on the GPU.
+    let mut world = World::new();
+    world.compute_group(TSG, SHARE);
+    let params = ChannelParams::workload(0, NOTIFIER, SHARE);
+    assert_eq!(world.channel(TSG, CH0, &params).0, 0);
+    let client = world.client;
+    let channels = &mut world.node.classes.channels;
+    assert!(channels.set_context_bound(client, CH0, true));
+    assert_eq!(world.control(TSG, channel::CMD_SCHEDULE, &[1, 0, 0]).0, 0);
+    world.engine.fail = Some(("runlist-begin", NvStatus(0x65)));
+    assert_eq!(world.free(CH0), 0);
+    let channels = &world.node.classes.channels.channels;
+    assert!(channels.iter().flatten().any(|ch| ch.retire_pending));
+    assert_eq!(count(&mut world).1, 1);
+    assert_eq!(world.free(TSG), 0);
+    assert_eq!(count(&mut world).1, 1);
+
+    // Without a running engine there are no ids. Stock without its id lists gives 0xffffffff and 0
+    // here, and 0 for index 1 of FIFO_GET_INFO. The id of the freed group is in use again when the
+    // engine is back.
+    let engine = std::mem::replace(&mut world.engine.kernel.channels, 0);
+    assert_eq!(count(&mut world), (u32::MAX, 0));
+    let mut params = [0u8; 2056];
+    put(&mut params, 0, 1);
+    put(&mut params, 4, 1);
+    put(&mut params, 8, 0xa5a5_a5a5);
+    let (status, reply) = world.control(SUBDEVICE, 0x2080_1109, &params);
+    assert_eq!((status, word(&reply, 8)), (0, 0));
+    world.engine.kernel.channels = engine;
+    assert_eq!(count(&mut world), (0x1000, 1));
+}
+
+/// `mmuFault` in the reply of READ_ALL_SM_ERROR_STATES (0x83de030c) to a debugger session.
+fn mmu_fault_of(world: &mut World, session: u32) -> [u32; 3] {
+    let mut params = [0u8; 0x12d8];
+    put(&mut params, 4, 1);
+    let (status, reply) = world.control(session, 0x83de_030c, &params);
+    assert_eq!(status, 0);
+    [0x12c8, 0x12cc, 0x12d0].map(|at| word(&reply, at))
+}
+
+const COMPUTE: u32 = 0x5c00_0050;
+const SESSION: u32 = 0x5c00_0060;
+
+/// Opens a debugger session (class 0x83de) of `world.client` on a compute object of `app_client`.
+fn debug(world: &mut World, session: u32, app_client: u32, compute: u32) {
+    let mut params = [0u8; 12];
+    put(&mut params, 4, app_client);
+    put(&mut params, 8, compute);
+    assert_eq!(world.alloc(DEVICE, session, 0x83de, &params).0, 0);
+}
+
+/// A context as libcuda makes it: group, channel, compute object, and a debugger session on it.
+fn debugged_context(world: &mut World, session: u32, app_client: u32) {
+    world.compute_group(TSG, SHARE);
+    let params = ChannelParams::workload(0, NOTIFIER, SHARE);
+    assert_eq!(world.channel(TSG, CH0, &params).0, 0);
+    let compute = channel::CLASS_COMPUTE;
+    assert_eq!(world.alloc(CH0, COMPUTE, compute, &[0; 16]).0, 0);
+    debug(world, session, app_client, COMPUTE);
+}
+
+/// A second client of another file, with a device of its own.
+fn second_client(world: &mut World) -> (u32, u64) {
+    let second = world.root(0x2000);
+    world.populate(second);
+    (second, 0x2000)
+}
+
+/// Stock keeps an MMU fault in the graphics context that raised it (`_nv041138rm`, `_nv041130rm`). A
+/// fault of one process must not show up in another process, nor in the next context of the same one.
+#[test]
+fn an_mmu_fault_is_reported_to_the_debugger_of_its_context_only() {
+    let mut world = World::new();
+    debugged_context(&mut world, SESSION, 0);
+    let first = (world.client, world.who.owner);
+    let second = second_client(&mut world);
+    (world.client, world.who.owner) = second;
+    debugged_context(&mut world, SESSION, second.0);
+    assert_eq!(mmu_fault_of(&mut world, SESSION), [0; 3]);
+
+    recover(&mut world);
+    assert_eq!(
+        mmu_fault_of(&mut world, SESSION),
+        [WRITE_FAULT_INFO, 1, WRITE_FAULT_INFO]
+    );
+    (world.client, world.who.owner) = first;
+    assert_eq!(mmu_fault_of(&mut world, SESSION), [0; 3]);
+
+    // The fault ends with its context, also for a session that outlives it.
+    recover(&mut world);
+    assert_eq!(mmu_fault_of(&mut world, SESSION)[1], 1);
+    assert_eq!(world.free(TSG), 0);
+    assert_eq!(mmu_fault_of(&mut world, SESSION), [0; 3]);
+    assert_eq!(world.free(SESSION), 0);
+    debugged_context(&mut world, SESSION, 0);
+    assert_eq!(mmu_fault_of(&mut world, SESSION), [0; 3]);
+}
+
+/// A session of a client on a compute object of another client (`hAppClient`) reports the faults of
+/// that object's context, not those of the client's own context with the same handles.
+#[test]
+fn a_debugger_session_on_another_client_reports_the_faults_of_that_client() {
+    const OTHER: u32 = SESSION + 1;
+    let mut world = World::new();
+    debugged_context(&mut world, SESSION, 0);
+    let first = (world.client, world.who.owner);
+    let second = second_client(&mut world);
+    // The owner shares the debug right of its compute object with the second client (type 3).
+    let (server, right) = (&mut world.node.server, super::client::ACCESS_DEBUG);
+    let shared = server.share_resource(&world.who, first.0, COMPUTE, second.0, 3, 0, right);
+    assert_eq!(shared, status::OK);
+    (world.client, world.who.owner) = second;
+    debugged_context(&mut world, SESSION, 0);
+    debug(&mut world, OTHER, first.0, COMPUTE);
+
+    recover(&mut world);
+    assert_eq!(mmu_fault_of(&mut world, SESSION)[1], 1);
+    assert_eq!(mmu_fault_of(&mut world, OTHER), [0; 3]);
+    (world.client, world.who.owner) = first;
+    recover(&mut world);
+    (world.client, world.who.owner) = second;
+    assert_eq!(mmu_fault_of(&mut world, OTHER)[1], 1);
+}
+
+/// Stock ends a debugger session with its compute object (`dbgSessionRemoveDependency_IMPL`). A session
+/// that is still open must not report the faults of a later object that uses the same handle: neither
+/// in another group, nor in the same one.
+#[test]
+fn a_debugger_session_does_not_follow_a_reused_handle() {
+    let mut world = World::new();
+    debugged_context(&mut world, SESSION, 0);
+    assert_eq!(world.free(TSG), 0);
+    debugged_context(&mut world, SESSION + 1, 0);
+    recover(&mut world);
+    assert_eq!(mmu_fault_of(&mut world, SESSION + 1)[1], 1);
+    assert_eq!(mmu_fault_of(&mut world, SESSION), [0; 3]);
+
+    assert_eq!(world.free(COMPUTE), 0);
+    assert_eq!(mmu_fault_of(&mut world, SESSION + 1), [0; 3]);
+    let compute = channel::CLASS_COMPUTE;
+    assert_eq!(world.alloc(CH0, COMPUTE, compute, &[0; 16]).0, 0);
+    debug(&mut world, SESSION + 2, 0, COMPUTE);
+    assert_eq!(mmu_fault_of(&mut world, SESSION + 2)[1], 1);
+    assert_eq!(mmu_fault_of(&mut world, SESSION + 1), [0; 3]);
+}
+
+/// Stock refuses a copy of a compute object and of a debugger session (`resCanCopy_IMPL`), also for a
+/// client that has the right to duplicate them. A copy would show it the faults of the context without
+/// the debug right.
+#[test]
+fn a_compute_object_and_its_debugger_session_cannot_be_duplicated() {
+    let mut world = World::new();
+    debugged_context(&mut world, SESSION, 0);
+    let (first, second) = (world.client, second_client(&mut world));
+    let right = super::client::ACCESS_DUP_OBJECT;
+    for source in [COMPUTE, SESSION] {
+        let server = &mut world.node.server;
+        let shared = server.share_resource(&world.who, first, source, second.0, 3, 0, right);
+        assert_eq!(shared, status::OK);
+    }
+    let mut who = world.who;
+    who.owner = second.1;
+    for source in [COMPUTE, SESSION] {
+        let mut top = [0u8; 28];
+        let words = [second.0, DEVICE, COMPUTE + 8, first, source];
+        for (at, value) in words.into_iter().enumerate() {
+            put(&mut top, at * 4, value);
+        }
+        let (rc, reply, _) = world.call(&who, escape::RM_DUP_OBJECT, true, &top, &[], &mut []);
+        assert_eq!((rc, word(&reply, 24)), (0, status::INVALID_ARGUMENT.0));
+    }
+}
+
+/// The recovery moves the SM errors of the context that it stops into its channel group, and only
+/// those. Stock keeps them in the graphics context (`_nv056697rm`), so they end with the group.
+#[test]
+fn a_recovery_keeps_the_sm_errors_with_the_group_that_it_stops() {
+    let errors = |world: &World, client: u32| -> Vec<(u32, u32)> {
+        let table = &world.node.classes.channels;
+        table
+            .sm_errors((client, TSG))
+            .map(|(sm, words)| (sm, words[1]))
+            .collect()
+    };
+    let mut world = World::new();
+    debugged_context(&mut world, SESSION, 0);
+    let first = (world.client, world.who.owner);
+    let mine = record(&world, CH0).instance.address;
+    let second = second_client(&mut world);
+    (world.client, world.who.owner) = second;
+    debugged_context(&mut world, SESSION, 0);
+    let other = record(&world, CH0).instance.address;
+    let found = [(mine, 6, 0xe), (other, 6, 0xf), (other, 7, 0x10)];
+    world.engine.sm_errors = found.map(|(at, sm, warp)| sm_error(at, 0, sm, warp)).into();
+
+    recover(&mut world);
+    assert_eq!(errors(&world, second.0), [(6, 0xf), (7, 0x10)]);
+    assert_eq!(errors(&world, first.0), []);
+    (world.client, world.who.owner) = first;
+    recover(&mut world);
+    assert_eq!(errors(&world, first.0), [(6, 0xe)]);
+    // A later group with the same handle starts without errors.
+    assert_eq!(world.free(TSG), 0);
+    world.compute_group(TSG, SHARE);
+    assert_eq!(errors(&world, first.0), []);
+    assert_eq!(errors(&world, second.0), [(6, 0xf), (7, 0x10)]);
+}
+
+fn sm_error(at: u64, stamp: u64, sm: u32, warp: u32) -> (u64, SmError) {
+    (at, SmError::new(stamp, sm, [warp; 12]))
+}
+
+/// Two channels of a group with an error on the same SM: the group keeps the first in time, as the
+/// one record of stock, although the recovery comes to the other channel first. An error that finds
+/// no memory is reported to the engine.
+#[test]
+fn a_recovery_keeps_the_first_sm_error_of_two_channels_and_reports_a_lost_one() {
+    let mut world = World::new();
+    debugged_context(&mut world, SESSION, 0);
+    let params = ChannelParams::workload(1, NOTIFIER, SHARE);
+    assert_eq!(world.channel(TSG, CH1, &params).0, 0);
+    let [one, two] = [CH0, CH1].map(|ch| record(&world, ch).instance.address);
+    world.engine.sm_errors = [sm_error(one, 5, 6, 0xf), sm_error(two, 4, 6, 0xe)].into();
+    recover(&mut world);
+    let group = (world.client, TSG);
+    let warps = |world: &World| -> Vec<(u32, u32)> {
+        let errors = world.node.classes.channels.sm_errors(group);
+        errors.map(|(sm, words)| (sm, words[1])).collect()
+    };
+    assert_eq!(warps(&world), [(6, 0xe)]);
+    assert_eq!(world.engine.lost_sm_errors, []);
+
+    // The clear of the engine after the recovery finds another error, also of the other channel.
+    world.engine.sm_errors = [sm_error(two, 7, 8, 0x11), sm_error(two, 3, 6, 0xd)].into();
+    let table = &mut world.node.classes.channels;
+    table.keep_sm_errors(&mut world.engine, GPU, one);
+    assert_eq!(warps(&world), [(6, 0xd), (8, 0x11)]);
+
+    world.engine.sm_errors = [sm_error(one, 6, 7, 0x10)].into();
+    super::slab::fail::set(Some("SmErrorState"));
+    recover(&mut world);
+    super::slab::fail::set(None);
+    assert_eq!(world.engine.lost_sm_errors, [7]);
+    assert_eq!(warps(&world), [(6, 0xd), (8, 0x11)]);
+}
+
+/// READ_ALL_SM_ERROR_STATES (0x83de030c) gives the stored words of the debugged context at their SM
+/// numbers, and CLEAR_ALL_SM_ERROR_STATES (0x83de0310) forgets them. The refusals are stock's
+/// (`_nv056718rm`, `_nv016059rm`, `_nv016058rm`).
+#[test]
+fn a_debugger_reads_and_clears_the_sm_errors_of_its_context() {
+    fn read(world: &mut World, target: u32, count: u32, first: u32) -> (u32, Vec<(u32, u32)>) {
+        let mut params = [0u8; 0x12d8];
+        for (at, value) in [(0, target), (4, count), (8, 0xa5a5_a5a5), (0x12d4, first)] {
+            put(&mut params, at, value);
+        }
+        let (status, reply) = world.control(SESSION, 0x83de_030c, &params);
+        let words = (8..0x12c8)
+            .step_by(4)
+            .map(|at| (at as u32, word(&reply, at)));
+        (
+            status,
+            words
+                .filter(|&(_, word)| status == 0 && word != 0)
+                .collect(),
+        )
+    }
+    fn clear(world: &mut World, target: u32, count: u32) -> u32 {
+        let params = [target, count].map(u32::to_le_bytes).concat();
+        world.control(SESSION, 0x83de_0310, &params).0
+    }
+    for (boot0, tpcs, sms) in [(0x1400_00a1u32, 0x7f, 84), (0x1320_00a1, 0x1f, 30)] {
+        let mut world = World::new();
+        debugged_context(&mut world, SESSION, 0);
+        let first = (world.client, world.who.owner);
+        let mine_at = record(&world, CH0).instance.address;
+        let second = second_client(&mut world);
+        (world.client, world.who.owner) = second;
+        debugged_context(&mut world, SESSION, 0);
+        let other = record(&world, CH0).instance.address;
+        // 0xe: out of range address (CUDA 700). 0xf: misaligned address (CUDA 716).
+        let error = |code: u32| [4, code, 0x1000, 0, 0, 0, 0, 0, 0x1000, 0, 0, 0];
+        let last = sms - 1;
+        world.engine.sm_errors = [
+            (mine_at, SmError::new(1, 1, error(0xe))),
+            (other, SmError::new(1, 2, error(0xf))),
+            (other, SmError::new(1, last, error(0x10))),
+        ]
+        .into();
+        recover(&mut world);
+        (world.client, world.who.owner) = first;
+        recover(&mut world);
+        let facts = world.node.gpus.facts_mut(GPU).unwrap();
+        facts.boot0 = boot0;
+        let tpc_masks = core::array::from_fn(|gpc| if gpc < 6 { tpcs } else { 0 });
+        facts.gr_fs = Some(gpu::GrFloorsweeping {
+            gpc_mask: 0x3f,
+            tpc_masks,
+        });
+
+        let mine = Vec::from([
+            (8 + 0x30, 4),
+            (12 + 0x30, 0xe),
+            (16 + 0x30, 0x1000),
+            (40 + 0x30, 0x1000),
+        ]);
+        assert_eq!(read(&mut world, 0, sms, 0), (0, mine.clone()));
+        assert_eq!(read(&mut world, CH0, sms, 0), (0, mine.clone()));
+        (world.client, world.who.owner) = second;
+        let at_first = |code: u32| Vec::from([(8, 4), (12, code), (16, 0x1000), (40, 0x1000)]);
+        assert_eq!(read(&mut world, 0, 1, 2), (0, at_first(0xf)));
+        assert_eq!(read(&mut world, 0, 1, last), (0, at_first(0x10)));
+        assert_eq!(read(&mut world, 0, 1, 0), (0, Vec::new()));
+        // A range that wraps to the first SMs: OK without an error, as stock.
+        assert_eq!(read(&mut world, 0, 2, u32::MAX), (0, Vec::new()));
+        assert_eq!(read(&mut world, 0, 60, u32::MAX - 50), (0, Vec::new()));
+
+        // One SM too many, a first SM past the end, more than 100, no channel, no object.
+        for (target, count, first, status) in [
+            (0, sms + 1, 0, 0x1f),
+            (0, 1, sms, 0x1f),
+            (0, 1, u32::MAX, 0x1f),
+            (0, 101, 0, 0x1f),
+            (COMPUTE, 1, 0, 0x21),
+            (TSG, 1, 0, 0x21),
+            (0x5c00_0099, 1, 0, 0x57),
+        ] {
+            assert_eq!(read(&mut world, target, count, first).0, status);
+        }
+        assert_eq!(clear(&mut world, 0, sms + 1), 0x1f);
+        assert_eq!(clear(&mut world, COMPUTE, 1), 0x21);
+        assert_eq!(clear(&mut world, 0x5c00_0099, 1), 0x57);
+        assert_eq!(clear(&mut world, 0, 0), 0);
+        assert_eq!(mmu_fault_of(&mut world, SESSION)[1], 1);
+
+        // A target on a GPU with fewer SMs: its own number of SMs counts too. A clear that is refused
+        // for that has already cleared the MMU fault.
+        let mut other_gpu = v100();
+        other_gpu.card.gpu_id = GPU + 0x100;
+        other_gpu.card.minor_number = 1;
+        other_gpu.card.pci_info.bus += 1;
+        let other_facts = other_gpu.facts.as_mut().unwrap();
+        other_facts.boot0 = boot0;
+        other_facts.gr_fs = Some(gpu::GrFloorsweeping {
+            gpc_mask: 1,
+            tpc_masks,
+        });
+        world.node.gpus.add(other_gpu).unwrap();
+        let few = sms / 6;
+        let move_group = |world: &mut World, gpu: u32| {
+            let groups = world.node.classes.channels.groups.iter_mut().flatten();
+            let mut groups = groups.filter(|group| group.client == second.0);
+            groups.next().unwrap().gpu = gpu;
+            assert!(groups.next().is_none());
+        };
+        let at_sm_2 = Vec::from([
+            (8 + 0x60, 4),
+            (12 + 0x60, 0xf),
+            (16 + 0x60, 0x1000),
+            (40 + 0x60, 0x1000),
+        ]);
+        move_group(&mut world, GPU + 0x100);
+        assert_eq!(read(&mut world, 0, few + 1, 0).0, 0x57);
+        assert_eq!(read(&mut world, 0, few, 0), (0, at_sm_2.clone()));
+        assert_eq!(read(&mut world, 0, sms + 1, 0).0, 0x1f);
+        assert_eq!(clear(&mut world, 0, few + 1), 0x57);
+        assert_eq!(mmu_fault_of(&mut world, SESSION), [0; 3]);
+        assert_eq!(read(&mut world, 0, few, 0), (0, at_sm_2.clone()));
+        move_group(&mut world, GPU);
+
+        // SMs 0 to last - 1, and the MMU fault; the other context keeps its own.
+        assert_eq!(clear(&mut world, 0, last), 0);
+        assert_eq!(read(&mut world, 0, 1, 2), (0, Vec::new()));
+        assert_eq!(read(&mut world, 0, 1, last), (0, at_first(0x10)));
+        assert_eq!(mmu_fault_of(&mut world, SESSION), [0; 3]);
+        (world.client, world.who.owner) = first;
+        assert_eq!(read(&mut world, 0, sms, 0), (0, mine));
+        assert_eq!(mmu_fault_of(&mut world, SESSION)[1], 1);
+
+        // A recovery that finds another error between two reads changes the kept one as stock
+        // does (the first warp error stays, the global ESR collects), and can add an SM.
+        let later = [1, 0x10, 0x2000, 0, 0, 0, 0, 0, 0x2000, 0, 0, 0];
+        world.engine.sm_errors = [
+            (mine_at, SmError::new(2, 1, later)),
+            (mine_at, SmError::new(2, 3, later)),
+        ]
+        .into();
+        let table = &mut world.node.classes.channels;
+        table.keep_sm_errors(&mut world.engine, GPU, mine_at);
+        let merged = [(8 + 0x30, 5), (12 + 0x30, 0xe)];
+        let (status, reply) = read(&mut world, 0, sms, 0);
+        assert_eq!(status, 0);
+        assert_eq!(reply[..2], merged);
+        assert!(reply.contains(&(8 + 3 * 0x30, 1)) && reply.contains(&(12 + 3 * 0x30, 0x10)));
+        // The clear leaves SM 3, and a new error of a cleared SM is a new one.
+        assert_eq!(clear(&mut world, 0, 2), 0);
+        assert_eq!(read(&mut world, 0, 2, 0), (0, Vec::new()));
+        assert_ne!(read(&mut world, 0, 1, 3), (0, Vec::new()));
+        world.engine.sm_errors = [(mine_at, SmError::new(3, 1, later))].into();
+        let table = &mut world.node.classes.channels;
+        table.keep_sm_errors(&mut world.engine, GPU, mine_at);
+        let fresh = [(8, 1), (12, 0x10), (16, 0x2000), (40, 0x2000)];
+        assert_eq!(read(&mut world, 0, 1, 1), (0, Vec::from(fresh)));
+
+        // The session ends with its compute object, also when another one gets the same handle.
+        assert_eq!(world.free(COMPUTE), 0);
+        // The class of this object is that of a GV100.
+        world.node.gpus.facts_mut(GPU).unwrap().boot0 = 0x1400_00a1;
+        let compute = channel::CLASS_COMPUTE;
+        assert_eq!(world.alloc(CH0, COMPUTE, compute, &[0; 16]).0, 0);
+        assert_eq!(read(&mut world, 0, sms, 0), (0, Vec::new()));
+        assert_eq!(clear(&mut world, 0, sms), 0);
+    }
+}

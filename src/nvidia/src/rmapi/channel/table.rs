@@ -2122,7 +2122,7 @@ pub struct Channel {
     /// The address space object (0: default space of the device).
     pub space: u32,
     /// The page directories the channel was built with, as `(address, sysmem)` ([`Table::root_in_use`]).
-    pub(super) roots: Option<usize>,
+    pub(crate) roots: Option<usize>,
     pub notifier: Option<Notifier>,
     pending_xid: Option<XidNotification>,
     /// Notifier index written by `0xc36f0108` (`GET_WORK_SUBMIT_TOKEN`), configured by
@@ -2346,7 +2346,7 @@ pub struct Table<A: RmAlloc = DefaultAlloc> {
     object_serial: u64,
     runlist_fallbacks: [RunlistFallbackSlot; FALLBACK_GPU_SLOTS],
     retired_userds: DynVec<RetiredUserd, A>,
-    pub(super) roots: Slab<DynVec<(u64, bool), A>, 0, A>,
+    pub(crate) roots: Slab<DynVec<(u64, bool), A>, 0, A>,
     /// Instance blocks that nvidia-uvm holds through `nvUvmInterfaceRetainChannel`.
     uvm_pins: Slab<UvmPin, 0, A>,
     /// Retired channel instance blocks waiting for their last UVM retain to drop.

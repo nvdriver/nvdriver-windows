@@ -44,6 +44,10 @@ mod bios_info_v2_vectors;
 pub mod brand_caps;
 pub mod build_versions;
 pub mod cache;
+#[cfg(test)]
+mod channel_oracle_tests;
+#[cfg(test)]
+mod channel_rm_tests;
 pub mod clock_log;
 pub mod control_access;
 pub mod control_lookup;
@@ -66,6 +70,8 @@ pub mod escape;
 pub mod escape_table;
 pub mod event;
 #[cfg(test)]
+mod fuzz_tests;
+#[cfg(test)]
 mod gp100_clock_stock_tests;
 pub mod gpu;
 pub mod gpu_info;
@@ -77,6 +83,8 @@ pub mod kernel_graphics;
 pub mod l2_layout;
 pub mod maxwell_therm;
 pub mod mem_mapper;
+#[cfg(test)]
+mod memory_tests;
 pub mod node;
 pub mod nvml_ctrl;
 #[cfg(test)]
@@ -84,6 +92,8 @@ mod oracle_tests;
 pub mod power_log;
 pub mod providers;
 pub mod r620_translate;
+#[cfg(test)]
+mod replay_tests;
 #[cfg(test)]
 mod scrub_glue_tests;
 pub mod server;
