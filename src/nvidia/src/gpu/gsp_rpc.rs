@@ -34,6 +34,8 @@ pub const MSG_PAGE_BYTES: usize = 0x1000;
 pub const NV_PGSP_QUEUE_HEAD_0: u32 = 0x0011_0c00;
 pub const NV_PGSP_CMDQ_TAIL_0: u32 = 0x0011_0c04;
 pub const NV_PGSP_QUEUE_TAIL_0: u32 = 0x0011_0c80;
+/// Canonical alias for `NV_PGSP_MSGQ_HEAD(0)` (`0x110c80`).
+pub const NV_PGSP_MSGQ_HEAD_0: u32 = 0x0011_0c80;
 pub const NV_PGSP_MSGQ_TAIL_0: u32 = 0x0011_0c84;
 pub const GSP_QUEUE_COUNT: u32 = 8;
 
@@ -678,6 +680,19 @@ impl RpcHeader {
         }
     }
 
+    pub const fn continuation(payload_bytes: u32, sequence: u32) -> Self {
+        Self {
+            header_version: RPC_HEADER_VERSION,
+            signature: RPC_SIGNATURE,
+            length: payload_bytes.saturating_add(RPC_HEADER_BYTES as u32),
+            function: func::CONTINUATION_RECORD,
+            rpc_result: 0,
+            rpc_result_private: 0,
+            sequence,
+            cpu_rm_gfid: 0,
+        }
+    }
+
     pub fn encode(&self, out: &mut [u8]) -> Result<(), Error> {
         if out.len() < RPC_HEADER_BYTES {
             return Err(Error::BufferTooSmall);
@@ -1177,35 +1192,40 @@ impl PciBusInfo {
 /// `write_system_info` verified on real Turing/Ampere/Ada/Blackwell silicon).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub struct GspSystemInfo {
-    pub gpu_phys_addr: u64,             // +0x00 BAR0 physical address
-    pub gpu_phys_fb_addr: u64,          // +0x08 BAR1 physical address
-    pub gpu_phys_inst_addr: u64,        // +0x10 BAR2/BAR3 physical address
-    pub gpu_phys_io_addr: u64,          // +0x18 PCI I/O BAR (0 on Blackwell)
-    pub nv_domain_bus_device_func: u64, // +0x20 (domain << 32) | (bus << 8) | slot
-    pub console_mem_size: u64,          // +0x40 ReservedConsoleDispMemSize (0 under passthrough)
-    pub max_user_va: u64,               // +0x48
-    pub pci_config_mirror_base: u32,    // +0x50 (0 on Blackwell; 0x88000 TU..AD; 0x92000 GH100)
-    pub pci_config_mirror_size: u32,    // +0x54 (0 on Blackwell; 0x1000 TU..GH100)
-    pub pci_vendor_device_id: u32,      // +0x58 (device << 16) | vendor
-    pub pci_sub_id: u32,                // +0x5c (subsys_dev << 16) | subsys_ven
-    pub pci_rev_id: u32,                // +0x60 revision
-    pub oor_arch: u8,                   // +0x68 OOR_ARCH (0 = X86_64, 3 = AARCH64, 4 = NONE)
-    pub cl_pdb_properties: u64,         // +0x70 bit 0 = PCIe root port / sysmem access
-    pub chipset: u32,                   // +0x78 clFindFHBAndGetChipsetInfoIndex chipset ID
-    pub behind_bridge: bool,            // +0x7c bGpuBehindBridge
-    pub flr_supported: bool,            // +0x7d bFlrSupported
-    pub bar0_64b: bool,                 // +0x7e b64bBar0Supported
-    pub chipset_l1ss_enable: u32,       // +0x80 upstream L1SS control
-    pub upstream_l0s_unsupported: bool, // +0x84 bUpstreamL0sUnsupported
-    pub upstream_l1_unsupported: bool,  // +0x85 bUpstreamL1Unsupported
-    pub upstream_address_valid: bool,   // +0x89 upstreamAddressValid
-    pub fhb_bus_info: PciBusInfo,       // +0x8a FHBBusInfo (9 bytes)
-    pub chipset_id_info: PciBusInfo,    // +0x94 chipsetIDInfo (9 bytes)
-    pub hypervisor_type: u32,           // +0x344 HYPERVISOR_TYPE (4 = OS_HYPERVISOR_UNKNOWN)
-    pub is_passthru: bool,              // +0x34a bIsPassthru
-    pub link_cap: u32,                  // +0x384 PCI_EXP_LNKCAP
-    pub host_page_size: u64,            // +0x398 host PAGE_SIZE (0x1000)
+    pub gpu_phys_addr: u64,              // +0x00 BAR0 physical address
+    pub gpu_phys_fb_addr: u64,           // +0x08 BAR1 physical address
+    pub gpu_phys_inst_addr: u64,         // +0x10 BAR2/BAR3 physical address
+    pub gpu_phys_io_addr: u64,           // +0x18 PCI I/O BAR (0 on Blackwell)
+    pub nv_domain_bus_device_func: u64,  // +0x20 (domain << 32) | (bus << 8) | slot
+    pub notify_op_shared_surf_addr: u64, // +0x30 notifyOpSharedSurfacePhysAddr
+    pub console_mem_size: u64,           // +0x40 ReservedConsoleDispMemSize (0 under passthrough)
+    pub max_user_va: u64,                // +0x48
+    pub pci_config_mirror_base: u32,     // +0x50 (0 on Blackwell; 0x88000 TU..AD; 0x92000 GH100)
+    pub pci_config_mirror_size: u32,     // +0x54 (0 on Blackwell; 0x1000 TU..GH100)
+    pub pci_vendor_device_id: u32,       // +0x58 (device << 16) | vendor
+    pub pci_sub_id: u32,                 // +0x5c (subsys_dev << 16) | subsys_ven
+    pub pci_rev_id: u32,                 // +0x60 revision
+    pub oor_arch: u8,                    // +0x68 OOR_ARCH (0 = X86_64, 3 = AARCH64, 4 = NONE)
+    pub cl_pdb_properties: u64,          // +0x70 bit 0 = PCIe root port / sysmem access
+    pub chipset: u32,                    // +0x78 clFindFHBAndGetChipsetInfoIndex chipset ID
+    pub behind_bridge: bool,             // +0x7c bGpuBehindBridge
+    pub flr_supported: bool,             // +0x7d bFlrSupported
+    pub bar0_64b: bool,                  // +0x7e b64bBar0Supported
+    pub chipset_l1ss_enable: u32,        // +0x80 upstream L1SS control
+    pub upstream_l0s_unsupported: bool,  // +0x84 bUpstreamL0sUnsupported
+    pub upstream_l1_unsupported: bool,   // +0x85 bUpstreamL1Unsupported
+    pub upstream_address_valid: bool,    // +0x89 upstreamAddressValid
+    pub fhb_bus_info: PciBusInfo,        // +0x8a FHBBusInfo (9 bytes)
+    pub chipset_id_info: PciBusInfo,     // +0x94 chipsetIDInfo (9 bytes)
+    pub hypervisor_type: u32,            // +0x344 HYPERVISOR_TYPE (4 = OS_HYPERVISOR_UNKNOWN)
+    pub is_passthru: bool,               // +0x34a bIsPassthru
+    pub is_primary: bool,                // +0x380 bIsPrimary
+    pub link_cap: u32,                   // +0x384 PCI_EXP_LNKCAP
+    pub host_page_size: u64,             // +0x398 host PAGE_SIZE (0x1000)
 }
+
+/// Alias matching upstream `nvdriver`'s `GspSetSystemInfo`.
+pub type GspSetSystemInfo = GspSystemInfo;
 
 impl GspSystemInfo {
     /// Populates R580 `clPdbProperties`, `chipset`, `chipsetL1ssEnable`, and `chipsetIDInfo`
@@ -1273,6 +1293,7 @@ impl GspSystemInfo {
         wr_u64(out, 0x10, self.gpu_phys_inst_addr);
         wr_u64(out, 0x18, self.gpu_phys_io_addr);
         wr_u64(out, 0x20, self.nv_domain_bus_device_func);
+        wr_u64(out, 0x30, self.notify_op_shared_surf_addr);
         wr_u64(out, 0x40, self.console_mem_size);
         wr_u64(out, 0x48, self.max_user_va);
         wr_u32(out, 0x50, self.pci_config_mirror_base);
@@ -1302,6 +1323,7 @@ impl GspSystemInfo {
         self.chipset_id_info.encode(out, 0x94);
         wr_u32(out, 0x344, self.hypervisor_type);
         out[0x34a] = u8::from(self.is_passthru);
+        out[0x380] = u8::from(self.is_primary);
         wr_u32(out, 0x384, self.link_cap);
         wr_u64(
             out,
@@ -1421,6 +1443,7 @@ impl GspSystemInfo {
             gpu_phys_inst_addr: rd_u64(bytes, 0x10),
             gpu_phys_io_addr: rd_u64(bytes, 0x18),
             nv_domain_bus_device_func: rd_u64(bytes, 0x20),
+            notify_op_shared_surf_addr: rd_u64(bytes, 0x30),
             console_mem_size: rd_u64(bytes, 0x40),
             max_user_va: rd_u64(bytes, 0x48),
             pci_config_mirror_base: rd_u32(bytes, 0x50),
@@ -1442,6 +1465,7 @@ impl GspSystemInfo {
             chipset_id_info: PciBusInfo::decode(bytes, 0x94),
             hypervisor_type: rd_u32(bytes, 0x344),
             is_passthru: bytes[0x34a] != 0,
+            is_primary: bytes[0x380] != 0,
             link_cap: rd_u32(bytes, 0x384),
             host_page_size: rd_u64(bytes, 0x398),
         })
@@ -1769,6 +1793,38 @@ pub fn pack_unlock_registry(cfg: GspUnlockRegistryConfig, out: &mut [u8]) -> Res
         n += 1;
     }
     encode_packed_registry(&entries[..n], out)
+}
+
+/// Minimum payload byte size of `GSP_POST_NOCAT_RECORD` (`event::GSP_POST_NOCAT_RECORD = 0x1020`, `_nv013982rm`).
+pub const GSP_POST_NOCAT_RECORD_MIN_BYTES: usize = 0xb4;
+
+/// Decoded `GSP_POST_NOCAT_RECORD` (`event::GSP_POST_NOCAT_RECORD = 0x1020`, `_nv013982rm` `[A]`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GspPostNocatRecord {
+    pub timestamp: u64,  // +0x08 (RPC +0x28)
+    pub source: u8,      // +0x10 (RPC +0x30)
+    pub error_code: u32, // +0x14 (RPC +0x34)
+    pub pstate: u32,     // +0x5c (RPC +0x7c)
+    pub error_id: u64,   // +0x60 (RPC +0x80)
+    pub bugcheck: u32,   // +0xac (RPC +0xcc)
+    pub flags: u32,      // +0xb0 (RPC +0xd0)
+}
+
+impl GspPostNocatRecord {
+    pub fn decode(payload: &[u8]) -> Result<Self, Error> {
+        if payload.len() < GSP_POST_NOCAT_RECORD_MIN_BYTES {
+            return Err(Error::BufferTooSmall);
+        }
+        Ok(Self {
+            timestamp: rd_u64(payload, 0x08),
+            source: payload[0x10],
+            error_code: rd_u32(payload, 0x14),
+            pstate: rd_u32(payload, 0x5c),
+            error_id: rd_u64(payload, 0x60),
+            bugcheck: rd_u32(payload, 0xac),
+            flags: rd_u32(payload, 0xb0),
+        })
+    }
 }
 
 /// Multi-page `CONTINUATION_RECORD` (`0x47`) fragmentation iterator matching `_nv013893rm`.

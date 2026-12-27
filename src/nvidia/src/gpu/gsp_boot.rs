@@ -48,6 +48,17 @@ pub const GB20X_PMU_RESERVED: u64 = 0x0090_0000;
 /// Key GSP RISC-V / Falcon & WPR2 MMIO register offsets (`GB202`).
 pub const NV_PGSP_FALCON_MAILBOX0: u32 = 0x0011_0040;
 pub const NV_PGSP_FALCON_MAILBOX1: u32 = 0x0011_0044;
+
+/// Programs `NV_PGSP_FALCON_MAILBOX0/1` with the 64-bit DMA address of
+/// `LibosMemoryRegionInitArgument[]`, matching `_nv041407rm` (`[A]`).
+pub fn program_libos_boot_args_addr(
+    io: &mut impl super::registers::RegisterIo,
+    libos_args_dma: u64,
+) -> Result<(), nv_win_abi::NvStatus> {
+    io.write32(NV_PGSP_FALCON_MAILBOX0, libos_args_dma as u32)?;
+    io.write32(NV_PGSP_FALCON_MAILBOX1, (libos_args_dma >> 32) as u32)?;
+    Ok(())
+}
 pub const NV_PGSP_FALCON_OS: u32 = 0x0011_0080;
 pub const NV_PGSP_FALCON_HWCFG2: u32 = 0x0011_00f4;
 /// `NV_PGSP_FALCON_HWCFG2_RISCV_BR_PRIV_LOCKDOWN` (bit 13 = `0x2000`, verified in `621.01` `0x140956c2b` `btl $0xd, %eax`).

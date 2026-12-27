@@ -67,6 +67,8 @@ mod engine_live_support;
 pub mod engine_set;
 pub mod engine_set_tables;
 pub mod evo_pushbuf;
+#[cfg(test)]
+mod fake_gsp;
 pub mod falcon_boot;
 pub mod falcon_imem;
 pub mod falcon_ls_start;
@@ -98,6 +100,7 @@ pub mod gp100_operating_point;
 pub mod gp100_perf_tables;
 #[cfg(test)]
 mod gp100_rails_rom_tests;
+pub mod gp100_secure_boot;
 pub mod gp100_vbios_devinit;
 #[cfg(test)]
 mod gp100_vbios_rom_tests;
@@ -142,6 +145,7 @@ pub mod gsp_gmc;
 pub mod gsp_hs_falcon;
 pub mod gsp_image;
 pub mod gsp_live;
+pub mod gsp_msgq;
 pub mod gsp_pointer_controls;
 pub mod gsp_queue;
 pub mod gsp_resource_profile;
