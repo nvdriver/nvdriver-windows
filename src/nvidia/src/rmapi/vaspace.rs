@@ -91,12 +91,14 @@ pub const COMPRESSION_PAGE_V1: u32 = 0x2_0000;
 /// level. It is the `vaBitCount` of 0x801806 (`_nv034588rm`) and the width the constructor
 /// (`_nv034563rm`) caps a limit to.
 ///
-/// Version 1 (GM10x and GM20x): `_nv040761rm` sets the root level's top bit to 39. Every
-/// other format keeps the 49 bits established on GV100; version 3 was not examined.
+/// Version 1 (GM10x and GM20x): `_nv040761rm` sets the root level's top bit to 39 (40 bits).
+/// Version 2 (Pascal..Ada): 49 bits (GV100 oracle).
+/// Version 3 (Hopper/Blackwell/Rubin): 57 bits (`mmu.rs` 5-level PD4..PT layout).
 pub const fn va_bits(format: MmuFormat) -> u32 {
     match format {
         MmuFormat::Ver1 => 40,
-        MmuFormat::Ver2 | MmuFormat::Ver3 => 49,
+        MmuFormat::Ver2 => 49,
+        MmuFormat::Ver3 => 57,
     }
 }
 
@@ -621,10 +623,10 @@ mod tests {
         assert!(construct(&mut params, 2, None, MmuFormat::Ver2, BIG_PAGE_64K).is_ok());
         assert_eq!(va_bits(MmuFormat::Ver1), 40);
     }
-    /// The numbers the GV100 oracle established stay as they are for every other format.
+    /// Ver2 uses the 49-bit GV100 geometry; Ver3 uses the 57-bit Hopper/Blackwell geometry.
     #[test]
-    fn version_2_and_3_spaces_keep_the_49_bit_geometry() {
-        for format in [MmuFormat::Ver2, MmuFormat::Ver3] {
+    fn version_2_and_3_spaces_use_49_and_57_bit_geometry() {
+        for (format, bits) in [(MmuFormat::Ver2, 49u32), (MmuFormat::Ver3, 57u32)] {
             for big in [BIG_PAGE_64K, BIG_PAGE_128K] {
                 let mut params = block(0, 0, 0, 0);
                 put(&mut params, 32, big);
@@ -633,12 +635,12 @@ mod tests {
                 else {
                     panic!("refused");
                 };
-                assert_eq!((space.start, space.limit), (0x10_0000, (1 << 49) - 1));
+                assert_eq!((space.start, space.limit), (0x10_0000, (1u64 << bits) - 1));
                 assert_eq!(
                     caps_words(&space, format),
                     (
                         [
-                            49,
+                            bits,
                             21,
                             1,
                             big,
@@ -656,10 +658,17 @@ mod tests {
                     )
                 );
             }
+            let expected_default = VaSpace {
+                limit: (1u64 << bits) - 1,
+                ..VaSpace::DEVICE_DEFAULT
+            };
             assert_eq!(
                 VaSpace::device_default(format, default_big_page(format, true)),
-                VaSpace::DEVICE_DEFAULT
+                expected_default
             );
+            if matches!(format, MmuFormat::Ver2) {
+                assert_eq!(expected_default, VaSpace::DEVICE_DEFAULT);
+            }
         }
         assert_eq!(VaSpace::DEVICE_DEFAULT.limit, 0x1_ffff_ffff_ffff);
     }
