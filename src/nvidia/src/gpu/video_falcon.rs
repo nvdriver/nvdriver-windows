@@ -142,7 +142,7 @@ pub fn is_ls_authenticated_for_arch(
     arch_id: u32,
 ) -> Result<bool, NvStatus> {
     let sctl = io.read32(engine.base_for_arch(arch_id) + FALCON_SCTL)?;
-    Ok((sctl & FALCON_SCTL_LSMODE) != 0)
+    Ok(sctl != u32::MAX && (sctl & FALCON_SCTL_LSMODE) != 0)
 }
 
 /// Returns true if ACR has authenticated this Falcon into Light-Secure (LS) mode on GV100.
@@ -170,6 +170,9 @@ pub fn start_ls_falcon_for_arch(
     io.write32(base + FALCON_MAILBOX0, 0)?;
     // Disable REQUIRE_CTX so LS microcode can issue boot DMA before a channel context is bound.
     let dmactl = io.read32(base + FALCON_DMACTL)?;
+    if dmactl == u32::MAX {
+        return Err(NvStatus(0x0f)); // NV_ERR_GPU_IS_LOST
+    }
     io.write32(base + FALCON_DMACTL, dmactl & !0x1)?;
     io.write32(base + FALCON_BOOTVEC, bootvec)?;
     io.write32(base + FALCON_CPUCTL, FALCON_CPUCTL_STARTCPU)?;
@@ -177,11 +180,20 @@ pub fn start_ls_falcon_for_arch(
     // Bounded wait for Falcon CPU to run and become idle (or halt cleanly with MAILBOX0 == 0).
     for _ in 0..256 {
         let cpuctl = io.read32(base + FALCON_CPUCTL)?;
+        if cpuctl == u32::MAX {
+            return Err(NvStatus(0x0f)); // NV_ERR_GPU_IS_LOST
+        }
         if (cpuctl & FALCON_CPUCTL_HALTED) != 0 {
             let mbox0 = io.read32(base + FALCON_MAILBOX0)?;
+            if mbox0 == u32::MAX {
+                return Err(NvStatus(0x0f)); // NV_ERR_GPU_IS_LOST
+            }
             return Ok(mbox0 == 0);
         }
         let idle = io.read32(base + FALCON_IDLESTATE)?;
+        if idle == u32::MAX {
+            return Err(NvStatus(0x0f)); // NV_ERR_GPU_IS_LOST
+        }
         if idle == 0 {
             return Ok(true);
         }
@@ -439,5 +451,40 @@ mod tests {
         assert_eq!(tracker.active_sessions, 64);
         tracker.close_session();
         assert_eq!(tracker.active_sessions, 63);
+    }
+
+    #[test]
+    fn all_ones_pri_reads_are_rejected_as_unauthenticated_or_gpu_lost() {
+        struct AllOnesRegs {
+            fail_offset: Option<u32>,
+        }
+        impl RegisterIo for AllOnesRegs {
+            fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+                if self.fail_offset.is_none() || self.fail_offset == Some(offset) {
+                    Ok(u32::MAX)
+                } else {
+                    Ok(0)
+                }
+            }
+            fn write32(&mut self, _offset: u32, _value: u32) -> Result<(), NvStatus> {
+                Ok(())
+            }
+        }
+
+        let mut all_ones = AllOnesRegs { fail_offset: None };
+        assert_eq!(
+            is_ls_authenticated_for_arch(&mut all_ones, VideoEngine::Nvdec0, 0x170),
+            Ok(false)
+        );
+        let base = VideoEngine::Nvdec0.base_for_arch(0x170);
+        for fault_reg in [FALCON_DMACTL, FALCON_CPUCTL, FALCON_IDLESTATE] {
+            let mut regs = AllOnesRegs {
+                fail_offset: Some(base + fault_reg),
+            };
+            assert_eq!(
+                start_ls_falcon_for_arch(&mut regs, VideoEngine::Nvdec0, 0x170, 0),
+                Err(NvStatus(0x0f))
+            );
+        }
     }
 }

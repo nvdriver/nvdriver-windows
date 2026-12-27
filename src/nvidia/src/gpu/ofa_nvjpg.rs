@@ -50,14 +50,13 @@ impl MediaAccelState {
 
     /// Probes hardware LS authentication & idle status for `OFA0`.
     pub fn probe_hw(&mut self, io: &mut impl RegisterIo) -> Result<(), NvStatus> {
+        self.ofa_ls_ready = false;
         if !self.ofa_enabled {
-            self.ofa_ls_ready = false;
             return Ok(());
         }
         let sctl = io.read32(NV_POFA_FALCON_BASE + FALCON_SCTL_OFF)?;
         let idle = io.read32(NV_POFA_FALCON_BASE + FALCON_IDLESTATE_OFF)?;
         if sctl == u32::MAX || idle == u32::MAX {
-            self.ofa_ls_ready = false;
             return Err(NvStatus(0x0f)); // NV_ERR_GPU_IS_LOST
         }
         self.ofa_ls_ready = (sctl & FALCON_SCTL_LSMODE) != 0 && idle == 0;
@@ -112,6 +111,17 @@ mod tests {
         }
     }
 
+    struct FailingMediaRegs;
+
+    impl RegisterIo for FailingMediaRegs {
+        fn read32(&mut self, _offset: u32) -> Result<u32, NvStatus> {
+            Err(NvStatus(0x0f))
+        }
+        fn write32(&mut self, _offset: u32, _value: u32) -> Result<(), NvStatus> {
+            Err(NvStatus(0x0f))
+        }
+    }
+
     #[test]
     fn probes_ofa_and_allocates_ofa_and_nvjpg_contexts() {
         let mut regs = MockMediaRegs;
@@ -129,7 +139,14 @@ mod tests {
         assert_eq!(state.nvjpg_active_contexts, 0);
         assert_eq!(state.construct_nvjpg_context(3), NvStatus(0x56));
 
-        // Disabling OFA clears stale readiness on subsequent probe_hw.
+        // A failing probe clears prior readiness instead of keeping stale true state.
+        let mut failing = FailingMediaRegs;
+        assert_eq!(state.probe_hw(&mut failing), Err(NvStatus(0x0f)));
+        assert!(!state.ofa_ls_ready);
+
+        // Re-probing ready and then disabling OFA also clears readiness.
+        state.probe_hw(&mut regs).unwrap();
+        assert!(state.ofa_ls_ready);
         state.ofa_enabled = false;
         state.probe_hw(&mut regs).unwrap();
         assert!(!state.ofa_ls_ready);
