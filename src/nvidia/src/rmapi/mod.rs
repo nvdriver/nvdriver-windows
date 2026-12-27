@@ -58,6 +58,8 @@ pub mod set_gate;
 pub mod slab;
 pub mod status;
 pub mod stock_local;
+pub mod util_log;
+pub mod vaspace;
 pub use controls::fill_gr_info_entries;
 
 use crate::gpu::gsp_pointer_controls;

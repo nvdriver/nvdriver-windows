@@ -5,9 +5,12 @@
 
 pub mod backend_generation;
 pub mod channels;
+pub mod discard;
 pub mod dma;
+pub mod events;
 pub mod fifo;
 pub mod gpu;
+pub mod gpu_nice;
 pub mod hardware;
 pub mod hypervisor;
 pub mod le;
