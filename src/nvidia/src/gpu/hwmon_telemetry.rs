@@ -339,7 +339,7 @@ pub fn parse_thermal_channels(buf: &[u8]) -> ThermalChannelMap {
     let gpu_edge = pri_avg
         .or(pri_max)
         .or_else(|| find_therm_ch_by_type(buf, mask, THERM_CH_TYPE_GPU_AVG, None, None))
-        .or_else(|| (mask != 0).then(|| mask.trailing_zeros() as u8));
+        .or_else(|| find_therm_ch_by_type(buf, mask, THERM_CH_TYPE_GPU_MAX, None, None));
 
     let gpu_hotspot = pri_max
         .filter(|&c| Some(c) != gpu_edge)
@@ -387,7 +387,7 @@ pub fn decode_thermal_channel_status(buf: &[u8], ch: Option<u8>) -> Option<i32> 
     let mask = rd32(buf, 0x04)?;
     let idx = match ch {
         Some(c) => {
-            if c < 32 && (mask == 0 || (mask & (1u32 << c)) != 0) {
+            if c < 32 && (mask & (1u32 << c)) != 0 {
                 c as usize
             } else {
                 return None;
@@ -937,7 +937,7 @@ pub fn decode_volt_rails_status_mv(buf: &[u8], rail_idx: Option<u8>) -> Option<u
     let mask = rd32(buf, 0x04).unwrap_or(0);
     let idx = match rail_idx {
         Some(c) => {
-            if c < 32 && (mask == 0 || (mask & (1u32 << c)) != 0) {
+            if c < 32 && (mask & (1u32 << c)) != 0 {
                 c as usize
             } else {
                 return None;
@@ -1195,7 +1195,10 @@ mod tests {
         assert_eq!(parse_thermal_channel_info(&info), Some(2));
         info[0x24] = 0xff;
         info[0x25] = 0xff;
-        wr32(&mut info, 0x04, 0x10); // bit 4 fallback
+        wr32(&mut info, 0x04, 0x10); // bit 4 without a GPU descriptor is not assumed to be GPU
+        assert_eq!(parse_thermal_channel_info(&info), None);
+        info[THERM_INFO_CHANNELS_OFF + 4 * THERM_INFO_CHANNEL_STRIDE] = 1;
+        info[THERM_INFO_CHANNELS_OFF + 4 * THERM_INFO_CHANNEL_STRIDE + 1] = THERM_CH_TYPE_GPU_MAX;
         assert_eq!(parse_thermal_channel_info(&info), Some(4));
 
         let mut st = vec![0u8; LEN_THERMAL_CHANNEL_GET_STATUS];
@@ -1922,5 +1925,61 @@ mod tests {
         assert_eq!(filtered.temp_mc, 64_500);
         assert_eq!(filtered.temp_hotspot_mc, 0);
         assert_eq!(filtered.temp_mem_mc, 86_000);
+    }
+
+    #[test]
+    fn parse_thermal_channels_never_promotes_memory_channel_to_gpu_edge() {
+        // Memory channel at bit 0 precedes GPU_MAX at bit 1, with all primary indices absent.
+        let mut buf = [0u8; LEN_THERMAL_CHANNEL_GET_INFO];
+        wr32(&mut buf, 0x04, (1 << 0) | (1 << 1));
+        buf[0x24] = 0xff;
+        buf[0x25] = 0xff;
+        buf[0x27] = 0xff;
+        buf[0x30] = 1;
+        buf[0x31] = THERM_CH_TYPE_MEMORY;
+        buf[0x30 + 0x2c] = 1;
+        buf[0x30 + 0x2c + 1] = THERM_CH_TYPE_GPU_MAX;
+        assert_eq!(
+            parse_thermal_channels(&buf),
+            ThermalChannelMap {
+                gpu_edge: Some(1),
+                gpu_hotspot: None,
+                vram_junc: Some(0),
+            }
+        );
+
+        // Memory-only reply leaves gpu_edge absent while preserving vram_junc.
+        let mut mem_only = [0u8; LEN_THERMAL_CHANNEL_GET_INFO];
+        wr32(&mut mem_only, 0x04, 1 << 0);
+        mem_only[0x24] = 0xff;
+        mem_only[0x25] = 0xff;
+        mem_only[0x27] = 0xff;
+        mem_only[0x30] = 1;
+        mem_only[0x31] = THERM_CH_TYPE_MEMORY;
+        assert_eq!(
+            parse_thermal_channels(&mem_only),
+            ThermalChannelMap {
+                gpu_edge: None,
+                gpu_hotspot: None,
+                vram_junc: Some(0),
+            }
+        );
+    }
+
+    #[test]
+    fn status_decoders_reject_empty_reply_masks_with_stale_values() {
+        // Reused thermal status buffer with plausible temperature (65 C) but empty reply mask.
+        let mut therm = [0u8; LEN_THERMAL_CHANNEL_GET_STATUS];
+        wr32(&mut therm, 0x04, 0);
+        wr32(&mut therm, 0x28 + 4, 65u32 << 8);
+        assert_eq!(decode_thermal_channel_status(&therm, Some(0)), None);
+        assert_eq!(decode_thermal_channel_status(&therm, None), None);
+
+        // Reused voltage status buffer with plausible voltage (950 mV) but empty reply mask.
+        let mut volt = [0u8; LEN_VOLT_RAILS_GET_STATUS];
+        wr32(&mut volt, 0x04, 0);
+        wr32(&mut volt, 0x24, 950_000);
+        assert_eq!(decode_volt_rails_status_mv(&volt, Some(0)), None);
+        assert_eq!(decode_volt_rails_status_mv(&volt, None), None);
     }
 }
