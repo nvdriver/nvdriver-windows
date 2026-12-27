@@ -10929,28 +10929,95 @@ fn power_monitor_status_has_the_gv100_energy() {
         );
     }
 
-    // Legacy worker accumulation lifecycle: startup interval -> parked tick -> retirement reset.
-    let mut acc = crate::gpu::thermal_power::EnergyAccumulator::new(1_000_000_000, Some(24_000));
-    let mut total = acc.record_startup_interval(1_250_000_000);
-    assert_eq!(total, 6_000);
-    total = total.saturating_add(acc.record(1_750_000_000, Some(26_000)));
-    assert_eq!(total, 18_500);
-    let (st, reply) = subdevice_control_with(
-        0x1340_00a1,
-        0x1bb3,
-        |facts| (facts.live_power_mw, facts.live_energy_mj) = (26_000, total),
-        CMD_PMGR_PWR_MONITOR_GET_STATUS,
-        std::vec![0u8; 16916],
+    // Production GpuTable sampling lifecycle: start -> startup interval -> valid/missing ticks ->
+    // 0x2080a613 + 0x2080a60b queries -> explicit stop_board_power and last-open release teardown.
+    let mut gp104 = Gp100Subdevice::with_chip(0x1340_00a1, 0x1bb3_10de);
+    let mut status_buf = std::vec![0u8; 16916];
+    let mut ring_buf = std::vec![0x5au8; 8 + 120 * 16];
+    assert_eq!(
+        gp104.control(CMD_PMGR_PWR_MONITOR_GET_STATUS, &mut status_buf),
+        status::NOT_SUPPORTED.0
     );
-    assert_eq!((st, crate::le::u64(&reply, 0x1c)), (0, 18_500));
-    let (st_retired, _) = subdevice_control_with(
-        0x1340_00a1,
-        0x1bb3,
-        |facts| (facts.live_power_mw, facts.live_energy_mj) = (0, 0),
-        CMD_PMGR_PWR_MONITOR_GET_STATUS,
-        std::vec![0u8; 16916],
+    assert_eq!(
+        gp104.control(super::ctrl_ext4::CMD_PMGR_A60B, &mut ring_buf),
+        status::NOT_SUPPORTED.0
     );
-    assert_eq!(st_retired, status::NOT_SUPPORTED.0);
+    assert!(gp104
+        .node
+        .gpus
+        .start_board_power(gp104.gpu_id, 1_000_000_000, Some(24_000)));
+    assert!(gp104
+        .node
+        .gpus
+        .record_board_power_startup_interval(gp104.gpu_id, 1_250_000_000));
+    assert!(gp104
+        .node
+        .gpus
+        .record_board_power(gp104.gpu_id, 1_750_000_000, Some(26_000)));
+    assert_eq!(
+        gp104.control(CMD_PMGR_PWR_MONITOR_GET_STATUS, &mut status_buf),
+        status::OK.0
+    );
+    assert_eq!(word(&status_buf, 0x08), 26_000);
+    assert_eq!(crate::le::u64(&status_buf, 0x1c), 18_500);
+    assert_eq!(crate::le::u64(&status_buf, 0x30), 18_500);
+    assert_eq!(
+        gp104.control(super::ctrl_ext4::CMD_PMGR_A60B, &mut ring_buf),
+        status::OK.0
+    );
+    assert_eq!(word(&ring_buf, 4), 32);
+    assert_eq!(
+        (
+            crate::le::idx::u64(&ring_buf, 8),
+            word(&ring_buf, 20),
+            crate::le::idx::u64(&ring_buf, 24),
+            word(&ring_buf, 36)
+        ),
+        (1_000_000_000, 24_000, 1_750_000_000, 26_000)
+    );
+
+    // Out-of-range / missing sample fails 0x2080a613 closed without corrupting accumulated energy
+    // or recording a bogus sample in the 0x2080a60b ring.
+    assert!(gp104
+        .node
+        .gpus
+        .record_board_power(gp104.gpu_id, 1_900_000_000, None));
+    assert_eq!(
+        gp104.control(CMD_PMGR_PWR_MONITOR_GET_STATUS, &mut status_buf),
+        status::NOT_SUPPORTED.0
+    );
+    assert_eq!(crate::le::u64(&status_buf, 0x1c), 18_500);
+    assert_eq!(
+        gp104.control(super::ctrl_ext4::CMD_PMGR_A60B, &mut ring_buf),
+        status::OK.0
+    );
+    assert_eq!(word(&ring_buf, 4), 32);
+
+    // Teardown clears accumulator, ring, live power, and live energy.
+    assert!(gp104.node.gpus.stop_board_power(gp104.gpu_id));
+    assert_eq!(
+        gp104.control(CMD_PMGR_PWR_MONITOR_GET_STATUS, &mut status_buf),
+        status::NOT_SUPPORTED.0
+    );
+    assert_eq!(crate::le::u64(&status_buf, 0x1c), 0);
+    assert_eq!(
+        gp104.control(super::ctrl_ext4::CMD_PMGR_A60B, &mut ring_buf),
+        status::NOT_SUPPORTED.0
+    );
+
+    // Last-open GPU release also tears down board-power state automatically.
+    assert!(gp104
+        .node
+        .gpus
+        .start_board_power(gp104.gpu_id, 2_000_000_000, Some(30_000)));
+    assert!(gp104
+        .node
+        .gpus
+        .record_board_power(gp104.gpu_id, 2_500_000_000, Some(30_000)));
+    assert_eq!(gp104.node.gpus.release(0), Some(gp104.gpu_id));
+    let facts = gp104.node.gpus.facts(gp104.gpu_id).unwrap();
+    assert_eq!((facts.live_power_mw, facts.live_energy_mj), (0, 0));
+    assert!(gp104.node.gpus.power_log(gp104.gpu_id).unwrap().is_empty());
 }
 
 /// `0x2080_1322` (`FB_GET_OFFLINED_PAGES`) answers with the PBL entries the activation

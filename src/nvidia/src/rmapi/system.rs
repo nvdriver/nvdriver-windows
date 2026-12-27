@@ -3,6 +3,7 @@
 //! (`kernel-open/nvidia/nv.c` of the matching public source, which is the code the original
 //! module is built from).
 use crate::gpu::chip_arch::ArchFamily;
+use crate::gpu::thermal_power::{is_valid_power_mw, EnergyAccumulator};
 use crate::gpu::vbios_devinit::{PblEntries, INFOROM_PBL_MAX_ENTRIES};
 use crate::inventory::{CardInventory, InventoryCard};
 use crate::rmapi::client::{
@@ -82,6 +83,8 @@ pub struct GpuTable {
     clock_logs: [ClockLog; MAX_GPUS],
     /// Per-GPU board power readings since the last activation (0x2080a60b).
     power_logs: [PowerLog; MAX_GPUS],
+    /// Per-GPU board energy integrators feeding `GpuFacts::live_energy_mj` (`0x2080a613`).
+    energy_accumulators: [EnergyAccumulator; MAX_GPUS],
     /// Per-slot `bInitAttempted` / `initStatus` of the probed-GPU table (620.85.02 `gpu_mgr.c:2845-2864`):
     /// recorded when the first open attaches (initializes) the GPU, cleared when a GPU is added to the slot
     /// (`gpumgrRegisterGpuId`, `gpu_mgr.c:788`), and, as in stock, kept by the last close and by removal
@@ -118,6 +121,7 @@ impl GpuTable {
         pbl_entries: [PblEntries::EMPTY; MAX_GPUS],
         clock_logs: [const { ClockLog::EMPTY }; MAX_GPUS],
         power_logs: [const { PowerLog::EMPTY }; MAX_GPUS],
+        energy_accumulators: [EnergyAccumulator::EMPTY; MAX_GPUS],
         init_status: [None; MAX_GPUS],
         util_logs: [const { UtilLog::EMPTY }; MAX_GPUS],
         imex_channels: 0,
@@ -142,6 +146,9 @@ impl GpuTable {
         for log in &mut self.power_logs {
             *log = PowerLog::EMPTY;
         }
+        for acc in &mut self.energy_accumulators {
+            acc.clear();
+        }
         self.init_status = [None; MAX_GPUS];
         for log in &mut self.util_logs {
             *log = UtilLog::EMPTY;
@@ -165,6 +172,7 @@ impl GpuTable {
             pbl_entries: [PblEntries::EMPTY; MAX_GPUS],
             clock_logs: [const { ClockLog::EMPTY }; MAX_GPUS],
             power_logs: [const { PowerLog::EMPTY }; MAX_GPUS],
+            energy_accumulators: [EnergyAccumulator::EMPTY; MAX_GPUS],
             init_status: [None; MAX_GPUS],
             util_logs: [const { UtilLog::EMPTY }; MAX_GPUS],
             imex_channels: 0,
@@ -202,6 +210,7 @@ impl GpuTable {
         self.pbl_entries[slot].clear();
         self.clock_logs[slot].clear();
         self.power_logs[slot].clear();
+        self.energy_accumulators[slot].clear();
         self.init_status[slot] = None;
         self.util_logs[slot].clear();
         Ok(position)
@@ -232,6 +241,7 @@ impl GpuTable {
         self.pbl_entries[slot].clear();
         self.clock_logs[slot].clear();
         self.power_logs[slot].clear();
+        self.energy_accumulators[slot].clear();
         self.util_logs[slot].clear();
         let position = self
             .order
@@ -499,7 +509,9 @@ impl GpuTable {
             return None;
         }
         gpu.attached = None;
-        Some(gpu.card.gpu_id)
+        let gpu_id = gpu.card.gpu_id;
+        self.stop_board_power(gpu_id);
+        Some(gpu_id)
     }
     /// GPU id of the attached GPU with this device instance.
     pub fn attached_device(&self, instance: u32) -> Option<u32> {
@@ -587,6 +599,76 @@ impl GpuTable {
     pub fn power_log_mut(&mut self, gpu_id: u32) -> Option<&mut PowerLog> {
         let slot = self.slot_of_gpu(gpu_id)?;
         Some(&mut self.power_logs[slot])
+    }
+    /// Starts a fresh board-power sampling session for `gpu_id`: clears the sample ring and
+    /// cumulative energy counter, seeds the trapezoidal [`EnergyAccumulator`] with an optional
+    /// initial reading at `now_ns`, updates `GpuFacts::live_power_mw`, and logs the sample into
+    /// the board-power ring on physical GPUs.
+    #[inline(never)]
+    pub fn start_board_power(&mut self, gpu_id: u32, now_ns: u64, power_mw: Option<u32>) -> bool {
+        let Some(slot) = self.slot_of_gpu(gpu_id) else {
+            return false;
+        };
+        let Some(facts) = self.gpus[slot].as_mut().and_then(|gpu| gpu.facts.as_mut()) else {
+            return false;
+        };
+        let valid = power_mw.filter(|&mw| is_valid_power_mw(mw));
+        self.power_logs[slot].clear();
+        self.energy_accumulators[slot] = EnergyAccumulator::new(now_ns, valid);
+        facts.live_energy_mj = 0;
+        facts.live_power_mw = valid.unwrap_or(0);
+        if let Some(mw) = valid.filter(|_| facts.is_physical()) {
+            self.power_logs[slot].note(now_ns, mw);
+        }
+        true
+    }
+    /// Integrates elapsed startup time at the initial board-power reading before periodic ticks.
+    #[inline(never)]
+    pub fn record_board_power_startup_interval(&mut self, gpu_id: u32, now_ns: u64) -> bool {
+        let Some(slot) = self.slot_of_gpu(gpu_id) else {
+            return false;
+        };
+        let Some(facts) = self.gpus[slot].as_mut().and_then(|gpu| gpu.facts.as_mut()) else {
+            return false;
+        };
+        let added = self.energy_accumulators[slot].record_startup_interval(now_ns);
+        facts.live_energy_mj = facts.live_energy_mj.saturating_add(added);
+        true
+    }
+    /// Records one board-power telemetry sample at `now_ns`, updating `GpuFacts::live_power_mw`,
+    /// integrating valid readings into `GpuFacts::live_energy_mj`, and appending valid physical
+    /// readings to the `0x2080a60b` ring buffer.
+    #[inline(never)]
+    pub fn record_board_power(&mut self, gpu_id: u32, now_ns: u64, power_mw: Option<u32>) -> bool {
+        let Some(slot) = self.slot_of_gpu(gpu_id) else {
+            return false;
+        };
+        let Some(facts) = self.gpus[slot].as_mut().and_then(|gpu| gpu.facts.as_mut()) else {
+            return false;
+        };
+        let valid = power_mw.filter(|&mw| is_valid_power_mw(mw));
+        facts.live_power_mw = valid.unwrap_or(0);
+        let added = self.energy_accumulators[slot].record(now_ns, valid);
+        facts.live_energy_mj = facts.live_energy_mj.saturating_add(added);
+        if let Some(mw) = valid.filter(|_| facts.is_physical()) {
+            self.power_logs[slot].note(now_ns, mw);
+        }
+        true
+    }
+    /// Tears down board-power sampling for `gpu_id`, clearing the energy accumulator, sample ring,
+    /// live power reading, and cumulative energy counter.
+    #[inline(never)]
+    pub fn stop_board_power(&mut self, gpu_id: u32) -> bool {
+        let Some(slot) = self.slot_of_gpu(gpu_id) else {
+            return false;
+        };
+        self.energy_accumulators[slot].clear();
+        self.power_logs[slot].clear();
+        if let Some(facts) = self.gpus[slot].as_mut().and_then(|gpu| gpu.facts.as_mut()) {
+            facts.live_power_mw = 0;
+            facts.live_energy_mj = 0;
+        }
+        true
     }
     pub fn util_log(&self, gpu_id: u32) -> Option<&UtilLog> {
         Some(&self.util_logs[self.slot_of_gpu(gpu_id)?])

@@ -1031,6 +1031,12 @@ pub struct EnergyAccumulator {
 }
 
 impl EnergyAccumulator {
+    /// Empty accumulator with no anchor and zero remainder.
+    pub const EMPTY: Self = Self {
+        last: None,
+        rem_n_mj: 0,
+    };
+
     /// Longest gap between valid power readings that is still integrated (1 s).
     pub const MAX_GAP_NS: u64 = 1_000_000_000;
 
@@ -1041,6 +1047,12 @@ impl EnergyAccumulator {
             _ => None,
         };
         Self { last, rem_n_mj: 0 }
+    }
+
+    /// Resets the anchor and fractional remainder in place.
+    pub fn clear(&mut self) {
+        self.last = None;
+        self.rem_n_mj = 0;
     }
 
     /// Counts elapsed startup time at the first valid sample, before the worker admits clients.
