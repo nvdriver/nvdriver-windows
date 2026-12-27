@@ -17244,12 +17244,12 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 put(params, 0, gpu.vbios_boost_caps.unwrap_or(0x0100_0001));
                 status::OK
             }
-            // 0x2080a009 `_nv058386rm` [A][O]: current P-state index (4 bytes; 0 = P0).
+            // 0x2080a009 `_nv058386rm` [A][O]: current P-state index (4 bytes; 0 = P0, 8 = P8).
             CMD_PERF_GET_CURRENT_PSTATE_INDEX => {
                 if params.len() < 4 {
                     return NvStatus(0x3a);
                 }
-                put(params, 0, 0x0);
+                put(params, 0, gpu.current_pstate_index());
                 status::OK
             }
             // 0x2080a020 `_nv058384rm` [A][O]: perf power-state caps (4 bytes; 0x3 on GV100).
@@ -18710,8 +18710,12 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             }
             // Host-side `NV_SEMAPHORE_SURFACE` (`0x00da`, `semsurfCtrlCmd*` in 580.178.04 open-RM):
             // `0x00da_0001` (`REF_MEMORY`), `0x00da_0003` (`REGISTER_WAITER`), `0x00da_0004`
-            // (`SET_VALUE`), and `0x00da_0005` (`UNREGISTER_WAITER`) are handled in `Node::control()`.
-            0x00da_0001 if object.class == CLASS_SEMAPHORE_SURFACE => status::OK,
+            // (`SET_VALUE`), and `0x00da_0005` (`UNREGISTER_WAITER`) are handled in
+            // `ControlNode::control()`; direct `Bound::control()` callers cannot bind memory or
+            // arm waiters without the enclosing `ControlNode`.
+            0x00da_0001 | 0x00da_0003..=0x00da_0005 if object.class == CLASS_SEMAPHORE_SURFACE => {
+                status::NOT_SUPPORTED
+            }
             // NV_SEMAPHORE_SURFACE_CTRL_CMD_BIND_CHANNEL (`0x00da_0002`, 40 bytes) &
             // NV_SEMAPHORE_SURFACE_CTRL_CMD_UNBIND_CHANNEL (`0x00da_0006`, 40 bytes):
             // validate `hChannel` belongs to this client and `numNotifyIndices <= 8`.

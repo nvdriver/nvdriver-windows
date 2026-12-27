@@ -10890,4 +10890,400 @@ mod version_negotiation_tests {
         assert_eq!(node.gpus.len(), 0);
         assert_eq!(node.memblock_size, 0);
     }
+
+    #[test]
+    fn current_pstate_index_agrees_with_current_pstate_in_p0_and_p8() {
+        use crate::rmapi::gpu::{
+            CLASS_SUBDEVICE, CMD_PERF_GET_CURRENT_PSTATE, CMD_PERF_GET_CURRENT_PSTATE_INDEX,
+        };
+
+        let mut node = ControlNode::<0, 0>::new();
+        let mut gpu = ga102_gpu();
+        gpu.facts = Some(crate::rmapi::gpu::GpuFacts::new(
+            0x1720_00a1,
+            0x2232_10de,
+            0,
+            0xa1,
+        ));
+        let gpu_id = gpu.card.gpu_id;
+        node.gpus.add(gpu).unwrap();
+        node.gpu_open(0).unwrap();
+
+        let owner = 0x5101u64;
+        let client = 0xc1d0_0501u32;
+        alloc_root(&mut node, owner, client);
+        let dev = alloc_device(&mut node, owner, client);
+        let sub = 0x2080_0501u32;
+
+        let caller = Caller {
+            owner,
+            pid: 0,
+            admin: false,
+            gpu_access: u32::MAX,
+            pinned: false,
+        };
+        let mut os = NoOs;
+        let mut eng = NoEngine;
+        let mut writes = UserWrites::default();
+
+        let mut sub_top = [0u8; 48];
+        set_word(&mut sub_top, 0, client);
+        set_word(&mut sub_top, 4, dev);
+        set_word(&mut sub_top, 8, sub);
+        set_word(&mut sub_top, 12, CLASS_SUBDEVICE);
+        sub_top[16..24].copy_from_slice(&0x7000_0200u64.to_le_bytes());
+        let mut sub_params = [0u8; 4];
+        assert_eq!(
+            node.execute_full(
+                &mut os,
+                &mut eng,
+                &Call {
+                    caller,
+                    escape: escape::RM_ALLOC,
+                    control_node: true,
+                },
+                &mut sub_top,
+                &mut sub_params,
+                &mut [],
+                &mut writes,
+            ),
+            0
+        );
+        assert_eq!(word(&sub_top, 40), status::OK.0);
+
+        let query = |node: &mut ControlNode<0, 0>, cmd: u32| -> u32 {
+            let mut top = [0u8; 32];
+            set_word(&mut top, 0, client);
+            set_word(&mut top, 4, sub);
+            set_word(&mut top, 8, cmd);
+            top[16..24].copy_from_slice(&0x7000_0300u64.to_le_bytes());
+            set_word(&mut top, 24, 4);
+            let mut params = [0u8; 4];
+            let mut w = UserWrites::default();
+            assert_eq!(
+                node.execute_full(
+                    &mut NoOs,
+                    &mut NoEngine,
+                    &Call {
+                        caller,
+                        escape: escape::RM_CONTROL,
+                        control_node: true,
+                    },
+                    &mut top,
+                    &mut params,
+                    &mut [],
+                    &mut w,
+                ),
+                0
+            );
+            assert_eq!(word(&top, 28), status::OK.0);
+            word(&params, 0)
+        };
+
+        // Active P0: index 0 and pstate bitmask 1 << 0 = 0x1.
+        assert_eq!(query(&mut node, CMD_PERF_GET_CURRENT_PSTATE_INDEX), 0);
+        assert_eq!(query(&mut node, CMD_PERF_GET_CURRENT_PSTATE), 0x1);
+
+        // Idle P8: index 8 and pstate bitmask 1 << 8 = 0x100.
+        node.gpus.facts_mut(gpu_id).unwrap().live_pstate_low_power = true;
+        assert_eq!(query(&mut node, CMD_PERF_GET_CURRENT_PSTATE_INDEX), 8);
+        assert_eq!(query(&mut node, CMD_PERF_GET_CURRENT_PSTATE), 0x100);
+    }
+
+    #[test]
+    fn semaphore_surface_controls_run_end_to_end_through_control_node() {
+        use crate::rmapi::gpu::{CLASS_SEMAPHORE_SURFACE, CLASS_SUBDEVICE};
+
+        struct MemOs {
+            buf: [u8; 0x1000],
+        }
+        impl OsMemory for MemOs {
+            fn alloc_pages(
+                &mut self,
+                _gpu: u32,
+                _count: u64,
+                _page: u64,
+                _contiguous: bool,
+                _cache: u32,
+                _node: i32,
+            ) -> Result<memory::OsToken, NvStatus> {
+                Ok(0x1001)
+            }
+            fn free_pages(&mut self, _: u32, _: memory::OsToken, _: u64, _: bool, _: u32) {}
+            fn kernel_map(&mut self, _: u32, _: memory::OsToken, _: u64) -> Result<(), NvStatus> {
+                Ok(())
+            }
+            fn kernel_unmap(&mut self, _: u32, _: memory::OsToken) {}
+            fn user_map(
+                &mut self,
+                pages: memory::OsToken,
+                page_index: u64,
+                page_offset: u32,
+                length: u64,
+                protection: u32,
+            ) -> Result<u64, NvStatus> {
+                NoOs.user_map(pages, page_index, page_offset, length, protection)
+            }
+            fn user_unmap(&mut self, _: memory::OsToken, _: u64) {}
+            fn match_offset(&mut self, _: memory::OsToken, _: u64) -> Option<u64> {
+                None
+            }
+            fn add_context(&mut self, context: &MappingContext) -> NvStatus {
+                NoOs.add_context(context)
+            }
+            fn lock_user_pages(
+                &mut self,
+                address: u64,
+                count: u64,
+                writable: bool,
+            ) -> Result<memory::OsToken, NvStatus> {
+                NoOs.lock_user_pages(address, count, writable)
+            }
+            fn unlock_user_pages(&mut self, _: memory::OsToken, _: u64, _: bool) {}
+            fn lookup_user_io(&mut self, address: u64, count: u64) -> NvStatus {
+                NoOs.lookup_user_io(address, count)
+            }
+            fn register_user_pages(
+                &mut self,
+                gpu: u32,
+                lock: memory::OsToken,
+                count: u64,
+                unprotected: bool,
+            ) -> Result<memory::OsToken, NvStatus> {
+                NoOs.register_user_pages(gpu, lock, count, unprotected)
+            }
+            fn unregister_user_pages(&mut self, _: u32, _: memory::OsToken, _: u64) {}
+            fn reserve_page_tables(&mut self, gpu: u32, base: u64, size: u64) -> NvStatus {
+                NoOs.reserve_page_tables(gpu, base, size)
+            }
+            fn flush_gpu_cache(&mut self, _: u32) -> Result<(), NvStatus> {
+                Ok(())
+            }
+            fn map_video(
+                &mut self,
+                gpu: u32,
+                offset: u64,
+                length: u64,
+                descriptor: i32,
+            ) -> Result<u64, NvStatus> {
+                NoOs.map_video(gpu, offset, length, descriptor)
+            }
+            fn unmap_video(&mut self, _: u32, _: u64) {}
+            fn kernel_read(
+                &mut self,
+                _gpu: u32,
+                _pages: memory::OsToken,
+                off: u64,
+                out: &mut [u8],
+            ) -> NvStatus {
+                let start = off as usize;
+                let end = start + out.len();
+                out.copy_from_slice(&self.buf[start..end]);
+                status::OK
+            }
+            fn kernel_write(
+                &mut self,
+                _gpu: u32,
+                _pages: memory::OsToken,
+                off: u64,
+                data: &[u8],
+            ) -> NvStatus {
+                let start = off as usize;
+                let end = start + data.len();
+                self.buf[start..end].copy_from_slice(data);
+                status::OK
+            }
+            fn kernel_read_u32_status(
+                &mut self,
+                _gpu: u32,
+                _pages: memory::OsToken,
+                off: u64,
+            ) -> Result<u32, NvStatus> {
+                let start = off as usize;
+                Ok(u32::from_le_bytes(
+                    self.buf[start..start + 4].try_into().unwrap(),
+                ))
+            }
+            fn kernel_read_u64_status(
+                &mut self,
+                _gpu: u32,
+                _pages: memory::OsToken,
+                off: u64,
+            ) -> Result<u64, NvStatus> {
+                let start = off as usize;
+                Ok(u64::from_le_bytes(
+                    self.buf[start..start + 8].try_into().unwrap(),
+                ))
+            }
+            fn kernel_cmpxchg_u64(
+                &mut self,
+                _gpu: u32,
+                _pages: memory::OsToken,
+                off: u64,
+                expected: u64,
+                desired: u64,
+            ) -> Result<u64, NvStatus> {
+                let start = off as usize;
+                let cur = u64::from_le_bytes(self.buf[start..start + 8].try_into().unwrap());
+                if cur == expected {
+                    self.buf[start..start + 8].copy_from_slice(&desired.to_le_bytes());
+                }
+                Ok(cur)
+            }
+        }
+
+        let mut node = ControlNode::<0, 0>::new();
+        node.gpus.add(ga102_gpu()).unwrap();
+        node.gpu_open(0).unwrap();
+
+        let owner = 0x5201u64;
+        let client = 0xc1d0_0502u32;
+        alloc_root(&mut node, owner, client);
+        let dev = alloc_device(&mut node, owner, client);
+        let sub = 0x2080_0502u32;
+        let mem = 0x003e_0502u32;
+        let sem = 0x00da_0502u32;
+
+        let caller = Caller {
+            owner,
+            pid: 0,
+            admin: true,
+            gpu_access: u32::MAX,
+            pinned: false,
+        };
+        let mut os = MemOs { buf: [0u8; 0x1000] };
+
+        let alloc = |node: &mut ControlNode<0, 0>,
+                     os: &mut MemOs,
+                     parent: u32,
+                     handle: u32,
+                     class: u32,
+                     params: &mut [u8]| {
+            let mut top = [0u8; 48];
+            set_word(&mut top, 0, client);
+            set_word(&mut top, 4, parent);
+            set_word(&mut top, 8, handle);
+            set_word(&mut top, 12, class);
+            top[16..24].copy_from_slice(&0x7000_0200u64.to_le_bytes());
+            let mut w = UserWrites::default();
+            assert_eq!(
+                node.execute_full(
+                    os,
+                    &mut NoEngine,
+                    &Call {
+                        caller,
+                        escape: escape::RM_ALLOC,
+                        control_node: true,
+                    },
+                    &mut top,
+                    params,
+                    &mut [],
+                    &mut w,
+                ),
+                0
+            );
+            word(&top, 40)
+        };
+
+        assert_eq!(
+            alloc(&mut node, &mut os, dev, sub, CLASS_SUBDEVICE, &mut [0u8; 4]),
+            status::OK.0
+        );
+        let mut sys_p = [0u8; memory::PARAMS];
+        set_word(&mut sys_p, 0, client);
+        set_word(&mut sys_p, 24, (1u32 << 25) | (1u32 << 27));
+        sys_p[64..72].copy_from_slice(&0x1000u64.to_le_bytes());
+        assert_eq!(
+            alloc(
+                &mut node,
+                &mut os,
+                dev,
+                mem,
+                memory::CLASS_SYSTEM,
+                &mut sys_p
+            ),
+            status::OK.0
+        );
+        let mut ss_p = [0u8; 16];
+        set_word(&mut ss_p, 0, mem);
+        set_word(&mut ss_p, 4, mem);
+        assert_eq!(
+            alloc(
+                &mut node,
+                &mut os,
+                sub,
+                sem,
+                CLASS_SEMAPHORE_SURFACE,
+                &mut ss_p
+            ),
+            status::OK.0
+        );
+
+        let ctrl =
+            |node: &mut ControlNode<0, 0>, os: &mut MemOs, cmd: u32, params: &mut [u8]| -> u32 {
+                let mut top = [0u8; 32];
+                set_word(&mut top, 0, client);
+                set_word(&mut top, 4, sem);
+                set_word(&mut top, 8, cmd);
+                top[16..24].copy_from_slice(&0x7000_0400u64.to_le_bytes());
+                set_word(&mut top, 24, params.len() as u32);
+                let mut w = UserWrites::default();
+                assert_eq!(
+                    node.execute_full(
+                        os,
+                        &mut NoEngine,
+                        &Call {
+                            caller,
+                            escape: escape::RM_CONTROL,
+                            control_node: true,
+                        },
+                        &mut top,
+                        params,
+                        &mut [],
+                        &mut w,
+                    ),
+                    0
+                );
+                word(&top, 28)
+            };
+
+        // 0x00da_0001 REF_MEMORY binds and returns a duplicated memory handle.
+        let mut ref_p = [0u8; 8];
+        assert_eq!(
+            ctrl(&mut node, &mut os, 0x00da_0001, &mut ref_p),
+            status::OK.0
+        );
+        let ref_mem = word(&ref_p, 0);
+        assert_ne!(ref_mem, 0);
+        assert!(node.classes.memory.find(client, ref_mem).is_some());
+
+        // 0x00da_0004 SET_VALUE writes the target value to slot 0.
+        let mut set_p = [0u8; 16];
+        set_p[8..16].copy_from_slice(&7u64.to_le_bytes());
+        assert_eq!(
+            ctrl(&mut node, &mut os, 0x00da_0004, &mut set_p),
+            status::OK.0
+        );
+        assert_eq!(u64::from_le_bytes(os.buf[0..8].try_into().unwrap()), 7);
+
+        // 0x00da_0003 REGISTER_WAITER for future value 10 + 0x00da_0005 UNREGISTER_WAITER.
+        let mut reg_p = [0u8; 32];
+        reg_p[8..16].copy_from_slice(&10u64.to_le_bytes());
+        assert_eq!(
+            ctrl(&mut node, &mut os, 0x00da_0003, &mut reg_p),
+            status::OK.0
+        );
+
+        let mut unreg_p = [0u8; 24];
+        unreg_p[8..16].copy_from_slice(&10u64.to_le_bytes());
+        assert_eq!(
+            ctrl(&mut node, &mut os, 0x00da_0005, &mut unreg_p),
+            status::OK.0
+        );
+        // Unregistering the same waiter again must report OBJECT_NOT_FOUND.
+        assert_eq!(
+            ctrl(&mut node, &mut os, 0x00da_0005, &mut unreg_p),
+            status::OBJECT_NOT_FOUND.0
+        );
+    }
 }
