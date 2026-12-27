@@ -709,3 +709,252 @@ fn compare_original_falcon_vaspace() {
     assert!(count >= 30);
     std::println!("{count} original Falcon address-space cases, {accesses} events equal");
 }
+
+struct MiniBar2Io {
+    next_addr: u64,
+    level_alloc_count: usize,
+    fail_level_on: Option<usize>,
+    fail_release_on: Option<usize>,
+    release_count: usize,
+    live: Vec<u64>,
+}
+
+impl MiniBar2Io {
+    fn new() -> Self {
+        Self {
+            next_addr: 0x7_f000_0000,
+            level_alloc_count: 0,
+            fail_level_on: None,
+            fail_release_on: None,
+            release_count: 0,
+            live: Vec::new(),
+        }
+    }
+}
+
+impl bar2_setup::Io for MiniBar2Io {
+    fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+        if offset == 0x10_0c80 {
+            Ok(0x20_8001)
+        } else {
+            Ok(0)
+        }
+    }
+    fn write32(&mut self, _: u32, _: u32) -> Result<(), NvStatus> {
+        Ok(())
+    }
+    fn bar2_read32(&mut self, _: u32) -> Result<u32, NvStatus> {
+        Ok(0)
+    }
+    fn bar2_write32(&mut self, _: u32, _: u32) -> Result<(), NvStatus> {
+        Ok(())
+    }
+    fn write_combine_flush(&mut self) {}
+    fn timeout_start(&mut self, _: Wait) {}
+    fn timeout_check(&mut self, _: Wait) -> NvStatus {
+        NvStatus::OK
+    }
+    fn l2_invalidate_evict(&mut self, _: u32) -> Result<(), NvStatus> {
+        Ok(())
+    }
+}
+
+impl Io for MiniBar2Io {
+    type Timeout = ();
+    fn bar2_copy_to(&mut self, _: u32, _: &[u8]) -> Result<(), NvStatus> {
+        Ok(())
+    }
+    fn bar2_copy_from(&mut self, _: u32, out: &mut [u8]) -> Result<(), NvStatus> {
+        out.fill(0);
+        Ok(())
+    }
+    fn bar2_fill(&mut self, _: u32, _: u8, _: u32) -> Result<(), NvStatus> {
+        Ok(())
+    }
+    fn bar2_write64(&mut self, _: u32, _: u64) -> Result<(), NvStatus> {
+        Ok(())
+    }
+    fn allocate(
+        &mut self,
+        request: DescriptorRequest,
+        _: u32,
+    ) -> Result<Result<u64, NvStatus>, NvStatus> {
+        let addr = self.next_addr;
+        self.next_addr += request.bytes.max(0x1000);
+        self.live.push(addr);
+        Ok(Ok(addr))
+    }
+    fn allocate_level(&mut self, _: u32) -> Result<Result<u64, NvStatus>, NvStatus> {
+        self.level_alloc_count += 1;
+        if self.fail_level_on == Some(self.level_alloc_count) {
+            return Ok(Err(NvStatus(0x2c)));
+        }
+        let addr = self.next_addr;
+        self.next_addr += 0x1000;
+        self.live.push(addr);
+        Ok(Ok(addr))
+    }
+    fn release(&mut self, address: u64, _: u64) -> Result<(), NvStatus> {
+        self.release_count += 1;
+        if self.fail_release_on == Some(self.release_count) {
+            return Err(NvStatus::TIMEOUT);
+        }
+        self.live.retain(|&a| a != address);
+        Ok(())
+    }
+    fn copy_buffer(&mut self, _: u64) -> Result<bool, NvStatus> {
+        Ok(true)
+    }
+    fn delay_us(&mut self, _: u32) -> Result<(), NvStatus> {
+        Ok(())
+    }
+    fn gpu_section(&mut self, _: bool) -> Result<(), NvStatus> {
+        Ok(())
+    }
+    fn falcon_timeout_start(&mut self, _: u32, _: u32) -> Result<(), NvStatus> {
+        Ok(())
+    }
+    fn falcon_timeout_check(&mut self, _: &mut (), _: u32) -> Result<NvStatus, NvStatus> {
+        Ok(NvStatus::OK)
+    }
+    fn fifo_lookup(&mut self, _: u32, _: u32, _: u32) -> Result<Result<u32, NvStatus>, NvStatus> {
+        Ok(Ok(0))
+    }
+    fn gpu_1e70_slot_100(&mut self) -> Result<bool, NvStatus> {
+        Ok(false)
+    }
+    fn lpwr_slot_178(&mut self) -> Result<(), NvStatus> {
+        Ok(())
+    }
+    fn vbios_slot_238(&mut self, _: u32) -> Result<u32, NvStatus> {
+        Ok(0)
+    }
+    fn vbios_slot_240(&mut self, _: u32, _: u32) -> Result<(), NvStatus> {
+        Ok(())
+    }
+    fn pmu_slot_508(&mut self) -> Result<(), NvStatus> {
+        Ok(())
+    }
+    fn pmu_slot_2f8_status(&mut self, _: NvStatus) -> Result<(), NvStatus> {
+        Ok(())
+    }
+    fn gpu_check(&mut self) -> Result<NvStatus, NvStatus> {
+        Ok(NvStatus::OK)
+    }
+}
+
+fn mini_bar2_plan() -> Plan {
+    Plan::new(Inputs {
+        visible_limit: 0x1ff_ffff,
+        hidden_base: 0x200_0000,
+        hidden_limit: 0xa09_0fff,
+        rm_aperture_limit: 0xff_ffff,
+        reserved_base: 0x7_fffa_0000,
+        default_window: 0x7_fff0_0000,
+        flush_page: 0x7_fdf7_f000,
+        verify_page: 0x7_fdf7_e000,
+    })
+    .unwrap()
+}
+
+#[test]
+fn partial_map_and_interrupted_unmap_recover_cleanly_through_unpin_and_destroy() {
+    use acr_load::{Services, FALCON_MAP_FLAGS, FALCON_VA_FLAGS, FALCON_VA_LIMIT, FALCON_VA_START};
+
+    let plan = mini_bar2_plan();
+
+    // Case 1: `address_space_map` fails on level 3 after allocating levels 1..=2,
+    // AND the immediate unwind hits a transient release failure on level 2.
+    // Subsequent `address_space_unpin` must resume cleanup of remaining levels + root,
+    // allowing `address_space_destroy` to succeed and releasing every page.
+    let mut io = MiniBar2Io::new();
+    // Level alloc #1 = root (level 0), #2 = level 1, #3 = level 2, #4 = level 3 (fail!)
+    io.fail_level_on = Some(4);
+    // Fail the 1st release during map's immediate unwind so levels 1..=2 remain live for unpin.
+    io.fail_release_on = Some(1);
+    {
+        let mut services = Bar2Services::new(&mut io, &plan, 0x2000);
+        let image = services
+            .descriptor_create(DescriptorRequest {
+                bytes: 0x2000,
+                alignment: 0x100,
+                contiguous: true,
+                space: acr_load::SPACE_FRAMEBUFFER,
+                cache: 1,
+                flags: 0,
+            })
+            .unwrap()
+            .unwrap();
+        services
+            .descriptor_allocate(image, TAG_HS_IMAGE)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            services.address_space_create(FALCON_VA_START, FALCON_VA_LIMIT, FALCON_VA_FLAGS),
+            Ok(NvStatus::OK)
+        );
+        assert_eq!(services.address_space_pin(), Ok(NvStatus::OK));
+        assert_eq!(
+            services.address_space_map(image, FALCON_MAP_FLAGS),
+            Ok(Err(NvStatus(0x2c)))
+        );
+        // Recovery: unpin resumes tearing down levels 2, 1, and root 0, then destroy succeeds.
+        services.address_space_unpin().unwrap();
+        services.address_space_destroy().unwrap();
+        services.descriptor_free(image).unwrap();
+        services.descriptor_destroy(image).unwrap();
+    }
+    assert!(
+        io.live.is_empty(),
+        "all allocated pages must be released: {:?}",
+        io.live
+    );
+
+    // Case 2: `address_space_unmap` fails partway through after releasing level `LEVELS`,
+    // then a retry of `address_space_unmap` resumes from the remaining levels and succeeds.
+    let mut io2 = MiniBar2Io::new();
+    // Release #1 succeeds (level 4), Release #2 fails (level 3) -> retry resumes from level 3!
+    io2.fail_release_on = Some(2);
+    {
+        let mut services = Bar2Services::new(&mut io2, &plan, 0x2000);
+        let image = services
+            .descriptor_create(DescriptorRequest {
+                bytes: 0x2000,
+                alignment: 0x100,
+                contiguous: true,
+                space: acr_load::SPACE_FRAMEBUFFER,
+                cache: 1,
+                flags: 0,
+            })
+            .unwrap()
+            .unwrap();
+        services
+            .descriptor_allocate(image, TAG_HS_IMAGE)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            services.address_space_create(FALCON_VA_START, FALCON_VA_LIMIT, FALCON_VA_FLAGS),
+            Ok(NvStatus::OK)
+        );
+        assert_eq!(services.address_space_pin(), Ok(NvStatus::OK));
+        let va = services
+            .address_space_map(image, FALCON_MAP_FLAGS)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            services.address_space_unmap(va, image),
+            Err(NvStatus::TIMEOUT)
+        );
+        // Retry resumes from level 3 without failing on already-released level 4!
+        services.address_space_unmap(va, image).unwrap();
+        services.address_space_unpin().unwrap();
+        services.address_space_destroy().unwrap();
+        services.descriptor_free(image).unwrap();
+        services.descriptor_destroy(image).unwrap();
+    }
+    assert!(
+        io2.live.is_empty(),
+        "all allocated pages must be released: {:?}",
+        io2.live
+    );
+}

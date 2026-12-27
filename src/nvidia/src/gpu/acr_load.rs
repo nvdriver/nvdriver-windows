@@ -1821,6 +1821,9 @@ pub fn load<S>(
 where
     S: Services + acr_wpr_region::Services,
 {
+    if state.retained.is_some() {
+        return Ok(NvStatus(0x63));
+    }
     let properties = inputs.run.properties;
     if properties.system_primary || properties.backup {
         return Err(Error::Unsupported(Unsupported::SystemPrimary));

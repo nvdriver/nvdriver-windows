@@ -1607,3 +1607,61 @@ fn init_locked_cleans_up_on_outer_provider_error_and_returns_retained_handles() 
         io2.trace
     );
 }
+
+#[test]
+fn load_rejects_retained_state_before_pmu_or_wpr_writes() {
+    let pack_bytes = minimal_boot_loader_pack();
+    let pack = Pack::parse(&pack_bytes).unwrap();
+    let mut workspace = Box::new(Workspace::new());
+    let mut scratch = vec![0u8; 512];
+    let mut shadow_buffer = vec![0u8; 0x1000];
+    let mut io = model("fail=", "", "", &[PRIMARY, SHADOW]);
+    let regions = traced_regions(&mut io);
+    io.trace.clear();
+    let mut falcon = gv100_sec2(BOOT0);
+    let mut state = Sec2State {
+        byte_3b1: true,
+        byte_628: true,
+        retained: Some(RetainedSec2 {
+            sec2_running: true,
+            mapped_address: Some(0x1000),
+            space_pinned: true,
+            space_created: true,
+            instance: Some(9),
+            image: Some(10),
+        }),
+        ..Sec2State::default()
+    };
+    let composed = Composed::EMPTY;
+    let inputs = LoadInputs {
+        regions: &regions,
+        image: &[],
+        composed: &composed,
+        used: &TRACED,
+        run: stop_inputs(),
+        after: AfterInputs {
+            acr_382: false,
+            memory_8cef: false,
+            store: None,
+            max_index_writes: 0,
+        },
+        skip_memory_1058: false,
+    };
+    let status = load(
+        &mut io,
+        &pack,
+        &mut workspace,
+        &mut scratch,
+        &mut shadow_buffer,
+        &mut falcon,
+        &mut state,
+        &inputs,
+    )
+    .unwrap();
+    assert_eq!(status, NvStatus(0x63));
+    assert!(
+        io.trace.is_empty(),
+        "load must not touch PMU or WPR region while retained SEC2 resources exist: {:?}",
+        io.trace
+    );
+}

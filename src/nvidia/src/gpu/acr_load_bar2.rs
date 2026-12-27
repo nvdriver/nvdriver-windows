@@ -280,16 +280,31 @@ impl<'a, I: Io> Bar2Services<'a, I> {
             Ok(address) => address,
             Err(status) => return Ok(Err(status)),
         };
-        let index = self.vacant()?;
+        let index = match self.vacant() {
+            Ok(index) => index,
+            Err(err) => {
+                let _ = self.io.release(address, PAGE);
+                return Err(err);
+            }
+        };
         self.slots[index] = Some(Slot {
             bytes: PAGE,
             request: None,
             address: Some(address),
             mapped: None,
         });
-        let offset = self.map_slot(index)?;
-        self.io.bar2_fill(offset, 0, PAGE as u32)?;
-        self.unmap_kept()?;
+        let init = (|| -> Result<(), NvStatus> {
+            let offset = self.map_slot(index)?;
+            self.io.bar2_fill(offset, 0, PAGE as u32)?;
+            self.unmap_kept()?;
+            Ok(())
+        })();
+        if let Err(err) = init {
+            if self.io.release(address, PAGE).is_ok() {
+                self.slots[index] = None;
+            }
+            return Err(err);
+        }
         Ok(Ok(index))
     }
     fn level_slot(&self, space: &Space, index: usize) -> Result<Slot, NvStatus> {
@@ -305,6 +320,57 @@ impl<'a, I: Io> Bar2Services<'a, I> {
         }
         self.slots[descriptor] = None;
         space.levels[index] = None;
+        Ok(())
+    }
+    /// Clears remaining page-table entries (when `pages` is `Some` and the leaf table is
+    /// still present) and releases any remaining levels `LEVELS..=1` in reverse order,
+    /// then flushes and invalidates the root if present. Resumable after partial map or
+    /// interrupted unmap failures.
+    fn tear_down_levels(
+        &mut self,
+        space: &mut Space,
+        va: u64,
+        pages: Option<u64>,
+    ) -> Result<(), NvStatus> {
+        if let Some(pages) = pages {
+            if space.levels[LEVELS].is_some() {
+                let table = self
+                    .level_slot(space, LEVELS)?
+                    .mapped
+                    .ok_or(NvStatus::INVALID_ARGUMENT)?;
+                for _ in 0..2 {
+                    self.io
+                        .bar2_fill(table + entry_offset(LEVELS, va), 0, (pages * 8) as u32)?;
+                    self.unmap_kept()?;
+                }
+            }
+        }
+        for index in (0..LEVELS).rev() {
+            if space.levels[index + 1].is_none() {
+                continue;
+            }
+            if space.levels[index].is_some() {
+                let parent = self
+                    .level_slot(space, index)?
+                    .mapped
+                    .ok_or(NvStatus::INVALID_ARGUMENT)?;
+                // The directory above the page table holds a dual entry.
+                let bytes = if index == LEVELS - 1 { 16 } else { 8 };
+                self.io
+                    .bar2_fill(parent + entry_offset(index, va), 0, bytes)?;
+                self.unmap_kept()?;
+            }
+            self.release_level(space, index + 1)?;
+            self.space = Some(*space);
+        }
+        if space.levels[0].is_some() {
+            let root = self
+                .level_slot(space, 0)?
+                .address
+                .ok_or(NvStatus::INVALID_ARGUMENT)?;
+            self.flush_read()?;
+            self.space_invalidate(root)?;
+        }
         Ok(())
     }
     fn space_invalidate(&mut self, root: u64) -> Result<(), NvStatus> {
@@ -582,100 +648,87 @@ impl<I: Io> acr_load::Services for Bar2Services<'_, I> {
         let pages = Self::pages(image.bytes);
         // The first mapping of the empty space starts at its first address.
         let va = acr_load::FALCON_VA_START;
-        if space.mapped.is_some() || (va >> 12 & 0x1ff) + pages > 0x200 {
+        if space.mapped.is_some()
+            || space.levels[1..].iter().any(Option::is_some)
+            || (va >> 12 & 0x1ff) + pages > 0x200
+        {
             return Err(NvStatus::NOT_SUPPORTED);
         }
-        for level in 1..=LEVELS {
-            let page = match self.level(level as u32)? {
-                Ok(page) => page,
-                Err(status) => return Ok(Err(status)),
-            };
-            space.levels[level] = Some(page);
-            self.space = Some(space);
-            let child = self.slot(page)?.address.ok_or(NvStatus::INVALID_ARGUMENT)?;
-            let parent = self
-                .slot(space.levels[level - 1].ok_or(NvStatus::INVALID_ARGUMENT)?)?
+        let map_result: Result<Result<u64, NvStatus>, NvStatus> = (|| {
+            for level in 1..=LEVELS {
+                let page = match self.level(level as u32)? {
+                    Ok(page) => page,
+                    Err(status) => return Ok(Err(status)),
+                };
+                space.levels[level] = Some(page);
+                self.space = Some(space);
+                let child = self.slot(page)?.address.ok_or(NvStatus::INVALID_ARGUMENT)?;
+                let parent = self
+                    .slot(space.levels[level - 1].ok_or(NvStatus::INVALID_ARGUMENT)?)?
+                    .mapped
+                    .ok_or(NvStatus::INVALID_ARGUMENT)?;
+                let at = parent + entry_offset(level - 1, va);
+                let pointer = bar2_setup::directory_pointer(child);
+                if level == LEVELS {
+                    // A dual entry: no big-page table, then the 4 KiB page table.
+                    let mut entry = [0u8; 16];
+                    acr_load::put_u64(&mut entry, 8, pointer);
+                    self.io.bar2_copy_to(at, &entry)?;
+                } else {
+                    self.copy_u64(at, pointer)?;
+                }
+                self.unmap_kept()?;
+            }
+            let table = self
+                .slot(space.levels[LEVELS].ok_or(NvStatus::INVALID_ARGUMENT)?)?
                 .mapped
                 .ok_or(NvStatus::INVALID_ARGUMENT)?;
-            let at = parent + entry_offset(level - 1, va);
-            let pointer = bar2_setup::directory_pointer(child);
-            if level == LEVELS {
-                // A dual entry: no big-page table, then the 4 KiB page table.
-                let mut entry = [0u8; 16];
-                acr_load::put_u64(&mut entry, 8, pointer);
-                self.io.bar2_copy_to(at, &entry)?;
-            } else {
-                self.copy_u64(at, pointer)?;
+            for page in 0..pages {
+                let entry = bar2_setup::page_entry(address + page * PAGE).map_err(status)?;
+                self.copy_u64(table + entry_offset(LEVELS, va + page * PAGE), entry)?;
             }
             self.unmap_kept()?;
+            self.flush_read()?;
+            let root = self
+                .slot(space.levels[0].ok_or(NvStatus::INVALID_ARGUMENT)?)?
+                .address
+                .ok_or(NvStatus::INVALID_ARGUMENT)?;
+            self.space_invalidate(root)?;
+            space.mapped = Some((va, pages));
+            self.space = Some(space);
+            Ok(Ok(va))
+        })();
+        if !matches!(map_result, Ok(Ok(_))) && space.levels[1..].iter().any(Option::is_some) {
+            let _ = self.tear_down_levels(&mut space, va, None);
+            self.space = Some(space);
         }
-        let table = self
-            .slot(space.levels[LEVELS].ok_or(NvStatus::INVALID_ARGUMENT)?)?
-            .mapped
-            .ok_or(NvStatus::INVALID_ARGUMENT)?;
-        for page in 0..pages {
-            let entry = bar2_setup::page_entry(address + page * PAGE).map_err(status)?;
-            self.copy_u64(table + entry_offset(LEVELS, va + page * PAGE), entry)?;
-        }
-        self.unmap_kept()?;
-        self.flush_read()?;
-        let root = self
-            .slot(space.levels[0].ok_or(NvStatus::INVALID_ARGUMENT)?)?
-            .address
-            .ok_or(NvStatus::INVALID_ARGUMENT)?;
-        self.space_invalidate(root)?;
-        space.mapped = Some((va, pages));
-        self.space = Some(space);
-        Ok(Ok(va))
+        map_result
     }
     /// _nv026107rm for the only mapping of the space: the page entries are
     /// cleared twice; then, from the page table up to the first directory
     /// below the root, the parent's entry is cleared and the level is
     /// released; then the bus flush and the invalidate of the space. The
-    /// root stays (it is pinned).
+    /// root stays (it is pinned). Resumes cleanly from remaining levels if a
+    /// prior unmap attempt failed partway through.
     fn address_space_unmap(&mut self, address: u64, _: usize) -> Result<(), NvStatus> {
         let mut space = self.space.ok_or(NvStatus::INVALID_ARGUMENT)?;
         let Some((va, pages)) = space.mapped.filter(|mapped| mapped.0 == address) else {
             return Err(NvStatus::INVALID_ARGUMENT);
         };
-        let table = self
-            .level_slot(&space, LEVELS)?
-            .mapped
-            .ok_or(NvStatus::INVALID_ARGUMENT)?;
-        for _ in 0..2 {
-            self.io
-                .bar2_fill(table + entry_offset(LEVELS, va), 0, (pages * 8) as u32)?;
-            self.unmap_kept()?;
-        }
-        for index in (0..LEVELS).rev() {
-            let parent = self
-                .level_slot(&space, index)?
-                .mapped
-                .ok_or(NvStatus::INVALID_ARGUMENT)?;
-            // The directory above the page table holds a dual entry.
-            let bytes = if index == LEVELS - 1 { 16 } else { 8 };
-            self.io
-                .bar2_fill(parent + entry_offset(index, va), 0, bytes)?;
-            self.unmap_kept()?;
-            self.release_level(&mut space, index + 1)?;
-            self.space = Some(space);
-        }
-        let root = self
-            .level_slot(&space, 0)?
-            .address
-            .ok_or(NvStatus::INVALID_ARGUMENT)?;
-        self.flush_read()?;
-        self.space_invalidate(root)?;
+        self.tear_down_levels(&mut space, va, Some(pages))?;
         space.mapped = None;
         self.space = Some(space);
         Ok(())
     }
-    /// The space's function at +0xe8: the root directory is released. No
-    /// entry is written and nothing is invalidated.
+    /// The space's function at +0xe8: releases any leftover non-root levels from
+    /// an interrupted partial map, then releases the root directory.
     fn address_space_unpin(&mut self) -> Result<(), NvStatus> {
         let mut space = self.space.ok_or(NvStatus::INVALID_ARGUMENT)?;
-        if space.mapped.is_some() || space.levels[1..].iter().any(Option::is_some) {
+        if space.mapped.is_some() {
             return Err(NvStatus::NOT_SUPPORTED);
+        }
+        if space.levels[1..].iter().any(Option::is_some) {
+            self.tear_down_levels(&mut space, acr_load::FALCON_VA_START, None)?;
         }
         if space.levels[0].is_some() {
             self.release_level(&mut space, 0)?;
