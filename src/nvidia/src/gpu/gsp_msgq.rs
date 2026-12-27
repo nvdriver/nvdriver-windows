@@ -182,6 +182,10 @@ pub fn classify_gsp_escape(escape: u32, top: &[u8]) -> GspEscapeRoute {
                     cmd,
                     0x2080_0110 | 0x2080_0111 | 0x2080_1701 | 0x2080_1303 | 0x2080_3d07
                 )
+                || crate::gpu::gsp_pointer_controls::holds_user_pointer(
+                    crate::gpu::gsp_rpc::GspAbiVersion::R620,
+                    cmd,
+                )
             {
                 GspEscapeRoute::LocalOnly
             } else {
@@ -1590,9 +1594,14 @@ impl SysmemGspQueue {
             return Err(NvStatus::INVALID_ARGUMENT);
         }
         let elem_count = idx::u32(shared_mem, first_off + 0x28);
-        if elem_count == 0 || elem_count > pending {
+        if elem_count == 0 || elem_count >= self.statq_count {
             self.rx_broken = true;
             return Err(NvStatus(0x2f));
+        }
+        if elem_count > pending {
+            // Remaining pages of a valid multi-page reply have not arrived yet; retry on a later
+            // poll without consuming the partial element or quarantining the queue.
+            return Ok(None);
         }
         let Some(frame_bytes) = (elem_count as usize).checked_mul(MSG_PAGE_BYTES) else {
             self.rx_broken = true;
@@ -1647,12 +1656,27 @@ impl SysmemGspQueue {
                 return Err(NvStatus(0x2f));
             }
         };
+        if seq != self.rx_seq {
+            let behind = self.rx_seq.wrapping_sub(seq);
+            if behind != 0 && behind < 0x8000_0000 {
+                // Stale/duplicate older element: consume and discard without returning it or
+                // rewinding `rx_seq`.
+                let new_read = (self.rx_read_ptr + elem_count) % self.statq_count;
+                idx::put_u32(shared_mem, read_ptr_off, new_read);
+                sync_write_at(read_ptr_off);
+                self.rx_read_ptr = new_read;
+                return Ok(None);
+            }
+            // Out-of-order future element indicates skipped/missing replies: fail closed.
+            self.rx_broken = true;
+            return Err(NvStatus(0x25));
+        }
         let payload_len = payload.len();
         let new_read = (self.rx_read_ptr + elem_count) % self.statq_count;
         idx::put_u32(shared_mem, read_ptr_off, new_read);
         sync_write_at(read_ptr_off);
         self.rx_read_ptr = new_read;
-        self.rx_seq = seq.wrapping_add(1);
+        self.rx_seq = self.rx_seq.wrapping_add(1);
         Ok(Some((seq, rpc, payload_len)))
     }
 }
@@ -2429,6 +2453,11 @@ mod tests {
         assert_eq!(
             classify_gsp_escape(0x2a, &make_ctrl_top(0x2080_1803, 200)),
             GspEscapeRoute::ForwardGsp
+        );
+        // Embedded NvP64 pointer-bearing controls must stay LocalOnly.
+        assert_eq!(
+            classify_gsp_escape(0x2a, &make_ctrl_top(0x2080_0122, 64)),
+            GspEscapeRoute::LocalOnly
         );
         // CPU-RM-only SemaphoreSurface (0x00da) and UserSharedData (0x00de) route locally.
         assert_eq!(
@@ -4095,7 +4124,7 @@ mod tests {
         let payload580 = vec![0x5cu8; MSG_PAGE_BYTES + 128];
         let rpc = RpcHeader::request(0x4c, payload580.len() as u32, 7, 0);
         let mut packed = vec![0u8; 2 * MSG_PAGE_BYTES];
-        let (total_len, elem_count) = pack_message(&mut packed, 7, &rpc, &payload580).unwrap();
+        let (total_len, elem_count) = pack_message(&mut packed, 0, &rpc, &payload580).unwrap();
         assert_eq!(elem_count, 2);
         let stat0 = q580.statq_off + q580.statq_entry_off;
         shared580[stat0..stat0 + total_len].copy_from_slice(&packed[..total_len]);
@@ -4121,7 +4150,8 @@ mod tests {
             .recv_one_580(&mut shared580, &mut two_pages_580, || {}, |_| {})
             .unwrap()
             .unwrap();
-        assert_eq!(got_seq, 7);
+        assert_eq!(got_seq, 0);
+        assert_eq!(got_rpc.sequence, 7);
         assert_eq!(got_rpc.function, 0x4c);
         assert_eq!(got_len, payload580.len());
         assert!(!q580.rx_broken);
@@ -4607,7 +4637,7 @@ mod tests {
         let (mut shared_extra_page, mut q_extra_page) = setup_queue();
         let rpc_small = RpcHeader::request(0x4c, 0, 7, 0);
         let mut packed_small = vec![0u8; 2 * MSG_PAGE_BYTES];
-        let (small_len, small_elems) = pack_message(&mut packed_small, 7, &rpc_small, &[]).unwrap();
+        let (small_len, small_elems) = pack_message(&mut packed_small, 0, &rpc_small, &[]).unwrap();
         assert_eq!(small_elems, 1);
         // Reserve 2 element pages for the 1-page message (+0x28 = elem_count, +0x20 = checksum).
         idx::put_u32(&mut packed_small, 0x28, 2);
@@ -4667,5 +4697,77 @@ mod tests {
             Err(NvStatus(0x2f))
         );
         assert!(q_bad_csum.rx_broken);
+    }
+
+    #[test]
+    fn recv_one_580_retries_late_pages_and_enforces_sequence_order() {
+        let mut shared = vec![0u8; GSP_SHARED_QUEUE_BYTES];
+        let mut q = SysmemGspQueue::new();
+        q.init_cmdq(&mut shared).unwrap();
+        idx::put_u32(&mut shared, GSP_STATQ_OFFSET, 0);
+        idx::put_u32(&mut shared, GSP_STATQ_OFFSET + 4, GSP_STATQ_BYTES as u32);
+        idx::put_u32(&mut shared, GSP_STATQ_OFFSET + 8, MSG_PAGE_BYTES as u32);
+        idx::put_u32(&mut shared, GSP_STATQ_OFFSET + 12, MSGQ_MSG_COUNT);
+        idx::put_u32(&mut shared, GSP_STATQ_OFFSET + 16, 1); // only page 0 published so far
+        idx::put_u32(&mut shared, GSP_STATQ_OFFSET + 20, MSGQ_FLAGS_SWAP_RX);
+        idx::put_u32(&mut shared, GSP_STATQ_OFFSET + 24, MSGQ_RX_HDR_OFF as u32);
+        idx::put_u32(&mut shared, GSP_STATQ_OFFSET + 28, MSGQ_ENTRY_OFF as u32);
+        assert_eq!(q.try_link_statq(&shared), Ok(true));
+
+        let stat0 = q.statq_off + q.statq_entry_off;
+        let payload = vec![0x3au8; MSG_PAGE_BYTES + 64];
+        let rpc0 = RpcHeader::request(0x4c, payload.len() as u32, 10, 0);
+        let mut packed0 = vec![0u8; 2 * MSG_PAGE_BYTES];
+        let (len0, elems0) = pack_message(&mut packed0, 0, &rpc0, &payload).unwrap();
+        assert_eq!(elems0, 2);
+        shared[stat0..stat0 + len0].copy_from_slice(&packed0[..len0]);
+
+        let mut scratch = vec![0u8; 2 * MSG_PAGE_BYTES];
+        // Partial 2-page arrival (pending == 1) must stay retryable without setting rx_broken.
+        assert_eq!(
+            q.recv_one_580(&mut shared, &mut scratch, || {}, |_| {}),
+            Ok(None)
+        );
+        assert!(!q.rx_broken);
+        assert_eq!(q.rx_read_ptr, 0);
+        assert_eq!(q.rx_seq, 0);
+
+        // Once page 2 arrives (write_ptr == 2), the same frame is received and rx_seq advances to 1.
+        idx::put_u32(&mut shared, GSP_STATQ_OFFSET + 16, 2);
+        let (seq0, got0, plen0) = q
+            .recv_one_580(&mut shared, &mut scratch, || {}, |_| {})
+            .unwrap()
+            .expect("late 2-page R580 reply must succeed once second page arrives");
+        assert_eq!((seq0, got0.sequence, plen0), (0, 10, payload.len()));
+        assert_eq!((q.rx_read_ptr, q.rx_seq), (2, 1));
+
+        // Duplicate older element (seq 0 while expecting rx_seq == 1) is consumed and skipped.
+        let rpc_dup = RpcHeader::request(0x4c, 4, 11, 0);
+        let mut packed_dup = vec![0u8; MSG_PAGE_BYTES];
+        let (len_dup, _) = pack_message(&mut packed_dup, 0, &rpc_dup, &[1, 2, 3, 4]).unwrap();
+        shared[stat0 + 2 * MSG_PAGE_BYTES..stat0 + 2 * MSG_PAGE_BYTES + len_dup]
+            .copy_from_slice(&packed_dup[..len_dup]);
+        idx::put_u32(&mut shared, GSP_STATQ_OFFSET + 16, 3);
+        assert_eq!(
+            q.recv_one_580(&mut shared, &mut scratch, || {}, |_| {}),
+            Ok(None)
+        );
+        assert!(!q.rx_broken);
+        assert_eq!((q.rx_read_ptr, q.rx_seq), (3, 1));
+
+        // Future out-of-order element (seq 3 while expecting rx_seq == 1) fails closed.
+        let rpc_future = RpcHeader::request(0x4c, 4, 12, 0);
+        let mut packed_future = vec![0u8; MSG_PAGE_BYTES];
+        let (len_future, _) =
+            pack_message(&mut packed_future, 3, &rpc_future, &[5, 6, 7, 8]).unwrap();
+        shared[stat0 + 3 * MSG_PAGE_BYTES..stat0 + 3 * MSG_PAGE_BYTES + len_future]
+            .copy_from_slice(&packed_future[..len_future]);
+        idx::put_u32(&mut shared, GSP_STATQ_OFFSET + 16, 4);
+        assert_eq!(
+            q.recv_one_580(&mut shared, &mut scratch, || {}, |_| {}),
+            Err(NvStatus(0x25))
+        );
+        assert!(q.rx_broken);
+        assert_eq!((q.rx_read_ptr, q.rx_seq), (3, 1));
     }
 }
