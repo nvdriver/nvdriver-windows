@@ -24182,6 +24182,299 @@ mod pr10_tests {
     }
 
     #[test]
+    fn explicit_native_space_does_not_inherit_device_default_pdb() {
+        let mut node = Box::new(Node::new());
+        let gpu_id = 0x1081u32;
+        let mut gpu = gsp_gpu(0, gpu_id, 0x1db5, 0x1400_00a1);
+        if let Some(ref mut facts) = gpu.facts {
+            facts.video = Some(VideoRegion {
+                base: 0x1000_0000,
+                last: 0x1_0fff_ffff,
+            });
+        }
+        node.gpus.add(gpu).unwrap();
+        node.gpu_open(0).unwrap();
+
+        let who = caller(15, false, 1);
+        let mut os = TestOs::default();
+        let mut eng = TestEngine::active();
+        let cl = root(&mut node, &who);
+        let (st, dev) = alloc(&mut node, &who, cl, CLASS_DEVICE, &device_block(cl));
+        assert_eq!(st, 0);
+
+        // Record a nonzero device default PDB; an explicit native space must NOT inherit it.
+        const DEV_DEFAULT_PDB: u64 = 0x3_0000_0000;
+        node.classes.set_device_default_directory(
+            cl,
+            dev,
+            Some(PageDir {
+                address: DEV_DEFAULT_PDB,
+                entries: 0,
+                sysmem: false,
+            }),
+        );
+
+        let mut vas_p = [0u8; 56];
+        vas_p[4..8].copy_from_slice(&0x2u32.to_le_bytes());
+        vas_p[8..16].copy_from_slice(&0x0000_00ff_fff0_0000u64.to_le_bytes());
+        vas_p[40..48].copy_from_slice(&0x0010_0000u64.to_le_bytes());
+        assert_eq!(
+            alloc_with(&mut node, &mut os, &mut eng, who, cl, dev, 0x9105, 0x90f1, &mut vas_p),
+            0
+        );
+        assert_eq!(
+            node.classes
+                .resolve_space_page_dir_checked_with_gpu(cl, 0x9105, dev, 0),
+            Ok(None)
+        );
+        let mut dyn_p = [0u8; 24];
+        dyn_p[8..16].copy_from_slice(&0x1000_0000u64.to_le_bytes());
+        dyn_p[16..20].copy_from_slice(&0x9105u32.to_le_bytes());
+        assert_eq!(
+            alloc_with(&mut node, &mut os, &mut eng, who, cl, dev, 0x7105, 0x70, &mut dyn_p),
+            0
+        );
+        let mut vid_p = [0u8; memory::PARAMS];
+        vid_p[0..4].copy_from_slice(&1u32.to_le_bytes());
+        vid_p[24..28].copy_from_slice(&0x0002_0000u32.to_le_bytes());
+        vid_p[64..72].copy_from_slice(&0x1_0000u64.to_le_bytes());
+        assert_eq!(
+            alloc_with(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who,
+                cl,
+                dev,
+                0x4205,
+                memory::CLASS_VIDEO,
+                &mut vid_p
+            ),
+            0
+        );
+        let mut map_top = [0u8; 0x40];
+        map_top[0..4].copy_from_slice(&cl.to_le_bytes());
+        map_top[4..8].copy_from_slice(&dev.to_le_bytes());
+        map_top[8..12].copy_from_slice(&0x7105u32.to_le_bytes());
+        map_top[12..16].copy_from_slice(&0x4205u32.to_le_bytes());
+        map_top[0x18..0x20].copy_from_slice(&0x1_0000u64.to_le_bytes());
+        assert_eq!(
+            run_escape(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who,
+                0x57,
+                &mut map_top,
+                &mut []
+            ),
+            0
+        );
+        assert_eq!(eng.native_pdb_calls.len(), 1);
+        assert_eq!(eng.vram_maps.len(), 1);
+        assert_ne!(eng.vram_maps[0].1, 0);
+        assert_ne!(eng.vram_maps[0].1, DEV_DEFAULT_PDB);
+    }
+
+    #[test]
+    fn exported_native_space_keeps_cached_root_until_export_closes() {
+        let mut node = Box::new(Node::new());
+        let gpu_id = 0x1082u32;
+        let mut gpu = gsp_gpu(0, gpu_id, 0x1db5, 0x1400_00a1);
+        if let Some(ref mut facts) = gpu.facts {
+            facts.video = Some(VideoRegion {
+                base: 0x1000_0000,
+                last: 0x1_0fff_ffff,
+            });
+        }
+        node.gpus.add(gpu).unwrap();
+        node.gpu_open(0).unwrap();
+
+        let who = caller(16, false, 1);
+        let mut os = TestOs::default();
+        let mut eng = TestEngine::active();
+        let cl = root(&mut node, &who);
+        let (st, dev) = alloc(&mut node, &who, cl, CLASS_DEVICE, &device_block(cl));
+        assert_eq!(st, 0);
+
+        let mut vas_p = [0u8; 56];
+        vas_p[4..8].copy_from_slice(&0x2u32.to_le_bytes());
+        vas_p[8..16].copy_from_slice(&0x0000_00ff_fff0_0000u64.to_le_bytes());
+        vas_p[40..48].copy_from_slice(&0x0010_0000u64.to_le_bytes());
+        assert_eq!(
+            alloc_with(&mut node, &mut os, &mut eng, who, cl, dev, 0x9106, 0x90f1, &mut vas_p),
+            0
+        );
+        let sid = node.classes.space_id_of(cl, 0x9106);
+        let mut dyn_p = [0u8; 24];
+        dyn_p[8..16].copy_from_slice(&0x1000_0000u64.to_le_bytes());
+        dyn_p[16..20].copy_from_slice(&0x9106u32.to_le_bytes());
+        assert_eq!(
+            alloc_with(&mut node, &mut os, &mut eng, who, cl, dev, 0x7106, 0x70, &mut dyn_p),
+            0
+        );
+        let mut vid_p = [0u8; memory::PARAMS];
+        vid_p[0..4].copy_from_slice(&1u32.to_le_bytes());
+        vid_p[24..28].copy_from_slice(&0x0002_0000u32.to_le_bytes());
+        vid_p[64..72].copy_from_slice(&0x1_0000u64.to_le_bytes());
+        assert_eq!(
+            alloc_with(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who,
+                cl,
+                dev,
+                0x4206,
+                memory::CLASS_VIDEO,
+                &mut vid_p
+            ),
+            0
+        );
+        let mut map_top = [0u8; 0x40];
+        map_top[0..4].copy_from_slice(&cl.to_le_bytes());
+        map_top[4..8].copy_from_slice(&dev.to_le_bytes());
+        map_top[8..12].copy_from_slice(&0x7106u32.to_le_bytes());
+        map_top[12..16].copy_from_slice(&0x4206u32.to_le_bytes());
+        map_top[0x18..0x20].copy_from_slice(&0x1_0000u64.to_le_bytes());
+        assert_eq!(
+            run_escape(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who,
+                0x57,
+                &mut map_top,
+                &mut []
+            ),
+            0
+        );
+        let root_pdb = eng.native_space_pdb_cached(gpu_id, sid).unwrap();
+
+        // Export the space, then free the original DMA mapping and space handle.
+        let export_id = node.classes.export_space(cl, 0x9106).unwrap();
+        let dma_offset = u64::from_le_bytes(map_top[0x30..0x38].try_into().unwrap());
+        let mut unmap_top = [0u8; 0x30];
+        unmap_top[0..4].copy_from_slice(&cl.to_le_bytes());
+        unmap_top[4..8].copy_from_slice(&dev.to_le_bytes());
+        unmap_top[8..12].copy_from_slice(&0x7106u32.to_le_bytes());
+        unmap_top[12..16].copy_from_slice(&0x4206u32.to_le_bytes());
+        unmap_top[0x18..0x20].copy_from_slice(&dma_offset.to_le_bytes());
+        unmap_top[0x20..0x28].copy_from_slice(&0x1_0000u64.to_le_bytes());
+        assert_eq!(
+            run_escape(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who,
+                0x58,
+                &mut unmap_top,
+                &mut []
+            ),
+            0
+        );
+        let mut free_top = [0u8; 16];
+        free_top[0..4].copy_from_slice(&cl.to_le_bytes());
+        free_top[4..8].copy_from_slice(&dev.to_le_bytes());
+        free_top[8..12].copy_from_slice(&0x9106u32.to_le_bytes());
+        assert_eq!(
+            run_escape(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who,
+                0x29,
+                &mut free_top,
+                &mut []
+            ),
+            0
+        );
+        // The export still owns the space, so its cached root must remain live.
+        assert!(eng.released_native_pdbs.is_empty());
+        assert_eq!(eng.native_space_pdb_cached(gpu_id, sid), Some(root_pdb));
+
+        // Closing the export releases the cached native root.
+        node.classes
+            .release_exported_space_with_engine(export_id, gpu_id, &mut eng);
+        assert_eq!(eng.released_native_pdbs, vec![(gpu_id, sid)]);
+        assert_eq!(eng.native_space_pdb_cached(gpu_id, sid), None);
+    }
+
+    #[test]
+    fn default_engine_refuses_explicit_native_space_without_private_root() {
+        let mut node = Box::new(Node::new());
+        let gpu_id = 0x1083u32;
+        let mut gpu = gsp_gpu(0, gpu_id, 0x1db5, 0x1400_00a1);
+        if let Some(ref mut facts) = gpu.facts {
+            facts.video = Some(VideoRegion {
+                base: 0x1000_0000,
+                last: 0x1_0fff_ffff,
+            });
+        }
+        node.gpus.add(gpu).unwrap();
+        node.gpu_open(0).unwrap();
+
+        let who = caller(17, false, 1);
+        let mut os = TestOs::default();
+        let mut eng = NoEngine;
+        let cl = root(&mut node, &who);
+        let (st, dev) = alloc(&mut node, &who, cl, CLASS_DEVICE, &device_block(cl));
+        assert_eq!(st, 0);
+
+        let mut vas_p = [0u8; 56];
+        vas_p[4..8].copy_from_slice(&0x2u32.to_le_bytes());
+        vas_p[8..16].copy_from_slice(&0x0000_00ff_fff0_0000u64.to_le_bytes());
+        vas_p[40..48].copy_from_slice(&0x0010_0000u64.to_le_bytes());
+        assert_eq!(
+            alloc_with(&mut node, &mut os, &mut eng, who, cl, dev, 0x9107, 0x90f1, &mut vas_p),
+            0
+        );
+        let mut dyn_p = [0u8; 24];
+        dyn_p[8..16].copy_from_slice(&0x1000_0000u64.to_le_bytes());
+        dyn_p[16..20].copy_from_slice(&0x9107u32.to_le_bytes());
+        assert_eq!(
+            alloc_with(&mut node, &mut os, &mut eng, who, cl, dev, 0x7107, 0x70, &mut dyn_p),
+            0
+        );
+        let mut vid_p = [0u8; memory::PARAMS];
+        vid_p[0..4].copy_from_slice(&1u32.to_le_bytes());
+        vid_p[24..28].copy_from_slice(&0x0002_0000u32.to_le_bytes());
+        vid_p[64..72].copy_from_slice(&0x1_0000u64.to_le_bytes());
+        assert_eq!(
+            alloc_with(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who,
+                cl,
+                dev,
+                0x4207,
+                memory::CLASS_VIDEO,
+                &mut vid_p
+            ),
+            0
+        );
+        let mut map_top = [0u8; 0x40];
+        map_top[0..4].copy_from_slice(&cl.to_le_bytes());
+        map_top[4..8].copy_from_slice(&dev.to_le_bytes());
+        map_top[8..12].copy_from_slice(&0x7107u32.to_le_bytes());
+        map_top[12..16].copy_from_slice(&0x4207u32.to_le_bytes());
+        map_top[0x18..0x20].copy_from_slice(&0x1_0000u64.to_le_bytes());
+        assert_eq!(
+            run_escape(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who,
+                0x57,
+                &mut map_top,
+                &mut []
+            ),
+            status::NOT_SUPPORTED.0
+        );
+    }
+
+    #[test]
     fn split_vas_pdb_dma_map_unmap_pending_cleanup_and_async_scrub() {
         let mut node = Box::new(Node::new());
         let gpu_id = 0x1061u32;

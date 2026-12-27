@@ -7582,6 +7582,7 @@ struct SpaceEntry {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct ExportedSpaceEntry {
     id: u64,
+    gpu_id: u32,
     space_id: u64,
     space: Constructed,
     directory: Option<PageDir>,
@@ -9370,8 +9371,14 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         if space_id == 0 {
             return;
         }
-        if self.space_handle_with(space_id, |_, _| true).is_some() {
-            // A live alias still (or again) names this space; its own removal retries.
+        if self.space_handle_with(space_id, |_, _| true).is_some()
+            || self
+                .exported_spaces
+                .iter()
+                .flatten()
+                .any(|exp| exp.space_id == space_id)
+        {
+            // A live alias or exported handle still (or again) names this space; its removal retries.
             self.clear_pending_native_root_release(gpu, space_id);
             return;
         }
@@ -10832,6 +10839,11 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         let Some(src) = self.find_space_entry(client, handle) else {
             return Err(status::OBJECT_NOT_FOUND);
         };
+        let gpu_id = self
+            .find(client, handle)
+            .map(|e| e.gpu_id)
+            .or_else(|| self.ancestor_device(client, handle).map(|d| d.gpu_id))
+            .unwrap_or(0);
         let Some(slot) = self.exported_spaces.alloc_slot() else {
             return Err(status::INSUFFICIENT_RESOURCES);
         };
@@ -10839,6 +10851,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         self.next_exported_space_id = self.next_exported_space_id.wrapping_add(1).max(1);
         self.exported_spaces[slot] = Some(ExportedSpaceEntry {
             id,
+            gpu_id,
             space_id: src.space_id,
             space: src.space,
             directory: src.directory,
@@ -10847,15 +10860,43 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
     }
     /// Releases a previously registered exported VA space record.
     pub fn release_exported_space(&mut self, export_id: u64) {
+        self.release_exported_space_inner(export_id, 0, None);
+    }
+    /// Releases a previously registered exported VA space record and retries native-root release
+    /// if no live handles, exports, channels, or DMA records still reference the space.
+    pub fn release_exported_space_with_engine(
+        &mut self,
+        export_id: u64,
+        gpu_fallback: u32,
+        engine: &mut dyn Engine,
+    ) {
+        self.release_exported_space_inner(export_id, gpu_fallback, Some(engine));
+    }
+    fn release_exported_space_inner(
+        &mut self,
+        export_id: u64,
+        gpu_fallback: u32,
+        engine: Option<&mut dyn Engine>,
+    ) {
         if export_id == 0 {
             return;
         }
-        if let Some(slot) = self
+        let Some(slot) = self
             .exported_spaces
             .iter()
             .position(|entry| entry.is_some_and(|e| e.id == export_id))
-        {
-            self.exported_spaces.clear_slot(slot);
+        else {
+            return;
+        };
+        if let Some(exp) = self.exported_spaces.clear_slot(slot) {
+            if let Some(engine) = engine {
+                let gpu = if exp.gpu_id != 0 {
+                    exp.gpu_id
+                } else {
+                    gpu_fallback
+                };
+                self.release_native_space_root(exp.space_id, exp.directory, gpu, engine);
+            }
         }
     }
     /// Installs the live-tracked exported VA space `export_id` under `(dst_client, dst_handle)`.
@@ -10962,6 +11003,9 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
                     if !space.native_default_root {
                         return Err(status::OBJECT_NOT_FOUND);
                     }
+                    // Never fall through to the device's `default_pdb`: `reserve_native_space_pdb`
+                    // must observe `space_pdb == 0` so it allocates the private per-space root.
+                    return Ok(None);
                 }
                 None => return Err(status::OBJECT_NOT_FOUND),
             }

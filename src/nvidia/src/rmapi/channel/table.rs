@@ -963,10 +963,10 @@ pub trait Engine {
     /// Root page directory for one explicitly owned native VA space on a pre-GSP GPU
     /// (`LiveEngine::ensure_native_space_pdb`): stock keeps one directory per space, so two
     /// clients of one process cannot collide at the same VA in the shared default root.
-    /// `Ok(None)` means the engine has no per-space native root (use the shared default root);
-    /// `Err` means private-root creation failed and must not fall back to the shared root.
+    /// Defaults to `Err(status::NOT_SUPPORTED)` so engines without per-space native roots fail
+    /// closed rather than sharing the default root across explicit spaces.
     fn native_space_pdb(&mut self, _gpu: u32, _space_id: u64) -> Result<Option<u64>, NvStatus> {
-        Ok(None)
+        Err(status::NOT_SUPPORTED)
     }
 
     /// Returns the cached native root page directory of `space_id` without allocating
@@ -3436,22 +3436,24 @@ impl<A: RmAlloc> Table<A> {
         let directory = if let Some(dir) = space.directory {
             dir
         } else if !space.space.externally_owned {
-            let native_pdb = if space.space.native_default_root {
+            let pdb = if space.space.native_default_root {
                 match engine.native_space_pdb(request.gpu, space.space_id) {
-                    Ok(pdb) => pdb,
+                    Ok(Some(pdb)) => pdb,
+                    Ok(None) => {
+                        cleanup_rm_group(self, engine);
+                        return status::NOT_SUPPORTED;
+                    }
                     Err(st) => {
                         cleanup_rm_group(self, engine);
                         return st;
                     }
                 }
             } else {
-                None
-            };
-            // Only an engine without per-space native roots may use the shared default
-            // root; a failed private-root creation was returned above, never substituted.
-            let Some(pdb) = native_pdb.or_else(|| engine.default_page_dir(request.gpu)) else {
-                cleanup_rm_group(self, engine);
-                return status::NOT_SUPPORTED;
+                let Some(pdb) = engine.default_page_dir(request.gpu) else {
+                    cleanup_rm_group(self, engine);
+                    return status::NOT_SUPPORTED;
+                };
+                pdb
             };
             PageDir {
                 address: pdb,
@@ -3863,7 +3865,10 @@ impl<A: RmAlloc> Table<A> {
                         entries: 0,
                         sysmem: false,
                     },
-                    Ok(None) => continue,
+                    Ok(None) => {
+                        engine.instance_end(gpu, instance, Phase::Directory);
+                        return Err(status::NOT_SUPPORTED);
+                    }
                     Err(st) => {
                         engine.instance_end(gpu, instance, Phase::Directory);
                         return Err(st);

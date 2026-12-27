@@ -2432,8 +2432,8 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 *space_pdb = pdb;
                 status::OK
             }
-            // `Ok(None)`: the engine has no per-space native root; keep the shared root.
-            Ok(None) => status::OK,
+            // Never fall back to the shared default root for an explicit native space.
+            Ok(None) => status::NOT_SUPPORTED,
             Err(st) => st,
         }
     }
@@ -6642,7 +6642,11 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         exp: &ExportedObject,
     ) {
         if exp.space_export_id != 0 {
-            classes.release_exported_space(exp.space_export_id);
+            classes.release_exported_space_with_engine(
+                exp.space_export_id,
+                exp.entry.gpu_id,
+                engine,
+            );
         }
         if let Some((c, h)) = exp.rusd_ref {
             classes.rusd.remove_object(c, h);
