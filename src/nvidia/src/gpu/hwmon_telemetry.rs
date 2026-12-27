@@ -422,8 +422,11 @@ fn power_cap_uw(mw: u32) -> Option<u64> {
         .then(|| u64::from(mw) * 1000)
 }
 
-/// A clock in kHz as MHz, when non-zero after the division.
+/// A clock in kHz as MHz, when available and non-zero after the division.
 fn clock_mhz(khz: u32) -> Option<u32> {
+    if khz == crate::rmapi::rusd::CLK_ACTUAL_UNAVAILABLE {
+        return None;
+    }
     let mhz = khz / 1000;
     (mhz > 0).then_some(mhz)
 }
@@ -1981,5 +1984,11 @@ mod tests {
         wr32(&mut volt, 0x24, 950_000);
         assert_eq!(decode_volt_rails_status_mv(&volt, Some(0)), None);
         assert_eq!(decode_volt_rails_status_mv(&volt, None), None);
+
+        // Unavailable RUSD clock sentinel (u32::MAX) must never decode as 4,294,967 MHz.
+        assert_eq!(clock_mhz(crate::rmapi::rusd::CLK_ACTUAL_UNAVAILABLE), None);
+        assert_eq!(clock_mhz(0), None);
+        assert_eq!(clock_mhz(999), None);
+        assert_eq!(clock_mhz(1_500_000), Some(1_500));
     }
 }
