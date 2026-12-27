@@ -5,7 +5,8 @@
 //! Caller security, privileged class checks and DMA ownership belong to the OS
 //! adapter/backend; a parent-list match is not a privilege grant.
 use crate::{
-    resources::{lookup, parameter_size, ResourceDescriptor},
+    resources::ResourceDescriptor,
+    rmapi::abi::{parameter_size, resource as lookup},
     transport::RmBackend,
 };
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -660,6 +661,7 @@ mod tests {
         a.close().unwrap();
         assert_eq!(a.live_count(), 0);
         assert_eq!(b.live_count(), 1);
+        b.close().unwrap();
     }
     #[test]
     fn failed_construct_and_capacity_do_not_publish() {
@@ -672,6 +674,7 @@ mod tests {
         assert_eq!(device(&mut m, r, 100), NvStatus::OK);
         assert_eq!(device(&mut m, r, 101), NvStatus::INSUFFICIENT_RESOURCES);
         assert_eq!(m.live_count(), 2);
+        m.close().unwrap();
     }
     #[test]
     fn child_before_parent_and_destroy_retry() {
@@ -703,6 +706,7 @@ mod tests {
             NvStatus::INSUFFICIENT_RESOURCES
         );
         assert_eq!(r2.h_new, 0);
+        m.close().unwrap();
     }
     #[test]
     fn parent_class_duplicates_and_missing_control() {
@@ -726,5 +730,53 @@ mod tests {
         c.params = 0x1000;
         c.params_size = 16;
         assert_eq!(m.control(&mut c, &mut [0; 16]), NvStatus(0x57));
+        m.close().unwrap();
+    }
+    #[test]
+    fn dispatch_and_per_file_rm_agree_on_profile_sized_allocations() {
+        use crate::rmapi::abi::{set_thread_override, Abi};
+        use crate::transport::{dispatch, TransportError};
+        use nv_win_abi::{Wire, RM_ALLOC_IOCTL};
+
+        struct AbiGuard;
+        impl Drop for AbiGuard {
+            fn drop(&mut self) {
+                set_thread_override(None);
+            }
+        }
+        set_thread_override(Some(Abi::Gmc));
+        let _guard = AbiGuard;
+
+        let mut m = PerFileRm::<8, _>::with_backend(TestBackend::new());
+        let r = root(&mut m);
+        assert_eq!(device(&mut m, r, 100), NvStatus::OK);
+
+        // Under the GMC profile 0xc36f (VOLTA_CHANNEL_GPFIFO_A) requires 376 bytes,
+        // whereas fixed R580 requires 368 bytes.
+        let mut req = request(r, 100, 101, 0xc36f);
+        req.params = 0x1000;
+        let mut top = [0u8; RmAlloc::SIZE];
+        req.encode(&mut top).unwrap();
+
+        let mut wrong_size = [0u8; 368];
+        assert_eq!(
+            dispatch(RM_ALLOC_IOCTL, &mut top, Some(&mut wrong_size), &mut m),
+            Err(TransportError::NestedLength {
+                expected: 376,
+                actual: 368,
+            })
+        );
+        assert_eq!(
+            m.allocate(&mut req, &mut wrong_size),
+            NvStatus::INVALID_ARGUMENT
+        );
+
+        let mut gmc_params = [0u8; 376];
+        assert_eq!(
+            dispatch(RM_ALLOC_IOCTL, &mut top, Some(&mut gmc_params), &mut m),
+            Ok(NvStatus::OK)
+        );
+        assert!(m.object(r, 101).is_some());
+        m.close().unwrap();
     }
 }
