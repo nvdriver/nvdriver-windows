@@ -921,8 +921,10 @@ pub fn read_discovery_token<R: RegisterIo, D: FnMut(u32)>(
     if !done {
         return None;
     }
-    let lo = try_rd(regs, base + DLPL_RX_AN0_RDATA0)?;
-    let hi = try_rd(regs, base + DLPL_RX_AN0_RDATA1)?;
+    // Payload words can legitimately match PRI fault bit patterns (e.g. `0xbadf1300`),
+    // so preserve transport errors without filtering payload values.
+    let lo = regs.read32(base + DLPL_RX_AN0_RDATA0).ok()?;
+    let hi = regs.read32(base + DLPL_RX_AN0_RDATA1).ok()?;
     let token = (u64::from(hi) << 32) | u64::from(lo);
     // Clear RX AN0 packet buffer (matching `_nv038383rm`).
     let ctrl2 = try_rd(regs, base + DLPL_RX_AN0_CTRL)?;
@@ -2217,5 +2219,48 @@ mod tests {
         assert!(!write_discovery_token(&mut wr_fail, 0, 0x1234, |_| {}));
         assert_eq!(read_discovery_token(&mut wr_fail, 0, |_| {}), None);
         assert!(!send_dlcmd(&mut wr_fail, 0, DLCMD_INITPLL, |_| {}));
+    }
+
+    #[test]
+    fn read_discovery_token_preserves_pri_shaped_payload_words() {
+        struct TokenRegs {
+            lo: u32,
+            hi: u32,
+            cleared_lo: bool,
+            cleared_hi: bool,
+        }
+        impl RegisterIo for TokenRegs {
+            fn read32(&mut self, offset: u32) -> Result<u32, nv_win_abi::NvStatus> {
+                let base = dlpl_base(0);
+                if offset == base + DLPL_RX_AN0_CTRL {
+                    Ok(0x0100_0008)
+                } else if offset == base + DLPL_RX_AN0_RDATA0 {
+                    Ok(self.lo)
+                } else if offset == base + DLPL_RX_AN0_RDATA1 {
+                    Ok(self.hi)
+                } else {
+                    Ok(0)
+                }
+            }
+            fn write32(&mut self, offset: u32, value: u32) -> Result<(), nv_win_abi::NvStatus> {
+                let base = dlpl_base(0);
+                if offset == base + DLPL_RX_AN0_DATA0 && value == 0 {
+                    self.cleared_lo = true;
+                } else if offset == base + DLPL_RX_AN0_DATA1 && value == 0 {
+                    self.cleared_hi = true;
+                }
+                Ok(())
+            }
+        }
+        let tok = make_discovery_token(0x00ba_df13, 0);
+        assert_eq!(tok as u32, 0xbadf_1300);
+        let mut regs = TokenRegs {
+            lo: tok as u32,
+            hi: (tok >> 32) as u32,
+            cleared_lo: false,
+            cleared_hi: false,
+        };
+        assert_eq!(read_discovery_token(&mut regs, 0, |_| {}), Some(tok));
+        assert!(regs.cleared_lo && regs.cleared_hi);
     }
 }

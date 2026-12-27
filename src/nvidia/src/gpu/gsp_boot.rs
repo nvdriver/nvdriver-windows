@@ -96,9 +96,11 @@ pub fn poll_gh100_bcr_boot_done(
 /// `family`, or `None` for pre-GSP architectures (Maxwell, Pascal, Volta).
 pub const fn driver_store_gsp_filename(family: ArchFamily) -> Option<&'static str> {
     match family {
-        ArchFamily::Maxwell1 | ArchFamily::Maxwell2 | ArchFamily::Pascal | ArchFamily::Volta => {
-            None
-        }
+        ArchFamily::Kepler
+        | ArchFamily::Maxwell1
+        | ArchFamily::Maxwell2
+        | ArchFamily::Pascal
+        | ArchFamily::Volta => None,
         ArchFamily::Turing => Some("gsp_tu10x.bin"),
         ArchFamily::Ampere
         | ArchFamily::Ada

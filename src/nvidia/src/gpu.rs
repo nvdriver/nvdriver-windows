@@ -52,6 +52,7 @@ pub mod dcb_gpio;
 pub mod display;
 pub mod dp_aux;
 pub mod dp_dsc;
+pub mod drm_peermem;
 pub mod ecc_poison;
 pub mod edp_power;
 pub mod engine_bodies;
@@ -206,6 +207,7 @@ pub mod mig_fabric;
 pub mod mig_partitions;
 pub mod msgq_gmc;
 pub mod msix;
+pub mod multi_gpu;
 pub mod nafll_clock;
 pub mod nvdec_hs_inputs;
 pub mod nvdec_hs_run;
@@ -215,6 +217,7 @@ pub mod nvlink_c2c;
 pub mod nvlink_gv100;
 pub mod nvlink_telemetry;
 pub mod nvls_multicast;
+pub mod nvpcf;
 pub mod oc_watchdog;
 pub mod ofa_nvjpg;
 pub mod pascal_mmu_fault;
@@ -222,6 +225,8 @@ pub mod pascal_sm_order;
 pub mod pci_cfg;
 pub mod pci_inventory;
 pub mod pcie_bif;
+pub mod pf;
+pub mod pf_construct;
 pub mod pmgr_i2c;
 pub mod pmu_bar2;
 pub mod pmu_clk_groups;
@@ -403,6 +408,7 @@ impl ProbedIdentity {
             ArchFamily::Pascal if self.boot_id.implementation == 4 => "NVIDIA Tesla P4",
             ArchFamily::Pascal => "NVIDIA GeForce GTX 1080 Ti",
             ArchFamily::Maxwell1 | ArchFamily::Maxwell2 => "NVIDIA GeForce GTX 980 Ti",
+            ArchFamily::Kepler => "NVIDIA GeForce GTX 770",
             ArchFamily::Rubin => "NVIDIA Rubin GR100",
         }
     }

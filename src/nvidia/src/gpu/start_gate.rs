@@ -132,6 +132,7 @@ pub fn log_pre_gsp_state(ops: &mut impl StartRefusalOps) {
 /// Human-readable family name for diagnostics.
 pub const fn family_name(family: ArchFamily) -> &'static str {
     match family {
+        ArchFamily::Kepler => "Kepler",
         ArchFamily::Maxwell1 | ArchFamily::Maxwell2 => "Maxwell",
         ArchFamily::Pascal => "Pascal",
         ArchFamily::Volta => "Volta",

@@ -137,7 +137,7 @@ pub enum Architecture {
 impl Architecture {
     pub const fn from_arch_family(family: ArchFamily) -> Self {
         match family {
-            ArchFamily::Maxwell1 | ArchFamily::Maxwell2 => Self::Maxwell,
+            ArchFamily::Kepler | ArchFamily::Maxwell1 | ArchFamily::Maxwell2 => Self::Maxwell,
             ArchFamily::Pascal => Self::Pascal,
             ArchFamily::Volta => Self::Volta,
             ArchFamily::Turing => Self::Turing,

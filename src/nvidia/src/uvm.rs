@@ -16,6 +16,7 @@ pub mod gpu_ops;
 pub mod gpu_slots;
 pub mod hmm;
 pub mod hmm_faults;
+pub mod interface_abi;
 pub mod ioctl;
 pub mod kepler_ce;
 pub mod kepler_host;

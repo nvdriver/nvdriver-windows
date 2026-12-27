@@ -487,6 +487,23 @@ pub(super) fn chip_specs(identity: Option<ProbedIdentity>) -> ChipSpecs {
             power_mw: (38_000, 300_000),
             bar0_mb: 16,
         },
+        ArchFamily::Kepler => ChipSpecs {
+            name: b"NVIDIA GeForce GTX 770\0",
+            short_name: b"GK104\0",
+            pci_device_id: 0x1184,
+            vram_mb: 2 * 1024,
+            bus_width_bits: 256,
+            sm_count: 8,
+            max_threads_per_sm: 2048,
+            cc_major: 3,
+            pcie_gen: 3,
+            pcie_lanes: 16,
+            uses_gsp: false,
+            gb202_row: false,
+            clocks_khz: (1_046_000, 1_752_000),
+            power_mw: (38_000, 230_000),
+            bar0_mb: 16,
+        },
         ArchFamily::Maxwell1 | ArchFamily::Maxwell2 => ChipSpecs {
             name: b"NVIDIA GeForce GTX 980 Ti\0",
             short_name: b"GM200\0",
@@ -608,24 +625,23 @@ fn handle_sys_features(params: &mut [u8]) -> NvStatus {
 /// on non-GB202 chips (GB202 keeps `classes::GB202`). Mirrors `nvdriver/nvdriver`
 /// `primary_classes`, `ChipProfile::usermode_class`, and `MediaEngineProfile::for_chip`
 /// (Linux commit `238454ee`, issues `#274`, `#256`).
-fn fill_chip_classlist(family: ArchFamily, boot42_impl: u32, out: &mut [u32; 16]) -> usize {
-    let (compute, graphics, channel, copy) = match (family, boot42_impl) {
-        (ArchFamily::Maxwell1, _) => (0xb0c0, 0xb097, 0xb06f, 0xb0b5),
-        (ArchFamily::Maxwell2, _) => (0xb1c0, 0xb197, 0xb06f, 0xb0b5),
-        (ArchFamily::Pascal, 0) => (0xc0c0, 0xc097, 0xc06f, 0xc0b5),
-        (ArchFamily::Pascal, _) => (0xc1c0, 0xc197, 0xc06f, 0xc1b5),
-        (ArchFamily::Volta, _) => (0xc3c0, 0xc397, 0xc36f, 0xc3b5),
-        (ArchFamily::Turing, _) => (0xc5c0, 0xc597, 0xc46f, 0xc5b5),
-        (ArchFamily::Ampere, 0) => (0xc6c0, 0xc697, 0xc56f, 0xc6b5),
-        (ArchFamily::Ampere, _) => (0xc7c0, 0xc797, 0xc56f, 0xc7b5),
-        (ArchFamily::Ada, _) => (0xc9c0, 0xc997, 0xc56f, 0xc7b5),
-        (ArchFamily::Hopper, _) => (0xcbc0, 0xcb97, 0xc86f, 0xc8b5),
-        (ArchFamily::Blackwell1, _) => (0xcdc0, 0xcd97, 0xc96f, 0xc9b5),
-        (ArchFamily::Blackwell2, _) => (0xcec0, 0xce97, 0xca6f, 0xcab5),
-        (ArchFamily::Rubin, _) => (0xcfc0, 0xcf97, 0xcb6f, 0xcbb5),
-    };
+fn fill_chip_classlist(
+    family: ArchFamily,
+    boot42_arch: u32,
+    boot42_impl: u32,
+    out: &mut [u32; 16],
+) -> usize {
+    let primary = crate::gpu::chip_arch::primary_classes_for_chip(family, boot42_arch, boot42_impl);
+    let (compute, graphics, channel, copy) = (
+        u32::from(primary.compute),
+        u32::from(primary.graphics),
+        u32::from(primary.channel),
+        u32::from(primary.copy),
+    );
     let usermode = match family {
-        ArchFamily::Maxwell1 | ArchFamily::Maxwell2 | ArchFamily::Pascal => None,
+        ArchFamily::Kepler | ArchFamily::Maxwell1 | ArchFamily::Maxwell2 | ArchFamily::Pascal => {
+            None
+        }
         ArchFamily::Volta => Some(0xc361),
         ArchFamily::Turing | ArchFamily::Ampere | ArchFamily::Ada => Some(0xc461),
         ArchFamily::Hopper | ArchFamily::Blackwell1 => Some(0xc661),
@@ -633,6 +649,7 @@ fn fill_chip_classlist(family: ArchFamily, boot42_impl: u32, out: &mut [u32; 16]
     };
     let (nvdec, nvenc, nvjpg, ofa): (u32, Option<u32>, Option<u32>, Option<u32>) =
         match (family, boot42_impl) {
+            (ArchFamily::Kepler, _) => (0xa0b0, Some(0xa0b7), None, None),
             (ArchFamily::Maxwell1, 7) => (0xa0b0, Some(0xc0b7), None, None),
             (ArchFamily::Maxwell1, _) => (0xb0b0, Some(0xc0b7), None, None),
             (ArchFamily::Maxwell2, _) => (0xb6b0, Some(0xd0b7), None, None),
@@ -697,7 +714,12 @@ fn handle_dev_classlist(identity: Option<ProbedIdentity>, params: &mut [u8]) -> 
     }
     let id = identity.expect("gb202(None) handled above");
     let mut classes = [0u32; 16];
-    let total = fill_chip_classlist(id.arch_family, id.boot_id.implementation, &mut classes);
+    let total = fill_chip_classlist(
+        id.arch_family,
+        id.boot_id.boot42_arch(),
+        id.boot_id.implementation,
+        &mut classes,
+    );
     let cap = ((params.len() - 4) / 4).min(total);
     wr32(params, 0, cap as u32);
     for (i, &cls) in classes[..cap].iter().enumerate() {
@@ -2437,6 +2459,29 @@ mod tests {
                 );
                 assert_eq!(rd32(&bad, 8), 0xa5a5_a5a5);
             }
+        }
+    }
+
+    #[test]
+    fn kepler_classlist_uses_per_chip_primary_classes() {
+        for (arch, imp, expected_channel, expected_gfx, expected_compute) in [
+            (0x0e, 7, 0xa06f, 0xa097, 0xa0c0), // GK107 (Gen A)
+            (0x0f, 0, 0xa16f, 0xa197, 0xa1c0), // GK110 (Gen B)
+            (0x10, 8, 0xa06f, 0xa197, 0xa1c0), // GK208 (Gen B gfx/compute + Gen A channel)
+        ] {
+            let mut classes = [0u32; 16];
+            let n = fill_chip_classlist(ArchFamily::Kepler, arch, imp, &mut classes);
+            let slice = &classes[..n];
+            assert!(
+                slice.contains(&expected_channel),
+                "arch={arch:#x} imp={imp}"
+            );
+            assert!(slice.contains(&expected_gfx), "arch={arch:#x} imp={imp}");
+            assert!(
+                slice.contains(&expected_compute),
+                "arch={arch:#x} imp={imp}"
+            );
+            assert!(slice.contains(&0xa0b5), "arch={arch:#x} imp={imp}");
         }
     }
 }
