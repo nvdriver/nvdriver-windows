@@ -837,18 +837,20 @@ impl LaptopTgpGuard {
         ext_requested_mw: u32,
         rated_mw: u32,
     ) -> bool {
-        let matches_ext = cur_mw == ext_requested_mw
-            || (ext_requested_mw == PMGR_LIMIT_RESET_MW && rated_mw != 0 && cur_mw == rated_mw);
-        if cur_mw == 0 || !matches_ext || self.driver_candidates_overflowed {
+        let matches_limit = |target: u32| {
+            cur_mw == target
+                || (target == PMGR_LIMIT_RESET_MW && rated_mw != 0 && cur_mw == rated_mw)
+        };
+        if cur_mw == 0 || !matches_limit(ext_requested_mw) || self.driver_candidates_overflowed {
             return false;
         }
-        if cur_mw == self.applied_mw || cur_mw == self.restore_target_mw() {
+        if matches_limit(self.applied_mw) || matches_limit(self.restore_target_mw()) {
             return false;
         }
         let n = usize::from(self.driver_candidate_count).min(self.driver_candidates.len());
         let mut i = 0;
         while i < n {
-            if self.driver_candidates[i] == cur_mw {
+            if matches_limit(self.driver_candidates[i]) {
                 return false;
             }
             i += 1;
@@ -1552,5 +1554,19 @@ mod tests {
             }),
             (LAPTOP_TGP_STATUS_DEFAULT, 0, 0)
         );
+    }
+
+    #[test]
+    fn reset_baseline_normalized_to_rated_mw_is_not_external_takeover() {
+        let mut guard = LaptopTgpGuard::default();
+        guard.record_orig_limit(PMGR_LIMIT_RESET_MW);
+        guard.on_apply_ok(140_000);
+        guard.on_ambiguous_write();
+        // Firmware normalizes PMGR_LIMIT_RESET_MW to rated_mw (115_000): an external reset
+        // request reading back 115_000 is also explained by the driver's own reset baseline.
+        assert!(!guard.readback_proves_external_takeover(115_000, PMGR_LIMIT_RESET_MW, 115_000));
+        assert!(!guard.readback_proves_external_takeover(115_000, 115_000, 115_000));
+        // A distinct external target (100_000) still proves takeover.
+        assert!(guard.readback_proves_external_takeover(100_000, 100_000, 115_000));
     }
 }

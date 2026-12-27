@@ -59,20 +59,24 @@ pub enum MmuFormat {
 }
 
 /// GPU architecture families supported across `nvdriver` and `nvdriver-windows`.
+///
+/// Discriminants are serialized directly in `QueryChipIdentity` native escape replies,
+/// so existing family numbers must remain stable across releases.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
 pub enum ArchFamily {
-    Kepler,
-    Maxwell1,
-    Maxwell2,
-    Pascal,
-    Volta,
-    Turing,
-    Ampere,
-    Hopper,
-    Ada,
-    Blackwell1,
-    Blackwell2,
-    Rubin,
+    Maxwell1 = 0,
+    Maxwell2 = 1,
+    Pascal = 2,
+    Volta = 3,
+    Turing = 4,
+    Ampere = 5,
+    Hopper = 6,
+    Ada = 7,
+    Blackwell1 = 8,
+    Blackwell2 = 9,
+    Rubin = 10,
+    Kepler = 11,
 }
 
 /// Kepler primary class generations across GK10x (A), GK11x (B), and GK20x (B with A channel).
@@ -292,5 +296,21 @@ mod tests {
         let gr = BootId::decode(0, gr100_boot42);
         assert_eq!(gr.arch_family(), Some(ArchFamily::Rubin));
         assert_eq!(gr.arch_family().unwrap().mmu_format(), MmuFormat::Ver3);
+    }
+
+    #[test]
+    fn arch_family_wire_discriminants_are_stable() {
+        assert_eq!(ArchFamily::Maxwell1 as u32, 0);
+        assert_eq!(ArchFamily::Maxwell2 as u32, 1);
+        assert_eq!(ArchFamily::Pascal as u32, 2);
+        assert_eq!(ArchFamily::Volta as u32, 3);
+        assert_eq!(ArchFamily::Turing as u32, 4);
+        assert_eq!(ArchFamily::Ampere as u32, 5);
+        assert_eq!(ArchFamily::Hopper as u32, 6);
+        assert_eq!(ArchFamily::Ada as u32, 7);
+        assert_eq!(ArchFamily::Blackwell1 as u32, 8);
+        assert_eq!(ArchFamily::Blackwell2 as u32, 9);
+        assert_eq!(ArchFamily::Rubin as u32, 10);
+        assert_eq!(ArchFamily::Kepler as u32, 11);
     }
 }
