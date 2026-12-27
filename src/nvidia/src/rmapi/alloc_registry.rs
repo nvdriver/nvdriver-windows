@@ -286,17 +286,20 @@ impl AllocLedger {
             .user_pinned_pages
             .saturating_add(self.reserved_user_pinned_pages);
         // The driver side that is not pool: every charged or reserved page that is not a pinned user page, minus the
-        // pool pages in-flight reservations will still take. This is what an empty pool leaves, and what the count's
-        // `mem_max` check reduces to once the pool pages cancel.
-        let non_pool_driver = self
-            .footprint()
-            .saturating_sub(user)
-            .saturating_sub(self.pool_claim);
-        // Quick win: even an empty pool cannot admit the request - trimming would not help, only lose reuse.
-        if non_pool_driver.saturating_add(count) > mem_max
-            || non_pool_driver.saturating_add(map_pages) > mem_max
-            || self.footprint().saturating_add(count) > total_max
-        {
+        // pool pages in-flight reservations will still take.
+        let driver_base = self.footprint().saturating_sub(user);
+        let non_pool_driver = driver_base.saturating_sub(self.pool_claim);
+        // Quick win: even an empty pool cannot admit `count` + `map_pages` together - trimming would only lose reuse.
+        let Some(combined) = count.checked_add(map_pages) else {
+            return None;
+        };
+        let Some(min_driver) = driver_base.checked_add(combined) else {
+            return None;
+        };
+        let Some(min_total) = self.footprint().checked_add(combined) else {
+            return None;
+        };
+        if min_driver > mem_max || min_total > total_max {
             return None;
         }
         // The largest pool at which the map's fresh pages still fit `mem_max`: after the trim the driver side is
@@ -1679,8 +1682,14 @@ mod tests {
         // 62 charged driver pages against mem_max 64: a 3-page request cannot fit even with the pool gone
         ledger.insert(&mut slots, 0x1000, 62, 62, 0, false).unwrap();
         assert_eq!(ledger.pool_trim_target(3, 1, 40, 1000, 64), None);
-        // the same request with headroom trims instead
+        // count=2 and map_pages=1 each fit alone (62+2<=64, 62+1<=64), but combined 62+2+1=65>64
+        // cannot fit even with an empty pool, so no trim may be recommended
+        assert_eq!(ledger.pool_trim_target(2, 1, 40, 1000, 64), None);
+        assert_eq!(ledger.pool_trim_target(u64::MAX, 1, 40, 1000, 64), None);
+        // the same request with headroom trims instead, and after trimming both reserve and reserve_map fit
         assert_eq!(ledger.pool_trim_target(1, 1, 40, 1000, 64), Some(1));
+        assert!(ledger.reserve(1, false, true, 1, 1000, 64));
+        assert!(ledger.reserve_map(1, false, 1, 1000, 64));
     }
 
     /// CodeRabbit on #566: the total ceiling also bounds the trim. Even when `mem_max` has room, the pool must come
@@ -1692,6 +1701,8 @@ mod tests {
         // 90 charged, 10 pooled, total_max 100: a 5-page map needs the pool below total - footprint - map = 5
         ledger.insert(&mut slots, 0x1000, 90, 90, 0, false).unwrap();
         assert_eq!(ledger.pool_trim_target(5, 5, 10, 100, 1000), Some(5));
+        // combined 90 + 6 + 5 = 101 > 100 cannot fit even with an empty pool
+        assert_eq!(ledger.pool_trim_target(6, 5, 10, 100, 1000), None);
         // a request that overruns total_max even with the pool empty is refused
         assert_eq!(ledger.pool_trim_target(11, 5, 10, 100, 1000), None);
     }
