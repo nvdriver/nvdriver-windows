@@ -2154,7 +2154,7 @@ fn a_channel_refused_after_the_legacy_transition_leaves_the_shares_recorded() {
         .group(world.client, COPY_TSG)
         .unwrap();
     assert!(group.legacy && group.subcontexts == 3);
-    for share in group.legacy_shares {
+    for share in group.legacy_shares.unwrap() {
         assert!(world
             .node
             .classes
@@ -2184,10 +2184,13 @@ fn a_channel_refused_after_the_legacy_transition_leaves_the_shares_recorded() {
         .channels
         .channel(world.client, CH0)
         .unwrap();
-    assert_eq!((retried.veid, retried.share), (0, group.legacy_shares[0]));
+    assert_eq!(
+        (retried.veid, retried.share),
+        (0, group.legacy_shares.unwrap()[0])
+    );
 
     assert_eq!(world.free(COPY_TSG), 0);
-    for share in group.legacy_shares {
+    for share in group.legacy_shares.unwrap() {
         assert!(world
             .node
             .classes
@@ -2228,7 +2231,8 @@ fn a_channel_on_a_freed_legacy_share_is_refused() {
         .channels
         .group(world.client, COPY_TSG)
         .unwrap()
-        .legacy_shares;
+        .legacy_shares
+        .unwrap();
     assert_eq!(world.free(CH0), 0);
     assert_eq!(world.free(shares[0]), 0);
     assert!(world.node.server.object(world.client, shares[0]).is_none());
@@ -2311,7 +2315,10 @@ fn legacy_and_subcontext_modes_do_not_mix() {
         .channels
         .channel(world.client, CH0)
         .unwrap();
-    assert_eq!((first.veid, first.share), (0, group.legacy_shares[0]));
+    assert_eq!(
+        (first.veid, first.share),
+        (0, group.legacy_shares.unwrap()[0])
+    );
     // Both legacy subcontexts are valid in the instance block.
     assert_eq!(world.engine.word(first.instance.address, 0x298), Some(3));
     // Thread 1 (compute) with runqueue 1 selects the ASYNC share.
@@ -2734,7 +2741,7 @@ fn schedule_needs_bound_graphics_channels() {
     let copy_group = world.node.classes.channels.group(client, COPY_TSG).unwrap();
     assert_eq!(
         (info.share, info.space, info.context_bound),
-        (copy_group.legacy_shares[0], SPACE, false)
+        (copy_group.legacy_shares.unwrap()[0], SPACE, false)
     );
 }
 

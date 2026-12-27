@@ -8,7 +8,8 @@ use nv_win_core::gpu::chip_arch::{ArchFamily, BootId};
 use nv_win_core::gpu::gsp_rpc::GspAbiVersion;
 use nv_win_core::gpu::ProbedIdentity;
 use nv_win_core::rmapi::controls::dispatch_rm_control;
-use nv_win_core::rmapi::fill_umdriver_private;
+use nv_win_core::rmapi::{fill_umdriver_private, native_preemption};
+use nv_win_core::settings::PreemptionSettings;
 
 const GB202: u32 = 0x1b2;
 const GB203: u32 = 0x1b3;
@@ -142,4 +143,27 @@ fn gsp_compat_profile_is_not_applied_to_blackwell2() {
         );
     }
     assert_eq!(rd32(&rtx5090d, 0x128), 0x2006_1081);
+}
+
+/// The paging and semaphore callbacks refuse a chip without these two bits, and
+/// a refused FlushTlb is bugcheck 0x10E. Stock compares the architecture there,
+/// so a chip without a capture gets them too. The preemption bits stay with the
+/// captured GB202.
+#[test]
+fn architecture_bits_reach_every_chip_and_preemption_stays_on_gb202() {
+    let settings = PreemptionSettings::from_bytes(10, 26300, [1, 1, 0, 1, 0, 0]);
+    let gb202 = native_preemption(blackwell2(GB202, 0x2b85), settings);
+    assert!(gb202.architecture_1b0 && gb202.wide_signal);
+    assert_ne!(gb202.bits, 0);
+    for (chip_id, device) in [
+        (GB203, 0x2c05),
+        (0x1b5, 0x2f04),
+        (0x1b6, 0x2d04),
+        (0x1b7, 0x2d83),
+    ] {
+        let caps = native_preemption(blackwell2(chip_id, device), settings);
+        assert!(caps.architecture_1b0, "{chip_id:#x}");
+        assert!(caps.wide_signal, "{chip_id:#x}");
+        assert_eq!(caps.bits, 0, "{chip_id:#x}");
+    }
 }

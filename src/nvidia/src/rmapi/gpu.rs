@@ -12620,6 +12620,8 @@ impl<A: RmAlloc> Resolver for View<'_, A> {
 pub struct Bound<'a, const N: usize, A: RmAlloc = DefaultAlloc> {
     pub classes: &'a mut GpuClasses<N, A>,
     pub gpus: &'a mut GpuTable,
+    /// The scheduling records of groups and channels. They end in [`Objects::destruct`], like the objects.
+    pub nice: &'a mut crate::gpu_nice::GpuNiceTable,
     /// The operating-system side of memory objects.
     pub os: &'a mut dyn OsMemory,
     /// The hardware side of the channel classes.
@@ -12737,6 +12739,18 @@ pub fn grant_client_video<A: RmAlloc>(
 }
 
 impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
+    /// The end of one handle of a channel group. The scheduling records go on under the handle that has the state of
+    /// the group now, or end with the group.
+    #[inline(never)]
+    fn end_group(&mut self, object: &ObjectRef) {
+        let (client, handle) = (object.client, object.handle);
+        let channels = &mut self.classes.channels;
+        match channels.group_free(&mut *self.engine, client, handle) {
+            Some(left) => self.nice.rename_tsg(client, handle, left),
+            None => self.nice.remove_tsg(client, handle),
+        }
+    }
+
     /// Whether the GPU of the group (client, handle) has the SM number `sm`. A debugger may name a channel
     /// on another GPU than that of its session: `_nv056696rm` and `_nv056661rm` check the SM table of the
     /// target too, after the check against the session's GPU.
@@ -15828,6 +15842,7 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 // space root.
                 self.classes
                     .retry_pending_native_root_releases(&mut *self.engine);
+                self.nice.remove_channel(object.client, object.handle);
                 // The channel held a reference on the descriptor of its USERD memory: an
                 // object that was freed meanwhile gives its frames back with the last
                 // such channel.
@@ -15849,11 +15864,8 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 .classes
                 .channels
                 .share_free(object.client, object.handle),
-            Some(Kind::ChannelGroup) => {
-                self.classes
-                    .channels
-                    .group_free(&mut *self.engine, object.client, object.handle)
-            }
+            Some(Kind::ChannelGroup) => self.end_group(object),
+            Some(Kind::Subdevice) => self.nice.clear_subdevice(object.client, object.handle),
             Some(Kind::SmcSession) => {
                 if let Some(token) = self
                     .classes
@@ -15878,15 +15890,17 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                     }
                 }
             }
-            // An internal child of a channel-class constructor (no entry of its own).
+            // An internal child of a channel-class constructor (no entry of its own), or a client.
             None => {
                 if object.class == channel::CLASS_GROUP {
-                    self.classes.channels.group_free(
-                        &mut *self.engine,
-                        object.client,
-                        object.handle,
-                    );
+                    self.end_group(object);
                 } else {
+                    // The client itself, after all its objects.
+                    if object.internal_class == super::server::CLIENT_CLASS_ID {
+                        self.nice.remove_client(object.client);
+                        // `_nv054153rm`
+                        self.classes.events.purge_client(object.client);
+                    }
                     self.classes.channels.internal_free_with_memory(
                         &mut *self.engine,
                         &mut self.classes.memory,
@@ -16302,8 +16316,13 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 return true;
             }
             if let Some(ch) = channels.channel(client, candidate.handle) {
+                // The handle it was made under, which can be a copy of the group.
+                let parent = match ch.rm_group {
+                    0 => candidate.parent,
+                    rm_group => rm_group,
+                };
                 if channels
-                    .group(client, ch.group)
+                    .group(client, parent)
                     .is_some_and(|group| group.context == object.handle)
                 {
                     return true;

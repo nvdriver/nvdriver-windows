@@ -7051,6 +7051,60 @@ fn calibration_uses_the_inclusive_bound_and_preserves_flags() {
     });
 }
 
+/// A failed FlushTlb is bugcheck 0x10E (0xB) in dxgmms2. The callback must pass
+/// with the capability bits StartDevice derives from the probed card, on every
+/// Blackwell2 chip with a product row. The first row is the RTX 5070 Ti that stopped.
+#[test]
+fn flush_tlb_accepts_the_probed_caps_of_every_blackwell2_chip() {
+    for (boot0, boot42, device) in [
+        (0x1b30_00a1u32, 0x1b3a_1000u32, 0x2c05u32), // GB203
+        (0x1b20_00a1, 0x1b2a_1000, 0x2b85),          // GB202
+        (0x1b50_00a1, 0x1b5a_1000, 0x2f04),          // GB205
+        (0x1b60_00a1, 0x1b6a_1000, 0x2d04),          // GB206
+    ] {
+        with_adapter(move |ctx| {
+            let mut owner = 0usize;
+            let token = from_mut(&mut owner) as usize;
+            let (mut c, _) = paging_owners(ctx, token);
+            let bar = nv_win_abi::wddm::PciResourceBar {
+                physical_address: 0x10000,
+                size: 0x10000,
+                ..Default::default()
+            };
+            let mut mmio = unsafe { MappedBar0::map(bar) }.unwrap();
+            mmio.write32(0, boot0);
+            mmio.write32(0xa00, boot42);
+            let mut pci = [0; 256];
+            pci[..4].copy_from_slice(&(device << 16 | 0x10de).to_le_bytes());
+            let identity = ctx
+                .adapter
+                .start_with_pci(
+                    bar,
+                    Default::default(),
+                    Default::default(),
+                    &mmio,
+                    Some(&pci),
+                )
+                .unwrap();
+            unsafe { mmio.unmap() };
+            assert_eq!(identity.boot_id.chip_id, boot42 >> 20);
+            ctx.preemption_caps = nv_win_core::rmapi::native_preemption_for_model(
+                identity,
+                ctx.preemption_settings,
+                ctx.model.adapter(),
+            );
+            let mut page = PagingBytes([0xcccccccc; 1024]);
+            let mut private = [0xa5; paging::PRIVATE_SIZE];
+            let mut q = build_args(&mut page, &mut private, &mut c, 12);
+            q.payload[2] = token as u64;
+            q.dma_size = 164;
+            assert_eq!(build_paging_callback(ctx, &mut q), 0, "{device:#x}");
+            // The target process PDB, invalidated on the paging channel.
+            assert_eq!(page.0[13..17], [0, 0, 0x34567aa0, 0x48000012]);
+        });
+    }
+}
+
 #[test]
 fn flush_tlb_falls_back_to_global_invalidate_and_handles_unbound_system_root() {
     with_adapter(|ctx| {

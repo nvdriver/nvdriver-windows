@@ -471,6 +471,49 @@ mod tests {
     use super::*;
 
     #[test]
+    fn video_memory_windows_follow_the_board() {
+        use super::super::{
+            own_window, KMD_BAR1_FB_BASE, KMD_BAR1_FB_END, KMD_GFXP_FB_BASE, KMD_GFXP_FB_END,
+            KMD_GR_FB_BASE, KMD_GR_FB_END, KMD_MAIN_FB_BASE, KMD_MAIN_FB_END, KMD_ZCULL_FB_BASE,
+            KMD_ZCULL_FB_END,
+        };
+        use nv_win_core::segments::division;
+        const MIB: u64 = 1 << 20;
+        let windows = [
+            (KMD_GR_FB_BASE, KMD_GR_FB_END),
+            (KMD_ZCULL_FB_BASE, KMD_ZCULL_FB_END),
+            (KMD_MAIN_FB_BASE, KMD_MAIN_FB_END),
+            (KMD_BAR1_FB_BASE, KMD_BAR1_FB_END),
+        ];
+        // GB202, 32 GiB: every address stays.
+        for (base, end) in windows
+            .into_iter()
+            .chain([(KMD_GFXP_FB_BASE, KMD_GFXP_FB_END)])
+        {
+            assert_eq!(own_window(base, end, 0x7_f5f0_0000), (base, end));
+        }
+        // 16 GiB and 24 GiB: whole windows, side by side, inside the part.
+        for fb in [16303 * MIB, 24467 * MIB] {
+            let part = division(fb);
+            let mut next = part.own;
+            for (base, end) in windows {
+                let window = own_window(base, end, fb);
+                assert_eq!(window, (next, next + (end - base)));
+                assert_eq!(window.0 & 0x3f_ffff, 0);
+                next = window.1;
+            }
+            assert_eq!(next, part.end);
+            // No room behind them: the preemption buffers must not reach
+            // into the memory of the firmware.
+            let (base, end) = own_window(KMD_GFXP_FB_BASE, KMD_GFXP_FB_END, fb);
+            assert!(base >= end);
+        }
+        // Nothing reported: no window at all.
+        let (base, end) = own_window(KMD_MAIN_FB_BASE, KMD_MAIN_FB_END, 0);
+        assert!(base >= end);
+    }
+
+    #[test]
     fn private_spans_validate_both_endpoints_and_protection() {
         let last_pa = (1u64 << 52) - K4;
         for (start, phys, size) in [

@@ -1533,6 +1533,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         let mut bound = Bound {
             classes: &mut self.classes,
             gpus: &mut self.gpus,
+            nice: &mut self.gpu_nice,
             os,
             engine: &mut engine,
             nested: &mut [],
@@ -1557,6 +1558,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         let mut bound = Bound {
             classes: &mut self.classes,
             gpus: &mut self.gpus,
+            nice: &mut self.gpu_nice,
             os: &mut os,
             engine: &mut engine,
             nested: &mut [],
@@ -1652,6 +1654,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             let mut bound = Bound {
                 classes: &mut self.classes,
                 gpus: &mut self.gpus,
+                nice: &mut self.gpu_nice,
                 os: &mut os,
                 engine: &mut engine,
                 nested: &mut [],
@@ -1733,6 +1736,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             let mut bound = Bound {
                 classes: &mut node.classes,
                 gpus: &mut node.gpus,
+                nice: &mut node.gpu_nice,
                 os,
                 engine,
                 nested: &mut [],
@@ -1821,6 +1825,11 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         if copy.client != client || !same_device {
             return status::NOT_SUPPORTED;
         }
+        // Stock copies the two legacy shares too, and one that the client freed is not there. So no copy
+        // makes its own shares with an id that a share of the client took.
+        if source.legacy_shares.is_some_and(|own| own.contains(&0)) {
+            return status::OBJECT_NOT_FOUND;
+        }
         let mut children = [0; 2];
         let classes = [
             channel::CLASS_GROUP_CONTEXT,
@@ -1832,17 +1841,20 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 return st;
             }
         }
+        let key = source.copy_of.unwrap_or(handle);
         let group = channel::Group {
             handle: copy.handle,
-            copy_of: source.copy_of.or(Some(handle)),
+            copy_of: Some(key),
             error_notifier: 0,
             context: children[0],
             graphics_context: children[1],
+            legacy_shares: None,
             ..source
         };
         if self.classes.channels.groups.insert(group).is_none() {
             return status::INSUFFICIENT_RESOURCES;
         }
+        self.classes.channels.update_ids(client, key);
         status::OK
     }
 
@@ -2897,6 +2909,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         let mut bound = crate::rmapi::gpu::Bound {
             classes: &mut self.classes,
             gpus: &mut self.gpus,
+            nice: &mut self.gpu_nice,
             os,
             engine,
             nested: &mut [],
@@ -3328,6 +3341,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         let mut bound = Bound {
             classes: &mut self.classes,
             gpus: &mut self.gpus,
+            nice: &mut self.gpu_nice,
             os,
             engine: if hardware_quiesced {
                 &mut inactive
@@ -4239,6 +4253,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 let mut bound = Bound {
                     classes: &mut self.classes,
                     gpus: &mut self.gpus,
+                    nice: &mut self.gpu_nice,
                     os,
                     engine,
                     nested: &mut [],
@@ -4303,6 +4318,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 let mut bound = Bound {
                     classes: &mut self.classes,
                     gpus: &mut self.gpus,
+                    nice: &mut self.gpu_nice,
                     os,
                     engine,
                     nested: &mut [],
@@ -4427,6 +4443,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 let mut bound = Bound {
                     classes: &mut self.classes,
                     gpus: &mut self.gpus,
+                    nice: &mut self.gpu_nice,
                     os,
                     engine,
                     nested: &mut [],
@@ -4484,6 +4501,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             let mut bound = Bound {
                 classes: &mut self.classes,
                 gpus: &mut self.gpus,
+                nice: &mut self.gpu_nice,
                 os,
                 engine,
                 nested: &mut [],
@@ -4515,6 +4533,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 let mut bound = Bound {
                     classes: &mut self.classes,
                     gpus: &mut self.gpus,
+                    nice: &mut self.gpu_nice,
                     os,
                     engine,
                     nested: &mut [],
@@ -4604,6 +4623,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         let mut bound = Bound {
             classes: &mut self.classes,
             gpus: &mut self.gpus,
+            nice: &mut self.gpu_nice,
             os,
             engine,
             nested: &mut [],
@@ -4629,6 +4649,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             let mut bound = Bound {
                 classes: &mut self.classes,
                 gpus: &mut self.gpus,
+                nice: &mut self.gpu_nice,
                 os,
                 engine,
                 nested: &mut [],
@@ -4643,6 +4664,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                     let mut bound = Bound {
                         classes: &mut self.classes,
                         gpus: &mut self.gpus,
+                        nice: &mut self.gpu_nice,
                         os,
                         engine,
                         nested: &mut [],
@@ -4673,6 +4695,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 let mut bound = Bound {
                     classes: &mut self.classes,
                     gpus: &mut self.gpus,
+                    nice: &mut self.gpu_nice,
                     os,
                     engine,
                     nested: &mut [],
@@ -4689,6 +4712,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             let mut bound = Bound {
                 classes: &mut self.classes,
                 gpus: &mut self.gpus,
+                nice: &mut self.gpu_nice,
                 os,
                 engine,
                 nested: &mut [],
@@ -4715,6 +4739,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             let mut bound = Bound {
                 classes: &mut self.classes,
                 gpus: &mut self.gpus,
+                nice: &mut self.gpu_nice,
                 os,
                 engine,
                 nested: &mut [],
@@ -4765,6 +4790,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         let mut bound = Bound {
             classes: &mut self.classes,
             gpus: &mut self.gpus,
+            nice: &mut self.gpu_nice,
             os,
             engine,
             nested: &mut [],
@@ -4879,6 +4905,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         let mut bound = Bound {
             classes: &mut self.classes,
             gpus: &mut self.gpus,
+            nice: &mut self.gpu_nice,
             os,
             engine,
             nested: &mut [],
@@ -4954,6 +4981,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         let mut bound = Bound {
             classes: &mut self.classes,
             gpus: &mut self.gpus,
+            nice: &mut self.gpu_nice,
             os,
             engine,
             nested: &mut [],
@@ -5048,6 +5076,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             let mut bound = Bound {
                 classes: &mut self.classes,
                 gpus: &mut self.gpus,
+                nice: &mut self.gpu_nice,
                 os: &mut *os,
                 engine,
                 nested: &mut [],
@@ -5320,6 +5349,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 let mut bound = Bound {
                     classes: &mut self.classes,
                     gpus: &mut self.gpus,
+                    nice: &mut self.gpu_nice,
                     os,
                     engine,
                     nested: &mut [],
@@ -5343,6 +5373,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 let mut bound = Bound {
                     classes: &mut self.classes,
                     gpus: &mut self.gpus,
+                    nice: &mut self.gpu_nice,
                     os,
                     engine,
                     nested: &mut [],
@@ -5365,11 +5396,6 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                         self.gpu_nice
                             .prune_client_tsgs(client_h, |h| server.object(client_h, h).is_some());
                     }
-                }
-                // A freed client's OS events are purged (`_nv054153rm`).
-                if freed.client && freed.status == status::OK {
-                    self.gpu_nice.remove_client(client_h);
-                    self.classes.events.purge_client(client_h);
                 }
                 freed.status
             }
@@ -5448,6 +5474,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 let mut bound = Bound {
                     classes: &mut self.classes,
                     gpus: &mut self.gpus,
+                    nice: &mut self.gpu_nice,
                     os,
                     engine,
                     nested: &mut [],
@@ -5487,6 +5514,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 let mut bound = Bound {
                     classes: &mut self.classes,
                     gpus: &mut self.gpus,
+                    nice: &mut self.gpu_nice,
                     os,
                     engine,
                     nested: &mut [],
@@ -5750,6 +5778,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             let mut bound = Bound {
                 classes: &mut self.classes,
                 gpus: &mut self.gpus,
+                nice: &mut self.gpu_nice,
                 os,
                 engine,
                 nested,
@@ -6397,7 +6426,6 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         client: u32,
         object: u32,
     ) {
-        self.gpu_nice.remove_object(client, object);
         if self.server.resource_meta(client, object).is_some() {
             if let Some(owner) = self.server.client_owner(client) {
                 let caller = Caller {
@@ -6410,14 +6438,18 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 let mut bound = Bound {
                     classes: &mut self.classes,
                     gpus: &mut self.gpus,
+                    nice: &mut self.gpu_nice,
                     os,
                     engine,
                     nested: &mut [],
                 };
                 let _ = self.server.free(&caller, client, object, &mut bound);
+                // Not before: a group that goes on under another handle takes its record along.
+                self.gpu_nice.remove_object(client, object);
                 return;
             }
         }
+        self.gpu_nice.remove_object(client, object);
         let _ = self.classes.remove_entry(client, object);
         if let Some(mem) = self.classes.memory.remove(client, object) {
             self.classes.release_backing_if_unreferenced(
@@ -6850,6 +6882,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             let mut bound = Bound {
                 classes: &mut self.classes,
                 gpus: &mut self.gpus,
+                nice: &mut self.gpu_nice,
                 os: &mut no_os,
                 engine: &mut no_eng,
                 nested: &mut [],
@@ -6870,6 +6903,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 let mut bound = Bound {
                     classes: &mut self.classes,
                     gpus: &mut self.gpus,
+                    nice: &mut self.gpu_nice,
                     os: &mut no_os,
                     engine: &mut no_eng,
                     nested: &mut [],
@@ -6901,6 +6935,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 let mut bound = Bound {
                     classes: &mut self.classes,
                     gpus: &mut self.gpus,
+                    nice: &mut self.gpu_nice,
                     os: &mut no_os,
                     engine: &mut no_eng,
                     nested: &mut [],
@@ -6923,6 +6958,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             let mut bound = Bound {
                 classes: &mut self.classes,
                 gpus: &mut self.gpus,
+                nice: &mut self.gpu_nice,
                 os: &mut no_os,
                 engine: &mut no_eng,
                 nested: &mut [],
@@ -7292,6 +7328,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         let mut bound = Bound {
             classes: &mut self.classes,
             gpus: &mut self.gpus,
+            nice: &mut self.gpu_nice,
             os,
             engine,
             nested: &mut [],
@@ -7318,6 +7355,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         let mut bound = Bound {
             classes: &mut self.classes,
             gpus: &mut self.gpus,
+            nice: &mut self.gpu_nice,
             os,
             engine,
             nested: &mut [],
@@ -7795,6 +7833,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             let mut bound = Bound {
                 classes: &mut self.classes,
                 gpus: &mut self.gpus,
+                nice: &mut self.gpu_nice,
                 os: &mut *os,
                 engine: &mut *engine,
                 nested: &mut [],
@@ -7820,6 +7859,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         let mut bound = Bound {
             classes: &mut self.classes,
             gpus: &mut self.gpus,
+            nice: &mut self.gpu_nice,
             os,
             engine,
             nested: &mut [],

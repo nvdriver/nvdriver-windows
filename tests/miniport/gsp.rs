@@ -3023,8 +3023,10 @@ fn global_gr_pages_fit_the_reported_framebuffer_or_use_coherent_dma() {
     // The host gives DMA physical address 0x1000, aligned up to 64 KiB.
     for (length, first) in [
         (0, 0x10695),
-        (16 << 30, 0x10695),
-        (GR_RESERVE - 1, 0x10695),
+        // A smaller board keeps them at its own top, not in system memory.
+        // 15736 MiB of 16 GiB, 30008 MiB of the last size below the reserve.
+        (16 << 30, 0x3_d780_0691),
+        (GR_RESERVE - 1, 0x7_5380_0691),
         (END - 1, 0x10695),
         (END, GR_RESERVE | 0x691),
         (32 << 30, GR_RESERVE | 0x691),

@@ -514,6 +514,8 @@ pub struct WddmAdapterContext {
     preemption_caps: scheduler::capabilities::Capabilities,
     pub bar1_pa: u64,
     pub bar1_size: u64,
+    /// Video memory GSP-RM reported at this start; 0 before that.
+    pub fb_bytes: u64,
     // Reserved under state_lock across physical and virtual submission.
     gp_sequences: [u32; GP_LANES],
     // Nonpaged. Its all-zero representation denotes no outstanding builds.
@@ -2200,6 +2202,7 @@ unsafe extern "system" fn dxgk_ddi_add_device(
         c.resources = DeviceResources::empty();
         c.bar1_pa = 0;
         c.bar1_size = 0;
+        c.fb_bytes = 0;
         // Queue and per-engine records are zero-valid in the cleared pool.
         c.d3d_q_head = AtomicU32::new(0);
         c.d3d_q_tail = AtomicU32::new(0);
@@ -2280,6 +2283,7 @@ unsafe fn release_device_info(ctx: &mut WddmAdapterContext) {
     }
     ctx.bar1_pa = 0;
     ctx.bar1_size = 0;
+    ctx.fb_bytes = 0;
 }
 
 /// Fresh GB202 device. 140680460 takes the low revision byte and
@@ -2913,6 +2917,7 @@ unsafe fn start_runtime(
         let gsp = unsafe { &mut *ctx.gsp_session };
         if gsp.ready && gsp.static_info.fb_length != 0 {
             ctx.rm_server.set_vram_total(gsp.static_info.fb_length);
+            ctx.fb_bytes = gsp.static_info.fb_length;
         }
         // PASSIVE_LEVEL, after the internal subdevice has been negotiated
         // and before publishing this adapter to the admin interface.
@@ -2967,20 +2972,30 @@ unsafe fn start_runtime(
             if status != nv_win_abi::NvStatus::OK {
                 klog::record(b"EngQuery", u64::from(status.0), u64::from(last_cmd), 0, 0);
             }
-            // The BAR1 bind registers are derived for GB202 only
-            // (621.47 140a384e0). A failed bind leaves the local
-            // segment without CPU access.
-            let scratch = crate::hw_exec::BAR1_PROBE_FB;
-            let tables = crate::hw_exec::KMD_BAR1_FB_BASE;
+            // The BAR1 bind registers are derived for GB202
+            // (621.47 140a384e0). GB203 has them in the same place
+            // (AcidSecs, RTX PRO 4000 Blackwell), and `Bar1::start`
+            // refuses a card whose bound block does not match. A failed
+            // bind leaves the local segment without CPU access.
+            let fb_bytes = gsp.static_info.fb_length;
+            let (scratch, _) = crate::hw_exec::own_window(
+                crate::hw_exec::BAR1_PROBE_FB,
+                crate::hw_exec::BAR1_PROBE_FB + 0x2_0000,
+                fb_bytes,
+            );
+            let (tables, tables_end) = crate::hw_exec::own_window(
+                crate::hw_exec::KMD_BAR1_FB_BASE,
+                crate::hw_exec::KMD_BAR1_FB_END,
+                fb_bytes,
+            );
             // The tables are installed on every start. `Trial\Bar1` = 0
             // leaves BAR1 as the firmware left it, for diagnosis.
             let bind = unsafe { driver_settings::trial_dword("Bar1") } != Some(0);
             let (pa, size) = (ctx.bar1_pa, ctx.bar1_size);
-            let fits = crate::bar1::Bar1::table_bytes(tables, size).is_some_and(|bytes| {
-                tables + bytes <= crate::hw_exec::KMD_BAR1_FB_END.min(gsp.static_info.fb_length)
-            });
+            let fits = crate::bar1::Bar1::table_bytes(tables, size)
+                .is_some_and(|bytes| tables + bytes <= tables_end);
             if bind
-                && identity.boot_id.chip_id == 0x1b2
+                && matches!(identity.boot_id.chip_id, 0x1b2 | 0x1b3)
                 && fits
                 && scratch + 0x2_0000 <= gsp.static_info.fb_length
             {
@@ -3859,7 +3874,7 @@ unsafe fn query_segments(ctx: &WddmAdapterContext, q: &mut DxgkArgQueryAdapterIn
         }
         let aperture =
             coherent_aperture_bytes(ctx.adapter.identity, ctx.rm_server.system_memory_bytes);
-        let bar = ctx.adapter.bar1;
+        let span = segments::local_span(ctx.adapter.bar1.size, ctx.fb_bytes);
         // 621.47 1419c0da0: the local segment is not `CpuVisible`; the CPU
         // reaches it through the host aperture, a range of BAR1 that
         // `DxgkDdiMapCpuHostAperture` fills. Without a bound BAR1 the
@@ -3868,9 +3883,9 @@ unsafe fn query_segments(ctx: &WddmAdapterContext, q: &mut DxgkArgQueryAdapterIn
         for i in 0..segments::COUNT {
             let d = unsafe { core::slice::from_raw_parts_mut(ptr.add(i as usize * stride), len) };
             let result = if modern {
-                fill_segment_descriptor4(i, host, bar.size, aperture, d)
+                fill_segment_descriptor4(i, host, span, aperture, d)
             } else {
-                fill_legacy_segment(i, bar.size, aperture, q.r#type == 5, d)
+                fill_legacy_segment(i, span, aperture, q.r#type == 5, d)
             };
             if let Err(status) = result {
                 return NtStatus::from_nv_status(status).raw();
@@ -4789,7 +4804,7 @@ unsafe fn create_allocation_record(
     );
     if !placement.fits(
         input.size,
-        segments::local_bytes(ctx.adapter.bar1.size),
+        segments::local_bytes(segments::local_span(ctx.adapter.bar1.size, ctx.fb_bytes)),
         segments::aperture_bytes(aperture),
     ) {
         return Err(NtStatus::NO_MEMORY);
@@ -6089,7 +6104,10 @@ unsafe extern "system" fn dxgk_ddi_map_cpu_host_aperture(
     // SAFETY: Dxgkrnl keeps the context alive across the call.
     let bar1 = unsafe { &mut *(&raw mut (*ctx).bar1) };
     let mut bar0 = unsafe { crate::pci::RawBar0::of(&raw const (*ctx).bar0_map) };
-    let limit = segments::local_bytes(unsafe { (&raw const (*ctx).adapter.bar1.size).read() });
+    let limit = segments::local_bytes(segments::local_span(
+        unsafe { (&raw const (*ctx).adapter.bar1.size).read() },
+        unsafe { (&raw const (*ctx).fb_bytes).read() },
+    ));
     let mut bytes = 0u64;
     let mut ok = true;
     for run in map_runs(aperture, segment) {

@@ -3637,11 +3637,14 @@ pub fn native_preemption_for_model(
     model: u32,
 ) -> crate::scheduler::capabilities::Capabilities {
     let mut caps = crate::scheduler::capabilities::Capabilities::default();
+    // 1418b2b2c..b51 and 1418b3724..3742 compare the architecture, not the
+    // chip. FlushTlb and the semaphore releases need these two bits on every
+    // chip StartDevice admits, not only on the GB202 of the attach snapshot.
+    caps.update_architecture(
+        identity.boot_id.architecture,
+        identity.boot_id.implementation,
+    );
     if capabilities::gb202(Some(identity)) {
-        caps.update_architecture(
-            identity.boot_id.architecture,
-            identity.boot_id.implementation,
-        );
         caps.update(settings, model, capabilities::bus_entry(0, 0), false, 0);
     }
     caps

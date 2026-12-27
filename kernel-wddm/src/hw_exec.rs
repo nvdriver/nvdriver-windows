@@ -93,6 +93,9 @@ const KMD_UMD_PROVIDER_BYTES: usize = 0x1_0000;
 /// like `MAIN` and `PATCH`, so `Span` gives them the context encoding.
 const KMD_ZCULL_VA_BASE: u64 = 0x0000_00ff_f920_0000;
 const KMD_ZCULL_VA_END: u64 = KMD_VA_BASE;
+/// The `KMD_*_FB_*` addresses are those of a 32 GiB board. `own_window` moves
+/// them to where the driver's part starts on this board.
+///
 /// GR global buffers in local video memory (IDs 3..7).
 const KMD_GR_FB_BASE: u64 = 0x0000_0007_8000_0000;
 const KMD_GR_FB_END: u64 = 0x0000_0007_8400_0000;
@@ -160,6 +163,21 @@ const _: () = assert!(
         && GFXP_VA_SLOTS <= 8
         && GFXP_VA_SLOTS * GFXP_SLOT_TABLES == 256
 );
+const _: () = assert!(
+    nv_win_core::segments::division(0).own == KMD_GR_FB_BASE
+        && KMD_BAR1_FB_END - KMD_GR_FB_BASE == nv_win_core::segments::OWN_BYTES
+);
+
+/// `base..end` of the 32 GiB layout on a board with `fb_bytes`, cut where the
+/// driver's part ends. Empty or short when the window does not fit.
+pub(crate) const fn own_window(base: u64, end: u64, fb_bytes: u64) -> (u64, u64) {
+    let part = nv_win_core::segments::division(fb_bytes);
+    let end = end - KMD_GR_FB_BASE + part.own;
+    (
+        base - KMD_GR_FB_BASE + part.own,
+        if end < part.end { end } else { part.end },
+    )
+}
 // These helpers take a checked channel index. Use the allocation
 // geometry again when publishing the channel's tracking address.
 fn primary_gp_base(slot: usize) -> u64 {
@@ -1764,9 +1782,9 @@ impl HwExecManager {
         );
         // Place hot GPU-only global GR rendering buffers (indices 0..5 = IDs 3..7:
         // BUNDLE_CB, PAGEPOOL, ATTRIBUTE_CB, RTV_CB, GFXP_POOL) in dedicated local
-        // GDDR7 VRAM above the 30 GiB VidMm ceiling (0x7_8000_0000..0x7_8400_0000).
-        let mut vram_cursor: u64 = KMD_GR_FB_BASE;
-        let vram_end = KMD_GR_FB_END.min(gsp.static_info.fb_length);
+        // VRAM above the VidMm local segment.
+        let (mut vram_cursor, vram_end) =
+            own_window(KMD_GR_FB_BASE, KMD_GR_FB_END, gsp.static_info.fb_length);
         let specs = self.gr_global.specs;
         for (i, spec) in specs.iter().enumerate() {
             if spec.size == 0 {
@@ -1934,9 +1952,11 @@ impl HwExecManager {
         {
             return None;
         }
-        let pa = KMD_MAIN_FB_BASE + ch_idx as u64 * KMD_CH_GR_STRIDE;
+        let (base, limit) =
+            own_window(KMD_MAIN_FB_BASE, KMD_MAIN_FB_END, gsp.static_info.fb_length);
+        let pa = base + ch_idx as u64 * KMD_CH_GR_STRIDE;
         let end = pa.checked_add(len as u64)?;
-        if end > KMD_MAIN_FB_END.min(gsp.static_info.fb_length) {
+        if end > limit {
             return None;
         }
         unsafe { self.zero_fb(bar0, pa, len) }.then_some(pa)
@@ -2134,7 +2154,11 @@ impl HwExecManager {
         };
         let (va, pa) = {
             use nv_win_core::wddm_state::zcull_slot;
-            let fb_end = KMD_ZCULL_FB_END.min(gsp.static_info.fb_length);
+            let (fb_base, fb_end) = own_window(
+                KMD_ZCULL_FB_BASE,
+                KMD_ZCULL_FB_END,
+                gsp.static_info.fb_length,
+            );
             // The address follows the channel's slot in its address space,
             // the video memory its video-memory slot.
             let ch = &self.channels[ch_idx];
@@ -2143,7 +2167,7 @@ impl HwExecManager {
             };
             match (
                 zcull_slot(KMD_ZCULL_VA_BASE, KMD_ZCULL_VA_END, spec, ch.va_slot),
-                zcull_slot(KMD_ZCULL_FB_BASE, fb_end, spec, fb),
+                zcull_slot(fb_base, fb_end, spec, fb),
             ) {
                 (Some(va), Some(pa)) => (va, pa),
                 _ => return fail(1),
@@ -2223,13 +2247,12 @@ impl HwExecManager {
             let placed = match (fb, slot) {
                 (Some(fb), Some(slot)) if specs.iter().any(|s| s.0 != 0) => {
                     let base = KMD_GFXP_VA_BASE + slot as u64 * GFXP_SLOT_STRIDE;
-                    let pa = KMD_GFXP_FB_BASE + fb as u64 * GFXP_SLOT_STRIDE;
+                    let (fb_base, fb_end) =
+                        own_window(KMD_GFXP_FB_BASE, KMD_GFXP_FB_END, gsp.static_info.fb_length);
+                    let pa = fb_base + fb as u64 * GFXP_SLOT_STRIDE;
                     nv_win_core::wddm_state::gfxp_layout(base, &specs)
                         .map(|(addresses, end)| (addresses, (end - base + 0xfff) & !0xfff))
-                        .filter(|&(_, len)| {
-                            len <= GFXP_SLOT_STRIDE
-                                && pa + len <= KMD_GFXP_FB_END.min(gsp.static_info.fb_length)
-                        })
+                        .filter(|&(_, len)| len <= GFXP_SLOT_STRIDE && pa + len <= fb_end)
                         .map(|(addresses, len)| (fb, slot, pa, addresses, len))
                 }
                 _ => None,
