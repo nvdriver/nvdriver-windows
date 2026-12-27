@@ -165,8 +165,8 @@ impl<'a> Gp100Rom<'a> {
 pub struct Gp100Tables<'a> {
     pub gpio: super::gp100_voltage::GpioVoltage,
     pub voltage: super::gp100_voltage::VoltageTables,
-    pub clocks: super::gp100_clock_tables::ClockTables,
-    pub pstates: super::gp100_perf_tables::Pstates,
+    pub clocks: super::gp100_clock_tables::ClockTables<'a>,
+    pub pstates: super::gp100_perf_tables::Pstates<'a>,
     pub base_clocks: super::gp100_perf_tables::BaseClocks<'a>,
     pub thermal: super::gp100_perf_tables::Thermal<'a>,
     pub vfe: super::gp100_perf_tables::Vfe<'a>,
@@ -368,5 +368,17 @@ mod tests {
             table_v10(Table::Fll, &long, 6, &[34], 32).err(),
             Some(Error::Header(Table::Fll))
         );
+    }
+
+    #[test]
+    fn gp100_table_parsers_fit_within_kernel_stack_budget() {
+        use core::mem::size_of;
+        assert!(size_of::<super::super::gp100_clock_tables::ClockPrograms<'_>>() <= 64);
+        assert!(size_of::<super::super::gp100_clock_tables::FllTable<'_>>() <= 64);
+        assert!(size_of::<super::super::gp100_clock_tables::VinTable<'_>>() <= 64);
+        assert!(size_of::<super::super::gp100_clock_tables::FreqControllers<'_>>() <= 64);
+        assert!(size_of::<super::super::gp100_clock_tables::ClockTables<'_>>() <= 256);
+        assert!(size_of::<super::super::gp100_perf_tables::Pstates<'_>>() <= 64);
+        assert!(size_of::<Gp100Tables<'_>>() <= 768);
     }
 }

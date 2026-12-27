@@ -821,3 +821,57 @@ fn allowlists_exclude_the_fbpa_broadcast_window() {
     assert!(!read_allowed(0x0094_020c));
     assert!(!read_allowed(0x0090_0210));
 }
+
+#[test]
+fn concurrent_same_key_claim_grants_only_one_winner() {
+    use core::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Barrier};
+
+    const THREADS: usize = 8;
+    for round in 0..32u64 {
+        let table = Arc::new(LatchTable::new());
+        let barrier = Arc::new(Barrier::new(THREADS));
+        let winners = Arc::new(AtomicUsize::new(0));
+        let key = 0x1000 + round;
+        let handles: Vec<_> = (0..THREADS)
+            .map(|_| {
+                let table = Arc::clone(&table);
+                let barrier = Arc::clone(&barrier);
+                let winners = Arc::clone(&winners);
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    if table.claim(key) {
+                        winners.fetch_add(1, Ordering::Relaxed);
+                    }
+                })
+            })
+            .collect();
+        for handle in handles {
+            handle.join().unwrap();
+        }
+        assert_eq!(winners.load(Ordering::SeqCst), 1, "round {round}");
+        assert_eq!(table.count_key(key), 1, "round {round}");
+        assert_eq!(table.attempted(key), Some(false), "round {round}");
+    }
+
+    // Exercise the global DeviceLatch entry point concurrently on one fresh key.
+    let barrier = Arc::new(Barrier::new(THREADS));
+    let winners = Arc::new(AtomicUsize::new(0));
+    let handles: Vec<_> = (0..THREADS)
+        .map(|_| {
+            let barrier = Arc::clone(&barrier);
+            let winners = Arc::clone(&winners);
+            std::thread::spawn(move || {
+                let mut latch = DeviceLatch::new(0x000f_fe01);
+                barrier.wait();
+                if latch.claim() {
+                    winners.fetch_add(1, Ordering::Relaxed);
+                }
+            })
+        })
+        .collect();
+    for handle in handles {
+        handle.join().unwrap();
+    }
+    assert_eq!(winners.load(Ordering::SeqCst), 1);
+}

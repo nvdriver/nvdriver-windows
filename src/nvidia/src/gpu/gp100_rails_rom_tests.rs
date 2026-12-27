@@ -21,8 +21,7 @@ use super::{
 use std::{format, string::String, vec::Vec};
 
 fn read_rom(card: &str) -> Option<Vec<u8>> {
-    let home = std::env::var_os("HOME").expect("HOME must be set to locate the GP100 ROM fixtures");
-    let path = std::path::PathBuf::from(home).join(format!("nvdriver-test/vbios/gp100-{card}.rom"));
+    let path = super::gp100_vbios_rom_tests::rom_fixture_path(card)?;
     match std::fs::read(&path) {
         Ok(rom) => Some(rom),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,

@@ -43,16 +43,38 @@ pub struct Pstate {
     pub clocks: [ClockBounds; PSTATE_CLOCKS],
 }
 
-pub struct Pstates {
-    pstates: [Option<Pstate>; MAX_PSTATES],
-    rows: u8,
+pub struct Pstates<'a> {
+    records: &'a [[u8; PSTATE_BYTES]],
     pub flags0: u8,
     pub initial_level: u8,
     pub cpi: [u8; 2],
 }
 
-impl Pstates {
-    pub fn from_rom(rom: &Gp100Rom<'_>) -> Result<Self> {
+fn decode_pstate(record: &[u8; PSTATE_BYTES]) -> Option<Pstate> {
+    if record[0] == SKIP {
+        return None;
+    }
+    let mut clocks = [ClockBounds::default(); PSTATE_CLOCKS];
+    for (domain, bounds) in clocks.iter_mut().enumerate() {
+        let at = 3 + domain * 6;
+        let param0 = u16_at(record, at);
+        let param1 = u32_at(record, at + 2);
+        *bounds = ClockBounds {
+            nominal_mhz: param0 & 0x3fff,
+            min_mhz: (param1 & 0x3fff) as u16,
+            max_mhz: ((param1 >> 14) & 0x3fff) as u16,
+        };
+    }
+    Some(Pstate {
+        level: record[0],
+        flags0: record[1],
+        lpwr_entry: record[2],
+        clocks,
+    })
+}
+
+impl<'a> Pstates<'a> {
+    pub fn from_rom(rom: &Gp100Rom<'a>) -> Result<Self> {
         let table = Table::Pstates;
         let data = rom.perf_table(table, 0x00)?;
         let &[0x50, 10, 3, count, 6, clocks, flags0, initial, cpi0, cpi1, ..] = data else {
@@ -61,10 +83,11 @@ impl Pstates {
         if count == 0 || usize::from(count) > MAX_PSTATES || usize::from(clocks) != PSTATE_CLOCKS {
             return Err(Error::Header(table));
         }
-        let body = records(table, data, 10, PSTATE_BYTES, usize::from(count))?;
-        let mut pstates = [None; MAX_PSTATES];
+        let records = records(table, data, 10, PSTATE_BYTES, usize::from(count))?
+            .as_chunks::<PSTATE_BYTES>()
+            .0;
         let mut levels = 0u16;
-        for (index, record) in body.as_chunks::<PSTATE_BYTES>().0.iter().enumerate() {
+        for (index, record) in records.iter().enumerate() {
             let bad = Error::Record(table, index as u8);
             if record[0] == SKIP {
                 continue;
@@ -73,37 +96,27 @@ impl Pstates {
                 return Err(bad);
             }
             levels |= 1 << record[0];
-            let mut clocks = [ClockBounds::default(); PSTATE_CLOCKS];
-            for (domain, bounds) in clocks.iter_mut().enumerate() {
+            for domain in 0..PSTATE_CLOCKS {
                 let at = 3 + domain * 6;
                 let param0 = u16_at(record, at);
                 let param1 = u32_at(record, at + 2);
-                *bounds = ClockBounds {
-                    nominal_mhz: param0 & 0x3fff,
-                    min_mhz: (param1 & 0x3fff) as u16,
-                    max_mhz: ((param1 >> 14) & 0x3fff) as u16,
-                };
+                let nominal_mhz = param0 & 0x3fff;
+                let min_mhz = (param1 & 0x3fff) as u16;
+                let max_mhz = ((param1 >> 14) & 0x3fff) as u16;
                 if param0 >> 14 != 0
                     || param1 >> 28 != 0
-                    || bounds.min_mhz > bounds.nominal_mhz
-                    || bounds.nominal_mhz > bounds.max_mhz
+                    || min_mhz > nominal_mhz
+                    || nominal_mhz > max_mhz
                 {
                     return Err(bad);
                 }
             }
-            pstates[index] = Some(Pstate {
-                level: record[0],
-                flags0: record[1],
-                lpwr_entry: record[2],
-                clocks,
-            });
         }
         if levels & 1u16.checked_shl(u32::from(initial)).unwrap_or(0) == 0 {
             return Err(Error::Header(table));
         }
         Ok(Self {
-            pstates,
-            rows: count,
+            records,
             flags0,
             initial_level: initial,
             cpi: [cpi0, cpi1],
@@ -111,14 +124,14 @@ impl Pstates {
     }
 
     pub fn rows(&self) -> u8 {
-        self.rows
+        self.records.len() as u8
     }
 
-    pub fn enabled(&self) -> impl Iterator<Item = &Pstate> {
-        self.pstates.iter().flatten()
+    pub fn enabled(&self) -> impl Iterator<Item = Pstate> + '_ {
+        self.records.iter().filter_map(decode_pstate)
     }
 
-    pub fn by_level(&self, level: u8) -> Option<&Pstate> {
+    pub fn by_level(&self, level: u8) -> Option<Pstate> {
         self.enabled().find(|p| p.level == level)
     }
 }
@@ -136,7 +149,7 @@ pub struct BaseClocks<'a> {
 }
 
 impl<'a> BaseClocks<'a> {
-    pub fn from_rom(rom: &Gp100Rom<'a>, pstates: &Pstates) -> Result<Self> {
+    pub fn from_rom(rom: &Gp100Rom<'a>, pstates: &Pstates<'_>) -> Result<Self> {
         let table = Table::BaseClocks;
         let data = rom.perf_table(table, 0x38)?;
         // 0x10 on 86.00.41.00.06, 0x12 on 86.00.4d.00.01.

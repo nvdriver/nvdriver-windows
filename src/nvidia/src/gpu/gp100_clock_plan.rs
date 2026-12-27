@@ -103,7 +103,7 @@ pub struct ClockPlan {
 }
 
 impl ClockPlan {
-    pub fn from_tables(tables: &ClockTables, pstates: &Pstates) -> Result<Self, Refused> {
+    pub fn from_tables(tables: &ClockTables<'_>, pstates: &Pstates<'_>) -> Result<Self, Refused> {
         let p0 = pstates.by_level(P0_LEVEL).ok_or(Refused::NoP0)?;
 
         // The FLLs say which domain is which clock, so no domain number is assumed.
@@ -114,7 +114,7 @@ impl ClockPlan {
                 reference_mhz: fll.ref_freq_mhz,
                 mdiv: fll.mdiv(),
             };
-            let clock = clock_of(fll);
+            let clock = clock_of(&fll);
             let taken = (0..domains.len()).any(|i| i != clock && domains[i] == Some(fll.domain));
             if taken
                 || *domains[clock].get_or_insert(fll.domain) != fll.domain
@@ -135,8 +135,7 @@ impl ClockPlan {
             .ok_or(Refused::Program(0))?;
         let program = tables
             .programs
-            .programs()
-            .get(usize::from(first))
+            .get(first)
             .filter(|program| first == last && program.kind == MASTER_RATIO)
             .ok_or(Refused::Program(first))?;
 

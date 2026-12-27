@@ -204,14 +204,38 @@ pub struct ClockProgram {
     pub vf: [VfEntry; 2],
 }
 
-pub struct ClockPrograms {
-    programs: [ClockProgram; MAX_PROGRAMS],
-    count: u8,
+pub struct ClockPrograms<'a> {
+    records: &'a [[u8; PROGRAM_BYTES]],
 }
 
-impl ClockPrograms {
+fn decode_program(index: u8, record: &[u8; PROGRAM_BYTES]) -> ClockProgram {
+    let slave = |n: usize| SlaveEntry {
+        domain: record[13 + 3 * n],
+        param: u16_at(record, 14 + 3 * n),
+    };
+    let vf = |n: usize| VfEntry {
+        vfe_equation: record[25 + 2 * n],
+        gain_equation: record[26 + 2 * n],
+    };
+    let mut reserved = [0u8; 8];
+    crate::le::idx::copy(&mut reserved, &record[5..13]);
+    ClockProgram {
+        index,
+        kind: record[0] & 0x0f,
+        source: (record[0] >> 4) & 7,
+        ovoc: record[0] & 0x80 != 0,
+        max_mhz: u16_at(record, 1),
+        param0: record[3],
+        param1: record[4],
+        reserved,
+        slaves: [slave(0), slave(1), slave(2), slave(3)],
+        vf: [vf(0), vf(1)],
+    }
+}
+
+impl<'a> ClockPrograms<'a> {
     /// Parse the programs and check them against the domains that own them.
-    pub fn from_rom(rom: &Gp100Rom<'_>, domains: &ClockDomains) -> Result<Self> {
+    pub fn from_rom(rom: &Gp100Rom<'a>, domains: &ClockDomains) -> Result<Self> {
         let table = Table::ClockPrograms;
         let data = rom.clock_table(table, 0x0c)?;
         let &[0x10, 8, 13, count, 3, 4, 2, 2, ..] = data else {
@@ -220,56 +244,13 @@ impl ClockPrograms {
         if count == 0 || usize::from(count) > MAX_PROGRAMS {
             return Err(Error::Header(table));
         }
-        let body =
-            super::gp100_vbios_tables::records(table, data, 8, PROGRAM_BYTES, usize::from(count))?;
-        let empty = ClockProgram {
-            index: 0,
-            kind: 0,
-            source: 0,
-            ovoc: false,
-            max_mhz: 0,
-            param0: 0,
-            param1: 0,
-            reserved: [0; 8],
-            slaves: [SlaveEntry {
-                domain: 0,
-                param: 0,
-            }; 4],
-            vf: [VfEntry {
-                vfe_equation: 0,
-                gain_equation: 0,
-            }; 2],
-        };
-        let mut programs = [empty; MAX_PROGRAMS];
-        for (index, (record, out)) in body
-            .as_chunks::<PROGRAM_BYTES>()
-            .0
-            .iter()
-            .zip(&mut programs)
-            .enumerate()
-        {
+        let records =
+            super::gp100_vbios_tables::records(table, data, 8, PROGRAM_BYTES, usize::from(count))?
+                .as_chunks::<PROGRAM_BYTES>()
+                .0;
+        for (index, record) in records.iter().enumerate() {
             let index = index as u8;
             let bad = Error::Record(table, index);
-            let slave = |n: usize| SlaveEntry {
-                domain: record[13 + 3 * n],
-                param: u16_at(record, 14 + 3 * n),
-            };
-            let vf = |n: usize| VfEntry {
-                vfe_equation: record[25 + 2 * n],
-                gain_equation: record[26 + 2 * n],
-            };
-            *out = ClockProgram {
-                index,
-                kind: record[0] & 0x0f,
-                source: (record[0] >> 4) & 7,
-                ovoc: record[0] & 0x80 != 0,
-                max_mhz: u16_at(record, 1),
-                param0: record[3],
-                param1: record[4],
-                reserved: record[5..13].try_into().unwrap_or([0; 8]),
-                slaves: [slave(0), slave(1), slave(2), slave(3)],
-                vf: [vf(0), vf(1)],
-            };
             let Some(owner) = domains.owner(index) else {
                 // Programs no domain owns are blank.
                 if !crate::le::idx::eq(record, &BLANK_PROGRAM) {
@@ -277,7 +258,7 @@ impl ClockPrograms {
                 }
                 continue;
             };
-            let program = *out;
+            let program = decode_program(index, record);
             let is_slave_domain = owner.usage == SLAVE;
             if (program.kind == PROGRAM_SLAVE) != is_slave_domain
                 || program.kind > PROGRAM_SLAVE
@@ -328,17 +309,32 @@ impl ClockPrograms {
                 }
             }
         }
-        Ok(Self { programs, count })
+        Ok(Self { records })
     }
 
-    pub fn programs(&self) -> &[ClockProgram] {
-        &self.programs[..usize::from(self.count)]
+    pub fn len(&self) -> usize {
+        self.records.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.records.is_empty()
+    }
+
+    pub fn get(&self, index: u8) -> Option<ClockProgram> {
+        let record = self.records.get(usize::from(index))?;
+        Some(decode_program(index, record))
+    }
+
+    pub fn programs(&self) -> impl Iterator<Item = ClockProgram> + '_ {
+        self.records
+            .iter()
+            .enumerate()
+            .map(|(i, r)| decode_program(i as u8, r))
     }
 
     /// Every VFE equation index the programs name.
     pub fn vfe_equations(&self) -> impl Iterator<Item = u8> + '_ {
         self.programs()
-            .iter()
             .flat_map(|p| p.vf)
             .flat_map(|vf| [vf.vfe_equation, vf.gain_equation])
             .filter(|index| *index != u8::MAX)
@@ -347,11 +343,12 @@ impl ClockPrograms {
     /// The source of the programs of `domain` when they all agree.
     pub fn domain_source(&self, domain: &ClockDomain) -> Option<u8> {
         let (first, last) = domain.programs?;
-        let sources = self
-            .programs()
-            .get(usize::from(first)..=usize::from(last))?;
-        let source = sources.first()?.source;
-        sources.iter().all(|p| p.source == source).then_some(source)
+        let slice = self.records.get(usize::from(first)..=usize::from(last))?;
+        let source = (slice.first()?[0] >> 4) & 7;
+        slice
+            .iter()
+            .all(|r| ((r[0] >> 4) & 7) == source)
+            .then_some(source)
     }
 }
 
@@ -378,26 +375,46 @@ impl Fll {
     }
 }
 
-pub struct FllTable {
-    flls: [Option<Fll>; MAX_FLLS],
+fn decode_fll(index: u8, record: &[u8; 15]) -> Option<Fll> {
+    if record[0] == 0 {
+        return None;
+    }
+    Some(Fll {
+        index,
+        domain: record[1],
+        device_id: record[2],
+        lut_params: u16_at(record, 3),
+        vin_logic: record[5],
+        vin_sram: record[6],
+        fll_params: u16_at(record, 7),
+        min_freq_vfe_equation: record[9],
+        freq_controller: record[10],
+        ref_freq_mhz: u16_at(record, 11),
+        ffr_cutoff_mhz: u16_at(record, 13),
+    })
+}
+
+pub struct FllTable<'a> {
+    records: &'a [[u8; 15]],
     count: u8,
     pub max_min_freq_mhz: u16,
 }
 
-impl FllTable {
+impl<'a> FllTable<'a> {
     pub fn from_rom(
-        rom: &Gp100Rom<'_>,
+        rom: &Gp100Rom<'a>,
         domains: &ClockDomains,
-        programs: &ClockPrograms,
-        vins: &VinTable,
-        controllers: &FreqControllers,
+        programs: &ClockPrograms<'_>,
+        vins: &VinTable<'_>,
+        controllers: &FreqControllers<'_>,
     ) -> Result<Self> {
         let table = Table::Fll;
         let data = rom.clock_table(table, 0x10)?;
-        let (header, body, stride) = table_v10(table, data, 6, &[15], MAX_FLLS as u8)?;
-        let mut flls = [None; MAX_FLLS];
+        let (header, body, _) = table_v10(table, data, 6, &[15], MAX_FLLS as u8)?;
+        let records = body.as_chunks::<15>().0;
         let mut ids = 0u32;
-        for (index, record) in body.chunks_exact(stride).enumerate() {
+        let mut count = 0u8;
+        for (index, record) in records.iter().enumerate() {
             let index = index as u8;
             let bad = Error::Record(table, index);
             if record[0] == 0 {
@@ -407,19 +424,7 @@ impl FllTable {
                 continue;
             }
             let reference = Error::Reference(table, index);
-            let fll = Fll {
-                index,
-                domain: record[1],
-                device_id: record[2],
-                lut_params: u16_at(record, 3),
-                vin_logic: record[5],
-                vin_sram: record[6],
-                fll_params: u16_at(record, 7),
-                min_freq_vfe_equation: record[9],
-                freq_controller: record[10],
-                ref_freq_mhz: u16_at(record, 11),
-                ffr_cutoff_mhz: u16_at(record, 13),
-            };
+            let fll = decode_fll(index, record).ok_or(bad)?;
             // Type 1 only; fll_params bits 15:6 clear; MDIV and the
             // reference frequency nonzero.
             if record[0] != 1
@@ -453,21 +458,23 @@ impl FllTable {
             {
                 return Err(reference);
             }
-            flls[usize::from(index)] = Some(fll);
+            count += 1;
         }
-        let count = flls.iter().flatten().count() as u8;
         if count == 0 {
             return Err(Error::Header(table));
         }
         Ok(Self {
-            flls,
+            records,
             count,
             max_min_freq_mhz: u16_at(header, 4),
         })
     }
 
-    pub fn flls(&self) -> impl Iterator<Item = &Fll> {
-        self.flls.iter().flatten()
+    pub fn flls(&self) -> impl Iterator<Item = Fll> + '_ {
+        self.records
+            .iter()
+            .enumerate()
+            .filter_map(|(i, r)| decode_fll(i as u8, r))
     }
 
     pub fn count(&self) -> u8 {
@@ -492,27 +499,39 @@ pub struct Vin {
     pub device_id: u8,
 }
 
+fn decode_vin(index: u8, record: &[u8; 3]) -> Option<Vin> {
+    if record[0] == 0 {
+        return None;
+    }
+    Some(Vin {
+        index,
+        volt_domain: record[1],
+        device_id: record[2],
+    })
+}
+
 /// VIN descriptors (nvgpu `vin_descriptor_header_10`/`entry_10`).
-pub struct VinTable {
-    vins: [Option<Vin>; MAX_VINS],
+pub struct VinTable<'a> {
+    records: &'a [[u8; 3]],
     count: u8,
     /// flags0: calibration revision (bits 2:0) and disable-control (bit 3).
     pub flags0: u8,
     pub vin_cal: u32,
 }
 
-impl VinTable {
-    pub fn from_rom(rom: &Gp100Rom<'_>) -> Result<Self> {
+impl<'a> VinTable<'a> {
+    pub fn from_rom(rom: &Gp100Rom<'a>) -> Result<Self> {
         let table = Table::Vin;
         let data = rom.clock_table(table, 0x14)?;
-        let (header, body, stride) = table_v10(table, data, 9, &[3], MAX_VINS as u8)?;
+        let (header, body, _) = table_v10(table, data, 9, &[3], MAX_VINS as u8)?;
         // Calibration type V10 (flags0 bits 7:4 zero), as on both images.
         if header[4] >> 4 != 0 {
             return Err(Error::Header(table));
         }
-        let mut vins = [None; MAX_VINS];
+        let records = body.as_chunks::<3>().0;
         let mut ids = 0u32;
-        for (index, record) in body.chunks_exact(stride).enumerate() {
+        let mut count = 0u8;
+        for (index, record) in records.iter().enumerate() {
             let bad = Error::Record(table, index as u8);
             match record[0] {
                 0 => continue,
@@ -525,18 +544,13 @@ impl VinTable {
                 return Err(bad);
             }
             ids |= id;
-            vins[index] = Some(Vin {
-                index: index as u8,
-                volt_domain: record[1],
-                device_id: record[2],
-            });
+            count += 1;
         }
-        let count = vins.iter().flatten().count() as u8;
         if count == 0 {
             return Err(Error::Header(table));
         }
         Ok(Self {
-            vins,
+            records,
             count,
             flags0: header[4],
             vin_cal: u32_at(header, 5),
@@ -547,12 +561,16 @@ impl VinTable {
         self.get(index).is_some()
     }
 
-    pub fn get(&self, index: u8) -> Option<&Vin> {
-        self.vins.get(usize::from(index))?.as_ref()
+    pub fn get(&self, index: u8) -> Option<Vin> {
+        let record = self.records.get(usize::from(index))?;
+        decode_vin(index, record)
     }
 
-    pub fn vins(&self) -> impl Iterator<Item = &Vin> {
-        self.vins.iter().flatten()
+    pub fn vins(&self) -> impl Iterator<Item = Vin> + '_ {
+        self.records
+            .iter()
+            .enumerate()
+            .filter_map(|(i, r)| decode_vin(i as u8, r))
     }
 
     pub fn count(&self) -> u8 {
@@ -583,20 +601,40 @@ pub struct FreqController {
     pub extra: [u8; 8],
 }
 
-pub struct FreqControllers {
-    controllers: [Option<FreqController>; MAX_CONTROLLERS],
+fn decode_controller(index: u8, record: &[u8], stride: usize) -> Option<FreqController> {
+    if record[0] == 0 {
+        return None;
+    }
+    let mut extra = [0u8; 8];
+    if stride == 42 {
+        crate::le::idx::copy(&mut extra, &record[34..42]);
+    }
+    Some(FreqController {
+        index,
+        domain: record[1],
+        id: record[2],
+        freq_mode: record[3] & 3,
+        slowdown_pct_min: record[4],
+        poison: record[5] & 1 != 0,
+        params: core::array::from_fn(|n| u32_at(record, 6 + 4 * n)),
+        extra,
+    })
+}
+
+pub struct FreqControllers<'a> {
+    body: &'a [u8],
     count: u8,
     pub stride: u8,
     pub sampling_period_ms: u16,
 }
 
-impl FreqControllers {
-    pub fn from_rom(rom: &Gp100Rom<'_>, domains: &ClockDomains) -> Result<Self> {
+impl<'a> FreqControllers<'a> {
+    pub fn from_rom(rom: &Gp100Rom<'a>, domains: &ClockDomains) -> Result<Self> {
         let table = Table::FreqControllers;
         let data = rom.clock_table(table, 0x18)?;
         let (header, body, stride) = table_v10(table, data, 6, &[34, 42], MAX_CONTROLLERS as u8)?;
-        let mut controllers = [None; MAX_CONTROLLERS];
         let mut ids = 0u32;
+        let mut count = 0u8;
         for (index, record) in body.chunks_exact(stride).enumerate() {
             let bad = Error::Record(table, index as u8);
             match record[0] {
@@ -614,39 +652,32 @@ impl FreqControllers {
             if domains.get(record[1]).is_none_or(|d| d.programs.is_none()) {
                 return Err(Error::Reference(table, index as u8));
             }
-            let mut extra = [0u8; 8];
-            if stride == 42 {
-                crate::le::idx::copy(&mut extra, &record[34..42]);
-            }
-            controllers[index] = Some(FreqController {
-                index: index as u8,
-                domain: record[1],
-                id,
-                freq_mode: record[3] & 3,
-                slowdown_pct_min: record[4],
-                poison: record[5] & 1 != 0,
-                params: core::array::from_fn(|n| u32_at(record, 6 + 4 * n)),
-                extra,
-            });
+            count += 1;
         }
-        let count = controllers.iter().flatten().count() as u8;
         if count == 0 {
             return Err(Error::Header(table));
         }
         Ok(Self {
-            controllers,
+            body,
             count,
             stride: stride as u8,
             sampling_period_ms: u16_at(header, 4),
         })
     }
 
-    pub fn get(&self, index: u8) -> Option<&FreqController> {
-        self.controllers.get(usize::from(index))?.as_ref()
+    pub fn get(&self, index: u8) -> Option<FreqController> {
+        let stride = usize::from(self.stride);
+        let at = usize::from(index).checked_mul(stride)?;
+        let record = self.body.get(at..at + stride)?;
+        decode_controller(index, record, stride)
     }
 
-    pub fn controllers(&self) -> impl Iterator<Item = &FreqController> {
-        self.controllers.iter().flatten()
+    pub fn controllers(&self) -> impl Iterator<Item = FreqController> + '_ {
+        let stride = usize::from(self.stride);
+        self.body
+            .chunks_exact(stride)
+            .enumerate()
+            .filter_map(move |(i, r)| decode_controller(i as u8, r, stride))
     }
 
     pub fn count(&self) -> u8 {
@@ -655,16 +686,16 @@ impl FreqControllers {
 }
 
 /// All five clock tables, checked against each other.
-pub struct ClockTables {
+pub struct ClockTables<'a> {
     pub domains: ClockDomains,
-    pub programs: ClockPrograms,
-    pub flls: FllTable,
-    pub vins: VinTable,
-    pub controllers: FreqControllers,
+    pub programs: ClockPrograms<'a>,
+    pub flls: FllTable<'a>,
+    pub vins: VinTable<'a>,
+    pub controllers: FreqControllers<'a>,
 }
 
-impl ClockTables {
-    pub fn from_rom(rom: &Gp100Rom<'_>) -> Result<Self> {
+impl<'a> ClockTables<'a> {
+    pub fn from_rom(rom: &Gp100Rom<'a>) -> Result<Self> {
         let domains = ClockDomains::from_rom(rom)?;
         let programs = ClockPrograms::from_rom(rom, &domains)?;
         let vins = VinTable::from_rom(rom)?;
@@ -794,7 +825,7 @@ pub(super) mod tests {
         image.clock_pointer(0x18, at);
     }
 
-    fn parse(image: &Image) -> Result<ClockTables> {
+    fn parse(image: &Image) -> Result<ClockTables<'_>> {
         ClockTables::from_rom(&Gp100Rom::new(&image.rom)?)
     }
 
@@ -816,7 +847,7 @@ pub(super) mod tests {
             );
             assert_eq!(domains.get(5).unwrap().master, Some(8));
             assert_eq!(domains.get(3).unwrap().fixed_mhz, Some(0xcb));
-            assert_eq!(tables.programs.programs().len(), 11);
+            assert_eq!(tables.programs.len(), 11);
             let mut other = *domains.get(0).unwrap();
             other.programs = Some((0, 11));
             assert_eq!(tables.programs.domain_source(&other), None);
@@ -825,7 +856,7 @@ pub(super) mod tests {
                 Some(SOURCE_FLL)
             );
             assert_eq!(
-                tables.programs.programs()[4].slaves[2],
+                tables.programs.get(4).unwrap().slaves[2],
                 SlaveEntry {
                     domain: 4,
                     param: 0x20

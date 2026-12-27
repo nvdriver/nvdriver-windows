@@ -15,12 +15,23 @@ use super::{
 use std::{format, println, vec::Vec};
 
 fn report_missing(card: &str, test: &str) {
-    println!("skipped: {test}: $HOME/nvdriver-test/vbios/gp100-{card}.rom not found");
+    println!(
+        "skipped: {test}: gp100-{card}.rom not found (set NVDRIVER_TEST_VBIOS_DIR or place in ~/nvdriver-test/vbios/)"
+    );
+}
+
+pub(super) fn rom_fixture_path(card: &str) -> Option<std::path::PathBuf> {
+    if let Some(dir) = std::env::var_os("NVDRIVER_TEST_VBIOS_DIR").filter(|v| !v.is_empty()) {
+        return Some(std::path::PathBuf::from(dir).join(format!("gp100-{card}.rom")));
+    }
+    let home = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .filter(|v| !v.is_empty())?;
+    Some(std::path::PathBuf::from(home).join(format!("nvdriver-test/vbios/gp100-{card}.rom")))
 }
 
 fn read_rom(card: &str) -> Option<Vec<u8>> {
-    let home = std::env::var_os("HOME").expect("HOME must be set to locate the GP100 ROM fixtures");
-    let path = std::path::PathBuf::from(home).join(format!("nvdriver-test/vbios/gp100-{card}.rom"));
+    let path = rom_fixture_path(card)?;
     let rom = match std::fs::read(&path) {
         Ok(rom) => rom,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return None,
@@ -126,7 +137,7 @@ fn check(card: &str, rom: &[u8]) -> (u8, u8) {
         domains.count(clock::SLAVE),
         domains.count(clock::FIXED),
         domains.hal,
-        clocks.programs.programs().len(),
+        clocks.programs.len(),
         clocks.programs.domain_source(gpc),
         clocks.flls.count(),
         clocks.flls.count_on(0),

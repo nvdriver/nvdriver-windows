@@ -20,7 +20,7 @@ use super::gp100_cold_devinit::{self as seq, Limits, Phase, PlanError, RunError}
 use super::gp100_cold_devinit_pio::{self as pio, Backend, Io};
 use super::gp100_vbios_devinit as vbios;
 use crate::mmu::vram;
-use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 /// Bring-up notes `0x4c47_0350..0x4c47_035f` (next to the GP100 runtime's `0x4c47_03xx`).
 pub mod note {
@@ -250,14 +250,130 @@ pub trait Latch {
 
 /// One latch slot per PCI domain/bus/device seen in this module lifetime.
 const SLOTS: usize = 16;
-static KEYS: [AtomicU64; SLOTS] = [const { AtomicU64::new(0) }; SLOTS];
-/// 0 free, 1 attempt running (or abandoned), 2 succeeded, 3 failed, 4 succeeded and the
-/// machine slept since.
-static STATES: [AtomicU32; SLOTS] = [const { AtomicU32::new(0) }; SLOTS];
 const RUNNING: u32 = 1;
 const SUCCEEDED: u32 = 2;
 const FAILED: u32 = 3;
 const SLEPT: u32 = 4;
+
+struct LatchLockGuard<'a>(&'a AtomicBool);
+
+impl Drop for LatchLockGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+/// Fixed-size per-device one-shot latch table with atomic lookup-and-insert.
+pub(super) struct LatchTable {
+    lock: AtomicBool,
+    keys: [AtomicU64; SLOTS],
+    /// 0 free, 1 attempt running (or abandoned), 2 succeeded, 3 failed, 4 succeeded and the
+    /// machine slept since.
+    states: [AtomicU32; SLOTS],
+}
+
+impl LatchTable {
+    pub(super) const fn new() -> Self {
+        Self {
+            lock: AtomicBool::new(false),
+            keys: [const { AtomicU64::new(0) }; SLOTS],
+            states: [const { AtomicU32::new(0) }; SLOTS],
+        }
+    }
+
+    fn lock(&self) -> LatchLockGuard<'_> {
+        while self
+            .lock
+            .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_err()
+        {
+            core::hint::spin_loop();
+        }
+        LatchLockGuard(&self.lock)
+    }
+
+    fn slot(&self, key: u64) -> Option<usize> {
+        self.keys
+            .iter()
+            .position(|k| k.load(Ordering::Acquire) == key)
+    }
+
+    pub(super) fn attempted(&self, key: u64) -> Option<bool> {
+        match self.states[self.slot(key)?].load(Ordering::Acquire) {
+            SUCCEEDED => Some(true),
+            SLEPT => None,
+            _ => Some(false),
+        }
+    }
+
+    pub(super) fn claim(&self, key: u64) -> bool {
+        let _guard = self.lock();
+        if let Some(slot) = self.slot(key) {
+            return self.states[slot]
+                .compare_exchange(SLEPT, RUNNING, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok();
+        }
+        for (slot, entry) in self.keys.iter().enumerate() {
+            if entry.load(Ordering::Relaxed) == 0 {
+                // Publish RUNNING before exposing the key so lock-free readers never see
+                // an assigned key with state 0.
+                self.states[slot].store(RUNNING, Ordering::Release);
+                entry.store(key, Ordering::Release);
+                return true;
+            }
+        }
+        false
+    }
+
+    pub(super) fn finish(&self, key: u64, ok: bool) {
+        if let Some(slot) = self.slot(key) {
+            self.states[slot].store(if ok { SUCCEEDED } else { FAILED }, Ordering::Release);
+        }
+    }
+
+    pub(super) fn system_resume(&self, key: u64) {
+        if let Some(slot) = self.slot(key) {
+            let _ = self.states[slot].compare_exchange(
+                SUCCEEDED,
+                SLEPT,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            );
+        }
+    }
+
+    pub(super) fn retire_if_started<E>(
+        &self,
+        key: u64,
+        mut read: impl FnMut(u32) -> Result<u32, E>,
+    ) {
+        let Some(slot) = self.slot(key) else { return };
+        if self.states[slot].load(Ordering::Acquire) != SLEPT {
+            return;
+        }
+        let mut word = |register| read(register).ok().filter(|&value| !sentinel(value));
+        if word(POST).is_some_and(|post| post & POST_DONE != 0)
+            && word(CSTATUS).is_some_and(|cstatus| cstatus != 0)
+        {
+            let _ = self.states[slot].compare_exchange(
+                SLEPT,
+                SUCCEEDED,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            );
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn count_key(&self, key: u64) -> usize {
+        self.keys
+            .iter()
+            .filter(|k| k.load(Ordering::Acquire) == key)
+            .count()
+    }
+}
+
+static LATCH_TABLE: LatchTable = LatchTable::new();
 
 /// The latch the driver uses, keyed by `domain_bus_device + 1` (never 0). A device whose slot
 /// is taken has had an attempt. Only [`DeviceLatch::system_resume`] after a successful one
@@ -274,80 +390,34 @@ impl DeviceLatch {
         }
     }
 
-    fn slot(&self) -> Option<usize> {
-        KEYS.iter()
-            .position(|k| k.load(Ordering::Acquire) == self.key)
-    }
-
     /// The machine resumes from S3/S4. A card we started may have lost its power and be as
     /// cold as after a power cut, so the next open may start it again; `classify` still asks
     /// for the exact power-on state first. Nouveau (`nvkm_devinit_fini`) forces the POST on
     /// every resume. A failed or unfinished attempt stays spent.
     pub fn system_resume(&self) {
-        if let Some(slot) = self.slot() {
-            let _ = STATES[slot].compare_exchange(
-                SUCCEEDED,
-                SLEPT,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            );
-        }
+        LATCH_TABLE.system_resume(self.key);
     }
 
     /// Takes back what [`DeviceLatch::system_resume`] allowed when the card reads as started:
     /// the sleep left it its power, so a later loss (D3cold at a runtime suspend) is not the
     /// sleep's. A card that does not read as started keeps it for its next open. Without an
     /// unused permission `read` is not called.
-    pub fn retire_if_started<E>(&self, mut read: impl FnMut(u32) -> Result<u32, E>) {
-        let Some(slot) = self.slot() else { return };
-        if STATES[slot].load(Ordering::Acquire) != SLEPT {
-            return;
-        }
-        let mut word = |register| read(register).ok().filter(|&value| !sentinel(value));
-        if word(POST).is_some_and(|post| post & POST_DONE != 0)
-            && word(CSTATUS).is_some_and(|cstatus| cstatus != 0)
-        {
-            let _ = STATES[slot].compare_exchange(
-                SLEPT,
-                SUCCEEDED,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            );
-        }
+    pub fn retire_if_started<E>(&self, read: impl FnMut(u32) -> Result<u32, E>) {
+        LATCH_TABLE.retire_if_started(self.key, read);
     }
 }
 
 impl Latch for DeviceLatch {
     fn attempted(&self) -> Option<bool> {
-        match STATES[self.slot()?].load(Ordering::Acquire) {
-            SUCCEEDED => Some(true),
-            SLEPT => None,
-            _ => Some(false),
-        }
+        LATCH_TABLE.attempted(self.key)
     }
 
     fn claim(&mut self) -> bool {
-        if let Some(slot) = self.slot() {
-            return STATES[slot]
-                .compare_exchange(SLEPT, RUNNING, Ordering::AcqRel, Ordering::Acquire)
-                .is_ok();
-        }
-        for (slot, key) in KEYS.iter().enumerate() {
-            if key
-                .compare_exchange(0, self.key, Ordering::AcqRel, Ordering::Acquire)
-                .is_ok()
-            {
-                STATES[slot].store(RUNNING, Ordering::Release);
-                return true;
-            }
-        }
-        false
+        LATCH_TABLE.claim(self.key)
     }
 
     fn finish(&mut self, ok: bool) {
-        if let Some(slot) = self.slot() {
-            STATES[slot].store(if ok { SUCCEEDED } else { FAILED }, Ordering::Release);
-        }
+        LATCH_TABLE.finish(self.key, ok);
     }
 }
 
