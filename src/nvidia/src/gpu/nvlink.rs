@@ -376,11 +376,11 @@ pub fn encode_status_gv100_with_pci(
     caps: Option<Gv100NvlinkCaps>,
     out: &mut [u8],
 ) -> NvStatus {
+    if out.len() < STATUS_PARAMS_BYTES_580 {
+        return NvStatus(0x3a);
+    }
     let st = if let Some(caps) = caps {
         let mask = caps.enabled;
-        if out.len() < 0x1a {
-            return NvStatus(0x3a);
-        }
         zero(&mut out[8..24]);
         idx::put_u32(out, 0, u32::from(mask));
         out[8] = 1;
@@ -685,7 +685,7 @@ impl NvswitchPortDescriptor {
 }
 
 /// FLA (Fabric Linear Address) ingress routing entry mapping a target FLA range
-/// to an egress port mask on an NVSwitch.
+/// to an egress port mask on an NVSwitch (up to 128 ports, covering 72-port NVSwitch4).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct NvswitchFlaRoute {
     pub valid: bool,
@@ -693,7 +693,7 @@ pub struct NvswitchFlaRoute {
     pub fla_size: u64,
     pub target_node_id: u16,
     pub target_gpu_id: u16,
-    pub egress_port_mask: u64,
+    pub egress_port_mask: u128,
 }
 
 impl NvswitchFlaRoute {
@@ -728,7 +728,7 @@ pub struct SharpMulticastGroup {
     pub group_id: u16,
     pub mc_fla_base: u64,
     pub mc_fla_size: u64,
-    pub member_port_mask: u64,
+    pub member_port_mask: u128,
     pub sharp_reduction_ops: u32,
 }
 
@@ -754,6 +754,16 @@ pub struct NvswitchRoutingTable {
     pub caps: NvswitchCapabilities,
     pub routes: [NvswitchFlaRoute; MAX_SWITCH_ROUTES],
     pub sharp_groups: [SharpMulticastGroup; MAX_SHARP_GROUPS],
+}
+
+const fn valid_port_mask(port_count: u8) -> u128 {
+    if port_count == 0 {
+        0
+    } else if port_count >= 128 {
+        u128::MAX
+    } else {
+        (1u128 << port_count) - 1
+    }
 }
 
 impl NvswitchRoutingTable {
@@ -784,9 +794,11 @@ impl NvswitchRoutingTable {
         if !self.caps.supports_fla_routing {
             return NvStatus(0x56); // NV_ERR_NOT_SUPPORTED
         }
+        let valid_ports = valid_port_mask(self.caps.port_count);
         if !route.valid
             || route.fla_size == 0
             || route.egress_port_mask == 0
+            || (route.egress_port_mask & !valid_ports) != 0
             || route.fla_base.checked_add(route.fla_size).is_none()
         {
             return NvStatus(0x1f); // NV_ERR_INVALID_ARGUMENT
@@ -800,7 +812,7 @@ impl NvswitchRoutingTable {
         NvStatus(0x1a) // NV_ERR_INSUFFICIENT_RESOURCES
     }
 
-    pub fn lookup_fla_egress_mask(&self, fla_addr: u64) -> Option<u64> {
+    pub fn lookup_fla_egress_mask(&self, fla_addr: u64) -> Option<u128> {
         for slot in self.routes.iter() {
             if slot.contains(fla_addr) {
                 return Some(slot.egress_port_mask);
@@ -813,14 +825,16 @@ impl NvswitchRoutingTable {
         &mut self,
         mc_fla_base: u64,
         mc_fla_size: u64,
-        member_port_mask: u64,
+        member_port_mask: u128,
         sharp_reduction_ops: u32,
     ) -> Result<u16, NvStatus> {
         if !self.caps.supports_multicast_fla || self.caps.sharp_version == 0 {
             return Err(NvStatus(0x56)); // NV_ERR_NOT_SUPPORTED
         }
+        let valid_ports = valid_port_mask(self.caps.port_count);
         if mc_fla_size == 0
             || member_port_mask == 0
+            || (member_port_mask & !valid_ports) != 0
             || mc_fla_base.checked_add(mc_fla_size).is_none()
         {
             return Err(NvStatus(0x1f)); // NV_ERR_INVALID_ARGUMENT
@@ -1005,5 +1019,63 @@ mod tests {
             rt.alloc_sharp_group(u64::MAX - 0x100, 0x1000, 1, 1),
             Err(NvStatus(0x1f))
         );
+
+        // Ports 64..71 are addressable on 72-port BlackwellNvswitch4; bit 72 is rejected.
+        let port71 = 1u128 << 71;
+        let port72 = 1u128 << 72;
+        assert_eq!(
+            rt.install_fla_route(NvswitchFlaRoute {
+                valid: true,
+                fla_base: 0x0003_0000_0000,
+                fla_size: 0x0000_1000_0000,
+                target_node_id: 4,
+                target_gpu_id: 7,
+                egress_port_mask: port71,
+            }),
+            NvStatus::OK
+        );
+        assert_eq!(rt.lookup_fla_egress_mask(0x0003_0000_0000), Some(port71));
+        assert_eq!(
+            rt.install_fla_route(NvswitchFlaRoute {
+                valid: true,
+                fla_base: 0x0004_0000_0000,
+                fla_size: 0x0000_1000_0000,
+                target_node_id: 4,
+                target_gpu_id: 7,
+                egress_port_mask: port72,
+            }),
+            NvStatus(0x1f)
+        );
+        let gid_hi = rt
+            .alloc_sharp_group(0x0050_0000_0000, 0x1000_0000, port71, 0x7)
+            .unwrap();
+        assert_eq!(rt.free_sharp_group(gid_hi), NvStatus::OK);
+        assert_eq!(
+            rt.alloc_sharp_group(0x0050_0000_0000, 0x1000_0000, port72, 0x7),
+            Err(NvStatus(0x1f))
+        );
+    }
+
+    #[test]
+    fn gv100_status_rejects_short_buffers_without_partial_writes() {
+        let links = [NvlinkLiveLinkInfo::default(); 6];
+        let remotes = [0u32; 6];
+        let caps = Gv100NvlinkCaps {
+            discovered: 0x3f,
+            enabled: 0x3f,
+            bridge_sensable: 0,
+            bridged: 0,
+        };
+        let mut short = [0xa5u8; 64];
+        assert_eq!(
+            encode_status_gv100_with_pci(0x1234, 0, &links, &remotes, None, &mut short),
+            NvStatus(0x3a)
+        );
+        assert_eq!(short, [0xa5u8; 64]);
+        assert_eq!(
+            encode_status_gv100_with_pci(0x1234, 0, &links, &remotes, Some(caps), &mut short),
+            NvStatus(0x3a)
+        );
+        assert_eq!(short, [0xa5u8; 64]);
     }
 }
