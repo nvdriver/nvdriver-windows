@@ -62,11 +62,19 @@ pub fn pmu_i2c_read_reg16_be<S: pmu_fbq::Io>(
         return Err(I2cError::InvalidPort);
     }
     let mut req = encode_rx_reg16(port, addr_7bit, reg, speed_khz);
-    let status = transport
-        .execute_with_scratch(io, Queue::Low, &mut req, SCRATCH_ALIGNED_REG16_BYTES)
-        .map_err(|_| I2cError::BusError)?;
+    let outcome = transport.execute_with_scratch_outcome(
+        io,
+        Queue::Low,
+        &mut req,
+        SCRATCH_ALIGNED_REG16_BYTES,
+        None,
+    );
+    let status = outcome.status.map_err(|_| I2cError::BusError)?;
     if status != NvStatus::OK {
         return Err(map_pmu_status(status, req[5]));
+    }
+    if !outcome.has_clean_caller_reply() {
+        return Err(I2cError::BusError);
     }
     let mut raw = [0u8; 4];
     io.surface_read(SURFACE_I2C_OFFSET, &mut raw)
@@ -218,6 +226,8 @@ mod tests {
         fw_error: Option<(u8, u8)>,
         shunt_val: u16,
         bus_val: u16,
+        reply_flags: u8,
+        msg_number: u16,
         seen_regs: vec::Vec<u8>,
     }
 
@@ -233,6 +243,8 @@ mod tests {
                 fw_error: None,
                 shunt_val: 0x0fa0,
                 bus_val: 0x01f4,
+                reply_flags: 0,
+                msg_number: 1,
                 seen_regs: vec::Vec::new(),
             }
         }
@@ -261,10 +273,20 @@ mod tests {
             msg[1] = 0x18;
             msg[5] = 0x0f;
             msg[6] = 0x04;
-            msg[0x0a..0x0c].copy_from_slice(&0x14u16.to_le_bytes());
+            let length: u16 = 0x14;
+            msg[0x0a..0x0c].copy_from_slice(&length.to_le_bytes());
+            let number = self.msg_number;
+            self.msg_number = self.msg_number.wrapping_add(1);
+            msg[0x0c..0x0e].copy_from_slice(&number.to_le_bytes());
             msg[0x14] = seq;
-            msg[0x15] = 0;
+            msg[0x15] = self.reply_flags;
             msg[0x16] = msg_status;
+            // Compute 16-bit additive two's-complement checksum over the covered MSGQ frame.
+            let covered = ((usize::from(length) + 7) & !3).min(msg.len());
+            let sum = msg[..covered].chunks_exact(2).fold(0u16, |acc, w| {
+                acc.wrapping_add(u16::from_le_bytes([w[0], w[1]]))
+            });
+            msg[0x0e..0x10].copy_from_slice(&sum.wrapping_neg().to_le_bytes());
             let off = pmu_fbq::MSGQ_OFFSET as usize
                 + (self.msgq_head as usize) * (pmu_fbq::MESSAGE_ELEMENT as usize);
             self.surface[off..off + msg.len()].copy_from_slice(&msg);
@@ -559,5 +581,20 @@ mod tests {
             bytes: 0x2000,
         };
         assert!(CarveLayout::from_vram(Some(vram), vram, &[], &[overflow]).is_none());
+    }
+
+    #[test]
+    fn pmu_i2c_read_reg16_be_rejects_private_short_reply_without_reading_stale_surface() {
+        let mut io = MockPmuI2c::new();
+        let mut transport = io.init_transport();
+        // Seed recognizable bytes in the I2C surface slot and configure a PrivateShort reply
+        // (`flags & 2 != 0`) with `msg_status == OK` and `req[5] == 0`.
+        io.surface[SURFACE_I2C_OFFSET as usize..SURFACE_I2C_OFFSET as usize + 2]
+            .copy_from_slice(&0x1234u16.to_be_bytes());
+        io.reply_flags = 0x02;
+        assert_eq!(
+            pmu_i2c_read_reg16_be(&mut io, &mut transport, 2, 0x40, 0x02, 100),
+            Err(I2cError::BusError)
+        );
     }
 }

@@ -1580,39 +1580,37 @@ pub fn init_volt_set_voltage_rpc(
     le::set::u32(rpc, 0x20, clamped_uv);
 }
 
-/// VBIOS `BIT 'P'` (`0x50`) Performance Table pointers parsed from a GPU's VBIOS ROM
-/// (`_nv060700rm` / `_nv016598rm`, `GPU_PREREQ` 6/7 V/F init).
+/// VBIOS `BIT 'P'` (`0x50`, v2) Performance Table pointers parsed from a GV100 VBIOS ROM,
+/// matching the verified `gv100_pmu_tables` BIT `'P'` slot offsets (`0x00`, `0x20`, `0x68`,
+/// `0x6c`, `0x70`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct BitPerfTables {
+    /// BIT `'P'` `+0x00`: PSTATE table pointer.
     pub pstate_ptr: u32,
-    pub vfe_var_ptr: u32,
-    pub vfe_equ_ptr: u32,
+    /// BIT `'P'` `+0x20`: combined VFE (variable + equation) table pointer.
+    pub vfe_ptr: u32,
+    /// BIT `'P'` `+0x68`: VOLT_RAIL table pointer.
     pub volt_rail_ptr: u32,
+    /// BIT `'P'` `+0x6c`: VOLT_DEVICE table pointer.
     pub volt_device_ptr: u32,
+    /// BIT `'P'` `+0x70`: VOLT_POLICY table pointer.
     pub volt_policy_ptr: u32,
-    pub clk_domain_ptr: u32,
-    pub clk_prog_ptr: u32,
-    pub clk_vf_point_ptr: u32,
 }
 
 impl BitPerfTables {
-    /// Parses a VBIOS `BIT 'P'` (`0x50`) token payload (v2, >= 0x64 bytes) to extract
-    /// the ROM offsets of the VOLT, VFE, and CLK BOARDOBJGRP tables.
+    /// Parses a VBIOS `BIT 'P'` (`0x50`) v2 token payload (`>= 0x74` bytes) to extract
+    /// the ROM offsets of the PSTATE, combined VFE, and VOLT BOARDOBJGRP tables.
     pub fn parse_bit_p_token(token: &[u8]) -> Option<Self> {
-        if token.len() < 0x5c {
+        if token.len() < 0x74 {
             return None;
         }
         let rd32 = |off: usize| -> u32 { le::get::u32(token, off).unwrap_or(0) };
         Some(Self {
             pstate_ptr: rd32(0x00),
-            vfe_var_ptr: rd32(0x40),
-            vfe_equ_ptr: rd32(0x44),
-            volt_rail_ptr: rd32(0x4c),
-            volt_device_ptr: rd32(0x50),
-            volt_policy_ptr: rd32(0x54),
-            clk_domain_ptr: rd32(0x28),
-            clk_prog_ptr: rd32(0x2c),
-            clk_vf_point_ptr: rd32(0x30),
+            vfe_ptr: rd32(0x20),
+            volt_rail_ptr: rd32(0x68),
+            volt_device_ptr: rd32(0x6c),
+            volt_policy_ptr: rd32(0x70),
         })
     }
 }
@@ -1626,23 +1624,25 @@ pub struct VfInitStep {
     pub class_id: u8,
 }
 
-/// Exact 580.178.04 PMU V/F BOARDOBJGRP + LOAD sequence (`VFE -> THERM -> VOLT -> CLK -> PERF`).
+/// Exact 580.178.04 PMU V/F BOARDOBJGRP + LOAD sequence (`VFE -> THERM -> VOLT -> CLK`).
+/// Reuses the verified companion unit and class constants (`pmu_vfe::UNIT_PERF = 0x13`,
+/// `UNIT_THERM = 0x14`, `UNIT_VOLT = 0x0e`, `pmu_clk_groups::UNIT_CLK = 0x0d`).
 pub const GV100_VF_INIT_SEQUENCE: [VfInitStep; 10] = [
     VfInitStep {
-        unit_id: 0x0b,
-        func_id: 0x00,
-        class_id: 0x01,
-    }, // PERF VFE_VAR
+        unit_id: super::pmu_vfe::UNIT_PERF,
+        func_id: FUNC_BOARDOBJ_GRP_CMD,
+        class_id: 0x01, // PERF VFE_VAR
+    },
     VfInitStep {
-        unit_id: 0x0b,
-        func_id: 0x00,
-        class_id: 0x02,
-    }, // PERF VFE_EQU
+        unit_id: super::pmu_vfe::UNIT_PERF,
+        func_id: FUNC_BOARDOBJ_GRP_CMD,
+        class_id: 0x02, // PERF VFE_EQU
+    },
     VfInitStep {
-        unit_id: 0x08,
-        func_id: 0x00,
-        class_id: 0x01,
-    }, // THERM_DEVICE
+        unit_id: UNIT_THERM,
+        func_id: FUNC_BOARDOBJ_GRP_CMD,
+        class_id: CLASS_THERM_DEVICE,
+    },
     VfInitStep {
         unit_id: UNIT_VOLT,
         func_id: FUNC_BOARDOBJ_GRP_CMD,
@@ -1664,20 +1664,20 @@ pub const GV100_VF_INIT_SEQUENCE: [VfInitStep; 10] = [
         class_id: 0,
     },
     VfInitStep {
-        unit_id: 0x0c,
-        func_id: 0x00,
-        class_id: 0x01,
-    }, // CLK_DOMAIN
+        unit_id: super::pmu_clk_groups::UNIT_CLK,
+        func_id: FUNC_BOARDOBJ_GRP_CMD,
+        class_id: super::pmu_clk_groups::ClkGroup::Domain as u8,
+    },
     VfInitStep {
-        unit_id: 0x0c,
-        func_id: 0x00,
-        class_id: 0x02,
-    }, // CLK_PROG
+        unit_id: super::pmu_clk_groups::UNIT_CLK,
+        func_id: FUNC_BOARDOBJ_GRP_CMD,
+        class_id: super::pmu_clk_groups::ClkGroup::Prog as u8,
+    },
     VfInitStep {
-        unit_id: 0x0c,
-        func_id: 0x00,
-        class_id: 0x03,
-    }, // CLK_VF_POINT
+        unit_id: super::pmu_clk_groups::UNIT_CLK,
+        func_id: FUNC_BOARDOBJ_GRP_CMD,
+        class_id: super::pmu_clk_groups::ClkGroup::VfPoint as u8,
+    },
 ];
 
 #[cfg(test)]
@@ -2598,20 +2598,37 @@ mod tests {
 
     #[test]
     fn bit_p_perf_table_parser_and_vf_init_sequence_match_580_rea() {
-        let mut token = [0u8; 0x64];
-        token[0x28..0x2c].copy_from_slice(&0x1000u32.to_le_bytes());
-        token[0x40..0x44].copy_from_slice(&0x2000u32.to_le_bytes());
-        token[0x4c..0x50].copy_from_slice(&0x3000u32.to_le_bytes());
-        token[0x50..0x54].copy_from_slice(&0x3100u32.to_le_bytes());
-        token[0x54..0x58].copy_from_slice(&0x3200u32.to_le_bytes());
+        // Short payloads below 0x74 must be rejected.
+        assert!(BitPerfTables::parse_bit_p_token(&[0u8; 0x64]).is_none());
+        let mut token = [0u8; 0x74];
+        token[0x00..0x04].copy_from_slice(&0x1000u32.to_le_bytes());
+        token[0x20..0x24].copy_from_slice(&0x2000u32.to_le_bytes());
+        token[0x68..0x6c].copy_from_slice(&0x3000u32.to_le_bytes());
+        token[0x6c..0x70].copy_from_slice(&0x3100u32.to_le_bytes());
+        token[0x70..0x74].copy_from_slice(&0x3200u32.to_le_bytes());
         let parsed = BitPerfTables::parse_bit_p_token(&token).unwrap();
-        assert_eq!(parsed.clk_domain_ptr, 0x1000);
-        assert_eq!(parsed.vfe_var_ptr, 0x2000);
+        assert_eq!(parsed.pstate_ptr, 0x1000);
+        assert_eq!(parsed.vfe_ptr, 0x2000);
         assert_eq!(parsed.volt_rail_ptr, 0x3000);
         assert_eq!(parsed.volt_device_ptr, 0x3100);
         assert_eq!(parsed.volt_policy_ptr, 0x3200);
         assert_eq!(GV100_VF_INIT_SEQUENCE.len(), 10);
+        assert_eq!(
+            GV100_VF_INIT_SEQUENCE[0].unit_id,
+            crate::gpu::pmu_vfe::UNIT_PERF
+        );
+        assert_eq!(GV100_VF_INIT_SEQUENCE[2].unit_id, UNIT_THERM);
+        assert_eq!(GV100_VF_INIT_SEQUENCE[2].class_id, CLASS_THERM_DEVICE);
+        assert_eq!(GV100_VF_INIT_SEQUENCE[6].unit_id, UNIT_VOLT);
         assert_eq!(GV100_VF_INIT_SEQUENCE[6].func_id, FUNC_VOLT_LOAD);
+        assert_eq!(
+            GV100_VF_INIT_SEQUENCE[9].unit_id,
+            crate::gpu::pmu_clk_groups::UNIT_CLK
+        );
+        assert_eq!(
+            GV100_VF_INIT_SEQUENCE[9].class_id,
+            crate::gpu::pmu_clk_groups::ClkGroup::VfPoint as u8
+        );
     }
 
     #[test]

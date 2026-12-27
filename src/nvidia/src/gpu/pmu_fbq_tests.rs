@@ -213,6 +213,22 @@ impl Io for Model {
         Ok(())
     }
 
+    fn surface_write_command(
+        &mut self,
+        offset: u32,
+        header: &[u8; REQUEST_OFFSET as usize],
+        request: &[u8],
+    ) -> Result<(), NvStatus> {
+        let mut element = vec![0u8; COMMAND_ELEMENT as usize];
+        let end = header.len() + request.len();
+        element[..header.len()].copy_from_slice(header);
+        element
+            .get_mut(header.len()..end)
+            .ok_or(INVALID_STATE)?
+            .copy_from_slice(request);
+        self.surface_write(offset, &element)
+    }
+
     fn bus_flush(&mut self) -> Result<(), NvStatus> {
         self.trace.push("kb:3".to_string());
         Ok(())
@@ -2461,7 +2477,7 @@ fn voltage_authority_lost_on_dirty_shutdown_stays_lost_on_same_transport() {
             Ok(NvStatus::OK)
         };
         assert!(!transport.has_lost_voltage_authority());
-        for number in 1..=2 {
+        for _restart in 0..2 {
             transport.shut_down();
             assert_eq!(transport.cancelled_mask, 0);
             assert_eq!(transport.pending, None);
@@ -2517,7 +2533,7 @@ fn voltage_authority_lost_on_dirty_shutdown_stays_lost_on_same_transport() {
             );
             assert_eq!(raw, build_pmu_fan_load_rpc(true));
             assert!(model.trace.is_empty() && model.published_lpq.is_empty());
-            model.replies = vec![(1, 1, number, 0, 0, 0, 4)];
+            model.replies = vec![(1, 1, 1, 0, 0, 0, 4)];
             assert_eq!(
                 transport.execute_outcome(&mut model, &mut build_volt_rail_get_voltage_rpc(0)),
                 outcome_of(Ok(NvStatus::OK), true, ReplyCopy::CallerFull, false)
@@ -5382,4 +5398,37 @@ fn publish_rejects_a_discordant_occupied_or_out_of_range_command_head() {
     );
     assert_eq!(model.element(0), low0.as_slice());
     assert_eq!(model.registers[&HPQ_HEAD], ELEMENTS);
+}
+
+#[test]
+fn receive_init_after_shutdown_resets_region_sent_and_next_number() {
+    let (mut model, mut transport) = ready();
+    let tail = model.registers[&MSGQ_TAIL];
+    model.replies = vec![(1, tail, 1, 0, 0, 0, 4), (2, tail + 1, 2, 0, 0, 0, 4)];
+    assert_eq!(
+        transport.falcon_request(&mut model, FALCON_FECS, 0, (1, 0)),
+        Ok(NvStatus::OK)
+    );
+    assert!(transport.region_sent());
+    assert_eq!(transport.next_number, 3);
+
+    // Clean shutdown followed by a fresh PMU init must reset per-session framing and ACR
+    // region tracking so the restarted PMU receives the region descriptor again and sequence
+    // numbering restarts at 1.
+    transport.shut_down();
+    let mut restarted = Model::new(0);
+    restarted.surface[MSGQ_OFFSET as usize..][..MESSAGE_ELEMENT as usize]
+        .copy_from_slice(&init_message(&BTreeMap::new()));
+    assert_eq!(transport.receive_init(&mut restarted), Ok(NvStatus::OK));
+    assert!(!transport.region_sent());
+    assert_eq!(transport.next_number, 1);
+
+    let tail2 = restarted.registers[&MSGQ_TAIL];
+    restarted.replies = vec![(1, tail2, 1, 0, 0, 0, 4), (2, tail2 + 1, 2, 0, 0, 0, 4)];
+    assert_eq!(
+        transport.falcon_request(&mut restarted, FALCON_FECS, 0, (1, 0)),
+        Ok(NvStatus::OK)
+    );
+    assert!(transport.region_sent());
+    assert_eq!(transport.next_number, 3);
 }

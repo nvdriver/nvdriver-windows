@@ -1248,15 +1248,16 @@ impl Gv100ThermalChannelReferences<'_> {
     /// Admission is required for each resolved non-device-0 channel. Mapped
     /// but unsupported devices cannot be skipped. A refusal leaves `out` intact.
     /// Admission is a host gate with no stock equivalent (stock divergence SD-105).
-    #[cfg(not(target_os = "none"))]
+    /// Takes caller-owned `scratch` so kernel callers stay within the 1,024-byte stack limit.
     pub fn write_therm_channel_group_image(
         &self,
         skip_missing_devices: bool,
         mut admit: impl FnMut(u8, Gv100ThermalChannelReference) -> bool,
+        scratch: &mut [u8; GV100_THERM_CHANNEL_GROUP_BYTES],
         out: &mut [u8; GV100_THERM_CHANNEL_GROUP_BYTES],
     ) -> Option<u32> {
-        let mut image = [0; GV100_THERM_CHANNEL_GROUP_BYTES];
-        let mask = self.tables.write_group_image(&mut image, |slot, dst| {
+        le::idx::zero(scratch);
+        let mask = self.tables.write_group_image(scratch, |slot, dst| {
             let Some(row) = self.tables.channels.at(usize::from(slot)) else {
                 return Some(false);
             };
@@ -1275,7 +1276,7 @@ impl Gv100ThermalChannelReferences<'_> {
                 Some(true)
             }
         })?;
-        le::idx::copy(out, &image);
+        le::idx::copy(out, scratch);
         Some(mask)
     }
 }

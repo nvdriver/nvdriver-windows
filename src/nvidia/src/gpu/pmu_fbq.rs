@@ -361,14 +361,25 @@ pub trait Io {
         header: &[u8; REQUEST_OFFSET as usize],
         request: &[u8],
     ) -> Result<(), NvStatus> {
-        let mut element = [0u8; COMMAND_ELEMENT as usize];
-        let end = header.len() + request.len();
-        element[..header.len()].copy_from_slice(header);
-        element
-            .get_mut(header.len()..end)
-            .ok_or(INVALID_STATE)?
-            .copy_from_slice(request);
-        self.surface_write(offset, &element)
+        let end = header
+            .len()
+            .checked_add(request.len())
+            .ok_or(INVALID_STATE)?;
+        if end > COMMAND_ELEMENT as usize {
+            return Err(INVALID_STATE);
+        }
+        self.surface_write(offset, header)?;
+        if !request.is_empty() {
+            self.surface_write(offset + REQUEST_OFFSET, request)?;
+        }
+        let zeros = [0u8; 64];
+        let mut pos = end;
+        while pos < COMMAND_ELEMENT as usize {
+            let chunk = (COMMAND_ELEMENT as usize - pos).min(zeros.len());
+            self.surface_write(offset + pos as u32, &zeros[..chunk])?;
+            pos += chunk;
+        }
+        Ok(())
     }
     /// KernelBus+4a8 with argument 3 after a command element was written.
     fn bus_flush(&mut self) -> Result<(), NvStatus>;
@@ -518,17 +529,32 @@ pub fn command_header_with_scratch(
 
 /// The command element the original builds for a request: the header, the
 /// request and zeros.
+/// Writes one FBQ command element into caller-owned storage without allocating a
+/// 2 KiB buffer on the kernel stack.
+pub fn write_command_element_into(
+    out: &mut [u8; COMMAND_ELEMENT as usize],
+    index: u32,
+    heap_offset: u16,
+    sequence: u8,
+    request: &[u8],
+) -> Option<u16> {
+    let (header, heap_bytes) = command_header(index, heap_offset, sequence, request)?;
+    crate::le::idx::zero(out);
+    out[..REQUEST_OFFSET as usize].copy_from_slice(&header);
+    out[REQUEST_OFFSET as usize..REQUEST_OFFSET as usize + request.len()].copy_from_slice(request);
+    Some(heap_bytes)
+}
+
+#[cfg(test)]
 pub fn command_element(
     index: u32,
     heap_offset: u16,
     sequence: u8,
     request: &[u8],
 ) -> Option<([u8; COMMAND_ELEMENT as usize], u16)> {
-    let (header, heap_bytes) = command_header(index, heap_offset, sequence, request)?;
     let mut element = [0u8; COMMAND_ELEMENT as usize];
-    element[..REQUEST_OFFSET as usize].copy_from_slice(&header);
-    element[REQUEST_OFFSET as usize..REQUEST_OFFSET as usize + request.len()]
-        .copy_from_slice(request);
+    let heap_bytes =
+        write_command_element_into(&mut element, index, heap_offset, sequence, request)?;
     Some((element, heap_bytes))
 }
 
@@ -1116,6 +1142,11 @@ impl Transport {
         )
         .ok();
         self.falcon_value = message.falcon_value;
+        // Reset session-local framing and ACR region tracking for the new PMU
+        // session while preserving sticky safety latches (`voltage_authority_lost`,
+        // `falcon_halted`).
+        self.region_sent = false;
+        self.next_number = 1;
         // Consume rollover permission and invalidate any prior `Loaded`
         // acknowledgement before `ready = true` becomes visible, including if
         // `io.init_done()` subsequently returns `Err` (stock divergence SD-29).

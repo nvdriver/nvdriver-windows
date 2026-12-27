@@ -1901,6 +1901,7 @@ fn thermal_channel_group_image_requires_admission_and_publishes_atomically() {
             },
         };
         let mut admitted = 0u32;
+        let mut scratch = [0; GV100_THERM_CHANNEL_GROUP_BYTES];
         let result = view.write_therm_channel_group_image(
             skip_missing,
             |slot, reference| {
@@ -1909,6 +1910,7 @@ fn thermal_channel_group_image_requires_admission_and_publishes_atomically() {
                 admitted |= 1 << slot;
                 Some(slot) != decline
             },
+            &mut scratch,
             out,
         );
         (result, admitted)

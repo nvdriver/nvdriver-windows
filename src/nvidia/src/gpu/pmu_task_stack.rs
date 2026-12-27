@@ -1,30 +1,27 @@
 //! Full GV100 PMU Task Stack (`VFE` -> `THERM` -> `VOLT` -> `CLK` -> `PMGR` -> `PERF`).
 //!
 //! Coordinates the exact `580.178.04` PMU prerequisite initialization order so that:
-//! 1. `VFE` (`RM_PMU_UNIT_PERF = 0x09`) evaluates silicon voltage/frequency equations,
-//! 2. `THERM` (`RM_PMU_UNIT_THERM = 0x0d`) activates hardware thermal channels & policies,
+//! 1. `VFE` (`RM_PMU_UNIT_PERF = 0x13`) evaluates silicon voltage/frequency equations,
+//! 2. `THERM` (`RM_PMU_UNIT_THERM = 0x14`) activates hardware thermal channels & policies,
 //! 3. `VOLT` (`RM_PMU_UNIT_VOLT = 0x0e`) loads `VOLT_DEVICE` / `VOLT_RAIL` / `VOLT_POLICY`,
-//! 4. `CLK` (`RM_PMU_UNIT_CLK = 0x07`) loads `CLK_DOMAIN` / `CLK_PROG` / `CLK_VF_POINT`,
+//! 4. `CLK` (`RM_PMU_UNIT_CLK = 0x0d`) loads `CLK_DOMAIN` / `CLK_PROG` / `CLK_VF_POINT`,
 //! 5. `PMGR` (`RM_PMU_UNIT_PMGR = 0x18`) loads `PWR_DEVICE` / `PWR_CHANNEL` / `PWR_POLICY`
 //!    for real hardware power-limit capping (`nvidia-smi -pl`),
-//! 6. `PERF` (`RM_PMU_UNIT_PERF = 0x09`) enables dynamic V/F boost up to `1530 MHz`
+//! 6. `PERF` (`RM_PMU_UNIT_PERF = 0x13`) enables dynamic V/F boost up to `1530 MHz`
 //!    (`NDIV = 204`) with strict voltage-before-frequency ramping.
 
+pub use crate::gpu::pmu_clk_groups::UNIT_CLK;
 use crate::gpu::pmu_pmgr::{FUNC_PMGR_LOAD, UNIT_PMGR};
+pub use crate::gpu::pmu_vfe::{FUNC_VFE_LOAD, UNIT_PERF};
+pub use crate::gpu::pmu_volt::UNIT_THERM;
 use crate::gpu::pmu_volt::{
     clamp_safe_volt_uv, target_volt_uv_for_ndiv, BOOT_VOLT_UV, FUNC_VOLT_LOAD, MAX_VOLT_STEP_UV,
     UNIT_VOLT,
 };
 use nv_win_abi::NvStatus;
 
-/// Stock `580.178.04` PMU unit IDs (`rmpmucmdif.h`).
-pub const UNIT_CLK: u8 = 0x07;
-pub const UNIT_PERF: u8 = 0x09;
-pub const UNIT_THERM: u8 = 0x0d;
-
 /// Standard PMU RPC function IDs for task stack load.
 pub const FUNC_BOARDOBJ_GRP_CMD: u8 = 0x00;
-pub const FUNC_VFE_LOAD: u8 = 0x03;
 pub const FUNC_THERM_LOAD: u8 = 0x02;
 pub const FUNC_CLK_LOAD: u8 = 0x02;
 pub const FUNC_PERF_LOAD: u8 = 0x04;
@@ -265,5 +262,28 @@ mod tests {
         for s in &steps[1..down] {
             assert!(matches!(s, VfStep::SetVoltageUv(_)));
         }
+
+        // Cross-check encoded load RPC unit/func bytes against companion encoders.
+        let mut vfe_buf = [0u8; 16];
+        PmuLoadRpc::for_stage(PmuTaskStage::Vfe).encode(&mut vfe_buf);
+        let stock_vfe = crate::gpu::pmu_vfe::build_gv100_vfe_load_rpc(true);
+        assert_eq!(&vfe_buf[..3], &stock_vfe[..3]);
+        assert_eq!(
+            PmuTaskStage::Clk.unit_id(),
+            crate::gpu::pmu_clk_groups::UNIT_CLK
+        );
+        assert_eq!(
+            PmuTaskStage::Therm.unit_id(),
+            crate::gpu::pmu_volt::UNIT_THERM
+        );
+        assert_eq!(
+            PmuTaskStage::Volt.unit_id(),
+            crate::gpu::pmu_volt::UNIT_VOLT
+        );
+        assert_eq!(
+            PmuTaskStage::Pmgr.unit_id(),
+            crate::gpu::pmu_pmgr::UNIT_PMGR
+        );
+        assert_eq!(PmuTaskStage::Perf.unit_id(), crate::gpu::pmu_vfe::UNIT_PERF);
     }
 }

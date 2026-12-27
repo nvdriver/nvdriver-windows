@@ -351,6 +351,36 @@ const fn classify_boot_rail_uv(rail_uv: u32) -> RailCap {
     }
 }
 
+/// Highest GV100 GPC NDIV backed by a live `(VID0_PWM_0, VID0_PWM_1)` reading,
+/// or `None` when the reading is a bus error or carries an invalid duty/period.
+///
+/// Below [`V100_BOOT_RAIL_UV`] (`718.75 mV`), applies the conservative boot-rail
+/// derating from [`classify_boot_rail_uv`]. At or above [`V100_BOOT_RAIL_UV`],
+/// authorizes [`BOOT_VOLT_MAX_GPC_NDIV`] (`172` = `1290.0 MHz`) on the nominal boot
+/// rail and requires the [`pmu_volt::target_volt_uv_for_ndiv`] V/F curve voltage
+/// (`756.25..=900.0 mV`) for `173..=204` (`1297.5..=1530.0 MHz`).
+#[inline]
+pub const fn live_rail_max_gpc_ndiv(pwm0: u32, pwm1: u32) -> Option<u16> {
+    let Some(rail_uv) = vid_pwm_to_rail_uv(pwm0, pwm1) else {
+        return None;
+    };
+    match classify_boot_rail_uv(rail_uv) {
+        RailCap::Unknown => None,
+        RailCap::Derated(cap) => Some(cap),
+        RailCap::Nominal => {
+            let vf_cap = match pmu_volt::max_ndiv_for_volt_ceiling(MAX_SAFE_GPC_NDIV, rail_uv) {
+                Some(cap) => cap,
+                None => MIN_SAFE_GPC_NDIV,
+            };
+            if vf_cap > BOOT_VOLT_MAX_GPC_NDIV {
+                Some(vf_cap)
+            } else {
+                Some(BOOT_VOLT_MAX_GPC_NDIV)
+            }
+        }
+    }
+}
+
 /// Computes a conservative all-domain (`XBAR`/`NVD`/`SYS`/`GPC`) NDIV ceiling when the live
 /// GV100 `VID0_PWM` rail sits below Tesla V100's `0x43 / 0xa0` (`718.75 mV`) boot reference.
 ///
@@ -655,11 +685,6 @@ const fn is_bus_error(val: u32) -> bool {
 #[inline]
 fn rd<R: RegisterIo>(regs: &mut R, offset: u32) -> u32 {
     regs.read32(offset).unwrap_or(u32::MAX)
-}
-
-#[inline]
-fn wr<R: RegisterIo>(regs: &mut R, offset: u32, value: u32) {
-    let _ = regs.write32(offset, value);
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1001,11 +1026,7 @@ fn p0_targets(target_gpc: u16, rail_cap: u16) -> [u16; 4] {
 fn live_rail_supports_ndiv<R: RegisterIo>(regs: &mut R, target_ndiv: u16) -> bool {
     let pwm0 = rd(regs, VID0_PWM_0);
     let pwm1 = rd(regs, VID0_PWM_1);
-    match classify_boot_rail_cap(pwm0, pwm1) {
-        RailCap::Nominal => true,
-        RailCap::Derated(cap) => target_ndiv <= cap,
-        RailCap::Unknown => false,
-    }
+    live_rail_max_gpc_ndiv(pwm0, pwm1).is_some_and(|cap| target_ndiv <= cap)
 }
 
 #[inline]
@@ -1268,11 +1289,7 @@ pub fn boost_gv100_p0_capped<R: RegisterIo, D: FnMut(u32)>(
     // currently active NAFLLs (e.g. a live downclock retune), ramp those domains
     // DOWN first so a subsequent post-settle/rollback failure can never leave a
     // high clock running on a lowered voltage rail.
-    let pre_cap = match classify_boot_rail_cap(P0_VID_PERIOD, duty) {
-        RailCap::Nominal => u16::MAX,
-        RailCap::Derated(cap) => cap,
-        RailCap::Unknown => MIN_SAFE_GPC_NDIV,
-    };
+    let pre_cap = live_rail_max_gpc_ndiv(P0_VID_PERIOD, duty).unwrap_or(MIN_SAFE_GPC_NDIV);
     let [pre_xbar, pre_nvd, pre_sys, pre_gpc] = p0_targets(target_gpc_ndiv, pre_cap);
     let safe_down_targets = [
         orig_ndiv[0].min(pre_xbar).min(fabric_cap),
@@ -1303,19 +1320,17 @@ pub fn boost_gv100_p0_capped<R: RegisterIo, D: FnMut(u32)>(
 
     // Read back the actual hardware rail after the PWM write: on live GV100 silicon,
     // `VID0_PWM_0/1` is Level-3 PRIV-locked to PMU, so direct writes are dropped and
-    // low-voltage SKUs (Quadro GV100 `duty = 0x3b..0x3f`) stay below Tesla V100's `0x43`.
-    // Cap ALL FOUR NAFLL domains (`XBAR`, `NVD`, `SYS`, `GPC`) to the safe ceiling for
-    // the live rail, and withhold any clock increase if the post-write PWM reading is
-    // a bus error or carries an invalid duty/period (`RailCap::Unknown`).
+    // low-voltage SKUs (Quadro GV100 `duty = 0x3b..0x3f`) stay below Tesla V100's `0x43`,
+    // while Tesla V100 boot rails (`0x43` / `718.75 mV`) only back up to `172` (`1290 MHz`)
+    // unless the rail actually rose to the target V/F curve voltage. Cap ALL FOUR NAFLL
+    // domains (`XBAR`, `NVD`, `SYS`, `GPC`) to the safe ceiling for the live rail, and
+    // withhold any clock increase if the post-write PWM reading is a bus error or carries
+    // an invalid duty/period (`None`).
     let live_pwm0 = rd(regs, VID0_PWM_0);
     let live_pwm1 = rd(regs, VID0_PWM_1);
-    let live_cap = match classify_boot_rail_cap(live_pwm0, live_pwm1) {
-        RailCap::Nominal => u16::MAX,
-        RailCap::Derated(cap) => cap,
-        RailCap::Unknown => {
-            let _ = write_vid_pwm(regs, vid_pwm0, vid_pwm1, &mut delay_us);
-            return P0BoostStatus::NafllNotReady(VID0_PWM_1);
-        }
+    let Some(live_cap) = live_rail_max_gpc_ndiv(live_pwm0, live_pwm1) else {
+        let _ = write_vid_pwm(regs, vid_pwm0, vid_pwm1, &mut delay_us);
+        return P0BoostStatus::NafllNotReady(VID0_PWM_1);
     };
     let [eff_xbar, eff_nvd, eff_sys, eff_gpc] = p0_targets(target_gpc_ndiv, live_cap);
     let [eff_xbar, eff_nvd, eff_sys] =
@@ -1334,10 +1349,17 @@ pub fn boost_gv100_p0_capped<R: RegisterIo, D: FnMut(u32)>(
         fabric_pending: false,
     };
 
-    // Step 2: Set derived SYS/HUB LDIV to div-2.0 before raising fabric clocks above boot.
+    // Step 2: Set derived SYS/HUB LDIV to div-2.0 before raising fabric clocks above boot,
+    // verifying both writes and readbacks so derived HUB/SYS domains are never overclocked.
     if eff_sys > MIN_SAFE_GPC_NDIV {
-        wr(regs, LDIV_0, P0_LDIV_VAL);
-        wr(regs, LDIV_1, P0_LDIV_VAL);
+        if regs.write32(LDIV_0, P0_LDIV_VAL).is_err() || !ldiv_matches(regs, LDIV_0, P0_LDIV_VAL) {
+            let _ = restore_gv100_p0(regs, saved, &mut delay_us);
+            return P0BoostStatus::NafllNotReady(LDIV_0);
+        }
+        if regs.write32(LDIV_1, P0_LDIV_VAL).is_err() || !ldiv_matches(regs, LDIV_1, P0_LDIV_VAL) {
+            let _ = restore_gv100_p0(regs, saved, &mut delay_us);
+            return P0BoostStatus::NafllNotReady(LDIV_1);
+        }
     }
 
     // Step 3: Smoothly ramp XBAR, NVD, SYS, and GPC NAFLLs to effective P0 targets.
@@ -5369,5 +5391,91 @@ mod tests {
             sample_gv100_thermal_tier(&mut gpu.0, &mut saved, false),
             ThermalTier::Hot
         );
+    }
+
+    #[test]
+    fn priv_locked_boot_rail_caps_above_172_and_live_rail_supports_ndiv_enforces_vf_curve() {
+        let mut locked = Locked(MockGv100::new(BOOT0_GV100));
+        // Tesla V100 boot rail: 0x43 / 0xa0 = 718_750 uV -> backs up to 172, NOT 204.
+        locked.0.regs.insert(VID0_PWM_0, P0_VID_PERIOD);
+        locked.0.regs.insert(VID0_PWM_1, V100_BOOT_VID_DUTY);
+        assert_eq!(
+            live_rail_max_gpc_ndiv(P0_VID_PERIOD, V100_BOOT_VID_DUTY),
+            Some(BOOT_VOLT_MAX_GPC_NDIV)
+        );
+        assert!(live_rail_supports_ndiv(&mut locked, BOOT_VOLT_MAX_GPC_NDIV));
+        assert!(!live_rail_supports_ndiv(&mut locked, MAX_SAFE_GPC_NDIV));
+
+        // Requesting NDIV=204 on a PRIV-locked 718.75 mV rail must cap at 172 rather than
+        // overclocking NAFLLs above what the live rail supports.
+        let P0BoostStatus::Boosted {
+            saved, gpc_to_khz, ..
+        } = boost_gv100_p0(&mut locked, MAX_SAFE_GPC_NDIV, |_| {})
+        else {
+            panic!("expected capped boost on boot rail");
+        };
+        assert_eq!(saved.max_gpc_ndiv, BOOT_VOLT_MAX_GPC_NDIV);
+        assert_eq!(gpc_to_khz, ndiv_to_khz(BOOT_VOLT_MAX_GPC_NDIV));
+        assert_eq!(
+            requested(&mut locked.0),
+            p0_targets(MAX_SAFE_GPC_NDIV, BOOT_VOLT_MAX_GPC_NDIV).map(u32::from)
+        );
+
+        // Raising the locked rail to 900 mV backs full NDIV=204.
+        locked.set_rail(900_000);
+        assert!(live_rail_supports_ndiv(&mut locked, MAX_SAFE_GPC_NDIV));
+    }
+
+    #[test]
+    fn boost_aborts_and_restores_when_ldiv_write_or_readback_fails() {
+        struct BadLdiv {
+            inner: MockGv100,
+            bad_reg: u32,
+            return_err: bool,
+        }
+        impl RegisterIo for BadLdiv {
+            fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+                self.inner.read32(offset)
+            }
+            fn write32(&mut self, offset: u32, val: u32) -> Result<(), NvStatus> {
+                if offset == self.bad_reg && val == P0_LDIV_VAL {
+                    if self.return_err {
+                        return Err(NvStatus(0x10));
+                    }
+                    // Silently drop write so readback still sees boot LDIV value.
+                    return Ok(());
+                }
+                self.inner.write32(offset, val)
+            }
+        }
+
+        for (bad_reg, return_err) in [
+            (LDIV_0, true),
+            (LDIV_0, false),
+            (LDIV_1, true),
+            (LDIV_1, false),
+        ] {
+            let mut gpu = BadLdiv {
+                inner: MockGv100::new(BOOT0_GV100),
+                bad_reg,
+                return_err,
+            };
+            let orig_vid0 = rd(&mut gpu.inner, VID0_PWM_0);
+            let orig_vid1 = rd(&mut gpu.inner, VID0_PWM_1);
+            let orig_ldiv0 = rd(&mut gpu.inner, LDIV_0);
+            let orig_ldiv1 = rd(&mut gpu.inner, LDIV_1);
+            let res = boost_gv100_p0(&mut gpu, DEFAULT_P0_GPC_NDIV, |_| {});
+            assert_eq!(
+                res,
+                P0BoostStatus::NafllNotReady(bad_reg),
+                "bad_reg=0x{bad_reg:x} return_err={return_err}"
+            );
+            // Clocks must remain at boot NDIV 74 and LDIVs + VID must be restored.
+            assert_eq!(requested(&mut gpu.inner), [74, 74, 74, 74]);
+            assert_eq!(rd(&mut gpu.inner, LDIV_0), orig_ldiv0);
+            assert_eq!(rd(&mut gpu.inner, LDIV_1), orig_ldiv1);
+            assert_eq!(rd(&mut gpu.inner, VID0_PWM_0) & 0xfff, orig_vid0 & 0xfff);
+            assert_eq!(rd(&mut gpu.inner, VID0_PWM_1) & 0xfff, orig_vid1 & 0xfff);
+        }
     }
 }
