@@ -36,6 +36,7 @@ pub use table::{
     RECOVERY_ZERO_BYTES, RUNQUEUES, SHARES, SHARE_ASYNC, SHARE_ASYNC_PREFER_LOWER, SHARE_PARAMS,
     SHARE_SPECIFIED, SHARE_SYNC,
 };
+pub(crate) use table::{collect_ended_scrubs, settle_scrub_fault, ScrubSettle};
 
 pub const GET_CLASS_ENGINE_ID: u32 = 0x906f_0101;
 const SOFTWARE: u32 = 0x95a6_f500;

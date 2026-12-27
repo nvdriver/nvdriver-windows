@@ -65,6 +65,8 @@ pub mod engines;
 pub mod escape;
 pub mod escape_table;
 pub mod event;
+#[cfg(test)]
+mod gp100_clock_stock_tests;
 pub mod gpu;
 pub mod gpu_info;
 pub mod gv100_clock_steps;
@@ -81,6 +83,8 @@ mod oracle_tests;
 pub mod power_log;
 pub mod providers;
 pub mod r620_translate;
+#[cfg(test)]
+mod scrub_glue_tests;
 pub mod server;
 #[cfg(test)]
 mod server_tests;
@@ -92,6 +96,24 @@ pub mod system;
 pub mod util_log;
 pub mod vaspace;
 pub use controls::fill_gr_info_entries;
+
+/// Runs an extended control through the REA batches in their established order.
+///
+/// The batch order is part of the original dispatch behavior: the first batch
+/// that knows the command wins. Keep every caller on this path so a new batch
+/// cannot be added to one call site and forgotten at another.
+pub(crate) fn dispatch_extended(cmd: u32, params: &mut [u8]) -> Option<nv_win_abi::NvStatus> {
+    ctrl_ext::dispatch(cmd, params)
+        .or_else(|| ctrl_ext2::dispatch(cmd, params))
+        .or_else(|| ctrl_ext3::dispatch(cmd, params))
+        .or_else(|| ctrl_ext4::dispatch(cmd, params))
+        .or_else(|| ctrl_ext5::dispatch(cmd, params))
+        .or_else(|| ctrl_ext6::dispatch(cmd, params))
+        .or_else(|| ctrl_ext7::dispatch(cmd, params))
+        .or_else(|| ctrl_ext8::dispatch(cmd, params))
+        .or_else(|| ctrl_ext9::dispatch(cmd, params))
+        .or_else(|| ctrl_ext10::dispatch(cmd, params))
+}
 
 use crate::gpu::gsp_pointer_controls;
 use crate::gpu::gsp_rpc::{func as gsp_func, GspAbiVersion, MSG_PAGE_BYTES, RPC_HEADER_BYTES};

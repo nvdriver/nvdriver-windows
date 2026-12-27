@@ -104,6 +104,10 @@ pub const fn gsp_after_reset(family: GspFirmwareChipFamily, v: [u32; 5]) -> GspA
     }
 }
 
+/// `NV2080_CTRL_PERF_BOOST_DURATION_*` (seconds).
+pub const PERF_BOOST_DURATION_MAX: u32 = 3600;
+pub const PERF_BOOST_DURATION_INFINITE: u32 = 0xffff_ffff;
+
 /// `kgspIsDebugModeEnabled_HAL`: `NV_FUSE_OPT_SECURE_GSP_DEBUG_DIS` bit 0 clear means GSP debug mode,
 /// which needs debug-signed Booters and FWSEC. The register is 0x2174c on Turing
 /// (`kgspIsDebugModeEnabled_TU102`) and 0x82074c on GA100 (`kgspIsDebugModeEnabled_GA100`). Gives the

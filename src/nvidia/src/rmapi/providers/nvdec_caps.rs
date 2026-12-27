@@ -25,6 +25,17 @@ pub struct NvdecTarget {
     pub pci_device_id: u32,
 }
 
+impl From<&crate::rmapi::gpu::GpuFacts> for NvdecTarget {
+    fn from(gpu: &crate::rmapi::gpu::GpuFacts) -> Self {
+        Self {
+            chip: gpu.maxwell_pascal_chip().map(|profile| profile.id),
+            is_gv100: gpu.is_gv100(),
+            is_virtual: gpu.props.is_virtual,
+            pci_device_id: gpu.pci_device_id,
+        }
+    }
+}
+
 /// The table of decoder `instance` of `target`, from its fuses and from the capability register of the decoder.
 ///
 /// A register that does not answer (the decoder is held in reset: `0xbadf1201` on a GTX 750 Ti) gives

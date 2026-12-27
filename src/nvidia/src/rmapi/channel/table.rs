@@ -1584,7 +1584,7 @@ fn note_blocked_free<A: RmAlloc>(
 
 /// Frees the places of the scrubs that have ended. Without a grant or a free, nothing else does. False: the gpu's video
 /// memory is held.
-pub(super) fn collect_ended_scrubs<A: RmAlloc>(
+pub(crate) fn collect_ended_scrubs<A: RmAlloc>(
     memory: &mut memory::Table<A>,
     engine: &mut dyn Engine,
     gpu: u32,

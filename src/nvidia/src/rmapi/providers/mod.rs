@@ -47,3 +47,26 @@ pub trait TimerEngine {
         None
     }
 }
+
+/// Thin adapter exposing `&mut dyn rmapi::channel::Engine` as `Bar0Engine` / `TimerEngine`.
+pub struct EngineBridge<'a>(pub &'a mut dyn crate::rmapi::channel::Engine);
+
+impl Bar0Engine for EngineBridge<'_> {
+    fn read_bar0(&mut self, gpu: u32, reg: u32) -> Result<u32, NvStatus> {
+        self.0.read_bar0(gpu, reg)
+    }
+
+    fn write_bar0(&mut self, gpu: u32, reg: u32, value: u32) -> Result<(), NvStatus> {
+        self.0.write_bar0(gpu, reg, value)
+    }
+}
+
+impl TimerEngine for EngineBridge<'_> {
+    fn read_ptimer_checked(&mut self, gpu: u32) -> Result<u64, NvStatus> {
+        self.0.read_ptimer_checked(gpu)
+    }
+
+    fn cpu_clock(&mut self, clock: u8) -> Option<u64> {
+        self.0.cpu_clock(clock)
+    }
+}
