@@ -445,6 +445,11 @@ pub struct GspRuntimeSession {
     /// Set when `NV04_DISPLAY_COMMON` allocation went unresolved so the single-instance class
     /// is not allocated a second time on the same firmware session.
     disp_common_unresolved: bool,
+    /// Lazily allocated `GF100_ZBC_CLEAR` (`0x9096`) handle under `(internal_client, internal_subdevice)`.
+    pub internal_zbc_clear: u32,
+    /// Set when `GF100_ZBC_CLEAR` allocation went unresolved so the fixed internal handle
+    /// is not allocated a second time on the same firmware session.
+    zbc_clear_unresolved: bool,
     /// Recovery events (`RC_TRIGGERED`) received since the session was
     /// allocated, wrapping. The firmware answers the requests it left
     /// unanswered for a hung channel after this event.
@@ -597,6 +602,8 @@ impl GspRuntimeSession {
             (*ptr).last_hotplug_data = 0;
             (*ptr).internal_disp_common = 0;
             (*ptr).disp_common_unresolved = false;
+            (*ptr).internal_zbc_clear = 0;
+            (*ptr).zbc_clear_unresolved = false;
             (*ptr).power_range = None;
             (*ptr).power_default_mw = None;
             (*ptr).power_set_seen = false;
@@ -1453,6 +1460,8 @@ impl GspRuntimeSession {
         self.last_hotplug_data = 0;
         self.internal_disp_common = 0;
         self.disp_common_unresolved = false;
+        self.internal_zbc_clear = 0;
+        self.zbc_clear_unresolved = false;
         self.r620_engines = None;
         self.config.clear();
         self.commands = CommandQueue::new(0);
@@ -2656,9 +2665,16 @@ impl GspRuntimeSession {
     /// Dedicated internal handle for `NV04_DISPLAY_COMMON` under `(internal_client, internal_device)`,
     /// disjoint from `hw_exec`'s `0x7700_0001..` dynamic handle range.
     pub const INTERNAL_DISP_COMMON_HANDLE: u32 = 0x0073_0001;
+    /// Class ID of `GF100_ZBC_CLEAR` (`0x9096`), allocated once per internal subdevice
+    /// for forwarding flat `0x9096_xxxx` ZBC table controls live to GSP-RM (`#297`).
+    pub const INTERNAL_ZBC_CLEAR_CLASS: u32 = 0x9096;
+    /// Dedicated internal handle for `GF100_ZBC_CLEAR` under `(internal_client, internal_subdevice)`,
+    /// disjoint from `hw_exec`'s `0x7700_0001..` dynamic handle range.
+    pub const INTERNAL_ZBC_CLEAR_HANDLE: u32 = 0x0096_0001;
 
-    /// Forwards one flat `NV0073`, `NV0080`, or `NV2080` RM control live to RTX 5090 GSP-RM using
-    /// the internal GSP shadow handles `(internal_client, internal_disp_common / internal_device / internal_subdevice)`.
+    /// Forwards one flat `NV0073`, `NV0080`, `NV2080`, or `GF100_ZBC_CLEAR` (`0x9096`) RM control
+    /// live to RTX 5090 GSP-RM using the internal GSP shadow handles
+    /// `(internal_client, internal_disp_common / internal_device / internal_subdevice / internal_zbc_clear)`.
     #[inline(never)]
     pub fn forward_rm_control_live(
         &mut self,
@@ -2695,6 +2711,18 @@ impl GspRuntimeSession {
             }
             0x0080 => self.static_info.internal_device,
             0x2080 => self.internal_subdevice,
+            0x9096 => {
+                let total = nv_win_core::gpu::gsp_rpc::RM_CONTROL_HEADER_BYTES
+                    .checked_add(params.len())
+                    .ok_or(NvStatus::INVALID_ARGUMENT)?;
+                if total > self.wire_buf.len() {
+                    return Err(NvStatus::INVALID_ARGUMENT);
+                }
+                match self.ensure_internal_zbc_clear(bar0)? {
+                    Ok(handle) => handle,
+                    Err(rm_status) => return Ok(rm_status),
+                }
+            }
             _ => return Err(NvStatus::NOT_SUPPORTED),
         };
         let ext_clock = self.classify_external_clock_control(cmd, params);
@@ -3074,6 +3102,57 @@ impl GspRuntimeSession {
         }
     }
 
+    /// Lazily allocates one `GF100_ZBC_CLEAR` (`0x9096`) object under
+    /// `(internal_client, internal_subdevice)` with 0-byte params and caches its handle for the
+    /// lifetime of the current GSP-RM session (`#297`).
+    #[inline(never)]
+    fn ensure_internal_zbc_clear(
+        &mut self,
+        bar0: &mut MappedBar0,
+    ) -> Result<Result<u32, NvStatus>, NvStatus> {
+        let client = self.static_info.internal_client;
+        let subdevice = self.internal_subdevice;
+        if !self.ready || client == 0 || subdevice == 0 {
+            return Err(NvStatus::NOT_SUPPORTED);
+        }
+        if self.internal_zbc_clear != 0 {
+            return Ok(Ok(self.internal_zbc_clear));
+        }
+        if let Some(status) = self.refusal() {
+            return Err(status);
+        }
+        if self.zbc_clear_unresolved {
+            return Err(NvStatus(0x40));
+        }
+        if self.control_deadline_us != 0 && now_us() >= self.control_deadline_us {
+            return Err(NvStatus::TIMEOUT);
+        }
+        match self.forward_rm_alloc_live(
+            bar0,
+            client,
+            subdevice,
+            Self::INTERNAL_ZBC_CLEAR_HANDLE,
+            Self::INTERNAL_ZBC_CLEAR_CLASS,
+            &mut [],
+        ) {
+            AllocReceipt::Accepted => {
+                self.internal_zbc_clear = Self::INTERNAL_ZBC_CLEAR_HANDLE;
+                Ok(Ok(Self::INTERNAL_ZBC_CLEAR_HANDLE))
+            }
+            AllocReceipt::Absent(st) => {
+                if let Some(refusal) = self.refusal() {
+                    Err(refusal)
+                } else {
+                    Ok(Err(st))
+                }
+            }
+            AllocReceipt::Unresolved(e) => {
+                self.zbc_clear_unresolved = true;
+                Err(e)
+            }
+        }
+    }
+
     /// `NV2080_CTRL_CMD_GR_GET_SM_ISSUE_THROTTLE_CTRL` (`0x2080_123d`, 2,044 B):
     /// CPU-RM answers from the GR0 static list returned by internal GSP-RM control
     /// `0x2080_0b05` (`kgraphicsLoadStaticInfo_KERNEL`, #209 / `nvdriver/nvdriver#2836`).
@@ -3371,6 +3450,8 @@ impl GspRuntimeSession {
         self.last_hotplug_data = 0;
         self.internal_disp_common = 0;
         self.disp_common_unresolved = false;
+        self.internal_zbc_clear = 0;
+        self.zbc_clear_unresolved = false;
         self.power_range = None;
         self.power_default_mw = None;
         self.power_set_seen = false;
