@@ -145,20 +145,42 @@ pub fn set_head_vblank_irq(
 
 /// Services and clears pending `NVDisplay` vblank interrupts across all 4 heads.
 /// Returns a bitmask of heads that fired vblank.
-pub fn service_vblank_irqs(io: &mut impl RegisterIo) -> Result<u8, NvStatus> {
-    let mut fired = 0u8;
+///
+/// Reads all 4 head status registers before issuing any W1C clears so a read or PRI fault
+/// on a later head never loses an earlier head's interrupt; if a W1C write fails mid-pass,
+/// [`EvoVblankError::acknowledged_heads`] reports every head already cleared.
+pub fn service_vblank_irqs(io: &mut impl RegisterIo) -> Result<u8, EvoVblankError> {
+    let mut pending = 0u8;
     for head in 0u8..4 {
         let stat_reg = NV_PDISP_FE_EVT_STAT_HEAD_TIMING_BASE + (head as u32) * 4;
-        let stat = io.read32(stat_reg)?;
+        let stat = io.read32(stat_reg).map_err(|st| EvoVblankError {
+            acknowledged_heads: 0,
+            status: st,
+        })?;
         if is_pri_fault_word(stat) {
-            return Err(GPU_IS_LOST);
+            return Err(EvoVblankError {
+                acknowledged_heads: 0,
+                status: GPU_IS_LOST,
+            });
         }
         if (stat & HEAD_TIMING_LAST_DATA_BIT) != 0 {
-            io.write32(stat_reg, HEAD_TIMING_LAST_DATA_BIT)?;
-            fired |= 1u8 << head;
+            pending |= 1u8 << head;
         }
     }
-    Ok(fired)
+    let mut acknowledged = 0u8;
+    for head in 0u8..4 {
+        if (pending & (1u8 << head)) == 0 {
+            continue;
+        }
+        let stat_reg = NV_PDISP_FE_EVT_STAT_HEAD_TIMING_BASE + (head as u32) * 4;
+        io.write32(stat_reg, HEAD_TIMING_LAST_DATA_BIT)
+            .map_err(|st| EvoVblankError {
+                acknowledged_heads: acknowledged,
+                status: st,
+            })?;
+        acknowledged |= 1u8 << head;
+    }
+    Ok(acknowledged)
 }
 
 /// Submits a Core display channel flip by advancing `NV_PDISP_CORE_PUT`.
@@ -364,8 +386,60 @@ mod tests {
             en: [u32::MAX; 4],
             put: 0,
         };
-        assert_eq!(service_vblank_irqs(&mut lost), Err(NvStatus(0x0f)));
-        assert_eq!(set_head_vblank_irq(&mut lost, 0, true), Err(NvStatus(0x0f)));
+        assert_eq!(
+            service_vblank_irqs(&mut lost),
+            Err(EvoVblankError {
+                acknowledged_heads: 0,
+                status: GPU_IS_LOST,
+            })
+        );
+        assert_eq!(set_head_vblank_irq(&mut lost, 0, true), Err(GPU_IS_LOST));
+
+        // Later-head read/PRI fault must NOT clear head 0's pending status bit.
+        let mut later_read_fault = MockDispRegs {
+            stat: [HEAD_TIMING_LAST_DATA_BIT, 0xbadf_1300, 0, 0],
+            en: [0; 4],
+            put: 0,
+        };
+        assert_eq!(
+            service_vblank_irqs(&mut later_read_fault),
+            Err(EvoVblankError {
+                acknowledged_heads: 0,
+                status: GPU_IS_LOST,
+            })
+        );
+        assert_eq!(later_read_fault.stat[0], HEAD_TIMING_LAST_DATA_BIT);
+
+        // Mid-pass W1C write failure must report head 0 as already acknowledged.
+        struct WriteFailHead1 {
+            stat: [u32; 4],
+        }
+        impl RegisterIo for WriteFailHead1 {
+            fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+                let idx = ((offset - NV_PDISP_FE_EVT_STAT_HEAD_TIMING_BASE) / 4) as usize;
+                Ok(self.stat[idx])
+            }
+            fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+                let idx = ((offset - NV_PDISP_FE_EVT_STAT_HEAD_TIMING_BASE) / 4) as usize;
+                if idx == 1 {
+                    return Err(GPU_IS_LOST);
+                }
+                self.stat[idx] &= !value;
+                Ok(())
+            }
+        }
+        let mut wf = WriteFailHead1 {
+            stat: [HEAD_TIMING_LAST_DATA_BIT, HEAD_TIMING_LAST_DATA_BIT, 0, 0],
+        };
+        assert_eq!(
+            service_vblank_irqs(&mut wf),
+            Err(EvoVblankError {
+                acknowledged_heads: 0b0001,
+                status: GPU_IS_LOST,
+            })
+        );
+        assert_eq!(wf.stat[0], 0);
+        assert_eq!(wf.stat[1], HEAD_TIMING_LAST_DATA_BIT);
     }
 
     struct MockEvoVblank {

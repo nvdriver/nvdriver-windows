@@ -24,7 +24,7 @@ use crate::gpu::display::display_channels::{
     DispChannelClass, NV_ERR_INVALID_ARGUMENT, NV_ERR_NOT_SUPPORTED,
 };
 use crate::gpu::display::nvdisp_pushbuf::{
-    pack_point_i16, pack_sor_set_control, pack_xy15, PushBuf, PushBufError,
+    pack_point_i16, pack_sor_set_control, pack_xy15, PushBuf, PushBufError, RING_BYTES,
 };
 use crate::gpu::registers::RegisterIo;
 use crate::gpu::stage::GPU_IS_LOST;
@@ -382,9 +382,18 @@ pub fn encode_evo_core_modeset(
     let sor_off = evo_sor_set_control_off(m.sor).ok_or(EvoEncodeError::InvalidSor)?;
     m.validate_timing()?;
 
-    // 16 base single-dword methods + 5 optional surface methods = 21 max (42 dwords).
-    let method_count = if m.surface.is_some() { 21 } else { 16 };
-    if pb.remaining_dwords() < method_count * 2 {
+    // 16 base single-dword methods + 5 optional surface methods = 21 max (42 dwords),
+    // plus one trailing dword reserved for `PushBuf::wrap_to_start` (`JUMP(0)`), and
+    // post-packet `PUT` strictly below `RING_BYTES` so `commit_evo_channel_put` accepts it.
+    let packet_dwords: usize = if m.surface.is_some() { 42 } else { 32 };
+    let needed = packet_dwords
+        .checked_add(1)
+        .ok_or(EvoEncodeError::PushBuf(PushBufError::Full))?;
+    let end_dwords = pb
+        .dword_offset()
+        .checked_add(packet_dwords)
+        .ok_or(EvoEncodeError::PushBuf(PushBufError::Full))?;
+    if pb.remaining_dwords() < needed || end_dwords >= (RING_BYTES as usize) / 4 {
         return Err(EvoEncodeError::PushBuf(PushBufError::Full));
     }
 
@@ -699,8 +708,8 @@ mod tests {
         assert_eq!(w[38..40], [inc_method_hdr(0x0dc8, 1), 0x0438_0780]);
         assert_eq!(w[40..42], [inc_method_hdr(0x0080, 1), 0x0000_0000]);
 
-        // Undersized buffer fails atomically without writing any dwords.
-        let mut tiny = [0xaaaa_aaaau32; 41];
+        // Undersized buffer (42 dwords leaves no room for trailing JUMP(0)) fails atomically.
+        let mut tiny = [0xaaaa_aaaau32; 42];
         let mut pb_tiny = PushBuf::new(&mut tiny);
         assert_eq!(
             encode_evo_core_modeset(&mut pb_tiny, &modeset),
@@ -708,6 +717,23 @@ mod tests {
         );
         assert_eq!(pb_tiny.dword_offset(), 0);
         assert_eq!(tiny[0], 0xaaaa_aaaa);
+
+        // On a 1024-dword (4 KiB) ring, offset 982 would reach PUT = 0x1000 with no JUMP(0) slot
+        // and must fail atomically; offset 981 lands at PUT = 4092 and wraps cleanly.
+        let mut ring = [0x5555_5555u32; 1024];
+        {
+            let mut pb_edge = PushBuf::new_at(&mut ring, 982);
+            assert_eq!(
+                encode_evo_core_modeset(&mut pb_edge, &modeset),
+                Err(EvoEncodeError::PushBuf(PushBufError::Full))
+            );
+            assert_eq!(pb_edge.dword_offset(), 982);
+        }
+        assert_eq!(ring[982], 0x5555_5555);
+        let mut pb_fit = PushBuf::new_at(&mut ring, 981);
+        assert_eq!(encode_evo_core_modeset(&mut pb_fit, &modeset), Ok(4092));
+        pb_fit.wrap_to_start().unwrap();
+        assert_eq!(pb_fit.dword_offset(), 0);
 
         // Invalid head/SOR/interlaced/non-monotonic timing fail cleanly.
         let mut bad_head = modeset;

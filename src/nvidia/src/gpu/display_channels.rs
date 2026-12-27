@@ -1199,9 +1199,11 @@ pub const fn dp_mst_pbn_and_slots(
     let num = (pclk_khz as u64) * (bpp as u64) * 8 * 1006;
     let den = 54_000_000u64;
     let pbn = num.div_ceil(den);
-    // Total link PBN capacity: link_rate_mbps * lane_count * (8/10 for 8b/10b) * (64/54).
-    // In 54/64 MB/s units: (link_rate_mbps * lane_count * 8 * 64) / (10 * 54)
-    let link_pbn = ((link_rate_mbps as u64) * (lane_count as u64) * 512) / 540;
+    // Total link PBN capacity:
+    // usable MB/s = link_rate_mbps * lane_count * (8/10 for 8b/10b) / 8 bits-per-byte
+    //             = (link_rate_mbps * lane_count) / 10.
+    // In 54/64 MB/s PBN units: (link_rate_mbps * lane_count * 64) / (10 * 54)
+    let link_pbn = ((link_rate_mbps as u64) * (lane_count as u64) * 64) / 540;
     if link_pbn == 0 || pbn > link_pbn {
         return Err(NV_ERR_INVALID_ARGUMENT);
     }
@@ -1264,6 +1266,7 @@ pub struct DpMstStreamEntry {
     pub is_mst: bool,
     pub head: u8,
     pub sor_index: u8,
+    pub dp_link: u8,
     pub stream_idx: u8,
     pub shms_mode: u8,
     pub slot_start: u8,
@@ -1275,6 +1278,9 @@ pub struct DpMstStreamEntry {
 #[derive(Clone, Copy, Debug, Default)]
 pub struct DpMstTopologyState {
     pub streams: [DpMstStreamEntry; 8],
+    /// Independent MTP time-slot ownership masks indexed by `[sor_index][dp_link]`.
+    pub link_slot_masks: [[u64; 2]; 4],
+    /// Bitwise union of `link_slot_masks` across all SOR/link pairs.
     pub allocated_slot_mask: u64,
 }
 
@@ -1286,6 +1292,7 @@ impl DpMstTopologyState {
                 is_mst: false,
                 head: 0,
                 sor_index: 0,
+                dp_link: 0,
                 stream_idx: 0,
                 shms_mode: 0,
                 slot_start: 0,
@@ -1293,25 +1300,54 @@ impl DpMstTopologyState {
                 pbn: 0,
                 timeslice: 0,
             }; 8],
+            link_slot_masks: [[0; 2]; 4],
             allocated_slot_mask: 0,
         }
     }
 
+    pub const fn link_slot_mask(&self, sor_index: usize, dp_link: usize) -> u64 {
+        if sor_index < 4 && dp_link < 2 {
+            self.link_slot_masks[sor_index][dp_link]
+        } else {
+            0
+        }
+    }
+
+    fn recompute_union_mask(&mut self) {
+        let mut union = 0u64;
+        let mut s = 0usize;
+        while s < 4 {
+            union |= self.link_slot_masks[s][0] | self.link_slot_masks[s][1];
+            s += 1;
+        }
+        self.allocated_slot_mask = union;
+    }
+
     pub fn configure_stream(&mut self, p: &Nv0073DpConfigStreamParams) -> Result<(), u32> {
         p.validate(true)?;
-        if p.head >= 4 {
+        if p.head >= 4 || p.sor_index >= 4 {
             return Err(NV_ERR_INVALID_ARGUMENT);
         }
         let idx = ((p.head as usize) << 1) | (p.single_head_multistream_id as usize & 1);
+        let new_sor = p.sor_index as usize;
+        let new_link = p.dp_link as usize;
+        let prev = self.streams[idx];
         let mut old_bits = 0u64;
-        if self.streams[idx].active && self.streams[idx].is_mst {
-            let mut old = self.streams[idx].slot_start;
-            while old <= self.streams[idx].slot_end {
+        if prev.active && prev.is_mst {
+            let mut old = prev.slot_start;
+            while old <= prev.slot_end {
                 old_bits |= 1u64 << old;
                 old += 1;
             }
         }
-        let base_mask = self.allocated_slot_mask & !old_bits;
+        let old_sor = usize::from(prev.sor_index);
+        let old_link = usize::from(prev.dp_link);
+        let same_link = prev.active && prev.is_mst && old_sor == new_sor && old_link == new_link;
+        let target_base_mask = if same_link {
+            self.link_slot_masks[new_sor][new_link] & !old_bits
+        } else {
+            self.link_slot_masks[new_sor][new_link]
+        };
         if p.b_mst != 0 {
             if p.slot_start == 0 || p.slot_end < p.slot_start || p.slot_end > 63 {
                 return Err(NV_ERR_INVALID_ARGUMENT);
@@ -1322,18 +1358,23 @@ impl DpMstTopologyState {
                 slot_bits |= 1u64 << s;
                 s += 1;
             }
-            if (base_mask & slot_bits) != 0 {
+            if (target_base_mask & slot_bits) != 0 {
                 return Err(NV_ERR_INVALID_STATE);
             }
-            self.allocated_slot_mask = base_mask | slot_bits;
-        } else {
-            self.allocated_slot_mask = base_mask;
+            if prev.active && prev.is_mst && !same_link && old_sor < 4 && old_link < 2 {
+                self.link_slot_masks[old_sor][old_link] &= !old_bits;
+            }
+            self.link_slot_masks[new_sor][new_link] = target_base_mask | slot_bits;
+        } else if prev.active && prev.is_mst && old_sor < 4 && old_link < 2 {
+            self.link_slot_masks[old_sor][old_link] &= !old_bits;
         }
+        self.recompute_union_mask();
         self.streams[idx] = DpMstStreamEntry {
             active: true,
             is_mst: p.b_mst != 0,
             head: p.head as u8,
             sor_index: p.sor_index as u8,
+            dp_link: p.dp_link as u8,
             stream_idx: p.single_head_multistream_id as u8,
             shms_mode: p.single_head_multistream_mode as u8,
             slot_start: p.slot_start as u8,
@@ -4689,6 +4730,82 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(mst.configure_stream(&reuse), Ok(()));
+    }
+
+    #[test]
+    fn dp_mst_pbn_and_slots_exact_values_and_per_link_slot_independence() {
+        // 1080p60 24bpp (148.5 MHz -> 3,564 Mbps) on HBR2x4 (17,280 Mbps usable = 2,560 PBN):
+        // pbn = ceil(148_500 * 24 * 8 * 1006 / 54_000_000) = 532, slots = ceil(532 * 63 / 2560) = 14.
+        assert_eq!(dp_mst_pbn_and_slots(148_500, 24, 5400, 4), Ok((532, 14)));
+        // 4K60 24bpp (533.25 MHz) on HBR3x4 (3,840 PBN): pbn = 1908, slots = 32.
+        assert_eq!(dp_mst_pbn_and_slots(533_250, 24, 8100, 4), Ok((1908, 32)));
+        // Stream exceeding link capacity is rejected.
+        assert_eq!(
+            dp_mst_pbn_and_slots(533_250, 24, 1620, 4),
+            Err(NV_ERR_INVALID_ARGUMENT)
+        );
+
+        // Separate SORs and separate DP links own independent slot spaces.
+        let mut mst = DpMstTopologyState::new();
+        let sor0 = Nv0073DpConfigStreamParams {
+            head: 0,
+            sor_index: 0,
+            dp_link: 0,
+            b_mst: 1,
+            slot_start: 1,
+            slot_end: 10,
+            ..Default::default()
+        };
+        let sor1 = Nv0073DpConfigStreamParams {
+            head: 1,
+            sor_index: 1,
+            dp_link: 0,
+            b_mst: 1,
+            slot_start: 1,
+            slot_end: 10,
+            ..Default::default()
+        };
+        let sor0_link1 = Nv0073DpConfigStreamParams {
+            head: 2,
+            sor_index: 0,
+            dp_link: 1,
+            b_mst: 1,
+            slot_start: 1,
+            slot_end: 10,
+            ..Default::default()
+        };
+        assert_eq!(mst.configure_stream(&sor0), Ok(()));
+        assert_eq!(mst.configure_stream(&sor1), Ok(()));
+        assert_eq!(mst.configure_stream(&sor0_link1), Ok(()));
+        assert_eq!(mst.link_slot_mask(0, 0), ((1u64 << 11) - 2));
+        assert_eq!(mst.link_slot_mask(1, 0), ((1u64 << 11) - 2));
+        assert_eq!(mst.link_slot_mask(0, 1), ((1u64 << 11) - 2));
+
+        // Same (SOR, link) overlap still conflicts.
+        let conflict = Nv0073DpConfigStreamParams {
+            head: 3,
+            sor_index: 0,
+            dp_link: 0,
+            b_mst: 1,
+            slot_start: 5,
+            slot_end: 12,
+            ..Default::default()
+        };
+        assert_eq!(mst.configure_stream(&conflict), Err(NV_ERR_INVALID_STATE));
+
+        // Moving head 0 from SOR 0 link 0 to SOR 2 link 0 releases SOR 0 link 0 slots.
+        let moved = Nv0073DpConfigStreamParams {
+            head: 0,
+            sor_index: 2,
+            dp_link: 0,
+            b_mst: 1,
+            slot_start: 1,
+            slot_end: 10,
+            ..Default::default()
+        };
+        assert_eq!(mst.configure_stream(&moved), Ok(()));
+        assert_eq!(mst.link_slot_mask(0, 0), 0);
+        assert_eq!(mst.link_slot_mask(2, 0), ((1u64 << 11) - 2));
     }
 
     #[test]
