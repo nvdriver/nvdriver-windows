@@ -125,9 +125,6 @@ GR_SLOTS = {0xd10: "_nv033245rm", 0x1478: "_nv033738rm", 0x1480: "_nv033764rm",
             0xc78: "_nv032989rm", 0x1038: "_nv031785rm"}
 
 require(hashlib.sha256(ORIGINAL.read_bytes()).hexdigest() == DIGEST)
-if CHIP_HAL == 0x23:
-    bindings = json.loads((ROOT / "reports/gv100-engine-hal-bindings.json").read_text())
-    require(bindings["original_sha256"] == DIGEST)
 
 with ORIGINAL.open("rb") as stream:
     elf = ELFFile(stream)

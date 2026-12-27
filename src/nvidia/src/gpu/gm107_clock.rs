@@ -176,9 +176,25 @@ pub fn live_mclk_state_status(
             (None, None, reference_khz)
         };
 
-    // Discard a sample if the active route changed between selector reads.
-    if read(MEMORY_SOURCE)? & 0xf != memory_source & 0xf {
+    // Discard torn samples if the active route, reference source, or any PLL
+    // register used in the calculation changed mid-read.
+    if read(MEMORY_SOURCE)? != memory_source
+        || read(REFERENCE_SOURCE)? != reference_source
+        || read(REFERENCE_PLL_CONTROL)? != reference_pll_control
+        || read(REFERENCE_PLL_COEFF)? != reference_pll_coeff
+        || read(REFERENCE_PLL_MODE)? != reference_pll_mode
+    {
         return Ok(None);
+    }
+    if let Some(frac) = reference_pll_fraction {
+        if read(REFERENCE_PLL_FRACTION)? != frac {
+            return Ok(None);
+        }
+    }
+    if let (Some(ctrl), Some(coeff)) = (memory_pll_control, memory_pll_coeff) {
+        if read(MEMORY_PLL_CONTROL)? != ctrl || read(MEMORY_PLL_COEFF)? != coeff {
+            return Ok(None);
+        }
     }
     Ok(Some(MemoryClockState {
         route,
@@ -881,5 +897,46 @@ mod tests {
                 .map(|&(_, v)| v)
         });
         assert_eq!(result, None);
+    }
+
+    #[test]
+    fn torn_pll_settings_discard_sample_even_when_route_unchanged() {
+        // Simulate a mid-sample P-state change where MEMORY_SOURCE stays 0x12 (cascaded)
+        // while REFERENCE_PLL_COEFF or MEMORY_PLL_COEFF changes before closing re-read.
+        let cascaded = [
+            (CRYSTAL_STRAP, 0x8040_009a),
+            (MEMORY_SOURCE, 0x12),
+            (REFERENCE_SOURCE, 0),
+            (REFERENCE_PLL_CONTROL, PLL_ENABLED_LOCKED),
+            (REFERENCE_PLL_COEFF, 0x0001_1401),
+            (REFERENCE_PLL_MODE, 0),
+            (MEMORY_PLL_CONTROL, PLL_ENABLED_LOCKED),
+            (MEMORY_PLL_COEFF, 0x1001_1401),
+        ];
+        assert!(sample(&cascaded).is_some());
+        for mutated_reg in [
+            REFERENCE_SOURCE,
+            REFERENCE_PLL_CONTROL,
+            REFERENCE_PLL_COEFF,
+            REFERENCE_PLL_MODE,
+            MEMORY_PLL_CONTROL,
+            MEMORY_PLL_COEFF,
+        ] {
+            let mut seen = 0u32;
+            let result = live_mclk_khz(|off| {
+                let base = cascaded
+                    .iter()
+                    .find(|&&(reg, _)| reg == off)
+                    .map(|&(_, v)| v)?;
+                if off == mutated_reg {
+                    seen += 1;
+                    if seen == 2 {
+                        return Some(base ^ 1);
+                    }
+                }
+                Some(base)
+            });
+            assert_eq!(result, None, "torn {mutated_reg:#x} must be discarded");
+        }
     }
 }
