@@ -3,9 +3,15 @@
 //! scanline tracking, VSync/CRTC interrupts, DP-AUX, VRR/G-SYNC, and HDCP.
 
 pub mod dcb;
+#[path = "../display_channels.rs"]
+pub mod display_channels;
 pub mod dp_aux;
 pub mod hdcp;
+#[path = "../nvdisp_pushbuf.rs"]
+pub mod nvdisp_pushbuf;
+pub mod profile;
 pub mod vrr_gsync;
+pub use profile::*;
 
 use crate::gpu::MmioAccess;
 use dcb::{build_default_4k_edid, DcbDeviceType, DcbOutputEntry, MAX_DCB_OUTPUTS};
