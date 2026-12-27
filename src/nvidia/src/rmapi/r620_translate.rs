@@ -262,7 +262,7 @@ pub const SIZE_595_PMGR_PWR_POLICY_GET_CONTROL: usize = 6_356;
 
 /// `0x208090b0`, of which the open headers have no layout: 1,056 bytes in 595.112.07, recorded
 /// from its stock driver on a Quadro RTX 6000.
-pub const CMD_CLK_90B0: u32 = 0x2080_90b0;
+pub const CMD_CLK_90B0: u32 = crate::rmapi::ctrl_ext4::CMD_CLK_90B0;
 pub const SIZE_580_CLK_90B0: usize = 928;
 pub const SIZE_595_CLK_90B0: usize = 1_056;
 
@@ -3449,27 +3449,31 @@ mod tests {
         // the offsets the stock 610.43.03 capture showed (`0x34` header, device entries
         // at `0x34 + i*0x64`, channel entries at `0x34 + i*0x3c`).
         let mut v580 = vec![0u8; SIZE_580_THERMAL_DEVICE_INFO];
-        wr32(&mut v580, 0x04, 0xfa7f);
-        v580[0x14] = 1;
-        v580[0x14 + 2 * 0x38] = 2;
+        assert_eq!(
+            crate::rmapi::nvml_ctrl::thermal_device_info(&mut v580),
+            crate::rmapi::status::OK
+        );
         let mut r610 = vec![0u8; SIZE_610_THERMAL_DEVICE_INFO];
         decode_single_reply(CMD_THERMAL_DEVICE_GET_INFO, &v580, &mut r610).unwrap();
-        // Stock 610 capture: header word +0x04 (deviceMask), device 0 type 1 at 0x34,
-        // device 2 type 2 at 0x34 + 2*0x64 = 0xfc; the extra 610 header bytes 0x14..0x34 stay zero.
+        // Stock 610 capture: header word +0x04 (deviceMask 0x27f on the CMP 50HX; the
+        // 580 GV100 generator carries 0xfa7f), device 0 type 1 at 0x34, device 2 type 2 at
+        // 0x34 + 2*0x64 = 0xfc; the extra 610 header bytes 0x14..0x34 stay zero.
         assert_eq!(rd32(&r610, 0x04), 0xfa7f);
         assert_eq!(r610[0x34], 1);
         assert_eq!(r610[0x34 + 2 * 0x64], 2);
         assert!(r610[0x08..0x34].iter().all(|&b| b == 0));
 
         let mut v580 = vec![0u8; SIZE_580_THERMAL_CHANNEL_INFO];
-        v580[0x27] = 0x1c;
-        wr32(&mut v580, 0x28, 0xff);
-        v580[0x30] = 1;
-        wr32(&mut v580, 0x30 + 28 * 0x2c + 0xc, 0x7f00);
+        assert_eq!(
+            crate::rmapi::nvml_ctrl::thermal_channel_info(&mut v580),
+            crate::rmapi::status::OK
+        );
         let mut r610 = vec![0u8; SIZE_610_THERMAL_CHANNEL_INFO];
         decode_single_reply(CMD_THERMAL_CHANNEL_GET_INFO, &v580, &mut r610).unwrap();
-        // Stock capture: header priChIdx at +0x24 (memory index byte at +0x27 = 0x1c),
-        // channel 28's maximum lands at 0x34 + 28*0x3c + 0xc = 0x6d0 (580: 0x30 + 28*0x2c + 0xc = 0x50c).
+        // Stock capture: header priChIdx at +0x24 (memory index byte at +0x27 = 0xff on a
+        // CMP 50HX without a named memory channel); the GV100 580 reply names channel 28, so
+        // the translated byte is 0x1c, and channel 28's maximum lands at
+        // 0x34 + 28*0x3c + 0xc = 0x6d0 (580: 0x30 + 28*0x2c + 0xc = 0x50c).
         assert_eq!(rd32(&r610, 0x24), rd32(&v580, 0x24));
         assert_eq!(r610[0x27], 0x1c);
         assert_eq!(rd32(&r610, 0x28), 0xff);

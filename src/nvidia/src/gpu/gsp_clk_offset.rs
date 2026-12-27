@@ -12,6 +12,8 @@
 //!   (`PERF_LOCKED_CLOCKS_RESET`, 12 B): encodes/classifies `CLIENT_LOCKED_CLOCKS_MAX` (`0x76`)
 //!   GPCCLK frequency ceilings and NVML locked-clocks resets.
 
+use crate::gpu::hbm_clock::{parse_bdf_clock_override_bytes, parse_bdf_signed_override_bytes};
+
 pub const CMD_CLK_DOMAINS_GET_INFO: u32 = 0x2080_9029;
 pub const CMD_CLK_DOMAINS_GET_CONTROL: u32 = 0x2080_9030;
 pub const CMD_CLK_DOMAINS_SET_CONTROL: u32 = 0x2080_d031;
@@ -57,6 +59,58 @@ fn wr_u32(buf: &mut [u8], off: usize, v: u32) -> bool {
     };
     dst.copy_from_slice(&v.to_le_bytes());
     true
+}
+
+// GV100 exposes the graphics and memory domains through the client VF controls.
+const GV100_CLOCK_DOMAINS: [(u32, u32); 2] = [(CLK_DOMAIN_GPCCLK, 1), (CLK_DOMAIN_MCLK, 4)];
+const GV100_PROG_MASK: u32 = (1 << GV100_CLOCK_DOMAINS.len()) - 1;
+const GV100_GROUP_TYPE: u8 = 0xff;
+const DOMAIN_PRESENT: u16 = 0x0101;
+
+/// GV100 client clock-domain info (`_nv057515rm`, `0x20809029`).
+#[inline(never)]
+pub fn gv100_clk_domains_info(params: &mut [u8]) -> nv_win_abi::NvStatus {
+    use crate::le::idx;
+    use crate::rmapi::status;
+    if params.len() < GET_INFO_BYTES {
+        return status::INVALID_PARAM_STRUCT;
+    }
+    params[0] = GV100_GROUP_TYPE;
+    idx::put_u32(params, 4, GV100_PROG_MASK);
+    for (index, (domain, clock)) in GV100_CLOCK_DOMAINS.into_iter().enumerate() {
+        let start = HEADER_BYTES + index * INFO_STRIDE;
+        idx::put_u16(params, start, DOMAIN_PRESENT);
+        idx::put_u32(params, start + 4, domain);
+        idx::put_u32(params, start + 8, clock);
+        idx::put_u32(params, start + 16, 0);
+        idx::put_u32(params, start + 20, 0);
+        // There are no linked client VF points (stock divergence SD-281).
+        idx::put_u16(params, start + 24, u16::MAX);
+    }
+    status::OK
+}
+
+/// GV100 client clock-domain offsets (`_nv057514rm`, `0x20809030`).
+#[inline(never)]
+pub fn gv100_clk_domains_control(params: &mut [u8]) -> nv_win_abi::NvStatus {
+    use crate::le::idx;
+    use crate::rmapi::status;
+    if params.len() < CONTROL_BYTES {
+        return status::INVALID_PARAM_STRUCT;
+    }
+    params[0] = GV100_GROUP_TYPE;
+    let mask = idx::u32(params, 4);
+    if mask & !GV100_PROG_MASK != 0 {
+        return status::INVALID_DATA;
+    }
+    for index in 0..GV100_CLOCK_DOMAINS.len() {
+        if mask & (1 << index) != 0 {
+            let start = HEADER_BYTES + index * CTRL_STRIDE;
+            idx::put_u16(params, start, DOMAIN_PRESENT);
+            idx::put_u64(params, start + 4, 0);
+        }
+    }
+    status::OK
 }
 
 /// One programmable clock domain entry extracted from `0x2080_9029`.
@@ -143,6 +197,15 @@ pub fn prepare_get_control(domains: &ProgDomains, control: &mut [u8]) {
     let _ = wr_u32(control, 4, domains.prog_mask);
 }
 
+/// Effective per-GPU GSP-RM clock tuning targets resolved from global module parameters
+/// and optional per-PCI-BDF override maps.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ClockOverrideTargets {
+    pub gpc_offset_mhz: i32,
+    pub mem_offset_mhz: i32,
+    pub gpc_max_mhz: u32,
+}
+
 /// Clamps a requested `gpc_clk_max_mhz` ceiling (`0` = unlocked/clear, non-zero clamped to
 /// `[MIN_GPC_CLK_MAX_MHZ, MAX_GPC_CLK_MAX_MHZ]`).
 #[inline]
@@ -155,6 +218,35 @@ pub const fn clamp_gpc_clk_max_mhz(raw_mhz: u32) -> u32 {
         MAX_GPC_CLK_MAX_MHZ
     } else {
         raw_mhz
+    }
+}
+
+/// Resolves per-GPU effective clock offset and ceiling targets from global defaults and
+/// per-PCI-BDF override maps.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+pub fn resolve_clock_override_targets(
+    domain: u16,
+    bus: u8,
+    dev: u8,
+    func: u8,
+    global_gpc_offset_mhz: i32,
+    gpc_offset_map: &[u8],
+    global_mem_offset_mhz: i32,
+    mem_offset_map: &[u8],
+    global_gpc_max_mhz: u32,
+    gpc_max_map: &[u8],
+) -> ClockOverrideTargets {
+    let gpc_offset_mhz = parse_bdf_signed_override_bytes(gpc_offset_map, domain, bus, dev, func)
+        .unwrap_or(global_gpc_offset_mhz);
+    let mem_offset_mhz = parse_bdf_signed_override_bytes(mem_offset_map, domain, bus, dev, func)
+        .unwrap_or(global_mem_offset_mhz);
+    let raw_max = parse_bdf_clock_override_bytes(gpc_max_map, domain, bus, dev, func)
+        .unwrap_or(global_gpc_max_mhz);
+    ClockOverrideTargets {
+        gpc_offset_mhz,
+        mem_offset_mhz,
+        gpc_max_mhz: clamp_gpc_clk_max_mhz(raw_max),
     }
 }
 
@@ -937,5 +1029,74 @@ mod tests {
         assert!(ext.may_be_raised());
         ext.clear_uncertain();
         assert!(!ext.may_be_raised());
+    }
+
+    #[test]
+    fn gv100_clk_domains_info_and_control_encode_expected_masks_and_entries() {
+        let mut info = [0u8; GET_INFO_BYTES];
+        assert_eq!(gv100_clk_domains_info(&mut info), nv_win_abi::NvStatus::OK);
+        assert_eq!(info[0], GV100_GROUP_TYPE);
+        assert_eq!(rd_u32(&info, 4), Some(GV100_PROG_MASK));
+        assert_eq!(rd_u32(&info, HEADER_BYTES + 4), Some(CLK_DOMAIN_GPCCLK));
+        assert_eq!(
+            rd_u32(&info, HEADER_BYTES + INFO_STRIDE + 4),
+            Some(CLK_DOMAIN_MCLK)
+        );
+
+        let mut short_info = [0u8; 8];
+        assert_eq!(
+            gv100_clk_domains_info(&mut short_info),
+            crate::rmapi::status::INVALID_PARAM_STRUCT
+        );
+
+        let mut ctrl = [0u8; CONTROL_BYTES];
+        assert!(wr_u32(&mut ctrl, 4, GV100_PROG_MASK));
+        assert_eq!(
+            gv100_clk_domains_control(&mut ctrl),
+            nv_win_abi::NvStatus::OK
+        );
+        assert_eq!(ctrl[0], GV100_GROUP_TYPE);
+        assert_eq!(
+            u16::from_le_bytes([ctrl[HEADER_BYTES], ctrl[HEADER_BYTES + 1]]),
+            DOMAIN_PRESENT
+        );
+        assert_eq!(
+            u16::from_le_bytes([
+                ctrl[HEADER_BYTES + CTRL_STRIDE],
+                ctrl[HEADER_BYTES + CTRL_STRIDE + 1]
+            ]),
+            DOMAIN_PRESENT
+        );
+
+        let mut bad_ctrl = [0u8; CONTROL_BYTES];
+        assert!(wr_u32(&mut bad_ctrl, 4, 1 << 5));
+        assert_eq!(
+            gv100_clk_domains_control(&mut bad_ctrl),
+            crate::rmapi::status::INVALID_DATA
+        );
+    }
+
+    #[test]
+    fn resolve_clock_override_targets_prefers_per_bdf_maps_over_globals() {
+        let targets = resolve_clock_override_targets(
+            0,
+            0x01,
+            0x00,
+            0,
+            50,
+            b"0000:01:00.0=+150,0000:02:00.0=-40",
+            100,
+            b"0000:02:00.0=+500",
+            2_500,
+            b"0000:01:00.0=100",
+        );
+        assert_eq!(
+            targets,
+            ClockOverrideTargets {
+                gpc_offset_mhz: 150,
+                mem_offset_mhz: 100,
+                gpc_max_mhz: MIN_GPC_CLK_MAX_MHZ,
+            }
+        );
     }
 }

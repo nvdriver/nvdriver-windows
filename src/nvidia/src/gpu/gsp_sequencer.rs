@@ -143,9 +143,16 @@ fn execute_command(host: &mut impl SequencerHost, cmd: Command) -> Result<(), Nv
             timeout_us,
             error: _,
         } => {
-            let max_iters = timeout_us.clamp(1, 1_000_000);
+            // Exact `kgspExecuteSequencerBuffer_IMPL` + `timeoutSet`:
+            // `(mask & cur) == val`; `timeout_us == 0` uses default GPU timeout (4s).
+            let budget_us = if timeout_us == 0 {
+                4_000_000u32
+            } else {
+                timeout_us.min(10_000_000)
+            };
+            let mut elapsed_us = 0u32;
             let mut matched = false;
-            for _ in 0..max_iters {
+            loop {
                 let cur = host.read32(addr);
                 if cur == u32::MAX {
                     return Err(NvStatus::INSUFFICIENT_RESOURCES);
@@ -154,7 +161,13 @@ fn execute_command(host: &mut impl SequencerHost, cmd: Command) -> Result<(), Nv
                     matched = true;
                     break;
                 }
-                host.delay_us(1);
+                if elapsed_us >= budget_us {
+                    break;
+                }
+                let step = if elapsed_us < 1_000 { 1 } else { 10 };
+                let wait = step.min(budget_us - elapsed_us);
+                host.delay_us(wait);
+                elapsed_us = elapsed_us.saturating_add(wait);
             }
             if !matched {
                 return Err(NvStatus::TIMEOUT);
@@ -324,5 +337,41 @@ mod tests {
         assert_eq!(host.stored[2], 0x9234_005a);
         assert_eq!(host.delays, 25);
         assert_eq!(host.core_ops, &[opcode::CORE_RESET, opcode::CORE_START]);
+    }
+
+    #[test]
+    fn poll_timeout_always_returns_nv_err_timeout() {
+        let mut buf = Vec::new();
+        // Even with non-zero error=0x40 in the command, `_nv041260rm` returns NV_ERR_TIMEOUT.
+        for w in [opcode::REG_POLL, 0x110040, 1, 1, 3, 0x40] {
+            buf.extend_from_slice(&w.to_le_bytes());
+        }
+        let mut host = FakeHost::new();
+        assert_eq!(execute_stream(&mut host, &buf, 1), Err(NvStatus::TIMEOUT));
+        assert_eq!(host.delays, 3);
+    }
+
+    #[test]
+    fn execute_rpc_sequencer_rejects_invalid_headers_and_bad_store_index() {
+        let mut host = FakeHost::new();
+        // bufferSizeDWord == 0 -> NV_ERR_INVALID_STATE (0x40)
+        let mut hdr = [0u8; SEQUENCER_HEADER_BYTES];
+        assert_eq!(execute_rpc_sequencer(&mut host, &hdr), Err(NvStatus(0x40)));
+        // cmdIndex >= bufferSizeDWord -> NV_ERR_INVALID_DATA (0x25)
+        hdr[0..4].copy_from_slice(&4u32.to_le_bytes());
+        hdr[4..8].copy_from_slice(&4u32.to_le_bytes());
+        assert_eq!(
+            execute_rpc_sequencer(&mut host, &hdr),
+            Err(NvStatus::INVALID_DATA)
+        );
+        // REG_STORE with index == 8 -> NV_ERR_INVALID_ARGUMENT (0x1f)
+        let mut bad_store = Vec::new();
+        for w in [opcode::REG_STORE, 0x110040, 8] {
+            bad_store.extend_from_slice(&w.to_le_bytes());
+        }
+        assert_eq!(
+            execute_stream(&mut host, &bad_store, 1),
+            Err(NvStatus::INVALID_ARGUMENT)
+        );
     }
 }

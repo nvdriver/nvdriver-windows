@@ -5,8 +5,9 @@
 //! GPU, but the matching level 2 cache bit is in another register.
 //!
 //! Nothing here touches a register.
-use crate::gpu::bar0_poll::{readable_u32, MmioOp};
-use crate::mmu::{MMU_CTRL_VM_PG_SIZE_64K, NV_PFB_PRI_MMU_CTRL};
+use crate::gpu::bar0_poll::MmioOp;
+use crate::gpu::legacy_hal::mmu_v1::{MMU_CTRL_VM_PG_SIZE_64K, NV_PFB_PRI_MMU_CTRL};
+use crate::gpu::legacy_hal::readable_u32;
 
 /// GM10x has this bit at `0x17e264`.
 pub const LTC_BIG_PAGE_CTRL: u32 = 0x17_e8c0;
@@ -49,6 +50,7 @@ pub const fn small_page_address(addr: u64) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::gpu::legacy_hal::{chip::ChipId, mmu_v1::*};
 
     const fn write(reg: u32, val: u32) -> MmioOp {
         MmioOp::Write32 { reg, val }
@@ -87,5 +89,82 @@ mod tests {
             let b = small_page_address(a) as usize;
             assert!(!core::mem::replace(&mut seen[b], true));
         }
+    }
+
+    /// The Maxwell encoders give the words the MMU of the NVS 510 accepted.
+    #[test]
+    fn the_maxwell_page_tables_ran_on_gk107() {
+        let pde = encode_pde_multi(PdeMultiParams {
+            aperture_big: PdeAperture::VideoMemory,
+            size: PdeSize::Full,
+            addr_big: 0x808_0000,
+            vol_big: false,
+            aperture_small: PdeAperture::VideoMemory,
+            vol_small: false,
+            addr_small: 0x804_0000,
+        });
+        assert_eq!(pde, 0x0008_0401_0008_0801);
+        let pte = |valid, privilege, read_only, phys_addr| {
+            encode_pte(PteParams {
+                valid,
+                privilege,
+                read_only,
+                encrypted: false,
+                phys_addr,
+                peer_id: 0,
+                volatile: false,
+                aperture: PteAperture::VideoMemory,
+                lock: false,
+                kind: NV_MMU_PTE_KIND_PITCH,
+                comptagline: 0,
+                read_disable: false,
+                write_disable: false,
+            })
+        };
+        assert_eq!(pte(true, false, false, 0x818_0000), 0x8_1801);
+        // Writes faulted.
+        assert_eq!(pte(true, false, true, 0x818_0000), 0x8_1805);
+        // An invalid big entry with the privilege bit faulted although the 4 KiB entry was valid.
+        assert_eq!(pte(false, true, false, 0), 2);
+
+        let walk = |va, shift| {
+            let w = walk_va(va, shift).unwrap();
+            (w.pde_index, w.big_pte_index, w.small_pte_index)
+        };
+        assert_eq!(walk(0x418_0000, 16), (1, 24, 0x180));
+        assert_eq!(walk(0x418_0000, 17), (0, 524, 0x4180));
+
+        let vram = PdeAperture::VideoMemory;
+        let inst = encode_inst_pdb(ChipId::Gk107, 0x802_0000, vram, false, true, 0, u64::MAX);
+        assert_eq!((inst.word_200, inst.word_204), (0x802_0000, 0));
+        assert_eq!(inst.va_limit_208, 0xff_ffff_ffff);
+        let ops = encode_tlb_invalidate_mmio(TlbInvalidateParams {
+            pdb_phys: 0x802_0000,
+            pdb_is_sysmem: false,
+            all_va: true,
+            all_pdb: false,
+            hubtlb_only: false,
+            sys_membar: false,
+            ack_type: 0,
+        });
+        let done = crate::gpu::legacy_hal::MmioOp::Poll32 {
+            reg: 0x10_0c80,
+            mask: 0x8000,
+            expect: 0x8000,
+        };
+        assert_eq!(
+            ops,
+            [
+                crate::gpu::legacy_hal::MmioOp::Write32 {
+                    reg: 0x10_0cb8,
+                    val: 0x8_0200,
+                },
+                crate::gpu::legacy_hal::MmioOp::Write32 {
+                    reg: 0x10_0cbc,
+                    val: 0x8000_0001,
+                },
+                done
+            ]
+        );
     }
 }
