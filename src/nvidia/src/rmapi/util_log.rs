@@ -369,4 +369,77 @@ mod tests {
             status::INVALID_PARAM_STRUCT
         );
     }
+
+    #[test]
+    fn util_log_throttles_wraps_resets_on_clock_rollback_and_formats_reply() {
+        let mut log = UtilLog::EMPTY;
+        let video = VideoUtil {
+            encoder: Some(150),
+            decoder: Some(25),
+        };
+
+        // Short buffer rejected cleanly.
+        let mut short = std::vec![0u8; BYTES - 4];
+        assert_eq!(log.reply(&mut short), status::INVALID_PARAM_STRUCT);
+
+        // First sample recorded with clamping (> 100 -> 100).
+        let t0 = 1_000_000_000u64;
+        log.note(120, 40, video, t0);
+        // Sample younger than MIN_GAP_NS is throttled and ignored.
+        log.note(99, 99, VideoUtil::default(), t0 + MIN_GAP_NS - 1);
+
+        let mut out = std::vec![0xa5u8; BYTES];
+        assert_eq!(log.reply(&mut out), status::OK);
+        assert_eq!(out[0], PERFMON_UTIL);
+        assert_eq!(word(&out, 4), (SAMPLES * SAMPLE_BYTES) as u32);
+        assert_eq!(word(&out, 12), SAMPLE_BYTES as u32); // tracker = slot 1
+        assert_eq!(dword(&out, HEADER_BYTES), t0);
+        assert_eq!(word(&out, block_at(0, FB)), 10_000);
+        assert_eq!(word(&out, block_at(0, GR)), 4_000);
+        assert_eq!(word(&out, block_at(0, NVENC)), 10_000);
+        assert_eq!(word(&out, block_at(0, NVDEC)), 2_500);
+        assert_eq!(word(&out, block_at(0, GR) + 4), VGPU_SCALE);
+        assert_eq!(word(&out, block_at(0, GR) + PROC_ID), PID_INVALID);
+        assert_eq!(word(&out, block_at(0, GR) + SUB_PROCESS_ID), PID_INVALID);
+        // Unused slot 1 stays zeroed.
+        assert_eq!(dword(&out, HEADER_BYTES + SAMPLE_BYTES), 0);
+
+        // Push past the 72-sample ring capacity (75 total accepted samples -> place wraps to 3).
+        for i in 1..75u64 {
+            let t = t0 + i * MIN_GAP_NS;
+            log.note(
+                (i % 101) as u32,
+                ((i * 2) % 101) as u32,
+                VideoUtil::default(),
+                t,
+            );
+        }
+        assert_eq!(log.reply(&mut out), status::OK);
+        assert_eq!(word(&out, 12), (3 * SAMPLE_BYTES) as u32);
+        // Slot 2 holds the newest sample (i = 74), slot 3 holds the oldest surviving (i = 3).
+        assert_eq!(
+            dword(&out, HEADER_BYTES + 2 * SAMPLE_BYTES),
+            t0 + 74 * MIN_GAP_NS
+        );
+        assert_eq!(
+            dword(&out, HEADER_BYTES + 3 * SAMPLE_BYTES),
+            t0 + 3 * MIN_GAP_NS
+        );
+
+        // Clock moving backward clears stale history and starts fresh at slot 0.
+        let rolled_back = t0 + 10;
+        log.note(15, 35, VideoUtil::default(), rolled_back);
+        assert_eq!(log.reply(&mut out), status::OK);
+        assert_eq!(word(&out, 12), SAMPLE_BYTES as u32);
+        assert_eq!(dword(&out, HEADER_BYTES), rolled_back);
+        assert_eq!(word(&out, block_at(0, FB)), 1_500);
+        assert_eq!(word(&out, block_at(0, GR)), 3_500);
+        assert_eq!(dword(&out, HEADER_BYTES + SAMPLE_BYTES), 0);
+
+        // Explicit clear empties the ring and resets tracker to 0.
+        log.clear();
+        assert_eq!(log.reply(&mut out), status::OK);
+        assert_eq!(word(&out, 12), 0);
+        assert_eq!(dword(&out, HEADER_BYTES), 0);
+    }
 }
