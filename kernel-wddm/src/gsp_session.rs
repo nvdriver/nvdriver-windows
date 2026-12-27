@@ -450,6 +450,11 @@ pub struct GspRuntimeSession {
     /// Set when `GF100_ZBC_CLEAR` allocation went unresolved so the fixed internal handle
     /// is not allocated a second time on the same firmware session.
     zbc_clear_unresolved: bool,
+    /// Lazily allocated `NV40_I2C` (`0x402c`) handle under `(internal_client, internal_subdevice)`.
+    pub internal_i2c: u32,
+    /// Set when `NV40_I2C` allocation went unresolved so the single-instance class
+    /// is not allocated a second time on the same firmware session.
+    i2c_unresolved: bool,
     /// Recovery events (`RC_TRIGGERED`) received since the session was
     /// allocated, wrapping. The firmware answers the requests it left
     /// unanswered for a hung channel after this event.
@@ -604,6 +609,8 @@ impl GspRuntimeSession {
             (*ptr).disp_common_unresolved = false;
             (*ptr).internal_zbc_clear = 0;
             (*ptr).zbc_clear_unresolved = false;
+            (*ptr).internal_i2c = 0;
+            (*ptr).i2c_unresolved = false;
             (*ptr).power_range = None;
             (*ptr).power_default_mw = None;
             (*ptr).power_set_seen = false;
@@ -1462,6 +1469,8 @@ impl GspRuntimeSession {
         self.disp_common_unresolved = false;
         self.internal_zbc_clear = 0;
         self.zbc_clear_unresolved = false;
+        self.internal_i2c = 0;
+        self.i2c_unresolved = false;
         self.r620_engines = None;
         self.config.clear();
         self.commands = CommandQueue::new(0);
@@ -2575,6 +2584,21 @@ impl GspRuntimeSession {
         cmd: u32,
         params: &mut [u8],
     ) -> Result<NvStatus, NvStatus> {
+        self.forward_rm_control_obj_flags_live(bar0, client, object, cmd, 0, params)
+    }
+
+    /// Forwards one RM control live to RTX 5090 GSP-RM targeting `(client, object)` with explicit
+    /// `NVOS54_FLAGS_*` (`effective_flags`, e.g. `0x4` for `NVOS54_FLAGS_FINN_SERIALIZED`).
+    #[inline(never)]
+    pub fn forward_rm_control_obj_flags_live(
+        &mut self,
+        bar0: &mut MappedBar0,
+        client: u32,
+        object: u32,
+        cmd: u32,
+        effective_flags: u32,
+        params: &mut [u8],
+    ) -> Result<NvStatus, NvStatus> {
         use nv_win_core::gpu::gsp_rpc::{RmControlHeader, RM_CONTROL_HEADER_BYTES};
         if !self.ready || client == 0 || object == 0 {
             return Err(NvStatus::NOT_SUPPORTED);
@@ -2593,7 +2617,8 @@ impl GspRuntimeSession {
         if budget != 0 && now_us() >= budget {
             return Err(NvStatus::TIMEOUT);
         }
-        let req_hdr = RmControlHeader::request(client, object, cmd, params.len() as u32, 0);
+        let req_hdr =
+            RmControlHeader::request(client, object, cmd, params.len() as u32, effective_flags);
         let encoded_len = req_hdr
             .encode(params, &mut self.wire_buf)
             .map_err(|_| NvStatus::INVALID_ARGUMENT)?;
@@ -2671,10 +2696,16 @@ impl GspRuntimeSession {
     /// Dedicated internal handle for `GF100_ZBC_CLEAR` under `(internal_client, internal_subdevice)`,
     /// disjoint from `hw_exec`'s `0x7700_0001..` dynamic handle range.
     pub const INTERNAL_ZBC_CLEAR_HANDLE: u32 = 0x0096_0001;
+    /// Class ID of `NV40_I2C` (`0x402c`), allocated once per internal subdevice
+    /// for forwarding flat `0x402c_xxxx` and FINN-serialized `0x402c_0105` controls (`#268`).
+    pub const INTERNAL_I2C_CLASS: u32 = 0x402c;
+    /// Dedicated internal handle for `NV40_I2C` under `(internal_client, internal_subdevice)`,
+    /// disjoint from `hw_exec`'s `0x7700_0001..` dynamic handle range.
+    pub const INTERNAL_I2C_HANDLE: u32 = 0x0040_2c01;
 
-    /// Forwards one flat `NV0073`, `NV0080`, `NV2080`, or `GF100_ZBC_CLEAR` (`0x9096`) RM control
-    /// live to RTX 5090 GSP-RM using the internal GSP shadow handles
-    /// `(internal_client, internal_disp_common / internal_device / internal_subdevice / internal_zbc_clear)`.
+    /// Forwards one flat `NV0073`, `NV0080`, `NV2080`, `NV40_I2C` (`0x402c`), or
+    /// `GF100_ZBC_CLEAR` (`0x9096`) RM control live to RTX 5090 GSP-RM using the internal GSP
+    /// shadow handles `(internal_client, internal_disp_common / internal_device / internal_subdevice / internal_i2c / internal_zbc_clear)`.
     #[inline(never)]
     pub fn forward_rm_control_live(
         &mut self,
@@ -2711,6 +2742,24 @@ impl GspRuntimeSession {
             }
             0x0080 => self.static_info.internal_device,
             0x2080 => self.internal_subdevice,
+            0x402c => {
+                if matches!(
+                    cmd,
+                    0x402c_0102 | nv_win_core::gpu::hwmon_12vhpwr::CMD_I2C_TRANSACTION
+                ) {
+                    return Err(NvStatus::NOT_SUPPORTED);
+                }
+                let total = nv_win_core::gpu::gsp_rpc::RM_CONTROL_HEADER_BYTES
+                    .checked_add(params.len())
+                    .ok_or(NvStatus::INVALID_ARGUMENT)?;
+                if total > self.wire_buf.len() {
+                    return Err(NvStatus::INVALID_ARGUMENT);
+                }
+                match self.ensure_internal_i2c(bar0)? {
+                    Ok(handle) => handle,
+                    Err(rm_status) => return Ok(rm_status),
+                }
+            }
             0x9096 => {
                 let total = nv_win_core::gpu::gsp_rpc::RM_CONTROL_HEADER_BYTES
                     .checked_add(params.len())
@@ -3153,6 +3202,121 @@ impl GspRuntimeSession {
         }
     }
 
+    /// Lazily allocates one `NV40_I2C` (`0x402c`) object under
+    /// `(internal_client, internal_subdevice)` with 0-byte params and caches its handle for the
+    /// lifetime of the current GSP-RM session (`#268`).
+    #[inline(never)]
+    fn ensure_internal_i2c(
+        &mut self,
+        bar0: &mut MappedBar0,
+    ) -> Result<Result<u32, NvStatus>, NvStatus> {
+        let client = self.static_info.internal_client;
+        let subdevice = self.internal_subdevice;
+        if !self.ready || client == 0 || subdevice == 0 {
+            return Err(NvStatus::NOT_SUPPORTED);
+        }
+        if self.internal_i2c != 0 {
+            return Ok(Ok(self.internal_i2c));
+        }
+        if let Some(status) = self.refusal() {
+            return Err(status);
+        }
+        if self.i2c_unresolved {
+            return Err(NvStatus(0x40));
+        }
+        if self.control_deadline_us != 0 && now_us() >= self.control_deadline_us {
+            return Err(NvStatus::TIMEOUT);
+        }
+        match self.forward_rm_alloc_live(
+            bar0,
+            client,
+            subdevice,
+            Self::INTERNAL_I2C_HANDLE,
+            Self::INTERNAL_I2C_CLASS,
+            &mut [],
+        ) {
+            AllocReceipt::Accepted => {
+                self.internal_i2c = Self::INTERNAL_I2C_HANDLE;
+                Ok(Ok(Self::INTERNAL_I2C_HANDLE))
+            }
+            AllocReceipt::Absent(st) => {
+                if let Some(refusal) = self.refusal() {
+                    Err(refusal)
+                } else {
+                    Ok(Err(st))
+                }
+            }
+            AllocReceipt::Unresolved(e) => {
+                self.i2c_unresolved = true;
+                Err(e)
+            }
+        }
+    }
+
+    /// Forwards one FINN-serialized `0x402c_0105` (`NV402C_CTRL_CMD_I2C_TRANSACTION`,
+    /// `transType = I2C_BUFFER_RW`) transaction live to GSP-RM using the lazily allocated
+    /// internal `NV40_I2C` (`0x402c`) object (`#268`).
+    ///
+    /// For writes, `msg_buf` carries the caller's outbound bytes. For reads, `msg_buf` is
+    /// populated only when GSP-RM returns `NV_OK`; on any non-OK status (such as `0x14`
+    /// `NV_ERR_I2C_ERROR`), `msg_buf` is left untouched.
+    #[inline(never)]
+    pub fn forward_i2c_buffer_rw_live(
+        &mut self,
+        bar0: &mut MappedBar0,
+        req: &nv_win_core::gpu::hwmon_12vhpwr::I2cBufferRwRequest,
+        msg_buf: &mut [u8],
+    ) -> Result<NvStatus, NvStatus> {
+        use nv_win_core::gpu::gsp_rpc::RM_CONTROL_HEADER_BYTES;
+        use nv_win_core::gpu::hwmon_12vhpwr as i2c;
+        if msg_buf.is_empty()
+            || msg_buf.len() != req.message_length as usize
+            || msg_buf.len() > i2c::NV402C_CTRL_I2C_MESSAGE_LENGTH_MAX
+        {
+            return Err(NvStatus::INVALID_ARGUMENT);
+        }
+        let finn_len = i2c::finn_i2c_buffer_rw_size(msg_buf.len());
+        let total = RM_CONTROL_HEADER_BYTES
+            .checked_add(finn_len)
+            .ok_or(NvStatus::INVALID_ARGUMENT)?;
+        if total > self.wire_buf.len() {
+            return Err(NvStatus::INVALID_ARGUMENT);
+        }
+        let handle = match self.ensure_internal_i2c(bar0)? {
+            Ok(h) => h,
+            Err(rm_st) => return Ok(rm_st),
+        };
+        let raw = unsafe { ExAllocatePool2(POOL_FLAG_NON_PAGED, finn_len, NVWIN_POOL_TAG) };
+        if raw.is_null() {
+            return Err(NvStatus::INSUFFICIENT_RESOURCES);
+        }
+        let finn_buf = unsafe { core::slice::from_raw_parts_mut(raw.cast::<u8>(), finn_len) };
+        let res =
+            match i2c::encode_i2c_buffer_rw_finn(req, req.write.then_some(&*msg_buf), finn_buf) {
+                Some(written) if written == finn_len => {
+                    let sent = self.forward_rm_control_obj_flags_live(
+                        bar0,
+                        self.static_info.internal_client,
+                        handle,
+                        i2c::CMD_I2C_TRANSACTION,
+                        i2c::NVOS54_FLAGS_FINN_SERIALIZED,
+                        finn_buf,
+                    );
+                    match sent {
+                        Ok(NvStatus::OK) if !req.write => {
+                            match i2c::decode_i2c_buffer_read_finn(finn_buf, msg_buf) {
+                                Some(n) if n == msg_buf.len() => Ok(NvStatus::OK),
+                                _ => Err(NvStatus::INVALID_DATA),
+                            }
+                        }
+                        other => other,
+                    }
+                }
+                _ => Err(NvStatus::INVALID_ARGUMENT),
+            };
+        unsafe { ExFreePoolWithTag(raw, NVWIN_POOL_TAG) };
+        res
+    }
     /// `NV2080_CTRL_CMD_GR_GET_SM_ISSUE_THROTTLE_CTRL` (`0x2080_123d`, 2,044 B):
     /// CPU-RM answers from the GR0 static list returned by internal GSP-RM control
     /// `0x2080_0b05` (`kgraphicsLoadStaticInfo_KERNEL`, #209 / `nvdriver/nvdriver#2836`).
@@ -3452,6 +3616,8 @@ impl GspRuntimeSession {
         self.disp_common_unresolved = false;
         self.internal_zbc_clear = 0;
         self.zbc_clear_unresolved = false;
+        self.internal_i2c = 0;
+        self.i2c_unresolved = false;
         self.power_range = None;
         self.power_default_mw = None;
         self.power_set_seen = false;

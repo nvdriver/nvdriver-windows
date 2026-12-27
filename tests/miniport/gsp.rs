@@ -6816,6 +6816,293 @@ fn zbc_clear_9096_lazy_alloc_reuse_refusal_and_unresolved_paths() {
 }
 
 #[test]
+fn nv40_i2c_402c_lazy_alloc_reuse_refusal_unresolved_and_finn_0105_paths() {
+    use nv_win_core::gpu::gsp_rpc::{
+        unpack_message_620, RmAllocHeader, RM_ALLOC_HEADER_BYTES, RM_CONTROL_HEADER_BYTES,
+    };
+    use nv_win_core::gpu::hwmon_12vhpwr as i2c;
+
+    let push_alloc_reply = |f: &mut Fixture,
+                            slot: u32,
+                            seq: u32,
+                            client: u32,
+                            parent: u32,
+                            object: u32,
+                            class: u32,
+                            status: u32| {
+        let mut body = [0u8; RM_ALLOC_HEADER_BYTES];
+        RmAllocHeader {
+            client,
+            parent,
+            object,
+            class,
+            status,
+            params_size: 0,
+        }
+        .encode(&[], &mut body)
+        .unwrap();
+        let mut rpc = RpcHeader::request(func::GSP_RM_ALLOC, body.len() as u32, seq, 0);
+        rpc.rpc_result = 0;
+        let mut page = [0u8; MSG_PAGE_BYTES];
+        pack_message_620(&mut page, NVDM_TYPE_RM_RPC, &rpc, &body, false, None).unwrap();
+        f.page(slot).copy_from_slice(&page);
+    };
+
+    let push_ctrl_reply = |f: &mut Fixture,
+                           slot: u32,
+                           seq: u32,
+                           client: u32,
+                           object: u32,
+                           cmd: u32,
+                           status: u32,
+                           flags: u32,
+                           params: &[u8]| {
+        let total = RM_CONTROL_HEADER_BYTES + params.len();
+        let mut body = std::vec![0u8; total];
+        for (i, v) in [
+            client,
+            object,
+            cmd,
+            status,
+            params.len() as u32,
+            flags,
+            0,
+            0,
+            0,
+            0,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            body[4 * i..4 * i + 4].copy_from_slice(&v.to_le_bytes());
+        }
+        body[RM_CONTROL_HEADER_BYTES..].copy_from_slice(params);
+        let mut rpc = RpcHeader::request(func::GSP_RM_CONTROL, total as u32, seq, 0);
+        rpc.rpc_result = 0;
+        let mut page = [0u8; MSG_PAGE_BYTES];
+        pack_message_620(&mut page, NVDM_TYPE_RM_RPC, &rpc, &body, false, None).unwrap();
+        f.page(slot).copy_from_slice(&page);
+    };
+
+    // 1. First 0x402c_0101 lazily allocates NV40_I2C (0x402c) under
+    //    (internal_client, internal_subdevice) with 0-byte params and returns stock RTX 5090
+    //    port info bytes; subsequent FINN-serialized 0x402c_0105 read reuses internal_i2c
+    //    with RM_CONTROL_FLAG_SERIALIZED (0x2), decodes 24-byte reply, and error 0x14 leaves
+    //    caller buffer untouched.
+    {
+        let mut f = Fixture::new();
+        let s = unsafe { &mut *f.session };
+        s.ready = true;
+        s.static_info.internal_client = 0xc1d0_0001;
+        s.static_info.internal_device = 0x0080_0001;
+        s.internal_subdevice = 0x2080_0001;
+
+        // Stock 621.47 RTX 5090 0x402c_0101 port info bytes (#268).
+        let stock_ports: [u8; 16] = [
+            0x01, 0x11, 0x01, 0x17, 0x17, 0x17, 0x17, 0x01, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x10,
+        ];
+        // Golden 88-byte FINN reply carrying 24 IT8915FN pin bytes.
+        let expected_24: [u8; 24] = [
+            0x2f, 0x44, 0x16, 0xa8, 0x2f, 0x3a, 0x17, 0x0c, 0x2f, 0x30, 0x17, 0x70, 0x2f, 0x26,
+            0x17, 0xd4, 0x2f, 0x1c, 0x18, 0x38, 0x2f, 0x12, 0x18, 0x9c,
+        ];
+        let mut finn_reply = [0u8; i2c::FINN_I2C_BUFFER_24_BYTES];
+        let reply_req = i2c::I2cBufferRwRequest {
+            port_id: 3,
+            flags: 0,
+            device_address: 0x56,
+            write: true, // write helper fills payload bytes into FINN reply bitstream
+            war_flags: 0,
+            register_address: 0x80,
+            message_length: 24,
+            message_ptr: 1,
+        };
+        assert_eq!(
+            i2c::encode_i2c_buffer_rw_finn(&reply_req, Some(&expected_24), &mut finn_reply),
+            Some(i2c::FINN_I2C_BUFFER_24_BYTES)
+        );
+
+        push_alloc_reply(
+            &mut f,
+            0,
+            0,
+            0xc1d0_0001,
+            0x2080_0001,
+            GspRuntimeSession::INTERNAL_I2C_HANDLE,
+            GspRuntimeSession::INTERNAL_I2C_CLASS,
+            0,
+        );
+        push_ctrl_reply(
+            &mut f,
+            1,
+            1,
+            0xc1d0_0001,
+            GspRuntimeSession::INTERNAL_I2C_HANDLE,
+            i2c::CMD_I2C_GET_PORT_INFO,
+            0,
+            0,
+            &stock_ports,
+        );
+        push_ctrl_reply(
+            &mut f,
+            2,
+            2,
+            0xc1d0_0001,
+            GspRuntimeSession::INTERNAL_I2C_HANDLE,
+            i2c::CMD_I2C_TRANSACTION,
+            0,
+            i2c::RM_CONTROL_FLAG_SERIALIZED,
+            &finn_reply,
+        );
+        // Fourth RPC: I2C error (0x14) with no payload echo-back (as measured on non-Astral 5090).
+        push_ctrl_reply(
+            &mut f,
+            3,
+            3,
+            0xc1d0_0001,
+            GspRuntimeSession::INTERNAL_I2C_HANDLE,
+            i2c::CMD_I2C_TRANSACTION,
+            0x14,
+            i2c::RM_CONTROL_FLAG_SERIALIZED,
+            &[],
+        );
+        f.bar.write32(NV_PGSP_QUEUE_TAIL_0, 4);
+
+        let mut p1 = [0u8; 16];
+        assert_eq!(
+            s.forward_rm_control_live(&mut f.bar, i2c::CMD_I2C_GET_PORT_INFO, &mut p1),
+            Ok(NvStatus::OK)
+        );
+        assert_eq!(p1, stock_ports);
+        assert_eq!(s.internal_i2c, GspRuntimeSession::INTERNAL_I2C_HANDLE);
+        assert_eq!(i2c::parse_i2c_usable_port_mask(&p1), 0b0111_1010);
+        assert_eq!(s.rpc_seq, 2);
+
+        // Pointer-bearing 0x402c_0105 / 0x402c_0102 must be refused on the flat path.
+        let mut flat_96 = [0u8; 96];
+        assert_eq!(
+            s.forward_rm_control_live(&mut f.bar, i2c::CMD_I2C_TRANSACTION, &mut flat_96),
+            Err(NvStatus::NOT_SUPPORTED)
+        );
+        assert_eq!(s.rpc_seq, 2);
+
+        // FINN-serialized 0x402c_0105 read reuses cached internal_i2c and decodes 24 bytes.
+        let read_req = i2c::I2cBufferRwRequest {
+            port_id: 3,
+            flags: 0,
+            device_address: 0x56,
+            write: false,
+            war_flags: 0,
+            register_address: 0x80,
+            message_length: 24,
+            message_ptr: 0x10000,
+        };
+        let mut msg = [0u8; 24];
+        assert_eq!(
+            s.forward_i2c_buffer_rw_live(&mut f.bar, &read_req, &mut msg),
+            Ok(NvStatus::OK)
+        );
+        assert_eq!(msg, expected_24);
+        assert_eq!(s.rpc_seq, 3);
+
+        // Verify cmdq entry 2 carried RM_CONTROL_FLAG_SERIALIZED (0x2) and 88-byte FINN payload.
+        let mem = unsafe { s.shm_dma.as_ref().unwrap().as_bytes() };
+        let off2 = s.queues.cmdq_entry(2) as usize;
+        let (_, rpc2, body2) =
+            unpack_message_620(&mem[off2..off2 + MSG_PAGE_BYTES], false).unwrap();
+        assert_eq!(rpc2.function, func::GSP_RM_CONTROL);
+        assert_eq!(
+            u32::from_le_bytes(body2[4..8].try_into().unwrap()),
+            GspRuntimeSession::INTERNAL_I2C_HANDLE
+        );
+        assert_eq!(
+            u32::from_le_bytes(body2[8..12].try_into().unwrap()),
+            i2c::CMD_I2C_TRANSACTION
+        );
+        assert_eq!(
+            u32::from_le_bytes(body2[16..20].try_into().unwrap()),
+            i2c::FINN_I2C_BUFFER_24_BYTES as u32
+        );
+        assert_eq!(
+            u32::from_le_bytes(body2[20..24].try_into().unwrap()),
+            i2c::RM_CONTROL_FLAG_SERIALIZED
+        );
+
+        // Status 0x14 (no I2C slave) leaves caller buffer untouched.
+        let mut sentinel = [0xa5u8; 24];
+        assert_eq!(
+            s.forward_i2c_buffer_rw_live(&mut f.bar, &read_req, &mut sentinel),
+            Ok(NvStatus(0x14))
+        );
+        assert_eq!(sentinel, [0xa5u8; 24]);
+        assert_eq!(s.rpc_seq, 4);
+    }
+
+    // 2. GSP-RM refusal of NV40_I2C returns Ok(NOT_SUPPORTED) without caching or sending control.
+    {
+        let mut f = Fixture::new();
+        let s = unsafe { &mut *f.session };
+        s.ready = true;
+        s.static_info.internal_client = 0xc1d0_0001;
+        s.internal_subdevice = 0x2080_0001;
+
+        push_alloc_reply(
+            &mut f,
+            0,
+            0,
+            0xc1d0_0001,
+            0x2080_0001,
+            GspRuntimeSession::INTERNAL_I2C_HANDLE,
+            GspRuntimeSession::INTERNAL_I2C_CLASS,
+            NvStatus::NOT_SUPPORTED.0,
+        );
+        f.bar.write32(NV_PGSP_QUEUE_TAIL_0, 1);
+
+        let mut p = [0u8; 16];
+        assert_eq!(
+            s.forward_rm_control_live(&mut f.bar, i2c::CMD_I2C_GET_PORT_INFO, &mut p),
+            Ok(NvStatus::NOT_SUPPORTED)
+        );
+        assert_eq!(s.internal_i2c, 0);
+        assert_eq!(s.rpc_seq, 1);
+    }
+
+    // 3. Unresolved NV40_I2C allocation blocks subsequent attempts with 0x40.
+    {
+        let mut f = Fixture::new();
+        let s = unsafe { &mut *f.session };
+        s.ready = true;
+        s.static_info.internal_client = 0xc1d0_0001;
+        s.internal_subdevice = 0x2080_0001;
+
+        push_alloc_reply(
+            &mut f,
+            0,
+            0,
+            0xc1d0_0001,
+            0x2080_0001,
+            0xdead_402c,
+            GspRuntimeSession::INTERNAL_I2C_CLASS,
+            0,
+        );
+        f.bar.write32(NV_PGSP_QUEUE_TAIL_0, 1);
+
+        let mut p = [0u8; 16];
+        assert_eq!(
+            s.forward_rm_control_live(&mut f.bar, i2c::CMD_I2C_GET_PORT_INFO, &mut p),
+            Err(NvStatus::INVALID_DATA)
+        );
+        assert_eq!(s.internal_i2c, 0);
+        assert_eq!(
+            s.forward_rm_control_live(&mut f.bar, i2c::CMD_I2C_GET_PORT_INFO, &mut p),
+            Err(NvStatus(0x40))
+        );
+        assert_eq!(s.rpc_seq, 1);
+    }
+}
+
+#[test]
 fn cuda_limit_control_translates_refcounts_and_disables_on_teardown() {
     use nv_win_abi::wddm::{
         esc_id, NvlEscapeHeader, RmAlloc21, RmControlInlineHeader, NVL_ESC_CLIENT_SIGNATURE,

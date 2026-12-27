@@ -8819,6 +8819,80 @@ unsafe fn dxgk_try_caps_v1(ctx_ptr: *mut WddmAdapterContext, buf: &mut [u8]) -> 
     None
 }
 
+/// Dispatches pointer-bearing `NV402C_CTRL_CMD_I2C_TRANSACTION` (`0x402c_0105`) at
+/// `PASSIVE_LEVEL` for both `RM_CONTROL_INLINE` (`0x0500_002b`) and `RM_CONTROL`
+/// (`0x0500_0024`) escapes (`#268`).
+///
+/// Kept `#[inline(never)]` so `dxgk_ddi_escape`'s stack frame does not grow.
+#[inline(never)]
+unsafe fn dxgk_try_i2c_transaction(
+    ctx_ptr: *mut WddmAdapterContext,
+    buf: &mut [u8],
+) -> Option<i32> {
+    use nv_win_core::gpu::hwmon_12vhpwr as i2c;
+    if buf.len() < 0x44
+        || u32::from_le_bytes(buf[0..4].try_into().unwrap()) != nv_win_abi::wddm::NVL_ESC_SIGNATURE
+    {
+        return None;
+    }
+    let eid = u32::from_le_bytes(buf[0x10..0x14].try_into().unwrap());
+    let cmd = u32::from_le_bytes(buf[0x38..0x3c].try_into().unwrap());
+    if cmd != i2c::CMD_I2C_TRANSACTION {
+        return None;
+    }
+    let h_client = u32::from_le_bytes(buf[0x30..0x34].try_into().unwrap());
+    let h_object = u32::from_le_bytes(buf[0x34..0x38].try_into().unwrap());
+    if eid == 0x0500_002b {
+        let psize = u32::from_le_bytes(buf[0x3c..0x40].try_into().unwrap()) as usize;
+        let params_opt = if psize == i2c::NV402C_CTRL_I2C_TRANSACTION_PARAMS_BYTES
+            && 0x44usize.saturating_add(psize) <= buf.len()
+        {
+            Some(&buf[0x44..0x44 + psize])
+        } else {
+            Some(&[][..])
+        };
+        let rm_st = unsafe {
+            crate::admin::admin_i2c_transaction_buffer_rw(
+                ctx_ptr,
+                h_client,
+                h_object,
+                params_opt,
+                |va, dst| crate::nt::copy_from_user(va, dst),
+                |va, src| crate::nt::copy_to_user(va, src),
+            )
+        };
+        buf[0x40..0x44].copy_from_slice(&rm_st.0.to_le_bytes());
+        buf[0x2c..0x30].copy_from_slice(&0u32.to_le_bytes());
+        return Some(NtStatus::SUCCESS.raw());
+    }
+    if eid == 0x0500_0024 && buf.len() >= 0x50 {
+        let params_uptr = u64::from_le_bytes(buf[0x40..0x48].try_into().unwrap());
+        let psize = u32::from_le_bytes(buf[0x48..0x4c].try_into().unwrap()) as usize;
+        let mut pbuf = [0u8; i2c::NV402C_CTRL_I2C_TRANSACTION_PARAMS_BYTES];
+        let params_opt = if psize != i2c::NV402C_CTRL_I2C_TRANSACTION_PARAMS_BYTES {
+            Some(&[][..])
+        } else if unsafe { crate::nt::copy_from_user(params_uptr, &mut pbuf) } {
+            Some(&pbuf[..])
+        } else {
+            None
+        };
+        let rm_st = unsafe {
+            crate::admin::admin_i2c_transaction_buffer_rw(
+                ctx_ptr,
+                h_client,
+                h_object,
+                params_opt,
+                |va, dst| crate::nt::copy_from_user(va, dst),
+                |va, src| crate::nt::copy_to_user(va, src),
+            )
+        };
+        buf[0x4c..0x50].copy_from_slice(&rm_st.0.to_le_bytes());
+        buf[0x2c..0x30].copy_from_slice(&0u32.to_le_bytes());
+        return Some(NtStatus::SUCCESS.raw());
+    }
+    None
+}
+
 unsafe extern "system" fn dxgk_ddi_escape(
     miniport_device_context: Pvoid,
     escape: *const DxgkArgEscape,
@@ -9020,6 +9094,11 @@ unsafe extern "system" fn dxgk_ddi_escape(
     // `0x0080_1c01` NVDEC, and `0x2080_2a01` CE) at PASSIVE_LEVEL before raising to
     // DISPATCH_LEVEL (both 0x0500_002b inline and 0x0500_0024 out-of-line, #280).
     if let Some(nt) = unsafe { dxgk_try_caps_v1(ctx_ptr, buf) } {
+        return nt;
+    }
+    // Handle pointer-bearing `NV402C_CTRL_CMD_I2C_TRANSACTION` (`0x402c_0105`, 0x60 B)
+    // via FINN serialization at PASSIVE_LEVEL before raising to DISPATCH_LEVEL (#268).
+    if let Some(nt) = unsafe { dxgk_try_i2c_transaction(ctx_ptr, buf) } {
         return nt;
     }
     // Handle pointer-bearing `NV2080_CTRL_CMD_BUS_GET_INFO` (`0x2080_1802`) and
