@@ -1414,12 +1414,16 @@ pub struct StopOutcome {
 }
 
 fn poll_bit_clear<H: ScrubCeHw>(hw: &mut H, reg: u64, mask: u32, iters: u32) -> bool {
-    if (hw.rd32(reg) & mask) == 0 {
+    let v0 = hw.rd32(reg);
+    if is_invalid_pri_word(v0) {
+        return false;
+    }
+    if (v0 & mask) == 0 {
         return true;
     }
     for _ in 0..iters {
         let v = hw.rd32(reg);
-        if v == u32::MAX {
+        if is_invalid_pri_word(v) {
             return false;
         }
         if (v & mask) == 0 {
@@ -1445,7 +1449,7 @@ pub fn clear_pfifo_pbdma_mmu_intrs<H: ScrubCeHw>(hw: &mut H) {
         return;
     }
     let intr = hw.rd32(REG_PFIFO_INTR_0);
-    if intr == u32::MAX {
+    if is_invalid_pri_word(intr) {
         return;
     }
     // Bit 31 stays for the non-stall interrupt, which posts its event. Only a GV100 comes here.
@@ -1454,15 +1458,15 @@ pub fn clear_pfifo_pbdma_mmu_intrs<H: ScrubCeHw>(hw: &mut H) {
         hw.wr32(REG_PFIFO_INTR_0, intr);
     }
     let rl_evt = hw.rd32(REG_PFIFO_RUNLIST_EVENT);
-    if rl_evt != 0 && rl_evt != u32::MAX {
+    if rl_evt != 0 && !is_invalid_pri_word(rl_evt) {
         hw.wr32(REG_PFIFO_RUNLIST_EVENT, rl_evt);
     }
     let fstat = hw.rd32(REG_MMU_FAULT_STATUS);
-    if fstat != 0 && fstat != u32::MAX {
+    if fstat != 0 && !is_invalid_pri_word(fstat) {
         hw.wr32(REG_MMU_FAULT_STATUS, 0x8000_0000);
     }
     let fid = hw.rd32(REG_PFIFO_INTR_MMU_FAULT_ID);
-    if fid != 0 && fid != u32::MAX {
+    if fid != 0 && !is_invalid_pri_word(fid) {
         hw.wr32(REG_PFIFO_INTR_MMU_FAULT_ID, fid);
     }
 }
@@ -1490,10 +1494,10 @@ pub fn reset_ce_and_clear_faults<H: ScrubCeHw>(
     // 1. If a replayable MMU fault (NV_PMC_INTR_0 bit 9) is pending, cancel globally so
     //    stalled CE/PBDMA/PFIFO pipelines can drain.
     let pmc0 = hw.rd32(REG_PMC_INTR_0);
-    if pmc0 != u32::MAX && (pmc0 & 0x200) != 0 {
+    if !is_invalid_pri_word(pmc0) && (pmc0 & 0x200) != 0 {
         for _ in 0..poll_iters.min(10_000) {
             let v = hw.rd32(REG_MMU_CTRL);
-            if v == u32::MAX || (v & 0x00ff_0000) != 0 {
+            if is_invalid_pri_word(v) || (v & 0x00ff_0000) != 0 {
                 break;
             }
             hw.busy_us(1);
@@ -1504,7 +1508,7 @@ pub fn reset_ce_and_clear_faults<H: ScrubCeHw>(
         hw.wr32(REG_MMU_INVALIDATE, 0x8000_00e3);
         for _ in 0..poll_iters.min(10_000) {
             let v = hw.rd32(REG_MMU_CTRL);
-            if v == u32::MAX || (v & 0x8000) != 0 {
+            if is_invalid_pri_word(v) || (v & 0x8000) != 0 {
                 break;
             }
             hw.busy_us(1);
@@ -1521,11 +1525,11 @@ pub fn reset_ce_and_clear_faults<H: ScrubCeHw>(
     let ce_reset_ok = if pmc_ce_mask != 0 {
         hw.wr32(REG_PMC_ENABLE, pmc & !pmc_ce_mask);
         let disabled = hw.rd32(REG_PMC_ENABLE);
-        let disable_ok = disabled != u32::MAX && (disabled & pmc_ce_mask) == 0;
+        let disable_ok = !is_invalid_pri_word(disabled) && (disabled & pmc_ce_mask) == 0;
         hw.busy_us(20);
         hw.wr32(REG_PMC_ENABLE, pmc | pmc_ce_mask);
         let enabled = hw.rd32(REG_PMC_ENABLE);
-        let enable_ok = enabled != u32::MAX && (enabled & pmc_ce_mask) == pmc_ce_mask;
+        let enable_ok = !is_invalid_pri_word(enabled) && (enabled & pmc_ce_mask) == pmc_ce_mask;
         hw.busy_us(20);
         disable_ok && enable_ok
     } else {
@@ -1576,10 +1580,16 @@ pub fn stop_scrub_ce_with_rc<H: ScrubCeHw>(
     let mut rc_recovered = false;
 
     // 1. Wait or issue TSG_PREEMPT (0x2634 bit 20). On timeout, run bounded CE/FIFO RC recovery.
-    let preempt_ok = if (hw.rd32(REG_PFIFO_PREEMPT) & (1 << 20)) != 0 {
+    let pre0 = hw.rd32(REG_PFIFO_PREEMPT);
+    let preempt_ok = if is_invalid_pri_word(pre0) {
+        false
+    } else if (pre0 & (1 << 20)) != 0 {
         poll_bit_clear(hw, REG_PFIFO_PREEMPT, 1 << 20, poll_iters)
+    } else if hw.preempt_tsg() {
+        let pre1 = hw.rd32(REG_PFIFO_PREEMPT);
+        !is_invalid_pri_word(pre1) && (pre1 & (1 << 20)) == 0
     } else {
-        hw.preempt_tsg() && (hw.rd32(REG_PFIFO_PREEMPT) & (1 << 20)) == 0
+        false
     };
     if !preempt_ok {
         if !reset_ce_and_clear_faults(hw, runlist, pmc_ce_mask, poll_iters) {
@@ -2890,5 +2900,32 @@ mod tests {
         assert_eq!(hw_dirty.rd32(REG_PFIFO_SCHED_DISABLE) & (1 << 7), 1 << 7);
         assert_eq!(hw_dirty.pending_sched_restore_mask, 0);
         assert_eq!(hw_dirty.pending_sched_orig_mask, 0);
+    }
+
+    #[test]
+    fn stop_scrub_ce_with_rc_rejects_pri_fault_words() {
+        let lce3_bit = crate::gpu::nvlink_gv100::gv100_ce_pmc_enable_bit_for_runlist(7);
+        // PRI fault word `0xbad0_0100` has bit 20 clear, so it must NEVER pass `poll_bit_clear`
+        // or the direct preempt readback check and report `retired: true`.
+        let mut hw_preempt = MockCeHw::new();
+        hw_preempt.regs.insert(REG_PFIFO_PREEMPT, 0xbad0_0100);
+        hw_preempt.regs.insert(REG_PMC_ENABLE, 0xbad0_0100);
+        assert!(!poll_bit_clear(
+            &mut hw_preempt,
+            REG_PFIFO_PREEMPT,
+            1 << 20,
+            4
+        ));
+        let out = stop_scrub_ce_with_rc(&mut hw_preempt, 7, lce3_bit, 4);
+        assert!(!out.retired);
+        assert_eq!(out.fail_code, FAIL_TSG_PREEMPT);
+
+        let eng_rl_reg = REG_PFIFO_ENG_RUNLIST_BASE + 8 * 7;
+        let mut hw_rl = MockCeHw::new();
+        hw_rl.regs.insert(eng_rl_reg, 0xbad0_0100);
+        hw_rl.regs.insert(REG_PMC_ENABLE, 0xbad0_0100);
+        let out_rl = stop_scrub_ce_with_rc(&mut hw_rl, 7, lce3_bit, 4);
+        assert!(!out_rl.retired);
+        assert_eq!(out_rl.fail_code, FAIL_RUNLIST_PENDING);
     }
 }

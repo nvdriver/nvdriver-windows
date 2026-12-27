@@ -571,18 +571,20 @@ fn clear_pgraph_exceptions_impl(
         io.read32(PGRAPH_EXCEPTION)
             .map_err(PgraphClearPhaseError::CaptureFailed)?
     };
-    if strict_capture && ex == u32::MAX {
-        out.exception = u32::MAX;
+    let ex_fault = crate::gpu::bar0_poll::is_pri_fault_word(ex);
+    if strict_capture && ex_fault {
+        out.exception = if ex == u32::MAX { u32::MAX } else { 0 };
         return if reject_all_ones_summary {
             Err(PgraphClearPhaseError::CaptureFailed(NvStatus(0x0000_0065)))
         } else {
             Ok(())
         };
     }
-    out.exception = if ex == u32::MAX { 0 } else { ex };
+    let ex = if ex_fault { 0 } else { ex };
+    out.exception = ex;
     // Before the context is read: see `SmErrors::stamp`.
     let stamp = io.sm_error_stamp();
-    if ex != 0 && ex != u32::MAX {
+    if ex != 0 {
         out.current_ctx = read_required_snapshot_reg(io, FECS_CURRENT_CTX, strict_capture)?;
     }
     let eff = if force_all { u32::MAX } else { ex };
@@ -606,7 +608,7 @@ fn clear_pgraph_exceptions_impl(
         None
     };
 
-    if ex != u32::MAX && (ex & PGRAPH_EX_GPC) != 0 {
+    if (ex & PGRAPH_EX_GPC) != 0 {
         let gpc_mask = read_required_snapshot_reg(io, PGRAPH_EXCEPTION1, strict_capture)?;
         if gpc_mask != 0 {
             let mut rem = gpc_mask & 0x3f;
@@ -4703,5 +4705,20 @@ mod tests {
         assert_eq!(summary.sm_ecc_uncorrected, 0);
         assert_eq!(summary.warp_esr, 0);
         assert_eq!(summary.fatal_xid_code(), None);
+
+        // PRI fault word `0xbad0_0005` in PGRAPH_EXCEPTION (bits 0 and 2 set -> FE | PD)
+        // must never be saved as real exception bits or trigger a false Xid 13.
+        let mut bad_ex = FakeGpu::new();
+        bad_ex.set(PGRAPH_EXCEPTION, 0xbad0_0005);
+        bad_ex.set(FECS_CURRENT_CTX, 0x8000_1234);
+        let summary = clear_pgraph_exceptions(&mut bad_ex, false).unwrap();
+        assert_eq!(summary.exception, 0);
+        assert_eq!(summary.fatal_xid_code(), None);
+        let mut cap = PgraphExceptionSummary::default();
+        assert!(matches!(
+            clear_pgraph_exceptions_capturing(&mut bad_ex, false, &mut cap),
+            Err(PgraphClearPhaseError::CaptureFailed(_))
+        ));
+        assert_eq!(cap.exception, 0);
     }
 }
