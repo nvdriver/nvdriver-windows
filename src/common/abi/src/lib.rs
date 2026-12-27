@@ -316,6 +316,38 @@ impl Wire for RmFree {
     }
 }
 
+/// RM API version check payload (72 bytes, layout-compatible with `nv-rs-abi::RmApiVersion`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(C)]
+pub struct RmApiVersion {
+    pub cmd: u32,
+    pub reply: u32,
+    pub version_string: [u8; 64],
+}
+
+impl Wire for RmApiVersion {
+    const SIZE: usize = 72;
+
+    fn decode(bytes: &[u8]) -> Result<Self, WireError> {
+        check(bytes, Self::SIZE)?;
+        let mut version_string = [0u8; 64];
+        version_string.copy_from_slice(&bytes[8..72]);
+        Ok(Self {
+            cmd: u32::from_le_bytes(bytes[0..4].try_into().unwrap()),
+            reply: u32::from_le_bytes(bytes[4..8].try_into().unwrap()),
+            version_string,
+        })
+    }
+
+    fn encode(&self, bytes: &mut [u8]) -> Result<(), WireError> {
+        check(bytes, Self::SIZE)?;
+        bytes[0..4].copy_from_slice(&self.cmd.to_le_bytes());
+        bytes[4..8].copy_from_slice(&self.reply.to_le_bytes());
+        bytes[8..72].copy_from_slice(&self.version_string);
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -368,6 +400,12 @@ mod tests {
         assert_eq!(offset_of!(RmFree, h_parent), 4);
         assert_eq!(offset_of!(RmFree, h_object), 8);
         assert_eq!(offset_of!(RmFree, status), 12);
+
+        assert_eq!(size_of::<RmApiVersion>(), 72);
+        assert_eq!(align_of::<RmApiVersion>(), 4);
+        assert_eq!(offset_of!(RmApiVersion, cmd), 0);
+        assert_eq!(offset_of!(RmApiVersion, reply), 4);
+        assert_eq!(offset_of!(RmApiVersion, version_string), 8);
     }
 
     #[test]
@@ -424,5 +462,11 @@ mod tests {
         let ctrl = RmControl::decode(&[0x5a; RmControl::SIZE]).unwrap();
         ctrl.encode(&mut cbuf).unwrap();
         assert_eq!(RmControl::decode(&cbuf).unwrap(), ctrl);
+
+        assert!(RmApiVersion::decode(&[0; RmApiVersion::SIZE - 1]).is_err());
+        let ver = RmApiVersion::decode(&[0xa5; RmApiVersion::SIZE]).unwrap();
+        let mut vbuf = [0u8; RmApiVersion::SIZE];
+        ver.encode(&mut vbuf).unwrap();
+        assert_eq!(RmApiVersion::decode(&vbuf).unwrap(), ver);
     }
 }
