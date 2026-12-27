@@ -2357,3 +2357,31 @@ impl GpuFacts {
         fallback
     }
 }
+
+/// Implement only for a quiesced GPU with coherent DMA and complete external pin tracking.
+pub trait EvictionEngine: crate::rmapi::channel::Engine {
+    fn hardware_pinned(&self, source: &crate::rmapi::memory::Object) -> bool;
+    fn copy_eviction(
+        &mut self,
+        gpu: u32,
+        path: crate::gpu::gv100_ce_scrub::CopyPath<'_>,
+        runlists: &dyn crate::rmapi::channel::RunlistOwner,
+    ) -> crate::gpu::gv100_ce_scrub::ScrubCeOutcome;
+    fn eviction_retired(
+        &mut self,
+        gpu: u32,
+        runlists: &dyn crate::rmapi::channel::RunlistOwner,
+    ) -> bool;
+    /// Whether [`Self::copy_eviction`] can start a copy now. Without it a copy that has ended can still be retired.
+    fn copy_ready(&self, gpu: u32) -> bool;
+    /// Takes every channel in the RM VA space `space` off the hardware (`run` false), or lets them run again.
+    fn set_space_running(
+        &mut self,
+        _gpu: u32,
+        _space: u64,
+        _run: bool,
+        _space_of: &dyn Fn(u32, u32, u32) -> u64,
+    ) -> bool {
+        false
+    }
+}

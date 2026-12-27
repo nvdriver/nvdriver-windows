@@ -13,87 +13,33 @@ pub mod objects;
 pub mod padding;
 pub mod public;
 pub mod system;
+pub mod table;
 pub mod windows;
 
+pub use table::{
+    alignment, alignment_for, attr2_gpu_cacheable, dma_map_read_only, first_fit, gtt_request,
+    heap_fit, heapsort_by_key, hw_space_matches, last_fit, os_desc_prepin, os_desc_prepin_ioctl,
+    os_descriptor, page_size, page_size_for, release_video_mapping, system as system_alloc,
+    system_for_arch, system_for_geom, validate, video, video_sorted, video_sorted_for_arch,
+    video_sorted_for_geom, virt_root_matches, virtual_memory, virtual_memory_sorted,
+    virtual_memory_sorted_for_arch, virtual_memory_sorted_for_geom, virtual_prologue,
+    virtual_reserves, Backing as MemBacking, DmaMapping, Extent, Heap, Mapping, MappingContext,
+    NoOs, Object, OsDescPin, OsDescriptor, OsMemory, OsToken, PageGeometry, Params, ScatterSegment,
+    ScrubGrant, Space, System, Table, Video, VideoRangeCursor, VideoRegion, VideoShare,
+    VirtRootStamp, ADDR_SPACE_FBMEM, ADDR_SPACE_REGMEM, ADDR_SPACE_SYSMEM,
+    ATTR2_PROTECTION_DEVICE_READ_ONLY, BAR1_MAPPABLE_SMALL_MAX, CAP_MINOR_MIG_CONFIG,
+    CAP_MINOR_MIG_MONITOR, CLASS_HOPPER_USERMODE, CLASS_LOCAL_PRIVILEGED, CLASS_OS_DESCRIPTOR,
+    CLASS_SUBDEVICE_MASTER, CLASS_SYSTEM, CLASS_TURING_USERMODE, CLASS_USERMODE,
+    CLASS_USER_SHARED_DATA, CLASS_VIDEO, CLASS_VIRTUAL, CMD_ADDR_SPACE_TYPE, CMD_MASTER_ERROR_INTR,
+    CMD_MEM_PAGE_SIZE, CMD_MEM_SURFACE_INFO, CMD_P2P_REGISTER_VIDMEM, CMD_P2P_UNREGISTER_VIDMEM,
+    FLAG_ALIGNMENT_FORCE, FLAG_ALIGNMENT_HINT, FLAG_EXTERNALLY_MANAGED, FLAG_FIXED,
+    FLAG_GROWS_DOWN, FLAG_HOST_PAGE, FLAG_KERNEL_PRIVILEGED, FLAG_LAZY, FLAG_MAP_NOT_REQUIRED,
+    FLAG_MAXIMIZE, FLAG_PREFER_SYSMEM_PTES, FLAG_PROTECTED, FLAG_REVERSE, FLAG_SPARSE,
+    FLAG_TURBO_CIPHER, FLAG_USE_BEGIN_END, FLAG_VIRTUAL, FLAG_WPR1, FLAG_WPR2, FRAME, MAPPINGS,
+    OBJECTS, OS_DESCRIPTOR_PARAMS, PAGE_128K, PAGE_2M, PAGE_4K, PAGE_64K, PARAMS, PIN_HANDLES,
+};
+
 pub type Packet = [u8; 184];
-
-/// A page allocation, a pinned user range, or a kernel mapping created by the operating system.
-pub type OsToken = u64;
-
-/// In-place `#![no_std]` O(N log N) heapsort by key (zero allocation, matches `nvdriver`).
-pub fn heapsort_by_key<T, K: Ord>(items: &mut [T], key: impl Fn(&T) -> K) {
-    let n = items.len();
-    let sift_down = |a: &mut [T], mut root: usize, end: usize| loop {
-        let left = root * 2 + 1;
-        if left >= end {
-            break;
-        }
-        let mut largest = root;
-        if key(&a[left]) > key(&a[largest]) {
-            largest = left;
-        }
-        let right = left + 1;
-        if right < end && key(&a[right]) > key(&a[largest]) {
-            largest = right;
-        }
-        if largest == root {
-            break;
-        }
-        a.swap(root, largest);
-        root = largest;
-    };
-    let mut start = n / 2;
-    while start > 0 {
-        start -= 1;
-        sift_down(items, start, n);
-    }
-    let mut end = n;
-    while end > 1 {
-        end -= 1;
-        items.swap(0, end);
-        sift_down(items, 0, end);
-    }
-}
-
-pub const PAGE_4K: u64 = 0x1000;
-pub const PAGE_64K: u64 = 0x1_0000;
-pub const PAGE_128K: u64 = 0x2_0000;
-pub const PAGE_2M: u64 = 0x20_0000;
-
-/// Per-GPU MMU page geometry for RM memory allocations (`memmgrDeterminePageSize_IMPL`,
-/// `memmgrAllocDetermineAlignment_GM107`, `kgmmuIsHugePageSupported`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct PageGeometry {
-    /// Big page size in bytes (`PAGE_128K` on GM10x, `PAGE_64K` on GM20x and Pascal+).
-    pub big_page: u64,
-    /// Whether 2 MiB huge pages are supported (`false` on MMU v1 / Maxwell, `true` on MMU v2/v3).
-    pub huge_page: bool,
-}
-
-impl PageGeometry {
-    /// MMU v2/v3 default (Pascal+): 64 KiB big pages and 2 MiB huge pages.
-    pub const V2_DEFAULT: Self = Self {
-        big_page: PAGE_64K,
-        huge_page: true,
-    };
-    /// GM10x (Maxwell 1) default: 128 KiB big pages, no 2 MiB huge pages.
-    pub const MAXWELL_128K: Self = Self {
-        big_page: PAGE_128K,
-        huge_page: false,
-    };
-    /// GM20x (Maxwell 2) default: 64 KiB big pages, no 2 MiB huge pages.
-    pub const MAXWELL_64K: Self = Self {
-        big_page: PAGE_64K,
-        huge_page: false,
-    };
-}
-
-/// Inclusive physical byte range `[base, last]` of allocatable video memory.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct VideoRegion {
-    pub base: u64,
-    pub last: u64,
-}
 
 pub(in crate::rmapi) fn word(b: &[u8], i: usize) -> u32 {
     u32::from_le_bytes(b[i..i + 4].try_into().unwrap())

@@ -7,11 +7,37 @@ use nv_win_abi::NvStatus;
 
 pub mod list;
 pub mod reset;
+pub mod table;
+
+pub use table::{
+    apply_scrub_release_table, group_status, is_compute_class, is_compute_mmio_class,
+    is_copy_class, is_gr_class, prepare_dropped_boot, release_unpinned, release_userd_orphan,
+    release_video_final, release_video_if_unreferenced, release_video_scrub, reusable_block,
+    scrub_destruct_waited, scrub_freed_video, scrub_release, select_veid, with_channels_disabled,
+    zero_client_heap, zero_granted_video, Channel, ChannelInfo, ChannelRequest, ContextBuffer,
+    Engine, GrObject, Group, GroupRequest, Instance, IsolationId, KernelIds, MemoryInfo, NoEngine,
+    Notifier, Object as ChannelObject, ObjectRequest, PageDir, Phase, PromoteEntry, RamfcPolicy,
+    Resolver, RetiredUserd, RunlistInterleaveMode, RunlistOwner, SchedulePending, ScrubRelease,
+    Share, ShareRequest, SpaceInfo, Table, UserdFileOwner, UvmPin, CHANNELS, CHANNEL_PARAMS,
+    CHID_BLOCK, CLASS_3D_VOLTA, CLASS_CHANNEL, CLASS_CHANNEL_MAXWELL, CLASS_CHANNEL_PASCAL,
+    CLASS_COMPUTE, CLASS_COMPUTE_MAXWELL_A, CLASS_COMPUTE_MAXWELL_B, CLASS_COMPUTE_PASCAL_A,
+    CLASS_COMPUTE_PASCAL_B, CLASS_COPY, CLASS_COPY_MAXWELL, CLASS_COPY_PASCAL_A,
+    CLASS_COPY_PASCAL_B, CLASS_FAULT_BUFFER_MAXWELL, CLASS_GRAPHICS_CONTEXT, CLASS_GROUP,
+    CLASS_GROUP_CONTEXT, CLASS_I2M, CLASS_NVDEC, CLASS_NVDEC_GM107, CLASS_NVDEC_GP100,
+    CLASS_NVDEC_GP104, CLASS_NVENC, CLASS_NVENC_GM107, CLASS_NVENC_GP100, CLASS_NVENC_GP104,
+    CLASS_PHYSICAL_CHANNEL, CLASS_SHARE, CLASS_TWOD, CMD_CHANNEL_BIND, CMD_CHANNEL_LIST,
+    CMD_CHANNEL_SCHEDULE, CMD_CLASS_ENGINE_ID, CMD_CTX_BUFFER_SIZE, CMD_EVICT_CTX, CMD_PREEMPT,
+    CMD_PROMOTE_CTX, CMD_SCHEDULE, CMD_SET_CHANNEL_PROPERTIES, CMD_SET_TIMESLICE,
+    CMD_SET_WORK_SUBMIT_TOKEN_NOTIF, CMD_WORK_SUBMIT_TOKEN, CONTEXT_BUFFERS,
+    DEFAULT_TIMESLICE_SCALE, DEFAULT_TIMESLICE_TIMEOUT, DEFAULT_TIMESLICE_US, ENGDESC_COPY,
+    ENGDESC_GR0, ENGDESC_NVDEC, ENGDESC_NVENC, ENGINE_COPY0, ENGINE_GR0, ENGINE_GR7, ENGINE_NVDEC0,
+    ENGINE_NVENC0, GROUPS, GROUP_PARAMS, INVALID_CHANNEL, LEGACY_SUBCONTEXTS, MAX_GROUP_CHANNELS,
+    MAX_SUBCONTEXTS, NOTIFICATION_BYTES, NOTIFY_WORK_SUBMIT_TOKEN, OBJECTS, PROMOTE_MAX_ENTRIES,
+    RECOVERY_ZERO_BYTES, RUNQUEUES, SHARES, SHARE_ASYNC, SHARE_ASYNC_PREFER_LOWER, SHARE_PARAMS,
+    SHARE_SPECIFIED, SHARE_SYNC,
+};
 
 pub const GET_CLASS_ENGINE_ID: u32 = 0x906f_0101;
-pub const MAX_SUBCONTEXTS: u32 = 64;
-pub const MAX_GROUP_CHANNELS: usize = 128;
-pub const DEFAULT_TIMESLICE_US: u64 = 128 << 3;
 const SOFTWARE: u32 = 0x95a6_f500;
 
 /// Successful 1405AC630 construction remembers the registration owner.
@@ -261,34 +287,6 @@ impl RmServer {
             o.channel_child
         })
     }
-}
-
-/// Verified RM compute and graphics class constants matching `nvdriver/src/nvidia/src/rmapi/channel.rs`.
-pub const CLASS_COMPUTE: u32 = 0xc3c0;
-pub const CLASS_COMPUTE_MAXWELL_A: u32 = 0xb0c0;
-pub const CLASS_COMPUTE_MAXWELL_B: u32 = 0xb1c0;
-pub const CLASS_COMPUTE_PASCAL_A: u32 = 0xc0c0;
-pub const CLASS_COMPUTE_PASCAL_B: u32 = 0xc1c0;
-pub const CLASS_3D_VOLTA: u32 = 0xc397;
-pub const CLASS_TWOD: u32 = 0x902d;
-/// `KEPLER_INLINE_TO_MEMORY_B`: graphics engine class (`ENG_GR`).
-pub const CLASS_I2M: u32 = 0xa140;
-
-#[inline]
-pub const fn is_compute_class(class: u32) -> bool {
-    matches!(
-        class,
-        CLASS_COMPUTE
-            | CLASS_COMPUTE_MAXWELL_A
-            | CLASS_COMPUTE_MAXWELL_B
-            | CLASS_COMPUTE_PASCAL_A
-            | CLASS_COMPUTE_PASCAL_B
-    )
-}
-
-#[inline]
-pub const fn is_gr_class(class: u32) -> bool {
-    is_compute_class(class) || matches!(class, CLASS_3D_VOLTA | CLASS_TWOD | CLASS_I2M)
 }
 
 #[cfg(test)]
