@@ -38869,6 +38869,117 @@ fn tesla_p4_clock_steps_match_stock() {
     assert!(faulted.read && !faulted.clock_steps_read);
 }
 
+#[test]
+fn tesla_p40_clock_steps_with_slave_and_vf_records() {
+    use crate::le::idx::{put_u16, put_u32, u16 as le_u16, u32 as le_u32};
+    use crate::rmapi::ctrl_ext7::CMD_SUBDEV_901A;
+    const PROG_OFF: usize = 0xc00;
+    const HSZ: usize = 10;
+    const BSZ: usize = 6;
+    const SSZ: usize = 3;
+    const SCNT: usize = 2;
+    const VFSZ: usize = 4;
+    const VFCNT: usize = 2;
+    const STRIDE: usize = BSZ + SSZ * SCNT + VFSZ * VFCNT; // 20 bytes
+    const ECNT: usize = 27;
+
+    let mut rom = P40_ROM.prom();
+    rom[0x10e] = 0x10; // Widen BIT 'C' v2 token from 12 to 16 bytes for +0x0c clk_prog ptr.
+    put_u32(&mut rom, 0x20c, PROG_OFF as u32);
+    // Fill table bytes with non-zero sentinels so wrong header/slave/VF stride math fails closed.
+    rom[PROG_OFF..PROG_OFF + HSZ + ECNT * STRIDE].fill(0xee);
+    rom[PROG_OFF..PROG_OFF + 8].copy_from_slice(&[
+        0x10,
+        HSZ as u8,
+        BSZ as u8,
+        ECNT as u8,
+        SSZ as u8,
+        SCNT as u8,
+        VFSZ as u8,
+        VFCNT as u8,
+    ]);
+    let entries: [(u8, u16); ECNT] = [
+        (0x11, 270), // 0..=6: DISPCLK/HOSTCLK (source 1)
+        (0x11, 405),
+        (0x11, 405),
+        (0x11, 540),
+        (0x11, 810),
+        (0x11, 810),
+        (0x11, 810),
+        (0x01, 405), // 7..=11: MCLK (source 0/1)
+        (0x01, 810),
+        (0x81, 2505),
+        (0x81, 3003),
+        (0x81, 3615),
+        (0xa0, 3822), // 12: GPC2CLK (NAFLL, source 2)
+        (0x12, 405),  // 13..=19: HUB2CLK (source 1)
+        (0x12, 405),
+        (0x12, 540),
+        (0x12, 810),
+        (0x12, 810),
+        (0x12, 810),
+        (0x12, 810),
+        (0x02, 1), // 20..=24: PCIEGENCLK (source 0)
+        (0x02, 2),
+        (0x02, 3),
+        (0x02, 3),
+        (0x02, 3),
+        (0x22, 3695), // 25: XBAR2CLK (NAFLL, source 2)
+        (0x22, 3417), // 26: SYS2CLK (NAFLL, source 2)
+    ];
+    for (idx, (flags, max_mhz)) in entries.into_iter().enumerate() {
+        let at = PROG_OFF + HSZ + idx * STRIDE;
+        rom[at] = flags;
+        put_u16(&mut rom, at + 1, max_mhz);
+        rom[at + 3] = 0xff;
+        rom[at + 4] = 0; // Required 0 for source == 0 entries; slave/VF tail bytes stay 0xee.
+        rom[at + 5] = 0x55;
+    }
+
+    let mut p40 = tesla_subdevice(P40_IDS.0, P40_IDS.1, &rom);
+    assert!(p40
+        .facts()
+        .tesla_clocks()
+        .is_some_and(|c| c.clock_steps_read));
+
+    let mut ask = |idx: u8| {
+        let mut buf = std::vec![0xa5u8; 2052];
+        buf[0] = idx;
+        let sent = buf.clone();
+        let st = p40.control(CMD_SUBDEV_901A, &mut buf);
+        if st != 0 {
+            assert_eq!(buf, sent, "p40 idx {idx} mutated on error {st:#x}");
+        }
+        (st, buf)
+    };
+    for (idx, count, first, last) in [
+        (0u8, 150u16, 50u32, 3822u32),
+        (1, 145, 50, 3695),
+        (3, 134, 50, 3417),
+    ] {
+        let (st, buf) = ask(idx);
+        assert_eq!(st, 0, "p40 idx {idx}");
+        assert_eq!(le_u16(&buf, 2), count, "p40 idx {idx}");
+        assert_eq!(le_u32(&buf, 4), first, "p40 idx {idx}");
+        assert_eq!(le_u32(&buf, 4 + usize::from(count - 1) * 4), last);
+    }
+    for (idx, want) in [
+        (2u8, &[405u32, 810, 2505, 3003, 3615][..]),
+        (4, &[405, 540, 810]),
+        (7, &[270, 405, 540, 810]),
+        (8, &[1, 2, 3]),
+    ] {
+        let (st, buf) = ask(idx);
+        assert_eq!(st, 0, "p40 idx {idx}");
+        assert_eq!(usize::from(le_u16(&buf, 2)), want.len(), "p40 idx {idx}");
+        let got: Vec<u32> = (0..want.len()).map(|i| le_u32(&buf, 4 + i * 4)).collect();
+        assert_eq!(got, want, "p40 idx {idx}");
+    }
+    for (idx, want) in [(5u8, 0x56u32), (6, 0x56), (9, 0x1f), (10, 0x1f)] {
+        assert_eq!(ask(idx).0, want, "p40 idx {idx}");
+    }
+}
+
 fn tesla_tables_need_every_read_of(rom: &[u8]) {
     let mut reads = 0usize;
     let mut count = tesla_try_reader(rom);
