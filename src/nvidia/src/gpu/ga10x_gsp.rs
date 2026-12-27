@@ -2497,6 +2497,56 @@ impl Default for SystemInfo {
     }
 }
 
+pub use super::ga10x_gsp_boot::*;
+
+impl SystemInfo {
+    /// Applies PCIe chipset/bridge quirks (`clFindFHBAndGetChipsetInfoIndex` / `clSyncWithGsp`).
+    pub fn set_pcie_chipset(
+        &mut self,
+        upstream_l1: bool,
+        upstream_ltr: bool,
+        l1ss_control: u32,
+        mut bridge_subsystem: impl FnMut(u16, u16) -> Option<(u16, u16)>,
+    ) {
+        self.cl_pdb_properties =
+            1 | (u64::from(upstream_l1) << 13) | (u64::from(upstream_ltr) << 27);
+        self.chipset_l1ss_enable = l1ss_control;
+        let host = self.fhb_bus_info;
+        self.chipset_id_info = BusInfo {
+            revision_id: 0,
+            ..host
+        };
+        self.chipset = 0;
+        if host.vendor_id != 0x1022 {
+            return;
+        }
+        const ASPM_POR: u64 = 1 << 7;
+        const L1_DISABLED: u64 = 1 << 9;
+        const WAR_4802761: u64 = 1 << 10;
+        const WAR_AMD_5107271: u64 = 1 << 37;
+        for (device_id, chipset, flags) in [
+            (0x9601, 0x1041, ASPM_POR),
+            (0x9600, 0x1038, ASPM_POR | L1_DISABLED),
+            (0x790e, 0x1042, ASPM_POR | WAR_AMD_5107271),
+            (0x14d8, 0x106a, WAR_4802761),
+        ] {
+            if let Some((subvendor_id, subdevice_id)) = bridge_subsystem(host.vendor_id, device_id)
+            {
+                self.chipset_id_info = BusInfo {
+                    device_id,
+                    vendor_id: host.vendor_id,
+                    subdevice_id,
+                    subvendor_id,
+                    revision_id: 0,
+                };
+                self.chipset = chipset;
+                self.cl_pdb_properties |= flags;
+                break;
+            }
+        }
+    }
+}
+
 fn write_bus_info(out: &mut [u8], off: usize, b: &BusInfo) -> Result<()> {
     wr16(out, off, b.device_id)?;
     wr16(out, off + 2, b.vendor_id)?;
