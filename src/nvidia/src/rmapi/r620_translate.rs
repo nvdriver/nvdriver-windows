@@ -3740,4 +3740,89 @@ mod tests {
         }
         assert_eq!(bif_get_data_r620_status(&[0xa5; 267]), None);
     }
+
+    /// Direct round-trip coverage for `0x2080_9029` (`CMD_CLK_CLIENT_DOMAINS_GET_INFO`, 904 B -> 908 B):
+    /// checks `target_580_size`, zeroed request encoding, 4-byte insertion at `+0x08..+0x0c` into a
+    /// nonzero output buffer, last-record preservation, and `clk_client_domains_info_set_client_path`.
+    #[test]
+    fn clk_client_domains_get_info_620_round_trips_and_inserts_four_byte_header_field() {
+        assert_eq!(
+            target_580_size(
+                CMD_CLK_CLIENT_DOMAINS_GET_INFO,
+                SIZE_620_CLK_CLIENT_DOMAINS_INFO
+            ),
+            Some(SIZE_580_CLK_CLIENT_DOMAINS_INFO)
+        );
+        assert_eq!(
+            target_580_size(
+                CMD_CLK_CLIENT_DOMAINS_GET_INFO,
+                SIZE_580_CLK_CLIENT_DOMAINS_INFO
+            ),
+            None
+        );
+        assert_eq!(
+            target_580_size(
+                CMD_CLK_CLIENT_DOMAINS_GET_INFO,
+                SIZE_620_CLK_CLIENT_DOMAINS_INFO + 4
+            ),
+            None
+        );
+
+        // Request encoding zeroes the entire 580 buffer regardless of nonzero 620 input or prefill.
+        let r620_req = vec![0xa5u8; SIZE_620_CLK_CLIENT_DOMAINS_INFO];
+        let mut v580_req = vec![0x5au8; SIZE_580_CLK_CLIENT_DOMAINS_INFO];
+        encode_single_req(CMD_CLK_CLIENT_DOMAINS_GET_INFO, &r620_req, &mut v580_req).unwrap();
+        assert!(v580_req.iter().all(|&b| b == 0));
+
+        // Build a 580 reply with distinct header, first two domain records, and final record word.
+        let mut v580 = vec![0u8; SIZE_580_CLK_CLIENT_DOMAINS_INFO];
+        wr32(&mut v580, 0x00, 0x0000_00ff);
+        wr32(&mut v580, 0x04, 0x0000_0003);
+        for (idx, (domain, min_khz, max_khz)) in [
+            (1u32, -1_000_000i32, 1_000_000i32),
+            (4, -1_000_000, 3_000_000),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let at = CLK_CLIENT_DOMAINS_RECORDS_580 + idx * 28;
+            wr32(&mut v580, at, 0x0000_0101);
+            wr32(&mut v580, at + 0x08, domain);
+            wr32(&mut v580, at + 0x10, min_khz as u32);
+            wr32(&mut v580, at + 0x14, max_khz as u32);
+            wr32(&mut v580, at + 0x18, 0x0000_ffff);
+        }
+        // Last word of the 32nd record (`0x08 + 32 * 28 - 4 = 0x384`).
+        let last_580 = SIZE_580_CLK_CLIENT_DOMAINS_INFO - 4;
+        wr32(&mut v580, last_580, 0x1234_5678);
+
+        // Decode into a nonzero R620 buffer.
+        let mut r620 = vec![0xeeu8; SIZE_620_CLK_CLIENT_DOMAINS_INFO];
+        decode_single_reply(CMD_CLK_CLIENT_DOMAINS_GET_INFO, &v580, &mut r620).unwrap();
+        assert_eq!(rd32(&r620, 0x00), 0x0000_00ff);
+        assert_eq!(rd32(&r620, 0x04), 0x0000_0003);
+        assert_eq!(rd32(&r620, 0x08), 0);
+        assert_eq!(
+            &r620[CLK_CLIENT_DOMAINS_RECORDS_620..],
+            &v580[CLK_CLIENT_DOMAINS_RECORDS_580..]
+        );
+        assert_eq!(
+            rd32(&r620, SIZE_620_CLK_CLIENT_DOMAINS_INFO - 4),
+            0x1234_5678
+        );
+
+        // Setting client_path flips only byte +0x08 and leaves all records intact.
+        clk_client_domains_info_set_client_path(&mut r620, true);
+        assert_eq!(&r620[0x08..0x0c], &[1, 0, 0, 0]);
+        assert_eq!(
+            &r620[CLK_CLIENT_DOMAINS_RECORDS_620..],
+            &v580[CLK_CLIENT_DOMAINS_RECORDS_580..]
+        );
+
+        // Non-908-byte buffers are left untouched by both helpers.
+        let mut short = vec![0x5au8; SIZE_580_CLK_CLIENT_DOMAINS_INFO];
+        clk_client_domains_info_580_to_620(&mut short);
+        clk_client_domains_info_set_client_path(&mut short, true);
+        assert!(short.iter().all(|&b| b == 0x5a));
+    }
 }
