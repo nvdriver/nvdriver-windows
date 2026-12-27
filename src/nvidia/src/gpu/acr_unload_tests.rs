@@ -292,7 +292,7 @@ fn gv100_preos_image_starts_like_devinit_but_is_left_running() {
     let pack = Pack::parse(&firmware).unwrap();
     let mut workspace = Box::new(Workspace::new());
     let mut scratch = vec![0; loader_scratch_bytes(&pack).unwrap()];
-    let mut run = |io: &mut Model, pmu: &mut PmuState, preos: bool| {
+    let mut run = |io: &mut Model, pmu: &mut PmuState<usize>, preos: bool| {
         let (w, s, inputs, desc) = (&mut workspace, &mut scratch, inputs_of(io), [0x11; 0x54]);
         let mut falcon = PmuFalcon {
             byte_3a7: true,
@@ -793,4 +793,566 @@ fn gp104_devinit_launch_matches_original() {
         assert_eq!(pmu.word_f60, NO_IMAGE);
         assert_eq!(io.trace.last(), Some(&format!("r:2240c:{post:x}")));
     }
+}
+
+struct FaultingUnloadIo {
+    inner: Model,
+    fail_map: bool,
+    fail_store: bool,
+    fail_unmap: bool,
+    fail_free: bool,
+}
+
+impl FaultingUnloadIo {
+    fn new(inner: Model) -> Self {
+        Self {
+            inner,
+            fail_map: false,
+            fail_store: false,
+            fail_unmap: false,
+            fail_free: false,
+        }
+    }
+}
+
+impl crate::gpu::registers::RegisterIo for FaultingUnloadIo {
+    fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+        self.inner.read32(offset)
+    }
+    fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+        self.inner.write32(offset, value)
+    }
+}
+
+impl clock_gating::Services for FaultingUnloadIo {
+    fn feature_state(&mut self, feature: u32, descriptor: u32) -> Result<u32, NvStatus> {
+        self.inner.feature_state(feature, descriptor)
+    }
+    fn record_feature(
+        &mut self,
+        feature: u32,
+        descriptor: u32,
+        flag: bool,
+    ) -> Result<(), NvStatus> {
+        self.inner.record_feature(feature, descriptor, flag)
+    }
+    fn graphics_select(&mut self) -> Result<(), NvStatus> {
+        self.inner.graphics_select()
+    }
+    fn graphics_write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+        self.inner.graphics_write32(offset, value)
+    }
+    fn nv042890(&mut self) -> Result<bool, NvStatus> {
+        self.inner.nv042890()
+    }
+    fn nv042924(&mut self) -> Result<(), NvStatus> {
+        self.inner.nv042924()
+    }
+    fn nv042925(&mut self) -> Result<(), NvStatus> {
+        self.inner.nv042925()
+    }
+    fn child_slot_118(&mut self, flag: bool) -> Result<(), NvStatus> {
+        self.inner.child_slot_118(flag)
+    }
+    fn child_slot_178(&mut self, value: u32) -> Result<bool, NvStatus> {
+        self.inner.child_slot_178(value)
+    }
+    fn graphics_slot_c78(&mut self) -> Result<u32, NvStatus> {
+        self.inner.graphics_slot_c78()
+    }
+    fn graphics_slot_1038(&mut self) -> Result<(), NvStatus> {
+        self.inner.graphics_slot_1038()
+    }
+}
+
+impl acr_wpr_region::Services for FaultingUnloadIo {
+    fn nv031156(&mut self) -> Result<NvStatus, NvStatus> {
+        self.inner.nv031156()
+    }
+    fn log_region(&mut self, module: u32, location: u32, region: u32) -> Result<(), NvStatus> {
+        self.inner.log_region(module, location, region)
+    }
+}
+
+impl flcn::Io for FaultingUnloadIo {
+    type Timeout = <Model as flcn::Io>::Timeout;
+
+    fn delay_us(&mut self, microseconds: u32) -> Result<(), NvStatus> {
+        flcn::Io::delay_us(&mut self.inner, microseconds)
+    }
+    fn timeout_reset(&mut self) -> Result<(), NvStatus> {
+        self.inner.timeout_reset()
+    }
+    fn timeout_start(&mut self, microseconds: u32, flags: u32) -> Result<Self::Timeout, NvStatus> {
+        self.inner.timeout_start(microseconds, flags)
+    }
+    fn timeout_check(
+        &mut self,
+        timeout: &mut Self::Timeout,
+        line: u32,
+    ) -> Result<NvStatus, NvStatus> {
+        self.inner.timeout_check(timeout, line)
+    }
+    fn fifo_lookup(
+        &mut self,
+        input_type: u32,
+        input: u32,
+        output_type: u32,
+    ) -> Result<Result<u32, NvStatus>, NvStatus> {
+        self.inner.fifo_lookup(input_type, input, output_type)
+    }
+    fn gpu_section(&mut self, begin: bool) -> Result<(), NvStatus> {
+        self.inner.gpu_section(begin)
+    }
+    fn lsfm_manages_falcon(&mut self) -> Result<bool, NvStatus> {
+        self.inner.lsfm_manages_falcon()
+    }
+    fn vbios_slot_270(&mut self) -> Result<bool, NvStatus> {
+        self.inner.vbios_slot_270()
+    }
+    fn fuse_register_67c(&mut self) -> Result<u32, NvStatus> {
+        self.inner.fuse_register_67c()
+    }
+    fn gpu_slot_3b8(&mut self) -> Result<bool, NvStatus> {
+        self.inner.gpu_slot_3b8()
+    }
+}
+
+impl acr_load::Services for FaultingUnloadIo {
+    type Descriptor = usize;
+
+    fn descriptor_create(
+        &mut self,
+        request: DescriptorRequest,
+    ) -> Result<Result<Self::Descriptor, NvStatus>, NvStatus> {
+        self.inner.descriptor_create(request)
+    }
+    fn descriptor_allocate(
+        &mut self,
+        descriptor: Self::Descriptor,
+        tag: u32,
+    ) -> Result<Result<u64, NvStatus>, NvStatus> {
+        self.inner.descriptor_allocate(descriptor, tag)
+    }
+    fn descriptor_free(&mut self, descriptor: Self::Descriptor) -> Result<(), NvStatus> {
+        if self.fail_free {
+            return Err(CUT);
+        }
+        self.inner.descriptor_free(descriptor)
+    }
+    fn descriptor_destroy(&mut self, descriptor: Self::Descriptor) -> Result<(), NvStatus> {
+        self.inner.descriptor_destroy(descriptor)
+    }
+    fn map(&mut self, descriptor: Self::Descriptor, flags: u32) -> Result<bool, NvStatus> {
+        if self.fail_map {
+            return Err(CUT);
+        }
+        self.inner.map(descriptor, flags)
+    }
+    fn unmap(&mut self, descriptor: Self::Descriptor, flags: u32) -> Result<(), NvStatus> {
+        if self.fail_unmap {
+            return Err(CUT);
+        }
+        self.inner.unmap(descriptor, flags)
+    }
+    fn transfer_begin(
+        &mut self,
+        descriptor: Self::Descriptor,
+        flags: u32,
+    ) -> Result<bool, NvStatus> {
+        self.inner.transfer_begin(descriptor, flags)
+    }
+    fn transfer_end(&mut self, descriptor: Self::Descriptor, flags: u32) -> Result<(), NvStatus> {
+        self.inner.transfer_end(descriptor, flags)
+    }
+    fn copy_to(
+        &mut self,
+        descriptor: Self::Descriptor,
+        offset: u64,
+        bytes: &[u8],
+    ) -> Result<(), NvStatus> {
+        self.inner.copy_to(descriptor, offset, bytes)
+    }
+    fn store_words(
+        &mut self,
+        descriptor: Self::Descriptor,
+        offset: u64,
+        bytes: &[u8],
+    ) -> Result<(), NvStatus> {
+        if self.fail_store {
+            return Err(CUT);
+        }
+        self.inner.store_words(descriptor, offset, bytes)
+    }
+    fn copy_from(
+        &mut self,
+        descriptor: Self::Descriptor,
+        offset: u64,
+        bytes: &mut [u8],
+    ) -> Result<(), NvStatus> {
+        self.inner.copy_from(descriptor, offset, bytes)
+    }
+    fn fill(&mut self, descriptor: Self::Descriptor, value: u8) -> Result<NvStatus, NvStatus> {
+        self.inner.fill(descriptor, value)
+    }
+    fn os_flush(&mut self, descriptor: Self::Descriptor, bytes: u64) -> Result<(), NvStatus> {
+        self.inner.os_flush(descriptor, bytes)
+    }
+    fn copy_buffer(&mut self, bytes: u64) -> Result<bool, NvStatus> {
+        self.inner.copy_buffer(bytes)
+    }
+    fn bus_flush(&mut self) -> Result<(), NvStatus> {
+        self.inner.bus_flush()
+    }
+    fn address_space_create(
+        &mut self,
+        start: u64,
+        limit: u64,
+        flags: u64,
+    ) -> Result<NvStatus, NvStatus> {
+        self.inner.address_space_create(start, limit, flags)
+    }
+    fn address_space_pin(&mut self) -> Result<NvStatus, NvStatus> {
+        self.inner.address_space_pin()
+    }
+    fn instance_block_init(&mut self, instance: Self::Descriptor) -> Result<NvStatus, NvStatus> {
+        self.inner.instance_block_init(instance)
+    }
+    fn page_size(&mut self, descriptor: Self::Descriptor) -> Result<NvStatus, NvStatus> {
+        self.inner.page_size(descriptor)
+    }
+    fn address_space_map(
+        &mut self,
+        descriptor: Self::Descriptor,
+        flags: u64,
+    ) -> Result<Result<u64, NvStatus>, NvStatus> {
+        self.inner.address_space_map(descriptor, flags)
+    }
+    fn address_space_unmap(
+        &mut self,
+        address: u64,
+        descriptor: Self::Descriptor,
+    ) -> Result<(), NvStatus> {
+        self.inner.address_space_unmap(address, descriptor)
+    }
+    fn address_space_unpin(&mut self) -> Result<(), NvStatus> {
+        self.inner.address_space_unpin()
+    }
+    fn address_space_destroy(&mut self) -> Result<(), NvStatus> {
+        self.inner.address_space_destroy()
+    }
+    fn gpu_1e70_slot_100(&mut self) -> Result<bool, NvStatus> {
+        self.inner.gpu_1e70_slot_100()
+    }
+    fn lpwr_slot_178(&mut self) -> Result<(), NvStatus> {
+        self.inner.lpwr_slot_178()
+    }
+    fn vbios_slot_238(&mut self, argument: u32) -> Result<u32, NvStatus> {
+        self.inner.vbios_slot_238(argument)
+    }
+    fn vbios_slot_240(&mut self, index: u32, value: u32) -> Result<(), NvStatus> {
+        self.inner.vbios_slot_240(index, value)
+    }
+    fn pmu_slot_508(&mut self) -> Result<(), NvStatus> {
+        self.inner.pmu_slot_508()
+    }
+    fn pmu_slot_2f8_status(&mut self, status: NvStatus) -> Result<(), NvStatus> {
+        self.inner.pmu_slot_2f8_status(status)
+    }
+    fn gpu_check(&mut self) -> Result<NvStatus, NvStatus> {
+        self.inner.gpu_check()
+    }
+}
+
+impl Services for FaultingUnloadIo {
+    fn power_slot_160(&mut self) -> Result<NvStatus, NvStatus> {
+        self.inner.power_slot_160()
+    }
+    fn interrupt_service(&mut self) -> Result<(), NvStatus> {
+        self.inner.interrupt_service()
+    }
+    fn memory_slot_f10(&mut self) -> Result<(), NvStatus> {
+        self.inner.memory_slot_f10()
+    }
+    fn vbios_slot_1b8(&mut self) -> Result<(), NvStatus> {
+        self.inner.vbios_slot_1b8()
+    }
+}
+
+fn synthetic_unload_image<'a>(image_buf: &'a mut [u8], sig: &'a [u8]) -> Image<'a> {
+    Image {
+        prepared: flcn::Prepared {
+            image: image_buf,
+            layout: flcn::Layout([0, 0x100, 0, 0x100, 0, 0, 0, 0, 0]),
+            patch_location: 0,
+            patch_index: 0,
+            debug_signature: sig,
+            production_signature: sig,
+            signature_bytes: 16,
+            signature_count: 1,
+            versions: [0; 3],
+        },
+        bytes: 0x100,
+    }
+}
+
+fn unload_base_model(hwcfg: u32, cpuctl_reads: &str, timeout_checks: &str) -> Model {
+    let regs = format!(
+        "100cd4=7fde802,7fdf403,80000c0,80000c1 10ac08=0 \
+         10a040=300 80=8f 20c=206cd0cc 10a3c0=0,1,1,1,1,1,1,1,1,1,1,1,0,0,1,1,1,1,1,1,1,1,1,1,1,0 \
+         1221fc=0 10a3c4=77 10a10c=80 10a04c=0 10a0a4=200 0=134000a1 10ae24=110 10a268=100 \
+         2240c=0 10a108={hwcfg:x} 10a100={cpuctl_reads} 840040=0 840044=0"
+    );
+    model(
+        "g6=0 a37b=0 a37f=1 a390=0 a391=0 g915=1 g917=0 g918=0 g91d=0 g926=0 \
+         g97c=0 ge00=0 g69e4=0 o1eb=0 g914=0 g252c=0 g4de4=0 mc=1 p9a2=0 pg=0 ps=0 \
+         k108=0 lp234=0 m8ccf=0 v2d8=0 fail=",
+        &regs,
+        timeout_checks,
+        &[0x1000_0000],
+    )
+}
+
+#[test]
+fn launch_rejects_imem_capacity_smaller_than_loader_without_writing_imem() {
+    // Loader claims 2 pages (0x200 bytes), but HWCFG reports only 1 IMEM page.
+    let header = [3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0];
+    let firmware = firmware_pack(&[(LOADER_HEADER, &header), (LOADER_CODE, &[0x5a; 0x200])]);
+    let pack = Pack::parse(&firmware).unwrap();
+    let mut workspace = Box::new(Workspace::new());
+    let mut scratch = vec![0; loader_scratch_bytes(&pack).unwrap()];
+    let mut io = gp104_cold_pmu();
+    io.reads.insert(0x10_a108, vec![0x400e_0001]);
+    let inputs = inputs_of(&io);
+    let mut falcon = PmuFalcon {
+        byte_3b6: true,
+        ..PmuFalcon::default()
+    };
+    let mut pmu = PmuState::default();
+    let desc = [0u8; 0x54];
+
+    let err = launch(
+        &mut io,
+        &pack,
+        &mut workspace,
+        &mut scratch,
+        &mut falcon,
+        &mut pmu,
+        &inputs,
+        &desc,
+        IMAGE_TYPE,
+        true,
+    );
+    assert_eq!(err, Err(Error::Buffer));
+    assert!(
+        !io.trace
+            .iter()
+            .any(|e| e.starts_with("w:10a180:") || e.starts_with("w:10a184:")),
+        "IMEM transfer must not start when HWCFG capacity is smaller than loader: {:?}",
+        io.trace
+    );
+}
+
+#[test]
+fn unlock_retains_dma_allocation_on_unconfirmed_stop_until_cleanup_retained() {
+    let header = [3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0];
+    let firmware = firmware_pack(&[(LOADER_HEADER, &header), (LOADER_CODE, &[0x5a; 0x100])]);
+    let pack = Pack::parse(&firmware).unwrap();
+    let mut workspace = Box::new(Workspace::new());
+    let mut scratch = vec![0; loader_scratch_bytes(&pack).unwrap()];
+    // Pre-launch reset sees halted CPUCTL (0x32), then wait_acr_stop sees running CPUCTL (0x20)
+    // while timeout_check returns TIMEOUT (0x65).
+    let base = unload_base_model(0x400e_0100, "32,20,20", "65");
+    let mut io = FaultingUnloadIo::new(base);
+    let inputs = inputs_of(&io.inner);
+    let mut falcon = PmuFalcon::default();
+    let mut pmu: PmuState<usize> = PmuState::default();
+    let mut acr_37d = true;
+    let mut image_buf = [0u8; 0x100];
+    let sig = [0u8; 16];
+    let mut image = synthetic_unload_image(&mut image_buf, &sig);
+
+    let result = unload(
+        &mut io,
+        &pack,
+        &mut workspace,
+        &mut image,
+        &mut scratch,
+        &mut falcon,
+        &mut pmu,
+        &mut acr_37d,
+        &inputs,
+    );
+    assert_eq!(result, Ok(flcn::TIMEOUT));
+    assert!(acr_37d, "acr_37d must remain set on timeout");
+    assert!(pmu.dma_addresses_published);
+    assert!(!pmu.stop_confirmed);
+    assert_eq!(
+        pmu.retained,
+        Some(RetainedUnload {
+            pmu_dma_active: true,
+            mapped: false,
+            gpu_section_open: false,
+            needs_free: true,
+            image: Some(0),
+        })
+    );
+    assert!(
+        !io.inner
+            .trace
+            .iter()
+            .any(|e| e.starts_with("df:") || e.starts_with("dd:")),
+        "DMA allocation must not be freed while PMU stop is unconfirmed: {:?}",
+        io.inner.trace
+    );
+
+    // Calling unload again while retained DMA exists must fail closed before allocating.
+    let second = unload(
+        &mut io,
+        &pack,
+        &mut workspace,
+        &mut image,
+        &mut scratch,
+        &mut falcon,
+        &mut pmu,
+        &mut acr_37d,
+        &inputs,
+    );
+    assert_eq!(second, Err(Error::Provider(NvStatus(0x40))));
+
+    // Once PMU reset confirms halt, cleanup_retained frees and destroys the allocation.
+    io.inner.reads.insert(0x10_a04c, vec![0]);
+    io.inner.reads.insert(0x10_a3c4, vec![0x77]);
+    io.inner
+        .reads
+        .insert(0x10_a3c0, vec![0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0]);
+    io.inner.reads.insert(0x10_a100, vec![0x32]);
+    assert_eq!(
+        cleanup_retained(&mut io, &falcon, &mut pmu, &inputs),
+        Ok(())
+    );
+    assert!(pmu.retained.is_none());
+    assert!(pmu.stop_confirmed);
+    assert!(io.inner.trace.iter().any(|e| e.starts_with("df:")));
+    assert!(io.inner.trace.iter().any(|e| e.starts_with("dd:")));
+}
+
+#[test]
+fn unlock_unwinds_copy_and_map_failures_and_retains_on_cleanup_failure() {
+    let header = [3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0];
+    let firmware = firmware_pack(&[(LOADER_HEADER, &header), (LOADER_CODE, &[0x5a; 0x100])]);
+    let pack = Pack::parse(&firmware).unwrap();
+    let mut workspace = Box::new(Workspace::new());
+    let mut scratch = vec![0; loader_scratch_bytes(&pack).unwrap()];
+
+    // Case 1: store_words fails -> unmap, gpu_section(false), descriptor_free, descriptor_destroy all run.
+    let mut io = FaultingUnloadIo::new(unload_base_model(0x400e_0100, "20,32", ""));
+    io.fail_store = true;
+    let inputs = inputs_of(&io.inner);
+    let mut falcon = PmuFalcon::default();
+    let mut pmu: PmuState<usize> = PmuState::default();
+    let mut acr_37d = true;
+    let mut image_buf = [0u8; 0x100];
+    let sig = [0u8; 16];
+    let mut image = synthetic_unload_image(&mut image_buf, &sig);
+
+    assert_eq!(
+        unload(
+            &mut io,
+            &pack,
+            &mut workspace,
+            &mut image,
+            &mut scratch,
+            &mut falcon,
+            &mut pmu,
+            &mut acr_37d,
+            &inputs,
+        ),
+        Err(Error::Provider(CUT))
+    );
+    assert!(pmu.retained.is_none());
+    let trace = &io.inner.trace;
+    assert!(
+        trace.iter().any(|e| e.starts_with("u:")),
+        "expected unmap in {trace:?}"
+    );
+    assert!(
+        trace.iter().any(|e| e == "gs:0"),
+        "expected gpu_section(false) in {trace:?}"
+    );
+    assert!(
+        trace.iter().any(|e| e.starts_with("df:")),
+        "expected descriptor_free in {trace:?}"
+    );
+    assert!(
+        trace.iter().any(|e| e.starts_with("dd:")),
+        "expected descriptor_destroy in {trace:?}"
+    );
+
+    // Case 2: map fails -> gpu_section(false), descriptor_free, descriptor_destroy run (no unmap).
+    let mut io = FaultingUnloadIo::new(unload_base_model(0x400e_0100, "20,32", ""));
+    io.fail_map = true;
+    let mut pmu: PmuState<usize> = PmuState::default();
+    let mut image = synthetic_unload_image(&mut image_buf, &sig);
+    assert_eq!(
+        unload(
+            &mut io,
+            &pack,
+            &mut workspace,
+            &mut image,
+            &mut scratch,
+            &mut falcon,
+            &mut pmu,
+            &mut acr_37d,
+            &inputs,
+        ),
+        Err(Error::Provider(CUT))
+    );
+    assert!(pmu.retained.is_none());
+    assert!(!io.inner.trace.iter().any(|e| e.starts_with("u:")));
+    assert!(io.inner.trace.iter().any(|e| e == "gs:0"));
+    assert!(io.inner.trace.iter().any(|e| e.starts_with("df:")));
+    assert!(io.inner.trace.iter().any(|e| e.starts_with("dd:")));
+
+    // Case 3: store_words AND unmap fail -> gpu_section(false) runs, mapped allocation is retained,
+    // and cleanup_retained finishes unmap + free + destroy once unmap recovers.
+    let mut io = FaultingUnloadIo::new(unload_base_model(0x400e_0100, "20,32", ""));
+    io.fail_store = true;
+    io.fail_unmap = true;
+    let mut pmu: PmuState<usize> = PmuState::default();
+    let mut image = synthetic_unload_image(&mut image_buf, &sig);
+    assert_eq!(
+        unload(
+            &mut io,
+            &pack,
+            &mut workspace,
+            &mut image,
+            &mut scratch,
+            &mut falcon,
+            &mut pmu,
+            &mut acr_37d,
+            &inputs,
+        ),
+        Err(Error::Provider(CUT))
+    );
+    assert_eq!(
+        pmu.retained,
+        Some(RetainedUnload {
+            pmu_dma_active: false,
+            mapped: true,
+            gpu_section_open: false,
+            needs_free: true,
+            image: Some(0),
+        })
+    );
+    assert!(!io.inner.trace.iter().any(|e| e.starts_with("df:")));
+    io.fail_unmap = false;
+    assert_eq!(
+        cleanup_retained(&mut io, &falcon, &mut pmu, &inputs),
+        Ok(())
+    );
+    assert!(pmu.retained.is_none());
+    assert!(io.inner.trace.iter().any(|e| e.starts_with("u:")));
+    assert!(io.inner.trace.iter().any(|e| e.starts_with("df:")));
+    assert!(io.inner.trace.iter().any(|e| e.starts_with("dd:")));
 }

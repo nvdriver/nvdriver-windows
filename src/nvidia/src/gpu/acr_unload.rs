@@ -139,9 +139,34 @@ pub struct PmuFalcon {
     pub byte_28c4: bool,
 }
 
+/// Unload DMA resources kept alive when cleanup fails or when the PMU may still
+/// be reading the unload image via DMA after an unconfirmed stop/timeout.
+/// Call [`cleanup_retained`] after confirming PMU reset/halt (or to retry failed
+/// host cleanup) before running another unload.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RetainedUnload<D> {
+    /// True when DMA addresses were published to the PMU without a confirmed
+    /// reset + halt; `image` must not be freed while this remains true.
+    pub pmu_dma_active: bool,
+    /// True while `io.map(image, 0)` succeeded and `io.unmap(image, 0)` has not yet succeeded.
+    pub mapped: bool,
+    /// True while `io.gpu_section(true)` succeeded and `io.gpu_section(false)` has not yet succeeded.
+    pub gpu_section_open: bool,
+    /// True while `descriptor_free(image)` still needs to run before `descriptor_destroy(image)`.
+    pub needs_free: bool,
+    /// Retained image allocation descriptor handle.
+    pub image: Option<D>,
+}
+
+impl<D> RetainedUnload<D> {
+    pub const fn is_empty(&self) -> bool {
+        !self.pmu_dma_active && !self.mapped && !self.gpu_section_open && self.image.is_none()
+    }
+}
+
 /// PMU object state the launcher changes.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct PmuState {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PmuState<D = u32> {
     /// +f34 and +f38: MAILBOX0 as first read by PMU+2d0.
     pub saved_mailbox: Option<u32>,
     /// +42f: set from the start until the wait saw the halt.
@@ -154,6 +179,23 @@ pub struct PmuState {
     pub stop_confirmed: bool,
     /// Set right before writing the DMA boot descriptor into PMU DMEM.
     pub descriptor_written: bool,
+    /// Any unload DMA allocation / mapping kept alive because PMU stop was not
+    /// confirmed or because an unwind step failed.
+    pub retained: Option<RetainedUnload<D>>,
+}
+
+impl<D> Default for PmuState<D> {
+    fn default() -> Self {
+        Self {
+            saved_mailbox: None,
+            byte_42f: false,
+            word_f60: 0,
+            dma_addresses_published: false,
+            stop_confirmed: false,
+            descriptor_written: false,
+            retained: None,
+        }
+    }
 }
 
 /// OBJACR bytes.
@@ -619,7 +661,7 @@ pub fn launch_hs<S: Services>(
     workspace: &mut Workspace,
     scratch: &mut [u8],
     state: &mut PmuFalcon,
-    pmu_state: &mut PmuState,
+    pmu_state: &mut PmuState<S::Descriptor>,
     inputs: &Inputs,
     descriptor: &[u8; 0x54],
 ) -> Result<NvStatus, Error> {
@@ -680,7 +722,7 @@ pub fn gp104_devinit_on_pmu<S: Services>(
     workspace: &mut Workspace,
     scratch: &mut [u8],
     state: &mut PmuFalcon,
-    pmu_state: &mut PmuState,
+    pmu_state: &mut PmuState<S::Descriptor>,
     inputs: &Inputs,
     descriptor: &[u8; 0x54],
 ) -> Result<NvStatus, Error> {
@@ -707,7 +749,7 @@ pub fn gv100_devinit_on_pmu<S: Services>(
     workspace: &mut Workspace,
     scratch: &mut [u8],
     state: &mut PmuFalcon,
-    pmu_state: &mut PmuState,
+    pmu_state: &mut PmuState<S::Descriptor>,
     inputs: &Inputs,
     descriptor: &[u8; 0x54],
 ) -> Result<NvStatus, Error> {
@@ -732,7 +774,7 @@ fn devinit_on_pmu<S, L>(
     workspace: &mut Workspace,
     scratch: &mut [u8],
     state: &mut PmuFalcon,
-    pmu_state: &mut PmuState,
+    pmu_state: &mut PmuState<S::Descriptor>,
     inputs: &Inputs,
     descriptor: &[u8; 0x54],
     preos: impl FnOnce(&mut S) -> Result<NvStatus, NvStatus>,
@@ -746,7 +788,7 @@ where
         &mut Workspace,
         &mut [u8],
         &mut PmuFalcon,
-        &mut PmuState,
+        &mut PmuState<S::Descriptor>,
         &Inputs,
         &[u8; 0x54],
         u32,
@@ -785,7 +827,7 @@ pub fn gv100_start_preos<S: Services>(
     workspace: &mut Workspace,
     scratch: &mut [u8],
     state: &mut PmuFalcon,
-    pmu_state: &mut PmuState,
+    pmu_state: &mut PmuState<S::Descriptor>,
     inputs: &Inputs,
     descriptor: &[u8; 0x54],
 ) -> Result<Option<NvStatus>, Error> {
@@ -826,7 +868,7 @@ fn launch<S: Services>(
     workspace: &mut Workspace,
     scratch: &mut [u8],
     state: &mut PmuFalcon,
-    pmu_state: &mut PmuState,
+    pmu_state: &mut PmuState<S::Descriptor>,
     inputs: &Inputs,
     descriptor: &[u8; 0x54],
     image_type: u32,
@@ -834,6 +876,7 @@ fn launch<S: Services>(
 ) -> Result<NvStatus, Error> {
     pmu_state.dma_addresses_published = false;
     pmu_state.descriptor_written = false;
+    pmu_state.stop_confirmed = false;
     let falcon = pmu();
     if !inputs.mc_present {
         return Ok(NvStatus::NOT_SUPPORTED);
@@ -879,14 +922,19 @@ fn launch<S: Services>(
     pmu_state.descriptor_written = true;
     acr_load::dmem(io, &falcon, 0, descriptor)?;
     let hardware = flcn::rd(io, &falcon, HWCFG)?;
+    if is_pri_fault_word(hardware) {
+        return Err(Error::Provider(NvStatus(0x0f)));
+    }
+    let destination = (hardware & 0x1ff)
+        .checked_sub(bytes >> 8)
+        .and_then(|pages| pages.checked_mul(0x100))
+        .ok_or(Error::Buffer)?;
     flcn::imem(
         io,
         &falcon,
         code_area,
         falcon_imem::Transfer {
-            destination: (hardware & 0x1ff)
-                .wrapping_sub(bytes >> 8)
-                .wrapping_mul(0x100),
+            destination,
             bytes,
             secure: 0,
             tag: entry << 8,
@@ -938,6 +986,138 @@ fn wait_acr_stop<S: Services>(
     Ok((status, stopped))
 }
 
+fn teardown_unload<S: Services>(
+    io: &mut S,
+    retained: &mut RetainedUnload<S::Descriptor>,
+) -> Option<Error> {
+    let mut first_err = None;
+    if retained.mapped {
+        if let Some(allocation) = retained.image {
+            match io.unmap(allocation, 0) {
+                Ok(()) => retained.mapped = false,
+                Err(status) => {
+                    if first_err.is_none() {
+                        first_err = Some(Error::Provider(status));
+                    }
+                }
+            }
+        } else {
+            retained.mapped = false;
+        }
+    }
+    if retained.gpu_section_open {
+        match io.gpu_section(false) {
+            Ok(()) => retained.gpu_section_open = false,
+            Err(status) => {
+                if first_err.is_none() {
+                    first_err = Some(Error::Provider(status));
+                }
+            }
+        }
+    }
+    // Never free or destroy the image allocation while the PMU may still read it
+    // via DMA or while a host mapping / GPU section has not been unwound.
+    if !retained.pmu_dma_active && !retained.mapped && !retained.gpu_section_open {
+        if let Some(allocation) = retained.image {
+            if retained.needs_free {
+                match io.descriptor_free(allocation) {
+                    Ok(()) => retained.needs_free = false,
+                    Err(status) => {
+                        if first_err.is_none() {
+                            first_err = Some(Error::Provider(status));
+                        }
+                    }
+                }
+            }
+            if !retained.needs_free {
+                match io.descriptor_destroy(allocation) {
+                    Ok(()) => retained.image = None,
+                    Err(status) => {
+                        if first_err.is_none() {
+                            first_err = Some(Error::Provider(status));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    first_err
+}
+
+/// Releases unload DMA resources retained in [`PmuState::retained`] after a
+/// partial cleanup failure or an unconfirmed PMU stop.
+///
+/// When `pmu_dma_active` is set, this first tries to halt and reset the PMU
+/// before freeing the image DMA buffer. If reset confirmation fails or times
+/// out, the allocation stays retained in `pmu_state.retained` so firmware can
+/// never read freed memory.
+pub fn cleanup_retained<S: Services>(
+    io: &mut S,
+    falcon: &PmuFalcon,
+    pmu_state: &mut PmuState<S::Descriptor>,
+    inputs: &Inputs,
+) -> Result<(), Error> {
+    let Some(mut retained) = pmu_state.retained.take() else {
+        return Ok(());
+    };
+    let mut first_err = None;
+    if retained.pmu_dma_active {
+        let reset_state = PmuFalcon {
+            byte_3a7: false,
+            byte_3aa: false,
+            ..*falcon
+        };
+        match reset(io, &pmu(), &reset_state, inputs, false) {
+            Ok(ResetStep::Confirmed) => {
+                retained.pmu_dma_active = false;
+                pmu_state.stop_confirmed = true;
+            }
+            Ok(ResetStep::Unconfirmed) => {
+                first_err = Some(Error::Provider(flcn::TIMEOUT));
+            }
+            Ok(ResetStep::Failed(status)) => {
+                first_err = Some(Error::Provider(status));
+            }
+            Err(err) => {
+                first_err = Some(err);
+            }
+        }
+    }
+    if let Some(err) = teardown_unload(io, &mut retained) {
+        if first_err.is_none() {
+            first_err = Some(err);
+        }
+    }
+    if !retained.is_empty() {
+        pmu_state.retained = Some(retained);
+    }
+    match first_err {
+        Some(err) => Err(err),
+        None => Ok(()),
+    }
+}
+
+/// Releases retained unload DMA resources after an external full-GPU or bus
+/// reset has already guaranteed that PMU DMA can no longer access the buffer.
+pub fn release_retained_after_external_reset<S: Services>(
+    io: &mut S,
+    pmu_state: &mut PmuState<S::Descriptor>,
+) -> Result<(), Error> {
+    let Some(mut retained) = pmu_state.retained.take() else {
+        return Ok(());
+    };
+    retained.pmu_dma_active = false;
+    pmu_state.stop_confirmed = true;
+    let err = teardown_unload(io, &mut retained);
+    if !retained.is_empty() {
+        pmu_state.retained = Some(retained);
+    }
+    match err {
+        Some(err) => Err(err),
+        None => Ok(()),
+    }
+}
+
 /// OBJACR+130, _nv016972rm.
 #[allow(clippy::too_many_arguments)]
 fn unlock<S: Services>(
@@ -947,9 +1127,12 @@ fn unlock<S: Services>(
     image: &mut Image<'_>,
     scratch: &mut [u8],
     falcon: &mut PmuFalcon,
-    pmu_state: &mut PmuState,
+    pmu_state: &mut PmuState<S::Descriptor>,
     inputs: &Inputs,
 ) -> Result<NvStatus, Error> {
+    if pmu_state.retained.is_some() {
+        return Err(Error::Provider(NvStatus(0x40)));
+    }
     let acr = inputs.acr;
     if acr.byte_391 {
         return Err(Error::Unsupported(Unsupported::ImageType));
@@ -1002,20 +1185,45 @@ fn unlock<S: Services>(
         Ok(allocation) => allocation,
         Err(status) => return Ok(status),
     };
-    let status = 'run: {
-        let address = match io.descriptor_allocate(allocation, TAG_IMAGE)? {
-            Ok(address) => address,
-            Err(status) => break 'run status,
+    pmu_state.dma_addresses_published = false;
+    pmu_state.stop_confirmed = false;
+    let mut retained = RetainedUnload {
+        pmu_dma_active: false,
+        mapped: false,
+        gpu_section_open: false,
+        needs_free: true,
+        image: Some(allocation),
+    };
+    let run_result: Result<NvStatus, Error> = 'run: {
+        let address = match io.descriptor_allocate(allocation, TAG_IMAGE) {
+            Ok(Ok(address)) => address,
+            Ok(Err(status)) => break 'run Ok(status),
+            Err(status) => break 'run Err(Error::Provider(status)),
         };
-        io.gpu_section(true)?;
-        let mapped = io.map(allocation, 0)?;
-        if mapped {
-            io.store_words(allocation, 0, source)?;
-            io.unmap(allocation, 0)?;
+        if let Err(status) = io.gpu_section(true) {
+            break 'run Err(Error::Provider(status));
         }
-        io.gpu_section(false)?;
+        retained.gpu_section_open = true;
+        let mapped = match io.map(allocation, 0) {
+            Ok(mapped) => mapped,
+            Err(status) => break 'run Err(Error::Provider(status)),
+        };
+        if mapped {
+            retained.mapped = true;
+            if let Err(status) = io.store_words(allocation, 0, source) {
+                break 'run Err(Error::Provider(status));
+            }
+            if let Err(status) = io.unmap(allocation, 0) {
+                break 'run Err(Error::Provider(status));
+            }
+            retained.mapped = false;
+        }
+        if let Err(status) = io.gpu_section(false) {
+            break 'run Err(Error::Provider(status));
+        }
+        retained.gpu_section_open = false;
         if !mapped {
-            break 'run acr_load::NO_MEMORY;
+            break 'run Ok(acr_load::NO_MEMORY);
         }
         let mut descriptor = [0u8; 0x54];
         for (offset, value) in [
@@ -1039,15 +1247,21 @@ fn unlock<S: Services>(
         acr_load::put(&mut descriptor, 0x44, (data >> 32) as u32);
         acr_load::put(&mut descriptor, 0x48, layout[3]);
         if inputs.lpwr_234 {
-            io.lpwr_slot_178()?;
+            if let Err(status) = io.lpwr_slot_178() {
+                break 'run Err(Error::Provider(status));
+            }
         }
         if inputs.gpu_1e70_108 {
-            io.gpu_1e70_slot_100()?;
+            if let Err(status) = io.gpu_1e70_slot_100() {
+                break 'run Err(Error::Provider(status));
+            }
         }
         if inputs.memory_8ccf {
-            io.memory_slot_f10()?;
+            if let Err(status) = io.memory_slot_f10() {
+                break 'run Err(Error::Provider(status));
+            }
         }
-        let status = launch(
+        let status = match launch(
             io,
             pack,
             workspace,
@@ -1058,20 +1272,33 @@ fn unlock<S: Services>(
             &descriptor,
             IMAGE_TYPE,
             true,
-        )?;
+        ) {
+            Ok(status) => status,
+            Err(err) => break 'run Err(err),
+        };
         if status != NvStatus::OK {
-            break 'run status;
+            break 'run Ok(status);
         }
         // OBJACR+158 with type 6: OBJACR+37f chooses the Falcon.
         let mut checked = pmu();
         if acr.byte_37f {
             checked.base = acr_load::SEC2_BASE;
         }
-        acr_load::run_status(io, &checked)?
+        acr_load::run_status(io, &checked)
     };
     pmu_state.word_f60 = NO_IMAGE;
-    acr_load::release(io, Some(allocation))?;
-    Ok(status)
+    if pmu_state.dma_addresses_published && !pmu_state.stop_confirmed {
+        retained.pmu_dma_active = true;
+    }
+    let teardown_err = teardown_unload(io, &mut retained);
+    if !retained.is_empty() {
+        pmu_state.retained = Some(retained);
+    }
+    match (run_result, teardown_err) {
+        (Err(err), _) => Err(err),
+        (Ok(_), Some(err)) => Err(err),
+        (Ok(status), None) => Ok(status),
+    }
 }
 
 /// OBJACR Unload, _nv016962rm. `image` and `scratch` come from `prepare`.
@@ -1084,10 +1311,13 @@ pub fn unload<S: Services>(
     image: &mut Image<'_>,
     scratch: &mut [u8],
     falcon: &mut PmuFalcon,
-    pmu_state: &mut PmuState,
+    pmu_state: &mut PmuState<S::Descriptor>,
     acr_37d: &mut bool,
     inputs: &Inputs,
 ) -> Result<NvStatus, Error> {
+    if pmu_state.retained.is_some() {
+        return Err(Error::Provider(NvStatus(0x40)));
+    }
     pmu_state.stop_confirmed = false;
     let mut status = NvStatus::OK;
     if !inputs.gpu_91d && (inputs.gpu_69e4 != 1 || inputs.gpu_22c0_1eb) {

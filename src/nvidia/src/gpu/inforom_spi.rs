@@ -528,7 +528,8 @@ pub fn scan_inforom_from_prom_with_scratch<R: RegisterIo>(
             scratch.dir_buf[pos + 2],
         ];
         if tag == [0, 0, 0] || tag == [0xff, 0xff, 0xff] {
-            break;
+            pos += 5;
+            continue;
         }
         let rel_off = crate::le::idx::u16(&scratch.dir_buf, pos + 3);
         let obj_off = base.saturating_add(rel_off as usize);
@@ -577,7 +578,8 @@ pub fn scan_inforom_from_prom_into<R: RegisterIo>(regs: &mut R, info: &mut LiveI
     while pos + 5 <= dir_sz && (count as usize) < 19 {
         let tag = [dir_buf[pos], dir_buf[pos + 1], dir_buf[pos + 2]];
         if tag == [0, 0, 0] || tag == [0xff, 0xff, 0xff] {
-            break;
+            pos += 5;
+            continue;
         }
         let rel_off = crate::le::idx::u16(&dir_buf, pos + 3);
         let obj_off = base.saturating_add(rel_off as usize);
@@ -824,5 +826,66 @@ mod tests {
         assert_eq!(scratch.pbl.count, 0);
         assert!(scratch.ecc_v41_valid);
         assert_eq!(scratch.ecc_v41_entries[0][0], 7);
+    }
+
+    #[test]
+    fn prom_scanners_skip_empty_and_erased_directory_slots() {
+        struct PromMem {
+            rom: [u8; 4096],
+        }
+        impl RegisterIo for PromMem {
+            fn read32(&mut self, offset: u32) -> Result<u32, nv_win_abi::NvStatus> {
+                let rel = (offset as usize).saturating_sub(NV_PROM_DATA_BASE);
+                if rel + 4 > self.rom.len() {
+                    return Ok(0);
+                }
+                Ok(u32::from_le_bytes([
+                    self.rom[rel],
+                    self.rom[rel + 1],
+                    self.rom[rel + 2],
+                    self.rom[rel + 3],
+                ]))
+            }
+            fn write32(&mut self, _offset: u32, _value: u32) -> Result<(), nv_win_abi::NvStatus> {
+                Ok(())
+            }
+        }
+
+        let mut io = PromMem { rom: [0u8; 4096] };
+        let dir_base = 256usize;
+        let mut dir = [0u8; 0x30];
+        // Slot 0: zero-filled unused slot.
+        dir[0x0e..0x13].copy_from_slice(&[0, 0, 0, 0, 0]);
+        // Slot 1: erased (0xff) slot.
+        dir[0x13..0x18].copy_from_slice(&[0xff, 0xff, 0xff, 0xff, 0xff]);
+        // Slot 2: valid IMG entry after both unused slots.
+        dir[0x18..0x1b].copy_from_slice(b"IMG");
+        dir[0x1b..0x1d].copy_from_slice(&0x40u16.to_le_bytes());
+        finish_obj(&mut dir, b"ROM", 1, 0);
+        io.rom[dir_base..dir_base + dir.len()].copy_from_slice(&dir);
+
+        let mut img = [0u8; 64];
+        img[8..20].copy_from_slice(b"G500.0200.00");
+        finish_obj(&mut img, b"IMG", 1, 0);
+        io.rom[dir_base + 0x40..dir_base + 0x40 + img.len()].copy_from_slice(&img);
+
+        let mut scratch = InfoRomScanScratch::new();
+        scan_inforom_from_prom_with_scratch(&mut io, &mut scratch);
+        assert!(scratch.info.valid);
+        assert_eq!(scratch.info.object_count, 1);
+        let parsed_img = scratch
+            .info
+            .img
+            .expect("with_scratch must find IMG after gap slots");
+        assert_eq!(&parsed_img.version_str[..12], b"G500.0200.00");
+
+        let mut info = LiveInfoRom::empty();
+        scan_inforom_from_prom_into(&mut io, &mut info);
+        assert!(info.valid);
+        assert_eq!(info.object_count, 1);
+        let parsed_img_into = info
+            .img
+            .expect("scan_inforom_from_prom_into must find IMG after gap slots");
+        assert_eq!(&parsed_img_into.version_str[..12], b"G500.0200.00");
     }
 }
