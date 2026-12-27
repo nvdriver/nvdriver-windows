@@ -55,6 +55,7 @@ struct Replay {
     reads: usize,
     writes: usize,
     calls: usize,
+    kce_instances: Vec<u8>,
 }
 
 impl Replay {
@@ -1207,12 +1208,18 @@ impl TimerServices for Replay {
         self.apply_body_u64(0x308, objmsenc_308);
         Ok(ExecutedStatus::completed(NvStatus::OK))
     }
-    fn kce_load_calls(&mut self, kce0_24c: &mut u8, kce0_238: &mut u64) -> Service<ExecutedStatus> {
+    fn kce_load_calls(
+        &mut self,
+        instance: u8,
+        kce_24c: &mut u8,
+        kce_238: &mut u64,
+    ) -> Service<ExecutedStatus> {
+        self.kce_instances.push(instance);
         let r = self.call("_nv039705rm");
         if r.value() != 0 {
-            *kce0_24c = 1;
+            *kce_24c = 1;
             let _ = self.call("_nv052687rm");
-            self.apply_body_u64(0x238, kce0_238);
+            self.apply_body_u64(0x238, kce_238);
             let r2 = self.call("_nv039762rm");
             if r2.value() != 0 {
                 return executed(r2.value());
@@ -2380,6 +2387,7 @@ fn checked(live: &Live, set: &EngineSet, locked: Rc<Cell<bool>>) -> Checked {
             reads: 0,
             writes: 0,
             calls: 0,
+            kce_instances: Vec::new(),
         },
         timer_lists: built.timer_lists,
         states: built.states,
@@ -2483,6 +2491,163 @@ fn callback(class_id: u32, slot: Slot, body: u32) -> Callback {
             body,
             hal_slot: 0,
         },
+    }
+}
+
+#[test]
+fn kernel_ce_instances_use_distinct_state_slots_and_reject_out_of_range() {
+    use crate::gpu::engine_live_support::Change;
+
+    fn make_call(name: &str, result: &str) -> Event {
+        Event::Call(Call {
+            name: name.into(),
+            args: Vec::new(),
+            result: result.into(),
+            outs: Vec::new(),
+            mem: Vec::new(),
+        })
+    }
+
+    fn kce_block(inst: u32, val_238: u64) -> Block {
+        Block {
+            descriptor: (KERNEL_CE << 8) | inst,
+            slot: Slot::Load,
+            wrapper: 0,
+            body: 39837,
+            locked: true,
+            events: std::vec![
+                make_call("_nv039705rm", "1"),
+                make_call("_nv052687rm", "1"),
+                make_call("_nv039762rm", "0"),
+                make_call("_nv039840rm", "0"),
+                make_call("_nv030875rm", "0"),
+            ],
+            changes: std::vec![(
+                true,
+                Change {
+                    object: format!("KernelCE[{inst}]"),
+                    offset: 0x238,
+                    old: [0u8; 8].to_vec(),
+                    new: val_238.to_le_bytes().to_vec(),
+                },
+            )],
+            transcript: String::new(),
+            status: 0,
+        }
+    }
+
+    let mut replay = Replay {
+        blocks: std::vec![
+            kce_block(0, 0x1111_0000_0000_0001),
+            kce_block(3, 0x3333_0000_0000_0003),
+        ],
+        block: 0,
+        cursor: 0,
+        children: BTreeMap::new(),
+        gpu: engine_construct::GV100_GPU,
+        intr_3f7: false,
+        selection_24e: false,
+        mc_load_inputs: Err(NvStatus::NOT_SUPPORTED),
+        lpwr_11d8: false,
+        lpwr_11c0: false,
+        kbif_bus_type: None,
+        observed: BTreeMap::new(),
+        default_present: BTreeMap::new(),
+        reads: 0,
+        writes: 0,
+        calls: 0,
+        kce_instances: Vec::new(),
+    };
+    let mut states = States::empty();
+    let timer_lists = engine_construct::CONSTRUCTED_TIMER_LISTS;
+
+    let cb0 = Callback {
+        descriptor: KERNEL_CE << 8,
+        slot: Slot::Load,
+        binding: Binding {
+            wrapper: 0,
+            body: 39837,
+            hal_slot: 0,
+        },
+    };
+    let cb3 = Callback {
+        descriptor: (KERNEL_CE << 8) | 3,
+        slot: Slot::Load,
+        binding: Binding {
+            wrapper: 0,
+            body: 39837,
+            hal_slot: 0,
+        },
+    };
+    let cb_oob_kce = Callback {
+        descriptor: (KERNEL_CE << 8) | 9,
+        slot: Slot::Load,
+        binding: Binding {
+            wrapper: 0,
+            body: 39837,
+            hal_slot: 0,
+        },
+    };
+    let cb_oob_msenc = Callback {
+        descriptor: (OBJMSENC << 8) | 3,
+        slot: Slot::InitLocked,
+        binding: Binding {
+            wrapper: 0,
+            body: 46437,
+            hal_slot: 0,
+        },
+    };
+
+    let status0 = MoreEngines {
+        first: engine_bodies::FirstEngines {
+            platform: &mut replay,
+            states: &mut states,
+        },
+        timer_lists: &timer_lists,
+    }
+    .call(&cb0, 0)
+    .unwrap();
+    assert_eq!(status0.status(), NvStatus::OK);
+
+    replay.block = 1;
+    replay.cursor = 0;
+    let status3 = MoreEngines {
+        first: engine_bodies::FirstEngines {
+            platform: &mut replay,
+            states: &mut states,
+        },
+        timer_lists: &timer_lists,
+    }
+    .call(&cb3, 0)
+    .unwrap();
+    assert_eq!(status3.status(), NvStatus::OK);
+
+    let oob_kce = MoreEngines {
+        first: engine_bodies::FirstEngines {
+            platform: &mut replay,
+            states: &mut states,
+        },
+        timer_lists: &timer_lists,
+    }
+    .call(&cb_oob_kce, 0);
+    assert_eq!(oob_kce, Err(NvStatus::INVALID_ARGUMENT));
+
+    let oob_msenc = MoreEngines {
+        first: engine_bodies::FirstEngines {
+            platform: &mut replay,
+            states: &mut states,
+        },
+        timer_lists: &timer_lists,
+    }
+    .call(&cb_oob_msenc, 0);
+    assert_eq!(oob_msenc, Err(NvStatus::INVALID_ARGUMENT));
+
+    assert_eq!(replay.kce_instances, std::vec![0, 3]);
+    assert_eq!(states.kce_24c, [1, 0, 0, 1, 0, 0, 0, 0, 0]);
+    assert_eq!(states.kce_238[0], 0x1111_0000_0000_0001);
+    assert_eq!(states.kce_238[3], 0x3333_0000_0000_0003);
+    for idx in [1, 2, 4, 5, 6, 7, 8] {
+        assert_eq!(states.kce_238[idx], 0);
     }
 }
 

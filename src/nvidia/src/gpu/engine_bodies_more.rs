@@ -284,8 +284,9 @@ pub trait TimerServices {
     /// `KernelCE Load` (`_nv039837rm`): queries CE mapping, initializes GRCE/LCE state.
     fn kce_load_calls(
         &mut self,
-        kce0_24c: &mut u8,
-        kce0_238: &mut u64,
+        instance: u8,
+        kce_24c: &mut u8,
+        kce_238: &mut u64,
     ) -> Result<ExecutedStatus, NvStatus>;
     /// `OBJUVM InitUnlocked` (`_nv059806rm`): resolves RM client, allocates UVM buffer table.
     fn objuvm_init_unlocked_calls(
@@ -865,14 +866,23 @@ impl<P: Platform + Presence + TimerServices> Bodies for MoreEngines<'_, P> {
                 .objbsp_init_locked_calls(&mut self.first.states.objbsp_4b8),
             (OBJMSENC, Slot::InitLocked, 46437) => {
                 let inst = (callback.descriptor & 0xff) as usize;
+                let Some(slot) = self.first.states.objmsenc_308.get_mut(inst) else {
+                    return Err(NvStatus::INVALID_ARGUMENT);
+                };
+                self.first.platform.objmsenc_init_locked_calls(slot)
+            }
+            (KERNEL_CE, Slot::Load, 39837) => {
+                let inst = (callback.descriptor & 0xff) as usize;
+                let (Some(kce_24c), Some(kce_238)) = (
+                    self.first.states.kce_24c.get_mut(inst),
+                    self.first.states.kce_238.get_mut(inst),
+                ) else {
+                    return Err(NvStatus::INVALID_ARGUMENT);
+                };
                 self.first
                     .platform
-                    .objmsenc_init_locked_calls(&mut self.first.states.objmsenc_308[inst])
+                    .kce_load_calls(inst as u8, kce_24c, kce_238)
             }
-            (KERNEL_CE, Slot::Load, 39837) => self.first.platform.kce_load_calls(
-                &mut self.first.states.kce0_24c,
-                &mut self.first.states.kce0_238,
-            ),
             (OBJUVM, Slot::InitUnlocked, 59806) => self.first.platform.objuvm_init_unlocked_calls(
                 &mut self.first.states.objuvm_230,
                 &mut self.first.states.objuvm_218,

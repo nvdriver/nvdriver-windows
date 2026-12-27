@@ -128,6 +128,25 @@ pub struct Constructed {
     pub timer_construct: timer::construct::Constructed,
 }
 
+impl Constructed {
+    /// Zero-initialized storage suitable for pool-backed construction via
+    /// [`gv100_in_place`].
+    pub const fn empty() -> Self {
+        Self {
+            states: States::empty(),
+            gpu: GV100_GPU,
+            intr_3f7: false,
+            timer_24e: false,
+            timer_lists: CONSTRUCTED_TIMER_LISTS,
+            timer_construct: timer::construct::Constructed {
+                lock: false,
+                tmr_24b: false,
+                event_24f8: None,
+            },
+        }
+    }
+}
+
 /// What the constructors with registry reads and allocations call.
 pub trait Services:
     intr_init::ConstructServices + timer::construct::ConstructServices + bus_stage::ConstructServices
@@ -172,13 +191,15 @@ const fn zeroed_intr() -> intr_init::State {
     }
 }
 
-/// The five engine objects as the GV100 creation leaves them. The outer
-/// `Err` is an unavailable service; the inner one a constructor that
-/// declined.
-pub fn gv100<S: Services>(
+/// Initializes `out` in place with the five engine objects as the GV100
+/// creation leaves them, keeping the large `Constructed` state off the kernel
+/// call stack. The outer `Err` is an unavailable service; the inner one a
+/// constructor that declined.
+pub fn gv100_in_place<S: Services>(
+    out: &mut Constructed,
     services: &mut S,
     foreign: Foreign,
-) -> Result<Result<Constructed, Declined>, NvStatus> {
+) -> Result<Result<(), Declined>, NvStatus> {
     // OBJMC: zeroed object; the constructor stores nothing.
     let status = mc_init::construct_engine();
     if status != NvStatus::OK {
@@ -240,93 +261,108 @@ pub fn gv100<S: Services>(
             status,
         }));
     }
-    Ok(Ok(Constructed {
-        states: States {
-            mc,
-            kernel_mc: None,
-            intr,
-            intr_services: [0; intr_init::SERVICE_TABLE_BYTES],
-            // OBJTMR+2518 is zero in the constructed object.
-            timer: timer::init::InitState::from_owner(0),
-            bus,
-            hdacodec_218: 0,
-            vma_120: 0,
-            gcx_1f8: 0,
-            gcx_1fb: 0,
-            objce_485: [0; 9],
-            objce_489: [0; 9],
-            objbsp_448: 0,
-            objhwpm_82c: 0,
-            kmemsys_290: 0,
-            gmgr_650: 0,
-            therm_708e: 0,
-            memsys_8cb5: 0,
-            memsys_8bfc: 0,
-            memsys_8c11: 0,
-            memsys_8c15: 0,
-            memsys_13e8: 0,
-            memsys_3f58: 0,
-            // The original GV100 constructor leaves this byte set;
-            // MemorySystem InitUnlocked (_nv045883rm) clears it.
-            memsys_8cf1: 1,
-            memsys_8c48: 0,
-            fan_14c: 0,
-            fan_154: 0,
-            fan_178: [0xffff_ffff; 6],
-            lpwr_1208: 0,
-            inforom_1f80: 0,
-            kgr_1e0: 0,
-            objbsp_4b8: 0,
-            objmsenc_308: [0; 3],
-            kce0_24c: 0,
-            kce0_238: 0,
-            objuvm_230: 0,
-            objuvm_218: 0,
-            khwpm_118: 0,
-            khwpm_11c: 0,
-            khwpm_124: 0,
-            khwpm_130: 0,
-            khwpm_138: 0,
-            khwpm_140: 0,
-            khwpm_148: 0,
-            objhwpm_8a0: [0; 9],
-            nvlink_c70: 0,
-            nvlink_c88: 0,
-            nvlink_c90: 0,
-            nvlink_30700: 0,
-            nvlink_30740: 0,
-            nvlink_link_d30: [0; 6],
-            objbif_a54: [0; 0x144],
-            objbif_bcb: 0,
-            kmemsys_298: 0,
-            memmgr_460: 0,
-            memmgr_bc0: 0,
-            memmgr_cfc: 0,
-            kgmmu_490: 0,
-            lsfm_194: 0,
-            perf_35d: 0,
-            perf_35f: 0,
-            perf_1b64: 0,
-            perf_8e0c8: [0; 6],
-            perf_8e0e4: 0,
-            perf_8f210: 0,
-            perf_881ec: 0,
-            therm_load: super::engine_bodies::ThermLoadState {
-                therm_7180: foreign.therm_7180,
-                therm_7788: foreign.therm_7788,
-                ..Default::default()
-            },
-            gr_1589: 0,
-            gr_1604: 0,
-            gr_1620: 0,
-            gr_162c: 0,
-        },
-        gpu: GV100_GPU,
-        intr_3f7: GV100_INTR_3F7,
-        timer_24e: GV100_TIMER_24E,
-        timer_lists: CONSTRUCTED_TIMER_LISTS,
-        timer_construct,
-    }))
+
+    let s = &mut out.states;
+    s.mc = mc;
+    s.kernel_mc = None;
+    s.intr = intr;
+    s.intr_services.fill(0);
+    // OBJTMR+2518 is zero in the constructed object.
+    s.timer = timer::init::InitState::from_owner(0);
+    s.bus = bus;
+    s.hdacodec_218 = 0;
+    s.vma_120 = 0;
+    s.gcx_1f8 = 0;
+    s.gcx_1fb = 0;
+    s.objce_485.fill(0);
+    s.objce_489.fill(0);
+    s.objbsp_448 = 0;
+    s.objhwpm_82c = 0;
+    s.kmemsys_290 = 0;
+    s.gmgr_650 = 0;
+    s.therm_708e = 0;
+    s.memsys_8cb5 = 0;
+    s.memsys_8bfc = 0;
+    s.memsys_8c11 = 0;
+    s.memsys_8c15 = 0;
+    s.memsys_13e8 = 0;
+    s.memsys_3f58 = 0;
+    // The original GV100 constructor leaves this byte set;
+    // MemorySystem InitUnlocked (_nv045883rm) clears it.
+    s.memsys_8cf1 = 1;
+    s.memsys_8c48 = 0;
+    s.fan_14c = 0;
+    s.fan_154 = 0;
+    s.fan_178.fill(0xffff_ffff);
+    s.lpwr_1208 = 0;
+    s.inforom_1f80 = 0;
+    s.kgr_1e0 = 0;
+    s.objbsp_4b8 = 0;
+    s.objmsenc_308.fill(0);
+    s.kce_24c.fill(0);
+    s.kce_238.fill(0);
+    s.objuvm_230 = 0;
+    s.objuvm_218 = 0;
+    s.khwpm_118 = 0;
+    s.khwpm_11c = 0;
+    s.khwpm_124 = 0;
+    s.khwpm_130 = 0;
+    s.khwpm_138 = 0;
+    s.khwpm_140 = 0;
+    s.khwpm_148 = 0;
+    s.objhwpm_8a0.fill(0);
+    s.nvlink_c70 = 0;
+    s.nvlink_c88 = 0;
+    s.nvlink_c90 = 0;
+    s.nvlink_30700 = 0;
+    s.nvlink_30740 = 0;
+    s.nvlink_link_d30.fill(0);
+    s.objbif_a54.fill(0);
+    s.objbif_bcb = 0;
+    s.kmemsys_298 = 0;
+    s.memmgr_460 = 0;
+    s.memmgr_bc0 = 0;
+    s.memmgr_cfc = 0;
+    s.kgmmu_490 = 0;
+    s.lsfm_194 = 0;
+    s.perf_35d = 0;
+    s.perf_35f = 0;
+    s.perf_1b64 = 0;
+    s.perf_8e0c8.fill(0);
+    s.perf_8e0e4 = 0;
+    s.perf_8f210 = 0;
+    s.perf_881ec = 0;
+    s.therm_load = super::engine_bodies::ThermLoadState {
+        therm_7180: foreign.therm_7180,
+        therm_7788: foreign.therm_7788,
+        ..super::engine_bodies::ThermLoadState::EMPTY
+    };
+    s.gr_1589 = 0;
+    s.gr_1604 = 0;
+    s.gr_1620 = 0;
+    s.gr_162c = 0;
+
+    out.gpu = GV100_GPU;
+    out.intr_3f7 = GV100_INTR_3F7;
+    out.timer_24e = GV100_TIMER_24E;
+    out.timer_lists = CONSTRUCTED_TIMER_LISTS;
+    out.timer_construct = timer_construct;
+    Ok(Ok(()))
+}
+
+/// Test-only by-value convenience wrapper around [`gv100_in_place`].
+/// Kernel callers must initialize pool-allocated storage via [`gv100_in_place`]
+/// to stay within the 1,024-byte stack budget.
+#[cfg(test)]
+pub fn gv100<S: Services>(
+    services: &mut S,
+    foreign: Foreign,
+) -> Result<Result<Constructed, Declined>, NvStatus> {
+    let mut out = Constructed::empty();
+    match gv100_in_place(&mut out, services, foreign)? {
+        Ok(()) => Ok(Ok(out)),
+        Err(declined) => Ok(Err(declined)),
+    }
 }
 
 /// Whether the child pointer at `gpu_offset` of the GPU object is set:

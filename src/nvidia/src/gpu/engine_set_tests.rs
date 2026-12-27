@@ -359,6 +359,7 @@ impl<B: Bodies + Journal> World<B> {
                 gpu_4360: None,
                 failure_6990: 0,
                 failure_6994: 0,
+                retained_p2p_buffers: [None; 3],
             },
         }
     }
@@ -690,7 +691,8 @@ impl<B: Bodies + Journal> base_load::Services for World<B> {
         flags: u32,
     ) -> Service<ExecutedStatus> {
         let mut state = self.post;
-        let status = base_post_load::post_load(self, &mut state, flags)?;
+        let mut scratch = base_post_load::P2pScratch::ZERO;
+        let status = base_post_load::post_load(self, &mut state, &mut scratch, flags)?;
         self.post = state;
         Ok(ExecutedStatus::completed(status))
     }

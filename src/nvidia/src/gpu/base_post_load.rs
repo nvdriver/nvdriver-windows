@@ -43,6 +43,34 @@ pub struct State {
     /// First-failure record: category and status.
     pub failure_6990: u32,
     pub failure_6994: u32,
+    /// Temporary P2P buffer handles whose `free` failed during teardown so the
+    /// caller retains ownership and can retry freeing them without leaking.
+    pub retained_p2p_buffers: [Option<Buffer>; 3],
+}
+
+impl State {
+    /// Retries freeing any temporary P2P buffer handles retained after a prior
+    /// `free` error. Attempts every retained handle, clears those that succeed,
+    /// and returns the first error encountered.
+    pub fn retry_free_retained<S: Services>(&mut self, services: &mut S) -> Service<()> {
+        let mut first_err = None;
+        for slot in &mut self.retained_p2p_buffers {
+            if let Some(buffer) = *slot {
+                match services.free(Some(buffer)) {
+                    Ok(()) => *slot = None,
+                    Err(err) => {
+                        if first_err.is_none() {
+                            first_err = Some(err);
+                        }
+                    }
+                }
+            }
+        }
+        match first_err {
+            Some(err) => Err(err),
+            None => Ok(()),
+        }
+    }
 }
 
 /// Opaque engine object identity returned by _nv030522rm.
@@ -92,6 +120,12 @@ impl SetP2pCaps {
         count: 0,
         infos: [PeerInfo::ZERO; MAX_PEERS],
     };
+
+    /// Zeroes `self` in place without constructing a large temporary on the stack.
+    pub fn zero_in_place(&mut self) {
+        self.count = 0;
+        self.infos.fill(PeerInfo::ZERO);
+    }
 }
 
 /// The 0x84-byte control 0x20800ab6 parameter block.
@@ -106,6 +140,41 @@ impl RemoveP2pCaps {
         count: 0,
         gpu_ids: [0; MAX_PEERS],
     };
+
+    /// Zeroes `self` in place.
+    pub fn zero_in_place(&mut self) {
+        self.count = 0;
+        self.gpu_ids.fill(0);
+    }
+}
+
+/// Caller-owned scratch storage for [`post_load`] P2P capability propagation.
+///
+/// Keeping these >1 KiB buffers out of the call stack satisfies the Windows
+/// kernel's 1,024-byte stack-frame limit (`SetP2pCaps` alone exceeds 1 KiB).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct P2pScratch {
+    pub params: SetP2pCaps,
+    pub remove: RemoveP2pCaps,
+    pub gpu_ids: [u32; MAX_PEERS],
+    pub instances: [u32; MAX_PEERS],
+}
+
+impl P2pScratch {
+    pub const ZERO: Self = Self {
+        params: SetP2pCaps::ZERO,
+        remove: RemoveP2pCaps::ZERO,
+        gpu_ids: [0; MAX_PEERS],
+        instances: [0; MAX_PEERS],
+    };
+
+    /// Zeroes all scratch fields in place without creating large stack temporaries.
+    pub fn zero_in_place(&mut self) {
+        self.params.zero_in_place();
+        self.remove.zero_in_place();
+        self.gpu_ids.fill(0);
+        self.instances.fill(0);
+    }
 }
 
 type Service<T> = Result<T, NvStatus>;
@@ -296,6 +365,7 @@ fn handles<S: Services>(services: &mut S, gpu: Gpu) -> Service<(u32, u32)> {
 fn remove_p2p_caps<S: Services>(
     services: &mut S,
     state: &State,
+    scratch: &mut P2pScratch,
     mask: u32,
     this: Gpu,
     failing: u32,
@@ -305,7 +375,7 @@ fn remove_p2p_caps<S: Services>(
         if iterator == failing {
             break;
         }
-        let mut params = RemoveP2pCaps::ZERO;
+        scratch.remove.zero_in_place();
         if !visited(services, gpu, this)? {
             continue;
         }
@@ -313,19 +383,25 @@ fn remove_p2p_caps<S: Services>(
             let mut peers = 0;
             while let Some(peer) = services.next_gpu(mask, &mut peers)? {
                 if visited(services, peer, this)? {
-                    let Some(slot) = params.gpu_ids.get_mut(params.count as usize) else {
+                    let Some(slot) = scratch
+                        .remove
+                        .gpu_ids
+                        .get_mut(scratch.remove.count as usize)
+                    else {
                         return Err(services.capacity_exceeded());
                     };
                     *slot = services.gpu_word_ca4(peer)?;
-                    params.count += 1;
+                    scratch.remove.count += 1;
                 }
             }
         } else {
-            params.count = 1;
-            params.gpu_ids[0] = state.gpu_ca4;
+            scratch.remove.count = 1;
+            scratch.remove.gpu_ids[0] = state.gpu_ca4;
         }
         let handles = handles(services, gpu)?;
-        let status = services.control_20800ab6(gpu, handles, &params)?.status();
+        let status = services
+            .control_20800ab6(gpu, handles, &scratch.remove)?
+            .status();
         if status != NvStatus::OK {
             checked(services, 0xfac, status);
         }
@@ -341,6 +417,7 @@ fn set_p2p_caps<S: Services>(
     services: &mut S,
     state: &State,
     buffer: Buffer,
+    scratch: &mut P2pScratch,
 ) -> Service<Result<(), NvStatus>> {
     let mask = match services.attach_info()? {
         Ok((_count, mask)) => mask,
@@ -350,8 +427,8 @@ fn set_p2p_caps<S: Services>(
         }
     };
     let this = services.this_gpu()?;
-    let mut gpu_ids = [0u32; MAX_PEERS];
-    let mut instances = [0u32; MAX_PEERS];
+    scratch.gpu_ids.fill(0);
+    scratch.instances.fill(0);
     let mut iterator = 0;
     let failure = 'gpus: loop {
         let Some(gpu) = services.next_gpu(mask, &mut iterator)? else {
@@ -361,7 +438,7 @@ fn set_p2p_caps<S: Services>(
             continue;
         }
         services.zero(buffer, 0x504)?;
-        let mut params = SetP2pCaps::ZERO;
+        scratch.params.zero_in_place();
         if gpu == this {
             let mut peers = 0;
             let mut count = 0u32;
@@ -371,21 +448,21 @@ fn set_p2p_caps<S: Services>(
                     if slot >= MAX_PEERS {
                         return Err(services.capacity_exceeded());
                     }
-                    gpu_ids[slot] = services.gpu_word_ca4(peer)?;
-                    instances[slot] = services.gpu_word_c9c(peer)?;
+                    scratch.gpu_ids[slot] = services.gpu_word_ca4(peer)?;
+                    scratch.instances[slot] = services.gpu_word_c9c(peer)?;
                     count += 1;
                 }
             }
-            params.count = count;
+            scratch.params.count = count;
         } else {
-            params.count = 1;
-            gpu_ids[0] = state.gpu_ca4;
-            instances[0] = state.gpu_c9c;
+            scratch.params.count = 1;
+            scratch.gpu_ids[0] = state.gpu_ca4;
+            scratch.instances[0] = state.gpu_c9c;
         }
-        for index in 0..params.count as usize {
-            let info = &mut params.infos[index];
-            info.gpu_id = gpu_ids[index];
-            info.gpu_instance = instances[index];
+        for index in 0..scratch.params.count as usize {
+            let info = &mut scratch.params.infos[index];
+            info.gpu_id = scratch.gpu_ids[index];
+            info.gpu_instance = scratch.instances[index];
             let own = services.gpu_word_ca4(gpu)?;
             let count = if info.gpu_id == own { 1 } else { 2 };
             let status = services.p2p_caps([own, info.gpu_id], count, info)?.status();
@@ -396,53 +473,95 @@ fn set_p2p_caps<S: Services>(
         }
         let handles = handles(services, gpu)?;
         let status = services
-            .control_20800ab5(gpu, handles, buffer, &params)?
+            .control_20800ab5(gpu, handles, buffer, &scratch.params)?
             .status();
         if status != NvStatus::OK {
             checked(services, 0xf7d, status);
             break status;
         }
     };
-    remove_p2p_caps(services, state, mask, this, iterator)?;
+    remove_p2p_caps(services, state, scratch, mask, this, iterator)?;
     Ok(Err(failure))
 }
 
 /// _gpuPropagateP2PCapsToAllGpus: the three allocations around the body.
+///
+/// Every acquired buffer handle is freed on all exit paths (including outer
+/// `Err` from later allocations, `attach_info`, `zero`, `p2p_caps`, or
+/// controls). If any `free` call returns `Err`, the remaining handles are
+/// still freed and any unfreed handle is retained in
+/// `state.retained_p2p_buffers` for caller teardown.
 fn propagate_p2p_caps<S: Services>(
     services: &mut S,
-    state: &State,
+    state: &mut State,
+    scratch: &mut P2pScratch,
 ) -> Service<Result<(), NvStatus>> {
     let Some(params) = services.allocate(0x504)? else {
         services.log(0x0f2b_0000, None);
         services.check_level4(0xf2b);
         return Ok(Err(NO_MEMORY));
     };
-    let gpu_ids = services.allocate(0x80)?;
+    let mut gpu_ids = None;
     let mut instances = None;
-    let result = if gpu_ids.is_none() {
-        services.log(0x0f31_0000, None);
-        services.check_level4(0xf31);
-        Err(NO_MEMORY)
-    } else {
-        instances = services.allocate(0x80)?;
-        if instances.is_none() {
-            services.log(0x0f37_0000, None);
-            services.check_level4(0xf37);
-            Err(NO_MEMORY)
-        } else {
-            set_p2p_caps(services, state, params)?
+    let body: Service<Result<(), NvStatus>> = match services.allocate(0x80) {
+        Err(err) => Err(err),
+        Ok(None) => {
+            services.log(0x0f31_0000, None);
+            services.check_level4(0xf31);
+            Ok(Err(NO_MEMORY))
+        }
+        Ok(Some(ids)) => {
+            gpu_ids = Some(ids);
+            match services.allocate(0x80) {
+                Err(err) => Err(err),
+                Ok(None) => {
+                    services.log(0x0f37_0000, None);
+                    services.check_level4(0xf37);
+                    Ok(Err(NO_MEMORY))
+                }
+                Ok(Some(inst)) => {
+                    instances = Some(inst);
+                    set_p2p_caps(services, state, params, scratch)
+                }
+            }
         }
     };
-    services.free(Some(params))?;
-    services.free(gpu_ids)?;
-    services.free(instances)?;
-    Ok(result)
+    // On normal/executed paths (`body.is_ok()`), pass all three handles in
+    // order (including `None` for unallocated blocks) to match the original
+    // `_nv052701rm` sequence. On outer errors, free every acquired handle so
+    // no allocation leaks. Always attempt every free and retain any handle
+    // whose `free` failed.
+    let mut first_free_err = None;
+    let handles = [Some(params), gpu_ids, instances];
+    for (slot, handle) in handles.into_iter().enumerate() {
+        if body.is_err() && handle.is_none() {
+            continue;
+        }
+        if let Err(err) = services.free(handle) {
+            if let Some(buffer) = handle {
+                state.retained_p2p_buffers[slot] = Some(buffer);
+            }
+            if first_free_err.is_none() {
+                first_free_err = Some(err);
+            }
+        }
+    }
+    match body {
+        Err(err) => Err(err),
+        Ok(result) => match first_free_err {
+            Some(err) => Err(err),
+            None => Ok(result),
+        },
+    }
 }
 
-/// Returns the executed original status. The caller holds the GPU locks.
+/// Returns the executed original status. The caller holds the GPU locks and
+/// supplies `scratch` from pool/caller storage to keep >1 KiB P2P blocks off
+/// the kernel stack.
 pub fn post_load<S: Services>(
     services: &mut S,
     state: &mut State,
+    scratch: &mut P2pScratch,
     flags: u32,
 ) -> Service<NvStatus> {
     let start = match services.performance_counter()? {
@@ -475,7 +594,7 @@ pub fn post_load<S: Services>(
         }
     }
     if state.gpu_543e && state.gpu_e00 & 0xff00 != 0 {
-        if let Err(status) = propagate_p2p_caps(services, state)? {
+        if let Err(status) = propagate_p2p_caps(services, state, scratch)? {
             checked(services, 0x1058, status);
             return Ok(unknown(state, status));
         }

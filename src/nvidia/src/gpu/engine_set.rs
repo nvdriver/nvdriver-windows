@@ -229,26 +229,43 @@ pub fn class_of(descriptor: u32) -> Option<&'static Class> {
 }
 
 impl EngineSet {
-    /// The lists `_nv031028rm` builds from `order` when class `c` has
-    /// `instances(c)` instances, with `construction` giving the state of each
-    /// descriptor of the init list.
-    pub fn build(
+    /// An empty engine set suitable for static or pool-allocated initialization.
+    pub const EMPTY: Self = Self {
+        lists: [[TOMBSTONE; MAX_ENGINES]; 4],
+        count: 0,
+        records: [Record {
+            descriptor: TOMBSTONE,
+            state: EngineState::Absent(Absence::NotConstructed),
+        }; MAX_ENGINES],
+    };
+
+    /// Resets `self` in place to the empty tombstone state without constructing
+    /// a large temporary on the stack.
+    pub fn reset(&mut self) {
+        for list in &mut self.lists {
+            list.fill(TOMBSTONE);
+        }
+        self.count = 0;
+        for record in &mut self.records {
+            record.descriptor = TOMBSTONE;
+            record.state = EngineState::Absent(Absence::NotConstructed);
+        }
+    }
+
+    /// Populates `self` in place with the lists `_nv031028rm` builds from
+    /// `order` when class `c` has `instances(c)` instances, with `construction`
+    /// giving the state of each descriptor of the init list.
+    pub fn build_in_place(
+        &mut self,
         order: &[Order],
         instances: impl Fn(u32) -> u8,
         mut construction: impl FnMut(u32) -> Construction,
-    ) -> Result<Self, BuildError> {
-        let mut set = Self {
-            lists: [[TOMBSTONE; MAX_ENGINES]; 4],
-            count: 0,
-            records: [Record {
-                descriptor: TOMBSTONE,
-                state: EngineState::Absent(Absence::NotConstructed),
-            }; MAX_ENGINES],
-        };
+    ) -> Result<(), BuildError> {
+        self.reset();
         for list in List::ALL {
             let mut count = 0usize;
             let mut push = |descriptor: u32| -> Result<(), BuildError> {
-                *set.lists[list as usize]
+                *self.lists[list as usize]
                     .get_mut(count)
                     .ok_or(BuildError::Capacity)? = descriptor;
                 count += 1;
@@ -269,14 +286,14 @@ impl EngineSet {
                 }
             }
             if list == List::Init {
-                set.count = count;
-            } else if count != set.count {
+                self.count = count;
+            } else if count != self.count {
                 return Err(BuildError::UnequalLists);
             }
         }
-        for index in 0..set.count {
-            let descriptor = set.lists[List::Init as usize][index];
-            set.records[index] = Record {
+        for index in 0..self.count {
+            let descriptor = self.lists[List::Init as usize][index];
+            self.records[index] = Record {
                 descriptor,
                 state: match construction(descriptor) {
                     Construction::Constructed => EngineState::Constructed,
@@ -285,12 +302,16 @@ impl EngineSet {
                 },
             };
         }
-        Ok(set)
+        Ok(())
     }
 
-    /// The GV100 lists: the order table with the GV100 children-present counts.
-    pub fn gv100(construction: impl FnMut(u32) -> Construction) -> Result<Self, BuildError> {
-        Self::build(
+    /// Populates `self` in place with the GV100 lists: the order table with the
+    /// GV100 children-present counts.
+    pub fn gv100_in_place(
+        &mut self,
+        construction: impl FnMut(u32) -> Construction,
+    ) -> Result<(), BuildError> {
+        self.build_in_place(
             &ORDER,
             |class_id| {
                 CLASSES
@@ -300,6 +321,28 @@ impl EngineSet {
             },
             construction,
         )
+    }
+
+    /// Test-only by-value convenience wrapper around [`Self::build_in_place`].
+    /// Kernel callers must initialize pool-allocated storage via
+    /// [`Self::build_in_place`] to stay within the 1,024-byte stack budget.
+    #[cfg(test)]
+    pub fn build(
+        order: &[Order],
+        instances: impl Fn(u32) -> u8,
+        construction: impl FnMut(u32) -> Construction,
+    ) -> Result<Self, BuildError> {
+        let mut set = Self::EMPTY;
+        set.build_in_place(order, instances, construction)?;
+        Ok(set)
+    }
+
+    /// Test-only by-value convenience wrapper around [`Self::gv100_in_place`].
+    #[cfg(test)]
+    pub fn gv100(construction: impl FnMut(u32) -> Construction) -> Result<Self, BuildError> {
+        let mut set = Self::EMPTY;
+        set.gv100_in_place(construction)?;
+        Ok(set)
     }
 
     /// GPU+dc0.

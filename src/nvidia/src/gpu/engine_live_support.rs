@@ -431,13 +431,21 @@ pub fn image(states: &States) -> Image {
         0x308,
         &states.objmsenc_308[2].to_le_bytes(),
     );
-    put(&mut image, "KernelCE[0]", 0x24c, &[states.kce0_24c]);
-    put(
-        &mut image,
+    const KCE_NAMES: [&str; 9] = [
         "KernelCE[0]",
-        0x238,
-        &states.kce0_238.to_le_bytes(),
-    );
+        "KernelCE[1]",
+        "KernelCE[2]",
+        "KernelCE[3]",
+        "KernelCE[4]",
+        "KernelCE[5]",
+        "KernelCE[6]",
+        "KernelCE[7]",
+        "KernelCE[8]",
+    ];
+    for (i, name) in KCE_NAMES.iter().enumerate() {
+        put(&mut image, name, 0x24c, &[states.kce_24c[i]]);
+        put(&mut image, name, 0x238, &states.kce_238[i].to_le_bytes());
+    }
     put(
         &mut image,
         "OBJUVM",
