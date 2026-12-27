@@ -1588,15 +1588,23 @@ pub fn parse_inforom_pbl_entries_with_checksum(
 /// v2.01 `"3s2bwb3b40q5b"`, v3.00 `"3s2bwb3b128q64d1b"`).
 pub fn parse_inforom_pbl(raw: &[u8]) -> Result<InfoRomPbl, NvStatus> {
     let header = parse_inforom_header(raw)?;
-    let max_entries = 2 * u16::from(inforom_pbl_array_slots(&header, raw)?);
+    let array_slots = inforom_pbl_array_slots(&header, raw)?;
+    // Per-array retired-page capacity (ECC-on and ECC-off describe the same pages in two
+    // ECC modes). Only v3.00 caps the count via byte 10; 0 and > 64 mean full capacity.
+    let max_entries = match (header.version, raw[10]) {
+        (3, cap @ 1..=64) => u16::from(cap),
+        _ => u16::from(array_slots),
+    };
     let page_size_log2 = raw[8];
     let retired_count = raw[9];
     let mut sample_pages = [0u64; 8];
-    let avail = ((header.size as usize).saturating_sub(11)) / 8;
-    let take = (retired_count as usize).min(avail).min(8);
+    let take = usize::from(retired_count)
+        .min(usize::from(max_entries))
+        .min(8);
     for (idx, dst) in sample_pages.iter_mut().enumerate().take(take) {
         let off = 11 + idx * 8;
-        *dst = crate::le::idx::u64(raw, off);
+        let lo = crate::le::idx::u32(raw, off);
+        *dst = u64::from(lo & 0x0fff_ffff) << 12;
     }
     Ok(InfoRomPbl {
         header,
@@ -2195,15 +2203,27 @@ mod tests {
         assert_eq!(parsed_rrl.max_entry_count, 0x200);
         assert_eq!(parsed_rrl.valid_entries, 7);
 
-        // PBL v2.01
+        // PBL v2.01 (20 slots per array; 28-bit 4 KiB PFN in low dword + metadata bits)
         let mut pbl = [0u8; 336];
         pbl[8] = 12;
         pbl[9] = 1;
-        pbl[11..19].copy_from_slice(&0x1234_5000u64.to_le_bytes());
+        let encoded_pfn = (0x1234u64 | (0x5u64 << 29)) | (0xdead_beefu64 << 32);
+        pbl[11..19].copy_from_slice(&encoded_pfn.to_le_bytes());
         finalize_inforom(&mut pbl, b"PBL", 2, 1);
         let parsed_pbl = parse_inforom_pbl(&pbl).unwrap();
-        assert_eq!(parsed_pbl.max_entries, 40);
-        assert_eq!(parsed_pbl.sample_pages[0], 0x1234_5000);
+        assert_eq!(parsed_pbl.max_entries, 20);
+        assert_eq!(parsed_pbl.sample_pages[0], 0x123_4000);
+
+        // PBL v3.00 respects byte 10 capacity cap
+        let mut pbl3 = [0u8; 1292];
+        pbl3[8] = 12;
+        pbl3[9] = 10;
+        pbl3[10] = 4;
+        pbl3[11..19].copy_from_slice(&0x0001_2345u64.to_le_bytes());
+        finalize_inforom(&mut pbl3, b"PBL", 3, 0);
+        let parsed_pbl3 = parse_inforom_pbl(&pbl3).unwrap();
+        assert_eq!(parsed_pbl3.max_entries, 4);
+        assert_eq!(parsed_pbl3.sample_pages[0], 0x1234_5000);
 
         // PWR
         let mut pwr = [0u8; 24];

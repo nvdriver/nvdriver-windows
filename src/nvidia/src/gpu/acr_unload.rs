@@ -514,26 +514,32 @@ fn scrub_wait<S: Services>(io: &mut S, falcon: &Falcon, gpu: GpuFlags) -> Result
         return Ok(ResetStep::Failed(SCRUB_SKIPPED));
     }
     io.gpu_section(true)?;
-    let mailbox = flcn::rd(io, falcon, flcn::MAILBOX0)?;
-    flcn::wr(io, falcon, flcn::MAILBOX0, mailbox)?;
-    let mut timeout = io.timeout_start(0, 0)?;
-    let mut timed_out = false;
-    let status = loop {
-        let (word, done) = flcn::scrub_readback(io, falcon)?;
-        if done {
-            break ResetStep::observed(word);
+    let result = (|| {
+        let mailbox = flcn::rd(io, falcon, flcn::MAILBOX0)?;
+        flcn::wr(io, falcon, flcn::MAILBOX0, mailbox)?;
+        let mut timeout = io.timeout_start(0, 0)?;
+        let mut timed_out = false;
+        loop {
+            let (word, done) = flcn::scrub_readback(io, falcon)?;
+            if done {
+                return Ok(ResetStep::observed(word));
+            }
+            if timed_out {
+                return Ok(ResetStep::Failed(flcn::TIMEOUT));
+            }
+            let status = io.timeout_check(&mut timeout, flcn::SCRUB_CHECK_LINE)?;
+            timed_out = status == flcn::TIMEOUT;
+            if status != NvStatus::OK && !timed_out {
+                return Ok(ResetStep::Failed(status));
+            }
         }
-        if timed_out {
-            break ResetStep::Failed(flcn::TIMEOUT);
-        }
-        let status = io.timeout_check(&mut timeout, flcn::SCRUB_CHECK_LINE)?;
-        timed_out = status == flcn::TIMEOUT;
-        if status != NvStatus::OK && !timed_out {
-            break ResetStep::Failed(status);
-        }
-    };
-    io.gpu_section(false)?;
-    Ok(status)
+    })();
+    let close = io.gpu_section(false);
+    match (result, close) {
+        (Err(err), _) => Err(err),
+        (Ok(_), Err(status)) => Err(Error::Provider(status)),
+        (Ok(step), Ok(())) => Ok(step),
+    }
 }
 
 /// _nv052192rm(gpu, object, release). The launcher discards the status.
