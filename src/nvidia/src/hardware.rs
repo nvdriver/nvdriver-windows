@@ -933,6 +933,47 @@ pub fn device_name(device: u16, subvendor: u16, subdevice: u16) -> &'static str 
     "Unknown"
 }
 
+/// GSP-RM capability flags from `_nv031458rm`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FirmwareCapability {
+    pub supported: bool,
+    pub default_enabled: bool,
+}
+
+/// `_nv031458rm`; `vgpu_host` must be stable across repeated OS queries.
+pub const fn firmware_capability(
+    boot42: u32,
+    soc_display: bool,
+    vgpu_host: bool,
+) -> FirmwareCapability {
+    let arch = (boot42 >> 24) & 63;
+    let supported = soc_display || if vgpu_host { arch > 0x17 } else { arch > 0x15 };
+    FirmwareCapability {
+        supported,
+        default_enabled: supported && !soc_display && !(arch == 0x1b && (boot42 >> 20) & 15 == 0xb),
+    }
+}
+
+/// Looks up a PCI `(device, subvendor, subdevice)` product entry across `PRODUCTS` and `CMP_UNLOCK_PRODUCTS`.
+pub fn product(device: u16, subvendor: u16, subdevice: u16) -> Option<&'static Product> {
+    let mut generic = None;
+    for p in PRODUCTS.iter().chain(CMP_UNLOCK_PRODUCTS.iter()) {
+        if p.device != device {
+            continue;
+        }
+        if (p.subvendor.is_some() || p.subdevice.is_some())
+            && p.subvendor == Some(subvendor)
+            && p.subdevice == Some(subdevice)
+        {
+            return Some(p);
+        }
+        if p.subvendor.is_none() && p.subdevice.is_none() {
+            generic = Some(p);
+        }
+    }
+    generic
+}
+
 /// Extracts the SoC key from `PMC_BOOT_0` (matching the 580.178.04 `CHIPS` matcher).
 pub const fn soc_key(boot0: u32) -> u32 {
     let a = (boot0 >> 8) & 255;
