@@ -17,6 +17,9 @@ pub mod windows;
 
 pub type Packet = [u8; 184];
 
+/// A page allocation, a pinned user range, or a kernel mapping created by the operating system.
+pub type OsToken = u64;
+
 /// In-place `#![no_std]` O(N log N) heapsort by key (zero allocation, matches `nvdriver`).
 pub fn heapsort_by_key<T, K: Ord>(items: &mut [T], key: impl Fn(&T) -> K) {
     let n = items.len();

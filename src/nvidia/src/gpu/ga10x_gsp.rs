@@ -5,7 +5,8 @@
 
 use crate::gpu::chip_arch::ArchFamily;
 use crate::gpu::gsp_boot::{
-    LibosMemoryRegionInitArgument, LibosMemoryRegionKind, LibosMemoryRegionLoc,
+    GspFirmwareChipFamily, LibosMemoryRegionInitArgument, LibosMemoryRegionKind,
+    LibosMemoryRegionLoc,
 };
 
 pub const GSP_PAGE: u64 = 0x1000;
@@ -27,6 +28,15 @@ pub enum LayoutError {
 
 pub const fn is_turing(family: ArchFamily) -> bool {
     matches!(family, ArchFamily::Turing)
+}
+
+/// Returns `true` for GSP firmware families that boot through Turing-style falcons and LibOS2
+/// (`Tu10x`, `Tu11x`, `Ga100`).
+pub const fn uses_tu_falcons(family: GspFirmwareChipFamily) -> bool {
+    matches!(
+        family,
+        GspFirmwareChipFamily::Tu10x | GspFirmwareChipFamily::Tu11x | GspFirmwareChipFamily::Ga100
+    )
 }
 
 pub const fn align_up(v: u64, a: u64) -> u64 {

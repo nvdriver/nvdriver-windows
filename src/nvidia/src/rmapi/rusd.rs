@@ -5,8 +5,11 @@
 //! `src/nvidia/src/gpu/hwmon_telemetry.rs` (`bc682389`, Linux PR #1570) and verified against
 //! `cl00de.h`, `gpu_user_shared_data.c`, and `620.85.02`/`621.73.03` profile offsets.
 //!
-//! Pure `#![no_std]`, `#![forbid(unsafe_code)]`, zero heap allocation.
+//! Pure `#![no_std]`, `#![forbid(unsafe_code)]`.
 
+use crate::rmapi::memory::OsToken;
+use crate::rmapi::slab::{DefaultAlloc, RmAlloc, Slab};
+use crate::rmapi::status;
 use core::sync::atomic::{fence, Ordering};
 use nv_win_abi::NvStatus;
 
@@ -25,6 +28,25 @@ pub const CMD_GET_SUPPORTED_FEATURES_620: u32 = 0x2080_01ea;
 /// `NV2080_CTRL_CMD_RUSD_GET_SUPPORTED_FEATURES` on R580.
 pub const CMD_GET_SUPPORTED_FEATURES_580: u32 = 0x2080_81ea;
 
+fn profile() -> &'static crate::profile::Rusd {
+    &crate::profile::current().rusd
+}
+
+/// `NV2080_CTRL_CMD_INTERNAL_INIT_USER_SHARED_DATA` of the active driver profile.
+pub fn cmd_init_user_shared_data() -> u32 {
+    profile().cmd_init
+}
+
+/// `NV2080_CTRL_CMD_INTERNAL_USER_SHARED_DATA_SET_DATA_POLL` of the active driver profile.
+pub fn cmd_set_data_poll() -> u32 {
+    profile().cmd_set_data_poll
+}
+
+/// `NV2080_CTRL_CMD_RUSD_GET_SUPPORTED_FEATURES` of the active driver profile.
+pub fn cmd_get_supported_features() -> u32 {
+    profile().cmd_get_supported_features
+}
+
 /// `RUSD_FEATURE_NON_POLLING | RUSD_FEATURE_POLLING` reported for bare-metal GSP clients.
 pub const FEATURES_GSP_CLIENT: u32 = 0x1 | 0x2;
 
@@ -35,7 +57,12 @@ pub const SHARED_DATA_BYTES_620: usize = 3184;
 
 /// Active profile's `sizeof(NV00DE_SHARED_DATA)` in bytes.
 pub fn shared_data_bytes() -> u64 {
-    u64::from(crate::profile::current().rusd.shared_data_bytes)
+    u64::from(profile().shared_data_bytes)
+}
+
+/// Number of 4 KiB pages backing the active profile's `NV00DE_SHARED_DATA`.
+pub fn shared_data_pages() -> u64 {
+    shared_data_bytes().div_ceil(0x1000)
 }
 
 /// Shadow buffer geometry: offset 0 holds the R620 copy mapped by userspace, offset `0x1000`
@@ -43,14 +70,52 @@ pub fn shared_data_bytes() -> u64 {
 pub const SHADOW_PAGES: u64 = 2;
 pub const SHADOW_GSP_OFFSET: usize = 0x1000;
 
+/// Number of 4 KiB pages backing a normal or shadow RUSD buffer.
+pub fn buffer_pages(shadow: bool) -> u64 {
+    if shadow {
+        SHADOW_PAGES
+    } else {
+        shared_data_pages()
+    }
+}
+
+/// Length in bytes of a `0xde` memory object mapping a normal or shadow RUSD buffer.
+pub fn object_bytes(shadow: bool) -> u64 {
+    if shadow {
+        SHARED_DATA_BYTES_620 as u64
+    } else {
+        shared_data_bytes()
+    }
+}
+
 /// RUSD polling interval defaults (`nvrm_registry.h`).
 pub const POLL_INTERVAL_DEFAULT_MS_620: u32 = 250;
 pub const POLL_INTERVAL_DEFAULT_MS_580: u32 = 500;
 pub const POLL_INTERVAL_MIN_MS: u32 = 100;
 pub const POLL_INTERVAL_TESLA_MS: u32 = 100;
 
+/// Active profile's `NV_REG_STR_RM_RUSD_POLLING_INTERVAL_DEFAULT`.
+pub fn poll_interval_default_ms() -> u32 {
+    profile().poll_interval_default_ms
+}
+
+/// Active profile's `NV_REG_STR_RM_RUSD_POLLING_INTERVAL_TESLA`.
+pub fn poll_interval_tesla_ms() -> u32 {
+    profile().poll_interval_tesla_ms
+}
+
+/// Active profile's `NV_REG_STR_RM_RUSD_POLLING_INTERVAL_MIN`.
+pub fn poll_interval_min_ms() -> u32 {
+    profile().poll_interval_min_ms
+}
+
 /// Default telemetry poll mask (`CLOCK | PERF | POWER | THERMAL`).
 pub const HWMON_POLL_MASK: u64 = 0x1b;
+
+/// Active profile's hwmon RUSD telemetry poll mask.
+pub fn hwmon_poll_mask() -> u64 {
+    u64::from(profile().telemetry.poll_mask)
+}
 
 /// Both internal RUSD RPC parameter blocks are 16 bytes.
 pub const INTERNAL_PARAMS_BYTES: usize = 16;
@@ -682,6 +747,669 @@ pub fn sample_from_rusd(
     s
 }
 
+/// A GPU's buffer and its global poll state (`pGpu->userSharedData`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Buffer {
+    pub gpu: u32,
+    pub pages: OsToken,
+    /// A GSP-RM 580 buffer behind a 620-layout shadow ([`SHADOW_PAGES`], [`refresh_shadow`]).
+    pub shadow: bool,
+    /// `defaultPollingIntervalMs`.
+    pub default_interval_ms: u32,
+    /// `lastPolledDataMask` and `pollingIntervalMs`: what GSP-RM last accepted.
+    pub last_mask: u64,
+    pub interval_ms: u32,
+    /// What nvdriver's kernel side itself needs polled (hwmon in GMCAPI mode, [`Table::add_kernel_mask`]),
+    /// joined to the objects' union as stock's `_handlePollMaskHelper` adds the permanent mask of
+    /// `NV2080_CTRL_CMD_GPU_RUSD_SET_FEATURES` (`polledDataMask |= permanentPolledDataMask`). Stock has no such
+    /// kernel client, and its subscription is optional: only [`Table::link`] asks for bits GSP-RM has not
+    /// confirmed (no reader of the buffer sends a request, so none waits for GSP-RM); an update for the objects
+    /// carries the confirmed ones only. Like the permanent mask it outlives GSP-RM restarts ([`Table::link`]) and
+    /// goes with the buffer.
+    pub kernel_mask: u64,
+    /// An object went since the last [`Table::reconcile`].
+    dirty: bool,
+    /// A request may have reached GSP-RM without its answer ([`UNCONFIRMED`]): `last_mask`/`interval_ms` are
+    /// then not known to be what GSP-RM polls, so the next request is sent even when it matches them.
+    unconfirmed: bool,
+    /// Consecutive [`Table::reconcile`] updates of this GPU that failed (refused or unconfirmed).
+    reconcile_failures: u8,
+}
+
+/// How many consecutive failed reconcile updates of a GPU stay pending: reconcile runs after every escape, so a
+/// GSP-RM that keeps refusing or timing out must not cost every later escape an RPC. After that the GPU's next
+/// poll request (or a new GSP-RM link) brings the state back.
+pub const RECONCILE_RETRIES: u8 = 3;
+
+/// What a poll `send` returns when the request may or may not have reached GSP-RM (the transport failed after
+/// it could have been published): unlike a status GSP-RM returned, it is no rejection.
+pub const UNCONFIRMED: NvStatus = status::TIMEOUT;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Object {
+    gpu: u32,
+    client: u32,
+    handle: u32,
+    /// `GpuUserSharedData::polledDataMask` and `pollingIntervalMs`.
+    mask: u64,
+    interval_ms: u32,
+}
+
+/// Per-GPU RUSD buffer, object, alias, and poll-union state table (`gpu_user_shared_data.c`).
+pub struct Table<A: RmAlloc = DefaultAlloc> {
+    buffers: Slab<Buffer, 0, A>,
+    objects: Slab<Object, 0, A>,
+    /// `(gpu, pages)` of buffers whose GPU went while GSP-RM could still write them: never released (a leaked
+    /// page set is safe, a reused one is not), so no memory object or export that maps them frees them either.
+    retired: Slab<(u32, OsToken), 0, A>,
+    /// `NV_ESC_RM_DUP_OBJECT` copies of a `0xde` object (`gpushareddataCanCopy_IMPL`: NV_TRUE): `(client, handle)`
+    /// of the copy and `(client, handle)` of the object it shares. A copy is another reference to the same
+    /// resource, so its controls act on that object, and the object's state goes only with its last reference.
+    aliases: Slab<(u32, u32, u32, u32), 0, A>,
+    /// The last key [`Self::add_export_ref`] handed out (client 0, which no RM client handle is).
+    export_key: u32,
+    /// The `0xde` allocation being constructed comes from R620 or later userspace, the only callers a shadow
+    /// buffer's 620 layout is offered to (set by the RM API node around the allocation).
+    pub r620_caller: bool,
+}
+
+impl<A: RmAlloc> Default for Table<A> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<A: RmAlloc> Table<A> {
+    pub const fn new() -> Self {
+        Self {
+            buffers: Slab::new(),
+            objects: Slab::new(),
+            retired: Slab::new(),
+            aliases: Slab::new(),
+            export_key: 0,
+            r620_caller: false,
+        }
+    }
+
+    pub fn buffer(&self, gpu: u32) -> Option<Buffer> {
+        self.buffers
+            .iter()
+            .flatten()
+            .find(|b| b.gpu == gpu)
+            .copied()
+    }
+
+    /// The GPUs with a live buffer.
+    pub fn buffer_gpus(&self) -> impl Iterator<Item = u32> + '_ {
+        self.buffers.iter().flatten().map(|b| b.gpu)
+    }
+
+    /// Whether `pages` is `gpu`'s buffer, live or retired (objects that map it never release it).
+    pub fn is_buffer(&self, gpu: u32, pages: OsToken) -> bool {
+        self.buffers
+            .iter()
+            .flatten()
+            .any(|b| b.gpu == gpu && b.pages == pages)
+            || self
+                .retired
+                .iter()
+                .flatten()
+                .any(|&(g, p)| g == gpu && p == pages)
+    }
+
+    /// A buffer taken with [`Self::take_buffer`] that GSP-RM may still write: kept out of every release path.
+    /// `false` when there is no room to remember it (the caller then must not free it either).
+    pub fn retire(&mut self, gpu: u32, pages: OsToken) -> bool {
+        self.retired.insert((gpu, pages)).is_some()
+    }
+
+    /// The GPU's buffer leaves the live table while GSP-RM may still write it: it is retired first and only then
+    /// taken, so it is never in neither table. Without room to retire it the live record stays (still the buffer
+    /// for every release path; a new buffer for the GPU is then refused). `true` when it was retired.
+    pub fn retire_buffer(&mut self, gpu: u32) -> bool {
+        let Some(b) = self.buffer(gpu) else {
+            return false;
+        };
+        if !self.retire(gpu, b.pages) {
+            return false;
+        }
+        let _ = self.take_buffer(gpu);
+        true
+    }
+
+    /// The buffer `gpuCreateRusdMemory_IMPL` made for `gpu`; `tesla` is the GPU's `bIsTesla` branding
+    /// (`_gpushareddataInitPollingFrequency`: 100 ms for Tesla boards, otherwise the 500 ms default); `shadow` for a
+    /// GSP-RM 580 buffer behind a 620-layout shadow.
+    pub fn add_buffer(
+        &mut self,
+        gpu: u32,
+        pages: OsToken,
+        tesla: bool,
+        shadow: bool,
+    ) -> Result<(), NvStatus> {
+        if self.buffer(gpu).is_some() {
+            return Err(status::INVALID_STATE);
+        }
+        let interval = if tesla {
+            poll_interval_tesla_ms()
+        } else {
+            poll_interval_default_ms()
+        };
+        self.buffers
+            .insert(Buffer {
+                gpu,
+                pages,
+                shadow,
+                default_interval_ms: interval,
+                last_mask: 0,
+                interval_ms: interval,
+                kernel_mask: 0,
+                dirty: false,
+                unconfirmed: false,
+                reconcile_failures: 0,
+            })
+            .map(|_| ())
+            .ok_or(status::INSUFFICIENT_RESOURCES)
+    }
+
+    /// The GPU went: its buffer leaves the table, the caller releases the pages once nothing maps them.
+    pub fn take_buffer(&mut self, gpu: u32) -> Option<Buffer> {
+        let slot = self
+            .buffers
+            .iter()
+            .position(|b| b.is_some_and(|b| b.gpu == gpu))?;
+        self.buffers.clear_slot(slot)
+    }
+
+    /// The poll state of a GSP-RM just linked to the buffer (`_gpushareddataInitPollingFrequency`): it starts from
+    /// the empty mask and the default interval, sent as such (the stock init path ignores the result). A GSP-RM
+    /// started again under live objects (nvdriver unloads GSP-RM on suspend) is then asked for their union; when it
+    /// does not take that request, the update stays pending for [`Self::reconcile`], as a failed one of freed objects.
+    /// The kernel side's subscription starts here. Without live objects its bits go in that first request, so the
+    /// link sends one request, as without them: a refused one is followed by the empty one (no kernel subscription
+    /// then), an unanswered one leaves the subscription in doubt until the next link.
+    pub fn link(
+        &mut self,
+        gpu: u32,
+        mut send: impl FnMut(u32, PollRequest) -> NvStatus,
+    ) -> NvStatus {
+        let objects = self.objects.iter().flatten().any(|o| o.gpu == gpu);
+        let Some(b) = self.buffer_mut(gpu) else {
+            return status::NOT_SUPPORTED;
+        };
+        b.last_mask = 0;
+        b.interval_ms = b.default_interval_ms;
+        b.dirty = false;
+        b.unconfirmed = false; // a GSP-RM just linked has no earlier request
+        b.reconcile_failures = 0;
+        let (kernel, interval_ms) = (
+            if objects { 0 } else { b.kernel_mask },
+            b.default_interval_ms,
+        );
+        let first = send(
+            gpu,
+            PollRequest {
+                mask: kernel,
+                interval_ms,
+            },
+        );
+        // the kernel side's subscription: the whole kernel mask, not only bits GSP-RM confirmed
+        let mut all_kernel = true;
+        let mut in_doubt = false;
+        if kernel != 0 {
+            if first == status::OK {
+                if let Some(b) = self.buffer_mut(gpu) {
+                    b.last_mask = kernel;
+                }
+            } else if first == UNCONFIRMED {
+                all_kernel = false;
+                in_doubt = true;
+            } else {
+                if let Some(b) = self.buffer_mut(gpu) {
+                    b.kernel_mask = 0;
+                }
+                let _ = send(
+                    gpu,
+                    PollRequest {
+                        mask: 0,
+                        interval_ms,
+                    },
+                );
+            }
+        }
+        let st = self.update(gpu, send, all_kernel);
+        // a refused update stays pending; an unconfirmed one is pending when it changed the objects' state
+        // (`send_rpc`), not when only the kernel side's subscription is in doubt (the next link asks again)
+        if st != status::OK && st != UNCONFIRMED {
+            if let Some(b) = self.buffer_mut(gpu) {
+                b.dirty = true;
+            }
+        }
+        if in_doubt && st == status::OK {
+            return UNCONFIRMED;
+        }
+        st
+    }
+
+    fn buffer_mut(&mut self, gpu: u32) -> Option<&mut Buffer> {
+        self.buffers.iter_mut().flatten().find(|b| b.gpu == gpu)
+    }
+
+    fn alias_slot(&self, client: u32, handle: u32) -> Option<usize> {
+        self.aliases
+            .iter()
+            .position(|a| a.is_some_and(|(c, h, _, _)| c == client && h == handle))
+    }
+
+    /// The object a handle refers to: itself, or the object a copy of it shares.
+    fn resolve(&self, client: u32, handle: u32) -> (u32, u32) {
+        match self.alias_slot(client, handle) {
+            Some(i) => {
+                let (_, _, c, h) = self.aliases.as_slice()[i].expect("alias slot is live");
+                (c, h)
+            }
+            None => (client, handle),
+        }
+    }
+
+    fn object_slot(&self, client: u32, handle: u32) -> Option<usize> {
+        let (client, handle) = self.resolve(client, handle);
+        self.objects
+            .iter()
+            .position(|o| o.is_some_and(|o| o.client == client && o.handle == handle))
+    }
+
+    /// `NV_ESC_RM_DUP_OBJECT` of a `0xde` object: `(dst_client, dst_handle)` becomes another reference to the object
+    /// `(src_client, src_handle)` refers to. A source that is no RUSD object here needs nothing.
+    pub fn add_alias(
+        &mut self,
+        src_client: u32,
+        src_handle: u32,
+        dst_client: u32,
+        dst_handle: u32,
+    ) -> NvStatus {
+        let (client, handle) = self.resolve(src_client, src_handle);
+        if self.object_slot(client, handle).is_none() {
+            return status::OK;
+        }
+        match self
+            .aliases
+            .insert((dst_client, dst_handle, client, handle))
+        {
+            Some(_) => status::OK,
+            None => status::INSUFFICIENT_RESOURCES,
+        }
+    }
+
+    /// The reference an export (`NV0000_CTRL_CMD_OS_UNIX_EXPORT_OBJECT_TO_FD`) holds on a `0xde` object, like the
+    /// stock export's own reference to the resource: an alias under a key of its own (client 0), so imports reach
+    /// the exported object after its handle was freed or reused. `Ok(None)` for no RUSD object here; the key goes
+    /// with [`Self::remove_object`] when the export is replaced or its file closes.
+    pub fn add_export_ref(
+        &mut self,
+        client: u32,
+        handle: u32,
+    ) -> Result<Option<(u32, u32)>, NvStatus> {
+        if self.object_slot(client, handle).is_none() {
+            return Ok(None);
+        }
+        let mut key = self.export_key;
+        for _ in 0..=self.aliases.len() + self.objects.len() {
+            key = key.wrapping_add(1).max(1);
+            let used = self.alias_slot(0, key).is_some()
+                || self
+                    .objects
+                    .iter()
+                    .flatten()
+                    .any(|o| o.client == 0 && o.handle == key);
+            if !used {
+                self.export_key = key;
+                return match self.add_alias(client, handle, 0, key) {
+                    status::OK => Ok(Some((0, key))),
+                    st => Err(st),
+                };
+            }
+        }
+        Err(status::INSUFFICIENT_RESOURCES)
+    }
+
+    /// The GPU of a `0xde` object that maps a buffer.
+    pub fn object_gpu(&self, client: u32, handle: u32) -> Option<u32> {
+        let slot = self.object_slot(client, handle)?;
+        self.objects.as_slice()[slot].map(|o| o.gpu)
+    }
+
+    /// `gpushareddataConstruct_IMPL` up to `memConstructCommon`: the object maps the buffer with an empty mask and
+    /// the default interval. Its poll mask follows in [`Self::alloc_poll`].
+    pub fn add_object(&mut self, gpu: u32, client: u32, handle: u32) -> NvStatus {
+        let Some(b) = self.buffer(gpu) else {
+            return status::NOT_SUPPORTED;
+        };
+        match self.objects.insert(Object {
+            gpu,
+            client,
+            handle,
+            mask: 0,
+            interval_ms: b.default_interval_ms,
+        }) {
+            Some(_) => status::OK,
+            None => status::INSUFFICIENT_RESOURCES,
+        }
+    }
+
+    /// `gpushareddataDestruct_IMPL`: the object's mask and interval go back to the defaults and the poll state is
+    /// computed again, by [`Self::reconcile`] once the free is complete.
+    pub fn remove_object(&mut self, client: u32, handle: u32) {
+        // a copy goes: the object keeps its other references
+        if let Some(i) = self.alias_slot(client, handle) {
+            let _ = self.aliases.clear_slot(i);
+            return;
+        }
+        let Some(slot) = self.object_slot(client, handle) else {
+            return;
+        };
+        // the original goes while copies remain: the first copy carries the object on, the others follow it
+        let heir = self
+            .aliases
+            .iter()
+            .position(|a| a.is_some_and(|(_, _, c, h)| c == client && h == handle));
+        if let Some(i) = heir {
+            let (new_client, new_handle, _, _) =
+                self.aliases.clear_slot(i).expect("alias slot is live");
+            if let Some(o) = self.objects.as_mut_slice()[slot].as_mut() {
+                o.client = new_client;
+                o.handle = new_handle;
+            }
+            for a in self.aliases.iter_mut().flatten() {
+                if a.2 == client && a.3 == handle {
+                    a.2 = new_client;
+                    a.3 = new_handle;
+                }
+            }
+            return;
+        }
+        if let Some(o) = self.objects.clear_slot(slot) {
+            if let Some(b) = self.buffer_mut(o.gpu) {
+                b.dirty = true;
+            }
+        }
+    }
+
+    /// The allocation's `polledDataMask` (`NV00DE_ALLOC_PARAMETERS`): a non-zero one is stored and sent
+    /// (`_handlePollMaskHelper(pGpu, FALSE, FALSE)`). A failure fails the construction; the stock destructor then
+    /// returns early (`!bConstructed`), so the object leaves without a poll update.
+    pub fn alloc_poll(
+        &mut self,
+        client: u32,
+        handle: u32,
+        mask: u64,
+        send: impl FnMut(u32, PollRequest) -> NvStatus,
+    ) -> NvStatus {
+        let Some(slot) = self.object_slot(client, handle) else {
+            return status::INVALID_STATE;
+        };
+        if mask == 0 {
+            return status::OK;
+        }
+        let gpu = match self.objects.as_mut_slice()[slot].as_mut() {
+            Some(o) => {
+                o.mask = mask;
+                o.gpu
+            }
+            None => return status::INVALID_STATE,
+        };
+        let st = self.helper(gpu, send);
+        if st != status::OK {
+            let _ = self.objects.clear_slot(slot);
+        }
+        st
+    }
+
+    /// `gpushareddataCtrlCmdRequestDataPoll_IMPL` (`0xde0001`).
+    pub fn request_data_poll(
+        &mut self,
+        client: u32,
+        handle: u32,
+        mask: u64,
+        send: impl FnMut(u32, PollRequest) -> NvStatus,
+    ) -> NvStatus {
+        let Some(slot) = self.object_slot(client, handle) else {
+            return status::INVALID_STATE;
+        };
+        let Some(o) = self.objects.as_slice()[slot] else {
+            return status::INVALID_STATE;
+        };
+        // an unchanged mask goes through the helper too: `send_rpc` sends nothing while GSP-RM's confirmed state
+        // is the aggregate, and repairs it otherwise (an unconfirmed request, a cleanup out of retries)
+        let (gpu, original) = (o.gpu, o.mask);
+        if let Some(o) = self.objects.as_mut_slice()[slot].as_mut() {
+            o.mask = mask;
+        }
+        let st = self.helper(gpu, send);
+        if st != status::OK {
+            if let Some(o) = self.objects.as_mut_slice()[slot].as_mut() {
+                o.mask = original;
+            }
+        }
+        st
+    }
+
+    /// `gpushareddataCtrlCmdRequestPollInterval_IMPL` (`0xde0002`).
+    pub fn request_poll_interval(
+        &mut self,
+        client: u32,
+        handle: u32,
+        interval_ms: u32,
+        send: impl FnMut(u32, PollRequest) -> NvStatus,
+    ) -> NvStatus {
+        let Some(slot) = self.object_slot(client, handle) else {
+            return status::INVALID_STATE;
+        };
+        let Some(o) = self.objects.as_slice()[slot] else {
+            return status::INVALID_STATE;
+        };
+        let Some(b) = self.buffer(o.gpu) else {
+            return status::NOT_SUPPORTED;
+        };
+        // 0 resets the object to the default; below the minimum is refused
+        if interval_ms < poll_interval_min_ms() && interval_ms != 0 {
+            return status::INVALID_ARGUMENT;
+        }
+        // longer than the default is satisfied by the default
+        let input = if interval_ms > b.default_interval_ms || interval_ms == 0 {
+            b.default_interval_ms
+        } else {
+            interval_ms
+        };
+        let client_original = o.interval_ms;
+        self.set_object_interval(slot, input);
+        // the minimum over all objects and the union of their masks: with GSP-RM's state confirmed this is the
+        // stock request (a shorter interval is sent with `lastPolledDataMask`, which is then the union; otherwise
+        // `send_rpc` sends nothing when nothing changes), and it repairs a state a failed cleanup left behind
+        let st = self.helper(o.gpu, send);
+        if st != status::OK {
+            self.set_object_interval(slot, client_original);
+        }
+        st
+    }
+
+    fn set_object_interval(&mut self, slot: usize, interval_ms: u32) {
+        if let Some(o) = self.objects.as_mut_slice()[slot].as_mut() {
+            o.interval_ms = interval_ms;
+        }
+    }
+
+    /// The poll update the destructors of freed objects ask for (`_handlePollMaskHelper(pGpu, FALSE, TRUE)`, errors
+    /// only logged), once per GPU an object left.
+    /// A failed update stays pending for the GPU (up to [`RECONCILE_RETRIES`] in a row): the objects' owners have
+    /// let go of them, so no later request of theirs would repair GSP-RM's poll state.
+    pub fn reconcile(&mut self, mut send: impl FnMut(u32, PollRequest) -> NvStatus) {
+        for i in 0..self.buffers.len() {
+            let gpu = match self.buffers.as_mut_slice()[i].as_mut() {
+                Some(b) if b.dirty => {
+                    b.dirty = false;
+                    b.gpu
+                }
+                _ => continue,
+            };
+            let st = self.helper(gpu, &mut send);
+            if let Some(b) = self.buffers.as_mut_slice()[i].as_mut() {
+                if st == status::OK {
+                    b.reconcile_failures = 0;
+                } else {
+                    b.reconcile_failures = b.reconcile_failures.saturating_add(1);
+                    b.dirty = b.reconcile_failures < RECONCILE_RETRIES;
+                }
+            }
+        }
+    }
+
+    /// nvdriver's kernel side needs `mask` polled on `gpu` (hwmon in GMCAPI mode), recorded without a request: the
+    /// next [`Self::link`] (or any later update) sends it as part of the union.
+    pub fn add_kernel_mask(&mut self, gpu: u32, mask: u64) {
+        if let Some(b) = self.buffer_mut(gpu) {
+            b.kernel_mask |= mask;
+        }
+    }
+
+    /// Whether GSP-RM has confirmed a request that includes `mask` for `gpu`: what it polls, as opposed to what the
+    /// kernel side has only asked for ([`Buffer::kernel_mask`]).
+    pub fn kernel_subscribed(&self, gpu: u32, mask: u64) -> bool {
+        self.buffer(gpu)
+            .is_some_and(|b| !b.unconfirmed && b.last_mask & mask == mask)
+    }
+
+    /// The shadow buffers some `0xde` object maps, which [`refresh_shadow`] keeps current.
+    pub fn mapped_shadows(&self) -> impl Iterator<Item = Buffer> + '_ {
+        self.buffers
+            .iter()
+            .flatten()
+            .filter(|b| b.shadow && self.objects.iter().flatten().any(|o| o.gpu == b.gpu))
+            .copied()
+    }
+
+    /// Whether [`Self::reconcile`] has work.
+    pub fn needs_reconcile(&self) -> bool {
+        self.buffers.iter().flatten().any(|b| b.dirty)
+    }
+
+    /// `_handlePollMaskHelper`: the union of the objects' masks and the minimum of their intervals, starting from the
+    /// default (`_gpushareddataGetPollDataUnion`), with the kernel side's own mask ([`Buffer::kernel_mask`]) where
+    /// stock adds the permanent one.
+    fn helper(&mut self, gpu: u32, send: impl FnMut(u32, PollRequest) -> NvStatus) -> NvStatus {
+        self.update(gpu, send, false)
+    }
+
+    /// [`Self::helper`]. `all_kernel` sends the whole kernel mask (a link) instead of the bits GSP-RM confirmed.
+    fn update(
+        &mut self,
+        gpu: u32,
+        mut send: impl FnMut(u32, PollRequest) -> NvStatus,
+        all_kernel: bool,
+    ) -> NvStatus {
+        let Some(b) = self.buffer(gpu) else {
+            return status::NOT_SUPPORTED;
+        };
+        let kernel = b.kernel_mask;
+        let confirmed = PollRequest {
+            mask: b.last_mask,
+            interval_ms: b.interval_ms,
+        };
+        let objects_confirmed = !b.unconfirmed;
+        let mut objects = PollRequest {
+            mask: 0,
+            interval_ms: b.default_interval_ms,
+        };
+        for o in self.objects.iter().flatten().filter(|o| o.gpu == gpu) {
+            objects.mask |= o.mask;
+            objects.interval_ms = objects.interval_ms.min(o.interval_ms);
+        }
+        // what an update for the objects asks for: their union with the kernel bits GSP-RM confirmed
+        let for_objects_req = PollRequest {
+            mask: objects.mask | (kernel & confirmed.mask),
+            ..objects
+        };
+        let union = if all_kernel {
+            PollRequest {
+                mask: objects.mask | kernel,
+                ..objects
+            }
+        } else {
+            for_objects_req
+        };
+        // a request that adds only kernel bits to a state of the objects GSP-RM has confirmed: a lost answer puts
+        // only the kernel side's subscription in doubt
+        let kernel_only =
+            union != for_objects_req && for_objects_req == confirmed && objects_confirmed;
+        let mut st = self.send_rpc(gpu, union, &mut send, kernel_only);
+        // With no object left on the GPU an unanswered request falls back too: nobody else would correct a
+        // subscription GSP-RM may keep for freed objects' bits, and the empty mask is stock's request here.
+        let no_objects = !self.objects.iter().flatten().any(|o| o.gpu == gpu);
+        if st != status::OK && (st != UNCONFIRMED || no_objects) && union.mask & !objects.mask != 0
+        {
+            st = self.send_rpc(gpu, objects, &mut send, false);
+            if st == status::OK {
+                if let Some(b) = self.buffer_mut(gpu) {
+                    b.kernel_mask = 0;
+                }
+            }
+        }
+        if st == status::OK {
+            // GSP-RM holds the live aggregate: a later failed cleanup starts with a fresh retry budget, and the
+            // update an unanswered first request left owed (the fallback's) is settled
+            if let Some(b) = self.buffer_mut(gpu) {
+                b.reconcile_failures = 0;
+                b.dirty = false;
+            }
+        }
+        st
+    }
+
+    /// `_gpushareddataSendDataPollRpc`: nothing to send when GSP-RM already polls exactly this; the global state
+    /// follows only an accepted request. `kernel_only`: the request adds only kernel bits to the objects' confirmed
+    /// state, so a lost answer leaves the objects' state as confirmed (GSP-RM polls it, or it and the kernel bits)
+    /// and owes GSP-RM no update.
+    fn send_rpc(
+        &mut self,
+        gpu: u32,
+        req: PollRequest,
+        send: &mut impl FnMut(u32, PollRequest) -> NvStatus,
+        kernel_only: bool,
+    ) -> NvStatus {
+        if req.interval_ms == 0 {
+            return status::INVALID_ARGUMENT;
+        }
+        let Some(b) = self.buffer(gpu) else {
+            return status::NOT_SUPPORTED;
+        };
+        if req.mask == b.last_mask && req.interval_ms == b.interval_ms && !b.unconfirmed {
+            return status::OK;
+        }
+        let st = send(gpu, req);
+        if st != status::OK {
+            if st == UNCONFIRMED && !kernel_only {
+                // GSP-RM may poll what was asked although the caller undoes it (a failed allocation drops its
+                // object, a failed control keeps the old mask): the GPU owes GSP-RM an update
+                if let Some(b) = self.buffer_mut(gpu) {
+                    b.unconfirmed = true;
+                    b.dirty = true;
+                }
+            }
+            return st;
+        }
+        if let Some(b) = self.buffer_mut(gpu) {
+            b.last_mask = req.mask;
+            b.interval_ms = req.interval_ms;
+            b.unconfirmed = false;
+        }
+        status::OK
+    }
+}
+
+#[cfg(test)]
+#[path = "rusd_tests.rs"]
+mod upstream_tests;
+
 #[cfg(test)]
 mod tests {
     extern crate std;
@@ -1091,5 +1819,10 @@ mod tests {
         write_all(&mut acc, 300, 0, 0, 500, 500, 0, 1 << 16);
         let s5 = sample_from_rusd(&mut acc, &layout, &mut fresh, 3_200_000_000, max_age_ns);
         assert_eq!(s5.valid_mask, VALID_LIMITS_LIVE);
+    }
+
+    #[test]
+    fn rusd_table_is_compact_for_kernel_stack() {
+        assert!(core::mem::size_of::<Table>() <= 256);
     }
 }
