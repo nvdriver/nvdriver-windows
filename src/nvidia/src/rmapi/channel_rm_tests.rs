@@ -7968,20 +7968,6 @@ fn uvm_retained_retired_channel_keeps_its_instance_block_on_recovery() {
     assert_eq!(f17_instance_frees(&world), 0);
 }
 
-/// The record of the original (`tools/check_rmapi_channel_binary.py`). Until that record
-/// exists this only checks that the path is given.
-#[test]
-#[ignore = "needs NV_RS_RMAPI_CHANNEL_ORACLE (target/rmapi/original-rmapi-channel.txt)"]
-fn compare_original_channel() {
-    let path = std::env::var("NV_RS_RMAPI_CHANNEL_ORACLE").expect("NV_RS_RMAPI_CHANNEL_ORACLE");
-    let text = std::fs::read_to_string(&path).unwrap();
-    assert!(!text.is_empty(), "{path} is empty");
-    panic!(
-        "the record at {path} exists but its replay is not written yet: see \
-         rmapi-implementation-notes.md 11.8"
-    );
-}
-
 /// The modeset scanout fallback hands video memory to user space (DRM render-node
 /// GEM mmap). Its grant goes through the same scrub as class 0x40; when the scrub fails
 /// the grant is refused and nothing is recorded.

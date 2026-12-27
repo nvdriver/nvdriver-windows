@@ -303,7 +303,7 @@ struct Tally {
     masked_bits: usize,
 }
 
-fn replay(path: &str, tally: &mut Tally) {
+fn replay(path: &std::path::Path, tally: &mut Tally) {
     let text = std::fs::read_to_string(path).unwrap();
     let mut node = std::boxed::Box::new(ControlNode::<16, 512>::new());
     capture_machine(&mut node);
@@ -799,13 +799,17 @@ fn replay(path: &str, tally: &mut Tally) {
     }
 }
 
+/// Replays one or more captured client-level ioctl transcripts listed in `NV_RS_RMAPI_CAPTURE`
+/// (separated using the platform path-list separator: `;` on Windows, `:` on Unix).
 #[test]
-#[ignore = "needs NV_RS_RMAPI_CAPTURE (captured ioctl payloads of the original)"]
+#[ignore = "needs NV_RS_RMAPI_CAPTURE (platform path-list separated capture files: ';' on Windows, ':' on Unix)"]
 fn captured_client_level_requests() {
-    let paths = std::env::var("NV_RS_RMAPI_CAPTURE").expect("NV_RS_RMAPI_CAPTURE");
+    let paths = std::env::var_os("NV_RS_RMAPI_CAPTURE").expect("NV_RS_RMAPI_CAPTURE");
     let mut tally = Tally::default();
-    for path in paths.split(':') {
-        replay(path, &mut tally);
+    for path in std::env::split_paths(&paths) {
+        if !path.as_os_str().is_empty() {
+            replay(&path, &mut tally);
+        }
     }
     let replayed: usize = tally.replayed.values().sum();
     let skipped: usize = tally.skipped.values().sum();
