@@ -164,6 +164,17 @@ pub const fn tlc_base(link: u8) -> u32 {
 }
 
 #[inline]
+fn try_rd<R: RegisterIo>(regs: &mut R, addr: u32) -> Option<u32> {
+    let val = regs.read32(addr).ok()?;
+    (!crate::gpu::bar0_poll::is_pri_fault_word(val)).then_some(val)
+}
+
+#[inline]
+fn try_wr<R: RegisterIo>(regs: &mut R, addr: u32, val: u32) -> bool {
+    regs.write32(addr, val).is_ok()
+}
+
+#[inline]
 fn rd<R: RegisterIo>(regs: &mut R, addr: u32) -> u32 {
     regs.read32(addr).unwrap_or(0xffff_ffff)
 }
@@ -243,8 +254,7 @@ pub fn gv100_ioctrl_link_mask(mut read: impl FnMut(u32) -> Option<u32>) -> Optio
 
 /// Returns `true` if GV100 NVLink IOCTRL (`0x00a0_0000`) is present and out of reset.
 pub fn has_nvlink_ioctrl<R: RegisterIo>(regs: &mut R) -> bool {
-    let disc0 = rd(regs, IOCTRL_BASE);
-    disc0 != 0 && disc0 != 0xffff_ffff && (disc0 & 0xffff_0000) != 0xbadf_0000
+    matches!(try_rd(regs, IOCTRL_BASE), Some(disc0) if disc0 != 0)
 }
 
 /// Reads the current DLPL link state (`0=INIT, 1=HWCFG, 2=SWCFG/SAFE, 3=ACTIVE`).
@@ -252,7 +262,9 @@ pub fn link_state<R: RegisterIo>(regs: &mut R, link: u8) -> u8 {
     if usize::from(link) >= GV100_MAX_LINKS {
         return 0xff;
     }
-    (rd(regs, dlpl_base(link) + DLPL_LINK_STATE) & 0xff) as u8
+    try_rd(regs, dlpl_base(link) + DLPL_LINK_STATE)
+        .map(|v| (v & 0xff) as u8)
+        .unwrap_or(0xff)
 }
 
 /// Starts a non-blocking TX/RX sublink transition to `SAFE` (`_nv038539rm` line 139:
@@ -262,8 +274,9 @@ pub fn start_sublink_safe<R: RegisterIo>(regs: &mut R, link: u8) {
         return;
     }
     let reg = dlpl_base(link) + DLPL_SUBLINK_CHANGE;
-    let cur = rd(regs, reg);
-    wr(regs, reg, (cur & 0xffff_0f03) | 0x0000_0064);
+    if let Some(cur) = try_rd(regs, reg) {
+        wr(regs, reg, (cur & 0xffff_0f03) | 0x0000_0064);
+    }
 }
 
 /// Starts a non-blocking TX/RX sublink transition from `SAFE` to `HS` (`_nv038539rm` line 117:
@@ -273,8 +286,9 @@ pub fn start_sublink_hs<R: RegisterIo>(regs: &mut R, link: u8) {
         return;
     }
     let reg = dlpl_base(link) + DLPL_SUBLINK_CHANGE;
-    let cur = rd(regs, reg);
-    wr(regs, reg, (cur & 0xffff_0f03) | 0x0000_0004);
+    if let Some(cur) = try_rd(regs, reg) {
+        wr(regs, reg, (cur & 0xffff_0f03) | 0x0000_0004);
+    }
 }
 
 /// Reads `DLPL + 0x44` (`SUBLINK_CHANGE`) status (`0=DONE, 1=BUSY, 2=FAULT`).
@@ -298,8 +312,9 @@ pub fn request_safe_state<R: RegisterIo>(regs: &mut R, link: u8) {
         0x000f_0014
     };
     let reg = dlpl_base(link) + DLPL_LINK_CHANGE;
-    let cur = rd(regs, reg);
-    wr(regs, reg, (cur & 0xffff_ff03) | change);
+    if let Some(cur) = try_rd(regs, reg) {
+        wr(regs, reg, (cur & 0xffff_ff03) | change);
+    }
 }
 
 /// Requests `SAFE -> ACTIVE` on `link` (`_nv038499rm` line 126).
@@ -308,8 +323,9 @@ pub fn request_active_state<R: RegisterIo>(regs: &mut R, link: u8) {
         return;
     }
     let reg = dlpl_base(link) + DLPL_LINK_CHANGE;
-    let cur = rd(regs, reg);
-    wr(regs, reg, (cur & 0xffff_ff03) | 0x000f_0034);
+    if let Some(cur) = try_rd(regs, reg) {
+        wr(regs, reg, (cur & 0xffff_ff03) | 0x000f_0034);
+    }
 }
 
 /// Requests `ACTIVE -> SAFE` on `link` (`_nv038499rm` line 199).
@@ -318,8 +334,9 @@ pub fn request_active_to_safe<R: RegisterIo>(regs: &mut R, link: u8) {
         return;
     }
     let reg = dlpl_base(link) + DLPL_LINK_CHANGE;
-    let cur = rd(regs, reg);
-    wr(regs, reg, (cur & 0xffff_ff03) | 0x000f_0024);
+    if let Some(cur) = try_rd(regs, reg) {
+        wr(regs, reg, (cur & 0xffff_ff03) | 0x000f_0024);
+    }
 }
 
 /// Polls until `link_state(regs, link) == target` or `timeout_ms` elapses.
@@ -354,7 +371,10 @@ pub fn send_dlcmd<R: RegisterIo, D: FnMut(u32)>(
     // Wait for prior command to complete (bit 31 = READY).
     let mut ready = false;
     for _ in 0..5000u32 {
-        if (rd(regs, reg) & DL_CMD_READY) != 0 {
+        let Some(v) = try_rd(regs, reg) else {
+            return false;
+        };
+        if (v & DL_CMD_READY) != 0 {
             ready = true;
             break;
         }
@@ -364,10 +384,14 @@ pub fn send_dlcmd<R: RegisterIo, D: FnMut(u32)>(
         return false;
     }
     // Issue command (bit 30 clears any prior fault bit, low byte is opcode).
-    wr(regs, reg, (cmd & 0xff) | DL_CMD_FAULT);
+    if !try_wr(regs, reg, (cmd & 0xff) | DL_CMD_FAULT) {
+        return false;
+    }
     // Poll until READY is set again.
     for _ in 0..10_000u32 {
-        let v = rd(regs, reg);
+        let Some(v) = try_rd(regs, reg) else {
+            return false;
+        };
         if (v & DL_CMD_READY) != 0 {
             return (v & DL_CMD_FAULT) == 0;
         }
@@ -429,7 +453,7 @@ pub fn dlcmd_is_ready<R: RegisterIo>(regs: &mut R, link: u8) -> bool {
         return true;
     }
     let reg = MINION_DL_CMD_BASE + (link as u32) * 4;
-    (rd(regs, reg) & DL_CMD_READY) != 0
+    matches!(try_rd(regs, reg), Some(v) if (v & DL_CMD_READY) != 0)
 }
 
 /// Initializes per-link NVLMIF credits and RX/TX `BUFFER_READY` on `link`
@@ -622,7 +646,9 @@ pub fn boot_minion<R: RegisterIo, D: FnMut(u32)>(
     // before MINION Falcon boot (`_nv038296rm`).
     init_ioctrl_pre_minion(regs);
 
-    let st = rd(regs, MINION_STATUS);
+    let Some(st) = try_rd(regs, MINION_STATUS) else {
+        return (false, u32::MAX);
+    };
     if (st & 0xff) == MINION_STATUS_BOOT {
         init_ioctrl_and_links(regs, &mut delay_us);
         return (true, st);
@@ -649,70 +675,92 @@ pub fn boot_minion<R: RegisterIo, D: FnMut(u32)>(
     }
 
     // 1. Load non-secure IMEM starting at offset 0 (AINCW = bit 24).
-    wr(regs, MINION_BASE + FLCN_IMEMC, 0x0100_0000);
+    if !try_wr(regs, MINION_BASE + FLCN_IMEMC, 0x0100_0000) {
+        return (false, st);
+    }
     let mut off = 0usize;
     while off + 4 <= imem_ns_size {
-        if (off & 0xff) == 0 {
-            wr(regs, MINION_BASE + FLCN_IMEMT, (off >> 8) as u32);
+        if (off & 0xff) == 0 && !try_wr(regs, MINION_BASE + FLCN_IMEMT, (off >> 8) as u32) {
+            return (false, st);
         }
-        wr(
+        if !try_wr(
             regs,
             MINION_BASE + FLCN_IMEMD,
             word_le(ucode, imem_ns_off + off),
-        );
+        ) {
+            return (false, st);
+        }
         off += 4;
     }
 
     // 2. Load secure IMEM starting at `imem_ns_size` (AINCW = bit 24, SECURE = bit 28).
     let sec_dst = imem_ns_size as u32;
-    wr(
+    if !try_wr(
         regs,
         MINION_BASE + FLCN_IMEMC,
         0x0100_0000 | 0x1000_0000 | (sec_dst & 0x00ff_ffff),
-    );
+    ) {
+        return (false, st);
+    }
     let mut off = 0usize;
     while off + 4 <= imem_sec_size {
-        if (off & 0xff) == 0 {
-            wr(
+        if (off & 0xff) == 0
+            && !try_wr(
                 regs,
                 MINION_BASE + FLCN_IMEMT,
                 ((imem_ns_size + off) >> 8) as u32,
-            );
+            )
+        {
+            return (false, st);
         }
-        wr(
+        if !try_wr(
             regs,
             MINION_BASE + FLCN_IMEMD,
             word_le(ucode, imem_sec_off + off),
-        );
+        ) {
+            return (false, st);
+        }
         off += 4;
     }
 
     // 3. Load DMEM starting at offset 0 (AINCW = bit 24).
-    wr(regs, MINION_BASE + FLCN_DMEMC, 0x0100_0000);
+    if !try_wr(regs, MINION_BASE + FLCN_DMEMC, 0x0100_0000) {
+        return (false, st);
+    }
     let mut off = 0usize;
     while off + 4 <= dmem_size {
-        wr(
+        if !try_wr(
             regs,
             MINION_BASE + FLCN_DMEMD,
             word_le(ucode, dmem_off + off),
-        );
+        ) {
+            return (false, st);
+        }
         off += 4;
     }
 
     // 4. Write NV_PMC_BOOT_0 to NV_PFALCON_FALCON_RM (+0x84) and enable Falcon IRQ mask
     //    (+0x10 = 0xf2) BEFORE starting MINION (`_nv028391rm` / `kflcnSetupHal`): MINION
     //    caches `FALCON_RM` at boot time to identify GV100 (`0x140000a1`) for UPHY/PLL ops.
-    let pmc_boot0 = rd(regs, 0x0000_0000);
-    wr(regs, MINION_BASE + FLCN_RM, pmc_boot0);
-    wr(regs, MINION_BASE + FLCN_IRQMSET, 0xf2);
-    wr(regs, MINION_BASE + FLCN_DMACTL, 0);
-    wr(regs, MINION_BASE + FLCN_BOOTVEC, 0);
-    wr(regs, MINION_BASE + FLCN_CPUCTL, 0x2);
+    let Some(pmc_boot0) = try_rd(regs, 0x0000_0000) else {
+        return (false, st);
+    };
+    if !try_wr(regs, MINION_BASE + FLCN_RM, pmc_boot0)
+        || !try_wr(regs, MINION_BASE + FLCN_IRQMSET, 0xf2)
+        || !try_wr(regs, MINION_BASE + FLCN_DMACTL, 0)
+        || !try_wr(regs, MINION_BASE + FLCN_BOOTVEC, 0)
+        || !try_wr(regs, MINION_BASE + FLCN_CPUCTL, 0x2)
+    {
+        return (false, st);
+    }
 
     // 5. Poll MINION_STATUS (0xa06830) for BOOT (low byte == 1), up to 100 ms.
     let mut last_st = 0u32;
     for _ in 0..1000u32 {
-        last_st = rd(regs, MINION_STATUS);
+        let Some(v) = try_rd(regs, MINION_STATUS) else {
+            return (false, u32::MAX);
+        };
+        last_st = v;
         if (last_st & 0xff) == MINION_STATUS_BOOT {
             init_ioctrl_and_links(regs, &mut delay_us);
             return (true, last_st);
@@ -728,8 +776,9 @@ pub fn start_rxcal<R: RegisterIo>(regs: &mut R, link: u8) {
         return;
     }
     let reg = dlpl_base(link) + DLPL_RXCAL_CTRL;
-    let cur = rd(regs, reg);
-    wr(regs, reg, cur | 1);
+    if let Some(cur) = try_rd(regs, reg) {
+        wr(regs, reg, cur | 1);
+    }
 }
 
 /// Polls GV100 RX calibration completion (`_nv038447rm`: `DLPL + 0x2838 & 4 != 0`).
@@ -745,12 +794,15 @@ pub fn wait_rxcal_done<R: RegisterIo, D: FnMut(u32)>(
     let reg = dlpl_base(link) + DLPL_RXCAL_STATUS;
     let iters = timeout_ms.saturating_mul(10).max(1);
     for _ in 0..iters {
-        if (rd(regs, reg) & 0x4) != 0 {
+        let Some(v) = try_rd(regs, reg) else {
+            return false;
+        };
+        if (v & 0x4) != 0 {
             return true;
         }
         delay_us(100);
     }
-    (rd(regs, reg) & 0x4) != 0
+    matches!(try_rd(regs, reg), Some(v) if (v & 0x4) != 0)
 }
 
 /// Boots MINION on a GV100 GPU and enables all 6 DLPL links (`DLPL+0x18 = 0xa000_0000`).
@@ -806,20 +858,28 @@ pub fn write_discovery_token<R: RegisterIo, D: FnMut(u32)>(
         return false;
     }
     let base = dlpl_base(link);
-    let ctrl = rd(regs, base + DLPL_TX_AN0_CTRL);
+    let Some(ctrl) = try_rd(regs, base + DLPL_TX_AN0_CTRL) else {
+        return false;
+    };
     if (ctrl & 0x8) == 0 {
         return false;
     }
-    wr(regs, base + DLPL_TX_AN0_DATA0, token as u32);
-    wr(regs, base + DLPL_TX_AN0_DATA1, (token >> 32) as u32);
-    wr(
-        regs,
-        base + DLPL_TX_AN0_CTRL,
-        (ctrl & 0xffff_80f8) | 0x0100_0102,
-    );
+    if !try_wr(regs, base + DLPL_TX_AN0_DATA0, token as u32)
+        || !try_wr(regs, base + DLPL_TX_AN0_DATA1, (token >> 32) as u32)
+        || !try_wr(
+            regs,
+            base + DLPL_TX_AN0_CTRL,
+            (ctrl & 0xffff_80f8) | 0x0100_0102,
+        )
+    {
+        return false;
+    }
     // `_nv038387rm` polls until bit 24 (`0x0100_0000` = DONE) is SET.
     for _ in 0..1000u32 {
-        if (rd(regs, base + DLPL_TX_AN0_CTRL) & 0x0100_0000) != 0 {
+        let Some(v) = try_rd(regs, base + DLPL_TX_AN0_CTRL) else {
+            return false;
+        };
+        if (v & 0x0100_0000) != 0 {
             return true;
         }
         delay_us(10);
@@ -837,19 +897,22 @@ pub fn read_discovery_token<R: RegisterIo, D: FnMut(u32)>(
         return None;
     }
     let base = dlpl_base(link);
-    let ctrl = rd(regs, base + DLPL_RX_AN0_CTRL);
+    let ctrl = try_rd(regs, base + DLPL_RX_AN0_CTRL)?;
     if (ctrl & 0x8) == 0 {
         return None;
     }
-    wr(
+    if !try_wr(
         regs,
         base + DLPL_RX_AN0_CTRL,
         (ctrl & 0xff80_fff8) | 0x0101_0001,
-    );
+    ) {
+        return None;
+    }
     // `_nv038383rm` polls until bit 24 (`0x0100_0000` = DONE) is SET.
     let mut done = false;
     for _ in 0..1000u32 {
-        if (rd(regs, base + DLPL_RX_AN0_CTRL) & 0x0100_0000) != 0 {
+        let v = try_rd(regs, base + DLPL_RX_AN0_CTRL)?;
+        if (v & 0x0100_0000) != 0 {
             done = true;
             break;
         }
@@ -858,21 +921,25 @@ pub fn read_discovery_token<R: RegisterIo, D: FnMut(u32)>(
     if !done {
         return None;
     }
-    let lo = rd(regs, base + DLPL_RX_AN0_RDATA0);
-    let hi = rd(regs, base + DLPL_RX_AN0_RDATA1);
+    let lo = try_rd(regs, base + DLPL_RX_AN0_RDATA0)?;
+    let hi = try_rd(regs, base + DLPL_RX_AN0_RDATA1)?;
     let token = (u64::from(hi) << 32) | u64::from(lo);
     // Clear RX AN0 packet buffer (matching `_nv038383rm`).
-    let ctrl2 = rd(regs, base + DLPL_RX_AN0_CTRL);
+    let ctrl2 = try_rd(regs, base + DLPL_RX_AN0_CTRL)?;
     if (ctrl2 & 0x8) != 0 {
-        wr(regs, base + DLPL_RX_AN0_DATA0, 0);
-        wr(regs, base + DLPL_RX_AN0_DATA1, 0);
-        wr(
-            regs,
-            base + DLPL_RX_AN0_CTRL,
-            (ctrl2 & 0xffff_80f8) | 0x0100_0102,
-        );
+        if !try_wr(regs, base + DLPL_RX_AN0_DATA0, 0)
+            || !try_wr(regs, base + DLPL_RX_AN0_DATA1, 0)
+            || !try_wr(
+                regs,
+                base + DLPL_RX_AN0_CTRL,
+                (ctrl2 & 0xffff_80f8) | 0x0100_0102,
+            )
+        {
+            return None;
+        }
         for _ in 0..1000u32 {
-            if (rd(regs, base + DLPL_RX_AN0_CTRL) & 0x0100_0000) != 0 {
+            let v = try_rd(regs, base + DLPL_RX_AN0_CTRL)?;
+            if (v & 0x0100_0000) != 0 {
                 break;
             }
             delay_us(10);
@@ -2106,5 +2173,49 @@ mod tests {
             Ok(target.expose_ce_mask)
         );
         assert_eq!(regs.pmc & PMC_ENABLE_ALL_CE, PMC_ENABLE_ALL_CE);
+    }
+
+    #[test]
+    fn nvlink_helpers_reject_access_errors_and_pri_fault_words() {
+        struct FaultRegs {
+            read_result: Result<u32, nv_win_abi::NvStatus>,
+            write_err: bool,
+        }
+        impl RegisterIo for FaultRegs {
+            fn read32(&mut self, _: u32) -> Result<u32, nv_win_abi::NvStatus> {
+                self.read_result
+            }
+            fn write32(&mut self, _: u32, _: u32) -> Result<(), nv_win_abi::NvStatus> {
+                if self.write_err {
+                    Err(nv_win_abi::NvStatus::GPU_IS_LOST)
+                } else {
+                    Ok(())
+                }
+            }
+        }
+        for read_result in [
+            Err(nv_win_abi::NvStatus::GPU_IS_LOST),
+            Ok(u32::MAX),
+            Ok(0xbadf_130c),
+        ] {
+            let mut regs = FaultRegs {
+                read_result,
+                write_err: false,
+            };
+            assert!(!wait_rxcal_done(&mut regs, 0, 1, |_| {}));
+            assert!(!write_discovery_token(&mut regs, 0, 0x1234, |_| {}));
+            assert_eq!(read_discovery_token(&mut regs, 0, |_| {}), None);
+            assert!(!send_dlcmd(&mut regs, 0, DLCMD_INITPLL, |_| {}));
+            assert!(!dlcmd_is_ready(&mut regs, 0));
+            assert_eq!(link_state(&mut regs, 0), 0xff);
+        }
+        // Write failures must also fail discovery and DLCMD even when reads look ready.
+        let mut wr_fail = FaultRegs {
+            read_result: Ok(DL_CMD_READY | 0x0100_0008),
+            write_err: true,
+        };
+        assert!(!write_discovery_token(&mut wr_fail, 0, 0x1234, |_| {}));
+        assert_eq!(read_discovery_token(&mut wr_fail, 0, |_| {}), None);
+        assert!(!send_dlcmd(&mut wr_fail, 0, DLCMD_INITPLL, |_| {}));
     }
 }

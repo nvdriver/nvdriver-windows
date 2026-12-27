@@ -406,7 +406,46 @@ fn read_required_snapshot_reg(
 ) -> Result<u32, PgraphClearPhaseError> {
     if !strict_capture {
         let v = io.read32(reg).unwrap_or(0);
-        return Ok(if v == u32::MAX { 0 } else { v });
+        return Ok(if crate::gpu::bar0_poll::is_pri_fault_word(v) {
+            0
+        } else {
+            v
+        });
+    }
+    let v = io
+        .read32(reg)
+        .map_err(PgraphClearPhaseError::CaptureFailed)?;
+    if crate::gpu::bar0_poll::is_pri_fault_word(v) {
+        return Err(PgraphClearPhaseError::CaptureFailed(NvStatus(0x0000_0065)));
+    }
+    Ok(v)
+}
+
+/// Reads an optional fault-classification/diagnostic register. I/O errors and PRI/bus fault
+/// words (`0xffff_ffff`, `0xbad0_0000..=0xbadf_ffff`) map to `0` so auxiliary SM ECC/global-ESR
+/// sampling never turns a usable snapshot into `CaptureFailed` or synthesizes false fault bits.
+fn read_optional_snapshot_reg(io: &mut impl RegisterIo, reg: u32) -> u32 {
+    let v = io.read32(reg).unwrap_or(0);
+    if crate::gpu::bar0_poll::is_pri_fault_word(v) {
+        0
+    } else {
+        v
+    }
+}
+
+/// Reads an SM warp-ESR register (`GP10X_SM_HWW_WARP_ESR`, `SM0/SM1_HWW_WARP_ESR`).
+///
+/// Transport errors and PCIe bus-loss all-ones (`0xffff_ffff`) abort strict capture with
+/// `CaptureFailed`. Per-SM PRI fault words (`0xbad0_0000..=0xbadf_ffff`, e.g. `0xbadf_1300`
+/// after an MMU fault on a non-responsive SM) map to `0` so the PGRAPH exception still clears
+/// and no false warp error bits are synthesized.
+fn read_sm_warp_snapshot_reg(
+    io: &mut impl RegisterIo,
+    reg: u32,
+    strict_capture: bool,
+) -> Result<u32, PgraphClearPhaseError> {
+    if !strict_capture {
+        return Ok(read_optional_snapshot_reg(io, reg));
     }
     let v = io
         .read32(reg)
@@ -414,23 +453,11 @@ fn read_required_snapshot_reg(
     if v == u32::MAX {
         return Err(PgraphClearPhaseError::CaptureFailed(NvStatus(0x0000_0065)));
     }
-    Ok(v)
-}
-
-/// Reads an optional fault-classification/diagnostic register. I/O errors and bus-error
-/// all-ones words (`0xffff_ffff`) map to `0` so auxiliary SM ECC/global-ESR sampling never
-/// turns a usable snapshot into `CaptureFailed` or suppresses GR0 reset eligibility.
-fn read_optional_snapshot_reg(io: &mut impl RegisterIo, reg: u32) -> u32 {
-    let v = io.read32(reg).unwrap_or(0);
-    if v == u32::MAX {
+    Ok(if crate::gpu::bar0_poll::is_pri_fault_word(v) {
         0
     } else {
         v
-    }
-}
-
-const fn is_pri_error(value: u32) -> bool {
-    value >> 16 == 0xbadf
+    })
 }
 
 /// An ECC status word of a GP100, or an error when nothing usable came back.
@@ -595,15 +622,13 @@ fn clear_pgraph_exceptions_impl(
                     let strict_tpc = strict_capture && out.fatal_xid_code().is_none();
                     let tpc_ex = read_required_snapshot_reg(io, base + 0x508, strict_tpc)?;
                     if tpc_ex != 0 && gp10x {
-                        let warp = read_required_snapshot_reg(
+                        // After an MMU fault the SM can answer with a PRI error (`0xbadf1300`).
+                        let warp = read_sm_warp_snapshot_reg(
                             io,
                             base + GP10X_SM_HWW_WARP_ESR,
                             strict_tpc,
                         )?;
                         let global = read_optional_snapshot_reg(io, base + GP10X_SM_HWW_GLOBAL_ESR);
-                        // After an MMU fault the SM can answer with a PRI error (`0xbadf1300`).
-                        let warp = if is_pri_error(warp) { 0 } else { warp };
-                        let global = if is_pri_error(global) { 0 } else { global };
                         let detail = ((gpc & 0xf) << 28) | ((tpc & 0xf) << 24);
                         let mut fatal_here = (warp & 0xffff) != 0
                             || (global & GP10X_SM_HWW_GLOBAL_ESR_FATAL_MASK) != 0;
@@ -682,8 +707,8 @@ fn clear_pgraph_exceptions_impl(
                         // Re-evaluate after uncorrectable SM ECC capture so same-TPC warp
                         // reads also stay tolerant once fatal Xid 48 evidence is present.
                         let strict_warp = strict_capture && out.fatal_xid_code().is_none();
-                        let sm0_warp = read_required_snapshot_reg(io, base + 0x730, strict_warp)?;
-                        let sm1_warp = read_required_snapshot_reg(io, base + 0x7b0, strict_warp)?;
+                        let sm0_warp = read_sm_warp_snapshot_reg(io, base + 0x730, strict_warp)?;
+                        let sm1_warp = read_sm_warp_snapshot_reg(io, base + 0x7b0, strict_warp)?;
                         let w0 = sm0_warp & 0x0000_ffff;
                         let w1 = sm1_warp & 0x0000_ffff;
                         let w = if w0 != 0 { w0 } else { w1 };
@@ -4636,5 +4661,47 @@ mod tests {
             assert_eq!((o.pfifo_bind_error, o.pfifo_sched_error), (3, ws));
             assert_eq!((o.stuck_mask, o.rearmed_mask), (st, ra));
         }
+    }
+
+    #[test]
+    fn snapshot_reg_helpers_reject_pri_fault_words() {
+        struct ConstIo(Result<u32, NvStatus>);
+        impl RegisterIo for ConstIo {
+            fn read32(&mut self, _: u32) -> Result<u32, NvStatus> {
+                self.0
+            }
+            fn write32(&mut self, _: u32, _: u32) -> Result<(), NvStatus> {
+                Ok(())
+            }
+        }
+        for fault in [u32::MAX, 0xbadf_1300, 0xbad0_0001] {
+            let mut io = ConstIo(Ok(fault));
+            assert_eq!(read_optional_snapshot_reg(&mut io, 0x40_9000), 0);
+            assert_eq!(read_required_snapshot_reg(&mut io, 0x40_9000, false), Ok(0));
+            assert!(matches!(
+                read_required_snapshot_reg(&mut io, 0x40_9000, true),
+                Err(PgraphClearPhaseError::CaptureFailed(_))
+            ));
+        }
+        let mut valid_io = ConstIo(Ok(0x0000_0010));
+        assert_eq!(read_optional_snapshot_reg(&mut valid_io, 0x40_9000), 0x10);
+        assert_eq!(
+            read_required_snapshot_reg(&mut valid_io, 0x40_9000, true),
+            Ok(0x10)
+        );
+        // End-to-end GV100 GPC exception where LRF ECC and SM0 warp ESR return PRI fault
+        // `0xbadf_1300`: must produce neither a false Xid 48 nor a false warp error.
+        let mut gpu = FakeGpu::new();
+        gpu.set(PMC_BOOT_0, 0x1400_00a1);
+        gpu.set(PGRAPH_EXCEPTION, PGRAPH_EX_GPC);
+        gpu.set(PGRAPH_EXCEPTION1, 1);
+        gpu.set(0x0050_4508, 2);
+        gpu.set(0x0050_4358, 0xbadf_1300);
+        gpu.set(0x0050_4730, 0xbadf_1300);
+        gpu.set(0x0050_47b0, 0xbadf_1300);
+        let summary = clear_pgraph_exceptions(&mut gpu, false).unwrap();
+        assert_eq!(summary.sm_ecc_uncorrected, 0);
+        assert_eq!(summary.warp_esr, 0);
+        assert_eq!(summary.fatal_xid_code(), None);
     }
 }

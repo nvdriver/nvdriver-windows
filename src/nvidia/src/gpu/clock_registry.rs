@@ -68,6 +68,7 @@ pub struct Storage<'a> {
     pub frames: &'a mut [FrameSlot],
     pub pool: &'a mut pool::Pool,
     pub shadow: &'a mut pool::Pool,
+    pub completed: &'a mut [Option<level::ConstructedLevel>; 8],
 }
 #[derive(Clone, Copy)]
 enum Pending {
@@ -138,7 +139,6 @@ impl<'a, B: Services> Registry<'a, B> {
         images: level::Images,
         namespace: u32,
         journal: &level::Journal<'_>,
-        completed: &[Option<level::ConstructedLevel>; 8],
         work_limit: NonZeroU32,
     ) -> Result<Self, NvStatus> {
         if storage.objects.iter().any(|slot| slot.entry.is_some())
@@ -147,7 +147,7 @@ impl<'a, B: Services> Registry<'a, B> {
         {
             return Err(INVALID);
         }
-        for (index, completion) in completed.iter().enumerate() {
+        for (index, completion) in storage.completed.iter().enumerate() {
             let completion = completion.as_ref().ok_or(INVALID)?;
             let actual = completion.images();
             if completion.level().index as usize != index
@@ -897,7 +897,6 @@ pub struct Factory<'a, 'storage, B: Services> {
     producer: Option<level::Producer<'a, 'storage, B>>,
     registry: Option<Registry<'a, B>>,
     storage: Option<Storage<'a>>,
-    completed: [Option<level::ConstructedLevel>; 8],
     arguments: Arguments,
     namespace: u32,
     cache: Option<u64>,
@@ -924,11 +923,11 @@ impl<'a, 'storage, B: Services> Factory<'a, 'storage, B> {
                 (n <= u16::MAX as u32).then_some(n + 1)
             })
             .map_err(|_| NvStatus::INSUFFICIENT_RESOURCES)?;
+        storage.completed.fill_with(|| None);
         Ok(Self {
             producer: Some(level::Producer::with_journal(io, journal)),
             registry: None,
             storage: Some(storage),
-            completed: core::array::from_fn(|_| None),
             arguments,
             namespace,
             cache: None,
@@ -967,6 +966,7 @@ impl<'a, 'storage, B: Services> Factory<'a, 'storage, B> {
         {
             return Err(INVALID);
         }
+        storage.completed.fill_with(|| None);
         let registry = Registry {
             io,
             storage,
@@ -987,7 +987,6 @@ impl<'a, 'storage, B: Services> Factory<'a, 'storage, B> {
             producer: None,
             registry: Some(registry),
             storage: None,
-            completed: core::array::from_fn(|_| None),
             arguments,
             namespace: state.namespace,
             cache: Some(state.images.cache),
@@ -1001,7 +1000,11 @@ impl<'a, 'storage, B: Services> Factory<'a, 'storage, B> {
     pub fn into_state(mut self) -> Result<Option<RetainedGraph>, NvStatus> {
         self.guard()?;
         let Some(registry) = self.registry.as_mut() else {
-            if self.completed.iter().any(Option::is_some) {
+            if self
+                .storage
+                .as_ref()
+                .is_some_and(|s| s.completed.iter().any(Option::is_some))
+            {
                 return Err(INVALID);
             }
             return Ok(None);
@@ -1090,14 +1093,14 @@ impl<'a, 'storage, B: Services> Factory<'a, 'storage, B> {
     fn finish_binding(&mut self) -> Result<(), NvStatus> {
         let producer = self.producer.take().ok_or(INVALID)?;
         let (io, journal) = producer.into_parts()?;
-        let images = self.completed[0].as_ref().ok_or(INVALID)?.images();
+        let storage = self.storage.take().ok_or(INVALID)?;
+        let images = storage.completed[0].as_ref().ok_or(INVALID)?.images();
         let registry = Registry::bind(
             io,
-            self.storage.take().ok_or(INVALID)?,
+            storage,
             images,
             self.namespace,
             journal,
-            &self.completed,
             self.arguments.callback_step_limit,
         )?;
         self.registry = Some(registry);
@@ -1218,6 +1221,9 @@ impl<B: Services> factory::Io for Factory<'_, '_, B> {
             .ok_or(INVALID)?
             .construct(images, level)?;
         let slot = self
+            .storage
+            .as_mut()
+            .ok_or(INVALID)?
             .completed
             .get_mut(usize::from(level.index))
             .ok_or(INVALID)?;
@@ -1413,6 +1419,7 @@ mod tests {
             let mut frames: Vec<_> = (0..$frames).map(|_| FrameSlot::vacant()).collect();
             let mut work = Box::new(pool_scratch());
             let mut shadow = Box::new(pool_scratch());
+            let mut completed = Box::new([const { None }; 8]);
             let mut $factory = Factory::bind(
                 &mut data,
                 &mut journal,
@@ -1422,6 +1429,7 @@ mod tests {
                     frames: &mut frames,
                     pool: &mut work,
                     shadow: &mut shadow,
+                    completed: &mut completed,
                 },
                 args(),
             )
@@ -1442,6 +1450,7 @@ mod tests {
         let mut frames: Vec<_> = (0..64).map(|_| FrameSlot::vacant()).collect();
         let mut work = Box::new(pool_scratch());
         let mut shadow = Box::new(pool_scratch());
+        let mut completed = Box::new([const { None }; 8]);
         let state = {
             let mut factory = Factory::bind(
                 &mut data,
@@ -1452,6 +1461,7 @@ mod tests {
                     frames: &mut frames,
                     pool: &mut work,
                     shadow: &mut shadow,
+                    completed: &mut completed,
                 },
                 args(),
             )
@@ -1468,6 +1478,7 @@ mod tests {
                     frames: &mut frames,
                     pool: &mut work,
                     shadow: &mut shadow,
+                    completed: &mut completed,
                 },
                 state,
                 args(),
@@ -1495,7 +1506,8 @@ mod tests {
                     nodes: &mut node_slots,
                     frames: &mut frames,
                     pool: &mut work,
-                    shadow: &mut shadow
+                    shadow: &mut shadow,
+                    completed: &mut completed,
                 },
                 state,
                 args()
@@ -1592,6 +1604,7 @@ mod tests {
         let mut frames = [];
         let mut work = pool_scratch();
         let mut shadow = pool_scratch();
+        let mut completed = [const { None }; 8];
         assert!(matches!(
             Factory::bind(
                 &mut data,
@@ -1601,7 +1614,8 @@ mod tests {
                     nodes: &mut node_slots,
                     frames: &mut frames,
                     pool: &mut work,
-                    shadow: &mut shadow
+                    shadow: &mut shadow,
+                    completed: &mut completed,
                 },
                 args()
             ),
@@ -1677,6 +1691,7 @@ mod tests {
             let mut frames: Vec<_> = (0..64).map(|_| FrameSlot::vacant()).collect();
             let mut work = Box::new(pool_scratch());
             let mut shadow = Box::new(pool_scratch());
+            let mut completed = Box::new([const { None }; 8]);
             let mut factory = Factory::bind(
                 &mut source,
                 &mut journal,
@@ -1686,6 +1701,7 @@ mod tests {
                     frames: &mut frames,
                     pool: &mut work,
                     shadow: &mut shadow,
+                    completed: &mut completed,
                 },
                 args(),
             )
@@ -1741,6 +1757,7 @@ mod tests {
         let mut frames: Vec<_> = (0..64).map(|_| FrameSlot::vacant()).collect();
         let mut work = Box::new(pool_scratch());
         let mut shadow = Box::new(pool_scratch());
+        let mut completed = Box::new([const { None }; 8]);
         let mut factory = Factory::bind(
             &mut source,
             &mut journal,
@@ -1750,6 +1767,7 @@ mod tests {
                 frames: &mut frames,
                 pool: &mut work,
                 shadow: &mut shadow,
+                completed: &mut completed,
             },
             args(),
         )
@@ -1796,6 +1814,7 @@ mod tests {
         let mut frames: Vec<_> = (0..64).map(|_| FrameSlot::vacant()).collect();
         let mut work = Box::new(pool_scratch());
         let mut shadow = Box::new(pool_scratch());
+        let mut completed = Box::new([const { None }; 8]);
         let mut factory = Factory::bind(
             &mut source,
             &mut journal,
@@ -1805,6 +1824,7 @@ mod tests {
                 frames: &mut frames,
                 pool: &mut work,
                 shadow: &mut shadow,
+                completed: &mut completed,
             },
             args(),
         )
@@ -1906,6 +1926,7 @@ mod tests {
             let mut frames: Vec<_> = (0..64).map(|_| FrameSlot::vacant()).collect();
             let mut work = Box::new(pool_scratch());
             let mut shadow = Box::new(pool_scratch());
+            let mut completed = Box::new([const { None }; 8]);
             let mut factory = Factory::bind(
                 &mut backend,
                 &mut journal,
@@ -1915,6 +1936,7 @@ mod tests {
                     frames: &mut frames,
                     pool: &mut work,
                     shadow: &mut shadow,
+                    completed: &mut completed,
                 },
                 args(),
             )
@@ -1933,5 +1955,14 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn factory_stays_small_on_kernel_stack() {
+        assert!(
+            core::mem::size_of::<Factory<'_, '_, Source>>() <= 512,
+            "Factory size {} exceeds compact stack budget",
+            core::mem::size_of::<Factory<'_, '_, Source>>()
+        );
     }
 }

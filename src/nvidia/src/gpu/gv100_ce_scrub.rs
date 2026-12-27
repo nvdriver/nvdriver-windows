@@ -849,11 +849,16 @@ impl AsyncScrubTracker {
         pending: false,
     };
 
+    /// Empty tracker for `static` / compile-time initialization. Kernel callers
+    /// allocating in non-paged pool should use [`Self::init_in_place`].
+    pub const EMPTY: Self = Self {
+        entries: [Self::EMPTY_EXTENT; ASYNC_SCRUB_CAPACITY],
+        len: 0,
+    };
+
+    #[cfg(test)]
     pub const fn new() -> Self {
-        Self {
-            entries: [Self::EMPTY_EXTENT; ASYNC_SCRUB_CAPACITY],
-            len: 0,
-        }
+        Self::EMPTY
     }
 
     /// Initializes or resets an `AsyncScrubTracker` in place without materializing a large
@@ -1107,6 +1112,11 @@ impl AsyncScrubTracker {
     /// If `[base, base + len)` is completely covered by tracked scrubbed intervals,
     /// retires any completed fences against `done_seq`, consumes `[base, base + len)`,
     /// and returns either [`ScrubCoverage::Completed`] or the farthest-ahead pending fence.
+    ///
+    /// If consuming `[base, base + len)` would strictly split a pending extent while all
+    /// `ASYNC_SCRUB_CAPACITY` slots are pending (no completed victim to evict), refuses the
+    /// take without mutating the tracker and returns `None` so the caller falls back to
+    /// [`Self::overlapping_pending_seq`] and never loses track of an in-flight fence.
     #[inline(never)]
     pub fn take_covering(&mut self, base: u64, len: u64, done_seq: u32) -> Option<ScrubCoverage> {
         self.retire_completed(done_seq);
@@ -1116,6 +1126,7 @@ impl AsyncScrubTracker {
         let end = base.checked_add(len)?;
         let mut cur = base;
         let mut max_pending: Option<u32> = None;
+        let mut splits_pending = false;
         let mut i = 0usize;
         while i < self.len {
             let e = self.entries[i];
@@ -1126,6 +1137,9 @@ impl AsyncScrubTracker {
             }
             if e.base > cur {
                 return None;
+            }
+            if e.pending && e.base < base && end < e_end {
+                splits_pending = true;
             }
             if let Some(seq) = e.pending_seq() {
                 // Every remaining pending fence is strictly ahead of `done_seq`, so
@@ -1150,7 +1164,14 @@ impl AsyncScrubTracker {
         if cur != end {
             return None;
         }
-        self.remove_range(base, len);
+        if splits_pending
+            && self.len == ASYNC_SCRUB_CAPACITY
+            && self.find_completed_victim(None).is_none()
+        {
+            return None;
+        }
+        let preserved = self.remove_range(base, len);
+        debug_assert!(preserved);
         Some(match max_pending {
             None => ScrubCoverage::Completed,
             Some(seq) => ScrubCoverage::Pending(seq),
@@ -1200,6 +1221,7 @@ impl AsyncScrubTracker {
     }
 }
 
+#[cfg(test)]
 impl Default for AsyncScrubTracker {
     fn default() -> Self {
         Self::new()
@@ -2132,6 +2154,14 @@ mod tests {
                 Some((i as u32) + 1)
             );
         }
+
+        // `take_covering` in the middle of a pending extent when all 64 slots are pending
+        // must refuse the take without mutating the tracker so neither leftover disappears.
+        assert_eq!(t.take_covering(0x11_0000, 0x1_0000, 0), None);
+        assert_eq!(t.len(), ASYNC_SCRUB_CAPACITY);
+        assert_eq!(t.overlapping_pending_seq(0x10_0000, 0x1_0000, 0), Some(1));
+        assert_eq!(t.overlapping_pending_seq(0x11_0000, 0x1_0000, 0), Some(1));
+        assert_eq!(t.overlapping_pending_seq(0x12_0000, 0x2_0000, 0), Some(1));
 
         // Splitting a pending extent in the middle when all 64 slots are pending must
         // report `false` so callers know a pending fragment could not be kept.
