@@ -3229,6 +3229,9 @@ pub struct GpuFacts {
     /// Time for which the power limit held the GPC clock below the rated clock, in ns, since the
     /// runtime worker started.
     pub power_cap_time_ns: u64,
+    /// Cumulative board energy in millijoules integrated from the runtime worker's power readings
+    /// since the current worker started (`stock divergence SD-3278`).
+    pub live_energy_mj: u64,
     pub live_power_mw: u32,
     pub power_limit_mw: u32,
     /// Accepted operator power-limit request in mW; 0 means no override (including RMAPI
@@ -3630,6 +3633,7 @@ impl GpuFacts {
             live_pstate_low_power: false,
             clock_reasons: 0,
             power_cap_time_ns: 0,
+            live_energy_mj: 0,
             live_power_mw: 0, // 0 = no live PMGR/INA3221 telemetry yet
             power_limit_mw: default_pwr_mw,
             power_limit_request_mw: 0,
@@ -3988,7 +3992,7 @@ impl GpuFacts {
         (!physical || (on && self.vbios_ecc_capable != Some(false))).then_some(on)
     }
     /// Neither a virtual nor a simulated GPU.
-    fn is_physical(&self) -> bool {
+    pub fn is_physical(&self) -> bool {
         !self.props.is_virtual && !self.props.simulation[3] && !self.props.simulation[4]
     }
     /// 0x20801109 `NV2080_CTRL_CMD_FIFO_GET_INFO` (`_nv057711rm`) on a chip without GSP-RM.
@@ -16427,9 +16431,14 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                     }
                 }
             }
-            ctrl_ext4::CMD_PMGR_A60B if gpu.is_gv100() && gpu.is_physical() => {
+            ctrl_ext4::CMD_PMGR_A60B if gpu.is_physical() => {
+                // stock divergence SD-282: legacy non-GV100 physical boards return NOT_SUPPORTED
+                // until the runtime tick records a valid board-power sample (stock returns an
+                // empty OK reply on boards whose PMGR power policy is initialized).
+                let is_gv100 = gpu.is_gv100();
                 match self.gpus.power_log(entry.gpu_id) {
-                    Some(log) => log.reply(params),
+                    Some(log) if is_gv100 || !log.is_empty() => log.reply(params),
+                    Some(_) => status::NOT_SUPPORTED,
                     None => status::INVALID_STATE,
                 }
             }
@@ -16640,6 +16649,16 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 nvml::with_max_clocks(st, gpu.vbios_max_clocks, 0x750, params)
             }
             CMD_PMGR_PWR_MONITOR_GET_INFO => crate::rmapi::nvml_ctrl::pmgr_pwr_monitor_info(params),
+            // Integrated energy from runtime worker power readings (stock divergence SD-3278).
+            CMD_PMGR_PWR_MONITOR_GET_STATUS
+                if gpu.is_gv100() || (gpu.is_physical() && gpu.maxwell_pascal_chip().is_some()) =>
+            {
+                crate::rmapi::nvml_ctrl::pmgr_pwr_monitor_status_with_energy(
+                    gpu.live_power_mw,
+                    gpu.live_energy_mj,
+                    params,
+                )
+            }
             CMD_PMGR_PWR_MONITOR_GET_STATUS => {
                 crate::rmapi::nvml_ctrl::pmgr_pwr_monitor_status_with_mw(gpu.live_power_mw, params)
             }

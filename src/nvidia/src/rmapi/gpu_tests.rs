@@ -10895,6 +10895,64 @@ fn clock_event_counters_have_the_power_capping_time() {
     }
 }
 
+/// The reply of `0x2080a613` has the accumulated energy of a GV100 or physical Maxwell/Pascal GPU
+/// at `+0x1c` and `+0x30`, keeps the `0x3a65` template for virtual or non-Maxwell/Pascal GPUs, and
+/// refuses with `NOT_SUPPORTED` when `live_power_mw == 0`.
+#[test]
+fn power_monitor_status_has_the_gv100_energy() {
+    let mj: u64 = 0x0000_0002_1234_5678;
+    for (boot0, device, is_virtual, power_mw, want_st, want_mj) in [
+        (0x1400_00a1, 0x1db5, false, 61_500, 0, mj),
+        (0x1340_00a1, 0x1bb3, false, 24_600, 0, mj),
+        (0x1320_00a1, 0x1b38, false, 61_500, 0, mj),
+        (0x1170_00a1, 0x1380, false, 35_000, 0, mj),
+        (0x0e40_00a1, 0x1180, false, 45_000, 0, 0x3a65),
+        (0x1620_00a1, 0x1e04, false, 45_000, 0, 0x3a65),
+        (0x1340_00a1, 0x1bb3, true, 24_600, 0, 0x3a65),
+        (0x1340_00a1, 0x1bb3, false, 0, status::NOT_SUPPORTED.0, mj),
+    ] {
+        let (st, reply) = subdevice_control_with(
+            boot0,
+            device,
+            |facts| {
+                facts.props.is_virtual = is_virtual;
+                facts.live_power_mw = power_mw;
+                facts.live_energy_mj = mj;
+            },
+            CMD_PMGR_PWR_MONITOR_GET_STATUS,
+            std::vec![0u8; 16916],
+        );
+        let energy = |at| crate::le::u64(&reply, at);
+        assert_eq!(
+            (st, energy(0x1c), energy(0x30)),
+            (want_st, want_mj, want_mj)
+        );
+    }
+
+    // Legacy worker accumulation lifecycle: startup interval -> parked tick -> retirement reset.
+    let mut acc = crate::gpu::thermal_power::EnergyAccumulator::new(1_000_000_000, Some(24_000));
+    let mut total = acc.record_startup_interval(1_250_000_000);
+    assert_eq!(total, 6_000);
+    total = total.saturating_add(acc.record(1_750_000_000, Some(26_000)));
+    assert_eq!(total, 18_500);
+    let (st, reply) = subdevice_control_with(
+        0x1340_00a1,
+        0x1bb3,
+        |facts| (facts.live_power_mw, facts.live_energy_mj) = (26_000, total),
+        CMD_PMGR_PWR_MONITOR_GET_STATUS,
+        std::vec![0u8; 16916],
+    );
+    assert_eq!((st, crate::le::u64(&reply, 0x1c)), (0, 18_500));
+    let (st_retired, _) = subdevice_control_with(
+        0x1340_00a1,
+        0x1bb3,
+        |facts| (facts.live_power_mw, facts.live_energy_mj) = (0, 0),
+        CMD_PMGR_PWR_MONITOR_GET_STATUS,
+        std::vec![0u8; 16916],
+    );
+    assert_eq!(st_retired, status::NOT_SUPPORTED.0);
+}
+
 /// `0x2080_1322` (`FB_GET_OFFLINED_PAGES`) answers with the PBL entries the activation
 /// parsed, in stock `_nv057676rm`'s layout. The expected bytes are the stock Tesla P40
 /// capture of 580.196.11 (spamferkel, PR #1771 comment 7834856768), rendered there as the
@@ -19600,6 +19658,38 @@ fn gv100_board_power_samples_answer_an_empty_ring_before_the_first_reading() {
     let mut pascal = Gp100Subdevice::new();
     assert_eq!(
         pascal.control(CMD_PMGR_A60B, &mut reply),
+        status::NOT_SUPPORTED.0
+    );
+
+    // Physical GP104 (Tesla P4) returns NOT_SUPPORTED while no board-power sample
+    // has been recorded, and serves the ring once live telemetry populates it.
+    let mut gp104 = Gp100Subdevice::with_chip(0x1340_00a1, 0x1bb3_10de);
+    reply.fill(0x5a);
+    assert_eq!(
+        gp104.control(CMD_PMGR_A60B, &mut reply),
+        status::NOT_SUPPORTED.0
+    );
+    let log = gp104.node.gpus.power_log_mut(gp104.gpu_id).unwrap();
+    log.note(0x9_1000_0000, 24_620);
+    assert_eq!(gp104.control(CMD_PMGR_A60B, &mut reply), status::OK.0);
+    assert_eq!(word(&reply, 0), 0x5a5a_5a5a);
+    assert_eq!(word(&reply, 4), 16);
+    assert_eq!(
+        (idx::u64(&reply, 8), word(&reply, 16), word(&reply, 20)),
+        (0x9_1000_0000, 1, 24_620)
+    );
+    assert!(reply[24..].iter().all(|&byte| byte == 0));
+
+    // Virtual GPUs never expose physical board-power samples even if a log is populated.
+    gp104
+        .node
+        .gpus
+        .facts_mut(gp104.gpu_id)
+        .unwrap()
+        .props
+        .is_virtual = true;
+    assert_eq!(
+        gp104.control(CMD_PMGR_A60B, &mut reply),
         status::NOT_SUPPORTED.0
     );
 }
