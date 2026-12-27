@@ -32,7 +32,7 @@ pub struct Handoff {
     pub published: Option<Handle>,
 }
 pub struct Cache<B: Storage> {
-    storage: B,
+    storage: Option<B>,
     id: u64,
     entries: [Option<Entry<B::Buffer>>; CAPACITY],
     owners: [Option<Owner>; CAPACITY],
@@ -40,16 +40,45 @@ pub struct Cache<B: Storage> {
     owner_count: usize,
 }
 impl<B: Storage> Cache<B> {
-    pub fn new(storage: B) -> Self {
-        Self {
-            storage,
-            id: NEXT_CACHE.fetch_add(1, Ordering::Relaxed),
-            entries: core::array::from_fn(|_| None),
-            owners: [None; CAPACITY],
-            count: 0,
-            owner_count: 0,
+    /// Zero-cost constant initializer for static or non-paged pool storage so Windows
+    /// kernel callers never materialize `Cache<B>` (> 1 KiB) by value on the stack.
+    /// Call [`Self::init_in_place`] before using the cache.
+    pub const EMPTY: Self = Self {
+        storage: None,
+        id: 0,
+        entries: [const { None }; CAPACITY],
+        owners: [None; CAPACITY],
+        count: 0,
+        owner_count: 0,
+    };
+
+    /// Initializes `self` in place with `storage` and a fresh cache identifier without
+    /// constructing a temporary `Cache<B>` on the caller's stack. If `self` was already
+    /// initialized, any existing cached buffers are freed through the previous storage first.
+    pub fn init_in_place(&mut self, storage: B) {
+        if let Some(old_storage) = self.storage.as_mut() {
+            for entry in &mut self.entries {
+                if let Some(entry) = entry.take() {
+                    old_storage.free(entry.buffer);
+                }
+            }
         }
+        self.owners.fill(None);
+        self.count = 0;
+        self.owner_count = 0;
+        self.id = NEXT_CACHE.fetch_add(1, Ordering::Relaxed);
+        self.storage = Some(storage);
     }
+
+    /// Host-test convenience constructor; kernel callers must allocate storage in
+    /// non-paged pool (`EMPTY`) and call [`Self::init_in_place`].
+    #[cfg(test)]
+    pub fn new(storage: B) -> Self {
+        let mut cache = Self::EMPTY;
+        cache.init_in_place(storage);
+        cache
+    }
+
     /// Actual original constructor passes an additive dword sum, not a hash.
     /// Equal-length checksum collisions deliberately reuse and overwrite bytes.
     pub fn handoff(&mut self, image: &[u8], checksum: u32, owner: u64) -> Handoff {
@@ -60,13 +89,16 @@ impl<B: Storage> Cache<B> {
         if image.is_empty() || image.len() > u32::MAX as usize {
             return fail(0x1f);
         }
+        let Some(storage) = self.storage.as_mut() else {
+            return fail(0x40);
+        };
         // Original allocates even when it will reuse an existing cache image.
-        let mut candidate = match self.storage.allocate(image.len()) {
+        let mut candidate = match storage.allocate(image.len()) {
             Ok(value) => value,
             Err(_) => return fail(0x51),
         };
         if candidate.as_ref().len() != image.len() || candidate.as_mut().len() != image.len() {
-            self.storage.free(candidate);
+            storage.free(candidate);
             return fail(0x40);
         }
         crate::le::idx::copy(candidate.as_mut(), image);
@@ -79,11 +111,11 @@ impl<B: Storage> Cache<B> {
             let entry = self.entries[index].as_mut().unwrap();
             entry.references = entry.references.wrapping_add(1);
             crate::le::idx::copy(entry.buffer.as_mut(), image);
-            self.storage.free(candidate);
+            storage.free(candidate);
             index
         } else {
             if self.count == CAPACITY {
-                self.storage.free(candidate);
+                storage.free(candidate);
                 return fail(0x1a);
             }
             let index = self.count;
@@ -124,7 +156,7 @@ impl<B: Storage> Cache<B> {
         }
     }
     pub fn release(&mut self, handle: Handle) -> NvStatus {
-        if handle.cache != self.id {
+        if self.id == 0 || handle.cache != self.id {
             return NvStatus(0x4a);
         }
         let Some(entry) = self.entries.get_mut(handle.index).and_then(Option::as_mut) else {
@@ -138,7 +170,7 @@ impl<B: Storage> Cache<B> {
     }
     /// Original owner lookup does not acquire an additional image reference.
     pub fn lookup(&self, owner: u64) -> Result<(Handle, usize, u32), NvStatus> {
-        if owner != 0 {
+        if owner != 0 && self.id != 0 {
             if let Some(entry) = self.owners[..self.owner_count]
                 .iter()
                 .flatten()
@@ -158,7 +190,7 @@ impl<B: Storage> Cache<B> {
         Err(NvStatus(0x57))
     }
     pub fn bytes(&self, handle: Handle) -> Result<&[u8], NvStatus> {
-        if handle.cache != self.id {
+        if self.id == 0 || handle.cache != self.id {
             return Err(NvStatus(0x4a));
         }
         self.entries
@@ -168,7 +200,7 @@ impl<B: Storage> Cache<B> {
             .ok_or(NvStatus(0x4a))
     }
     pub fn references(&self, handle: Handle) -> Result<u32, NvStatus> {
-        if handle.cache != self.id {
+        if self.id == 0 || handle.cache != self.id {
             return Err(NvStatus(0x4a));
         }
         self.entries
@@ -189,9 +221,11 @@ impl<B: Storage> Drop for Cache<B> {
         // Original shutdown frees even referenced entries (with diagnostics).
         // Rust borrows cannot outlive self; owning module must drain external
         // users before dropping a cache exported through any future FFI.
-        for entry in &mut self.entries {
-            if let Some(entry) = entry.take() {
-                self.storage.free(entry.buffer);
+        if let Some(storage) = self.storage.as_mut() {
+            for entry in &mut self.entries {
+                if let Some(entry) = entry.take() {
+                    storage.free(entry.buffer);
+                }
             }
         }
     }
@@ -324,5 +358,29 @@ mod tests {
         let handle = a.handoff(&[0; 8], 0, 1).published.unwrap();
         assert_eq!(b.release(handle), NvStatus(0x4a));
         assert_eq!(b.bytes(handle), Err(NvStatus(0x4a)));
+    }
+    #[test]
+    fn empty_and_init_in_place_work_without_stack_materialization() {
+        let fail = Rc::new(Cell::new(false));
+        let allocations = Rc::new(Cell::new(0));
+        let mut cache: std::boxed::Box<Cache<Memory>> = std::boxed::Box::new(Cache::EMPTY);
+        // Uninitialized cache rejects handoff cleanly without panicking.
+        assert_eq!(cache.handoff(&[1, 2, 3, 4], 10, 1).status, NvStatus(0x40));
+        cache.init_in_place(Memory {
+            fail: fail.clone(),
+            allocations: allocations.clone(),
+        });
+        let h = cache.handoff(&[1, 2, 3, 4], 10, 1);
+        assert_eq!(h.status, NvStatus::OK);
+        assert_eq!(cache.bytes(h.published.unwrap()), Ok(&[1, 2, 3, 4][..]));
+        assert_eq!(allocations.get(), 1);
+        // Re-initializing frees prior entries before attaching new storage.
+        cache.init_in_place(Memory {
+            fail,
+            allocations: allocations.clone(),
+        });
+        assert_eq!(allocations.get(), 0);
+        assert_eq!(cache.count(), 0);
+        assert_eq!(cache.release(h.published.unwrap()), NvStatus(0x4a));
     }
 }

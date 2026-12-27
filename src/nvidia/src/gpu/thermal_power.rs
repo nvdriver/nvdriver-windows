@@ -511,8 +511,15 @@ impl PowerPolicyState {
         }
         let policy_type = inp[0x2c];
         let target_flag = inp[0x31];
-        let limit_mw = crate::le::idx::u32(inp, 0x34);
-        let rpc = PmuRpcPacket::encode_pwr_policy(policy_type, target_flag, limit_mw)?;
+        let raw_limit_mw = crate::le::idx::u32(inp, 0x34);
+        let accepted_mw = if policy_type == 1 {
+            let lo = self.min_limit_mw.min(self.max_limit_mw);
+            let hi = self.min_limit_mw.max(self.max_limit_mw);
+            raw_limit_mw.clamp(lo, hi)
+        } else {
+            raw_limit_mw
+        };
+        let rpc = PmuRpcPacket::encode_pwr_policy(policy_type, target_flag, accepted_mw)?;
 
         self.policy_mask = crate::le::idx::u32(inp, 0);
         let mut i = 0usize;
@@ -524,9 +531,7 @@ impl PowerPolicyState {
         self.policy_type = policy_type;
         self.target_flag = target_flag;
         if policy_type == 1 {
-            let lo = self.min_limit_mw.min(self.max_limit_mw);
-            let hi = self.min_limit_mw.max(self.max_limit_mw);
-            self.limit_mw = limit_mw.clamp(lo, hi);
+            self.limit_mw = accepted_mw;
         }
         Ok(rpc)
     }
@@ -2185,5 +2190,25 @@ mod tests {
             0xbadf_1100,
             u32::MAX
         ));
+    }
+
+    #[test]
+    fn apply_control_0x38_clamps_rpc_and_reported_limit_identically() {
+        let mut ctrl = PowerPolicyState::gv100_default();
+        let mut inp = [0u8; 0x38];
+        inp[0x2c] = 1; // policy_type = 1
+        inp[0x31] = 0; // target_flag
+        crate::le::idx::put_u32(&mut inp, 0x34, 400_000); // above 300_000 mW max
+
+        let rpc = ctrl.apply_control_0x38(&inp).unwrap();
+        let mut status = [0u8; 0x38];
+        ctrl.serialize_status_0x38(&mut status).unwrap();
+
+        let reported_mw = crate::le::idx::u32(&status, 0x34);
+        assert_eq!(reported_mw, ctrl.max_limit_mw);
+        assert_eq!(
+            rpc,
+            PmuRpcPacket::encode_pwr_policy(1, 0, reported_mw).unwrap()
+        );
     }
 }

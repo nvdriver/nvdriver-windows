@@ -166,7 +166,7 @@ fn assemble<S: Storage, R: Read, T: timeout::Io>(
             }
             return finalize(output, *declared, copied, last_start, graphics);
         }
-        let consumed = validation.consumed as usize;
+        let mut consumed = validation.consumed as usize;
         let mut finished = false;
         if validation.image_types & 3 != 0 {
             let needed = checked(copied, consumed)?;
@@ -212,9 +212,24 @@ fn assemble<S: Storage, R: Read, T: timeout::Io>(
             copied = needed;
             finished = original_last & 0x80 != 0;
         } else {
-            let header = rom_validate::byte(scratch, 0x18)? as usize;
+            let header = rom_validate::word(scratch, 0x18)? as usize;
             if rom_validate::byte(scratch, checked(header, 0x15)? as u32)? & 0x80 != 0 {
                 finished = true;
+            }
+            if !finished && consumed == 0 {
+                // Non-terminal skipped image (e.g. EFI code type 3): `rom_validate`
+                // returns OK with `consumed == 0`; advance past its PCI image length
+                // so acquisition continues to any following image (e.g. InfoROM).
+                let img_blocks =
+                    rom_validate::word(scratch, checked(header, 0x10)? as u32)? as usize;
+                let step = img_blocks.checked_mul(512).ok_or(Error::Bounds)?;
+                if step == 0 {
+                    return Err(Error::Bounds);
+                }
+                consumed = step;
+                if blocks == 0 {
+                    blocks = img_blocks;
+                }
             }
         }
         if session.check(time, 0x394).map_err(Error::Service)? == timeout::EXPIRED {
@@ -224,7 +239,11 @@ fn assemble<S: Storage, R: Read, T: timeout::Io>(
             return finalize(output, *declared, copied, last_start, graphics);
         }
         source = checked(source, consumed)?;
-        budget = blocks.checked_mul(512).ok_or(Error::Bounds)?;
+        budget = if blocks == 0 {
+            CAPACITY
+        } else {
+            blocks.checked_mul(512).ok_or(Error::Bounds)?
+        };
         if budget > scratch.len() {
             return Err(Error::Bounds);
         }
@@ -495,5 +514,57 @@ mod tests {
             assert_eq!(declared, 256);
             assert_eq!(output.as_ref().unwrap().as_ref(), &[0xaa; 512]);
         }
+    }
+
+    #[test]
+    fn assemble_advances_past_non_terminal_efi_image_to_following_image() {
+        // First image: non-terminal EFI (code_type = 3, indicator bit 7 clear, 1 block = 512 B).
+        let mut efi = vec![0u8; 512];
+        efi[..2].copy_from_slice(&0xaa55u16.to_le_bytes());
+        efi[0x18] = 0x40;
+        efi[0x40..0x44].copy_from_slice(&0x52494350u32.to_le_bytes());
+        efi[0x44..0x48].copy_from_slice(&0x1db510deu32.to_le_bytes());
+        efi[0x4f] = 3;
+        efi[0x50] = 1; // 1 block = 512 bytes
+        efi[0x54] = 3; // EFI code type
+        efi[0x55] = 0x00; // non-terminal
+        efi[511] = 0u8.wrapping_sub(efi[..511].iter().fold(0u8, |s, b| s.wrapping_add(*b)));
+
+        // Second image: terminal x86 graphics image.
+        let gfx = image(1);
+
+        let mut combined = vec![0u8; CAPACITY + 1024];
+        combined[..512].copy_from_slice(&efi);
+        combined[512..1024].copy_from_slice(&gfx);
+
+        let mut storage = Memory {
+            requests: Vec::new(),
+            freed: 0,
+        };
+        let mut output = Some(vec![0u8; 512]);
+        let mut declared = 512;
+        let mut diagnostics = [0u8; 88];
+        let mut source = Source {
+            data: combined,
+            fault: 0,
+            reads: Vec::new(),
+        };
+        let status = acquire(
+            &mut storage,
+            &mut output,
+            &mut declared,
+            None,
+            0x1db510de,
+            false,
+            &mut diagnostics,
+            &mut source,
+            &mut time::session(false),
+            &mut time::NoClockPolicy { reset: false },
+        )
+        .unwrap();
+        assert_eq!(status, NvStatus::OK);
+        assert_eq!(declared, 512);
+        assert_eq!(output.as_ref().unwrap().as_slice(), gfx.as_slice());
+        assert_eq!(storage.freed, storage.requests.len());
     }
 }

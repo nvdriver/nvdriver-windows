@@ -572,6 +572,9 @@ impl<S: Storage> Attempt<S> {
             time,
         );
         crate::le::idx::copy(&mut state.diagnostics[0x164..0x1bc], &diagnostics);
+        // Stock `_nv059889rm` caller unconditionally records `declared` (`ACQUISITION_BYTES`
+        // when ACPI fails on a non-primary fallback image; verified by `rom_acpi_history_vectors.rs`
+        // `case4`).
         temporary.bytes = declared;
         let status = match result {
             Ok(status) => status,
