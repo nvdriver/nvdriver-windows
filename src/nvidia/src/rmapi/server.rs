@@ -2219,12 +2219,17 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             }
             let mut handle = start;
             let mut steps = 0;
-            let max_steps = self.clients.len();
-            while self.client_exists(handle) && steps <= max_steps {
+            let max_steps = self.clients.len() + 1;
+            while (self.client_exists(handle) || is_reserved_internal_client(handle))
+                && steps <= max_steps
+            {
                 handle = handle.wrapping_add(CLIENT_BUCKET_COUNT);
                 steps += 1;
             }
-            if handle & !CLIENT_INDEX_MASK == start & !CLIENT_INDEX_MASK {
+            if handle & !CLIENT_INDEX_MASK == start & !CLIENT_INDEX_MASK
+                && !self.client_exists(handle)
+                && !is_reserved_internal_client(handle)
+            {
                 self.client_index = index;
                 return Ok(handle);
             }
@@ -2365,8 +2370,8 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         }
         let client = self.clients[client_slot].expect("client slot is live");
         // _nv056299rm from here on.
-        if descriptor.flags & CLASS_KERNEL_PRIVILEGED != 0
-            || (descriptor.flags & CLASS_PRIVILEGED != 0 && !caller.admin)
+        if (descriptor.flags & CLASS_KERNEL_PRIVILEGED != 0 && !caller.is_kernel())
+            || (descriptor.flags & CLASS_PRIVILEGED != 0 && !caller.is_kernel() && !caller.admin)
         {
             return status::INSUFFICIENT_PERMISSIONS;
         }
@@ -3459,9 +3464,15 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         // converters above have no exported method of their own; they keep their synthetic
         // descriptor's answer.
         if !converted {
-            method.caller_check(caller.priv_level())?;
+            let unpriv_r615 = unprivileged_since_r615(request.cmd);
+            let priv_level = if unpriv_r615 && !caller.is_kernel() {
+                PrivLevel::UserRoot
+            } else {
+                caller.priv_level()
+            };
+            method.caller_check(priv_level)?;
             if !caller.is_kernel() {
-                user_control_access(method, caller.admin)?;
+                user_control_access(method, caller.admin || unpriv_r615)?;
             }
             // No MIG here: a MIG monitor client is let through only on a GSP-RM route that knows that MIG is on.
             if crate::rmapi::providers::kernel_rc::is_error_info_control(request.cmd)

@@ -3696,3 +3696,217 @@ fn privileged_status_follows_the_caller_and_the_client_class() {
         );
     }
 }
+
+#[test]
+fn kernel_caller_allocates_kernel_privileged_and_privileged_classes() {
+    let kernel = Caller {
+        owner: KERNEL_MODESET_OWNER,
+        admin: false,
+        ..CALLER
+    };
+    let admin = Caller {
+        admin: true,
+        ..CALLER
+    };
+    let mut server: Server<4, 64> = Server::new();
+    let mut objects = AnyClass {
+        destroyed: Vec::new(),
+    };
+
+    // Kernel caller (even with admin: false) can allocate both kernel-only (0x76) and privileged (0xc1) classes.
+    let (st, kroot) = alloc_as(&mut server, &mut objects, &kernel, (0, 0, 0, 0x41), &mut []);
+    assert_eq!(st, status::OK);
+    let (st, kdev) = alloc_as(
+        &mut server,
+        &mut objects,
+        &kernel,
+        (kroot, kroot, 0x10, 0x80),
+        &mut [0; 56],
+    );
+    assert_eq!(st, status::OK);
+    let (st, _) = alloc_as(
+        &mut server,
+        &mut objects,
+        &kernel,
+        (kroot, kdev, 0x11, 0x76),
+        &mut [],
+    );
+    assert_eq!(st, status::OK);
+    let (st, _) = alloc_as(
+        &mut server,
+        &mut objects,
+        &kernel,
+        (kroot, kdev, 0x12, 0xc1),
+        &mut [0; 304],
+    );
+    assert_eq!(st, status::OK);
+
+    // User admin caller is still refused kernel-only class 0x76, while allowed privileged class 0xc1.
+    let (st, aroot) = alloc_as(&mut server, &mut objects, &admin, (0, 0, 0, 0x41), &mut []);
+    assert_eq!(st, status::OK);
+    let (st, adev) = alloc_as(
+        &mut server,
+        &mut objects,
+        &admin,
+        (aroot, aroot, 0x20, 0x80),
+        &mut [0; 56],
+    );
+    assert_eq!(st, status::OK);
+    let (st, _) = alloc_as(
+        &mut server,
+        &mut objects,
+        &admin,
+        (aroot, adev, 0x21, 0x76),
+        &mut [],
+    );
+    assert_eq!(st, status::INSUFFICIENT_PERMISSIONS);
+    let (st, _) = alloc_as(
+        &mut server,
+        &mut objects,
+        &admin,
+        (aroot, adev, 0x22, 0xc1),
+        &mut [0; 304],
+    );
+    assert_eq!(st, status::OK);
+
+    // Non-admin user caller is refused both 0x76 and 0xc1.
+    let (st, uroot) = alloc_as(&mut server, &mut objects, &CALLER, (0, 0, 0, 0x41), &mut []);
+    assert_eq!(st, status::OK);
+    let (st, udev) = alloc_as(
+        &mut server,
+        &mut objects,
+        &CALLER,
+        (uroot, uroot, 0x30, 0x80),
+        &mut [0; 56],
+    );
+    assert_eq!(st, status::OK);
+    let (st, _) = alloc_as(
+        &mut server,
+        &mut objects,
+        &CALLER,
+        (uroot, udev, 0x31, 0x76),
+        &mut [],
+    );
+    assert_eq!(st, status::INSUFFICIENT_PERMISSIONS);
+    let (st, _) = alloc_as(
+        &mut server,
+        &mut objects,
+        &CALLER,
+        (uroot, udev, 0x32, 0xc1),
+        &mut [0; 304],
+    );
+    assert_eq!(st, status::INSUFFICIENT_PERMISSIONS);
+}
+
+#[test]
+fn generated_client_handle_skips_reserved_internal_client() {
+    let mut server: Server<4, 64> = Server::new();
+    // Repeatedly allocating and freeing one client advances client_index up to 0xf000
+    // (0xc1d0_f000 is reserved by is_reserved_internal_client).
+    for _ in 0..0xf000u32 {
+        let (st, handle) = alloc_as(
+            &mut server,
+            &mut NoObjects,
+            &CALLER,
+            (0, 0, 0, 0x41),
+            &mut [],
+        );
+        assert_eq!(st, status::OK);
+        assert!(!is_reserved_internal_client(handle));
+        assert!(server.free_client_by_handle(handle, &mut NoObjects));
+    }
+    let (st, handle) = alloc_as(
+        &mut server,
+        &mut NoObjects,
+        &CALLER,
+        (0, 0, 0, 0x41),
+        &mut [],
+    );
+    assert_eq!(st, status::OK);
+    assert!(!is_reserved_internal_client(handle));
+    assert_eq!(handle, 0xc1d0_f400);
+}
+
+#[test]
+fn r580_server_control_admits_unprivileged_since_r615_for_non_admin() {
+    use crate::rmapi::abi;
+    struct AbiGuard;
+    impl Drop for AbiGuard {
+        fn drop(&mut self) {
+            abi::set_thread_override(None);
+        }
+    }
+    abi::set_thread_override(Some(abi::Abi::R580));
+    let _guard = AbiGuard;
+
+    let mut server: Server<4, 64> = Server::new();
+    let mut objects = Reached(0);
+    let (st, root) = alloc_as(&mut server, &mut objects, &CALLER, (0, 0, 0, 0x41), &mut []);
+    assert_eq!(st, status::OK);
+    let (st, dev) = alloc_as(
+        &mut server,
+        &mut objects,
+        &CALLER,
+        (root, root, 0x10, 0x80),
+        &mut [0; 56],
+    );
+    assert_eq!(st, status::OK);
+    let (st, subdev) = alloc_as(
+        &mut server,
+        &mut objects,
+        &CALLER,
+        (root, dev, 0x11, 0x2080),
+        &mut [0; 4],
+    );
+    assert_eq!(st, status::OK);
+
+    // 0x2080_2a0c is PRIVILEGED in the 580 table but relaxed under unprivileged_since_r615.
+    let mut params = [0u8; 12];
+    let mut writes = UserWrites::default();
+    let req = Control {
+        client: root,
+        object: subdev,
+        cmd: 0x2080_2a0c,
+        flags: 0,
+        params_size: 12,
+        pointer_nonnull: true,
+    };
+    assert_eq!(
+        server.control(
+            &CALLER,
+            &req,
+            &mut params,
+            &EMPTY,
+            &mut objects,
+            &mut writes
+        ),
+        status::OK
+    );
+    assert_eq!(objects.0, 1);
+
+    // A still-privileged 580 control (0x2080_e61e, PMGR limit set) remains refused to non-admin users.
+    let priv_size = control_info(0x2080_e61e)
+        .expect("0x2080_e61e in R580")
+        .param_size;
+    let mut priv_params = std::vec![0u8; priv_size as usize];
+    let priv_req = Control {
+        client: root,
+        object: subdev,
+        cmd: 0x2080_e61e,
+        flags: 0,
+        params_size: priv_size,
+        pointer_nonnull: true,
+    };
+    assert_eq!(
+        server.control(
+            &CALLER,
+            &priv_req,
+            &mut priv_params,
+            &EMPTY,
+            &mut objects,
+            &mut writes
+        ),
+        status::INSUFFICIENT_PERMISSIONS
+    );
+    assert_eq!(objects.0, 1);
+}
