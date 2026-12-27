@@ -316,6 +316,65 @@ impl Wire for RmFree {
     }
 }
 
+/// Legacy RM ioctl request numbers matching `nv-rs-abi`.
+pub const RM_CONTROL_IOCTL: u32 = 0xc020_462a;
+pub const RM_ALLOC_IOCTL: u32 = 0xc030_462b;
+pub const RM_FREE_IOCTL: u32 = 0xc010_4629;
+
+/// Card inventory record (72 bytes, layout-compatible with `nv-rs-abi::CardInfo`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(C)]
+pub struct CardInfo {
+    pub valid: u8,
+    pub pci_info: PciInfo,
+    pub gpu_id: u32,
+    pub interrupt_line: u16,
+    pub reg_address: u64,
+    pub reg_size: u64,
+    pub fb_address: u64,
+    pub fb_size: u64,
+    pub minor_number: u32,
+    pub dev_name: [u8; 10],
+}
+
+impl Wire for CardInfo {
+    const SIZE: usize = 72;
+
+    fn decode(bytes: &[u8]) -> Result<Self, WireError> {
+        check(bytes, Self::SIZE)?;
+        let mut dev_name = [0u8; 10];
+        dev_name.copy_from_slice(&bytes[60..70]);
+        Ok(Self {
+            valid: bytes[0],
+            pci_info: PciInfo::decode(&bytes[4..16])?,
+            gpu_id: u32::from_le_bytes(bytes[16..20].try_into().unwrap()),
+            interrupt_line: u16::from_le_bytes(bytes[20..22].try_into().unwrap()),
+            reg_address: u64::from_le_bytes(bytes[24..32].try_into().unwrap()),
+            reg_size: u64::from_le_bytes(bytes[32..40].try_into().unwrap()),
+            fb_address: u64::from_le_bytes(bytes[40..48].try_into().unwrap()),
+            fb_size: u64::from_le_bytes(bytes[48..56].try_into().unwrap()),
+            minor_number: u32::from_le_bytes(bytes[56..60].try_into().unwrap()),
+            dev_name,
+        })
+    }
+
+    fn encode(&self, bytes: &mut [u8]) -> Result<(), WireError> {
+        check(bytes, Self::SIZE)?;
+        bytes.fill(0);
+        bytes[0] = self.valid;
+        self.pci_info.encode(&mut bytes[4..16])?;
+        bytes[16..20].copy_from_slice(&self.gpu_id.to_le_bytes());
+        bytes[20..22].copy_from_slice(&self.interrupt_line.to_le_bytes());
+        bytes[24..32].copy_from_slice(&self.reg_address.to_le_bytes());
+        bytes[32..40].copy_from_slice(&self.reg_size.to_le_bytes());
+        bytes[40..48].copy_from_slice(&self.fb_address.to_le_bytes());
+        bytes[48..56].copy_from_slice(&self.fb_size.to_le_bytes());
+        bytes[56..60].copy_from_slice(&self.minor_number.to_le_bytes());
+        bytes[60..70].copy_from_slice(&self.dev_name);
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -368,6 +427,19 @@ mod tests {
         assert_eq!(offset_of!(RmFree, h_parent), 4);
         assert_eq!(offset_of!(RmFree, h_object), 8);
         assert_eq!(offset_of!(RmFree, status), 12);
+
+        assert_eq!(size_of::<CardInfo>(), 72);
+        assert_eq!(align_of::<CardInfo>(), 8);
+        assert_eq!(offset_of!(CardInfo, valid), 0);
+        assert_eq!(offset_of!(CardInfo, pci_info), 4);
+        assert_eq!(offset_of!(CardInfo, gpu_id), 16);
+        assert_eq!(offset_of!(CardInfo, interrupt_line), 20);
+        assert_eq!(offset_of!(CardInfo, reg_address), 24);
+        assert_eq!(offset_of!(CardInfo, reg_size), 32);
+        assert_eq!(offset_of!(CardInfo, fb_address), 40);
+        assert_eq!(offset_of!(CardInfo, fb_size), 48);
+        assert_eq!(offset_of!(CardInfo, minor_number), 56);
+        assert_eq!(offset_of!(CardInfo, dev_name), 60);
     }
 
     #[test]
@@ -424,5 +496,11 @@ mod tests {
         let ctrl = RmControl::decode(&[0x5a; RmControl::SIZE]).unwrap();
         ctrl.encode(&mut cbuf).unwrap();
         assert_eq!(RmControl::decode(&cbuf).unwrap(), ctrl);
+
+        assert!(CardInfo::decode(&[0; CardInfo::SIZE - 1]).is_err());
+        let card = CardInfo::decode(&[0xa5; CardInfo::SIZE]).unwrap();
+        let mut kbuf = [0u8; CardInfo::SIZE];
+        card.encode(&mut kbuf).unwrap();
+        assert_eq!(CardInfo::decode(&kbuf).unwrap(), card);
     }
 }
