@@ -203,13 +203,28 @@ pub fn reset<I: Io>(
     Ok(result)
 }
 
+/// PCIe bus-drop (`0xffff_ffff`) and NVIDIA PRI fault words (`0xbad0_xxxx`..=`0xbadf_xxxx`)
+/// can have bit 4 (`HALTED`) set and must never be mistaken for a confirmed Falcon halt.
+const fn is_pri_fault_word(value: u32) -> bool {
+    value == u32::MAX || (value & 0xfff0_0000) == 0xbad0_0000
+}
+
 /// _nv028782rm with the HS runner's default duration and flags. A halt read
 /// precedes the timeout check. Return the last timer status, or OK when
 /// the first read finds HALTED. TIMEOUT ends the loop immediately.
+/// PCIe/PRI fault words return `Err(NvStatus::GPU_IS_LOST)` so callers retain
+/// resources until halt or reset is confirmed.
 pub fn wait_halt<I: Io>(io: &mut I) -> Result<NvStatus, NvStatus> {
     let mut timer = io.timeout_start()?;
     let mut status = NvStatus::OK;
-    while io.read32(BASE + 0x100)? & 0x10 == 0 {
+    loop {
+        let cpuctl = io.read32(BASE + 0x100)?;
+        if is_pri_fault_word(cpuctl) {
+            return Err(NvStatus::GPU_IS_LOST);
+        }
+        if cpuctl & 0x10 != 0 {
+            break;
+        }
         status = io.timeout_check(&mut timer, 0x76)?;
         if status == TIMEOUT {
             break;

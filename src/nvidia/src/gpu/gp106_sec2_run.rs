@@ -5,10 +5,22 @@ use super::{gp106_sec2_boot as boot, gp106_sec2_control as control};
 use crate::mmu::gp106_sec2::Mapping;
 use nv_win_abi::NvStatus;
 
+/// Sub-allocations acquired during [`Services::create_space`], recorded as
+/// each substep succeeds so partial allocations are retired by
+/// [`State::finish`] on either an executed or transport error.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SpaceStages {
+    pub instance: bool,
+    pub space: bool,
+    pub pinned: bool,
+}
+
 pub trait Services: control::Retire {
     /// _nv028420rm: instance, address space, root pin and instance PDB.
-    /// Partial allocations must remain owned on either kind of failure.
-    fn create_space(&mut self) -> Result<NvStatus, NvStatus>;
+    /// Partial allocations must remain owned on either kind of failure and be
+    /// recorded in `acquired` as each substep completes so [`State::finish`]
+    /// can retire them.
+    fn create_space(&mut self, acquired: &mut SpaceStages) -> Result<NvStatus, NvStatus>;
     /// _nv028379rm: install the HS mapping and complete its visibility chain.
     /// The supplied descriptor already contains the single-VA fixups.
     fn map_image(&mut self) -> Result<NvStatus, NvStatus>;
@@ -103,6 +115,10 @@ impl State {
                 self.completion = Some(NvStatus::OK);
                 return Ok(NvStatus::OK);
             }
+            if self.submitted {
+                self.completion = Some(NvStatus::OK);
+                return Ok(NvStatus::OK);
+            }
             return Err(Error::State);
         }
         self.irq_restored = false;
@@ -186,7 +202,12 @@ pub fn run<I: Services>(
     state.saved_irq = Some(io.read32(boot::BASE + 4)?);
     let outcome = (|| {
         io.write32(boot::BASE + 4, 0)?;
-        let status = io.create_space()?;
+        let mut stages = SpaceStages::default();
+        let created = io.create_space(&mut stages);
+        state.resources.instance |= stages.instance;
+        state.resources.space |= stages.space;
+        state.resources.pinned |= stages.pinned;
+        let status = created?;
         if status != NvStatus::OK {
             return Err(Error::Executed(status));
         }

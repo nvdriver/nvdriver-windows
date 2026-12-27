@@ -406,3 +406,69 @@ fn reset_rejects_an_absent_or_ambiguous_enable_mask_before_io() {
     );
     assert_eq!(bus.events.len(), 1);
 }
+
+#[test]
+fn wait_halt_and_finish_reject_pri_fault_words_and_retain_resources() {
+    struct FaultBus {
+        cpuctl: u32,
+        retired: bool,
+        writes: usize,
+    }
+    impl RegisterIo for FaultBus {
+        fn read32(&mut self, address: u32) -> Result<u32, NvStatus> {
+            assert_eq!(address, BASE + 0x100);
+            Ok(self.cpuctl)
+        }
+        fn write32(&mut self, _address: u32, _value: u32) -> Result<(), NvStatus> {
+            self.writes += 1;
+            Ok(())
+        }
+    }
+    impl Io for FaultBus {
+        type Timer = ();
+        fn timeout_start(&mut self) -> Result<(), NvStatus> {
+            Ok(())
+        }
+        fn timeout_check(&mut self, _: &mut (), _line: u32) -> Result<NvStatus, NvStatus> {
+            Ok(NvStatus::OK)
+        }
+        fn delay_us(&mut self, _us: u32) -> Result<(), NvStatus> {
+            Ok(())
+        }
+    }
+    impl Retire for FaultBus {
+        fn unmap_image(&mut self) -> Result<(), NvStatus> {
+            self.retired = true;
+            Ok(())
+        }
+        fn unpin_space(&mut self) -> Result<(), NvStatus> {
+            self.retired = true;
+            Ok(())
+        }
+        fn destroy_space(&mut self) -> Result<(), NvStatus> {
+            self.retired = true;
+            Ok(())
+        }
+        fn release_instance(&mut self) -> Result<(), NvStatus> {
+            self.retired = true;
+            Ok(())
+        }
+    }
+
+    for fault in [u32::MAX, 0xbadf_0010, 0xbad0_0010] {
+        let mut bus = FaultBus {
+            cpuctl: fault,
+            retired: false,
+            writes: 0,
+        };
+        assert_eq!(wait_halt(&mut bus), Err(NvStatus::GPU_IS_LOST));
+
+        let mut state = running(true);
+        assert_eq!(finish(&mut bus, &mut state), Err(NvStatus::GPU_IS_LOST));
+        assert!(
+            !bus.retired && bus.writes == 0,
+            "fault word {fault:#x} must not retire resources or clear IRQ"
+        );
+        assert_eq!(state, running(true));
+    }
+}
