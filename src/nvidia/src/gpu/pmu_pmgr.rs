@@ -6,11 +6,11 @@
 //!   - `BOARDOBJ_GRP_CMD` (`func = 0`, `_nv012207rm` `0x6ab1490`)
 //!   - `PMGR_LOAD` (`func = 2`, `_nv051627rm` `0x6abe2a0`, `rpc_size = 0x14`)
 //!   - `PWR_MONITOR_GET_STATUS` (`func = 8`, `_nv051622rm` `0x6abe7e0`, `rpc_size = 0x294`)
-//!   - Super-surface `CMD_SET` regions (GV100 `0x20_7a00`):
-//!     - `PWR_DEVICE` (`classId = 0x28`, `_nv051697rm` `0x6ac4a60`): `off=0x0203b0, hdr=0x30, entry=0x150, fb=0x3240`
-//!     - `PWR_CHANNEL` (`classId = 0x29`, `_nv053485rm` `0x6acb430`): `off=0x01bcf0, hdr=0xa0, entry=0x1e0, fb=0x46c0`
+//!   - Super-surface `CMD_SET` regions (GV100 `0x20_7a00`, matching `gv100_pmu_tables::GROUPS[5..9]`):
 //!     - `PWR_EQUATION` (`classId = 0x26`, `_nv053467rm` `0x6ac44d0`): `off=0x01b0d0, hdr=0x10, entry=0x30, fb=0x0610`
-//!     - `PWR_POLICY` (`classId = 0x27`, `_nv053437rm` `0x6ac3260`): `off=0x0132b0, hdr=0x20, entry=0x3f0, fb=0x7e20`
+//!     - `PWR_SENSOR` (`classId = 0x27`, `gv100_pmu_tables::pwr_sensor`): `off=0x0132b0, hdr=0x20, entry=0x3f0, fb=0x7e20`
+//!     - `PWR_DEVICE` (`classId = 0x28`, `_nv051697rm` `0x6ac4a60` / `gv100_pmu_tables::pwr_device`): `off=0x0203b0, hdr=0x30, entry=0x150, fb=0x3240`
+//!     - `PWR_POLICY` (`classId = 0x29`, `_nv053437rm` `0x6ac3260` / `gv100_pmu_tables::pwr_policy`): `off=0x01bcf0, hdr=0xa0, entry=0x1e0, fb=0x46c0`
 //! - Hardware GPU & Memory utilization counters (`_nv050960rm` `0x6a5c670`, `_nv050374rm` `0x6a5c190`):
 //!   - `NV_PPWR_PMU_IDLE_MASK(i)  = 0x10a504 + i * 0x10`
 //!   - `NV_PPWR_PMU_IDLE_COUNT(i) = 0x10a508 + i * 0x10` (read `& 0x7fff_ffff`, write `0x8000_0000` to reset)
@@ -26,22 +26,28 @@ pub const FUNC_PMGR_LOAD: u8 = 0x02;
 /// `RM_PMU_RPC_ID_PMGR_PWR_MONITOR_GET_STATUS` (`_nv051622rm` `0x6abe7e0`).
 pub const FUNC_PWR_MONITOR_GET_STATUS: u8 = 0x08;
 
-/// BOARDOBJGRP class IDs for `RM_PMU_UNIT_PMGR`.
+/// BOARDOBJGRP class IDs for `RM_PMU_UNIT_PMGR` (aligned with `gv100_pmu_tables::GROUPS[5..9]`).
 pub const CLASS_PWR_EQUATION: u8 = 0x26;
-pub const CLASS_PWR_POLICY: u8 = 0x27;
+pub const CLASS_PWR_SENSOR: u8 = 0x27;
 pub const CLASS_PWR_DEVICE: u8 = 0x28;
-pub const CLASS_PWR_CHANNEL: u8 = 0x29;
+pub const CLASS_PWR_POLICY: u8 = 0x29;
 
 /// GV100 super-surface offsets & sizes for `PMGR` BOARDOBJGRPs (`CMD_SET`).
+pub const SS_OFF_PWR_EQUATION_SET: u32 = 0x0001_b0d0;
+pub const SS_SIZE_PWR_EQUATION_SET: u32 = 0x0610;
+
+pub const SS_OFF_PWR_SENSOR_SET: u32 = 0x0001_32b0;
+pub const SS_SIZE_PWR_SENSOR_SET: u32 = 0x7e20;
+
 pub const SS_OFF_PWR_DEVICE_SET: u32 = 0x0002_03b0;
 pub const SS_SIZE_PWR_DEVICE_SET: u32 = 0x3240;
 pub const PWR_DEVICE_HDR_BYTES: usize = 0x30;
 pub const PWR_DEVICE_ENTRY_BYTES: usize = 0x150;
 
-pub const SS_OFF_PWR_CHANNEL_SET: u32 = 0x0001_bcf0;
-pub const SS_SIZE_PWR_CHANNEL_SET: u32 = 0x46c0;
-pub const PWR_CHANNEL_HDR_BYTES: usize = 0xa0;
-pub const PWR_CHANNEL_ENTRY_BYTES: usize = 0x1e0;
+pub const SS_OFF_PWR_POLICY_SET: u32 = 0x0001_bcf0;
+pub const SS_SIZE_PWR_POLICY_SET: u32 = 0x46c0;
+pub const PWR_POLICY_HDR_BYTES: usize = 0xa0;
+pub const PWR_POLICY_ENTRY_BYTES: usize = 0x1e0;
 
 /// Exact RPC buffer sizes (`_nv051627rm` = `0x14`, `_nv051622rm` = `0x294`).
 pub const RPC_SIZE_BOARDOBJGRP_CMD: usize = 0x14;
@@ -909,6 +915,41 @@ mod tests {
         assert_eq!(r.pwr_avg_mw, 245_500);
         assert_eq!(r.volt_avg_uv, 12_000_000);
         assert_eq!(r.curr_avg_ma, 20_458);
+
+        // Cross-check PMGR class IDs and super-surface regions against gv100_pmu_tables::GROUPS.
+        let groups = &crate::gpu::gv100_pmu_tables::GROUPS;
+        assert_eq!(
+            (groups[5].class, groups[5].surface, groups[5].region),
+            (
+                CLASS_PWR_EQUATION,
+                SS_OFF_PWR_EQUATION_SET,
+                SS_SIZE_PWR_EQUATION_SET
+            )
+        );
+        assert_eq!(
+            (groups[6].class, groups[6].surface, groups[6].region),
+            (
+                CLASS_PWR_SENSOR,
+                SS_OFF_PWR_SENSOR_SET,
+                SS_SIZE_PWR_SENSOR_SET
+            )
+        );
+        assert_eq!(
+            (groups[7].class, groups[7].surface, groups[7].region),
+            (
+                CLASS_PWR_DEVICE,
+                SS_OFF_PWR_DEVICE_SET,
+                SS_SIZE_PWR_DEVICE_SET
+            )
+        );
+        assert_eq!(
+            (groups[8].class, groups[8].surface, groups[8].region),
+            (
+                CLASS_PWR_POLICY,
+                SS_OFF_PWR_POLICY_SET,
+                SS_SIZE_PWR_POLICY_SET
+            )
+        );
     }
 
     #[test]

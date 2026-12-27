@@ -1631,12 +1631,12 @@ pub const GV100_VF_INIT_SEQUENCE: [VfInitStep; 10] = [
     VfInitStep {
         unit_id: super::pmu_vfe::UNIT_PERF,
         func_id: FUNC_BOARDOBJ_GRP_CMD,
-        class_id: 0x01, // PERF VFE_VAR
+        class_id: super::pmu_vfe::CLASS_VFE_VAR,
     },
     VfInitStep {
         unit_id: super::pmu_vfe::UNIT_PERF,
         func_id: FUNC_BOARDOBJ_GRP_CMD,
-        class_id: 0x02, // PERF VFE_EQU
+        class_id: super::pmu_vfe::CLASS_VFE_EQU,
     },
     VfInitStep {
         unit_id: UNIT_THERM,
@@ -2616,6 +2616,22 @@ mod tests {
         assert_eq!(
             GV100_VF_INIT_SEQUENCE[0].unit_id,
             crate::gpu::pmu_vfe::UNIT_PERF
+        );
+        assert_eq!(
+            GV100_VF_INIT_SEQUENCE[0].class_id,
+            crate::gpu::pmu_vfe::CLASS_VFE_VAR
+        );
+        assert_eq!(
+            GV100_VF_INIT_SEQUENCE[0].class_id,
+            crate::gpu::gv100_pmu_tables::GROUPS[2].class
+        );
+        assert_eq!(
+            GV100_VF_INIT_SEQUENCE[1].class_id,
+            crate::gpu::pmu_vfe::CLASS_VFE_EQU
+        );
+        assert_eq!(
+            GV100_VF_INIT_SEQUENCE[1].class_id,
+            crate::gpu::gv100_pmu_tables::GROUPS[3].class
         );
         assert_eq!(GV100_VF_INIT_SEQUENCE[2].unit_id, UNIT_THERM);
         assert_eq!(GV100_VF_INIT_SEQUENCE[2].class_id, CLASS_THERM_DEVICE);

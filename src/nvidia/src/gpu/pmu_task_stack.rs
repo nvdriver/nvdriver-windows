@@ -11,12 +11,12 @@
 //!    (`NDIV = 204`) with strict voltage-before-frequency ramping.
 
 pub use crate::gpu::pmu_clk_groups::UNIT_CLK;
-use crate::gpu::pmu_pmgr::{FUNC_PMGR_LOAD, UNIT_PMGR};
-pub use crate::gpu::pmu_vfe::{FUNC_VFE_LOAD, UNIT_PERF};
+use crate::gpu::pmu_pmgr::{build_pmgr_load_rpc, FUNC_PMGR_LOAD, RPC_SIZE_PMGR_LOAD, UNIT_PMGR};
+pub use crate::gpu::pmu_vfe::{build_gv100_vfe_load_rpc, FUNC_VFE_LOAD, UNIT_PERF};
 pub use crate::gpu::pmu_volt::UNIT_THERM;
 use crate::gpu::pmu_volt::{
-    clamp_safe_volt_uv, target_volt_uv_for_ndiv, BOOT_VOLT_UV, FUNC_VOLT_LOAD, MAX_VOLT_STEP_UV,
-    UNIT_VOLT,
+    build_volt_load_rpc, clamp_safe_volt_uv, target_volt_uv_for_ndiv, BOOT_VOLT_UV, FUNC_VOLT_LOAD,
+    MAX_VOLT_STEP_UV, RPC_SIZE_VOLT_LOAD, UNIT_VOLT,
 };
 use nv_win_abi::NvStatus;
 
@@ -25,6 +25,10 @@ pub const FUNC_BOARDOBJ_GRP_CMD: u8 = 0x00;
 pub const FUNC_THERM_LOAD: u8 = 0x02;
 pub const FUNC_CLK_LOAD: u8 = 0x02;
 pub const FUNC_PERF_LOAD: u8 = 0x04;
+
+/// Maximum wire size of a PMU task-stack load RPC (`0x14` bytes for VFE/PMGR/THERM/CLK/PERF,
+/// `0x10` bytes for VOLT).
+pub const MAX_LOAD_RPC_BYTES: usize = 0x14;
 
 /// GV100 Tesla V100-SXM2 hardware power limit bounds (milliwatts).
 pub const V100_MIN_POWER_LIMIT_MW: u32 = 100_000; // 100 W
@@ -74,14 +78,23 @@ impl PmuTaskStage {
         }
     }
 
+    /// Exact wire length in bytes of the stage's load RPC matching the companion builders.
+    pub const fn load_rpc_bytes(self) -> usize {
+        match self {
+            Self::Volt => RPC_SIZE_VOLT_LOAD,
+            Self::Vfe | Self::Pmgr | Self::Therm | Self::Clk | Self::Perf => RPC_SIZE_PMGR_LOAD,
+        }
+    }
+
     pub const fn bit(self) -> u8 {
         1u8 << (self as u8)
     }
 }
 
-/// Compact 16-byte PMU RPC load command envelope.
+/// PMU RPC load command envelope backed by the verified companion wire builders.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PmuLoadRpc {
+    pub stage: PmuTaskStage,
     pub unit_id: u8,
     pub func_id: u8,
     pub flags: u8,
@@ -92,26 +105,57 @@ pub struct PmuLoadRpc {
 
 impl PmuLoadRpc {
     pub const fn for_stage(stage: PmuTaskStage) -> Self {
+        let arg0 = match stage {
+            PmuTaskStage::Volt | PmuTaskStage::Pmgr => 0,
+            PmuTaskStage::Vfe | PmuTaskStage::Therm | PmuTaskStage::Clk | PmuTaskStage::Perf => 1,
+        };
         Self {
+            stage,
             unit_id: stage.unit_id(),
             func_id: stage.load_func_id(),
             flags: 0,
             flcn_status: 0,
-            payload_size: 0x10,
-            arg0: 1, // bLoad = NV_TRUE
+            payload_size: stage.load_rpc_bytes() as u16,
+            arg0,
         }
     }
 
-    pub fn encode(&self, out: &mut [u8; 16]) {
-        // Exact stock 580.178.04 RPC header (`_nv060702rm`, `_nv052461rm`):
-        // [0] = flags, [1] = unit_id, [2] = func_id, [3] = flcn_status.
+    /// Encodes the exact stock 580.178.04 PMU load RPC into `out` and returns the wire length
+    /// (`0x10` bytes for `Volt`, `0x14` bytes for `Vfe`/`Pmgr`/`Therm`/`Clk`/`Perf`).
+    ///
+    /// Delegates `Vfe`, `Volt`, and `Pmgr` directly to their verified companion builders
+    /// (`pmu_vfe::build_gv100_vfe_load_rpc`, `pmu_volt::build_volt_load_rpc`,
+    /// `pmu_pmgr::build_pmgr_load_rpc`), and uses the matching 16-byte `RM_PMU_RPC_HEADER`
+    /// (`[0]=flags, [1]=unit_id, [2]=func_id, [3]=flcn_status`, bytes `4..0x10` zeroed) plus
+    /// `+0x10` payload word for `Therm`/`Clk`/`Perf`.
+    pub fn encode(&self, out: &mut [u8; MAX_LOAD_RPC_BYTES]) -> usize {
         crate::le::idx::zero(out);
+        let len = match self.stage {
+            PmuTaskStage::Vfe => {
+                let rpc = build_gv100_vfe_load_rpc(self.arg0 != 0);
+                out.copy_from_slice(&rpc);
+                rpc.len()
+            }
+            PmuTaskStage::Volt => {
+                let rpc = build_volt_load_rpc();
+                out[..rpc.len()].copy_from_slice(&rpc);
+                rpc.len()
+            }
+            PmuTaskStage::Pmgr => {
+                let rpc = build_pmgr_load_rpc(self.arg0);
+                out.copy_from_slice(&rpc);
+                rpc.len()
+            }
+            PmuTaskStage::Therm | PmuTaskStage::Clk | PmuTaskStage::Perf => {
+                out[1] = self.unit_id;
+                out[2] = self.func_id;
+                crate::le::set::u32(out, 0x10, self.arg0);
+                MAX_LOAD_RPC_BYTES
+            }
+        };
         out[0] = self.flags;
-        out[1] = self.unit_id;
-        out[2] = self.func_id;
         out[3] = self.flcn_status;
-        crate::le::set::u16(out, 4, self.payload_size);
-        crate::le::set::u32(out, 8, self.arg0);
+        len
     }
 }
 
@@ -229,8 +273,9 @@ mod tests {
         // Out-of-order VOLT load before VFE/THERM must fail.
         assert_eq!(stack.mark_stage_loaded(PmuTaskStage::Volt), NvStatus(0x40));
         for stage in PmuTaskStage::ORDER {
-            let mut buf = [0u8; 16];
-            PmuLoadRpc::for_stage(stage).encode(&mut buf);
+            let mut buf = [0u8; MAX_LOAD_RPC_BYTES];
+            let len = PmuLoadRpc::for_stage(stage).encode(&mut buf);
+            assert_eq!(len, stage.load_rpc_bytes());
             assert_eq!(buf[0], 0);
             assert_eq!(buf[1], stage.unit_id());
             assert_eq!(buf[2], stage.load_func_id());
@@ -243,7 +288,7 @@ mod tests {
         assert_eq!(stack.set_power_limit_mw(250_000), NvStatus::OK);
         assert_eq!(stack.power_limit_mw, 250_000);
 
-        // Ramp UP from 172 (1290 MHz, 750 mV) to 204 (1530 MHz, 862.5 mV):
+        // Ramp UP from 172 (1290 MHz, 750 mV) to 204 (1530 MHz, 900 mV):
         // voltage steps MUST precede SetGpcNdiv(204).
         let mut steps = [VfStep::SetGpcNdiv(0); 16];
         let count = stack.plan_vf_transition(204, &mut steps);
@@ -263,11 +308,27 @@ mod tests {
             assert!(matches!(s, VfStep::SetVoltageUv(_)));
         }
 
-        // Cross-check encoded load RPC unit/func bytes against companion encoders.
-        let mut vfe_buf = [0u8; 16];
-        PmuLoadRpc::for_stage(PmuTaskStage::Vfe).encode(&mut vfe_buf);
-        let stock_vfe = crate::gpu::pmu_vfe::build_gv100_vfe_load_rpc(true);
-        assert_eq!(&vfe_buf[..3], &stock_vfe[..3]);
+        // Cross-check complete encoded wire requests byte-for-byte against companion builders.
+        let mut buf = [0u8; MAX_LOAD_RPC_BYTES];
+        let vfe_len = PmuLoadRpc::for_stage(PmuTaskStage::Vfe).encode(&mut buf);
+        assert_eq!(&buf[..vfe_len], &build_gv100_vfe_load_rpc(true)[..]);
+
+        let mut vfe_unload = PmuLoadRpc::for_stage(PmuTaskStage::Vfe);
+        vfe_unload.arg0 = 0;
+        let vfe_unload_len = vfe_unload.encode(&mut buf);
+        assert_eq!(&buf[..vfe_unload_len], &build_gv100_vfe_load_rpc(false)[..]);
+
+        let volt_len = PmuLoadRpc::for_stage(PmuTaskStage::Volt).encode(&mut buf);
+        assert_eq!(&buf[..volt_len], &build_volt_load_rpc()[..]);
+
+        let pmgr_len = PmuLoadRpc::for_stage(PmuTaskStage::Pmgr).encode(&mut buf);
+        assert_eq!(&buf[..pmgr_len], &build_pmgr_load_rpc(0)[..]);
+
+        let mut pmgr_patched = PmuLoadRpc::for_stage(PmuTaskStage::Pmgr);
+        pmgr_patched.arg0 = 0x55;
+        let pmgr_patched_len = pmgr_patched.encode(&mut buf);
+        assert_eq!(&buf[..pmgr_patched_len], &build_pmgr_load_rpc(0x55)[..]);
+
         assert_eq!(
             PmuTaskStage::Clk.unit_id(),
             crate::gpu::pmu_clk_groups::UNIT_CLK
