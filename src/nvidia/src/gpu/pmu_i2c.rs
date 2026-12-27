@@ -283,9 +283,11 @@ mod tests {
             msg[0x16] = msg_status;
             // Compute 16-bit additive two's-complement checksum over the covered MSGQ frame.
             let covered = ((usize::from(length) + 7) & !3).min(msg.len());
-            let sum = msg[..covered].chunks_exact(2).fold(0u16, |acc, w| {
-                acc.wrapping_add(u16::from_le_bytes([w[0], w[1]]))
-            });
+            let sum = msg[..covered]
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .fold(0u16, |acc, w| acc.wrapping_add(u16::from_le_bytes(*w)));
             msg[0x0e..0x10].copy_from_slice(&sum.wrapping_neg().to_le_bytes());
             let off = pmu_fbq::MSGQ_OFFSET as usize
                 + (self.msgq_head as usize) * (pmu_fbq::MESSAGE_ELEMENT as usize);
