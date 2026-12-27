@@ -778,3 +778,126 @@ pub fn dispatch(cmd: u32, params: &mut [u8]) -> Option<NvStatus> {
     };
     Some(st)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::rmapi::nvml_ctrl::PerfTestSpec;
+
+    #[test]
+    fn dispatch_checks_buffer_lengths_and_returns_expected_statuses() {
+        let mut short = [0xa5u8; 3];
+        assert_eq!(
+            dispatch(CMD_DEV_CIPHER_SESSION_KEY_STATUS, &mut short),
+            Some(status::INVALID_PARAM_STRUCT)
+        );
+        assert_eq!(short, [0xa5; 3]);
+
+        let mut ok_buf = [0xa5u8; 4];
+        assert_eq!(
+            dispatch(CMD_DEV_CIPHER_SESSION_KEY_STATUS, &mut ok_buf),
+            Some(status::OK)
+        );
+        assert_eq!(ok_buf, [0; 4]);
+
+        let mut empty = [];
+        assert_eq!(
+            dispatch(CMD_DEV_CIPHER_AES_ENCRYPT, &mut empty),
+            Some(status::INVALID_DEVICE)
+        );
+        assert_eq!(
+            dispatch(CMD_INTERNAL_PERF_CHECK_1FF8, &mut empty),
+            Some(status::INVALID_STATE)
+        );
+        assert_eq!(
+            dispatch(CMD_INTERNAL_NVLINK_GET_830, &mut empty),
+            Some(status::INVALID_ARGUMENT)
+        );
+        assert_eq!(
+            dispatch(CMD_PERF_GENERIC_A0B2, &mut empty),
+            Some(status::UNKNOWN_ESCAPE)
+        );
+        assert_eq!(
+            dispatch(CMD_NVLINK_UNSUP_3047, &mut empty),
+            Some(status::NOT_SUPPORTED)
+        );
+        assert_eq!(dispatch(0xdead_beef, &mut empty), None);
+    }
+
+    #[test]
+    fn perf_get_info_a034_preserves_padding_bytes_and_checks_length() {
+        let mut short = [0x5au8; 19];
+        assert_eq!(
+            perf_get_info_a034(&mut short, None),
+            status::INVALID_PARAM_STRUCT
+        );
+        assert_eq!(short, [0x5a; 19]);
+
+        let mut params = [0x5au8; 20];
+        assert_eq!(perf_get_info_a034(&mut params, None), status::OK);
+        assert_eq!(&params[0..6], &[0; 6]);
+        assert_eq!(&params[6..8], &[0x5a, 0x5a]);
+        assert_eq!(&params[8..20], &[0; 12]);
+
+        let mut reply = [0u8; 20];
+        for (i, b) in reply.iter_mut().enumerate() {
+            *b = (i as u8) + 1;
+        }
+        let spec = PerfTestSpec { reply };
+        let mut populated = [0xeeu8; 20];
+        assert_eq!(perf_get_info_a034(&mut populated, Some(&spec)), status::OK);
+        assert_eq!(&populated[0..6], &reply[0..6]);
+        assert_eq!(&populated[6..8], &[0xee, 0xee]);
+        assert_eq!(&populated[8..20], &reply[8..20]);
+    }
+
+    #[test]
+    fn sparse_texture_volt_and_lpwr_handlers_check_sizes_and_preserve_unmodified_bytes() {
+        let mut short = [0x33u8; 11];
+        assert_eq!(
+            dev_gpu_get_sparse_texture_compute_mode(&mut short, 0x120, 4, 4 << 30),
+            status::INVALID_PARAM_STRUCT
+        );
+        assert_eq!(short, [0x33; 11]);
+
+        let mut unsup = [0x33u8; 12];
+        assert_eq!(
+            dev_gpu_get_sparse_texture_compute_mode(&mut unsup, 0x140, 0, 16 << 30),
+            status::NOT_SUPPORTED
+        );
+        assert_eq!(unsup, [0x33; 12]);
+
+        let mut maxwell = [0x33u8; 12];
+        assert_eq!(
+            dev_gpu_get_sparse_texture_compute_mode(&mut maxwell, 0x120, 4, 4 << 30),
+            status::OK
+        );
+        assert_eq!(get_u32(&maxwell, 0), 1);
+        assert_eq!(get_u32(&maxwell, 4), 1);
+        assert_eq!(get_u32(&maxwell, 8), 1);
+
+        let mut volt_unsup = [0x77u8; 20];
+        assert_eq!(
+            volt_get_rail_info_2605(&mut volt_unsup, Some(true), None),
+            status::NOT_SUPPORTED
+        );
+        assert_eq!(volt_unsup, [0x77; 20]);
+
+        let legacy = [0x42u8; 20];
+        let mut volt_ok = [0u8; 20];
+        assert_eq!(
+            volt_get_rail_info_2605(&mut volt_ok, Some(false), Some(&legacy)),
+            status::OK
+        );
+        assert_eq!(volt_ok, legacy);
+
+        let mut lpwr = [0xffu8; 8];
+        assert_eq!(
+            lpwr_get_feature_a709(&mut lpwr, lpwr_a709_value(0x140, 0)),
+            status::OK
+        );
+        assert_eq!(u64::from_le_bytes(lpwr), 20_000_000);
+        assert_eq!(lpwr_a709_value(0x110, 7), 8_000_000);
+        assert_eq!(lpwr_a709_value(0x160, 2), 0);
+    }
+}

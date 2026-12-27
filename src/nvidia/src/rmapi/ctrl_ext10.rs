@@ -625,7 +625,8 @@ mod multistate_oracle_bridge {
     extern crate std;
     use super::*;
     use crate::rmapi::{
-        ctrl_ext2, ctrl_ext3, ctrl_ext4, ctrl_ext5, ctrl_ext6, ctrl_ext7, ctrl_ext8, ctrl_ext9,
+        ctrl_ext, ctrl_ext2, ctrl_ext3, ctrl_ext4, ctrl_ext5, ctrl_ext6, ctrl_ext7, ctrl_ext8,
+        ctrl_ext9,
     };
     use std::env;
     use std::fs;
@@ -634,7 +635,8 @@ mod multistate_oracle_bridge {
     use std::vec::Vec;
 
     fn dispatch_all_ext(cmd: u32, params: &mut [u8]) -> Option<NvStatus> {
-        ctrl_ext2::dispatch(cmd, params)
+        ctrl_ext::dispatch(cmd, params)
+            .or_else(|| ctrl_ext2::dispatch(cmd, params))
             .or_else(|| ctrl_ext3::dispatch(cmd, params))
             .or_else(|| ctrl_ext4::dispatch(cmd, params))
             .or_else(|| ctrl_ext5::dispatch(cmd, params))
@@ -676,6 +678,15 @@ mod multistate_oracle_bridge {
     fn oracle_multistate_batch_dispatch() {
         let Ok(in_path) = env::var("NV_RS_ORACLE_BATCH_IN") else {
             // Fast self-check when run under `make test`.
+            let mut ext1_buf = vec![0xa5u8; 20];
+            assert_eq!(
+                dispatch_all_ext(ctrl_ext::CMD_PERF_GET_INFO_A034, &mut ext1_buf),
+                Some(status::OK)
+            );
+            assert_eq!(&ext1_buf[0..6], &[0; 6]);
+            assert_eq!(&ext1_buf[6..8], &[0xa5, 0xa5]);
+            assert_eq!(&ext1_buf[8..20], &[0; 12]);
+
             let mut buf = vec![0u8; 4];
             assert_eq!(
                 dispatch_all_ext(CMD_CLS_2082_0101, &mut buf),
