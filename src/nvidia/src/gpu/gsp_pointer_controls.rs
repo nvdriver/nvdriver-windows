@@ -244,11 +244,29 @@ pub fn escape_forwards_flat(abi: GspAbiVersion, escape_id: u32, payload: &[u8]) 
     match escape_id {
         esc_id::RM_CONTROL | esc_id::RM_CONTROL_INLINE if payload.len() >= 12 => {
             let cmd = u32::from_le_bytes([payload[8], payload[9], payload[10], payload[11]]);
-            forwards_flat(abi, cmd)
+            !crate::rmapi::server::gsp_forwarder_keeps_host_side(cmd) && forwards_flat(abi, cmd)
         }
         _ => true,
     }
 }
+
+/// Returns true if the GA10x GSP-RM router may forward `cmd` flat without a nested buffer.
+///
+/// The R620 `NVP64_CONTROLS_620` list is a superset of `NVP64_CONTROLS_580`, so checking R620
+/// covers both ABIs while also blocking the six deprecated v1 caps controls when no nested
+/// buffer was copied in.
+pub fn ga10x_route_forwards_flat(cmd: u32, nested_empty: bool) -> bool {
+    nested_empty
+        && !matches!(
+            cmd,
+            0x0080_1102 | 0x0080_1301 | 0x0080_1401 | 0x0080_1701 | 0x0080_1801 | 0x2080_2a01
+        )
+        && !holds_user_pointer(GspAbiVersion::R620, cmd)
+}
+
+#[cfg(test)]
+#[path = "gsp_pointer_controls_tests.rs"]
+mod upstream_tests;
 
 #[cfg(test)]
 mod tests {
