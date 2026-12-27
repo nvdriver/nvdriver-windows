@@ -21,7 +21,7 @@ pub const MAXWELL_PASCAL_MAX_BYTES: usize = 0x0004_0000;
 
 /// Hard BAR0 NV_PROM_DATA limit (1 MiB window), distinct from the stock initial capture size.
 /// Only capture_gv100_vbios can request more than GV100_MAX_BYTES.
-pub const GV100_VBIOS_CAPACITY: usize = 0x0010_0000;
+pub const GV100_VBIOS_CAPACITY: usize = super::inforom_spi::NV_PROM_WINDOW_BYTES;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CaptureError {
