@@ -913,22 +913,33 @@ impl FbpaEccSnapshot {
 
     /// Updates the readable DBE baselines and returns the locations and sum of positive deltas.
     pub fn take_dbe_increases(&self, known: &mut SubpDbe) -> (u32, u64) {
-        self.take_ecc_increases(&self.per_subp_dbe, known)
+        self.take_ecc_increases(&self.per_subp_dbe, known, false)
     }
 
     /// Updates the readable SBE baselines and reports whether at least one counter rose.
     pub fn take_sbe_increase(&self, known: &mut SubpDbe) -> bool {
-        self.take_ecc_increases(&self.per_subp_sbe, known).0 != 0
+        self.take_ecc_increases(&self.per_subp_sbe, known, false).0 != 0
+    }
+
+    /// Fill only counters that were unreadable at the first startup sample.
+    pub fn seed_missing_baselines(&self, dbe: &mut SubpDbe, sbe: &mut SubpDbe) {
+        self.take_ecc_increases(&self.per_subp_dbe, dbe, true);
+        self.take_ecc_increases(&self.per_subp_sbe, sbe, true);
     }
 
     // u64::MAX denotes no prior reading. A first valid count replaces it without a delta.
-    fn take_ecc_increases(&self, counts: &SubpDbe, known: &mut SubpDbe) -> (u32, u64) {
+    fn take_ecc_increases(
+        &self,
+        counts: &SubpDbe,
+        known: &mut SubpDbe,
+        seed_only: bool,
+    ) -> (u32, u64) {
         let mut risen = 0;
         let mut delta = 0;
         for (i, (now, known)) in counts.iter().zip(known).enumerate() {
             for (s, (now, known)) in now.iter().zip(known).enumerate() {
                 let bit = 1u32 << (2 * i + s);
-                if self.valid_subp_mask & bit != 0 {
+                if self.valid_subp_mask & bit != 0 && (!seed_only || *known == u64::MAX) {
                     if *now > *known {
                         risen |= bit;
                         delta += *now - *known;
@@ -4399,6 +4410,41 @@ pub(crate) mod tests {
         assert_eq!(wide_snap.per_fbpa_dbe[0], 80_003);
         assert_eq!(wide_snap.total_sbe, 80_000);
         assert_eq!(wide_snap.total_dbe, 80_003);
+    }
+
+    #[test]
+    fn seed_missing_baselines_fills_only_unknown_subpartitions() {
+        let mut snap = FbpaEccSnapshot::zero();
+        // Subpartitions (0,0) and (0,1) are readable; (1,0) is still unreadable.
+        snap.valid_subp_mask = 0b0011;
+        snap.per_subp_dbe[0] = [10, 42];
+        snap.per_subp_sbe[0] = [100, 250];
+        snap.per_subp_dbe[1][0] = 77;
+        snap.per_subp_sbe[1][0] = 88;
+
+        let mut dbe = [[u64::MAX; 2]; FBPA_COUNT];
+        let mut sbe = [[u64::MAX; 2]; FBPA_COUNT];
+        // (0,0) already had a baseline at startup; (0,1) and (1,0) were unknown.
+        dbe[0][0] = 5;
+        sbe[0][0] = 90;
+
+        snap.seed_missing_baselines(&mut dbe, &mut sbe);
+
+        // Known baseline (0,0) is preserved so a subsequent poll still reports the real rise.
+        assert_eq!(dbe[0][0], 5);
+        assert_eq!(sbe[0][0], 90);
+        // Previously unknown readable subpartition (0,1) is seeded cleanly.
+        assert_eq!(dbe[0][1], 42);
+        assert_eq!(sbe[0][1], 250);
+        // Unreadable subpartition (1,0) remains unknown (u64::MAX).
+        assert_eq!(dbe[1][0], u64::MAX);
+        assert_eq!(sbe[1][0], u64::MAX);
+
+        // Next regular poll reports only (0,0)'s genuine delta, not (0,1)'s seeded baseline.
+        assert_eq!(snap.take_dbe_increases(&mut dbe), (1 << 0, 5));
+        assert!(snap.take_sbe_increase(&mut sbe));
+        assert_eq!(dbe[0], [10, 42]);
+        assert_eq!(sbe[0], [100, 250]);
     }
 
     #[test]
