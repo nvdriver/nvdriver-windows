@@ -541,7 +541,7 @@ impl TimerServices for Replay {
         assert_eq!(check.value() & 0xff, 0);
         Ok(())
     }
-    fn kce_init_locked_calls(&mut self) -> Service<()> {
+    fn kce_init_locked_calls(&mut self, _instance: u8) -> Service<()> {
         let check = self.call("_nv030875rm");
         assert_eq!(check.value() & 0xff, 0);
         Ok(())
@@ -552,7 +552,8 @@ impl TimerServices for Replay {
         let res = self.call("_nv040200rm");
         executed(res.value())
     }
-    fn objce_init_unlocked_calls(&mut self) -> Service<ExecutedStatus> {
+    fn objce_init_unlocked_calls(&mut self, instance: u8) -> Service<ExecutedStatus> {
+        self.kce_instances.push(instance);
         let _ = self.call("_nv053817rm");
         let _ = self.call("_nv053817rm");
         let _ = self.call("_nv018857rm");
@@ -595,7 +596,7 @@ impl TimerServices for Replay {
         assert_eq!(r4.value(), 0);
         Ok(())
     }
-    fn msenc_init_unlocked_calls(&mut self) -> Service<ExecutedStatus> {
+    fn msenc_init_unlocked_calls(&mut self, _instance: u8) -> Service<ExecutedStatus> {
         let _ = self.call("_nv053817rm");
         let _ = self.call("_nv053817rm");
         let r = self.call("_nv019166rm");
@@ -631,7 +632,8 @@ impl TimerServices for Replay {
         let _ = self.any_call();
         Ok(())
     }
-    fn msenc_load_calls(&mut self) -> Service<ExecutedStatus> {
+    fn msenc_load_calls(&mut self, instance: u8) -> Service<ExecutedStatus> {
+        self.kce_instances.push(instance);
         let present = self.call("_nv030195rm");
         if (present.value() & 0xff) == 0 {
             return Ok(ExecutedStatus::completed(NvStatus::OK));
@@ -674,6 +676,7 @@ impl TimerServices for Replay {
     }
     fn objce_pre_load_calls(
         &mut self,
+        _instance: u8,
         ce_489: &mut u8,
         ce_485: &mut u8,
     ) -> Service<ExecutedStatus> {
@@ -1040,7 +1043,7 @@ impl TimerServices for Replay {
         }
         Ok(ExecutedStatus::completed(NvStatus::OK))
     }
-    fn objce_pre_init_locked_calls(&mut self) -> Service<ExecutedStatus> {
+    fn objce_pre_init_locked_calls(&mut self, _instance: u8) -> Service<ExecutedStatus> {
         let res = self.any_call();
         executed(res.value())
     }
@@ -1201,7 +1204,11 @@ impl TimerServices for Replay {
         self.apply_body_u64(0x4b8, objbsp_4b8);
         Ok(ExecutedStatus::completed(NvStatus::OK))
     }
-    fn objmsenc_init_locked_calls(&mut self, objmsenc_308: &mut u64) -> Service<ExecutedStatus> {
+    fn objmsenc_init_locked_calls(
+        &mut self,
+        _instance: u8,
+        objmsenc_308: &mut u64,
+    ) -> Service<ExecutedStatus> {
         let _ = self.call("_nv052687rm");
         let _ = self.call("_nv029006rm");
         let _ = self.call("_nv029006rm");
@@ -2642,7 +2649,129 @@ fn kernel_ce_instances_use_distinct_state_slots_and_reject_out_of_range() {
     .call(&cb_oob_msenc, 0);
     assert_eq!(oob_msenc, Err(NvStatus::INVALID_ARGUMENT));
 
-    assert_eq!(replay.kce_instances, std::vec![0, 3]);
+    // Verify OBJCE InitUnlocked and OBJMSENC Load forward instance indices and
+    // reject out-of-range instances.
+    replay.blocks.push(Block {
+        descriptor: (OBJCE << 8) | 5,
+        slot: Slot::InitUnlocked,
+        wrapper: 0,
+        body: 19107,
+        locked: false,
+        events: std::vec![
+            make_call("_nv053817rm", "0"),
+            make_call("_nv053817rm", "0"),
+            make_call("_nv018857rm", "0"),
+            make_call("_nv019166rm", "0"),
+            make_call("_nv019282rm", "0"),
+            make_call("_nv019141rm", "0"),
+        ],
+        changes: Vec::new(),
+        transcript: String::new(),
+        status: 0,
+    });
+    replay.blocks.push(Block {
+        descriptor: (OBJMSENC << 8) | 2,
+        slot: Slot::Load,
+        wrapper: 0,
+        body: 46443,
+        locked: true,
+        events: std::vec![make_call("_nv030195rm", "0")],
+        changes: Vec::new(),
+        transcript: String::new(),
+        status: 0,
+    });
+
+    replay.block = 2;
+    replay.cursor = 0;
+    let objce5 = MoreEngines {
+        first: engine_bodies::FirstEngines {
+            platform: &mut replay,
+            states: &mut states,
+        },
+        timer_lists: &timer_lists,
+    }
+    .call(
+        &Callback {
+            descriptor: (OBJCE << 8) | 5,
+            slot: Slot::InitUnlocked,
+            binding: Binding {
+                wrapper: 0,
+                body: 19107,
+                hal_slot: 0,
+            },
+        },
+        0,
+    )
+    .unwrap();
+    assert_eq!(objce5.status(), NvStatus::OK);
+
+    replay.block = 3;
+    replay.cursor = 0;
+    let msenc2 = MoreEngines {
+        first: engine_bodies::FirstEngines {
+            platform: &mut replay,
+            states: &mut states,
+        },
+        timer_lists: &timer_lists,
+    }
+    .call(
+        &Callback {
+            descriptor: (OBJMSENC << 8) | 2,
+            slot: Slot::Load,
+            binding: Binding {
+                wrapper: 0,
+                body: 46443,
+                hal_slot: 0,
+            },
+        },
+        0,
+    )
+    .unwrap();
+    assert_eq!(msenc2.status(), NvStatus::OK);
+
+    let oob_objce = MoreEngines {
+        first: engine_bodies::FirstEngines {
+            platform: &mut replay,
+            states: &mut states,
+        },
+        timer_lists: &timer_lists,
+    }
+    .call(
+        &Callback {
+            descriptor: (OBJCE << 8) | 9,
+            slot: Slot::InitUnlocked,
+            binding: Binding {
+                wrapper: 0,
+                body: 19107,
+                hal_slot: 0,
+            },
+        },
+        0,
+    );
+    assert_eq!(oob_objce, Err(NvStatus::INVALID_ARGUMENT));
+
+    let oob_msenc_load = MoreEngines {
+        first: engine_bodies::FirstEngines {
+            platform: &mut replay,
+            states: &mut states,
+        },
+        timer_lists: &timer_lists,
+    }
+    .call(
+        &Callback {
+            descriptor: (OBJMSENC << 8) | 3,
+            slot: Slot::Load,
+            binding: Binding {
+                wrapper: 0,
+                body: 46443,
+                hal_slot: 0,
+            },
+        },
+        0,
+    );
+    assert_eq!(oob_msenc_load, Err(NvStatus::INVALID_ARGUMENT));
+
+    assert_eq!(replay.kce_instances, std::vec![0, 3, 5, 2]);
     assert_eq!(states.kce_24c, [1, 0, 0, 1, 0, 0, 0, 0, 0]);
     assert_eq!(states.kce_238[0], 0x1111_0000_0000_0001);
     assert_eq!(states.kce_238[3], 0x3333_0000_0000_0003);

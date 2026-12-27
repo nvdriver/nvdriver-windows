@@ -218,6 +218,9 @@ impl Services for Model {
         Ok(Gpu(0))
     }
     fn gpu_word_908(&mut self, gpu: Gpu) -> Service<u32> {
+        if self.unavailable == Some("g908") {
+            return Err(NvStatus::NOT_SUPPORTED);
+        }
         Ok(match gpu.0 {
             0 => self.scalar("g908"),
             1 => self.scalar("p908"),
@@ -239,6 +242,9 @@ impl Services for Model {
         })
     }
     fn clear_gpu_948_9a6(&mut self, gpu: Gpu) -> Service<()> {
+        if self.unavailable == Some("clear") {
+            return Err(NvStatus::NOT_SUPPORTED);
+        }
         self.cleared |= 1 << gpu.0;
         Ok(())
     }
@@ -408,6 +414,9 @@ fn with(change: &str) -> Model {
         model.descriptors = changed.descriptors;
         model.engines = changed.engines;
     }
+    if change.contains("G=") {
+        model.peers = changed.peers;
+    }
     model
 }
 
@@ -489,6 +498,45 @@ fn missing_instance_entry_ends_in_the_invalid_instruction_sink() {
     let mut state = initial(&model);
     assert_eq!(load(&mut model, &mut state, 0), Ok(NvStatus::OK));
     assert_eq!(state.gpu_4218, INSTANCE_VALUE);
+}
+
+#[test]
+fn multi_gpu_broadcast_outer_errors_restore_bc_and_exit_thread_section() {
+    // Outer errors during next_gpu, clear, and post_load must always restore
+    // broadcast mode (bcset:1) and exit the thread section (31478:0).
+    for fail in ["g908", "next", "clear", "postload"] {
+        let mut model = with("count1=2 count2=2 bc=ffffffff w50=0 G=0:0:0");
+        model.unavailable = Some(fail);
+        let mut state = initial(&model);
+        assert_eq!(
+            load(&mut model, &mut state, 0),
+            Err(NvStatus::NOT_SUPPORTED),
+            "{fail}"
+        );
+        let trace = model.trace.join(" ");
+        assert!(
+            trace.ends_with("bcset:1 31478:0"),
+            "{fail} left broadcast/thread state open: {trace}"
+        );
+        let enters = model.trace.iter().filter(|t| *t == "31478:1").count();
+        let exits = model.trace.iter().filter(|t| *t == "31478:0").count();
+        assert_eq!(enters, exits, "{fail} unbalanced 31478: {trace}");
+    }
+
+    // Outer error during broadcast_begin (set_bc_enabled(false) failing after
+    // nv031478(true)) must still exit the thread section (31478:0).
+    let mut model = with("count1=2 count2=2 bc=ffffffff w50=0 G=0:0:0");
+    model.unavailable = Some("bcset");
+    let mut state = initial(&model);
+    assert_eq!(
+        load(&mut model, &mut state, 0),
+        Err(NvStatus::NOT_SUPPORTED)
+    );
+    let trace = model.trace.join(" ");
+    assert!(
+        trace.ends_with("31478:1 parent 31478:0"),
+        "broadcast_begin failure left thread section open: {trace}"
+    );
 }
 
 #[test]

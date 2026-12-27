@@ -335,10 +335,17 @@ struct Broadcast {
 fn broadcast_begin<S: Services>(services: &mut S, state: &State) -> Service<Broadcast> {
     if state.gpu_cac == NO_DEVICE_CAC {
         services.nv031478(true)?;
+        let first = match services.this_gpu() {
+            Ok(gpu) => gpu,
+            Err(err) => {
+                let _ = services.nv031478(false);
+                return Err(err);
+            }
+        };
         return Ok(Broadcast {
             mask: 0,
             restore: false,
-            first: services.this_gpu()?,
+            first,
         });
     }
     let mask = services.device_gpu_mask(state.gpu_cac)?;
@@ -346,8 +353,17 @@ fn broadcast_begin<S: Services>(services: &mut S, state: &State) -> Service<Broa
     let mask = mask & !(1u32 << (services.gpu_word_c9c(parent)? & 31));
     let restore = services.bc_enabled()?;
     services.nv031478(true)?;
-    let first = services.parent_gpu()?;
-    services.set_bc_enabled(false)?;
+    let first = match services.parent_gpu() {
+        Ok(gpu) => gpu,
+        Err(err) => {
+            let _ = services.nv031478(false);
+            return Err(err);
+        }
+    };
+    if let Err(err) = services.set_bc_enabled(false) {
+        let _ = services.nv031478(false);
+        return Err(err);
+    }
     Ok(Broadcast {
         mask,
         restore,
@@ -356,10 +372,35 @@ fn broadcast_begin<S: Services>(services: &mut S, state: &State) -> Service<Broa
 }
 
 fn broadcast_end<S: Services>(services: &mut S, restore: bool) -> Service<()> {
-    if restore {
-        services.set_bc_enabled(true)?;
+    let bc_res = if restore {
+        services.set_bc_enabled(true)
+    } else {
+        Ok(())
+    };
+    let exit_res = services.nv031478(false);
+    bc_res?;
+    exit_res
+}
+
+fn with_broadcast<S: Services, T>(
+    services: &mut S,
+    state: &mut State,
+    body: impl FnOnce(&mut S, &mut State, u32, Gpu) -> Service<T>,
+) -> Service<T> {
+    let Broadcast {
+        mask,
+        restore,
+        first,
+    } = broadcast_begin(services, state)?;
+    let result = body(services, state, mask, first);
+    let cleanup = broadcast_end(services, restore);
+    match result {
+        Err(err) => Err(err),
+        Ok(value) => {
+            cleanup?;
+            Ok(value)
+        }
     }
-    services.nv031478(false)
 }
 
 /// Whether a broadcast loop body runs for this GPU.
@@ -413,60 +454,51 @@ fn post_load_broadcast<S: Services>(
     flags: u32,
 ) -> Service<NvStatus> {
     let object = services.nv031407()?;
-    let mut iterator = 0;
-    let Broadcast {
-        mask,
-        restore,
-        first,
-    } = broadcast_begin(services, state)?;
-    let mut ready = 0u32;
-    let mut current = Some(first);
-    while let Some(gpu) = current {
-        if selected(services, mask, gpu)? {
-            ready = ready.wrapping_add(1);
+    let ready = with_broadcast(services, state, |services, _state, mask, first| {
+        let mut iterator = 0;
+        let mut ready = 0u32;
+        let mut current = Some(first);
+        while let Some(gpu) = current {
+            if selected(services, mask, gpu)? {
+                ready = ready.wrapping_add(1);
+            }
+            current = services.next_gpu(mask, &mut iterator)?;
         }
-        current = services.next_gpu(mask, &mut iterator)?;
-    }
-    broadcast_end(services, restore)?;
+        Ok(ready)
+    })?;
     if services.nv031447()? != ready
         || services.nv031407_word_50(object)? & !(1u32 << (state.gpu_c9c & 31)) != 0
     {
         return Ok(NvStatus::OK);
     }
 
-    iterator = 0;
-    let Broadcast {
-        mask,
-        restore,
-        first,
-    } = broadcast_begin(services, state)?;
-    current = Some(first);
-    while let Some(gpu) = current {
-        if selected(services, mask, gpu)? {
-            services.clear_gpu_948_9a6(gpu)?;
-        }
-        current = services.next_gpu(mask, &mut iterator)?;
-    }
-    broadcast_end(services, restore)?;
-
-    iterator = 0;
-    let Broadcast {
-        mask,
-        restore,
-        first,
-    } = broadcast_begin(services, state)?;
-    let mut status = NvStatus::OK;
-    current = Some(first);
-    while let Some(gpu) = current {
-        if selected(services, mask, gpu)? {
-            status = services.post_load(state, gpu, flags)?.status();
-            if status != NvStatus::OK {
-                break;
+    with_broadcast(services, state, |services, _state, mask, first| {
+        let mut iterator = 0;
+        let mut current = Some(first);
+        while let Some(gpu) = current {
+            if selected(services, mask, gpu)? {
+                services.clear_gpu_948_9a6(gpu)?;
             }
+            current = services.next_gpu(mask, &mut iterator)?;
         }
-        current = services.next_gpu(mask, &mut iterator)?;
-    }
-    broadcast_end(services, restore)?;
+        Ok(())
+    })?;
+
+    let status = with_broadcast(services, state, |services, state, mask, first| {
+        let mut iterator = 0;
+        let mut status = NvStatus::OK;
+        let mut current = Some(first);
+        while let Some(gpu) = current {
+            if selected(services, mask, gpu)? {
+                status = services.post_load(state, gpu, flags)?.status();
+                if status != NvStatus::OK {
+                    break;
+                }
+            }
+            current = services.next_gpu(mask, &mut iterator)?;
+        }
+        Ok(status)
+    })?;
     if resume_recheck(services, state)? {
         let value = services.nv031415()?;
         services.nv031475(value)?;

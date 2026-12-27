@@ -854,10 +854,50 @@ fn p2p_outer_error_during_later_alloc_frees_prior_buffers_and_failing_free_retai
         .ends_with("free_err:1 free:2 free:3"));
     assert_eq!(state.retained_p2p_buffers, [Some(Buffer(1)), None, None]);
 
+    // Re-entering post_load while retained_p2p_buffers still holds an unfreed
+    // handle rejects with STATE_IN_USE and preserves the retained handle.
+    let mut retry_svc = CustomFail {
+        inner: with("e00=100 g543e=1"),
+        alloc_err_on: None,
+        alloc_count: 0,
+        fail_free_id: None,
+    };
+    assert_eq!(
+        post_load(&mut retry_svc, &mut state, &mut scratch, 0),
+        Err(NvStatus::STATE_IN_USE)
+    );
+    assert_eq!(state.retained_p2p_buffers, [Some(Buffer(1)), None, None]);
+
     svc.fail_free_id = None;
     assert_eq!(state.retry_free_retained(&mut svc), Ok(()));
     assert_eq!(state.retained_p2p_buffers, [None; 3]);
     assert_eq!(svc.inner.trace.last().unwrap(), "free:1");
+
+    // Outer error during board block zero frees gpu_4360 cleanly; if free also
+    // fails, gpu_4360 stays populated so the caller retains ownership.
+    let mut model = with("board=0");
+    model.unavailable = Some("zero");
+    let mut state = initial(&model);
+    assert_eq!(
+        post_load(&mut model, &mut state, &mut scratch, 0),
+        Err(NvStatus::NOT_SUPPORTED)
+    );
+    assert_eq!(state.gpu_4360, None);
+    assert!(model.trace.join(" ").ends_with("alloc:88 free:1"));
+
+    let mut svc = CustomFail {
+        inner: with("board=0"),
+        alloc_err_on: None,
+        alloc_count: 0,
+        fail_free_id: Some(1),
+    };
+    svc.inner.unavailable = Some("board");
+    let mut state = initial(&svc.inner);
+    assert_eq!(
+        post_load(&mut svc, &mut state, &mut scratch, 0),
+        Err(NvStatus::NOT_SUPPORTED)
+    );
+    assert_eq!(state.gpu_4360, Some(Buffer(1)));
 }
 
 #[test]

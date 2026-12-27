@@ -126,13 +126,45 @@ pub fn reset_present<B: Io>(io: &mut B) -> Result<(), Error> {
     io.pool(pool).map_err(Error::Backend)?.word_828 = 0;
     Ok(())
 }
+impl Record {
+    pub const ZERO: Self = Self {
+        valid: 0,
+        word_4: 0,
+        word_8: 0,
+        flags_c: 0,
+    };
+}
+
 impl Pool {
+    /// Zero-initialized pool suitable for static or non-paged pool storage.
+    pub const EMPTY: Self = Self {
+        records: [Record::ZERO; RECORDS],
+        slots: [[None; SLOTS]; LEVELS],
+        depth: 0,
+        word_820: 0,
+        word_828: 0,
+    };
+
+    /// Resets `self` in place without constructing a large temporary on the stack.
+    pub fn reset(&mut self) {
+        self.records.fill(Record::ZERO);
+        for row in &mut self.slots {
+            row.fill(None);
+        }
+        self.depth = 0;
+        self.word_820 = 0;
+        self.word_828 = 0;
+    }
+
+    /// Decodes the original pool layout directly into caller-owned storage `self`,
+    /// keeping the >3 KiB `Pool` off the kernel call stack.
     /// Resolve each actual nonnull pointer through the existing owned node
     /// registry. No raw pointer is followed and no absent node is fabricated.
-    pub fn decode_original_layout(
+    pub fn decode_original_layout_in_place(
+        &mut self,
         raw: &[u8],
         mut resolve: impl FnMut(u64) -> Result<NodeId, NvStatus>,
-    ) -> Result<Self, NvStatus> {
+    ) -> Result<(), NvStatus> {
         fn qword(raw: &[u8], offset: usize) -> Result<u64, NvStatus> {
             crate::le::get::u64(raw, offset).ok_or(NvStatus::INVALID_ARGUMENT)
         }
@@ -140,17 +172,19 @@ impl Pool {
         if usize::from(depth) > LEVELS {
             return Err(NvStatus::INVALID_ARGUMENT);
         }
-        let records = core::array::from_fn(|i| {
+        let word_820 = qword(raw, 0x820)?;
+        let word_828 = qword(raw, 0x828)?;
+        self.reset();
+        for (i, record) in self.records.iter_mut().enumerate() {
             let word = |j| crate::le::idx::u32(raw, i * 16 + j);
-            Record {
+            *record = Record {
                 valid: word(0),
                 word_4: word(4),
                 word_8: word(8),
                 flags_c: word(12),
-            }
-        });
-        let mut slots = [[None; SLOTS]; LEVELS];
-        for (level, row) in slots.iter_mut().enumerate() {
+            };
+        }
+        for (level, row) in self.slots.iter_mut().enumerate() {
             for (slot, node) in row.iter_mut().enumerate() {
                 let pointer = qword(raw, 0x5b58 + level * 0x5370 + slot * 8)?;
                 if pointer != 0 {
@@ -158,13 +192,24 @@ impl Pool {
                 }
             }
         }
-        Ok(Self {
-            records,
-            slots,
-            depth,
-            word_820: qword(raw, 0x820)?,
-            word_828: qword(raw, 0x828)?,
-        })
+        self.depth = depth;
+        self.word_820 = word_820;
+        self.word_828 = word_828;
+        Ok(())
+    }
+
+    /// Test-only by-value convenience wrapper around
+    /// [`Self::decode_original_layout_in_place`]. Kernel callers must decode
+    /// into pool-allocated storage via [`Self::decode_original_layout_in_place`]
+    /// to stay within the 1,024-byte stack limit.
+    #[cfg(test)]
+    pub fn decode_original_layout(
+        raw: &[u8],
+        resolve: impl FnMut(u64) -> Result<NodeId, NvStatus>,
+    ) -> Result<Self, NvStatus> {
+        let mut pool = Self::EMPTY;
+        pool.decode_original_layout_in_place(raw, resolve)?;
+        Ok(pool)
     }
 }
 impl Node {
@@ -392,6 +437,12 @@ mod tests {
         .unwrap();
         assert_eq!(seen, [0x12345678]);
         assert_eq!(p.slots[0][0], Some(NodeId(nonzero(9))));
+        let mut in_place = Pool::EMPTY;
+        in_place
+            .decode_original_layout_in_place(&raw, |_| Ok(NodeId(nonzero(9))))
+            .unwrap();
+        assert_eq!(in_place.slots[0][0], Some(NodeId(nonzero(9))));
+        assert_eq!(in_place.depth, 8);
         assert!(Pool::decode_original_layout(&raw[..0x2a490], |_| panic!("truncated")).is_err());
         assert_eq!(
             Pool::decode_original_layout(&raw, |_| Err(NvStatus::NOT_SUPPORTED)).err(),

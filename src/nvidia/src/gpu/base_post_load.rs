@@ -496,6 +496,9 @@ fn propagate_p2p_caps<S: Services>(
     state: &mut State,
     scratch: &mut P2pScratch,
 ) -> Service<Result<(), NvStatus>> {
+    if state.retained_p2p_buffers.iter().any(Option::is_some) {
+        return Err(NvStatus::STATE_IN_USE);
+    }
     let Some(params) = services.allocate(0x504)? else {
         services.log(0x0f2b_0000, None);
         services.check_level4(0xf2b);
@@ -605,15 +608,29 @@ pub fn post_load<S: Services>(
         }
     }
     if state.gpu_e00 & 0x00ff_00ff == 0 {
+        if state.gpu_4360.is_some() {
+            return Err(NvStatus::STATE_IN_USE);
+        }
         state.gpu_4360 = services.allocate(0x88)?;
         if let Some(buffer) = state.gpu_4360 {
-            services.zero(buffer, 0x88)?;
-            let status = services
-                .control_2080013f(state.client_423c, state.subdevice_4244, buffer)?
-                .status();
-            if status != NvStatus::OK {
-                services.free(Some(buffer))?;
-                state.gpu_4360 = None;
+            let board_res = match services.zero(buffer, 0x88) {
+                Ok(()) => services
+                    .control_2080013f(state.client_423c, state.subdevice_4244, buffer)
+                    .map(|executed| executed.status()),
+                Err(err) => Err(err),
+            };
+            match board_res {
+                Ok(NvStatus::OK) => {}
+                Ok(_status) => {
+                    services.free(Some(buffer))?;
+                    state.gpu_4360 = None;
+                }
+                Err(err) => {
+                    if services.free(Some(buffer)).is_ok() {
+                        state.gpu_4360 = None;
+                    }
+                    return Err(err);
+                }
             }
         }
     }

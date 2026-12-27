@@ -159,12 +159,12 @@ pub trait TimerServices {
     /// `KernelMIGManager+0x150` (`_nv041814rm`) for `KernelMIGManager InitLocked` (`_nv041881rm`).
     fn kmig_init_locked_150(&mut self) -> Result<(), NvStatus>;
     /// `_nv030875rm()` for `KernelCE InitLocked` (`_nv039835rm`).
-    fn kce_init_locked_calls(&mut self) -> Result<(), NvStatus>;
+    fn kce_init_locked_calls(&mut self, instance: u8) -> Result<(), NvStatus>;
     /// `_nv027520rm`, `_nv030608rm`, `_nv040200rm` for `KernelGraphics Load` (`_nv041067rm`).
     fn kgr_load_calls(&mut self) -> Result<ExecutedStatus, NvStatus>;
     /// `OBJCE InitUnlocked` (`_nv019107rm`): `_nv053817rm` x2, `_nv018857rm`,
     /// `_nv019166rm`, `_nv019282rm`, `_nv019141rm`.
-    fn objce_init_unlocked_calls(&mut self) -> Result<ExecutedStatus, NvStatus>;
+    fn objce_init_unlocked_calls(&mut self, instance: u8) -> Result<ExecutedStatus, NvStatus>;
     /// `OBJCIPHER PreInitUnlocked` (`_nv019420rm`): `_nv054301rm`, `_nv019415rm`.
     fn objcipher_pre_init_unlocked_calls(&mut self) -> Result<ExecutedStatus, NvStatus>;
     /// `Hshub InitLocked` (`_nv035860rm`): `_nv035779rm`, `+0x108`, `+0x110`,
@@ -176,7 +176,7 @@ pub trait TimerServices {
     fn fbflcn_init_unlocked_calls(&mut self) -> Result<(), NvStatus>;
     /// `OBJMSENC InitUnlocked` (`_nv046438rm`): `_nv053817rm` x2, `_nv019166rm`,
     /// `+0x68`, `+0x80`, `_nv019282rm`, `_nv019141rm`, `_nv028797rm`.
-    fn msenc_init_unlocked_calls(&mut self) -> Result<ExecutedStatus, NvStatus>;
+    fn msenc_init_unlocked_calls(&mut self, instance: u8) -> Result<ExecutedStatus, NvStatus>;
     /// `OBJSEC2 InitUnlocked` (`_nv055926rm`): `_nv053817rm` x2, `_nv028639rm`,
     /// `_nv028658rm`, `_nv028797rm`.
     fn sec2_init_unlocked_calls(&mut self) -> Result<(), NvStatus>;
@@ -187,7 +187,7 @@ pub trait TimerServices {
     /// `KernelBus Load` (`_nv039596rm`): `KernelBus+0x3a8` (`_nv039312rm`).
     fn kbus_load_3a8(&mut self) -> Result<(), NvStatus>;
     /// `OBJMSENC Load` (`_nv046443rm`): `_nv030195rm`, `_nv028572rm`, `+0x2b8` (`_nv046424rm`).
-    fn msenc_load_calls(&mut self) -> Result<ExecutedStatus, NvStatus>;
+    fn msenc_load_calls(&mut self, instance: u8) -> Result<ExecutedStatus, NvStatus>;
     /// `GraphicsManager PostLoad` (`_nv034083rm`): `MIGManager+0x160` (`_nv046151rm`),
     /// `GraphicsManager+0x280` (`_nv034085rm`).
     fn gmgr_post_load_calls(&mut self) -> Result<(), NvStatus>;
@@ -200,6 +200,7 @@ pub trait TimerServices {
     /// `_nv037825rm`, optional `GPU+0x5c8` + `_nv030976rm`, and `OBJCE+0x398` (`_nv019112rm`).
     fn objce_pre_load_calls(
         &mut self,
+        instance: u8,
         ce_489: &mut u8,
         ce_485: &mut u8,
     ) -> Result<ExecutedStatus, NvStatus>;
@@ -253,7 +254,7 @@ pub trait TimerServices {
     /// `MemorySystem PostLoad` (`_nv045894rm`).
     fn memsys_post_load_calls(&mut self, memsys_8c48: &mut u8) -> Result<ExecutedStatus, NvStatus>;
     /// `OBJCE PreInitLocked` (`_nv019109rm`): calls `OBJCE+0x250` (`_nv019098rm`).
-    fn objce_pre_init_locked_calls(&mut self) -> Result<ExecutedStatus, NvStatus>;
+    fn objce_pre_init_locked_calls(&mut self, instance: u8) -> Result<ExecutedStatus, NvStatus>;
     /// `GraphicsManager InitLocked` (`_nv034082rm`).
     fn gmgr_init_locked_calls(&mut self) -> Result<ExecutedStatus, NvStatus>;
     /// `Fan InitLocked` (`_nv027162rm`).
@@ -279,6 +280,7 @@ pub trait TimerServices {
     /// `OBJMSENC InitLocked` (`_nv046437rm`): allocates 5B caps, queries 2 fuses.
     fn objmsenc_init_locked_calls(
         &mut self,
+        instance: u8,
         objmsenc_308: &mut u64,
     ) -> Result<ExecutedStatus, NvStatus>;
     /// `KernelCE Load` (`_nv039837rm`): queries CE mapping, initializes GRCE/LCE state.
@@ -703,11 +705,21 @@ impl<P: Platform + Presence + TimerServices> Bodies for MoreEngines<'_, P> {
                 Ok(ExecutedStatus::completed(NvStatus::OK))
             }
             (KERNEL_CE, Slot::InitLocked, 39835) => {
-                self.first.platform.kce_init_locked_calls()?;
+                let inst = (callback.descriptor & 0xff) as usize;
+                if inst >= self.first.states.kce_24c.len() {
+                    return Err(NvStatus::INVALID_ARGUMENT);
+                }
+                self.first.platform.kce_init_locked_calls(inst as u8)?;
                 Ok(ExecutedStatus::completed(NvStatus::OK))
             }
             (KERNEL_GRAPHICS, Slot::Load, 41067) => self.first.platform.kgr_load_calls(),
-            (OBJCE, Slot::InitUnlocked, 19107) => self.first.platform.objce_init_unlocked_calls(),
+            (OBJCE, Slot::InitUnlocked, 19107) => {
+                let inst = (callback.descriptor & 0xff) as usize;
+                if inst >= self.first.states.objce_485.len() {
+                    return Err(NvStatus::INVALID_ARGUMENT);
+                }
+                self.first.platform.objce_init_unlocked_calls(inst as u8)
+            }
             (OBJCIPHER, Slot::PreInitUnlocked, 19420) => {
                 self.first.platform.objcipher_pre_init_unlocked_calls()
             }
@@ -725,7 +737,11 @@ impl<P: Platform + Presence + TimerServices> Bodies for MoreEngines<'_, P> {
                 Ok(ExecutedStatus::completed(NvStatus::OK))
             }
             (OBJMSENC, Slot::InitUnlocked, 46438) => {
-                self.first.platform.msenc_init_unlocked_calls()
+                let inst = (callback.descriptor & 0xff) as usize;
+                if inst >= self.first.states.objmsenc_308.len() {
+                    return Err(NvStatus::INVALID_ARGUMENT);
+                }
+                self.first.platform.msenc_init_unlocked_calls(inst as u8)
             }
             (OBJSEC2, Slot::InitUnlocked, 55926) => {
                 self.first.platform.sec2_init_unlocked_calls()?;
@@ -751,7 +767,13 @@ impl<P: Platform + Presence + TimerServices> Bodies for MoreEngines<'_, P> {
                 self.first.platform.kbus_load_3a8()?;
                 Ok(ExecutedStatus::completed(NvStatus::OK))
             }
-            (OBJMSENC, Slot::Load, 46443) => self.first.platform.msenc_load_calls(),
+            (OBJMSENC, Slot::Load, 46443) => {
+                let inst = (callback.descriptor & 0xff) as usize;
+                if inst >= self.first.states.objmsenc_308.len() {
+                    return Err(NvStatus::INVALID_ARGUMENT);
+                }
+                self.first.platform.msenc_load_calls(inst as u8)
+            }
             (GRAPHICS_MANAGER, Slot::PostLoad, 34083) => {
                 self.first.platform.gmgr_post_load_calls()?;
                 Ok(ExecutedStatus::completed(NvStatus::OK))
@@ -762,13 +784,17 @@ impl<P: Platform + Presence + TimerServices> Bodies for MoreEngines<'_, P> {
             (OBJBSP, Slot::InitUnlocked, 18407) => self.first.platform.objbsp_init_unlocked_calls(),
             (OBJCE, Slot::PreLoad, 19113) => {
                 let idx = (callback.descriptor & 0xff) as usize;
-                if idx >= self.first.states.objce_485.len() || (flags & 1) != 0 {
+                if idx >= self.first.states.objce_485.len() {
+                    return Err(NvStatus::INVALID_ARGUMENT);
+                }
+                if (flags & 1) != 0 {
                     return Err(NvStatus::NOT_SUPPORTED);
                 }
                 if self.first.states.objce_485[idx] != 0 {
                     return Ok(ExecutedStatus::completed(NvStatus::OK));
                 }
                 self.first.platform.objce_pre_load_calls(
+                    idx as u8,
                     &mut self.first.states.objce_489[idx],
                     &mut self.first.states.objce_485[idx],
                 )
@@ -837,7 +863,11 @@ impl<P: Platform + Presence + TimerServices> Bodies for MoreEngines<'_, P> {
                 .platform
                 .memsys_post_load_calls(&mut self.first.states.memsys_8c48),
             (OBJCE, Slot::PreInitLocked, 19109) => {
-                self.first.platform.objce_pre_init_locked_calls()
+                let inst = (callback.descriptor & 0xff) as usize;
+                if inst >= self.first.states.objce_485.len() {
+                    return Err(NvStatus::INVALID_ARGUMENT);
+                }
+                self.first.platform.objce_pre_init_locked_calls(inst as u8)
             }
             (GRAPHICS_MANAGER, Slot::InitLocked, 34082) => {
                 self.first.platform.gmgr_init_locked_calls()
@@ -869,7 +899,9 @@ impl<P: Platform + Presence + TimerServices> Bodies for MoreEngines<'_, P> {
                 let Some(slot) = self.first.states.objmsenc_308.get_mut(inst) else {
                     return Err(NvStatus::INVALID_ARGUMENT);
                 };
-                self.first.platform.objmsenc_init_locked_calls(slot)
+                self.first
+                    .platform
+                    .objmsenc_init_locked_calls(inst as u8, slot)
             }
             (KERNEL_CE, Slot::Load, 39837) => {
                 let inst = (callback.descriptor & 0xff) as usize;
