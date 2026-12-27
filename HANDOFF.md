@@ -4,6 +4,33 @@ Running engineering log for `nvdriver-windows` (latest status at the top). Updat
 
 ---
 
+<<<<<<< HEAD
+## 2026-12-26 · Hardware queues, third piece: a channel for a queue with a user-mode ring, and the put + doorbell write (trial build 20.0.16.2635, host work only)
+
+Issue #153, branch `perf/hwqueue-ddis`. **Nothing here has run on a card or in the VM.** Facts `[D]` from two static reads of stock 621.47 on 2026-12-26 (channel allocation, the two controls, the submit; USERD source).
+
+- `Trial\HwQueues` bit 2 (new, needs bit 0): `DxgkDdiCreateHwQueue` for a record with a user-mode ring opens one more member of the context's channel group through the code that builds the group's other members (`alloc_gr0_siblings`), with block `+08h` = the ring's GPU address and `+10h` = its bytes / 8 `[D]`, then the token (`C36F0108h`) `[D]`; record `HwQChan` / `HwQChFail`. The submit writes the put index to USERD `+8Ch` and the token to the doorbell for each channel the user record names `[D]`, only for a queue of the same context with exactly that ring; no GPFIFO entry, no fence, no object binding is written on such a ring. Earlier work is settled from the value read at the queue's progress fence.
+- Where it differs from stock, each a boundary: USERD is the driver's own page (stock: a per-GPU pool slot reserved with the ring's allocation, handle `FF00A000h` + slot in block `+24h`, offset in `+48h`); the channel id told to user mode is the token's low word (stock: control `0080170Dh`); group id and usable entries of the reply are not derived; the member is released with its context's group, not at queue destroy; the kick takes the firmware lock (stock: a per-node spin lock).
+- Bit 1 (advertise) now needs bits 0 and 2 and is **not safe to set on a card yet**: Windows is not asked whether the feature is enabled, the node list is the one of the mode off, and user mode would send the context record of the mode on. With bit 0 alone, or the value absent, nothing new is reached.
+
+## 2026-12-26 · Hardware queues, second piece: the stock records and rules, still off by default (trial build 20.0.16.2630, host work only)
+
+Issue #153, branch `perf/hwqueue-ddis` (merged with main). Nothing here has run on a card or in the VM. Facts are from the stock 621.47 comparison on the RTX 5090 of 2026-12-26 (static reads `[D]`, captures on stock with hardware scheduling on and off `[T]`).
+
+- What the mode is on stock `[T]`: one context per device on node 0 with `HwQueueSupported`, one channel group per context, one channel per hardware queue (a D3D12 direct queue makes 4, a compute queue 3 more in the same context). Every queue record has bit 11 set: user mode owns the GPFIFO ring and writes its entries and the release of the progress fence itself; the miniport writes only put and the doorbell `[D]`, and nothing for the fence. With the mode on there are 17 nodes and no compute or clone node; only nodes 0 (`000C0001h`) and 4 (`00200001h`) carry the flag. No driver-caps bit changes with the mode.
+- `[V]` New `nv_win_core::scheduler::hw_queue_wire`: the queue-create record (B4h; validation as stock, reply fields `+40h` queue id, `+48h` group id, `+4Ch` channel id, `+50h` entries), the submit record (180h; put, ring address, channel id, linked queues), the check of a kick against the queue's own ring, the GPFIFO entry words, node flags and in-flight limits, the conditions for advertising, the type 0Bh record, the per-channel reset parameters, the destroy rule.
+- Kernel, only with `Trial\HwQueues` bit 0: `DxgkDdiCreateHwQueue` validates the record (malformed: `STATUS_INVALID_PARAMETER`, as stock) and logs the ring (`HwQRing`); the submit logs the kicks user mode asks for (`HwQKick`). Node 0's flags word, if it is ever advertised, is stock's `000C0001h`. `hwq::SUBMIT_READY` stays false: no node is advertised, no queue is bound, a tracked submission is refused before any write.
+- Still at a boundary: the channel with a user-mode ring and the put / doorbell write; four reply fields with inferred meaning (`+5Ch`, `+78h`, `+7Ch`, `+84h`); the node list of the mode and the second context format; `DxgkCbIsFeatureEnabled(0)`; `ResetHwEngine` / `ResumeHwEngine` and the type 0Ch report; which word of the graphics and compute fence releases asks for the interrupt.
+
+## 2026-12-26 · Hardware queues, first piece: queue bookkeeping behind `Trial\HwQueues`, off by default (trial build 20.0.16.2630, host work only)
+
+Issue #153. Branch `perf/hwqueue-ddis` on main `bd1c2eb`. Nothing here has run on a card or in the VM.
+
+- `[V]` `nv_win_core::scheduler::hw_queue::Table`: the queues of an adapter (create, bind to a caller's channel, accept a submission whose progress value grows, report progress once, destroy with work pending, engine reset of a node, hold of a queue whose channel cannot be released after a hang and its later release, as #286 does for a software channel). 12 host tests.
+- `Trial\HwQueues` (read at device start, logged as `TrialHwQ`). Bit 0: `DxgkDdiCreateHwQueue`, `DxgkDdiDestroyHwQueue`, `DxgkDdiSubmitCommandToHwQueue` use the table and log what Dxgkrnl passes (`HwQNew`, `HwQDel`, `HwQSub`, `HwQDrop`). Bit 1: node 0 reports `ContextSchedulingSupported` (node metadata flags `+44h` bit 0, WDK), ignored while `hwq::SUBMIT_READY` is false. Absent or 0: the old queue model and the node metadata of every build so far, byte for byte (host tests).
+- BOUNDARY, not written because the stock facts are not read: the RM objects of a queue (channel, group, `2080_1211h`), how the progress fence gets its value, the node list without roles 16h and 18h (#175), the interface version (the driver registers WDDM 2.6; stock reports 3.2, #152). No queue is bound, so a submission to a tracked queue returns `STATUS_NOT_SUPPORTED` before any register is written. Dxgkrnl cannot reach the queue DDIs in any mode yet, because no node is advertised.
+- Next: the REA list in the pull request (create-queue and submit arguments on stock, the progress-fence write, node flags per node, context setup controls), then binding and submission.
+=======
 ## 2026-12-26 · GPU PDI: `GPU_GET_INFO_V2` indices 0x23 / 0x24 from the GB202 register pair (issue #157, trial build 20.0.16.2633, host work only)
 
 - **Symptom [T]:** `nvidia-smi -q` prints "GPU PDI: Invalid Argument" on nvdriver; the firmware answers the whole control with 0x1f when the list names 0x23 / 0x24. Stock returns `0x876bb717` / `0x4396bf1b` on this card.
@@ -37,6 +64,7 @@ Branch `diag/gsp-rc-payload`. Diagnostic only: no consumer changes its course, n
 - New records at `RC_TRIGGERED`: `GspRcA` (payload bytes, words 0 to 2) and `GspRcW` (index of its first word, three words) for the rest up to 66 words, beside the existing `GspRc` (engine, channel, exception, sequence) and `GspFlt` (exception 31 only).
 - For 10 s after a fault notice, at most 16 events: `GspEvRaw` (RPC event id, payload bytes, words 0 and 1) for an event no decoder reads (not the firmware print and record streams), `GspGmcRaw` (command, size, words 0 and 1) for any other unsolicited GMCAPI message.
 - [V] offline only. To read on the card after a `nowait` round: the channel and exception of `GspRc`/`GspRcA`/`GspRcW` against the test's compute channel, and whether any `GspEvRaw` / `GspGmcRaw` arrives between the notice and the recovery event.
+>>>>>>> origin/main
 
 ## 2026-12-25 · Overclock watchdog: fixes after the first hardware run (build number stays 20.0.16.2605, host work only)
 

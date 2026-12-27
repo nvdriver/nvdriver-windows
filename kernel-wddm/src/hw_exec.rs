@@ -869,6 +869,11 @@ pub struct SiblingChannel {
     pub grce_handle: u32,
     pub work_submit_token: u32,
     pub gp_put: u32,
+    /// Entries of a GPFIFO ring that user mode owns (a hardware queue,
+    /// `Trial\HwQueues`); 0 for the driver's own ring. For such a member
+    /// `gpfifo_va` is the user-mode ring and the driver writes only the
+    /// put index and the doorbell: no entry, no fence, no object binding.
+    pub user_ring: u32,
     pub gpfifo_va: u64,
     pub fence_pb_va: u64,
     pub sem_va: u64,
@@ -2494,6 +2499,7 @@ impl HwExecManager {
         patch_va: u64,
         mut members: u32,
         compute_queue: bool,
+        user_ring: Option<(u64, u32)>,
     ) -> u8 {
         let client = gsp.static_info.internal_client;
         let mut share = if exp(EXP_SHARED_SIBLINGS) {
@@ -2563,11 +2569,18 @@ impl HwExecManager {
             let Some((slot, base_va)) = self.vaspaces[va_idx].next_auxiliary() else {
                 break;
             };
-            let gp_va = base_va;
+            // A hardware queue's ring is at the address user mode named
+            // (stock: block +08h = the record's ring address, +10h = its
+            // bytes / 8). The driver's own ring stays allocated and mapped
+            // beside it, unused, so that release is the same for both.
+            let (gp_va, gp_entries) = match user_ring {
+                Some((va, entries)) => (va, entries),
+                None => (base_va, sibling_capacity(s)),
+            };
             let fpb_va = base_va + 0x8000;
             let sem_va = base_va + 0x1_8000;
             let (Some(a), Some(b), Some(c)) = (
-                Span::dma(gp_va, &gp),
+                Span::dma(base_va, &gp),
                 Span::dma(fpb_va, &fpb),
                 Span::dma(sem_va, &sem),
             ) else {
@@ -2584,7 +2597,7 @@ impl HwExecManager {
             let chan_h = self.alloc_rm_handle();
             zero_slice(&mut self.rpc_buf[..0x178]);
             self.rpc_buf[0x08..0x10].copy_from_slice(&gp_va.to_le_bytes());
-            self.rpc_buf[0x10..0x14].copy_from_slice(&sibling_capacity(s).to_le_bytes());
+            self.rpc_buf[0x10..0x14].copy_from_slice(&gp_entries.to_le_bytes());
             // Standalone descriptors enter 0x141981ad0 directly at
             // 0x141983c06. Only the 0x141983820 constructor supplies
             // the role bits tested by 0x1419820bf.
@@ -2644,6 +2657,7 @@ impl HwExecManager {
             sib.chan_handle = chan_h;
             sib.work_submit_token = 0;
             sib.gp_put = 0;
+            sib.user_ring = user_ring.map_or(0, |(_, entries)| entries);
             sib.gpfifo_va = gp_va;
             sib.fence_pb_va = fpb_va;
             sib.sem_va = sem_va;
@@ -2773,6 +2787,13 @@ impl HwExecManager {
                 continue;
             }
             sib.ready = sib.work_submit_token != 0;
+            if sib.user_ring != 0 {
+                // The ring belongs to user mode: nothing of the driver's
+                // may be queued on it, so no object binding from here.
+                ok_cnt += u32::from(sib.ready);
+                s += 1;
+                continue;
+            }
             if sib.ready {
                 let mut init_gp = 0u64;
                 if let Some(ref mut fpb) = sib.fence_pb_dma {
@@ -2931,6 +2952,7 @@ impl HwExecManager {
                 patch_va,
                 build,
                 compute_queue,
+                None,
             )
         };
         // Keep the partial token mask for the failure record.
@@ -2967,6 +2989,189 @@ impl HwExecManager {
         }
     }
 
+    /// A channel for a hardware queue whose GPFIFO ring user mode owns
+    /// (`Trial\HwQueues`, issue #153): one more member of the context's
+    /// channel group, allocated as the group's other members are, with the
+    /// ring at the address and size user mode named.
+    ///
+    /// READ in 621.47: stock allocates one channel per hardware queue
+    /// under the context's group with block `+08h` = the ring's GPU
+    /// address and `+10h` = its entry count, then asks for the work-submit
+    /// token (`C36F0108h`). Where this differs from the driver's own
+    /// members: no entry of the driver's is ever queued on the ring, so
+    /// the objects are not bound from here and the member has no fence of
+    /// the driver's.
+    ///
+    /// BOUNDARY: USERD is the driver's own page, as for every other
+    /// member. Stock takes it from a per-GPU pool instead (READ: slot
+    /// reserved with the ring's allocation, handle FF00A000h + slot in
+    /// block `+24h`, offset (slot & 7) * 200h in `+48h`); whether user
+    /// mode reads that page itself is not known, and if it does this form
+    /// is not enough. The hardware channel id user mode is told is not
+    /// obtained from the firmware here; the caller reports the token's low
+    /// word (INFERRED to be the id) and says so.
+    ///
+    /// The caller holds the GSP owner guard at passive level. Returns the
+    /// member's slot and its token.
+    #[inline(never)]
+    pub unsafe fn open_queue_ring(
+        &mut self,
+        gsp: Option<&mut GspRuntimeSession>,
+        bar0: &mut MappedBar0,
+        ch_idx: usize,
+        ring_va: u64,
+        entries: u32,
+    ) -> Option<(usize, u32)> {
+        let ch = self.channels.get(ch_idx)?;
+        let (va_idx, tsg_h, chan_h, node) = (
+            ch.vaspace_idx,
+            ch.tsg_handle,
+            ch.chan_handle,
+            ch.node_ordinal,
+        );
+        let (main_va, patch_va) = (ch.main_ctx_va, ch.patch_ctx_va);
+        let usable = ch.in_use
+            && ch.ready
+            && !ch.orphan
+            && !ch.stuck
+            && va_idx < MAX_HW_VASPACES
+            && self.vaspaces[va_idx].attached()
+            && !self.group_has_failed_member(ch);
+        // A member slot nothing else of the context is waiting for. The
+        // producer's slot is never taken.
+        let slot = (0..GP_PRODUCER).rev().find(|&s| {
+            ch.siblings[s].chan_handle == 0 && (ch.lazy_pending | ch.lazy_failed) & (2 << s) == 0
+        })?;
+        if !usable || !entries.is_power_of_two() || ring_va == 0 || ring_va & 0xfff != 0 {
+            return None;
+        }
+        let gsp = gsp.filter(|g| g.ready && ch.matches_session(&self.vaspaces[va_idx], g))?;
+        let bit = 2u32 << slot;
+        let created = unsafe {
+            self.alloc_gr0_siblings(
+                gsp,
+                bar0,
+                va_idx,
+                ch_idx,
+                tsg_h,
+                main_va,
+                patch_va,
+                bit,
+                false,
+                Some((ring_va, entries)),
+            )
+        };
+        let token = self.channels[ch_idx].siblings[slot].work_submit_token;
+        // As for members built on first use: the group is scheduled
+        // already, so the schedule control is issued again.
+        let started = created == 1
+            && token != 0
+            && Self::enable_group(gsp, bar0, chan_h, tsg_h, node)
+            && unsafe { self.init_gr0_siblings(bar0, ch_idx, bit, 1) };
+        gsp.drain_events_to_klog(bar0);
+        klog::record(
+            if started { b"HwQChan" } else { b"HwQChFail" },
+            u64::from(chan_h) | (slot as u64) << 32,
+            u64::from(self.channels[ch_idx].siblings[slot].chan_handle),
+            ring_va,
+            u64::from(entries) | u64::from(token) << 32,
+        );
+        if !started {
+            // The member stays owned for release with its group; it is
+            // never kicked.
+            self.channels[ch_idx].siblings[slot].ready = false;
+            self.channels[ch_idx].lazy_failed |= bit;
+            return None;
+        }
+        Some((slot, token))
+    }
+
+    /// The member of channel `ch_idx` that is the hardware queue user mode
+    /// names by `channel_id` (the id it was told at creation: the low word
+    /// of the member's token), with exactly this ring.
+    pub fn find_queue_ring(
+        &self,
+        ch_idx: usize,
+        channel_id: u32,
+        ring_va: u64,
+        entries: u32,
+    ) -> Option<usize> {
+        let ch = self.channels.get(ch_idx)?;
+        (0..GP_PRODUCER).find(|&s| {
+            let sib = &ch.siblings[s];
+            sib.ready
+                && sib.user_ring != 0
+                && sib.user_ring == entries
+                && sib.gpfifo_va == ring_va
+                && sib.work_submit_token & 0xffff == channel_id
+        })
+    }
+
+    /// `DxgkDdiDestroyHwQueue`: the member is never kicked again. Its
+    /// channel is released with the context's group (stock frees it
+    /// here; that release is not written yet).
+    pub fn close_queue_ring(&mut self, ch_idx: usize, slot: usize) {
+        if let Some(sib) = self
+            .channels
+            .get_mut(ch_idx)
+            .and_then(|ch| ch.siblings.get_mut(slot))
+            && sib.user_ring != 0
+        {
+            sib.ready = false;
+        }
+    }
+
+    /// Whether [`Self::kick_queue_ring`] would write. A submission that
+    /// names several channels is checked whole before its first write.
+    pub fn can_kick_queue_ring(&self, ch_idx: usize, slot: usize, put: u32) -> bool {
+        let Some(ch) = self.channels.get(ch_idx) else {
+            return false;
+        };
+        if !ch.in_use || !ch.ready || ch.orphan || ch.stuck || slot >= GP_PRODUCER {
+            return false;
+        }
+        let sib = &ch.siblings[slot];
+        sib.ready
+            && sib.user_ring != 0
+            && put < sib.user_ring
+            && sib.work_submit_token != 0
+            && sib.userd_dma.is_some()
+    }
+
+    /// The whole of a hardware-queue submission on the driver's side
+    /// (READ in 621.47): the new put index to USERD `+8Ch`, then the
+    /// channel's token to the doorbell. User mode has written the ring.
+    /// Nothing is written unless the member is a live user-ring member
+    /// and `put` lies inside its ring.
+    #[inline(never)]
+    pub unsafe fn kick_queue_ring(
+        &mut self,
+        bar0: &mut MappedBar0,
+        ch_idx: usize,
+        slot: usize,
+        put: u32,
+    ) -> bool {
+        if !self.can_kick_queue_ring(ch_idx, slot, put) {
+            return false;
+        }
+        let sib = &mut self.channels[ch_idx].siblings[slot];
+        let Some(userd) = sib.userd_dma.as_mut() else {
+            return false;
+        };
+        sib.gp_put = put;
+        fence(Ordering::SeqCst);
+        unsafe {
+            ptr::write_volatile(
+                userd.as_mut_ptr().add(USERD_GP_PUT as usize).cast::<u32>(),
+                put,
+            );
+        }
+        fence(Ordering::SeqCst);
+        trial_count(TC_KICK);
+        bar0.write32(NV_VIRTUAL_FUNCTION_DOORBELL_BAR0, sib.work_submit_token);
+        true
+    }
+
     /// Enqueues a slice of GPFIFO entries + WFI `SEM_RELEASE(fence_id)` on `siblings[s]` and rings doorbell.
     #[inline(never)]
     unsafe fn ring_sibling_slice(
@@ -2980,6 +3185,10 @@ impl HwExecManager {
         staged: u32,
     ) {
         let sib = &mut self.channels[ch_idx].siblings[s];
+        if sib.user_ring != 0 {
+            // Never write an entry to a ring user mode owns.
+            return;
+        }
         let (Some(ref mut gpfifo), Some(ref mut fence_pb), Some(ref mut userd)) = (
             sib.gpfifo_dma.as_mut(),
             sib.fence_pb_dma.as_mut(),
@@ -3757,6 +3966,7 @@ impl HwExecManager {
                         patch_ctx_va,
                         members,
                         compute_queue,
+                        None,
                     )
                 };
             }
