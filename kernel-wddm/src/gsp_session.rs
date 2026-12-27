@@ -667,15 +667,6 @@ impl GspRuntimeSession {
         }
     }
 
-    /// An observation for the DPC. Only a real consumer may update the cache.
-    pub fn msgq_used(&self, bar0: &MappedBar0) -> u32 {
-        let mut snapshot = self.messages;
-        if snapshot.capacity() != 0 {
-            snapshot.refresh(bar0.read32(NV_PGSP_QUEUE_TAIL_0));
-        }
-        snapshot.available()
-    }
-
     /// Enqueue all pages or leave the device-visible head unchanged.
     #[inline(never)]
     fn enqueue_scratch_cmdq(

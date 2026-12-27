@@ -5669,6 +5669,18 @@ fn invoke_dpc(ctx: &mut WddmAdapterContext) {
     unsafe { dxgk_ddi_dpc_routine(from_mut(ctx).cast()) };
     crate::host::set_irql(0);
 }
+#[test]
+fn dpc_does_not_read_the_unsynchronized_gsp_session() {
+    let source = include_str!("../../kernel-wddm/src/dxgk.rs");
+    let dpc = source
+        .split("unsafe extern \"system\" fn dxgk_ddi_dpc_routine(")
+        .nth(1)
+        .unwrap()
+        .split("unsafe fn recover_hung_channels(")
+        .next()
+        .unwrap();
+    assert!(!dpc.contains(".gsp_session"));
+}
 fn stage_completion(ctx: &mut WddmAdapterContext, index: usize, fence: u32, finished: bool) -> u32 {
     let lane = &ctx.lanes[index];
     let records = &mut ctx.tracking[index];

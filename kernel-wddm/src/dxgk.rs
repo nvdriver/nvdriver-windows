@@ -9498,14 +9498,9 @@ unsafe extern "system" fn dxgk_ddi_dpc_routine(miniport_device_context: Pvoid) {
     };
     dpc.service(
         Some((access, dpc)),
-        || {
-            let _guard = unsafe { lock.lock_at_dpc() };
-            if let Some(gsp) = unsafe { (*adapter).gsp_session.as_ref() } {
-                if gsp.ready {
-                    let _ = gsp.msgq_used(unsafe { &(*adapter).bar0_map });
-                }
-            }
-        },
+        // The GSP session is not read here: its queue state changes under
+        // `gsp_lock` alone, which a DPC cannot wait for.
+        || {},
         || {
             if let Some(notify) = iface.dxgk_cb_notify_dpc {
                 {
