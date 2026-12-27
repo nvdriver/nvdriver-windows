@@ -219,6 +219,13 @@ pub trait PmaStorage {
     fn clear(&mut self);
 }
 
+/// [`PmaStorage`] types that provide a constant empty representation so
+/// [`UvmInterfaceRegistry::EMPTY`] can be used to initialize static or pool-backed storage
+/// without constructing the multi-KiB registry on the kernel stack.
+pub trait EmptyPmaStorage: PmaStorage {
+    const EMPTY: Self;
+}
+
 #[cfg(test)]
 extern crate std;
 
@@ -227,6 +234,14 @@ extern crate std;
 struct TestPmaStorage {
     entries: std::vec::Vec<PmaRange>,
     free_batch: std::vec::Vec<u64>,
+}
+
+#[cfg(test)]
+impl EmptyPmaStorage for TestPmaStorage {
+    const EMPTY: Self = Self {
+        entries: std::vec::Vec::new(),
+        free_batch: std::vec::Vec::new(),
+    };
 }
 
 #[cfg(test)]
@@ -290,6 +305,7 @@ struct PmaRanges<S> {
     storage: S,
     heads: [usize; MAX_UVM_GPUS],
     vacant: usize,
+    linked_slots: usize,
     live_pages: usize,
     #[cfg(test)]
     range_reads: core::cell::Cell<usize>,
@@ -301,6 +317,7 @@ impl<S: PmaStorage> PmaRanges<S> {
             storage,
             heads: [0; MAX_UVM_GPUS],
             vacant: 0,
+            linked_slots: 0,
             live_pages: 0,
             #[cfg(test)]
             range_reads: core::cell::Cell::new(0),
@@ -407,13 +424,20 @@ impl<S: PmaStorage> PmaRanges<S> {
         let Some(required) = self.live_pages.checked_add(pages) else {
             return false;
         };
-        let old_len = self.storage.entries().len();
-        if !self.storage.grow_to(required) {
+        if self.storage.entries().len() < required && !self.storage.grow_to(required) {
             return false;
         }
-        for slot in old_len + 1..=required {
-            self.entry_mut(slot).next = self.vacant;
-            self.vacant = slot;
+        if self.storage.entries().len() < required
+            || (required != 0 && self.storage.free_batch().is_empty())
+        {
+            return false;
+        }
+        if self.linked_slots < required {
+            for slot in self.linked_slots + 1..=required {
+                self.entry_mut(slot).next = self.vacant;
+                self.vacant = slot;
+            }
+            self.linked_slots = required;
         }
         true
     }
@@ -449,6 +473,9 @@ impl<S: PmaStorage> PmaRanges<S> {
             return;
         }
         let capacity = self.storage.free_batch().len();
+        if capacity == 0 {
+            return;
+        }
         for batch in pages.chunks(capacity) {
             let ordered = &mut self.storage.free_batch_mut()[..batch.len()];
             for (dst, &src) in ordered.iter_mut().zip(batch) {
@@ -513,6 +540,7 @@ impl<S: PmaStorage> PmaRanges<S> {
             *head = core::hint::black_box(0);
         }
         self.vacant = 0;
+        self.linked_slots = 0;
         self.live_pages = 0;
     }
 }
@@ -1077,7 +1105,47 @@ pub struct UvmInterfaceRegistry<S: PmaStorage> {
     next_gpu_va: u64,
 }
 
+impl<S: EmptyPmaStorage> UvmInterfaceRegistry<S> {
+    /// Constant empty template for initializing static or pool-backed storage without
+    /// constructing the multi-KiB registry by value on the Windows kernel stack.
+    ///
+    /// After placing `EMPTY` in non-paged pool or static storage, call [`Self::init_in_place`]
+    /// to configure `ats_supported` / `conf_computing_enabled`.
+    #[cfg_attr(test, allow(clippy::declare_interior_mutable_const))]
+    pub const EMPTY: Self = Self {
+        gpus: [None; MAX_UVM_GPUS],
+        sessions: [None; MAX_UVM_SESSIONS],
+        session_completions: SessionCompletions::new(),
+        devices: [None; MAX_UVM_DEVICES],
+        address_spaces: [None; MAX_UVM_ADDRESS_SPACES],
+        p2p_objects: [None; MAX_UVM_P2P_OBJECTS],
+        tsgs: [None; MAX_UVM_TSGS],
+        channels: [None; MAX_UVM_CHANNELS],
+        channel_reclaim_cursor: 0,
+        paging_channels: [None; MAX_UVM_PAGING_CHANNELS],
+        allocs: [None; MAX_UVM_ALLOCS],
+        pma_fb_scratch: [(0, 0); MAX_UVM_ALLOCS],
+        sysmem_reclaim_cursor: 0,
+        access_cntrs: [None; MAX_UVM_ACCESS_CNTRS],
+        access_bits_bufs: [AccessBitsBufSlot::EMPTY; MAX_UVM_ACCESS_BITS_BUFS],
+        duped_handles: [None; MAX_UVM_DUPED_HANDLES],
+        retained_channels: [None; MAX_UVM_RETAINED_CHANNELS],
+        fault_infos: [None; MAX_UVM_FAULT_INFOS],
+        csl_contexts: [None; MAX_UVM_CSL_CONTEXTS],
+        uvm_events_cookie: 0,
+        pma_eviction_cookie: 0,
+        pma: PmaRanges::new(S::EMPTY),
+        pma_floor: 0x100_0000,
+        ats_supported: false,
+        conf_computing_enabled: false,
+        fatal_error: NvStatus::OK,
+        next_handle: 0x1000,
+        next_gpu_va: 0x2_0000_0000,
+    };
+}
+
 impl<S: PmaStorage> UvmInterfaceRegistry<S> {
+    #[cfg(test)]
     pub const fn with_storage(ats_supported: bool, conf_computing_enabled: bool, pma: S) -> Self {
         Self {
             gpus: [None; MAX_UVM_GPUS],
@@ -1111,9 +1179,10 @@ impl<S: PmaStorage> UvmInterfaceRegistry<S> {
         }
     }
 
-    /// Initializes a pool-allocated `UvmInterfaceRegistry` in place without placing the
-    /// multi-KiB registry on the Windows kernel stack.
-    pub fn init_in_place(&mut self, ats_supported: bool, conf_computing_enabled: bool, pma: S) {
+    /// Configures or resets an already-valid `UvmInterfaceRegistry` (e.g. initialized from
+    /// [`Self::EMPTY`] in static or non-paged pool storage) in place without placing the
+    /// multi-KiB registry on the Windows kernel stack or dropping `self.pma` storage.
+    pub fn init_in_place(&mut self, ats_supported: bool, conf_computing_enabled: bool) {
         self.gpus.fill(None);
         self.sessions.fill(None);
         self.session_completions = SessionCompletions::new();
@@ -1135,7 +1204,7 @@ impl<S: PmaStorage> UvmInterfaceRegistry<S> {
         self.csl_contexts.fill(None);
         self.uvm_events_cookie = 0;
         self.pma_eviction_cookie = 0;
-        self.pma = PmaRanges::new(pma);
+        self.pma.clear();
         self.pma_floor = 0x100_0000;
         self.ats_supported = ats_supported;
         self.conf_computing_enabled = conf_computing_enabled;
@@ -2868,7 +2937,7 @@ impl<S: PmaStorage> UvmInterfaceRegistry<S> {
             .find(|a| a.matches_handle(src_va_space, src_address))
             .copied()
             .ok_or(NV_ERR_INVALID_OBJECT_HANDLE)?;
-        if src.sysmem.is_some() {
+        if src.sysmem.is_some() || src.fb_backing.is_some() {
             return Err(NV_ERR_NOT_SUPPORTED);
         }
         let mut info = UvmGpuAllocInfo {
@@ -3087,16 +3156,15 @@ impl<S: PmaStorage> UvmInterfaceRegistry<S> {
         if method_stream.is_empty() || (method_stream.len() & 3) != 0 {
             return NvStatus::INVALID_ARGUMENT;
         }
-        if self
+        if !self
             .paging_channels
             .iter()
             .flatten()
             .any(|c| c.handle == channel)
         {
-            NvStatus::OK
-        } else {
-            NV_ERR_INVALID_OBJECT_HANDLE
+            return NV_ERR_INVALID_OBJECT_HANDLE;
         }
+        NV_ERR_NOT_SUPPORTED
     }
 
     /// `nvUvmInterfaceReportNonReplayableFault` (`nv_uvm_interface.c:1467-1478`).
@@ -3721,7 +3789,7 @@ impl<S: PmaStorage> UvmInterfaceRegistry<S> {
         size: u64,
     ) -> Result<u64, NvStatus> {
         let _ = self.get_external_alloc_ptes(va_space, duped_handle, offset, size)?;
-        Ok(0x200_0000 + offset)
+        Err(NV_ERR_NOT_SUPPORTED)
     }
 
     /// `nvUvmInterfaceGetChannelResourcePtes` (`nv_uvm_interface.c:1441-1465`).
@@ -3769,10 +3837,12 @@ impl<S: PmaStorage> UvmInterfaceRegistry<S> {
         if !page_size.is_power_of_two() || out_pages.is_empty() {
             return NvStatus::INVALID_ARGUMENT;
         }
+        // GPUs with zero video memory (e.g. integrated GV11B) have no physical FB backing for PMA.
+        if gpu.desc.fb_size_bytes == 0 {
+            return NV_ERR_INSUFFICIENT_RESOURCES;
+        }
         // The configured PMA window ends below the RM-internal VRAM pool, or is off (0).
-        let limit = NonZeroU64::new(gpu.desc.fb_size_bytes)
-            .map_or(u64::MAX, NonZeroU64::get)
-            .min(gpu.pma_limit);
+        let limit = gpu.desc.fb_size_bytes.min(gpu.pma_limit);
         if limit <= gpu.pma_floor {
             return NV_ERR_INSUFFICIENT_RESOURCES;
         }
@@ -3975,12 +4045,15 @@ impl<S: PmaStorage> UvmInterfaceRegistry<S> {
         if input.len() != output.len() {
             return NvStatus::INVALID_ARGUMENT;
         }
-        let status = self.csl_log_encryption(csl_ctx, input.len() as u32);
-        if status != NvStatus::OK {
-            return status;
+        if !self
+            .csl_contexts
+            .iter()
+            .flatten()
+            .any(|c| c.handle == csl_ctx)
+        {
+            return NV_ERR_INVALID_OBJECT_HANDLE;
         }
-        crate::le::idx::copy(output, input);
-        NvStatus::OK
+        NV_ERR_NOT_SUPPORTED
     }
 
     /// `nvUvmInterfaceCslDecrypt` (`nv_uvm_interface.c:1671-1697`).
@@ -3996,12 +4069,11 @@ impl<S: PmaStorage> UvmInterfaceRegistry<S> {
         {
             return NV_ERR_INVALID_OBJECT_HANDLE;
         }
-        crate::le::idx::copy(output, input);
-        NvStatus::OK
+        NV_ERR_NOT_SUPPORTED
     }
 
     /// `nvUvmInterfaceCslSign` (`nv_uvm_interface.c:1699-1711`).
-    pub fn csl_sign(&self, csl_ctx: u64, _input: &[u8], auth_tag: &mut [u8; 16]) -> NvStatus {
+    pub fn csl_sign(&self, csl_ctx: u64, _input: &[u8], _auth_tag: &mut [u8; 16]) -> NvStatus {
         if !self
             .csl_contexts
             .iter()
@@ -4010,8 +4082,7 @@ impl<S: PmaStorage> UvmInterfaceRegistry<S> {
         {
             return NV_ERR_INVALID_OBJECT_HANDLE;
         }
-        crate::le::idx::zero(auth_tag);
-        NvStatus::OK
+        NV_ERR_NOT_SUPPORTED
     }
 
     /// R620 `nvUvmInterfaceAccessBitsBufAlloc`: allocates a tracked per-GPU access-bits
@@ -5073,10 +5144,19 @@ mod tests {
             .dup_address_space(d0, 0xc1d0_0001, 0xbeef_0001, BridgeOwner::default())
             .unwrap();
         let va2 = reg.memory_alloc_fb(vas, 4096, &mut fb_alloc).unwrap();
-        let dup_va = reg.dup_allocation(vas, va2, vas2, 4096).unwrap();
+        // Contiguous FB allocations own a physical reservation and cannot be duplicated without shared ownership.
+        assert_eq!(
+            reg.dup_allocation(vas, va2, vas2, 4096),
+            Err(NV_ERR_NOT_SUPPORTED)
+        );
+        let mut fb_alloc_nc = fb_alloc;
+        fb_alloc_nc.b_contiguous_phys_alloc = 0;
+        let va2_nc = reg.memory_alloc_fb(vas, 4096, &mut fb_alloc_nc).unwrap();
+        let dup_va = reg.dup_allocation(vas, va2_nc, vas2, 4096).unwrap();
         assert_eq!(reg.memory_cpu_map(vas2, dup_va, 4096), Ok(dup_va));
         assert_eq!(reg.memory_cpu_unmap(vas2, dup_va), NvStatus::OK);
         assert_eq!(reg.memory_free(vas2, dup_va), NvStatus::OK);
+        assert_eq!(reg.memory_free(vas, va2_nc), NvStatus::OK);
         assert_eq!(reg.memory_free(vas, va2), NvStatus::OK);
         let dm = reg
             .dup_memory(d0, 0xc1d0_0001, 0xfeed_0001, BridgeOwner::default(), 0)
@@ -5116,7 +5196,7 @@ mod tests {
         assert_eq!(reg.paging_channels_map(vas, 0x1000, d0), Ok(0x1000));
         assert_eq!(
             reg.paging_channel_push_stream(pch2, &[0u8; 8]),
-            NvStatus::OK
+            NV_ERR_NOT_SUPPORTED
         );
         assert_eq!(reg.paging_channels_unmap(vas, d0), NvStatus::OK);
         assert_eq!(reg.paging_channel_destroy(pch2), NvStatus::OK);
@@ -5135,7 +5215,7 @@ mod tests {
         assert_eq!(reg.get_external_alloc_ptes(vas, dm2, 0, 8192), Ok(2));
         assert_eq!(
             reg.get_external_alloc_phys_addrs(vas, dm2, 4096, 4096),
-            Ok(0x200_1000)
+            Err(NV_ERR_NOT_SUPPORTED)
         );
         assert_eq!(reg.free_duped_handle(d0, dm2), (NvStatus::OK, 0));
         assert_eq!(reg.get_channel_resource_ptes(vas, 1, 0, 4096), Ok(1));
@@ -5180,16 +5260,22 @@ mod tests {
         let mut out_buf = [0u8; 4];
         assert_eq!(
             cc_reg.csl_encrypt(csl, &[1, 2, 3, 4], &mut out_buf),
-            NvStatus::OK
+            NV_ERR_NOT_SUPPORTED
         );
+        assert_eq!(out_buf, [0u8; 4]);
         let mut dec_buf = [0u8; 4];
         assert_eq!(
-            cc_reg.csl_decrypt(csl, &out_buf, &mut dec_buf),
-            NvStatus::OK
+            cc_reg.csl_decrypt(csl, &[1, 2, 3, 4], &mut dec_buf),
+            NV_ERR_NOT_SUPPORTED
         );
-        assert_eq!(dec_buf, [1, 2, 3, 4]);
+        assert_eq!(dec_buf, [0u8; 4]);
         let mut tag = [0xffu8; 16];
-        assert_eq!(cc_reg.csl_sign(csl, &dec_buf, &mut tag), NvStatus::OK);
+        assert_eq!(
+            cc_reg.csl_sign(csl, &[1, 2, 3, 4], &mut tag),
+            NV_ERR_NOT_SUPPORTED
+        );
+        assert_eq!(tag, [0xffu8; 16]);
+        assert_eq!(cc_reg.csl_log_encryption(csl, 4), NvStatus::OK);
         assert!(cc_reg.csl_query_message_pool(csl).unwrap() < (1u64 << 32));
         assert_eq!(cc_reg.csl_rotate_key(&[csl]), NvStatus::OK);
         assert_eq!(cc_reg.deinit_csl_context(csl), NvStatus::OK);
@@ -6729,18 +6815,68 @@ mod tests {
     }
 
     #[test]
-    fn init_in_place_resets_populated_registry_cleanly() {
-        let mut reg = UvmInterfaceRegistry::new(false, false);
+    fn empty_and_init_in_place_support_fresh_and_reset_registries() {
+        let mut reg: UvmInterfaceRegistry = UvmInterfaceRegistry::EMPTY;
+        reg.init_in_place(false, false);
         let uuid = [0x55; 16];
         reg.add_probed_gpu(UvmGpuDescriptor::tesla_v100_32gb(uuid))
             .unwrap();
         let (session, _) = reg.session_create().unwrap();
         assert_ne!(session, 0);
 
-        reg.init_in_place(true, true, TestPmaStorage::default());
+        reg.init_in_place(true, true);
         // Previously probed GPU and session are cleared, and handle allocator resets cleanly.
         assert_eq!(reg.register_gpu(&uuid), Err(NV_ERR_GPU_UUID_NOT_FOUND));
         let (session2, _) = reg.session_create().unwrap();
         assert_eq!(session2, 0x1000);
+        assert!(reg.ats_supported);
+        assert!(reg.conf_computing_enabled);
+    }
+
+    #[test]
+    fn preallocated_pma_storage_allocates_and_frees_without_panicking() {
+        let storage = TestPmaStorage {
+            entries: std::vec![PmaRange::default(); 8],
+            free_batch: std::vec![0u64; 8],
+        };
+        let mut reg = UvmInterfaceRegistry::with_storage(false, false, storage);
+        let uuid = [0x66; 16];
+        reg.add_probed_gpu(UvmGpuDescriptor::tesla_v100_32gb(uuid))
+            .unwrap();
+        let (session, _) = reg.session_create().unwrap();
+        let device = reg.device_create(session, &uuid).unwrap();
+
+        let mut pages = [0u64; 3];
+        assert_eq!(
+            reg.pma_alloc_pages(device, 0x20_0000, &mut pages),
+            NvStatus::OK
+        );
+        assert_eq!(
+            reg.pma_free_pages(device, &pages[1..2], 0x20_0000),
+            NvStatus::OK
+        );
+        assert_eq!(
+            reg.pma_free_pages(device, &pages[..1], 0x20_0000),
+            NvStatus::OK
+        );
+        assert_eq!(
+            reg.pma_free_pages(device, &pages[2..], 0x20_0000),
+            NvStatus::OK
+        );
+    }
+
+    #[test]
+    fn zero_fb_gpu_rejects_pma_alloc_pages() {
+        let mut reg = UvmInterfaceRegistry::new(false, false);
+        let uuid = [0x77; 16];
+        reg.add_probed_gpu(UvmGpuDescriptor::gv11b(uuid)).unwrap();
+        let (session, _) = reg.session_create().unwrap();
+        let device = reg.device_create(session, &uuid).unwrap();
+
+        let mut page = [0u64; 1];
+        assert_eq!(
+            reg.pma_alloc_pages(device, 0x1_0000, &mut page),
+            NV_ERR_INSUFFICIENT_RESOURCES
+        );
     }
 }
