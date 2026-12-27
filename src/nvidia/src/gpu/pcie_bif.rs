@@ -420,7 +420,7 @@ const fn is_valid_bar0_reg(val: u32) -> bool {
 fn read_valid_bar0<R: RegisterIo>(io: &mut R, offset: u32) -> Result<u32, NvStatus> {
     let val = io.read32(offset)?;
     if !is_valid_bar0_reg(val) {
-        return Err(NvStatus(0x56));
+        return Err(crate::gpu::stage::GPU_IS_LOST);
     }
     Ok(val)
 }
@@ -2735,7 +2735,10 @@ mod tests {
             PcieSpeed::Gen3,
             |_| {},
         );
-        assert_eq!(err_sentinel, Err((NvStatus(0x56), Some(PcieSpeed::Gen1))));
+        assert_eq!(
+            err_sentinel,
+            Err((crate::gpu::stage::GPU_IS_LOST, Some(PcieSpeed::Gen1)))
+        );
         assert_eq!(rsr.lcs2_writes, 2);
         assert_eq!(rsr.lcs2 & 0xf, 1);
         assert_eq!(rsr.retrain_strobes, 1);
@@ -3406,7 +3409,10 @@ mod tests {
             &mut bad_cfg0_prereq,
             |_| {},
         );
-        assert_eq!(res_bad_cfg0, Err(LegacyBifError::primary(NvStatus(0x56))));
+        assert_eq!(
+            res_bad_cfg0,
+            Err(LegacyBifError::primary(crate::gpu::stage::GPU_IS_LOST))
+        );
         assert_eq!(bad_cfg0_prereq.cfg0, 0x0008_5800);
         assert_eq!(bad_cfg0_prereq.triggers, 0);
         assert_eq!(bad_cfg0_prereq.r8c300, 0x10);
@@ -3423,7 +3429,10 @@ mod tests {
             &mut bad_snap,
             |_| {},
         );
-        assert_eq!(res_bad_snap, Err(LegacyBifError::primary(NvStatus(0x56))));
+        assert_eq!(
+            res_bad_snap,
+            Err(LegacyBifError::primary(crate::gpu::stage::GPU_IS_LOST))
+        );
         assert_eq!(bad_snap.lcs & LINK_CTRL_ASPM_MASK, 0x3);
         assert_eq!(bad_snap.triggers, 0);
 
@@ -3479,7 +3488,10 @@ mod tests {
             &mut bad_init,
             |_| {},
         );
-        assert_eq!(res_bad_init, Err(LegacyBifError::primary(NvStatus(0x56))));
+        assert_eq!(
+            res_bad_init,
+            Err(LegacyBifError::primary(crate::gpu::stage::GPU_IS_LOST))
+        );
         assert_eq!(bad_init.triggers, 0);
 
         struct PoisonPostFailIo {
@@ -7241,7 +7253,7 @@ mod tests {
             };
             assert_eq!(
                 bif.set_target_speed(&mut mock, PcieSpeed::Gen3),
-                Err(NvStatus(0x56))
+                Err(crate::gpu::stage::GPU_IS_LOST)
             );
             assert_eq!(mock.writes, 0);
         }
@@ -7252,8 +7264,12 @@ mod tests {
                 writes: 0,
             };
             assert_eq!(
+                bif.read_link_status(&mut mock),
+                Err(crate::gpu::stage::GPU_IS_LOST)
+            );
+            assert_eq!(
                 bif.configure_aspm(&mut mock, AspmMode::L0sL1),
-                Err(NvStatus(0x56))
+                Err(crate::gpu::stage::GPU_IS_LOST)
             );
             assert_eq!(mock.writes, 0);
         }
