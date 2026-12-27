@@ -15,6 +15,8 @@ use vrr_gsync::VrrHeadState;
 
 /// Maximum simultaneous WDDM VidPn heads/sources (`NVDisplay` 4 heads).
 pub const MAX_DISPLAY_HEADS: usize = 4;
+/// `NV_PTOP` JTAG/display fuse register (`0x1373a0`, `_nv039060rm`).
+pub const REG_PDISP_FUSE_1373A0: u32 = 0x0013_73a0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DisplayMode {
