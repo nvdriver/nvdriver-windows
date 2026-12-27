@@ -75,6 +75,8 @@ mod fuzz_tests;
 mod gp100_clock_stock_tests;
 pub mod gpu;
 pub mod gpu_info;
+#[cfg(test)]
+mod gpu_tests;
 pub mod gv100_clock_steps;
 pub mod hdmi_frl;
 pub mod kepler470_abi;

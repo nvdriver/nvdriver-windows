@@ -48,6 +48,19 @@ pub const fn riscv_active_stat(family: GspFirmwareChipFamily) -> (u32, u32) {
     }
 }
 
+/// The version 3 4 KiB PTE for the attributes a version 2 range map takes: NVIDIA's kernel-side PTE
+/// (`mmu_v3::make_rm_pte`), with the uncached PCF bit controlled explicitly by `volatile`.
+pub const fn v3_range_pte(pa: u64, sys: bool, kind: u8, read_only: bool, volatile: bool) -> u64 {
+    // NV_MMU_VER3_PTE_PCF bit 0 (PTE bit 3): uncached. `make_rm_pte` defaults sysmem to uncached,
+    // so clear bit 3 when a cacheable sysmem mapping (`volatile == false`) is requested.
+    let base = crate::uvm::mmu_v3::make_rm_pte(pa, sys, kind, false, read_only);
+    if volatile {
+        base | (1 << 3)
+    } else {
+        base & !(1 << 3)
+    }
+}
+
 /// What a GPU shows about its GSP-RM after a function-level reset.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GspAfterReset {

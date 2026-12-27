@@ -87,6 +87,10 @@ pub fn gv100_clk_domains_info(params: &mut [u8]) -> nv_win_abi::NvStatus {
         // There are no linked client VF points (stock divergence SD-281).
         idx::put_u16(params, start + 24, u16::MAX);
     }
+    // A 620 caller's block (908 B) has its records 4 bytes further on, and the byte at +0x08 says
+    // whether the offsets go through the client controls (`0x2080_9030`).
+    crate::rmapi::r620_translate::clk_client_domains_info_580_to_620(params);
+    crate::rmapi::r620_translate::clk_client_domains_info_set_client_path(params, true);
     status::OK
 }
 

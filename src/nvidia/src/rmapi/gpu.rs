@@ -4241,10 +4241,10 @@ impl GpuFacts {
         let device = (self.pci_device_id >> 16) as u16;
         let subvendor = (self.pci_subsystem_id & 0xffff) as u16;
         let subdevice = (self.pci_subsystem_id >> 16) as u16;
-        let Some(product) = crate::hardware::product(device, subvendor, subdevice) else {
+        let Some(name) = crate::hardware::known_product_name(device, subvendor, subdevice) else {
             return false;
         };
-        let name = product.name.as_bytes();
+        let name = name.as_bytes();
         let name = match name.get(..7) {
             Some(prefix) if eq(prefix, b"NVIDIA ") => &name[7..],
             _ => name,
@@ -5055,7 +5055,7 @@ pub fn gpu_name_string(gpu: &GpuFacts, params: &mut [u8]) -> NvStatus {
     let subvendor = (gpu.pci_subsystem_id & 0xffff) as u16;
     let subdevice = (gpu.pci_subsystem_id >> 16) as u16;
     let product_name = if device != 0 && (vendor == 0x10de || vendor == 0) {
-        crate::hardware::product(device, subvendor, subdevice).map(|p| p.name.as_bytes())
+        crate::hardware::known_product_name(device, subvendor, subdevice).map(str::as_bytes)
     } else {
         None
     };

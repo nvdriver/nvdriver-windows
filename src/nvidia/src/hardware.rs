@@ -103,6 +103,14 @@ pub const PRODUCTS: &[Product] = &[
         ArchFamily::Maxwell1,
         Route::PreGsp,
     ),
+    Product {
+        device: 0x13bd,
+        subvendor: Some(0x10de),
+        subdevice: Some(0x1160),
+        name: "NVIDIA Tesla M10",
+        family: ArchFamily::Maxwell1,
+        route: Route::PreGsp,
+    },
     // --- Maxwell 2 (GM200 / GM204 / GM206) ---
     p(
         0x17c2,
@@ -972,6 +980,18 @@ pub fn product(device: u16, subvendor: u16, subdevice: u16) -> Option<&'static P
         }
     }
     generic
+}
+
+/// Resolves the stock NVIDIA product name for `(device, subvendor, subdevice)` using the full
+/// `device_names` table first (6,793 PCI + subsystem rows) and falling back to `product()` for
+/// SKUs (such as unlocked CMP boards or Tesla M10 subsystem entries) not in `device_names`.
+pub fn known_product_name(device: u16, subvendor: u16, subdevice: u16) -> Option<&'static str> {
+    let name = device_name(device, subvendor, subdevice);
+    if !crate::le::idx::eq(name.as_bytes(), b"Unknown") {
+        Some(name)
+    } else {
+        product(device, subvendor, subdevice).map(|p| p.name)
+    }
 }
 
 /// Extracts the SoC key from `PMC_BOOT_0` (matching the 580.178.04 `CHIPS` matcher).

@@ -242,6 +242,35 @@ const PWR_POLICY_REL_ENTRY_SIZE: usize = 36;
 pub const CMD_CLK_DOMAINS_GET_INFO: u32 = 0x2080_9019;
 pub const SIZE_580_CLK_DOMAINS_GET_INFO: usize = 10_800;
 pub const SIZE_610_CLK_DOMAINS_GET_INFO: usize = 12_336;
+/// `0x2080_9029` (`NV2080_CTRL_CMD_CLK_CLIENT_CLK_DOMAINS_GET_INFO`): grew from 904 B (R580)
+/// to 908 B (R620) with a 4-byte field inserted at `+0x08` (`client_path` byte at `+0x08`).
+pub const CMD_CLK_CLIENT_DOMAINS_GET_INFO: u32 = crate::rmapi::ctrl_ext4::CMD_CLK_9029;
+pub const SIZE_580_CLK_CLIENT_DOMAINS_INFO: usize = crate::gpu::gsp_clk_offset::GET_INFO_BYTES;
+pub const SIZE_620_CLK_CLIENT_DOMAINS_INFO: usize = 908;
+pub const CLK_CLIENT_DOMAINS_RECORDS_580: usize = 0x08;
+pub const CLK_CLIENT_DOMAINS_RECORDS_620: usize = 0x0c;
+
+/// Moves a 580 `0x2080_9029` answer held in the first 904 bytes of a 908-byte block to the 620
+/// layout: shifts the 32 domain records from `+0x08` to `+0x0c` and zeroes `+0x08..+0x0c`.
+pub fn clk_client_domains_info_580_to_620(block: &mut [u8]) {
+    if block.len() != SIZE_620_CLK_CLIENT_DOMAINS_INFO {
+        return;
+    }
+    idx::copy_within(
+        block,
+        CLK_CLIENT_DOMAINS_RECORDS_580,
+        SIZE_580_CLK_CLIENT_DOMAINS_INFO - CLK_CLIENT_DOMAINS_RECORDS_580,
+        CLK_CLIENT_DOMAINS_RECORDS_620,
+    );
+    zero(&mut block[CLK_CLIENT_DOMAINS_RECORDS_580..CLK_CLIENT_DOMAINS_RECORDS_620]);
+}
+
+/// Sets the 620 client-path flag at `+0x08` of a 908-byte `0x2080_9029` answer.
+pub fn clk_client_domains_info_set_client_path(block: &mut [u8], client_path: bool) {
+    if block.len() == SIZE_620_CLK_CLIENT_DOMAINS_INFO {
+        block[CLK_CLIENT_DOMAINS_RECORDS_580] = u8::from(client_path);
+    }
+}
 pub const CMD_PERF_PSTATES_GET_INFO: u32 = 0x2080_a0a7;
 pub const SIZE_580_PERF_PSTATES_GET_INFO: usize = 14_988;
 pub const SIZE_610_PERF_PSTATES_GET_INFO: usize = 17_676;
@@ -655,6 +684,9 @@ pub const fn target_580_size(cmd: u32, params_len: usize) -> Option<usize> {
         (CMD_PERF_PSTATES_GET_INFO, SIZE_610_PERF_PSTATES_GET_INFO) => {
             Some(SIZE_580_PERF_PSTATES_GET_INFO)
         }
+        (CMD_CLK_CLIENT_DOMAINS_GET_INFO, SIZE_620_CLK_CLIENT_DOMAINS_INFO) => {
+            Some(SIZE_580_CLK_CLIENT_DOMAINS_INFO)
+        }
         (CMD_CLK_90B0, SIZE_595_CLK_90B0) => Some(SIZE_580_CLK_90B0),
         (CMD_PERF_PSTATES_GET_STATUS, SIZE_595_PERF_PSTATES_GET_STATUS) => {
             Some(SIZE_580_PERF_PSTATES_GET_STATUS)
@@ -747,6 +779,13 @@ pub fn encode_single_req(cmd: u32, r620_in: &[u8], v580_out: &mut [u8]) -> Resul
         {
             // R620 `subdeviceCtrlCmdGpuGetNameString_IMPL` removed Unicode and always fills
             // ASCII; keep `gpuNameStringFlags = 0` (`ASCII`) in the 580 request.
+            Ok(())
+        }
+        CMD_CLK_CLIENT_DOMAINS_GET_INFO
+            if r620_in.len() == SIZE_620_CLK_CLIENT_DOMAINS_INFO
+                && v580_out.len() == SIZE_580_CLK_CLIENT_DOMAINS_INFO =>
+        {
+            // Output-only control (NVML sends it zeroed; the 580 handler reads nothing from it).
             Ok(())
         }
         CMD_GPU_QUERY_ECC_STATUS if v580_out.len() == SIZE_580_GPU_ECC_STATUS => {
@@ -989,6 +1028,14 @@ pub fn decode_single_reply(cmd: u32, v580_in: &[u8], r620_out: &mut [u8]) -> Res
             copy(&mut r620_out[..SIZE_580_DISP_GET_ACTIVE], v580_in);
             // Trailing `staleSorIndex` (+16..+20) does not exist in 580; clear it.
             zero(&mut r620_out[SIZE_580_DISP_GET_ACTIVE..SIZE_620_DISP_GET_ACTIVE]);
+            Ok(())
+        }
+        CMD_CLK_CLIENT_DOMAINS_GET_INFO
+            if v580_in.len() == SIZE_580_CLK_CLIENT_DOMAINS_INFO
+                && r620_out.len() == SIZE_620_CLK_CLIENT_DOMAINS_INFO =>
+        {
+            copy(&mut r620_out[..SIZE_580_CLK_CLIENT_DOMAINS_INFO], v580_in);
+            clk_client_domains_info_580_to_620(r620_out);
             Ok(())
         }
         CMD_DISP_DP_GET_CAPS
