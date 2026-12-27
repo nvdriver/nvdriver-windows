@@ -204,7 +204,7 @@ pub(super) fn stage_records(arch: [u32; 3], stage: Stage) -> impl Iterator<Item 
     // GP104 have two in the table itself.
     let encoders = match arch {
         [0x110, 7, _] | [0x130, 6 | 7, _] => 1,
-        [0x130, 8, _] => 0,
+        [0x130, 8, _] | [0x170, 0, _] | [0x180, _, _] => 0,
         _ => 3,
     };
     descriptors.iter().copied().filter(move |(class, engine)| {

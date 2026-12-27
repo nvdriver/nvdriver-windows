@@ -165,12 +165,9 @@ impl CeMapping {
             pce2lce: [PCE_ASSIGNED_LCE_NONE; PCE_COUNT],
             grce: [0; GRCE_COUNT],
         };
-        for (lce, slot) in mapping.grce.iter_mut().enumerate() {
-            if (grce_shared_mask >> lce) & 1 != 0 {
-                *slot = GRCE_SHARED;
-            }
-        }
         let mut pce = 0usize;
+        let mut backing = [0u32; PCE_COUNT];
+        let mut backing_count = 0usize;
         for lce in 0..LCE_COUNT {
             if (present_mask >> lce) & 1 == 0 {
                 continue;
@@ -180,7 +177,24 @@ impl CeMapping {
             }
             if pce < PCE_COUNT {
                 mapping.pce2lce[pce] = lce as u32;
+                backing[backing_count] = lce as u32;
+                backing_count += 1;
                 pce += 1;
+            }
+        }
+        for (lce, slot) in mapping.grce.iter_mut().enumerate() {
+            if (grce_shared_mask >> lce) & 1 == 0 {
+                continue;
+            }
+            if backing_count > 0 {
+                let target = backing[lce % backing_count];
+                *slot = GRCE_SHARED | (target & 0xf);
+            } else {
+                if (present_mask >> lce) & 1 != 0 && pce < PCE_COUNT {
+                    mapping.pce2lce[pce] = lce as u32;
+                    pce += 1;
+                }
+                *slot = GRCE_SHARED | (lce as u32 & 0xf);
             }
         }
         mapping
@@ -643,5 +657,40 @@ mod tests {
 
         // Volta (GV100) still fails closed on any 0xbad register word.
         assert!(CeMapping::from_registers_for_arch([0x140, 0, 0xa1], &gp102_regs).is_none());
+    }
+
+    #[test]
+    fn engine_types_omits_nvenc_on_ga100_and_hopper() {
+        const NVENC_TYPES: [u32; 3] = [0x1b, 0x1c, 0x1d];
+        for arch in [[0x170, 0, 0xa1], [0x180, 0, 0xa1]] {
+            for enc in NVENC_TYPES {
+                assert!(
+                    !engine_types(arch, Stage::Constructed).any(|t| t == enc),
+                    "arch {arch:#x?} unexpectedly reported absent encoder {enc:#x}"
+                );
+            }
+        }
+        // GA102 keeps NVENC engines.
+        assert!(engine_types([0x170, 2, 0xa1], Stage::Constructed).any(|t| t == 0x1b));
+    }
+
+    #[test]
+    fn from_present_mask_backs_shared_grces_with_physical_engines() {
+        let gp104 = CeMapping::from_present_mask(0x0f, 0x03);
+        assert_eq!((!gp104.stubbed()) & 0x1ff, 0x0f);
+        assert!(gp104.grce_shared(0) && gp104.grce_shared(1));
+        assert_eq!(gp104.pce_mask_for_lce(2), 1 << 0);
+        assert_eq!(gp104.pce_mask_for_lce(3), 1 << 1);
+        assert_eq!(gp104.pce_mask_for_lce(0), gp104.pce_mask_for_lce(2));
+        assert_eq!(gp104.pce_mask_for_lce(1), gp104.pce_mask_for_lce(3));
+        assert!(gp104.is_lce_shared(0) && gp104.is_lce_shared(2));
+        assert!(gp104.is_lce_shared(1) && gp104.is_lce_shared(3));
+
+        let gp107 = CeMapping::from_present_mask(0x05, 0x01);
+        assert_eq!((!gp107.stubbed()) & 0x1ff, 0x05);
+        assert!(gp107.grce_shared(0) && !gp107.grce_shared(1));
+        assert_eq!(gp107.pce_mask_for_lce(2), 1 << 0);
+        assert_eq!(gp107.pce_mask_for_lce(0), gp107.pce_mask_for_lce(2));
+        assert_eq!(gp107.pce_mask_for_lce(1), 0);
     }
 }
