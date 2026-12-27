@@ -918,4 +918,3 @@ fn a_subcontext_has_the_native_directory_of_the_share_of_another_handle() {
         assert_ne!(word(0x200), word(0x2b0), "{own:x}");
     }
 }
-
