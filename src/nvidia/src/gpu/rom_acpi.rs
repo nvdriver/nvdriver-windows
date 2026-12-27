@@ -227,9 +227,10 @@ fn assemble<S: Storage, R: Read, T: timeout::Io>(
                     return Err(Error::Bounds);
                 }
                 consumed = step;
-                if blocks == 0 {
-                    blocks = img_blocks;
-                }
+                // Reset `blocks` so the next iteration reads with full `CAPACITY` budget
+                // (trimmed by the next image's own header on chunk 0) rather than capping
+                // a larger following image to the skipped EFI image's block count.
+                blocks = 0;
             }
         }
         if session.check(time, 0x394).map_err(Error::Service)? == timeout::EXPIRED {
@@ -530,12 +531,15 @@ mod tests {
         efi[0x55] = 0x00; // non-terminal
         efi[511] = 0u8.wrapping_sub(efi[..511].iter().fold(0u8, |s, b| s.wrapping_add(*b)));
 
-        // Second image: terminal x86 graphics image.
-        let gfx = image(1);
+        // Second image: terminal 1024-byte (2-block) x86 graphics image larger than the 512-byte EFI image.
+        let mut gfx = image(1);
+        gfx.resize(1024, 0x5a);
+        gfx[0x50] = 2; // 2 blocks = 1024 bytes
+        gfx[1023] = 0u8.wrapping_sub(gfx[..1023].iter().fold(0u8, |s, b| s.wrapping_add(*b)));
 
-        let mut combined = vec![0u8; CAPACITY + 1024];
+        let mut combined = vec![0u8; CAPACITY + 2048];
         combined[..512].copy_from_slice(&efi);
-        combined[512..1024].copy_from_slice(&gfx);
+        combined[512..1536].copy_from_slice(&gfx);
 
         let mut storage = Memory {
             requests: Vec::new(),
@@ -563,7 +567,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(status, NvStatus::OK);
-        assert_eq!(declared, 512);
+        assert_eq!(declared, 1024);
         assert_eq!(output.as_ref().unwrap().as_slice(), gfx.as_slice());
         assert_eq!(storage.freed, storage.requests.len());
     }
