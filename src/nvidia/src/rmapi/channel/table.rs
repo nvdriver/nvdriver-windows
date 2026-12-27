@@ -2318,7 +2318,9 @@ pub fn release_userd_orphan<A: RmAlloc>(
     match userd.aperture {
         Aperture::Video => {
             if !channels.userd_orphan(userd.gpu, userd.base) {
-                memory.drop_video_orphan(userd.gpu, userd.base);
+                while let Some(backing) = memory.take_video_orphan(userd.gpu, userd.base) {
+                    release_video_if_unreferenced(memory, engine, userd.gpu, backing);
+                }
             }
         }
         Aperture::SystemCoherent if !channels.has_sysmem_userd(userd.pages) => {
@@ -3495,7 +3497,7 @@ impl<A: RmAlloc> Table<A> {
                         offset: base,
                         scatter_id: 0,
                         ..
-                    } => {
+                    } if memory.gpu == request.gpu => {
                         let Some(addr) = base.checked_add(memory_offset) else {
                             cleanup_rm_group(self, engine);
                             return status::INVALID_ADDRESS;
@@ -3548,7 +3550,8 @@ impl<A: RmAlloc> Table<A> {
                     }
                     _ => {
                         cleanup_rm_group(self, engine);
-                        // USERD in system memory (except GV11B unified sysmem) or non-contiguous video memory is not supported.
+                        // USERD in system memory (except GV11B unified sysmem), non-contiguous video
+                        // memory, or video memory belonging to another GPU is not supported.
                         return status::NOT_SUPPORTED;
                     }
                 }
@@ -7406,6 +7409,10 @@ mod unit_tests {
         enables: u32,
         submits: u32,
         emitted_channels: u32,
+        scrub_active: bool,
+        scrub_next_seq: u32,
+        scrub_last_chunk: (u64, u64, u32),
+        scrub_submitted: std::vec::Vec<(u64, u64)>,
     }
 
     impl ScheduleRetryEngine {
@@ -7425,6 +7432,10 @@ mod unit_tests {
                 enables: 0,
                 submits: 0,
                 emitted_channels: 0,
+                scrub_active: false,
+                scrub_next_seq: 0,
+                scrub_last_chunk: (0, 0, 0),
+                scrub_submitted: std::vec::Vec::new(),
             }
         }
     }
@@ -7590,6 +7601,27 @@ mod unit_tests {
         }
         fn evict_ctx(&mut self, _: u32, _: u32, _: u32, _: Instance) -> NvStatus {
             status::OK
+        }
+        fn video_scrub_active(&mut self, _: u32) -> bool {
+            self.scrub_active
+        }
+        fn video_scrub_submit(&mut self, _: u32, base: u64, len: u64) -> bool {
+            if !self.scrub_active {
+                return false;
+            }
+            self.scrub_next_seq += 1;
+            self.scrub_last_chunk = (base, len, self.scrub_next_seq);
+            self.scrub_submitted.push((base, len));
+            true
+        }
+        fn video_scrub_chunks(&mut self, _: u32) -> usize {
+            usize::from(self.scrub_active)
+        }
+        fn video_scrub_chunk(&mut self, _: u32, _: usize) -> (u64, u64, u32) {
+            self.scrub_last_chunk
+        }
+        fn video_scrub_sample(&mut self, _: u32) -> Option<u32> {
+            self.scrub_active.then_some(0)
         }
     }
 
@@ -9473,5 +9505,171 @@ mod unit_tests {
         assert!(table.channel_mut(1, 0x11).is_none());
         assert_eq!(table.unique, 0);
         assert_eq!(table.object_serial, 0);
+    }
+
+    #[test]
+    fn channel_alloc_rejects_cross_gpu_video_userd() {
+        struct CrossGpuResolver {
+            userd_gpu: u32,
+        }
+        impl Resolver for CrossGpuResolver {
+            fn memory(&self, client: u32, handle: u32) -> Option<MemoryInfo> {
+                (client == 1 && handle == 0x50).then_some(MemoryInfo {
+                    handle,
+                    gpu: self.userd_gpu,
+                    size: 0x1000,
+                    window: (0, 0x1000),
+                    backing: Backing::Video {
+                        offset: 0x40_0000,
+                        bytes: 0x1000,
+                        page: 0x1000,
+                        pte_kind: 0,
+                        scatter_id: 0,
+                    },
+                })
+            }
+            fn space(&self, _client: u32, _handle: u32) -> Result<SpaceInfo, NvStatus> {
+                Ok(SpaceInfo {
+                    handle: 0x30,
+                    space: crate::rmapi::vaspace::VaSpace::device_default(
+                        crate::gpu::chip_arch::MmuFormat::Ver2,
+                        65536,
+                    ),
+                    directory: Some(PageDir {
+                        address: 0x20_0000,
+                        entries: 0,
+                        sysmem: false,
+                    }),
+                })
+            }
+        }
+
+        let mut table = Table::new();
+        seed_group_and_channel(&mut table, 1, 0x10, 0x11);
+        // Free the seeded channel so only group 0x10 remains on gpu 0.
+        table.channels = Slab::new();
+        let group = table.group_mut(1, 0x10).unwrap();
+        group.gpu = 0;
+        group.space = Some(0x30);
+
+        let mut params = [0u8; CHANNEL_PARAMS];
+        put(&mut params, 0x20, 0x50); // hUserdMemory
+        let mut engine = ScheduleRetryEngine::new(None);
+        let mut os = crate::rmapi::memory::NoOs;
+        let resolver = CrossGpuResolver { userd_gpu: 1 };
+        let internal = |_, _| Some(0x9000_0001);
+        let st = table.channel_alloc(
+            &mut engine,
+            &mut os,
+            &resolver,
+            &|_| Some(1),
+            &mut ChannelRequest {
+                class: CLASS_CHANNEL,
+                client: 1,
+                handle: 0x12,
+                parent: 0x10,
+                parent_is_group: true,
+                va_mode: 0,
+                gpu: 0,
+                admin: true,
+                allow_sysmem_userd: false,
+                owner: IsolationId(1),
+                userd_owner: UserdFileOwner(1),
+                params: &mut params,
+                internal: &internal,
+            },
+        );
+        assert_eq!(st, status::NOT_SUPPORTED);
+        assert!(table.channel_mut(1, 0x12).is_none());
+    }
+
+    #[test]
+    fn final_video_pin_and_orphan_releases_record_scrub_when_armed() {
+        let gpu = 5u32;
+        let page = memory::PAGE_64K;
+        let mut table: memory::Table = memory::Table::new();
+        assert!(table.arm_scrub(gpu));
+        let mut engine = ScheduleRetryEngine::new(None);
+        engine.scrub_active = true;
+
+        // 1. unpin_object after original handle is gone must scrub the video range.
+        let vid0 = Backing::Video {
+            offset: 0x0,
+            bytes: page,
+            page,
+            pte_kind: 0,
+            scatter_id: 0,
+        };
+        table
+            .insert(memory::Object {
+                client: 1,
+                handle: 0x10,
+                gpu,
+                size: page,
+                backing: vid0,
+                p2p: 0,
+                device_read_only: false,
+                duped: false,
+            })
+            .unwrap();
+        let pin = table.pin_object(1, 0x10).unwrap();
+        assert!(table.remove(1, 0x10).is_some());
+        table.unpin_object(pin, &mut memory::NoOs, &mut engine);
+        assert_eq!(engine.scrub_submitted, [(0x0, page)]);
+        assert_eq!(table.scrub_pending(gpu), 1);
+
+        // 2. release_cpu_map_pins dropping the last reference must scrub the video range.
+        let vid1 = Backing::Video {
+            offset: page,
+            bytes: page,
+            page,
+            pte_kind: 0,
+            scatter_id: 0,
+        };
+        let slot = table.reserve_cpu_map_pin().unwrap();
+        table.commit_cpu_map_pin(slot, 0x77, gpu, vid1);
+        table.release_cpu_map_pins(0x77, &mut engine);
+        assert_eq!(engine.scrub_submitted, [(0x0, page), (page, page)]);
+        assert_eq!(table.scrub_pending(gpu), 2);
+
+        // 3. release_userd_orphan dropping the last video orphan must scrub the video range.
+        let vid2 = Backing::Video {
+            offset: page * 2,
+            bytes: page,
+            page,
+            pte_kind: 0,
+            scatter_id: 0,
+        };
+        table
+            .insert(memory::Object {
+                client: 1,
+                handle: 0,
+                gpu,
+                size: page,
+                backing: vid2,
+                p2p: 0,
+                device_read_only: false,
+                duped: false,
+            })
+            .unwrap();
+        let channels = Table::new();
+        let retired = RetiredUserd {
+            gpu,
+            aperture: Aperture::Video,
+            base: page * 2,
+            pages: 0,
+        };
+        release_userd_orphan(
+            &channels,
+            &mut table,
+            &mut memory::NoOs,
+            &mut engine,
+            &retired,
+        );
+        assert_eq!(
+            engine.scrub_submitted,
+            [(0x0, page), (page, page), (page * 2, page)]
+        );
+        assert_eq!(table.scrub_pending(gpu), 3);
     }
 }

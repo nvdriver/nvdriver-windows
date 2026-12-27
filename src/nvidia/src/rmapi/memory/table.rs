@@ -4424,8 +4424,10 @@ impl<A: RmAlloc> Table<A> {
     }
 
     /// The device file `owner` was released, with its mmap record and its last VMA: its
-    /// CPU map pins end. A scatter chain no object or pin holds any more is released.
-    pub fn release_cpu_map_pins(&mut self, owner: u64) {
+    /// CPU map pins end. When no object or pin holds a video backing any more, it is
+    /// routed through `release_video_final` so scrub-on-free zeroes it before reuse and
+    /// releases any scatter chain.
+    pub fn release_cpu_map_pins(&mut self, owner: u64, engine: &mut dyn Engine) {
         for i in 0..self.cpu_map_pins.len() {
             if !self.cpu_map_pins[i].is_some_and(|(o, _, _)| o == owner) {
                 continue;
@@ -4434,10 +4436,8 @@ impl<A: RmAlloc> Table<A> {
                 continue;
             };
             self.video_cache_on_remove(gpu, backing);
-            if matches!(backing, Backing::Video { scatter_id, .. } if scatter_id != 0)
-                && !self.has_backing_ref(gpu, backing)
-            {
-                self.release_video_scatter(backing);
+            if !self.has_backing_ref(gpu, backing) {
+                crate::rmapi::channel::table::release_video_final(self, engine, gpu, backing);
             }
         }
     }
@@ -4492,8 +4492,16 @@ impl<A: RmAlloc> Table<A> {
         }
         if let Some(object) = self.remove(0, pin) {
             if !self.has_backing_ref(object.gpu, object.backing) {
-                self.release_video_scatter(object.backing);
-                release(&object, os, engine);
+                if matches!(object.backing, Backing::Video { .. }) {
+                    crate::rmapi::channel::table::release_video_final(
+                        self,
+                        engine,
+                        object.gpu,
+                        object.backing,
+                    );
+                } else {
+                    release(&object, os, engine);
+                }
             }
         }
     }
@@ -8664,19 +8672,14 @@ impl<A: RmAlloc> Table<A> {
             }
         }
     }
-    /// Forgets the video memory range at `offset` that no object holds any more (the
-    /// frames a channel kept for its USERD after their object was freed).
-    pub fn drop_video_orphan(&mut self, gpu: u32, offset: u64) {
-        let mut released = None;
+    /// Removes and returns one orphaned (`handle == 0`) video backing at `(gpu, offset)`
+    /// without dropping its scatter chain, so the caller can scrub it via
+    /// `release_video_if_unreferenced` once no live handle or pin holds it.
+    pub fn take_video_orphan(&mut self, gpu: u32, offset: u64) -> Option<Backing> {
         for i in 0..self.objects.len() {
             if let Some(object) = self.objects[i] {
                 if object.gpu == gpu && object.handle == 0 {
-                    if let Backing::Video {
-                        offset: base,
-                        scatter_id,
-                        ..
-                    } = object.backing
-                    {
+                    if let Backing::Video { offset: base, .. } = object.backing {
                         if base == offset {
                             if let Some(removed) = self.objects.clear_slot(i) {
                                 self.obj_index.remove(removed.client, removed.handle, i);
@@ -8688,20 +8691,21 @@ impl<A: RmAlloc> Table<A> {
                                         self.backing_objects_live.saturating_sub(1);
                                 }
                                 self.video_cache_on_remove(removed.gpu, removed.backing);
-                                if scatter_id != 0 {
-                                    released = Some(removed.backing);
-                                }
+                                return Some(removed.backing);
                             }
                         }
                     }
                 }
             }
         }
-        // A dma-buf export may still pin the chain; its unpin releases it then.
-        if let Some(backing) = released {
-            if !self.has_backing_ref(gpu, backing) {
-                self.release_video_scatter(backing);
-            }
+        None
+    }
+    /// Forgets the video memory range at `offset` that no object holds any more (the
+    /// frames a channel kept for its USERD after their object was freed) and scrubs
+    /// each unreferenced backing before releasing its scatter chain.
+    pub fn drop_video_orphan(&mut self, gpu: u32, offset: u64, engine: &mut dyn Engine) {
+        while let Some(backing) = self.take_video_orphan(gpu, offset) {
+            crate::rmapi::channel::table::release_video_if_unreferenced(self, engine, gpu, backing);
         }
     }
     /// Returns whether an orphaned (`handle == 0`) system-memory allocation for `pages` is
@@ -11250,7 +11254,7 @@ mod tests {
         table.commit_cpu_map_pin(slot, 42, 7, eviction_video(0, 0xc000));
         table.unpin_export(7, partial);
         assert_eq!(pick(&mut table), None);
-        table.release_cpu_map_pins(42);
+        table.release_cpu_map_pins(42, &mut NoEngine);
         assert_eq!(pick(&mut table), Some(b));
         table
             .add_mapping(Mapping {
@@ -11723,11 +11727,11 @@ mod tests {
             0x00e0_0000
         );
         // Another file's release changes nothing.
-        table.release_cpu_map_pins(0x66);
+        table.release_cpu_map_pins(0x66, &mut NoEngine);
         assert!(table.has_backing_ref(5, backing));
         assert_eq!(table.video_allocated_bytes(5), Ok(0x00e0_0000));
         // The release of the file: the chain and its frames are free.
-        table.release_cpu_map_pins(0x55);
+        table.release_cpu_map_pins(0x55, &mut NoEngine);
         assert!(!table.has_backing_ref(5, backing));
         assert_eq!(table.scatter_segment_count(), 0);
         assert_eq!(table.video_allocated_bytes(5), Ok(0x0040_0000));
@@ -11782,7 +11786,7 @@ mod tests {
             .unwrap();
         assert!(table.pin_export(5, backing));
 
-        table.drop_video_orphan(5, granted.offset);
+        table.drop_video_orphan(5, granted.offset, &mut NoEngine);
         assert!(table.has_backing_ref(5, backing));
         assert_eq!(table.scatter_segment_count(), 2);
         assert_eq!(table.video_allocated_bytes(5), Ok(0x00e0_0000));
@@ -13930,7 +13934,7 @@ mod tests {
         // Video orphan teardown updates backing_index cleanly.
         table.insert(mk(0, 0, vid_a, false)).unwrap();
         assert!(table.has_backing_ref(1, vid_a));
-        table.drop_video_orphan(1, 0x2000_0000);
+        table.drop_video_orphan(1, 0x2000_0000, &mut NoEngine);
         assert!(!table.has_backing_ref(1, vid_a));
 
         // Mapping index: O(1) empty skip, single-mapping drop, and FIFO order for multi-mapping.
