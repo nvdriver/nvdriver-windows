@@ -52,6 +52,46 @@ pub fn heapsort_by_key<T, K: Ord>(items: &mut [T], key: impl Fn(&T) -> K) {
     }
 }
 
+pub const PAGE_4K: u64 = 0x1000;
+pub const PAGE_64K: u64 = 0x1_0000;
+pub const PAGE_128K: u64 = 0x2_0000;
+pub const PAGE_2M: u64 = 0x20_0000;
+
+/// Per-GPU MMU page geometry for RM memory allocations (`memmgrDeterminePageSize_IMPL`,
+/// `memmgrAllocDetermineAlignment_GM107`, `kgmmuIsHugePageSupported`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PageGeometry {
+    /// Big page size in bytes (`PAGE_128K` on GM10x, `PAGE_64K` on GM20x and Pascal+).
+    pub big_page: u64,
+    /// Whether 2 MiB huge pages are supported (`false` on MMU v1 / Maxwell, `true` on MMU v2/v3).
+    pub huge_page: bool,
+}
+
+impl PageGeometry {
+    /// MMU v2/v3 default (Pascal+): 64 KiB big pages and 2 MiB huge pages.
+    pub const V2_DEFAULT: Self = Self {
+        big_page: PAGE_64K,
+        huge_page: true,
+    };
+    /// GM10x (Maxwell 1) default: 128 KiB big pages, no 2 MiB huge pages.
+    pub const MAXWELL_128K: Self = Self {
+        big_page: PAGE_128K,
+        huge_page: false,
+    };
+    /// GM20x (Maxwell 2) default: 64 KiB big pages, no 2 MiB huge pages.
+    pub const MAXWELL_64K: Self = Self {
+        big_page: PAGE_64K,
+        huge_page: false,
+    };
+}
+
+/// Inclusive physical byte range `[base, last]` of allocatable video memory.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VideoRegion {
+    pub base: u64,
+    pub last: u64,
+}
+
 pub(in crate::rmapi) fn word(b: &[u8], i: usize) -> u32 {
     u32::from_le_bytes(b[i..i + 4].try_into().unwrap())
 }

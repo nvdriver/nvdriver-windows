@@ -9,6 +9,9 @@ pub mod list;
 pub mod reset;
 
 pub const GET_CLASS_ENGINE_ID: u32 = 0x906f_0101;
+pub const MAX_SUBCONTEXTS: u32 = 64;
+pub const MAX_GROUP_CHANNELS: usize = 128;
+pub const DEFAULT_TIMESLICE_US: u64 = 128 << 3;
 const SOFTWARE: u32 = 0x95a6_f500;
 
 /// Successful 1405AC630 construction remembers the registration owner.

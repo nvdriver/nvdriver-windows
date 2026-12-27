@@ -36,6 +36,10 @@ mod virtualization_tests;
 /// This is distinct from the DDI registration interface number.
 pub const WDDM_VERSION: u32 = 0x2600;
 
+#[cfg(test)]
+mod bios_info_v2_tests;
+#[cfg(test)]
+mod bios_info_v2_vectors;
 pub mod brand_caps;
 pub mod build_versions;
 pub mod cache;
@@ -46,6 +50,7 @@ pub mod control_table;
 pub mod controls;
 pub mod cpu;
 pub mod ctrl_common;
+pub mod ctrl_ext;
 pub mod ctrl_ext10;
 pub mod ctrl_ext2;
 pub mod ctrl_ext3;
@@ -59,7 +64,9 @@ pub mod engines;
 pub mod escape;
 pub mod escape_table;
 pub mod event;
+pub mod gpu;
 pub mod gpu_info;
+pub mod gv100_clock_steps;
 pub mod hdmi_frl;
 pub mod kepler470_abi;
 pub mod kepler470_tables;
@@ -67,6 +74,7 @@ pub mod kernel_graphics;
 pub mod l2_layout;
 pub mod maxwell_therm;
 pub mod mem_mapper;
+pub mod nvml_ctrl;
 #[cfg(test)]
 mod oracle_tests;
 pub mod power_log;
@@ -79,6 +87,7 @@ pub mod set_gate;
 pub mod slab;
 pub mod status;
 pub mod stock_local;
+pub mod system;
 pub mod util_log;
 pub mod vaspace;
 pub use controls::fill_gr_info_entries;
