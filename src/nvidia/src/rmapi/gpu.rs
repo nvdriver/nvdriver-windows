@@ -7502,9 +7502,12 @@ struct SpaceEntry {
     directory: Option<PageDir>,
 }
 
-/// Snapshot of a `0x90f1` VA space preserved across FD export/import (`export_slot` / `import_slot`).
+/// Live-tracked `0x90f1` VA space record held by an FD export slot (`export_slot` / `import_slot`).
+/// Kept inside `GpuClasses` so `set_split_vas_directory` and `set_page_directory` keep exported
+/// slots synchronized with the shared `space_id` directory state.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct ExportedSpace {
+struct ExportedSpaceEntry {
+    id: u64,
     space_id: u64,
     space: Constructed,
     directory: Option<PageDir>,
@@ -8119,6 +8122,8 @@ pub struct GpuClasses<const N: usize, A: RmAlloc = DefaultAlloc> {
     space_index: HandleIndex<A>,
     spaces_live: usize,
     next_space_id: u64,
+    exported_spaces: Slab<ExportedSpaceEntry, 0, A>,
+    next_exported_space_id: u64,
     p2p: Slab<P2pEntry, 0, A>,
     p2p_live: usize,
     p2p_links: Slab<P2pLinkEntry, 0, A>,
@@ -8289,6 +8294,8 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         space_index: HandleIndex::new(),
         spaces_live: 0,
         next_space_id: 1,
+        exported_spaces: Slab::new(),
+        next_exported_space_id: 1,
         p2p: Slab::new(),
         p2p_live: 0,
         p2p_links: Slab::new(),
@@ -10595,22 +10602,55 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
             Err(st) => st,
         }
     }
-    /// Captures the `SpaceEntry` state of `(client, handle)` for an export slot.
-    pub fn snapshot_space(&self, client: u32, handle: u32) -> Option<ExportedSpace> {
-        let src = self.find_space_entry(client, handle)?;
-        Some(ExportedSpace {
+    /// Registers a live-tracked exported VA space record for `(client, handle)` and returns its
+    /// nonzero export token. Subsequent `set_split_vas_directory` / `set_page_directory` calls on
+    /// any handle sharing `space_id` update this record so imports always observe current state.
+    pub fn export_space(&mut self, client: u32, handle: u32) -> Result<u64, NvStatus> {
+        let Some(src) = self.find_space_entry(client, handle) else {
+            return Err(status::OBJECT_NOT_FOUND);
+        };
+        let Some(slot) = self.exported_spaces.alloc_slot() else {
+            return Err(status::INSUFFICIENT_RESOURCES);
+        };
+        let id = self.next_exported_space_id;
+        self.next_exported_space_id = self.next_exported_space_id.wrapping_add(1).max(1);
+        self.exported_spaces[slot] = Some(ExportedSpaceEntry {
+            id,
             space_id: src.space_id,
             space: src.space,
             directory: src.directory,
-        })
+        });
+        Ok(id)
     }
-    /// Installs a previously exported `SpaceEntry` snapshot under `(dst_client, dst_handle)`.
+    /// Releases a previously registered exported VA space record.
+    pub fn release_exported_space(&mut self, export_id: u64) {
+        if export_id == 0 {
+            return;
+        }
+        if let Some(slot) = self
+            .exported_spaces
+            .iter()
+            .position(|entry| entry.is_some_and(|e| e.id == export_id))
+        {
+            self.exported_spaces.clear_slot(slot);
+        }
+    }
+    /// Installs the live-tracked exported VA space `export_id` under `(dst_client, dst_handle)`.
     pub fn install_exported_space(
         &mut self,
         dst_client: u32,
         dst_handle: u32,
-        exported: ExportedSpace,
+        export_id: u64,
     ) -> NvStatus {
+        let Some(exported) = self
+            .exported_spaces
+            .iter()
+            .flatten()
+            .find(|entry| entry.id == export_id)
+            .copied()
+        else {
+            return status::OBJECT_NOT_FOUND;
+        };
         match self.insert_space_entry(SpaceEntry {
             client: dst_client,
             handle: dst_handle,
@@ -11004,6 +11044,11 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
                 entry.directory = directory;
             }
         }
+        for exp in self.exported_spaces.iter_mut().flatten() {
+            if exp.space_id == space_id {
+                exp.directory = directory;
+            }
+        }
         let gpu = self
             .find(client, handle)
             .map(|e| e.gpu_id)
@@ -11127,12 +11172,18 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         }
     }
     pub fn page_directory_in_use(&self, space_id: u64, address: u64, sysmem: bool) -> bool {
-        self.spaces.iter().flatten().any(|entry| {
-            entry.space_id == space_id
-                && entry
-                    .directory
-                    .is_some_and(|dir| dir.sysmem == sysmem && dir.address == address)
-        })
+        let matches = |sid: u64, dir: Option<PageDir>| {
+            sid == space_id && dir.is_some_and(|d| d.sysmem == sysmem && d.address == address)
+        };
+        self.spaces
+            .iter()
+            .flatten()
+            .any(|entry| matches(entry.space_id, entry.directory))
+            || self
+                .exported_spaces
+                .iter()
+                .flatten()
+                .any(|entry| matches(entry.space_id, entry.directory))
     }
     /// Whether the page directory at `address` in that aperture is still the directory of a handle of
     /// `space_id` or of a channel on `gpu`.
@@ -11164,6 +11215,11 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
                 for entry in self.spaces.iter_mut().flatten() {
                     if entry.space_id == space_id {
                         entry.directory = directory;
+                    }
+                }
+                for exp in self.exported_spaces.iter_mut().flatten() {
+                    if exp.space_id == space_id {
+                        exp.directory = directory;
                     }
                 }
                 let gpu = self

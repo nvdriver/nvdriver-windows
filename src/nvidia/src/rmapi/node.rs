@@ -227,8 +227,9 @@ struct ExportedObject {
     high_priority: bool,
     entry: crate::rmapi::gpu::Entry,
     mem: Option<memory::Object>,
-    /// Preserved VA space state for `Kind::VaSpace` exports so `import_slot` installs a `SpaceEntry`.
-    space: Option<crate::rmapi::gpu::ExportedSpace>,
+    /// Live-tracked exported VA space token (`GpuClasses::export_space`) so `import_slot`
+    /// installs the current shared `space_id` directory state rather than a stale export snapshot.
+    space_export_id: u64,
     /// The export's own reference to an RUSD object (`rusd::Table::add_export_ref`).
     rusd_ref: Option<(u32, u32)>,
 }
@@ -6548,6 +6549,9 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         engine: &mut dyn Engine,
         exp: &ExportedObject,
     ) {
+        if exp.space_export_id != 0 {
+            classes.release_exported_space(exp.space_export_id);
+        }
         if let Some((c, h)) = exp.rusd_ref {
             classes.rusd.remove_object(c, h);
         }
@@ -6590,14 +6594,6 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         } else {
             None
         };
-        let space = if entry.kind == Kind::VaSpace {
-            let Some(s) = self.classes.snapshot_space(client, h_object) else {
-                return status::OBJECT_NOT_FOUND;
-            };
-            Some(s)
-        } else {
-            None
-        };
         let slot_idx = if let Some(existing) = self.exports.find_slot(fd_owner, index) {
             existing
         } else if let Some(free) = self.exports.slots.alloc_slot() {
@@ -6621,25 +6617,48 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 return st;
             }
         };
-        if entry.kind == Kind::SemaphoreSurface
-            && entry.instance != 0
-            && !self.classes.try_inc_semsurf_ref(entry.instance)
-        {
-            if let Some((c, h)) = rusd_ref {
-                self.classes.rusd.remove_object(c, h);
+        let semsurf_pinned = if entry.kind == Kind::SemaphoreSurface && entry.instance != 0 {
+            if !self.classes.try_inc_semsurf_ref(entry.instance) {
+                if let Some((c, h)) = rusd_ref {
+                    self.classes.rusd.remove_object(c, h);
+                }
+                if let Some(mem_obj) = mem {
+                    self.classes
+                        .memory
+                        .unpin_export(mem_obj.gpu, mem_obj.backing);
+                }
+                return status::OBJECT_NOT_FOUND;
             }
-            if let Some(mem_obj) = mem {
-                self.classes
-                    .memory
-                    .unpin_export(mem_obj.gpu, mem_obj.backing);
+            true
+        } else {
+            false
+        };
+        let space_export_id = if entry.kind == Kind::VaSpace {
+            match self.classes.export_space(client, h_object) {
+                Ok(id) => id,
+                Err(st) => {
+                    if semsurf_pinned {
+                        self.classes.release_semsurf_ref(entry.instance, os, engine);
+                    }
+                    if let Some((c, h)) = rusd_ref {
+                        self.classes.rusd.remove_object(c, h);
+                    }
+                    if let Some(mem_obj) = mem {
+                        self.classes
+                            .memory
+                            .unpin_export(mem_obj.gpu, mem_obj.backing);
+                    }
+                    return st;
+                }
             }
-            return status::OBJECT_NOT_FOUND;
-        }
+        } else {
+            0
+        };
         if let Some(ref old_exp) = self.exports.slots[slot_idx] {
             Self::release_exported_object(&mut self.classes, os, engine, old_exp);
         }
-        // `mem` and `space` are stored on their own: putting them in one struct literal exceeds
-        // 128 bytes, which LLVM copies with a `memcpy` call. The kernel object must not make one.
+        // `mem` is stored on its own: putting it in the struct literal exceeds 128 bytes,
+        // which LLVM copies with a `memcpy` call. The kernel object must not make one.
         let slot = self.exports.slots[slot_idx].insert(ExportedObject {
             fd_owner,
             index,
@@ -6648,11 +6667,10 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             high_priority,
             entry,
             mem: None,
-            space: None,
+            space_export_id,
             rusd_ref,
         });
         slot.mem = mem;
-        slot.space = space;
         status::OK
     }
 
@@ -6715,7 +6733,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 }
             }
         }
-        let exp_space = exp.space;
+        let space_export_id = exp.space_export_id;
         let obj = self.server.import_resource(
             caller,
             dst_client,
@@ -6746,10 +6764,10 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         if dup_entry.kind == Kind::SemaphoreSurface && dup_entry.instance != 0 {
             self.classes.inc_semsurf_ref(dup_entry.instance);
         }
-        if let Some(space) = exp_space {
-            let space_st = self
-                .classes
-                .install_exported_space(obj.client, obj.handle, space);
+        if space_export_id != 0 {
+            let space_st =
+                self.classes
+                    .install_exported_space(obj.client, obj.handle, space_export_id);
             if space_st != status::OK {
                 let mut no_os = NoOs;
                 let mut no_eng = NoEngine;
@@ -11882,12 +11900,9 @@ mod version_negotiation_tests {
             0
         );
         assert_eq!(word(&va_top, 40), status::OK.0);
-        let src_snap = node
-            .classes
-            .snapshot_space(client_a, 0x90f1_0001)
-            .expect("source SpaceEntry");
+        assert_eq!(node.classes.space_directory(client_a, 0x90f1_0001), None);
 
-        // Export VA space, free source handle, and import into client B.
+        // Export BEFORE binding a page directory (`directory == None`).
         assert_eq!(
             node.export_slot(
                 &mut NoOs,
@@ -11897,6 +11912,18 @@ mod version_negotiation_tests {
                 client_a,
                 0x90f1_0001,
             ),
+            status::OK
+        );
+
+        // Bind a page directory AFTER export, then free the source handle before import.
+        let dir1 = crate::rmapi::channel::PageDir {
+            address: 0x0002_4000,
+            entries: 512,
+            sysmem: false,
+        };
+        assert_eq!(
+            node.classes
+                .set_split_vas_directory(client_a, 0x90f1_0001, Some(dir1)),
             status::OK
         );
         let mut free_top = [0u8; 16];
@@ -11921,16 +11948,13 @@ mod version_negotiation_tests {
         );
         assert_eq!(word(&free_top, 12), status::OK.0);
 
+        // Import into client B: must observe the post-export directory `dir1` and answer VA_CAPS.
         let mut dst_va = 0x90f1_0002u32;
         assert!(node
             .import_slot(&caller_b, export_fd_owner, 0, client_b, dev_b, &mut dst_va)
             .is_ok());
+        assert_eq!(node.classes.space_directory(client_b, dst_va), Some(dir1));
 
-        // Imported VA space retains its SpaceEntry snapshot and answers DMA_GET_VA_CAPS (0x801806).
-        assert_eq!(
-            node.classes.snapshot_space(client_b, dst_va),
-            Some(src_snap)
-        );
         let mut caps_top = [0u8; 32];
         set_word(&mut caps_top, 0, client_b);
         set_word(&mut caps_top, 4, dev_b);
@@ -11962,5 +11986,40 @@ mod version_negotiation_tests {
         assert_eq!(word(&caps_top, 28), status::OK.0);
         assert_eq!(word(&caps_p, 0), 49);
         assert_eq!(quad(&caps_p, 168), 0x20_0000);
+
+        // Clearing the directory via client B must also clear the live export record so a later
+        // import into client C never restores the old `dir1`.
+        assert_eq!(
+            node.classes.set_split_vas_directory(client_b, dst_va, None),
+            status::OK
+        );
+        node.close_full(&mut NoOs, &mut NoEngine, owner_b);
+
+        let owner_c = 0x7301u64;
+        let client_c = 0xc1d0_0703u32;
+        alloc_root(&mut node, owner_c, client_c);
+        let dev_c = alloc_device(&mut node, owner_c, client_c);
+        let caller_c = Caller {
+            owner: owner_c,
+            pid: 0,
+            admin: false,
+            gpu_access: u32::MAX,
+            pinned: false,
+        };
+        let mut dst_va_c = 0x90f1_0003u32;
+        assert!(node
+            .import_slot(
+                &caller_c,
+                export_fd_owner,
+                0,
+                client_c,
+                dev_c,
+                &mut dst_va_c,
+            )
+            .is_ok());
+        assert_eq!(node.classes.space_directory(client_c, dst_va_c), None);
+
+        // Closing the export FD releases its exported space slot cleanly.
+        node.close_full(&mut NoOs, &mut NoEngine, export_fd_owner);
     }
 }
