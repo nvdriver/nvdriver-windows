@@ -25,6 +25,14 @@ pub struct ChipTuple {
     pub soc: u32,
 }
 
+/// Raw `PMC_BOOT_0` (`0x0`), `PMC_BOOT_1` (`0x4`), and `PMC_BOOT_42` (`0xa00`) register values.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BootRegisters {
+    pub boot0: u32,
+    pub boot1: u32,
+    pub boot42: u32,
+}
+
 pub const NVIDIA_PCI_VENDOR_ID: u16 = 0x10de;
 pub const PCI_CLASS_DISPLAY: u8 = 0x03;
 

@@ -40,6 +40,13 @@ impl BootId {
         }
     }
 
+    /// True for GP10x Pascal (GP102–GP108): legacy `PMC_BOOT_0` architecture
+    /// `0x130` with a nonzero implementation. GP100 is also `0x130` but has
+    /// implementation `0`.
+    pub const fn is_gp10x(&self) -> bool {
+        self.boot0_arch == 0x130 && self.boot0_impl != 0
+    }
+
     /// 6-bit `PMC_BOOT_42` architecture number (`0x11..=0x1c`).
     pub const fn boot42_arch(&self) -> u32 {
         self.architecture >> 4

@@ -18,6 +18,25 @@ pub const PCFG_BASE: u32 = 0x88000;
 pub trait RegisterIo {
     fn read32(&mut self, offset: u32) -> Result<u32, NvStatus>;
     fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus>;
+    /// Makes a command-queue update visible to the device before the producer
+    /// head register is rung. Hosts backed by non-coherent DMA must override
+    /// this; register-only mocks use the no-op default.
+    fn publish_cmdq(&mut self, _ring: &[u8]) -> Result<(), NvStatus> {
+        Ok(())
+    }
+    /// Refreshes a message-queue ring from device-written DMA before it is
+    /// decoded. Hosts backed by non-coherent DMA must override this;
+    /// register-only mocks use the no-op default.
+    fn refresh_msgq(&mut self, _ring: &mut [u8]) -> Result<(), NvStatus> {
+        Ok(())
+    }
+    /// [`super::sm_errors::SmErrors::stamp`] for the SM errors of the context that is read next.
+    fn sm_error_stamp(&mut self) -> u64 {
+        0
+    }
+    /// Keeps the error of a shader processor (SM) for the context with this instance block. Called
+    /// before the registers are cleared; must not wait.
+    fn sm_error(&mut self, _instance: u64, _error: &super::sm_errors::SmError) {}
 }
 
 /// Sampling boundaries of 14012D2C0 for both checked reads and writes.
