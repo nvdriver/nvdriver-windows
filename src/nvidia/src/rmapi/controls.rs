@@ -1256,6 +1256,9 @@ fn handle_pmgr_power(specs: &ChipSpecs, params: &mut [u8]) -> NvStatus {
 
 #[inline(never)]
 fn handle_nvlink_caps(identity: Option<ProbedIdentity>, params: &mut [u8]) -> NvStatus {
+    if params.len() < crate::gpu::nvlink::CAPS_PARAMS_BYTES {
+        return NvStatus::INVALID_ARGUMENT;
+    }
     let family = identity.map_or(ArchFamily::Blackwell2, |id| id.arch_family);
     let profile = crate::gpu::nvlink::NvlinkProfile::for_family(family);
     let mask = if profile.max_links == 0 {
