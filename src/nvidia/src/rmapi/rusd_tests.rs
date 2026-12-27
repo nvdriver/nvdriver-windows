@@ -1130,3 +1130,61 @@ fn read_section_takes_a_copy_between_equal_timestamps() {
     assert!(!read_section(&mut v, 0, &mut out));
     assert_eq!(v.copies, READ_ATTEMPTS);
 }
+
+#[test]
+fn an_export_ref_survives_handle_reuse_and_stops_polling_on_last_close() {
+    let mut t: Table = Table::new();
+    let mut gsp = Gsp::new();
+    t.add_buffer(GPU, 0x1000, false, false).unwrap();
+
+    // Non-RUSD handles produce no export reference.
+    assert_eq!(t.add_export_ref(1, 0x99), Ok(None));
+
+    // Create original RUSD object (1, 0x10) with poll mask 0x3 and export it.
+    assert_eq!(t.add_object(GPU, 1, 0x10), status::OK);
+    assert_eq!(t.alloc_poll(1, 0x10, 0x3, gsp.send()), status::OK);
+    assert_eq!(t.buffer(GPU).unwrap().last_mask, 0x3);
+
+    let (exp_client, exp_key) = t
+        .add_export_ref(1, 0x10)
+        .expect("export ref succeeds")
+        .expect("RUSD object yields export key");
+    assert_eq!(exp_client, 0);
+    assert_ne!(exp_key, 0);
+    assert_eq!(t.object_gpu(exp_client, exp_key), Some(GPU));
+
+    // Freeing the original handle leaves the exported object alive under the export key.
+    t.remove_object(1, 0x10);
+    assert!(!t.needs_reconcile());
+    assert_eq!(t.object_gpu(1, 0x10), None);
+    assert_eq!(t.object_gpu(exp_client, exp_key), Some(GPU));
+
+    // Reusing (1, 0x10) creates a distinct RUSD object with its own poll mask (0x8).
+    assert_eq!(t.add_object(GPU, 1, 0x10), status::OK);
+    assert_eq!(t.alloc_poll(1, 0x10, 0x8, gsp.send()), status::OK);
+    assert_eq!(t.buffer(GPU).unwrap().last_mask, 0x3 | 0x8);
+
+    // Importing through the export key reaches the original object, not the reused (1, 0x10).
+    assert_eq!(t.add_alias(exp_client, exp_key, 2, 0x20), status::OK);
+    assert_eq!(t.request_data_poll(2, 0x20, 0x4, gsp.send()), status::OK);
+    assert_eq!(t.buffer(GPU).unwrap().last_mask, 0x4 | 0x8);
+
+    // Dropping the reused (1, 0x10) removes only 0x8; the exported/imported object keeps 0x4.
+    t.remove_object(1, 0x10);
+    assert!(t.needs_reconcile());
+    t.reconcile(gsp.send());
+    assert_eq!(t.buffer(GPU).unwrap().last_mask, 0x4);
+
+    // Closing the export key leaves the imported alias (2, 0x20) alive and polling.
+    t.remove_object(exp_client, exp_key);
+    assert!(!t.needs_reconcile());
+    assert_eq!(t.object_gpu(exp_client, exp_key), None);
+    assert_eq!(t.object_gpu(2, 0x20), Some(GPU));
+
+    // Closing the final imported reference stops polling once reconciled.
+    t.remove_object(2, 0x20);
+    assert!(t.needs_reconcile());
+    t.reconcile(gsp.send());
+    assert!(!t.needs_reconcile());
+    assert_eq!(t.buffer(GPU).unwrap().last_mask, 0);
+}
