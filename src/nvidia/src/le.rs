@@ -220,19 +220,25 @@ pub mod idx {
         }
     }
 
-    /// Zero every byte of `dst`, 8 at a time. The zero word comes from `black_box`, so the loop
-    /// never becomes a `memset` call; a loop of equal bytes would, so each byte of the tail has its
-    /// own. Not inlined, like [`copy`].
+    /// Fill every byte of `dst` with `value`, 8 at a time. The word comes from `black_box`, so
+    /// the loop never becomes a `memset` call; each byte of the tail has its own. Not inlined,
+    /// like [`copy`].
     #[inline(never)]
-    pub fn zero(dst: &mut [u8]) {
-        let zero = core::hint::black_box(0u64).to_ne_bytes();
+    pub fn fill(dst: &mut [u8], value: u8) {
+        let word = core::hint::black_box(u64::from_ne_bytes([value; 8])).to_ne_bytes();
         let (words, tail) = dst.as_chunks_mut::<8>();
-        for word in words {
-            *word = zero;
+        for chunk in words {
+            *chunk = word;
         }
         for byte in tail {
-            *byte = core::hint::black_box(0);
+            *byte = core::hint::black_box(value);
         }
+    }
+
+    /// Zero every byte of `dst` via [`fill`], never lowering to `memset`.
+    #[inline]
+    pub fn zero(dst: &mut [u8]) {
+        fill(dst, 0);
     }
 }
 
