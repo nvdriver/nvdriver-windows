@@ -1655,13 +1655,34 @@ mod tests {
             riscv_reg::RISCV_CPUCTL_STARTCPU
         );
 
-        // Poll in progress -> false, then MAILBOX0=0 + HWCFG2[13]=0 -> true (`_nv013979rm`)
+        // Poll in progress -> false, lockdown+error -> Err(0x55), lockdown cleared (even with
+        // post-handoff LibOS3 mailbox value or MAILBOX0=0) -> Ok(true).
+        io.regs.insert(
+            riscv_reg::NV_PGSP_FALCON_HWCFG2,
+            riscv_reg::FALCON_HWCFG2_RISCV_BR_PRIV_LOCKDOWN,
+        );
         assert_eq!(
             poll_gh100_bcr_boot_done_reg(&mut io, args.wpr_meta_dma),
             Ok(false)
         );
         io.regs.insert(riscv_reg::NV_PGSP_FALCON_MAILBOX0, 0);
+        assert_eq!(
+            poll_gh100_bcr_boot_done_reg(&mut io, args.wpr_meta_dma),
+            Ok(false)
+        );
+        io.regs.insert(riscv_reg::NV_PGSP_FALCON_MAILBOX0, 0xaff);
+        assert_eq!(
+            poll_gh100_bcr_boot_done_reg(&mut io, args.wpr_meta_dma),
+            Err(nv_win_abi::NvStatus(0x55))
+        );
         io.regs.insert(riscv_reg::NV_PGSP_FALCON_HWCFG2, 0);
+        io.regs
+            .insert(riscv_reg::NV_PGSP_FALCON_MAILBOX0, 0x7fed_c0c8);
+        assert_eq!(
+            poll_gh100_bcr_boot_done_reg(&mut io, args.wpr_meta_dma),
+            Ok(true)
+        );
+        io.regs.insert(riscv_reg::NV_PGSP_FALCON_MAILBOX0, 0);
         assert_eq!(
             poll_gh100_bcr_boot_done_reg(&mut io, args.wpr_meta_dma),
             Ok(true)
@@ -1931,6 +1952,31 @@ mod tests {
             &mut line,
         );
         assert_eq!(&line[..len], b"rc=-5 addr=0x1000 hex=0xAB");
+
+        // Draining with a 1-record output slice returns records oldest-first across calls
+        // without dropping unread records.
+        let mut batched = LibosLogCursor::new();
+        let mut one = [LibosLogRecord {
+            timestamp: 0,
+            meta_offset: 0,
+            task_id: 0,
+            arg_count: 0,
+            args: [0; LIBOS_LOG_MAX_ARGS],
+        }; 1];
+        assert_eq!(batched.drain(&buf, &mut one), 1);
+        assert_eq!(one[0].timestamp, 1000);
+        assert_eq!(one[0].task_id, 3);
+        assert_eq!(one[0].args[0], 0x1234);
+        assert_eq!(batched.last_put, 3);
+        assert_eq!(batched.lost_qwords, 0);
+
+        assert_eq!(batched.drain(&buf, &mut one), 1);
+        assert_eq!(one[0].timestamp, 2000);
+        assert_eq!(one[0].task_id, 5);
+        assert_eq!(batched.last_put, 5);
+        assert_eq!(batched.lost_qwords, 0);
+
+        assert_eq!(batched.drain(&buf, &mut one), 0);
     }
 }
 
@@ -2397,27 +2443,32 @@ pub fn verify_frts_wpr2(
     }
 }
 
-/// Checks Hopper/Blackwell RISC-V BCR boot completion matching `_nv013979rm` `[A]`.
+/// Checks Hopper/Blackwell RISC-V BCR boot completion matching `_nv013979rm` / `621.01`
+/// `_kgspLockdownReleasedOrFmcError` (`0x140956be0..0x140956c3b`).
 ///
-/// Returns `Ok(true)` when `MAILBOX0 == 0` and `HWCFG2[13] == 0` (boot succeeded),
-/// `Ok(false)` when `MAILBOX0/1` still hold `wpr_meta_dma` (in progress),
-/// or `Err(NvStatus(0x55))` when `MAILBOX0` holds a non-zero error code.
+/// Returns `Ok(false)` while `MAILBOX0/1` still hold `wpr_meta_dma` (in progress),
+/// `Ok(true)` once `HWCFG2[13]` (`RISCV_BR_PRIV_LOCKDOWN`) clears (even if LibOS3 already
+/// overwrote `MAILBOX0/1` right after handoff), `Ok(false)` while lockdown is still active
+/// and `MAILBOX0 == 0`, or `Err(NvStatus(0x55))` when lockdown is still active and `MAILBOX0`
+/// holds a non-zero FMC error code.
 pub fn poll_gh100_bcr_boot_done_reg(
     io: &mut impl super::registers::RegisterIo,
     wpr_meta_dma: u64,
 ) -> Result<bool, nv_win_abi::NvStatus> {
     let mb0 = io.read32(riscv_reg::NV_PGSP_FALCON_MAILBOX0)?;
-    if mb0 == 0 {
-        let hwcfg2 = io.read32(riscv_reg::NV_PGSP_FALCON_HWCFG2)?;
-        return Ok((hwcfg2 & riscv_reg::FALCON_HWCFG2_RISCV_BR_PRIV_LOCKDOWN) == 0);
-    }
     if mb0 == (wpr_meta_dma as u32) {
         let mb1 = io.read32(riscv_reg::NV_PGSP_FALCON_MAILBOX1)?;
         if mb1 == ((wpr_meta_dma >> 32) as u32) {
             return Ok(false);
         }
     }
-    let _ = io.read32(riscv_reg::NV_PGSP_FALCON_HWCFG2)?;
+    let hwcfg2 = io.read32(riscv_reg::NV_PGSP_FALCON_HWCFG2)?;
+    if (hwcfg2 & riscv_reg::FALCON_HWCFG2_RISCV_BR_PRIV_LOCKDOWN) == 0 {
+        return Ok(true);
+    }
+    if mb0 == 0 {
+        return Ok(false);
+    }
     Err(nv_win_abi::NvStatus(0x55))
 }
 
@@ -2545,8 +2596,9 @@ impl LibosLogCursor {
         Some(Self::rd_qword(buf, 0))
     }
 
-    /// Drains new records between `self.last_put` and `put` (walking backwards from `put` exactly
-    /// like `_nv042398rm`, then reversing into chronological order into `out`), updating `self.last_put`.
+    /// Drains up to `out.len()` oldest unread records between `self.last_put` and `put` in
+    /// chronological order, advancing `self.last_put` only through the drained batch so remaining
+    /// unread records are preserved for subsequent calls.
     pub fn drain(&mut self, buf: &[u8], out: &mut [LibosLogRecord]) -> usize {
         if buf.len() < 24 || out.is_empty() {
             return 0;
@@ -2557,18 +2609,52 @@ impl LibosLogCursor {
             return 0;
         }
         let mut floor = self.last_put;
-        if floor + capacity < put {
+        if put - floor > capacity {
             let new_floor = put - capacity;
             self.lost_qwords = self.lost_qwords.saturating_add(new_floor - floor);
             floor = new_floor;
         }
+
+        // Pass 1: walk backwards from `put` to `floor` to count valid unread records.
+        let mut scan = put;
+        let mut total = 0usize;
+        while scan - floor >= 2 {
+            let meta = Self::rd_qword(buf, 1 + ((scan - 2) % capacity) as usize);
+            let entry_qwords = (meta >> 48) & 0xff;
+            if !(2..=22).contains(&entry_qwords) || scan - floor < entry_qwords {
+                break;
+            }
+            scan -= entry_qwords;
+            total += 1;
+        }
+        if total == 0 {
+            self.last_put = put;
+            return 0;
+        }
+
+        // Pass 2: skip the newest `total - out.len()` records so we drain the oldest `out.len()`
+        // records and advance `last_put` only to the boundary right after that batch.
+        let skip = total.saturating_sub(out.len());
         let mut cursor = put;
+        for _ in 0..skip {
+            if cursor - floor < 2 {
+                break;
+            }
+            let meta = Self::rd_qword(buf, 1 + ((cursor - 2) % capacity) as usize);
+            let entry_qwords = (meta >> 48) & 0xff;
+            if !(2..=22).contains(&entry_qwords) || cursor - floor < entry_qwords {
+                break;
+            }
+            cursor -= entry_qwords;
+        }
+        let batch_end = cursor;
+        let to_decode = total - skip;
         let mut count = 0usize;
-        while cursor >= floor + 2 && count < out.len() {
+        while count < to_decode && cursor - floor >= 2 {
             let ts = Self::rd_qword(buf, 1 + ((cursor - 1) % capacity) as usize);
             let meta = Self::rd_qword(buf, 1 + ((cursor - 2) % capacity) as usize);
             let entry_qwords = (meta >> 48) & 0xff;
-            if !(2..=22).contains(&entry_qwords) || cursor < floor + entry_qwords {
+            if !(2..=22).contains(&entry_qwords) || cursor - floor < entry_qwords {
                 break;
             }
             let arg_count = (entry_qwords - 2) as usize;
@@ -2595,7 +2681,7 @@ impl LibosLogCursor {
             out.swap(lo, hi);
             lo += 1;
         }
-        self.last_put = put;
+        self.last_put = batch_end;
         count
     }
 }
