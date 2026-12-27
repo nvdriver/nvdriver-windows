@@ -185,6 +185,24 @@ pub fn set_resume_args(rm_args: &mut [u8], hibernate: bool) -> bool {
     true
 }
 
+/// `GmcApiGspSuspendParams.flags` for a sleep (R615+ `kgspUnloadRm_IMPL`).
+pub const fn suspend_flags(hibernate: bool) -> u64 {
+    use crate::gpu::nvkv::suspend_flags::{HIBERNATE, PM_TRANSITION};
+    if hibernate {
+        PM_TRANSITION | HIBERNATE
+    } else {
+        PM_TRANSITION
+    }
+}
+
+/// [`set_resume_args`] for the R615+ `GSP_ARGUMENTS_CACHED` block.
+pub fn set_resume_args_gmc(
+    rm_args: &mut [u8],
+    hibernate: bool,
+) -> crate::gpu::ga10x_gsp::Result<()> {
+    crate::gpu::gsp_gmc::set_resume_args(rm_args, power_level(hibernate), resume_flags(hibernate))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -283,6 +301,38 @@ mod tests {
         assert_eq!(p[8], 1);
         assert!(p[9..16].iter().all(|&b| b == 0));
         assert_eq!(rd64(&p, 16), 0x00ab_cdef_0000);
+    }
+
+    #[test]
+    fn suspend_flags_and_gmc_resume_args_match_r615() {
+        use crate::gpu::gsp_gmc::rm_args;
+        assert_eq!((suspend_flags(false), suspend_flags(true)), (0b1, 0b101));
+
+        let mut short = [0u8; 8];
+        assert!(set_resume_args_gmc(&mut short, false).is_err());
+
+        let mut page = [0u8; 256];
+        set_resume_args_gmc(&mut page, false).unwrap();
+        assert_eq!(
+            rd64(&page, rm_args::flags()),
+            rm_args::flag_in_pm_transition()
+        );
+        assert_eq!(
+            (
+                rd32(&page, rm_args::sr_init()),
+                rd32(&page, rm_args::sr_init() + 4)
+            ),
+            (POWER_LEVEL_SUSPEND, RESUME_FLAG_SUSPEND)
+        );
+
+        set_resume_args_gmc(&mut page, true).unwrap();
+        assert_eq!(
+            (
+                rd32(&page, rm_args::sr_init()),
+                rd32(&page, rm_args::sr_init() + 4)
+            ),
+            (POWER_LEVEL_HIBERNATE, RESUME_FLAG_HIBERNATE)
+        );
     }
 
     #[test]
