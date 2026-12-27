@@ -8671,6 +8671,70 @@ fn admin_rm_control_forwards_flat_0073_and_blocks_pointer_0073() {
         assert_eq!(decoded_ptr.status, NvStatus::NOT_SUPPORTED.0);
         assert_eq!(unsafe { (*ctx.gsp_session).rpc_seq }, 2);
 
+        // Host-side 0x0080_1402 (HOST_GET_CAPS_V2) must stay local on both admin RM control
+        // and GspRuntimeSession::dispatch_escape (zero GSP RPCs forwarded).
+        let mut host_caps = std::boxed::Box::new([0u8; 32]);
+        assert!((host_caps.as_ptr() as u64) < 0x0000_7fff_ffff_0000);
+        let mut host_admin_buf = build_buf(0x0080_1402, host_caps.as_mut_ptr() as u64, 32);
+        RmControl {
+            h_client: client,
+            h_object: dev,
+            cmd: 0x0080_1402,
+            flags: 0,
+            params: host_caps.as_mut_ptr() as u64,
+            params_size: 32,
+            status: 0x1234_5678,
+        }
+        .encode(&mut host_admin_buf[PAYLOAD_OFF..PAYLOAD_OFF + RmControl::SIZE])
+        .unwrap();
+        assert_eq!(
+            unsafe { crate::admin::handle_admin_rm_control_nvos54(ctx_ptr, &mut host_admin_buf) },
+            Ok(TOTAL)
+        );
+        assert_eq!(unsafe { (*ctx.gsp_session).rpc_seq }, 2);
+
+        // Same host-side 0x0080_1402 through GspRuntimeSession::dispatch_escape (RM_CONTROL_INLINE).
+        const INLINE_LEN: usize =
+            NVL_ESC_HEADER_BYTES + nv_win_abi::wddm::RmControlInlineHeader::SIZE + 32;
+        let mut inline_esc = [0u8; INLINE_LEN];
+        NvlEscapeHeader {
+            signature: NVL_ESC_SIGNATURE,
+            version: NVL_ESC_VERSION_1_2,
+            size: INLINE_LEN as u32,
+            client_signature: NVL_ESC_CLIENT_SIGNATURE,
+            escape_id: esc_id::RM_CONTROL_INLINE,
+            reserved0: [0; 3],
+            context_id: 0,
+            reserved1: [0; 3],
+        }
+        .encode(&mut inline_esc[..NVL_ESC_HEADER_BYTES])
+        .unwrap();
+        nv_win_abi::wddm::RmControlInlineHeader {
+            h_client: client,
+            h_object: dev,
+            cmd: 0x0080_1402,
+            params_size: 32,
+            status: 0x1234_5678,
+        }
+        .encode(
+            &mut inline_esc[NVL_ESC_HEADER_BYTES
+                ..NVL_ESC_HEADER_BYTES + nv_win_abi::wddm::RmControlInlineHeader::SIZE],
+        )
+        .unwrap();
+        let mut bar0 = unsafe { MappedBar0::registers(&raw const ctx.bar0_map) };
+        assert_eq!(
+            unsafe {
+                (*ctx.gsp_session).dispatch_escape(
+                    &mut bar0,
+                    &mut ctx.rm_server,
+                    None,
+                    &mut inline_esc,
+                )
+            },
+            Ok(INLINE_LEN)
+        );
+        assert_eq!(unsafe { (*ctx.gsp_session).rpc_seq }, 2);
+
         unsafe {
             GspRuntimeSession::destroy(ctx.gsp_session);
             ctx.gsp_session = core::ptr::null_mut();

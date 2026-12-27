@@ -174,6 +174,7 @@ fn forward_escape_refuses_a_pointer_control() {
 fn host_side_controls_are_never_forwarded_by_the_session_forwarder() {
     for abi in ABIS {
         for cmd in crate::rmapi::server::GSP_HOST_SIDE_CONTROLS {
+            assert!(!forwards_flat(abi, cmd), "{abi:?} {cmd:#x}");
             assert!(
                 !escape_forwards_flat(abi, escape::RM_CONTROL, &control_top(cmd)),
                 "{abi:?} {cmd:#x}"

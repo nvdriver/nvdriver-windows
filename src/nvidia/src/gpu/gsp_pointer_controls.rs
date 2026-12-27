@@ -235,6 +235,12 @@ pub fn forwards_flat(abi: GspAbiVersion, cmd: u32) -> bool {
     if abi == GspAbiVersion::R620 && crate::rmapi::stock_local::keeps_local(cmd) {
         return false;
     }
+    // CPU-RM-only controls (no ROUTE_TO_PHYSICAL in stock): keep them on host RM across
+    // all Windows dispatch paths (`GspSession::dispatch_escape`, admin RM control, and
+    // `escape_forwards_flat`).
+    if crate::rmapi::server::gsp_forwarder_keeps_host_side(cmd) {
+        return false;
+    }
     !holds_user_pointer(abi, cmd)
 }
 
@@ -244,7 +250,7 @@ pub fn escape_forwards_flat(abi: GspAbiVersion, escape_id: u32, payload: &[u8]) 
     match escape_id {
         esc_id::RM_CONTROL | esc_id::RM_CONTROL_INLINE if payload.len() >= 12 => {
             let cmd = u32::from_le_bytes([payload[8], payload[9], payload[10], payload[11]]);
-            !crate::rmapi::server::gsp_forwarder_keeps_host_side(cmd) && forwards_flat(abi, cmd)
+            forwards_flat(abi, cmd)
         }
         _ => true,
     }
