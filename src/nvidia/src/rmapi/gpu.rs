@@ -7502,6 +7502,14 @@ struct SpaceEntry {
     directory: Option<PageDir>,
 }
 
+/// Snapshot of a `0x90f1` VA space preserved across FD export/import (`export_slot` / `import_slot`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ExportedSpace {
+    space_id: u64,
+    space: Constructed,
+    directory: Option<PageDir>,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct P2pEntry {
     client: u32,
@@ -8336,11 +8344,18 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         self.semsurfs.iter().flatten().find(|s| s.id == id).copied()
     }
     pub fn inc_semsurf_ref(&mut self, id: u32) {
+        let _ = self.try_inc_semsurf_ref(id);
+    }
+    /// Increments the reference count of semaphore surface `id` and returns `true` if found.
+    pub fn try_inc_semsurf_ref(&mut self, id: u32) -> bool {
         if id == 0 {
-            return;
+            return false;
         }
         if let Some(s) = self.semsurfs.iter_mut().flatten().find(|s| s.id == id) {
             s.refcount = s.refcount.saturating_add(1);
+            true
+        } else {
+            false
         }
     }
     /// Called under RM serialization. A timed-out copy is never published.
@@ -10575,6 +10590,33 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
             space_id: src.space_id,
             space: src.space,
             directory: src.directory,
+        }) {
+            Ok(()) => status::OK,
+            Err(st) => st,
+        }
+    }
+    /// Captures the `SpaceEntry` state of `(client, handle)` for an export slot.
+    pub fn snapshot_space(&self, client: u32, handle: u32) -> Option<ExportedSpace> {
+        let src = self.find_space_entry(client, handle)?;
+        Some(ExportedSpace {
+            space_id: src.space_id,
+            space: src.space,
+            directory: src.directory,
+        })
+    }
+    /// Installs a previously exported `SpaceEntry` snapshot under `(dst_client, dst_handle)`.
+    pub fn install_exported_space(
+        &mut self,
+        dst_client: u32,
+        dst_handle: u32,
+        exported: ExportedSpace,
+    ) -> NvStatus {
+        match self.insert_space_entry(SpaceEntry {
+            client: dst_client,
+            handle: dst_handle,
+            space_id: exported.space_id,
+            space: exported.space,
+            directory: exported.directory,
         }) {
             Ok(()) => status::OK,
             Err(st) => st,

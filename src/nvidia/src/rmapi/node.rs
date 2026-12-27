@@ -227,6 +227,8 @@ struct ExportedObject {
     high_priority: bool,
     entry: crate::rmapi::gpu::Entry,
     mem: Option<memory::Object>,
+    /// Preserved VA space state for `Kind::VaSpace` exports so `import_slot` installs a `SpaceEntry`.
+    space: Option<crate::rmapi::gpu::ExportedSpace>,
     /// The export's own reference to an RUSD object (`rusd::Table::add_export_ref`).
     rusd_ref: Option<(u32, u32)>,
 }
@@ -4519,11 +4521,12 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         if result != status::OK {
             return result;
         }
+        set_word(top, 8, alloc.new);
         crate::le::idx::copy(&mut top[32..40], &block[88..96]);
         if class != memory::CLASS_SYSTEM || (flags >> 30) != 0 {
             return status::OK;
         }
-        let Some(object) = self.classes.memory.find(root, new) else {
+        let Some(object) = self.classes.memory.find(root, alloc.new) else {
             return status::INVALID_STATE;
         };
         let Backing::System { pages, .. } = object.backing else {
@@ -6548,6 +6551,9 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         if let Some((c, h)) = exp.rusd_ref {
             classes.rusd.remove_object(c, h);
         }
+        if exp.entry.kind == Kind::SemaphoreSurface && exp.entry.instance != 0 {
+            classes.release_semsurf_ref(exp.entry.instance, os, engine);
+        }
         if let Some(ref mem) = exp.mem {
             classes.unpin_and_release_backing(os, engine, mem.gpu, mem.size, mem.backing);
         }
@@ -6584,6 +6590,14 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         } else {
             None
         };
+        let space = if entry.kind == Kind::VaSpace {
+            let Some(s) = self.classes.snapshot_space(client, h_object) else {
+                return status::OBJECT_NOT_FOUND;
+            };
+            Some(s)
+        } else {
+            None
+        };
         let slot_idx = if let Some(existing) = self.exports.find_slot(fd_owner, index) {
             existing
         } else if let Some(free) = self.exports.slots.alloc_slot() {
@@ -6607,11 +6621,25 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 return st;
             }
         };
+        if entry.kind == Kind::SemaphoreSurface
+            && entry.instance != 0
+            && !self.classes.try_inc_semsurf_ref(entry.instance)
+        {
+            if let Some((c, h)) = rusd_ref {
+                self.classes.rusd.remove_object(c, h);
+            }
+            if let Some(mem_obj) = mem {
+                self.classes
+                    .memory
+                    .unpin_export(mem_obj.gpu, mem_obj.backing);
+            }
+            return status::OBJECT_NOT_FOUND;
+        }
         if let Some(ref old_exp) = self.exports.slots[slot_idx] {
             Self::release_exported_object(&mut self.classes, os, engine, old_exp);
         }
-        // `mem` is stored on its own: `entry` and `mem` in one copy are more than 128 bytes, which LLVM
-        // copies with a `memcpy` call. The kernel object must not make one.
+        // `mem` and `space` are stored on their own: putting them in one struct literal exceeds
+        // 128 bytes, which LLVM copies with a `memcpy` call. The kernel object must not make one.
         let slot = self.exports.slots[slot_idx].insert(ExportedObject {
             fd_owner,
             index,
@@ -6620,9 +6648,11 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             high_priority,
             entry,
             mem: None,
+            space: None,
             rusd_ref,
         });
         slot.mem = mem;
+        slot.space = space;
         status::OK
     }
 
@@ -6685,6 +6715,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 }
             }
         }
+        let exp_space = exp.space;
         let obj = self.server.import_resource(
             caller,
             dst_client,
@@ -6711,6 +6742,27 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             };
             let _ = self.server.free(caller, obj.client, obj.handle, &mut bound);
             return Err(status::INSUFFICIENT_RESOURCES);
+        }
+        if dup_entry.kind == Kind::SemaphoreSurface && dup_entry.instance != 0 {
+            self.classes.inc_semsurf_ref(dup_entry.instance);
+        }
+        if let Some(space) = exp_space {
+            let space_st = self
+                .classes
+                .install_exported_space(obj.client, obj.handle, space);
+            if space_st != status::OK {
+                let mut no_os = NoOs;
+                let mut no_eng = NoEngine;
+                let mut bound = Bound {
+                    classes: &mut self.classes,
+                    gpus: &mut self.gpus,
+                    os: &mut no_os,
+                    engine: &mut no_eng,
+                    nested: &mut [],
+                };
+                let _ = self.server.free(caller, obj.client, obj.handle, &mut bound);
+                return Err(space_st);
+            }
         }
         let mut obj_type = 1u8;
         if let Some(ref mem_ref) = exp.mem {
@@ -6763,9 +6815,6 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             };
             let _ = self.server.free(caller, obj.client, obj.handle, &mut bound);
             return Err(st);
-        }
-        if dup_entry.kind == Kind::SemaphoreSurface && dup_entry.instance != 0 {
-            self.classes.inc_semsurf_ref(dup_entry.instance);
         }
         self.record_client_object_gpus(obj.client, obj.handle);
         Ok(obj_type)
@@ -11285,5 +11334,633 @@ mod version_negotiation_tests {
             ctrl(&mut node, &mut os, 0x00da_0005, &mut unreg_p),
             status::OBJECT_NOT_FOUND.0
         );
+    }
+
+    #[test]
+    fn rm_alloc_memory_with_zero_handle_returns_and_maps_generated_handle() {
+        struct MapOs;
+        impl OsMemory for MapOs {
+            fn alloc_pages(
+                &mut self,
+                _: u32,
+                _: u64,
+                _: u64,
+                _: bool,
+                _: u32,
+                _: i32,
+            ) -> Result<memory::OsToken, NvStatus> {
+                Ok(0x2001)
+            }
+            fn free_pages(&mut self, _: u32, _: memory::OsToken, _: u64, _: bool, _: u32) {}
+            fn kernel_map(&mut self, _: u32, _: memory::OsToken, _: u64) -> Result<(), NvStatus> {
+                Ok(())
+            }
+            fn kernel_unmap(&mut self, _: u32, _: memory::OsToken) {}
+            fn user_map(
+                &mut self,
+                _: memory::OsToken,
+                _: u64,
+                _: u32,
+                _: u64,
+                _: u32,
+            ) -> Result<u64, NvStatus> {
+                Ok(0x7000_0000)
+            }
+            fn user_unmap(&mut self, _: memory::OsToken, _: u64) {}
+            fn match_offset(&mut self, _: memory::OsToken, _: u64) -> Option<u64> {
+                Some(0)
+            }
+            fn add_context(&mut self, _: &MappingContext) -> NvStatus {
+                status::OK
+            }
+            fn lock_user_pages(
+                &mut self,
+                a: u64,
+                c: u64,
+                w: bool,
+            ) -> Result<memory::OsToken, NvStatus> {
+                NoOs.lock_user_pages(a, c, w)
+            }
+            fn unlock_user_pages(&mut self, _: memory::OsToken, _: u64, _: bool) {}
+            fn lookup_user_io(&mut self, a: u64, c: u64) -> NvStatus {
+                NoOs.lookup_user_io(a, c)
+            }
+            fn register_user_pages(
+                &mut self,
+                g: u32,
+                l: memory::OsToken,
+                c: u64,
+                u: bool,
+            ) -> Result<memory::OsToken, NvStatus> {
+                NoOs.register_user_pages(g, l, c, u)
+            }
+            fn unregister_user_pages(&mut self, _: u32, _: memory::OsToken, _: u64) {}
+            fn reserve_page_tables(&mut self, g: u32, b: u64, s: u64) -> NvStatus {
+                NoOs.reserve_page_tables(g, b, s)
+            }
+            fn flush_gpu_cache(&mut self, _: u32) -> Result<(), NvStatus> {
+                Ok(())
+            }
+            fn map_video(&mut self, g: u32, o: u64, l: u64, d: i32) -> Result<u64, NvStatus> {
+                NoOs.map_video(g, o, l, d)
+            }
+            fn unmap_video(&mut self, _: u32, _: u64) {}
+        }
+
+        let mut node = ControlNode::<0, 0>::new();
+        node.gpus.add(ga102_gpu()).unwrap();
+        node.gpu_open(0).unwrap();
+
+        let owner = 0x5301u64;
+        let client = 0xc1d0_0503u32;
+        alloc_root(&mut node, owner, client);
+        let dev = alloc_device(&mut node, owner, client);
+        let caller = Caller {
+            owner,
+            pid: 0,
+            admin: false,
+            gpu_access: u32::MAX,
+            pinned: false,
+        };
+
+        // NVOS02_PARAMETERS_WITH_FD (56 B): hObjectNew == 0 asks RM to generate a handle.
+        let mut top = [0u8; 56];
+        set_word(&mut top, 0, client);
+        set_word(&mut top, 4, dev);
+        set_word(&mut top, 8, 0);
+        set_word(&mut top, 12, memory::CLASS_SYSTEM);
+        set_word(&mut top, 16, 1 << 4); // physicality contiguous, mapping enabled (bits 30..31 == 0)
+        top[32..40].copy_from_slice(&0xfffu64.to_le_bytes()); // limit = 4 KiB - 1
+        let mut os = MapOs;
+        let mut writes = UserWrites::default();
+        assert_eq!(
+            node.execute_full(
+                &mut os,
+                &mut NoEngine,
+                &Call {
+                    caller,
+                    escape: escape::RM_ALLOC_MEMORY,
+                    control_node: false,
+                },
+                &mut top,
+                &mut [],
+                &mut [],
+                &mut writes,
+            ),
+            0
+        );
+        assert_eq!(word(&top, 40), status::OK.0);
+        let generated = word(&top, 8);
+        assert_ne!(generated, 0);
+        assert_eq!(quad(&top, 24), 0x7000_0000);
+        assert!(node.classes.memory.find(client, generated).is_some());
+
+        // The caller can free the generated handle cleanly.
+        let mut free_top = [0u8; 16];
+        set_word(&mut free_top, 0, client);
+        set_word(&mut free_top, 4, dev);
+        set_word(&mut free_top, 8, generated);
+        assert_eq!(
+            node.execute_full(
+                &mut os,
+                &mut NoEngine,
+                &Call {
+                    caller,
+                    escape: escape::RM_FREE,
+                    control_node: true,
+                },
+                &mut free_top,
+                &mut [],
+                &mut [],
+                &mut writes,
+            ),
+            0
+        );
+        assert_eq!(word(&free_top, 12), status::OK.0);
+        assert!(node.classes.memory.find(client, generated).is_none());
+    }
+
+    #[test]
+    fn exported_semaphore_surface_survives_source_free_until_import_and_close() {
+        use crate::rmapi::gpu::{CLASS_SEMAPHORE_SURFACE, CLASS_SUBDEVICE};
+
+        struct MemOs {
+            buf: [u8; 0x1000],
+        }
+        impl OsMemory for MemOs {
+            fn alloc_pages(
+                &mut self,
+                _: u32,
+                _: u64,
+                _: u64,
+                _: bool,
+                _: u32,
+                _: i32,
+            ) -> Result<memory::OsToken, NvStatus> {
+                Ok(0x3001)
+            }
+            fn free_pages(&mut self, _: u32, _: memory::OsToken, _: u64, _: bool, _: u32) {}
+            fn kernel_map(&mut self, _: u32, _: memory::OsToken, _: u64) -> Result<(), NvStatus> {
+                Ok(())
+            }
+            fn kernel_unmap(&mut self, _: u32, _: memory::OsToken) {}
+            fn user_map(
+                &mut self,
+                p: memory::OsToken,
+                i: u64,
+                o: u32,
+                l: u64,
+                pr: u32,
+            ) -> Result<u64, NvStatus> {
+                NoOs.user_map(p, i, o, l, pr)
+            }
+            fn user_unmap(&mut self, _: memory::OsToken, _: u64) {}
+            fn match_offset(&mut self, _: memory::OsToken, _: u64) -> Option<u64> {
+                None
+            }
+            fn add_context(&mut self, c: &MappingContext) -> NvStatus {
+                NoOs.add_context(c)
+            }
+            fn lock_user_pages(
+                &mut self,
+                a: u64,
+                c: u64,
+                w: bool,
+            ) -> Result<memory::OsToken, NvStatus> {
+                NoOs.lock_user_pages(a, c, w)
+            }
+            fn unlock_user_pages(&mut self, _: memory::OsToken, _: u64, _: bool) {}
+            fn lookup_user_io(&mut self, a: u64, c: u64) -> NvStatus {
+                NoOs.lookup_user_io(a, c)
+            }
+            fn register_user_pages(
+                &mut self,
+                g: u32,
+                l: memory::OsToken,
+                c: u64,
+                u: bool,
+            ) -> Result<memory::OsToken, NvStatus> {
+                NoOs.register_user_pages(g, l, c, u)
+            }
+            fn unregister_user_pages(&mut self, _: u32, _: memory::OsToken, _: u64) {}
+            fn reserve_page_tables(&mut self, g: u32, b: u64, s: u64) -> NvStatus {
+                NoOs.reserve_page_tables(g, b, s)
+            }
+            fn flush_gpu_cache(&mut self, _: u32) -> Result<(), NvStatus> {
+                Ok(())
+            }
+            fn map_video(&mut self, g: u32, o: u64, l: u64, d: i32) -> Result<u64, NvStatus> {
+                NoOs.map_video(g, o, l, d)
+            }
+            fn unmap_video(&mut self, _: u32, _: u64) {}
+            fn kernel_read(
+                &mut self,
+                _: u32,
+                _: memory::OsToken,
+                off: u64,
+                out: &mut [u8],
+            ) -> NvStatus {
+                let s = off as usize;
+                out.copy_from_slice(&self.buf[s..s + out.len()]);
+                status::OK
+            }
+            fn kernel_write(
+                &mut self,
+                _: u32,
+                _: memory::OsToken,
+                off: u64,
+                data: &[u8],
+            ) -> NvStatus {
+                let s = off as usize;
+                self.buf[s..s + data.len()].copy_from_slice(data);
+                status::OK
+            }
+            fn kernel_read_u32_status(
+                &mut self,
+                _: u32,
+                _: memory::OsToken,
+                off: u64,
+            ) -> Result<u32, NvStatus> {
+                let s = off as usize;
+                Ok(u32::from_le_bytes(self.buf[s..s + 4].try_into().unwrap()))
+            }
+            fn kernel_read_u64_status(
+                &mut self,
+                _: u32,
+                _: memory::OsToken,
+                off: u64,
+            ) -> Result<u64, NvStatus> {
+                let s = off as usize;
+                Ok(u64::from_le_bytes(self.buf[s..s + 8].try_into().unwrap()))
+            }
+        }
+
+        let mut node = ControlNode::<0, 0>::new();
+        node.gpus.add(ga102_gpu()).unwrap();
+        node.gpu_open(0).unwrap();
+        let mut os = MemOs { buf: [0u8; 0x1000] };
+
+        let owner_a = 0x6101u64;
+        let owner_b = 0x6201u64;
+        let export_fd_owner = 0x6999u64;
+        let client_a = 0xc1d0_0601u32;
+        let client_b = 0xc1d0_0602u32;
+        alloc_root(&mut node, owner_a, client_a);
+        alloc_root(&mut node, owner_b, client_b);
+        let dev_a = alloc_device(&mut node, owner_a, client_a);
+        let dev_b = alloc_device(&mut node, owner_b, client_b);
+
+        let caller_a = Caller {
+            owner: owner_a,
+            pid: 0,
+            admin: true,
+            gpu_access: u32::MAX,
+            pinned: false,
+        };
+        let caller_b = Caller {
+            owner: owner_b,
+            pid: 0,
+            admin: true,
+            gpu_access: u32::MAX,
+            pinned: false,
+        };
+
+        let alloc = |node: &mut ControlNode<0, 0>,
+                     os: &mut MemOs,
+                     caller: Caller,
+                     client: u32,
+                     parent: u32,
+                     handle: u32,
+                     class: u32,
+                     params: &mut [u8]| {
+            let mut top = [0u8; 48];
+            set_word(&mut top, 0, client);
+            set_word(&mut top, 4, parent);
+            set_word(&mut top, 8, handle);
+            set_word(&mut top, 12, class);
+            top[16..24].copy_from_slice(&0x7000_0200u64.to_le_bytes());
+            let mut w = UserWrites::default();
+            assert_eq!(
+                node.execute_full(
+                    os,
+                    &mut NoEngine,
+                    &Call {
+                        caller,
+                        escape: escape::RM_ALLOC,
+                        control_node: true,
+                    },
+                    &mut top,
+                    params,
+                    &mut [],
+                    &mut w,
+                ),
+                0
+            );
+            word(&top, 40)
+        };
+
+        assert_eq!(
+            alloc(
+                &mut node,
+                &mut os,
+                caller_a,
+                client_a,
+                dev_a,
+                0x2080_0601,
+                CLASS_SUBDEVICE,
+                &mut [0u8; 4],
+            ),
+            status::OK.0
+        );
+        assert_eq!(
+            alloc(
+                &mut node,
+                &mut os,
+                caller_b,
+                client_b,
+                dev_b,
+                0x2080_0602,
+                CLASS_SUBDEVICE,
+                &mut [0u8; 4],
+            ),
+            status::OK.0
+        );
+        let mut sys_p = [0u8; memory::PARAMS];
+        set_word(&mut sys_p, 0, client_a);
+        set_word(&mut sys_p, 24, (1u32 << 25) | (1u32 << 27));
+        sys_p[64..72].copy_from_slice(&0x1000u64.to_le_bytes());
+        assert_eq!(
+            alloc(
+                &mut node,
+                &mut os,
+                caller_a,
+                client_a,
+                dev_a,
+                0x003e_0601,
+                memory::CLASS_SYSTEM,
+                &mut sys_p,
+            ),
+            status::OK.0
+        );
+        let mut ss_p = [0u8; 16];
+        set_word(&mut ss_p, 0, 0x003e_0601);
+        set_word(&mut ss_p, 4, 0x003e_0601);
+        assert_eq!(
+            alloc(
+                &mut node,
+                &mut os,
+                caller_a,
+                client_a,
+                0x2080_0601,
+                0x00da_0601,
+                CLASS_SEMAPHORE_SURFACE,
+                &mut ss_p,
+            ),
+            status::OK.0
+        );
+
+        let sem_id = node
+            .classes
+            .find(client_a, 0x00da_0601)
+            .expect("source semsurf")
+            .instance;
+        assert_eq!(node.classes.find_semsurf(sem_id).unwrap().refcount, 1);
+
+        // Export into export_fd_owner slot 0: refcount must rise to 2.
+        assert_eq!(
+            node.export_slot(
+                &mut os,
+                &mut NoEngine,
+                export_fd_owner,
+                0,
+                client_a,
+                0x00da_0601
+            ),
+            status::OK
+        );
+        assert_eq!(node.classes.find_semsurf(sem_id).unwrap().refcount, 2);
+
+        // Free source handle BEFORE import: export ref keeps the surface alive (refcount == 1).
+        let mut free_top = [0u8; 16];
+        set_word(&mut free_top, 0, client_a);
+        set_word(&mut free_top, 4, 0x2080_0601);
+        set_word(&mut free_top, 8, 0x00da_0601);
+        let mut w = UserWrites::default();
+        assert_eq!(
+            node.execute_full(
+                &mut os,
+                &mut NoEngine,
+                &Call {
+                    caller: caller_a,
+                    escape: escape::RM_FREE,
+                    control_node: true,
+                },
+                &mut free_top,
+                &mut [],
+                &mut [],
+                &mut w,
+            ),
+            0
+        );
+        assert_eq!(word(&free_top, 12), status::OK.0);
+        assert_eq!(node.classes.find_semsurf(sem_id).unwrap().refcount, 1);
+
+        // Import into client B: refcount rises to 2 and SET_VALUE succeeds on the imported handle.
+        let mut dst_handle = 0x00da_0602u32;
+        assert!(node
+            .import_slot(
+                &caller_b,
+                export_fd_owner,
+                0,
+                client_b,
+                0x2080_0602,
+                &mut dst_handle,
+            )
+            .is_ok());
+        assert_eq!(node.classes.find_semsurf(sem_id).unwrap().refcount, 2);
+
+        let mut set_top = [0u8; 32];
+        set_word(&mut set_top, 0, client_b);
+        set_word(&mut set_top, 4, dst_handle);
+        set_word(&mut set_top, 8, 0x00da_0004);
+        set_top[16..24].copy_from_slice(&0x7000_0400u64.to_le_bytes());
+        set_word(&mut set_top, 24, 16);
+        let mut set_p = [0u8; 16];
+        set_p[8..16].copy_from_slice(&42u64.to_le_bytes());
+        assert_eq!(
+            node.execute_full(
+                &mut os,
+                &mut NoEngine,
+                &Call {
+                    caller: caller_b,
+                    escape: escape::RM_CONTROL,
+                    control_node: true,
+                },
+                &mut set_top,
+                &mut set_p,
+                &mut [],
+                &mut w,
+            ),
+            0
+        );
+        assert_eq!(word(&set_top, 28), status::OK.0);
+        assert_eq!(u64::from_le_bytes(os.buf[0..8].try_into().unwrap()), 42);
+
+        // Closing the export fd drops the export's ref (2 -> 1); closing client B drops the last ref (1 -> None).
+        node.close_full(&mut os, &mut NoEngine, export_fd_owner);
+        assert_eq!(node.classes.find_semsurf(sem_id).unwrap().refcount, 1);
+        node.close_full(&mut os, &mut NoEngine, owner_b);
+        assert!(node.classes.find_semsurf(sem_id).is_none());
+    }
+
+    #[test]
+    fn imported_vaspace_preserves_space_entry_and_answers_va_caps() {
+        use crate::rmapi::vaspace::CLASS_VASPACE;
+
+        let mut node = ControlNode::<0, 0>::new();
+        let mut gpu = ga102_gpu();
+        gpu.facts = Some(crate::rmapi::gpu::GpuFacts::new(
+            0x1720_00a1,
+            0x2232_10de,
+            0,
+            0xa1,
+        ));
+        node.gpus.add(gpu).unwrap();
+        node.gpu_open(0).unwrap();
+
+        let owner_a = 0x7101u64;
+        let owner_b = 0x7201u64;
+        let export_fd_owner = 0x7999u64;
+        let client_a = 0xc1d0_0701u32;
+        let client_b = 0xc1d0_0702u32;
+        alloc_root(&mut node, owner_a, client_a);
+        alloc_root(&mut node, owner_b, client_b);
+        let dev_a = alloc_device(&mut node, owner_a, client_a);
+        let dev_b = alloc_device(&mut node, owner_b, client_b);
+
+        let caller_a = Caller {
+            owner: owner_a,
+            pid: 0,
+            admin: false,
+            gpu_access: u32::MAX,
+            pinned: false,
+        };
+        let caller_b = Caller {
+            owner: owner_b,
+            pid: 0,
+            admin: false,
+            gpu_access: u32::MAX,
+            pinned: false,
+        };
+
+        // Allocate 0x90f1 FERMI_VASPACE_A on client A.
+        let mut va_top = [0u8; 48];
+        set_word(&mut va_top, 0, client_a);
+        set_word(&mut va_top, 4, dev_a);
+        set_word(&mut va_top, 8, 0x90f1_0001);
+        set_word(&mut va_top, 12, CLASS_VASPACE);
+        va_top[16..24].copy_from_slice(&0x7000_0200u64.to_le_bytes());
+        let mut va_params = [0u8; crate::rmapi::vaspace::PARAMS_BYTES];
+        // Custom VA range [0x20_0000, 0x4020_0000) so va_caps proves the imported SpaceEntry is used.
+        va_params[8..16].copy_from_slice(&0x4000_0000u64.to_le_bytes());
+        va_params[40..48].copy_from_slice(&0x20_0000u64.to_le_bytes());
+        let mut w = UserWrites::default();
+        assert_eq!(
+            node.execute_full(
+                &mut NoOs,
+                &mut NoEngine,
+                &Call {
+                    caller: caller_a,
+                    escape: escape::RM_ALLOC,
+                    control_node: true,
+                },
+                &mut va_top,
+                &mut va_params,
+                &mut [],
+                &mut w,
+            ),
+            0
+        );
+        assert_eq!(word(&va_top, 40), status::OK.0);
+        let src_snap = node
+            .classes
+            .snapshot_space(client_a, 0x90f1_0001)
+            .expect("source SpaceEntry");
+
+        // Export VA space, free source handle, and import into client B.
+        assert_eq!(
+            node.export_slot(
+                &mut NoOs,
+                &mut NoEngine,
+                export_fd_owner,
+                0,
+                client_a,
+                0x90f1_0001,
+            ),
+            status::OK
+        );
+        let mut free_top = [0u8; 16];
+        set_word(&mut free_top, 0, client_a);
+        set_word(&mut free_top, 4, dev_a);
+        set_word(&mut free_top, 8, 0x90f1_0001);
+        assert_eq!(
+            node.execute_full(
+                &mut NoOs,
+                &mut NoEngine,
+                &Call {
+                    caller: caller_a,
+                    escape: escape::RM_FREE,
+                    control_node: true,
+                },
+                &mut free_top,
+                &mut [],
+                &mut [],
+                &mut w,
+            ),
+            0
+        );
+        assert_eq!(word(&free_top, 12), status::OK.0);
+
+        let mut dst_va = 0x90f1_0002u32;
+        assert!(node
+            .import_slot(&caller_b, export_fd_owner, 0, client_b, dev_b, &mut dst_va)
+            .is_ok());
+
+        // Imported VA space retains its SpaceEntry snapshot and answers DMA_GET_VA_CAPS (0x801806).
+        assert_eq!(
+            node.classes.snapshot_space(client_b, dst_va),
+            Some(src_snap)
+        );
+        let mut caps_top = [0u8; 32];
+        set_word(&mut caps_top, 0, client_b);
+        set_word(&mut caps_top, 4, dev_b);
+        set_word(&mut caps_top, 8, 0x0080_1806);
+        caps_top[16..24].copy_from_slice(&0x7000_0500u64.to_le_bytes());
+        set_word(
+            &mut caps_top,
+            24,
+            crate::rmapi::vaspace::VA_CAPS_BYTES as u32,
+        );
+        let mut caps_p = [0u8; crate::rmapi::vaspace::VA_CAPS_BYTES];
+        set_word(&mut caps_p, 164, dst_va);
+        assert_eq!(
+            node.execute_full(
+                &mut NoOs,
+                &mut NoEngine,
+                &Call {
+                    caller: caller_b,
+                    escape: escape::RM_CONTROL,
+                    control_node: true,
+                },
+                &mut caps_top,
+                &mut caps_p,
+                &mut [],
+                &mut w,
+            ),
+            0
+        );
+        assert_eq!(word(&caps_top, 28), status::OK.0);
+        assert_eq!(word(&caps_p, 0), 49);
+        assert_eq!(quad(&caps_p, 168), 0x20_0000);
     }
 }
