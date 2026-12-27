@@ -2402,7 +2402,7 @@ pub fn parse_static_info_for_zero_fb(b: &[u8], zero_fb_allowed: bool) -> Result<
         if protected || limit <= base {
             continue;
         }
-        let len = limit - base + 1;
+        let len = (limit - base).checked_add(1).ok_or(Error::BadLayout)?;
         if len > reserved && len - reserved > best {
             best = len - reserved;
             s.heap_base = base;

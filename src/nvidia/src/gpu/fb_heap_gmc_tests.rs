@@ -483,6 +483,19 @@ fn parse_static_info_handles_zero_fb_and_invalid_inputs() {
         Err(Error::NotFound)
     );
 
+    // Malformed full-u64-range region `[0, u64::MAX]` with `reserved = 1` must return BadLayout
+    // rather than overflowing `limit - base + 1`.
+    let mut overflowing_region = [0u8; static_info::BYTES];
+    wr32(&mut overflowing_region, static_info::FB_REGIONS, 1).unwrap();
+    let e0 = static_info::FB_REGIONS + 8;
+    wr64(&mut overflowing_region, e0, 0).unwrap();
+    wr64(&mut overflowing_region, e0 + 8, u64::MAX).unwrap();
+    wr64(&mut overflowing_region, e0 + 16, 1).unwrap();
+    assert_eq!(
+        parse_static_info(&overflowing_region),
+        Err(Error::BadLayout)
+    );
+
     // Populated metadata + UUID + unprotected region decodes cleanly.
     let mut reply = [0u8; static_info::BYTES];
     wr64(&mut reply, static_info::FB_LENGTH, 0x4_0000_0000).unwrap();
