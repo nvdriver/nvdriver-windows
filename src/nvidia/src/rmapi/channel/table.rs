@@ -2097,6 +2097,52 @@ struct XidNotification {
     engine_type: u16,
 }
 
+/// Parameters for gating a fault delivery against prior confirmed stops, pending cancelled
+/// replayable MMU faults, and channel restarts since the hardware error was captured.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FaultRecoveryRequest {
+    pub gpu: u32,
+    pub instance_address: u64,
+    pub xid_code: u32,
+    pub fault_word: u32,
+    pub engine_type: u16,
+    pub captured_restarts: u64,
+    pub deferred: bool,
+    pub mmu_already_cancelled: bool,
+    pub volta_nack_chip: bool,
+}
+
+/// Decision for delivering a fault after checking confirmed-stop, cancelled-MMU, and
+/// restart boundaries.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FaultRecoveryDisposition {
+    /// Proceed with `rc_recover_by_instance`.
+    Recover,
+    /// Secondary `MMU_NACK` arrived while a cancelled MMU fault of the same group is
+    /// still waiting for recovery; defer and retry once the cancelled fault lands.
+    DeferForCancelledMmuFault,
+    /// Fault belongs to an already-stopped run or a run before the latest restart; skip
+    /// recovery and emit no additional Xid.
+    Skip { second_mmu_fault: bool },
+}
+
+/// Result of [`Table::rc_recover_fault_by_instance`] and
+/// [`Table::rc_recover_pgraph_summary_by_instance`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FaultRecoveryOutcome {
+    Recovered {
+        fault_chid: u32,
+        group_id: u32,
+        runlist: u32,
+        notified: u32,
+    },
+    DeferredForCancelledMmuFault,
+    Skipped {
+        second_mmu_fault: bool,
+    },
+    NoLiveChannel,
+}
+
 impl XidNotification {
     fn writes(self) -> [(u64, u32, usize); 5] {
         image::notification(0, self.time, self.code, self.engine_type, 0xffff)
@@ -6072,6 +6118,128 @@ impl<A: RmAlloc> Table<A> {
             }
         }
         Some((fault_chid, group_id, runlist, notified))
+    }
+
+    /// Evaluates whether a fault delivery should recover the faulting group, defer for a
+    /// pending cancelled MMU fault of the same group, or be skipped because the channel's
+    /// run has already ended.
+    pub fn classify_fault_recovery(
+        &self,
+        req: &FaultRecoveryRequest,
+        has_cancelled_for_group: impl FnOnce(&dyn Fn(u64) -> bool) -> bool,
+    ) -> FaultRecoveryDisposition {
+        if req.deferred
+            && req.xid_code == crate::gpu::rc_recovery::xid::GR_EXCEPTION
+            && crate::gpu::gv100_irq_service::is_mmu_nack(req.fault_word)
+            && req.volta_nack_chip
+        {
+            let drop = !self.has_live_instance(req.gpu, req.instance_address)
+                || self.stop_confirmed(req.gpu, req.instance_address)
+                || self.restarted_since(req.gpu, req.instance_address, req.captured_restarts);
+            if drop {
+                return FaultRecoveryDisposition::Skip {
+                    second_mmu_fault: false,
+                };
+            }
+            let member = |inst| self.same_group_instance(req.gpu, inst, req.instance_address);
+            if has_cancelled_for_group(&member) {
+                return FaultRecoveryDisposition::DeferForCancelledMmuFault;
+            }
+        }
+        if (req.deferred || req.mmu_already_cancelled)
+            && req.xid_code == crate::gpu::rc_recovery::xid::FIFO_MMU_FAULT
+        {
+            let second = self.stopped_by_mmu_fault(req.gpu, req.instance_address);
+            if second
+                || (req.deferred
+                    && self.error_of_ended_run(
+                        req.gpu,
+                        req.instance_address,
+                        req.captured_restarts,
+                    ))
+            {
+                return FaultRecoveryDisposition::Skip {
+                    second_mmu_fault: second,
+                };
+            }
+        }
+        FaultRecoveryDisposition::Recover
+    }
+
+    /// Gates fault recovery through [`Self::classify_fault_recovery`] so secondary
+    /// `MMU_NACK`s, duplicate MMU faults of an already-stopped run, and stale deferred
+    /// faults from before a restart do not re-enter [`Self::rc_recover_by_instance`],
+    /// double-increment `disables`, or overwrite the original Xid notification.
+    pub fn rc_recover_fault_by_instance(
+        &mut self,
+        engine: &mut dyn Engine,
+        os: &mut dyn OsMemory,
+        req: &FaultRecoveryRequest,
+        has_cancelled_for_group: impl FnOnce(&dyn Fn(u64) -> bool) -> bool,
+    ) -> FaultRecoveryOutcome {
+        match self.classify_fault_recovery(req, has_cancelled_for_group) {
+            FaultRecoveryDisposition::DeferForCancelledMmuFault => {
+                FaultRecoveryOutcome::DeferredForCancelledMmuFault
+            }
+            FaultRecoveryDisposition::Skip { second_mmu_fault } => {
+                FaultRecoveryOutcome::Skipped { second_mmu_fault }
+            }
+            FaultRecoveryDisposition::Recover => {
+                match self.rc_recover_by_instance(
+                    engine,
+                    os,
+                    req.gpu,
+                    req.instance_address,
+                    req.xid_code,
+                    req.engine_type,
+                ) {
+                    Some((fault_chid, group_id, runlist, notified)) => {
+                        FaultRecoveryOutcome::Recovered {
+                            fault_chid,
+                            group_id,
+                            runlist,
+                            notified,
+                        }
+                    }
+                    None => FaultRecoveryOutcome::NoLiveChannel,
+                }
+            }
+        }
+    }
+
+    /// Delivers a captured [`crate::gpu::gv100_irq_service::PgraphExceptionSummary`]
+    /// through [`Self::rc_recover_fault_by_instance`], using
+    /// [`crate::gpu::gv100_irq_service::PgraphExceptionSummary::requested_warp_esr`] so a
+    /// Volta `MMU_NACK` is deferred/dropped only when it is the sole error in the snapshot.
+    #[allow(clippy::too_many_arguments)]
+    pub fn rc_recover_pgraph_summary_by_instance(
+        &mut self,
+        engine: &mut dyn Engine,
+        os: &mut dyn OsMemory,
+        gpu: u32,
+        summary: &crate::gpu::gv100_irq_service::PgraphExceptionSummary,
+        engine_type: u16,
+        captured_restarts: u64,
+        deferred: bool,
+        has_cancelled_for_group: impl FnOnce(&dyn Fn(u64) -> bool) -> bool,
+    ) -> FaultRecoveryOutcome {
+        let (Some(xid_code), Some(instance_address)) =
+            (summary.fatal_xid_code(), summary.faulting_inst_ptr())
+        else {
+            return FaultRecoveryOutcome::NoLiveChannel;
+        };
+        let req = FaultRecoveryRequest {
+            gpu,
+            instance_address,
+            xid_code,
+            fault_word: summary.requested_warp_esr(),
+            engine_type,
+            captured_restarts,
+            deferred,
+            mmu_already_cancelled: false,
+            volta_nack_chip: summary.mmu_nack_chip,
+        };
+        self.rc_recover_fault_by_instance(engine, os, &req, has_cancelled_for_group)
     }
 
     pub fn retry_xid_notifications(&mut self, os: &mut dyn OsMemory) {

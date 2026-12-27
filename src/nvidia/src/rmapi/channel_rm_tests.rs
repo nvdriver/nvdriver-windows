@@ -4207,6 +4207,199 @@ fn a_stop_counts_only_if_each_channel_of_the_group_is_confirmed() {
     }
 }
 
+/// Full cancel -> secondary MMU_NACK -> Xid 31 -> duplicate MMU fault -> clean reschedule ->
+/// stale pre-restart fault sequence: emits one Xid 31, never double-increments `disables`,
+/// preserves the Xid 31 notification, and lets the next `CMD_SCHEDULE` re-enable the channel.
+#[test]
+fn cancelled_mmu_fault_emits_one_xid_and_skips_secondary_nack_and_duplicate_fault() {
+    use crate::gpu::gv100_irq_service::{PgraphExceptionSummary, MMU_NACK};
+    use crate::rmapi::channel::{FaultRecoveryOutcome, FaultRecoveryRequest};
+    use crate::uvm::replayable_faults::{CoalescedFault, ReplayableFaultRing};
+
+    let (mut world, (notif_pages, _)) = notifier_world();
+    let ch0 = world
+        .node
+        .classes
+        .channels
+        .channel(world.client, CH0)
+        .unwrap();
+    let (gpu, inst) = (ch0.gpu, ch0.instance.address);
+    assert_eq!(ch0.disables, 0);
+
+    // 1. A cancelled replayable MMU fault on CH0 is waiting for recovery.
+    let mut ring = ReplayableFaultRing::new();
+    let mut fault = CoalescedFault::empty();
+    fault.inst_ptr = inst;
+    fault.page_va = 0x7000_0000;
+    assert!(ring.requeue_ready_cancelled(fault));
+
+    let captured_before = channel::restarts();
+    let nack_summary = PgraphExceptionSummary {
+        exception: 1 << 24, // PGRAPH_EX_GPC
+        current_ctx: 0x8000_0000 | ((inst >> 12) as u32),
+        warp_esr: MMU_NACK,
+        mmu_nack_chip: true,
+        ..PgraphExceptionSummary::default()
+    };
+
+    // 2. Secondary MMU_NACK arrives while the cancelled MMU fault is pending: defer, no recovery.
+    let out = world
+        .node
+        .classes
+        .channels
+        .rc_recover_pgraph_summary_by_instance(
+            &mut world.engine,
+            &mut world.os,
+            gpu,
+            &nack_summary,
+            1,
+            captured_before,
+            true,
+            |is_member| ring.has_cancelled(is_member),
+        );
+    assert_eq!(out, FaultRecoveryOutcome::DeferredForCancelledMmuFault);
+    assert_eq!(
+        world
+            .node
+            .classes
+            .channels
+            .channel(world.client, CH0)
+            .unwrap()
+            .disables,
+        0
+    );
+    assert_eq!(world.os.stored.get(&(notif_pages, 8)), None);
+
+    // 3. The cancelled MMU fault (Xid 31) runs recovery and writes Xid 31 once.
+    let mmu_req = FaultRecoveryRequest {
+        gpu,
+        instance_address: inst,
+        xid_code: 31,
+        fault_word: 0x8012_0080,
+        engine_type: 1,
+        captured_restarts: captured_before,
+        deferred: true,
+        mmu_already_cancelled: true,
+        volta_nack_chip: true,
+    };
+    let out = world.node.classes.channels.rc_recover_fault_by_instance(
+        &mut world.engine,
+        &mut world.os,
+        &mmu_req,
+        |_| false,
+    );
+    assert!(matches!(
+        out,
+        FaultRecoveryOutcome::Recovered { notified: 1, .. }
+    ));
+    let ch0_after_31 = world
+        .node
+        .classes
+        .channels
+        .channel(world.client, CH0)
+        .unwrap();
+    assert_eq!(ch0_after_31.disables, 1);
+    assert!(ch0_after_31.stop_confirmed && ch0_after_31.stopped_by_mmu_fault);
+    assert_eq!(world.os.stored[&(notif_pages, 8)], 31u32.to_le_bytes());
+
+    // 4. Re-delivering the secondary MMU_NACK after Xid 31 is skipped; Xid 31 and disables stay intact.
+    let out = world
+        .node
+        .classes
+        .channels
+        .rc_recover_pgraph_summary_by_instance(
+            &mut world.engine,
+            &mut world.os,
+            gpu,
+            &nack_summary,
+            1,
+            captured_before,
+            true,
+            |_| false,
+        );
+    assert_eq!(
+        out,
+        FaultRecoveryOutcome::Skipped {
+            second_mmu_fault: false
+        }
+    );
+    assert_eq!(
+        world
+            .node
+            .classes
+            .channels
+            .channel(world.client, CH0)
+            .unwrap()
+            .disables,
+        1
+    );
+    assert_eq!(world.os.stored[&(notif_pages, 8)], 31u32.to_le_bytes());
+
+    // 5. A duplicate MMU fault from the same stopped run is skipped without incrementing disables.
+    let out = world.node.classes.channels.rc_recover_fault_by_instance(
+        &mut world.engine,
+        &mut world.os,
+        &mmu_req,
+        |_| false,
+    );
+    assert_eq!(
+        out,
+        FaultRecoveryOutcome::Skipped {
+            second_mmu_fault: true
+        }
+    );
+    assert_eq!(
+        world
+            .node
+            .classes
+            .channels
+            .channel(world.client, CH0)
+            .unwrap()
+            .disables,
+        1
+    );
+    assert_eq!(world.os.stored[&(notif_pages, 8)], 31u32.to_le_bytes());
+
+    // 6. Rescheduling re-enables CH0 cleanly (not stuck disabled by an extra count).
+    assert_eq!(world.control(TSG, channel::CMD_SCHEDULE, &[1, 0, 0]).0, 0);
+    let ch0_restarted = world
+        .node
+        .classes
+        .channels
+        .channel(world.client, CH0)
+        .unwrap();
+    assert!(ch0_restarted.enabled && ch0_restarted.disables == 0);
+    assert!(!ch0_restarted.stop_confirmed && !ch0_restarted.stopped_by_mmu_fault);
+
+    // 7. A stale pre-restart deferred MMU fault is skipped, while a fresh post-restart fault recovers.
+    let out = world.node.classes.channels.rc_recover_fault_by_instance(
+        &mut world.engine,
+        &mut world.os,
+        &mmu_req,
+        |_| false,
+    );
+    assert_eq!(
+        out,
+        FaultRecoveryOutcome::Skipped {
+            second_mmu_fault: false
+        }
+    );
+    let fresh_req = FaultRecoveryRequest {
+        captured_restarts: channel::restarts(),
+        ..mmu_req
+    };
+    let out = world.node.classes.channels.rc_recover_fault_by_instance(
+        &mut world.engine,
+        &mut world.os,
+        &fresh_req,
+        |_| false,
+    );
+    assert!(matches!(
+        out,
+        FaultRecoveryOutcome::Recovered { notified: 1, .. }
+    ));
+}
+
 /// A channel whose disable failed can be loaded again after the preempt. The recovery does not
 /// confirm the stop of its group: nothing is unbound, and a later recovery completes it.
 #[test]
