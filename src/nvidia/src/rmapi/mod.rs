@@ -57,6 +57,7 @@ pub mod l2_layout;
 pub mod maxwell_therm;
 pub mod mem_mapper;
 pub mod power_log;
+pub mod providers;
 pub mod r620_translate;
 pub mod set_gate;
 pub mod slab;

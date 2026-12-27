@@ -230,6 +230,69 @@ pub const fn primary_classes(family: ArchFamily, boot42_impl: u32) -> PrimaryCla
     }
 }
 
+/// Static HAL profile for a discrete GPU chip in NVIDIA 580.178.04.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ChipProfile {
+    pub family: ArchFamily,
+    pub boot42_arch: u8,
+    pub boot42_impl: u8,
+    pub mmu_format: MmuFormat,
+    /// Primary Compute class ID (verified against `_nv041172rm`).
+    pub compute_class: u16,
+    /// Primary 3D class ID (verified against `_nv041172rm`).
+    pub three_d_class: u16,
+    /// Primary GPFIFO channel class ID (verified against `_nv000100rm`).
+    pub channel_class: u16,
+    /// Primary DMA Copy Engine class ID (verified against `_nv039713rm`).
+    pub copy_engine_class: u16,
+    /// Primary Usermode doorbell class ID (verified against `_nv046795rm` / `.rodata` class tables).
+    pub usermode_class: Option<u16>,
+    /// Shipped 580.178.04 GSP-RM ELF firmware filename (`gsp_tu10x.bin` or `gsp_ga10x.bin`), when supported.
+    pub gsp_firmware: Option<&'static str>,
+    /// GSP-RM capability from `_nv031458rm`.
+    pub gsp_supported: bool,
+    pub gsp_default: bool,
+}
+
+/// Resolves the static [`ChipProfile`] for a `(boot42_arch, boot42_impl)` pair.
+pub fn profile_for(boot42_arch: u32, boot42_impl: u32) -> Option<ChipProfile> {
+    let family = ArchFamily::from_boot42_arch(boot42_arch)?;
+    let classes = primary_classes_for_chip(family, boot42_arch, boot42_impl);
+    let usermode_class = match family {
+        ArchFamily::Kepler | ArchFamily::Maxwell1 | ArchFamily::Maxwell2 | ArchFamily::Pascal => {
+            None
+        }
+        ArchFamily::Volta => Some(0xc361),
+        ArchFamily::Turing | ArchFamily::Ampere | ArchFamily::Ada => Some(0xc461),
+        ArchFamily::Hopper | ArchFamily::Blackwell1 => Some(0xc661),
+        ArchFamily::Blackwell2 | ArchFamily::Rubin => Some(0xc761),
+    };
+    let gsp_supported = (boot42_arch & 0x3f) > 0x15;
+    let gsp_default =
+        gsp_supported && !((boot42_arch & 0x3f) == 0x1b && (boot42_impl & 0xf) == 0xb);
+    let gsp_firmware = if !gsp_supported {
+        None
+    } else if family == ArchFamily::Turing || (family == ArchFamily::Ampere && boot42_impl == 0) {
+        Some("gsp_tu10x.bin")
+    } else {
+        Some("gsp_ga10x.bin")
+    };
+    Some(ChipProfile {
+        family,
+        boot42_arch: boot42_arch as u8,
+        boot42_impl: boot42_impl as u8,
+        mmu_format: family.mmu_format(),
+        compute_class: classes.compute,
+        three_d_class: classes.graphics,
+        channel_class: classes.channel,
+        copy_engine_class: classes.copy,
+        usermode_class,
+        gsp_firmware,
+        gsp_supported,
+        gsp_default,
+    })
+}
+
 /// Pre-GSP discrete chip identifiers (`nvdriver` `legacy_hal::chip::ChipId`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LegacyChipId {
