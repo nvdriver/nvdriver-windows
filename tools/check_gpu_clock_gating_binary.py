@@ -28,20 +28,14 @@ loader oracle for a test-only data comparison and does not enable GM200 loaders.
 """
 import argparse
 import bisect
-from _binary_path import resolve_580_binary
 import hashlib
 import itertools
 import json
+import os
 from pathlib import Path
 import re
 import struct
 import sys
-
-from elftools.elf.elffile import ELFFile
-from unicorn import UC_ARCH_X86, UC_HOOK_CODE, UC_MODE_64, Uc
-from unicorn.x86_const import (UC_X86_REG_R8, UC_X86_REG_R9, UC_X86_REG_RAX, UC_X86_REG_RBP,
-                               UC_X86_REG_RCX, UC_X86_REG_RDI, UC_X86_REG_RDX, UC_X86_REG_RIP,
-                               UC_X86_REG_RSI, UC_X86_REG_RSP)
 
 
 def require(condition, message="check failed"):
@@ -50,8 +44,27 @@ def require(condition, message="check failed"):
         raise AssertionError(message)
 
 
+def resolve_580_binary(arg: str | None) -> Path:
+    """Resolve the stock 580.178.04 nv-kernel.o_binary from --binary or NV_RS_580_BINARY."""
+    raw = arg or os.environ.get("NV_RS_580_BINARY")
+    if not raw:
+        raise SystemExit(
+            "error: pass --binary <path> or set NV_RS_580_BINARY to the stock "
+            "580.178.04 nv-kernel.o_binary"
+        )
+    path = Path(raw)
+    if not path.is_file():
+        raise SystemExit(f"error: 580 reference object not found: {path}")
+    return path
+
+
 ROOT = Path(__file__).resolve().parents[1]
 parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument(
+    "--binary",
+    default=None,
+    help="path to stock 580.178.04 nv-kernel.o_binary (or set NV_RS_580_BINARY)",
+)
 parser.add_argument("--chip-hal", type=lambda value: int(value, 0), default=0x23,
                     choices=(0x1a, 0x23), help="chip HAL: GM200 (0x1a) or GV100 (0x23)")
 parser.add_argument("--check", action="store_true", help="compare generated outputs without writing")
@@ -59,7 +72,14 @@ parser.add_argument("--write-tables", action="store_true", help="regenerate the 
 parser.add_argument("--write-vectors", action="store_true", help="pin the GM200 loader vectors")
 args = parser.parse_args()
 CHIP_HAL = args.chip_hal
-ORIGINAL = resolve_580_binary()
+ORIGINAL = resolve_580_binary(args.binary)
+
+from elftools.elf.elffile import ELFFile
+from unicorn import UC_ARCH_X86, UC_HOOK_CODE, UC_MODE_64, Uc
+from unicorn.x86_const import (UC_X86_REG_R8, UC_X86_REG_R9, UC_X86_REG_RAX, UC_X86_REG_RBP,
+                               UC_X86_REG_RCX, UC_X86_REG_RDI, UC_X86_REG_RDX, UC_X86_REG_RIP,
+                               UC_X86_REG_RSI, UC_X86_REG_RSP)
+
 DIGEST = "5269a23ffba19a17fe16f076463e7ad4151254659441d1711bee6c6221ff6f4b"
 TABLES = ROOT / ("src/nvidia/src/gpu/clock_gating_tables.rs" if CHIP_HAL == 0x23 else
                  "src/nvidia/src/gpu/clock_gating_gm200_tables.rs")

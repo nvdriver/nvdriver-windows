@@ -1,5 +1,5 @@
-//! Kepler GK104 clock-domain register `0x1371c0` conditional read-modify-write
-//! pure-value encoding.
+//! Kepler GK110 (`chip_bit = 19`, `0x80000`) clock-domain register `0x1371c0`
+//! conditional read-modify-write pure-value encoding.
 //!
 //! Only builds offline pure values and `MmioOp` operation records. Nothing in
 //! this module has a caller yet, and nothing here reads or writes any real
@@ -27,18 +27,20 @@
 //!   `readable_u32`, so neither do we: bus-error-looking inputs such as
 //!   `0xffff_ffff` or `0xbad0_2000` are transformed like any other `u32`.
 //!
-//! `[A]` Installer ownership and GK104 branch in `_nv003047rm` (slot `+0xc28`):
+//! `[A]` Installer ownership and GK110 bit-19 branch in `_nv003047rm` (slot `+0xc28`):
 //! - `0x7950bf: mov eax, 1` and `0x7950c4: shl eax, cl` (`ecx` from `word
 //!   [rbx+0x10]` chip ID) form `eax = 1 << chip_bit`. `0x7950c6: test eax,
 //!   0x3e400` and `0x7950cb: je 0x795158`: mask `0x3e400` has bits
-//!   `{10, 13, 14, 15, 16, 17}` and excludes bit 19, so a bit-19 chip takes
-//!   `0x795158`.
+//!   `{10, 13, 14, 15, 16, 17}` (which includes GK104 bit 15, GK106 bit 16, and
+//!   GK107 bit 17 per `kepler_hal_slot_map`) and excludes bit 19, so a bit-19
+//!   chip takes `0x795158`.
 //! - `0x795158: test eax, 0x80000` and `0x79515d: je 0x795480`: non-zero falls
 //!   through to `0x795163` storing slot `[r11+0xc28]` with relocation
-//!   `R_X86_64_32S _nv015653rm` at `0x79516a`. `0x80000` is bit 19: it is both a
-//!   unit subset of the Kepler family mask `0xfb8000` (bits
-//!   `{15, 16, 17, 19, 20, 21, 22, 23}`) and GK104's `1 << chip_bit` bit. Because
-//!   `eax` holds a single bit (`1 << chip_bit`), `eax & 0x80000 != 0` is exactly
+//!   `R_X86_64_32S _nv015653rm` at `0x79516a`. `0x80000` is bit 19 (GK110
+//!   `(0x0f, 0)` per `kepler_hal_slot_map`, where GK104 is bit 15 and GK110
+//!   occupies bits `{19, 20, 21}`), a unit subset of the Kepler family mask
+//!   `0xfb8000` (bits `{15, 16, 17, 19, 20, 21, 22, 23}`). Because `eax` holds
+//!   a single bit (`1 << chip_bit`), `eax & 0x80000 != 0` is exactly
 //!   `chip_bit == 19`. The `0x795480` branch tests `0x3e00000` (bits 21..=25) and
 //!   installs sibling `_nv015654rm` into slot `+0xc28` instead.
 //!

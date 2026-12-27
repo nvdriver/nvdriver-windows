@@ -47,11 +47,13 @@
 //!   slot `+0xc28`.
 //! - Mask attribution (no overclaim): `0x3e400` has bits `{10, 13, 14, 15, 16,
 //!   17}` set. Its intersection with the Kepler mask `0xfb8000` (bits
-//!   `{15, 16, 17, 19, 20, 21, 22, 23}`) is exactly Kepler bits `{15, 16, 17}`,
-//!   while `0x3e400` also includes non-Kepler bits `{10, 13, 14}`. This is not
-//!   the GK104 bit 19 (`0x80000`) branch: bit 19 selection leads to `#2805`'s
-//!   `_nv015653rm` on a disjoint branch. Sister `_nv015654rm` shares the bit
-//!   logic of `_nv015653rm` and is intentionally out of scope here.
+//!   `{15, 16, 17, 19, 20, 21, 22, 23}`) is exactly Kepler bits `{15, 16, 17}`
+//!   (GK104 bit 15, GK106 bit 16, and GK107 bit 17 per `kepler_hal_slot_map`),
+//!   while `0x3e400` also includes non-Kepler bits `{10, 13, 14}`. This is
+//!   disjoint from the GK110 bit 19 (`0x80000`) branch: bit 19 selection leads
+//!   to `_nv015653rm` (`kepler_clk_1371c0`) on the `0x795158` branch. Sister
+//!   `_nv015654rm` shares the bit logic of `_nv015653rm` and is intentionally
+//!   out of scope here.
 //!
 //! `[S]` nouveau and repository cross-reference: GitHub code search for
 //! `1371c4 repo:torvalds/linux` returned `total_count = 0`, so nouveau has no
