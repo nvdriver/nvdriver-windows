@@ -77,6 +77,7 @@ pub mod kernel_graphics;
 pub mod l2_layout;
 pub mod maxwell_therm;
 pub mod mem_mapper;
+pub mod node;
 pub mod nvml_ctrl;
 #[cfg(test)]
 mod oracle_tests;

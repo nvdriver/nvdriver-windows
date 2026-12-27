@@ -189,8 +189,46 @@ fn host_side_controls_are_never_forwarded_by_the_session_forwarder() {
     }
 }
 
-// Note: upstream `nested_buffer_controls_never_go_flat` (which probes
-// `rmapi::node::ControlNode::nested_plan`) will be re-enabled once `rmapi::node` is ported.
+/// Every control the RM API node copies a nested buffer for keeps the user's pointer in its flat
+/// block, so none of them goes to GSP-RM flat on either ABI. Probed over the control table and
+/// stock's deprecated converter table (rmapi_deprecated_control.c:78-88), which is not exported.
+#[test]
+fn nested_buffer_controls_never_go_flat() {
+    type Node = crate::rmapi::node::ControlNode<4, 16>;
+    let deprecated = [
+        0x0000_0101,
+        0x2080_0802,
+        0x2080_1802,
+        0x0080_1c01,
+        0x2080_0101,
+        0x0073_136a,
+        0x0080_1b01,
+        0x2080_1301,
+    ];
+    let mut planned = BTreeSet::new();
+    for cmd in METHODS.iter().map(|m| m.id).chain(deprecated) {
+        let mut top = [0u8; 0x20];
+        top[8..12].copy_from_slice(&cmd.to_le_bytes());
+        // a count of 1 in either of the first two words, a user pointer in each of the next two
+        let mut params = [0u8; 32];
+        params[0] = 1;
+        params[4] = 1;
+        params[8..16].copy_from_slice(&0x7fff_0000_1000u64.to_le_bytes());
+        params[16..24].copy_from_slice(&0x7fff_0000_2000u64.to_le_bytes());
+        for len in [16usize, 24, 32] {
+            if Node::nested_plan(&top, &params[..len]).is_some() {
+                planned.insert(cmd);
+                for abi in ABIS {
+                    assert!(!forwards_flat(abi, cmd), "{abi:?} {cmd:#x}");
+                }
+            }
+        }
+    }
+    assert!(
+        planned.len() >= 15,
+        "the nested-buffer plans moved: {planned:x?}"
+    );
+}
 
 #[test]
 fn ga10x_route_refuses_v1_caps_controls_without_a_nested_buffer() {

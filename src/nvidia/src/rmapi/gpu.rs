@@ -4382,8 +4382,7 @@ impl GpuFacts {
     /// Whether this chip has attach register `index` (`node::ATTACH_REGISTERS`): Maxwell, Pascal and GV100 have the
     /// branding registers, and only GV100 the Titan fuse and the NVENC words after it.
     pub fn has_attach_register(&self, index: usize) -> bool {
-        const ATTACH_VGX_FUSE: usize = 41;
-        const ATTACH_NVENC: usize = 45;
+        use super::node::{ATTACH_NVENC, ATTACH_VGX_FUSE};
         index < ATTACH_VGX_FUSE
             || self.is_gv100()
             || index < ATTACH_NVENC - 1 && self.maxwell_pascal_chip().is_some()
@@ -4394,8 +4393,7 @@ impl GpuFacts {
     /// floorsweeping words.
     pub fn lacks_attach_register(&self, index: usize) -> bool {
         const ATTACH_FB: usize = 30;
-        const ATTACH_VGX_FUSE: usize = 41;
-        const ATTACH_NVENC: usize = 45;
+        use super::node::{ATTACH_NVENC, ATTACH_VGX_FUSE};
         let display = !self.display_fuse_read();
         let ce = self.ce == CeState::Unknown;
         let floorsweeping = self.gr_fs.is_none();
@@ -4425,8 +4423,7 @@ impl GpuFacts {
     /// NVLink state from a chip without NVLink, or the geometry from the words of the other generation.
     pub fn attach_word_decides(&self, index: usize) -> bool {
         const ATTACH_FB: usize = 30;
-        const ATTACH_VGX_FUSE: usize = 41;
-        const ATTACH_NVENC: usize = 45;
+        use super::node::{ATTACH_NVENC, ATTACH_VGX_FUSE};
         let arch = self.arch();
         let maxwell = matches!(arch[0], 0x110 | 0x120);
         match index {

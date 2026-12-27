@@ -41,15 +41,7 @@ const INDEX_VIDEO_MEMORY_USAGE: u32 = 0;
 const PARTITION_INVALID: u32 = u32::MAX;
 
 /// Sharing classification for one resident video memory object in `GET_PID_INFO`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum VideoShare {
-    /// Referenced exclusively by a single object handle.
-    Private,
-    /// Shared across handles and owned by the original allocating handle.
-    Owned,
-    /// Shared across handles via `RmDupObject`.
-    Duped,
-}
+pub use crate::rmapi::memory::VideoShare;
 
 /// Optional host callback enumerating live OS-managed resident VRAM allocations
 /// (`(pid, bytes, share)`) alongside RM-owned heap objects during `GET_PID_INFO`.

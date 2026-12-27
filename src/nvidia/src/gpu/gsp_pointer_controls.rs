@@ -248,7 +248,9 @@ pub fn forwards_flat(abi: GspAbiVersion, cmd: u32) -> bool {
 /// flat to GSP-RM under `abi`.
 pub fn escape_forwards_flat(abi: GspAbiVersion, escape_id: u32, payload: &[u8]) -> bool {
     match escape_id {
-        esc_id::RM_CONTROL | esc_id::RM_CONTROL_INLINE if payload.len() >= 12 => {
+        esc_id::RM_CONTROL | esc_id::RM_CONTROL_INLINE | crate::rmapi::escape::RM_CONTROL
+            if payload.len() >= 12 =>
+        {
             let cmd = u32::from_le_bytes([payload[8], payload[9], payload[10], payload[11]]);
             forwards_flat(abi, cmd)
         }

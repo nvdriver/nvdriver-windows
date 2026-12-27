@@ -830,6 +830,181 @@ fn client_for<const C: usize, const R: usize>(
     request.new
 }
 
+fn escape_top(words: &[u32]) -> Vec<u8> {
+    words.iter().flat_map(|w| w.to_le_bytes()).collect()
+}
+
+#[test]
+fn gsp_forwarding_needs_the_callers_own_client() {
+    let mut node = std::boxed::Box::new(super::node::ControlNode::<4, 16>::new());
+    let mut objects = AnyClass {
+        destroyed: Vec::new(),
+    };
+    let other = Caller { owner: 8, ..CALLER };
+    let mine = client_for(&mut node.server, &mut objects, &CALLER);
+    let theirs = client_for(&mut node.server, &mut objects, &other);
+    // NV_ESC_RM_CONTROL: hClient, hObject, cmd, flags, params, params_size, status.
+    let control = |client: u32| escape_top(&[client, 0xcaf0_0001, 0x2080_0102, 0, 0, 0, 0, 0]);
+    assert!(node.gsp_forward_allowed(&CALLER, 0x2a, &control(mine)));
+    assert!(!node.gsp_forward_allowed(&CALLER, 0x2a, &control(theirs)));
+    assert!(!node.gsp_forward_allowed(&CALLER, 0x2a, &control(0xdead_beef)));
+    // An administrator still has to come through the client's own file to skip execute_full.
+    let admin = Caller {
+        admin: true,
+        ..CALLER
+    };
+    assert!(!node.gsp_forward_allowed(&admin, 0x2a, &control(theirs)));
+    // Stock's CPU-RM asks GSP-RM for its RC error list only for an administrator or, with MIG in use, a client with
+    // the MIG monitor capability. This route does not know the MIG state, so only an administrator passes here.
+    for cmd in [0x2080_2205, 0x2080_2213] {
+        let top = escape_top(&[mine, 0xcaf0_0001, cmd, 0, 0, 0, 0, 0]);
+        assert!(!node.gsp_forward_allowed(&CALLER, 0x2a, &top));
+        assert!(node.gsp_forward_allowed(&admin, 0x2a, &top));
+    }
+    for escape in [0x29, 0x2b, 0x57] {
+        let top = escape_top(&[theirs, theirs, 0x1000, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        assert!(!node.gsp_forward_allowed(&CALLER, escape, &top));
+    }
+    assert!(!node.gsp_forward_allowed(&CALLER, 0x2a, &[0u8; 3]));
+}
+
+#[test]
+fn gsp_dup_forwarding_follows_the_dup_share_policy() {
+    let mut node = std::boxed::Box::new(super::node::ControlNode::<4, 16>::new());
+    let mut objects = AnyClass {
+        destroyed: Vec::new(),
+    };
+    let caller = Caller { pid: 100, ..CALLER };
+    let other = Caller {
+        owner: 8,
+        pid: 200,
+        ..CALLER
+    };
+    let mine = client_for(&mut node.server, &mut objects, &caller);
+    let theirs = client_for(&mut node.server, &mut objects, &other);
+    // NV_ESC_RM_DUP_OBJECT: hClient, hParent, hObject, hClientSrc, hObjectSrc, flags, status.
+    let dup = |src_client: u32, src_object: u32| {
+        escape_top(&[mine, mine, 0, src_client, src_object, 0, 0])
+    };
+    // Source in the caller's own client, or from the same process.
+    assert!(node.gsp_forward_allowed(&caller, 0x34, &dup(mine, 0x1234)));
+    let same_pid = Caller {
+        owner: 9,
+        pid: 200,
+        ..CALLER
+    };
+    let third = client_for(&mut node.server, &mut objects, &same_pid);
+    let mut top = dup(theirs, 0x1234);
+    top[..4].copy_from_slice(&third.to_le_bytes());
+    top[4..8].copy_from_slice(&third.to_le_bytes());
+    assert!(node.gsp_forward_allowed(&same_pid, 0x34, &top));
+    // Another process's client is refused unless the caller is an administrator or the
+    // object was shared with NV_ESC_RM_SHARE.
+    assert!(!node.gsp_forward_allowed(&caller, 0x34, &dup(theirs, 0x1234)));
+    let admin = Caller {
+        admin: true,
+        ..caller
+    };
+    assert!(node.gsp_forward_allowed(&admin, 0x34, &dup(theirs, 0x1234)));
+    let shared = 0xcb33_0001;
+    let mut objects = AnyClass {
+        destroyed: Vec::new(),
+    };
+    let size = resources::parameter_size(0xcb33, true).unwrap() as usize;
+    let mut params = std::vec![0u8; size];
+    let mut request = Alloc {
+        root: theirs,
+        parent: theirs,
+        new: shared,
+        class: 0xcb33,
+        flags: 0,
+    };
+    assert_eq!(
+        node.server
+            .alloc(&other, &mut request, true, &mut params, &mut objects),
+        status::OK
+    );
+    assert!(!node.gsp_forward_allowed(&caller, 0x34, &dup(theirs, shared)));
+    // RS_SHARE_TYPE_PID names no process: whatever its target, it shares with the owner's own process only
+    // (`cliresShareCallback_IMPL`), so the caller's process stays refused
+    assert_eq!(
+        node.server
+            .share_resource(&other, theirs, shared, 100, 4, 0, ACCESS_DUP_OBJECT),
+        status::OK
+    );
+    assert!(!node.gsp_forward_allowed(&caller, 0x34, &dup(theirs, shared)));
+    assert_eq!(
+        node.server
+            .share_resource(&other, theirs, shared, 0, 1, 0, ACCESS_DUP_OBJECT),
+        status::OK
+    );
+    assert!(node.gsp_forward_allowed(&caller, 0x34, &dup(theirs, shared)));
+    // Too short to carry the source handles.
+    assert!(!node.gsp_forward_allowed(&caller, 0x34, &dup(theirs, shared)[..16]));
+}
+
+#[test]
+fn a_client_share_lets_only_the_named_client_dup() {
+    let mut node = std::boxed::Box::new(super::node::ControlNode::<4, 16>::new());
+    let mut objects = AnyClass {
+        destroyed: Vec::new(),
+    };
+    let caller = Caller { pid: 100, ..CALLER };
+    let other = Caller {
+        owner: 8,
+        pid: 200,
+        ..CALLER
+    };
+    let mine = client_for(&mut node.server, &mut objects, &caller);
+    let second = client_for(&mut node.server, &mut objects, &caller);
+    let theirs = client_for(&mut node.server, &mut objects, &other);
+    let dup = |dst: u32| escape_top(&[dst, dst, 0, theirs, 0xcb33_0001, 0, 0]);
+    let size = resources::parameter_size(0xcb33, true).unwrap() as usize;
+    let mut params = std::vec![0u8; size];
+    let mut request = Alloc {
+        root: theirs,
+        parent: theirs,
+        new: 0xcb33_0001,
+        class: 0xcb33,
+        flags: 0,
+    };
+    assert_eq!(
+        node.server
+            .alloc(&other, &mut request, true, &mut params, &mut objects),
+        status::OK
+    );
+    // RS_SHARE_TYPE_CLIENT (3) names a live client; a handle that is no client is refused.
+    assert_eq!(
+        node.server.share_resource(
+            &other,
+            theirs,
+            0xcb33_0001,
+            0xc1d0_7777,
+            3,
+            0,
+            ACCESS_DUP_OBJECT
+        ),
+        status::INVALID_OBJECT_HANDLE
+    );
+    assert!(!node.gsp_forward_allowed(&caller, 0x34, &dup(mine)));
+    assert_eq!(
+        node.server
+            .share_resource(&other, theirs, 0xcb33_0001, mine, 3, 0, ACCESS_DUP_OBJECT),
+        status::OK
+    );
+    // Only the named client may dup it, not another client of the same process.
+    assert!(node.gsp_forward_allowed(&caller, 0x34, &dup(mine)));
+    assert!(!node.gsp_forward_allowed(&caller, 0x34, &dup(second)));
+    // With no destination client named (modeset's requester check), a CLIENT policy admits no one.
+    assert!(!node.server.may_dup_from(&caller, 0, theirs, 0xcb33_0001));
+    // A revoke withdraws it.
+    assert_eq!(
+        node.server
+            .share_resource(&other, theirs, 0xcb33_0001, mine, 3, 1, ACCESS_DUP_OBJECT),
+        status::OK
+    );
+    assert!(!node.gsp_forward_allowed(&caller, 0x34, &dup(mine)));
+}
 #[test]
 fn may_share_follows_the_dup_share_policy() {
     let mut server = std::boxed::Box::new(Server::<4, 64>::new());
@@ -1104,6 +1279,94 @@ fn may_share_follows_the_dup_share_policy() {
     assert_eq!(
         server.may_share(&stranger, root, 0x200),
         Err(status::INSUFFICIENT_PERMISSIONS)
+    );
+}
+
+/// Controls a Turing-Blackwell GPU answers in nvdriver's own server although the object is
+/// mirrored in GSP-RM. 0x20800195 (GET_COMPUTE_POLICY_CONFIG) is a CPU-RM control in 580.178.04
+/// (flags 0x10b, no ROUTE_TO_PHYSICAL); GSP-RM answered it with 0x57 on an A100 and cuInit
+/// returned 100.
+#[test]
+fn gsp_host_side_controls_keep_cpu_rm_compute_policy_off_gsp_rm() {
+    for cmd in [
+        0x0080_1401,
+        0x0080_1402,
+        0x0080_180d,
+        0x2080_183c,
+        0x2080_0195,
+        0x2080_01a3,
+    ] {
+        assert!(gsp_host_side_control(cmd), "{cmd:#x}");
+    }
+    let flags = control_info(0x2080_0195).unwrap().flags;
+    assert_eq!(flags & 0x40, 0, "no ROUTE_TO_PHYSICAL");
+    let fabric_flags = control_info(0x2080_01a3).unwrap().flags;
+    assert_eq!(
+        fabric_flags & 0x40,
+        0,
+        "0x208001a3 has no ROUTE_TO_PHYSICAL"
+    );
+    // DMA_GET_CAPS is a CPU-RM control too (`_nv022162rm`): stock answers 0x19 on AD106M, GSP-RM 0x18
+    assert_eq!(control_info(0x0080_180d).unwrap().flags & 0x40, 0);
+    assert_eq!(control_info(0x2080_8165).unwrap().flags & 0x40, 0x40);
+    assert!(!gsp_host_side_control(0x2080_8165));
+    assert!(!gsp_host_side_control(0x2080_1303));
+    assert!(!gsp_host_side_control(0x90e6_0102));
+
+    // The GSP-RM escape fallback must never forward host-side 0x2a controls (including 0x2080_01a3)
+    // when an active GSP session exists; short (< 12 B) buffers stay governed by ownership alone.
+    let mut node = std::boxed::Box::new(super::node::ControlNode::<4, 16>::new());
+    let mut objects = AnyClass {
+        destroyed: Vec::new(),
+    };
+    let mine = client_for(&mut node.server, &mut objects, &CALLER);
+    for host_cmd in GSP_HOST_SIDE_CONTROLS {
+        let top = escape_top(&[mine, 0xcaf0_0001, host_cmd, 0, 0, 0, 0, 0]);
+        assert!(
+            !node.gsp_forward_allowed(&CALLER, 0x2a, &top),
+            "host-side cmd {host_cmd:#x} must not forward to GSP-RM"
+        );
+    }
+    let normal_top = escape_top(&[mine, 0xcaf0_0001, 0x2080_0102, 0, 0, 0, 0, 0]);
+    assert!(node.gsp_forward_allowed(&CALLER, 0x2a, &normal_top));
+    let route_to_physical_top = escape_top(&[mine, 0xcaf0_0001, 0x2080_8165, 0, 0, 0, 0, 0]);
+    assert!(node.gsp_forward_allowed(&CALLER, 0x2a, &route_to_physical_top));
+    assert!(escape_forwards_flat(
+        GspAbiVersion::R580,
+        0x2a,
+        &route_to_physical_top
+    ));
+    let short_top = escape_top(&[mine, 0xcaf0_0001]);
+    assert!(node.gsp_forward_allowed(&CALLER, 0x2a, &short_top));
+
+    // Under Gmc every host-side control stays host-only, and GSS-legacy 0x2080_8165 (bit 15 set,
+    // ROUTE_TO_PHYSICAL in 580.178.04) forwards to GSP-RM. Both forwarder checks (ioctl ownership and
+    // the flat check the modeset escape also takes) must agree.
+    use crate::gpu::{gsp_pointer_controls::escape_forwards_flat, gsp_rpc::GspAbiVersion};
+    use crate::rmapi::abi::{self, Abi};
+    abi::set_thread_override(Some(Abi::Gmc));
+    let got = GSP_HOST_SIDE_CONTROLS.map(|cmd| {
+        let top = escape_top(&[mine, 0xcaf0_0001, cmd, 0, 0, 0, 0, 0]);
+        (
+            cmd,
+            node.gsp_forward_allowed(&CALLER, 0x2a, &top),
+            escape_forwards_flat(GspAbiVersion::R580, 0x2a, &top),
+        )
+    });
+    let gss_legacy_top = escape_top(&[mine, 0xcaf0_0001, 0x2080_8165, 0, 0, 0, 0, 0]);
+    let gss_legacy = (
+        node.gsp_forward_allowed(&CALLER, 0x2a, &gss_legacy_top),
+        escape_forwards_flat(GspAbiVersion::R580, 0x2a, &gss_legacy_top),
+    );
+    abi::set_thread_override(None);
+    for (cmd, allowed, flat) in got {
+        assert!(!allowed, "{cmd:#x} gsp_forward_allowed");
+        assert_eq!(flat, allowed, "{cmd:#x} escape_forwards_flat");
+    }
+    assert_eq!(
+        gss_legacy,
+        (true, true),
+        "0x2080_8165 under Gmc must forward to GSP-RM"
     );
 }
 

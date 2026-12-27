@@ -1,4 +1,5 @@
-use crate::rmapi::abi::{self, control_info_in, Abi};
+use crate::rmapi::abi::{self, Abi};
+use crate::rmapi::server::control_info_in;
 
 /// Every RM control stock 615.71.09 answered in the captures of 2026-12-02 (RTX 4090, installed 615.71.09
 /// userspace: `nvidia-smi`, `nvidia-smi -L`, `nvidia-smi -q`, a basic CUDA program), with the `paramsSize` its
@@ -219,7 +220,11 @@ fn identity_615() {
     }
     // the open-kernel flavor (the stock driver of the captures): changelistNumber 0, official 0x025164fa
     assert_eq!((id.changelist, id.official_changelist), (0, 0x0251_64fa));
-    assert_ne!(abi::identity(Abi::R580).changelist, 0);
+    // the 580 identity is the one the 580 oracles check
+    assert_eq!(
+        abi::identity(Abi::R580).changelist,
+        crate::rmapi::client::CHANGELIST
+    );
 }
 
 #[test]
@@ -308,7 +313,55 @@ fn allocation_parameter_sizes() {
 fn gr_get_info_takes_63_entries_under_615() {
     assert_eq!(abi::gr_info_max_size_in(Abi::R580), 0x3a);
     assert_eq!(abi::gr_info_max_size_in(Abi::Gmc), 0x3f);
+    // trial 615-5: libcuda 615 asks GR_GET_INFO for NV2080_CTRL_GR_INFO_MAX_SIZE = 0x3f entries; the nested list
+    // has to be planned for all of them. Under the 580 interface 0x3f is planned too (R620 userspace, whose
+    // extra indices gsp_route answers); the native 580 handler keeps 0x3a (`abi::gr_info_max_size`).
+    type Node = crate::rmapi::node::ControlNode<4, 4>;
+    let mut top = [0u8; 0x20];
+    top[8..12].copy_from_slice(&0x2080_1201u32.to_le_bytes());
+    let mut params = [0u8; 32];
+    params[8..16].copy_from_slice(&0x7fff_0000_1000u64.to_le_bytes());
+    for (abi, count, planned) in [
+        (Abi::R580, 0x3a, true),
+        (Abi::R580, 0x3f, true),
+        (Abi::R580, 0x40, false),
+        (Abi::Gmc, 0x3f, true),
+        (Abi::Gmc, 0x40, false),
+    ] {
+        params[0..4].copy_from_slice(&(count as u32).to_le_bytes());
+        abi::set_thread_override(Some(abi));
+        let plan = Node::nested_plan(&top, &params);
+        abi::set_thread_override(None);
+        assert_eq!(plan.is_some(), planned, "{abi:?} {count:#x}");
+        if let Some(plan) = plan {
+            assert_eq!(plan.len, 8 * count);
+        }
+    }
+}
+
+/// The GA10x kernel side sizes the inline V2 controls it builds for GSP-RM from the active table
+/// (`gsp_route::gsp_param_size`, `gr_info_v2_layout`): those entries are the booted GSP-RM's layouts.
+#[test]
+fn gsp_side_info_v2_layouts_follow_the_table() {
+    use crate::gpu::gsp_gmc::rm_layout;
     let size = |abi, cmd| control_info_in(abi, cmd).map_or(0, |m| m.param_size as usize);
+    // GR_GET_INFO_V2 on Subdevice and Device: (entries, grRouteInfo, bytes) as gr_info_v2_layout derives them
+    for cmd in [0x2080_1228, 0x0080_1110] {
+        let layout = |abi| {
+            let b = size(abi, cmd);
+            ((b - 20) / 8, b - 16, b)
+        };
+        assert_eq!(layout(Abi::R580), (58, 472, 488), "{cmd:#x}");
+        assert_eq!(
+            layout(Abi::Gmc),
+            (
+                rm_layout::gr_info_max_size(),
+                rm_layout::gr_get_info_v2_route(),
+                rm_layout::gr_get_info_v2_bytes()
+            ),
+            "{cmd:#x}"
+        );
+    }
     // GPU_GET_INFO_V2: NV2080_CTRL_GPU_INFO_MAX_LIST_SIZE 0x46 (580) and 0x48 (615) entries
     assert_eq!((size(Abi::R580, 0x2080_0102) - 4) / 8, 0x46);
     assert_eq!((size(Abi::Gmc, 0x2080_0102) - 4) / 8, 0x48);
@@ -317,6 +370,128 @@ fn gr_get_info_takes_63_entries_under_615() {
         assert_eq!(size(abi, 0x2080_1823), 420);
         assert_eq!(size(abi, 0x0080_0292), 804);
     }
+}
+
+#[test]
+fn gpu_id_info_of_a_lone_gsp_gpu() {
+    // stock 615 on the RTX 4090: gpuFlags 9 (IN_USE | BOOT_MASTER) and sliStatus 0x41 once a client holds a device
+    use crate::rmapi::client::{self, SystemView};
+    use crate::rmapi::gpu::GpuFacts;
+    use crate::rmapi::system::{Gpu, GpuTable};
+    use nv_win_abi::{CardInfo, PciInfo};
+    let mut table = GpuTable::new();
+    let mut facts = GpuFacts::new(0x1920_00a1, 0x2684_10de, 0, 0xa1);
+    facts.primary_device = true;
+    let card = CardInfo {
+        valid: 0,
+        pci_info: PciInfo {
+            domain: 0,
+            bus: 0xd,
+            slot: 0,
+            function: 0,
+            vendor_id: 0x10de,
+            device_id: 0x2684,
+        },
+        gpu_id: 0xd00,
+        interrupt_line: 0,
+        reg_address: 0,
+        reg_size: 0,
+        fb_address: 0,
+        fb_size: 0,
+        minor_number: 0,
+        dev_name: [0; 10],
+    };
+    table
+        .add(Gpu {
+            card,
+            extra: 0,
+            excluded: false,
+            attached: None,
+            facts: Some(facts),
+            opens: 0,
+        })
+        .unwrap();
+    table.open(0).unwrap();
+    let attached = table.attached(0).unwrap();
+    assert_eq!(attached.sli_status, 0x41);
+    assert_eq!(attached.flags.word(), 0x8);
+    table.set_in_use(0xd00, true);
+    let mut block = [0u8; 32];
+    block[0..4].copy_from_slice(&0xd00u32.to_le_bytes());
+    assert_eq!(
+        client::id_info_v2(&table, &mut block),
+        crate::rmapi::status::OK
+    );
+    assert_eq!(u32::from_le_bytes(block[4..8].try_into().unwrap()), 9);
+    assert_eq!(u32::from_le_bytes(block[16..20].try_into().unwrap()), 0x41);
+}
+
+#[test]
+fn gpu_id_info_mobile_flag_of_a_gsp_gpu() {
+    // [O] stock 580.178.04 on the AD106M laptop (R13): gpuFlags 0x5 (IN_USE | MOBILE) in 0x202 and 0x205.
+    // MOBILE is `bIsMobile` of the GSP-RM static config (`PDB_PROP_GPU_IS_MOBILE`, GPU+0x94c).
+    use crate::rmapi::client;
+    use crate::rmapi::gpu::GpuFacts;
+    use crate::rmapi::system::{Gpu, GpuTable};
+    use nv_win_abi::{CardInfo, PciInfo};
+    let card = CardInfo {
+        valid: 0,
+        pci_info: PciInfo {
+            domain: 0,
+            bus: 1,
+            slot: 0,
+            function: 0,
+            vendor_id: 0x10de,
+            device_id: 0x28a0,
+        },
+        gpu_id: 0x100,
+        interrupt_line: 0,
+        reg_address: 0,
+        reg_size: 0,
+        fb_address: 0,
+        fb_size: 0,
+        minor_number: 0,
+        dev_name: [0; 10],
+    };
+    let ask = |table: &GpuTable| {
+        let mut v2 = [0u8; 32];
+        v2[0..4].copy_from_slice(&0x100u32.to_le_bytes());
+        assert_eq!(client::id_info_v2(table, &mut v2), crate::rmapi::status::OK);
+        let mut v1 = [0u8; 40];
+        v1[0..4].copy_from_slice(&0x100u32.to_le_bytes());
+        assert_eq!(client::id_info(table, &mut v1), crate::rmapi::status::OK);
+        let flags = |b: &[u8]| u32::from_le_bytes(b[4..8].try_into().unwrap());
+        assert_eq!(flags(&v2), flags(&v1));
+        flags(&v2)
+    };
+    let build = |mobile: bool| {
+        let mut table = GpuTable::new();
+        let mut facts = GpuFacts::new(0x1920_00a1, 0x28a0_10de, 0, 0xa1);
+        facts.mobile = mobile;
+        table
+            .add(Gpu {
+                card,
+                extra: 0,
+                excluded: false,
+                attached: None,
+                facts: Some(facts),
+                opens: 0,
+            })
+            .unwrap();
+        table.open(0).unwrap();
+        table
+    };
+    let mut table = build(true);
+    assert_eq!(ask(&table), 0x4);
+    table.set_in_use(0x100, true);
+    assert_eq!(ask(&table), 0x5);
+    // a desktop GPU keeps its flags
+    let mut desktop = build(false);
+    desktop.set_in_use(0x100, true);
+    assert_eq!(ask(&desktop), 0x1);
+    // the static config arriving after the GPU was attached
+    desktop.set_mobile(0x100, true);
+    assert_eq!(ask(&desktop), 0x5);
 }
 
 #[test]
@@ -408,6 +583,24 @@ fn profile_620_and_621_control_diffs_and_guards() {
         assert!(!cache.get(0, fb_info, false, &mut fb_block));
     }
     profile::set_thread_override(None);
+
+    // GPU_GET_INFO_V2 index 0x48 (GPU_CXL_DEVICE): rejected on 564 B (580) and 580 B (615)
+    // layouts, accepted (0) on 588 B (620+) layouts including R620-on-R580.
+    for (len, want) in [
+        (564usize, crate::rmapi::status::INVALID_ARGUMENT),
+        (580, crate::rmapi::status::INVALID_ARGUMENT),
+        (588, crate::rmapi::status::OK),
+    ] {
+        let mut storage = [0u8; 588];
+        let buf = &mut storage[..len];
+        buf[0..4].copy_from_slice(&1u32.to_le_bytes());
+        buf[4..8].copy_from_slice(&0x48u32.to_le_bytes());
+        buf[8..12].copy_from_slice(&0xdead_beefu32.to_le_bytes());
+        assert_eq!(crate::rmapi::gpu::gpu_info_v2(buf), want, "len={len}");
+        if want == crate::rmapi::status::OK {
+            assert_eq!(u32::from_le_bytes(buf[8..12].try_into().unwrap()), 0);
+        }
+    }
 }
 
 #[test]
