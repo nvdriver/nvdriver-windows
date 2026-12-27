@@ -97,6 +97,24 @@ pub const fn reserved_heap(usable: u64, access_map: u64, extra_context: u64) -> 
     round_up(fast.saturating_add(slow), PAGE_64K)
 }
 
+/// Extra context reservation (`memmgrGetMaxContextSize_AD102`) for Ampere and Ada GPUs:
+/// AD104 with `< 12 GiB` usable FB adds 10 MiB; all other Ampere/Ada SKUs add 0.
+pub const fn stock_extra_context(
+    family: crate::gpu::chip_arch::ArchFamily,
+    boot42_impl: u8,
+    usable: u64,
+) -> Option<u64> {
+    use crate::gpu::chip_arch::ArchFamily;
+    match family {
+        ArchFamily::Ampere => Some(0),
+        ArchFamily::Ada if boot42_impl == 4 && round_up(usable, 1 << 30) >> 30 < 12 => {
+            Some(10 * MIB)
+        }
+        ArchFamily::Ada => Some(0),
+        _ => None,
+    }
+}
+
 /// `memmgrCalcReservedFbSpaceHal_GM107` on the R580 GSP client for a Turing GPU:
 /// `memmgrGetMaxContextSize_TU102` reserves 120 MiB for GR contexts on top of PMA 32 MiB +
 /// CeUtils 7 MiB (no context-buffer pool on this client).
@@ -777,3 +795,7 @@ mod tests {
         assert_eq!(rd_u32(&truncated, 8), 259_456);
     }
 }
+
+#[cfg(test)]
+#[path = "fb_heap_gmc_tests.rs"]
+mod gmc_tests;

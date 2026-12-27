@@ -2354,6 +2354,67 @@ pub fn decode_gid_uuid(length: usize, data: &[u8]) -> Option<[u8; 16]> {
     None
 }
 
+/// Parses a `GET_GSP_STATIC_INFO` (`GspStaticConfigInfo`, `0x700` bytes) reply into [`StaticInfo`].
+pub fn parse_static_info(b: &[u8]) -> Result<StaticInfo> {
+    parse_static_info_for_zero_fb(b, false)
+}
+
+/// Like [`parse_static_info`], but allows `fb_length == 0` with zero unprotected FB regions
+/// on `ZERO_FB` Blackwell SoCs (`GB10B`/`GB20B`/`GB20C`), where internal allocations live in
+/// coherent system memory instead of a discrete VRAM heap.
+pub fn parse_static_info_for_zero_fb(b: &[u8], zero_fb_allowed: bool) -> Result<StaticInfo> {
+    use static_info::*;
+    span(b, 0, BYTES)?;
+    let mut s = StaticInfo {
+        fb_length: rd64(b, FB_LENGTH)?,
+        bar1_pde: rd64(b, BAR1_PDE)?,
+        bar2_pde: rd64(b, BAR2_PDE)?,
+        split_vas: rd8(b, SPLIT_VAS)? != 0,
+        is_mobile: rd8(b, IS_MOBILE)? != 0,
+        gcx: GcxSupport {
+            gc6_rtd3: rd8(b, GC6_RTD3)? != 0,
+            gcoff_rtd3: rd8(b, GCOFF_RTD3)? != 0,
+            gcoff_legacy: rd8(b, GCOFF_LEGACY)? != 0,
+        },
+        mig_supported: rd8(b, MIG_SUPPORTED)? != 0,
+        client: rd32(b, INTERNAL_CLIENT)?,
+        device: rd32(b, INTERNAL_DEVICE)?,
+        subdevice: rd32(b, INTERNAL_SUBDEVICE)?,
+        engine_caps: [
+            rd32(b, ENGINE_CAPS)?,
+            rd32(b, ENGINE_CAPS + 4)?,
+            rd32(b, ENGINE_CAPS + 8)?,
+        ],
+        ..StaticInfo::default()
+    };
+    let glen = rd32(b, GID + 8)? as usize;
+    let data = span(b, GID + 12, 256)?;
+    s.uuid = decode_gid_uuid(glen, data);
+    let regions = (rd32(b, FB_REGIONS)? as usize).min(16);
+    let mut best = 0u64;
+    for i in 0..regions {
+        let e = FB_REGIONS + 8 + i * FB_REGION_BYTES;
+        let (base, limit, reserved) = (rd64(b, e)?, rd64(b, e + 8)?, rd64(b, e + 16)?);
+        let protected = rd8(b, e + 0x1e)? != 0;
+        s.pma
+            .add_region(base, limit, reserved, protected)
+            .ok_or(Error::BadLayout)?;
+        if protected || limit <= base {
+            continue;
+        }
+        let len = limit - base + 1;
+        if len > reserved && len - reserved > best {
+            best = len - reserved;
+            s.heap_base = base;
+            s.heap_limit = limit - reserved;
+        }
+    }
+    if best == 0 && !(zero_fb_allowed && s.fb_length == 0) {
+        return Err(Error::NotFound);
+    }
+    Ok(s)
+}
+
 /// `BUSINFO` (`g_chipset_nvoc.h:220-227`): PCI IDs of first host bridge (`+0x8a`) and chipset (`+0x94`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct BusInfo {
