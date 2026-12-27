@@ -274,9 +274,14 @@ impl<'a, I: Io> Bar2Services<'a, I> {
         }
         Ok(base + offset as u32)
     }
-    /// A zeroed page of the Falcon address space, mapped and left mapped.
-    fn level(&mut self, level: u32) -> Result<Result<usize, NvStatus>, NvStatus> {
-        let address = match self.io.allocate_level(level)? {
+    /// Allocates a zeroed page for `space.levels[level]`, attaching it to `space`
+    /// before mapping/zeroing so even a failed immediate unwind never orphans the page.
+    fn attach_level(
+        &mut self,
+        space: &mut Space,
+        level: usize,
+    ) -> Result<Result<usize, NvStatus>, NvStatus> {
+        let address = match self.io.allocate_level(level as u32)? {
             Ok(address) => address,
             Err(status) => return Ok(Err(status)),
         };
@@ -293,6 +298,8 @@ impl<'a, I: Io> Bar2Services<'a, I> {
             address: Some(address),
             mapped: None,
         });
+        space.levels[level] = Some(index);
+        self.space = Some(*space);
         let init = (|| -> Result<(), NvStatus> {
             let offset = self.map_slot(index)?;
             self.io.bar2_fill(offset, 0, PAGE as u32)?;
@@ -300,9 +307,8 @@ impl<'a, I: Io> Bar2Services<'a, I> {
             Ok(())
         })();
         if let Err(err) = init {
-            if self.io.release(address, PAGE).is_ok() {
-                self.slots[index] = None;
-            }
+            let _ = self.release_level(space, level);
+            self.space = Some(*space);
             return Err(err);
         }
         Ok(Ok(index))
@@ -515,6 +521,10 @@ impl<I: Io> acr_load::Services for Bar2Services<'_, I> {
         let slot = self.slot(descriptor)?;
         if let Some(address) = slot.address {
             self.io.release(address, slot.bytes)?;
+            self.slots[descriptor] = Some(Slot {
+                address: None,
+                ..slot
+            });
         }
         Ok(())
     }
@@ -605,14 +615,24 @@ impl<I: Io> acr_load::Services for Bar2Services<'_, I> {
     /// The root directory: a zeroed page whose four entries are cleared again.
     fn address_space_pin(&mut self) -> Result<NvStatus, NvStatus> {
         let mut space = self.space.ok_or(NvStatus::INVALID_ARGUMENT)?;
-        let root = match self.level(0)? {
+        if space.levels[0].is_some() {
+            return Err(NvStatus::NOT_SUPPORTED);
+        }
+        let root = match self.attach_level(&mut space, 0)? {
             Ok(root) => root,
             Err(status) => return Ok(status),
         };
-        let offset = self.slot(root)?.mapped.ok_or(NvStatus::INVALID_ARGUMENT)?;
-        self.io.bar2_fill(offset, 0, 32)?;
-        self.unmap_kept()?;
-        space.levels[0] = Some(root);
+        let clear = (|| -> Result<(), NvStatus> {
+            let offset = self.slot(root)?.mapped.ok_or(NvStatus::INVALID_ARGUMENT)?;
+            self.io.bar2_fill(offset, 0, 32)?;
+            self.unmap_kept()?;
+            Ok(())
+        })();
+        if let Err(err) = clear {
+            let _ = self.release_level(&mut space, 0);
+            self.space = Some(space);
+            return Err(err);
+        }
         self.space = Some(space);
         Ok(NvStatus::OK)
     }
@@ -656,12 +676,10 @@ impl<I: Io> acr_load::Services for Bar2Services<'_, I> {
         }
         let map_result: Result<Result<u64, NvStatus>, NvStatus> = (|| {
             for level in 1..=LEVELS {
-                let page = match self.level(level as u32)? {
+                let page = match self.attach_level(&mut space, level)? {
                     Ok(page) => page,
                     Err(status) => return Ok(Err(status)),
                 };
-                space.levels[level] = Some(page);
-                self.space = Some(space);
                 let child = self.slot(page)?.address.ok_or(NvStatus::INVALID_ARGUMENT)?;
                 let parent = self
                     .slot(space.levels[level - 1].ok_or(NvStatus::INVALID_ARGUMENT)?)?
@@ -736,14 +754,20 @@ impl<I: Io> acr_load::Services for Bar2Services<'_, I> {
         self.space = Some(space);
         Ok(())
     }
-    /// _nv060602rm after the unmap and the unpin: no device access and no
-    /// release is left. A space that still holds a level (a mapping that
-    /// failed half way, or no unpin) was not executed in the original and is
-    /// refused.
+    /// _nv060602rm after the unmap and the unpin: releases any unmapped page
+    /// levels still retained from a failed `address_space_pin` / partial map
+    /// cleanup before clearing the space.
     fn address_space_destroy(&mut self) -> Result<(), NvStatus> {
-        let space = self.space.ok_or(NvStatus::INVALID_ARGUMENT)?;
-        if space.mapped.is_some() || space.levels.iter().any(Option::is_some) {
+        let mut space = self.space.ok_or(NvStatus::INVALID_ARGUMENT)?;
+        if space.mapped.is_some() {
             return Err(NvStatus::NOT_SUPPORTED);
+        }
+        if space.levels[1..].iter().any(Option::is_some) {
+            self.tear_down_levels(&mut space, acr_load::FALCON_VA_START, None)?;
+        }
+        if space.levels[0].is_some() {
+            self.release_level(&mut space, 0)?;
+            self.space = Some(space);
         }
         self.space = None;
         Ok(())

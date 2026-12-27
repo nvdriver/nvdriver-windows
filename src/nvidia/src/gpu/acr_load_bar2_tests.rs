@@ -714,6 +714,8 @@ struct MiniBar2Io {
     next_addr: u64,
     level_alloc_count: usize,
     fail_level_on: Option<usize>,
+    fill_count: usize,
+    fail_fill_on: Option<usize>,
     fail_release_on: Option<usize>,
     release_count: usize,
     live: Vec<u64>,
@@ -725,6 +727,8 @@ impl MiniBar2Io {
             next_addr: 0x7_f000_0000,
             level_alloc_count: 0,
             fail_level_on: None,
+            fill_count: 0,
+            fail_fill_on: None,
             fail_release_on: None,
             release_count: 0,
             live: Vec::new(),
@@ -769,6 +773,10 @@ impl Io for MiniBar2Io {
         Ok(())
     }
     fn bar2_fill(&mut self, _: u32, _: u8, _: u32) -> Result<(), NvStatus> {
+        self.fill_count += 1;
+        if self.fail_fill_on == Some(self.fill_count) {
+            return Err(NvStatus::TIMEOUT);
+        }
         Ok(())
     }
     fn bar2_write64(&mut self, _: u32, _: u64) -> Result<(), NvStatus> {
@@ -956,5 +964,26 @@ fn partial_map_and_interrupted_unmap_recover_cleanly_through_unpin_and_destroy()
         io2.live.is_empty(),
         "all allocated pages must be released: {:?}",
         io2.live
+    );
+
+    // Case 3: `address_space_pin` fails on root-clear `bar2_fill` AND immediate root release
+    // fails transiently -> `address_space_destroy` reclaims the attached root page cleanly.
+    let mut io3 = MiniBar2Io::new();
+    // Fill #1 zeros root page inside attach_level(0); Fill #2 clears first 32 bytes in pin().
+    io3.fail_fill_on = Some(2);
+    io3.fail_release_on = Some(1);
+    {
+        let mut services = Bar2Services::new(&mut io3, &plan, 0x2000);
+        assert_eq!(
+            services.address_space_create(FALCON_VA_START, FALCON_VA_LIMIT, FALCON_VA_FLAGS),
+            Ok(NvStatus::OK)
+        );
+        assert_eq!(services.address_space_pin(), Err(NvStatus::TIMEOUT));
+        services.address_space_destroy().unwrap();
+    }
+    assert!(
+        io3.live.is_empty(),
+        "failed pin root page must be released on destroy: {:?}",
+        io3.live
     );
 }
