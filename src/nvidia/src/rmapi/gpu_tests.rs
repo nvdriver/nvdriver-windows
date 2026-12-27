@@ -40513,8 +40513,18 @@ fn tesla_p4_nafll_devices_info_matches_stock_0x208090b0() {
     );
     assert!(short.iter().all(|&b| b == 0xa5));
 
-    // Missing/faulting/malformed NAFLL tables keep `read` true and fail closed on `nafll_read`.
-    assert!(tesla_tables(&P4_ROM.prom()).read && !tesla_tables(&P4_ROM.prom()).nafll_read);
+    // Missing/faulting/malformed NAFLL tables keep `read` true and fail closed on `nafll_read`
+    // and at the control boundary (`NOT_SUPPORTED` without mutating the caller buffer).
+    let missing_rom = P4_ROM.prom();
+    assert!(tesla_tables(&missing_rom).read && !tesla_tables(&missing_rom).nafll_read);
+    let mut missing_sub = tesla_subdevice(P4_IDS.0, P4_IDS.1, &missing_rom);
+    let mut missing_buf = std::vec![0xa5u8; 928];
+    assert_eq!(
+        missing_sub.control(CMD_CLK_90B0, &mut missing_buf),
+        status::NOT_SUPPORTED.0
+    );
+    assert!(missing_buf.iter().all(|&b| b == 0xa5));
+
     let mut reader = tesla_try_reader(&rom);
     let mut faulted = super::nvml_ctrl::VbiosTeslaClocks::EMPTY;
     super::nvml_ctrl::read_prom_vbios_tesla_clocks(
@@ -40526,6 +40536,13 @@ fn tesla_p4_nafll_devices_info_matches_stock_0x208090b0() {
     bad[NAFLL_OFF + 6 + 5] = 0xff; // adc_idx_logic == 0xff
     let bad_tables = tesla_tables(&bad);
     assert!(bad_tables.read && !bad_tables.nafll_read && bad_tables.nafll_count == 0);
+    let mut bad_sub = tesla_subdevice(P4_IDS.0, P4_IDS.1, &bad);
+    let mut bad_buf = std::vec![0x5au8; 928];
+    assert_eq!(
+        bad_sub.control(CMD_CLK_90B0, &mut bad_buf),
+        status::NOT_SUPPORTED.0
+    );
+    assert!(bad_buf.iter().all(|&b| b == 0x5a));
 }
 
 fn tesla_tables_need_every_read_of(rom: &[u8]) {
