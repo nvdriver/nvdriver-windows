@@ -17,6 +17,9 @@ pub mod windows;
 
 pub type Packet = [u8; 184];
 
+/// A page allocation, a pinned user range, or a kernel mapping created by the operating system.
+pub type OsToken = u64;
+
 pub(in crate::rmapi) fn word(b: &[u8], i: usize) -> u32 {
     u32::from_le_bytes(b[i..i + 4].try_into().unwrap())
 }
