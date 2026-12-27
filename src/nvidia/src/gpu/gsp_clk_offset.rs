@@ -43,6 +43,7 @@ const CTRL_STRIDE: usize = 48;
 
 pub const CLK_DOMAIN_GPCCLK: u32 = 0x0000_0001;
 pub const CLK_DOMAIN_MCLK: u32 = 0x0000_0010;
+pub const CLK_DOMAIN_GPC2CLK: u32 = 0x0000_1000;
 
 fn rd_u32(buf: &[u8], off: usize) -> Option<u32> {
     let end = off.checked_add(4)?;
@@ -61,23 +62,26 @@ fn wr_u32(buf: &mut [u8], off: usize, v: u32) -> bool {
     true
 }
 
-// GV100 exposes the graphics and memory domains through the client VF controls.
-const GV100_CLOCK_DOMAINS: [(u32, u32); 2] = [(CLK_DOMAIN_GPCCLK, 1), (CLK_DOMAIN_MCLK, 4)];
-const GV100_PROG_MASK: u32 = (1 << GV100_CLOCK_DOMAINS.len()) - 1;
-const GV100_GROUP_TYPE: u8 = 0xff;
+// GV100 (`CLK_DOMAIN_GPCCLK`) and Tesla Pascal P4/P40 (`CLK_DOMAIN_GPC2CLK`) expose the graphics
+// and memory domains through the client VF controls with static zero offset bounds.
+const PRE_GSP_DOMAIN_COUNT: usize = 2;
+const PRE_GSP_PROG_MASK: u32 = (1 << PRE_GSP_DOMAIN_COUNT) - 1;
+const PRE_GSP_GROUP_TYPE: u8 = 0xff;
 const DOMAIN_PRESENT: u16 = 0x0101;
 
-/// GV100 client clock-domain info (`_nv057515rm`, `0x20809029`).
+/// Pre-GSP client clock-domain info (`_nv057515rm`, `0x20809029`), in the 580 layout, or the 620
+/// one for a block of the 620 size (`r620_translate::SIZE_620_CLK_CLIENT_DOMAINS_INFO`).
 #[inline(never)]
-pub fn gv100_clk_domains_info(params: &mut [u8]) -> nv_win_abi::NvStatus {
+pub fn pre_gsp_clk_domains_info(gpc_domain: u32, params: &mut [u8]) -> nv_win_abi::NvStatus {
     use crate::le::idx;
     use crate::rmapi::status;
     if params.len() < GET_INFO_BYTES {
         return status::INVALID_PARAM_STRUCT;
     }
-    params[0] = GV100_GROUP_TYPE;
-    idx::put_u32(params, 4, GV100_PROG_MASK);
-    for (index, (domain, clock)) in GV100_CLOCK_DOMAINS.into_iter().enumerate() {
+    params[0] = PRE_GSP_GROUP_TYPE;
+    idx::put_u32(params, 4, PRE_GSP_PROG_MASK);
+    let domains = [(gpc_domain, 1u32), (CLK_DOMAIN_MCLK, 4u32)];
+    for (index, (domain, clock)) in domains.into_iter().enumerate() {
         let start = HEADER_BYTES + index * INFO_STRIDE;
         idx::put_u16(params, start, DOMAIN_PRESENT);
         idx::put_u32(params, start + 4, domain);
@@ -94,20 +98,20 @@ pub fn gv100_clk_domains_info(params: &mut [u8]) -> nv_win_abi::NvStatus {
     status::OK
 }
 
-/// GV100 client clock-domain offsets (`_nv057514rm`, `0x20809030`).
+/// Pre-GSP client clock-domain offsets (`_nv057514rm`, `0x20809030`).
 #[inline(never)]
-pub fn gv100_clk_domains_control(params: &mut [u8]) -> nv_win_abi::NvStatus {
+pub fn pre_gsp_clk_domains_control(params: &mut [u8]) -> nv_win_abi::NvStatus {
     use crate::le::idx;
     use crate::rmapi::status;
     if params.len() < CONTROL_BYTES {
         return status::INVALID_PARAM_STRUCT;
     }
-    params[0] = GV100_GROUP_TYPE;
+    params[0] = PRE_GSP_GROUP_TYPE;
     let mask = idx::u32(params, 4);
-    if mask & !GV100_PROG_MASK != 0 {
+    if mask & !PRE_GSP_PROG_MASK != 0 {
         return status::INVALID_DATA;
     }
-    for index in 0..GV100_CLOCK_DOMAINS.len() {
+    for index in 0..PRE_GSP_DOMAIN_COUNT {
         if mask & (1 << index) != 0 {
             let start = HEADER_BYTES + index * CTRL_STRIDE;
             idx::put_u16(params, start, DOMAIN_PRESENT);
@@ -1036,30 +1040,35 @@ mod tests {
     }
 
     #[test]
-    fn gv100_clk_domains_info_and_control_encode_expected_masks_and_entries() {
-        let mut info = [0u8; GET_INFO_BYTES];
-        assert_eq!(gv100_clk_domains_info(&mut info), nv_win_abi::NvStatus::OK);
-        assert_eq!(info[0], GV100_GROUP_TYPE);
-        assert_eq!(rd_u32(&info, 4), Some(GV100_PROG_MASK));
-        assert_eq!(rd_u32(&info, HEADER_BYTES + 4), Some(CLK_DOMAIN_GPCCLK));
-        assert_eq!(
-            rd_u32(&info, HEADER_BYTES + INFO_STRIDE + 4),
-            Some(CLK_DOMAIN_MCLK)
-        );
+    fn pre_gsp_clk_domains_info_and_control_encode_expected_masks_and_entries() {
+        for gpc_domain in [CLK_DOMAIN_GPCCLK, CLK_DOMAIN_GPC2CLK] {
+            let mut info = [0u8; GET_INFO_BYTES];
+            assert_eq!(
+                pre_gsp_clk_domains_info(gpc_domain, &mut info),
+                nv_win_abi::NvStatus::OK
+            );
+            assert_eq!(info[0], PRE_GSP_GROUP_TYPE);
+            assert_eq!(rd_u32(&info, 4), Some(PRE_GSP_PROG_MASK));
+            assert_eq!(rd_u32(&info, HEADER_BYTES + 4), Some(gpc_domain));
+            assert_eq!(
+                rd_u32(&info, HEADER_BYTES + INFO_STRIDE + 4),
+                Some(CLK_DOMAIN_MCLK)
+            );
+        }
 
         let mut short_info = [0u8; 8];
         assert_eq!(
-            gv100_clk_domains_info(&mut short_info),
+            pre_gsp_clk_domains_info(CLK_DOMAIN_GPCCLK, &mut short_info),
             crate::rmapi::status::INVALID_PARAM_STRUCT
         );
 
         let mut ctrl = [0u8; CONTROL_BYTES];
-        assert!(wr_u32(&mut ctrl, 4, GV100_PROG_MASK));
+        assert!(wr_u32(&mut ctrl, 4, PRE_GSP_PROG_MASK));
         assert_eq!(
-            gv100_clk_domains_control(&mut ctrl),
+            pre_gsp_clk_domains_control(&mut ctrl),
             nv_win_abi::NvStatus::OK
         );
-        assert_eq!(ctrl[0], GV100_GROUP_TYPE);
+        assert_eq!(ctrl[0], PRE_GSP_GROUP_TYPE);
         assert_eq!(
             u16::from_le_bytes([ctrl[HEADER_BYTES], ctrl[HEADER_BYTES + 1]]),
             DOMAIN_PRESENT
@@ -1075,7 +1084,7 @@ mod tests {
         let mut bad_ctrl = [0u8; CONTROL_BYTES];
         assert!(wr_u32(&mut bad_ctrl, 4, 1 << 5));
         assert_eq!(
-            gv100_clk_domains_control(&mut bad_ctrl),
+            pre_gsp_clk_domains_control(&mut bad_ctrl),
             crate::rmapi::status::INVALID_DATA
         );
     }
