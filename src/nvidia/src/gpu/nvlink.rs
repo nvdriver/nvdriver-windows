@@ -59,11 +59,13 @@ impl NvlinkProfile {
 
     pub const fn for_family(family: ArchFamily) -> Self {
         match family {
-            ArchFamily::Maxwell1 | ArchFamily::Maxwell2 | ArchFamily::Ada => Self {
-                version: NvlinkVersion::None,
-                max_links: 0,
-                caps_tbl: 0,
-            },
+            ArchFamily::Kepler | ArchFamily::Maxwell1 | ArchFamily::Maxwell2 | ArchFamily::Ada => {
+                Self {
+                    version: NvlinkVersion::None,
+                    max_links: 0,
+                    caps_tbl: 0,
+                }
+            }
             ArchFamily::Pascal => Self {
                 version: NvlinkVersion::V1_0,
                 max_links: 4,

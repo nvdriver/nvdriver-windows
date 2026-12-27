@@ -261,6 +261,7 @@ impl VramSizing {
     pub const fn for_family(family: crate::gpu::chip_arch::ArchFamily) -> Self {
         use crate::gpu::chip_arch::ArchFamily as A;
         match family {
+            A::Kepler => Self::Kepler,
             A::Maxwell1 => Self::MaxwellFbpa { gm20x: false },
             A::Maxwell2 => Self::MaxwellFbpa { gm20x: true },
             A::Pascal | A::Volta | A::Turing => Self::LocalMemoryRange,

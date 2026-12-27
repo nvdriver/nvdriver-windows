@@ -61,6 +61,7 @@ pub enum MmuFormat {
 /// GPU architecture families supported across `nvdriver` and `nvdriver-windows`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ArchFamily {
+    Kepler,
     Maxwell1,
     Maxwell2,
     Pascal,
@@ -74,9 +75,26 @@ pub enum ArchFamily {
     Rubin,
 }
 
+/// Kepler primary class generations across GK10x (A), GK11x (B), and GK20x (B with A channel).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KeplerClassSet {
+    GenerationA,
+    GenerationB,
+    GenerationBWithGenerationAChannel,
+}
+
+pub const fn kepler_class_set(boot42_arch: u32, boot42_impl: u32) -> KeplerClassSet {
+    match (boot42_arch, boot42_impl) {
+        (0x0f, 0..=2) => KeplerClassSet::GenerationB,
+        (0x10, 6 | 8) => KeplerClassSet::GenerationBWithGenerationAChannel,
+        _ => KeplerClassSet::GenerationA,
+    }
+}
+
 impl ArchFamily {
     pub const fn from_boot42_arch(arch: u32) -> Option<Self> {
         match arch {
+            0x0e..=0x10 => Some(Self::Kepler),
             0x11 => Some(Self::Maxwell1),
             0x12 => Some(Self::Maxwell2),
             0x13 => Some(Self::Pascal),
@@ -94,6 +112,7 @@ impl ArchFamily {
 
     pub const fn from_boot0_arch(arch: u32) -> Option<Self> {
         match arch {
+            0x0e0..=0x10f => Some(Self::Kepler),
             0x110..=0x11f => Some(Self::Maxwell1),
             0x120..=0x12f => Some(Self::Maxwell2),
             0x130..=0x13f => Some(Self::Pascal),
@@ -112,7 +131,7 @@ impl ArchFamily {
 
     pub const fn mmu_format(self) -> MmuFormat {
         match self {
-            Self::Maxwell1 | Self::Maxwell2 => MmuFormat::Ver1,
+            Self::Kepler | Self::Maxwell1 | Self::Maxwell2 => MmuFormat::Ver1,
             Self::Pascal | Self::Volta | Self::Turing | Self::Ampere | Self::Ada => MmuFormat::Ver2,
             Self::Hopper | Self::Blackwell1 | Self::Blackwell2 | Self::Rubin => MmuFormat::Ver3,
         }
@@ -121,7 +140,7 @@ impl ArchFamily {
     pub const fn is_pre_gsp(self) -> bool {
         matches!(
             self,
-            Self::Maxwell1 | Self::Maxwell2 | Self::Pascal | Self::Volta
+            Self::Kepler | Self::Maxwell1 | Self::Maxwell2 | Self::Pascal | Self::Volta
         )
     }
 
@@ -158,9 +177,32 @@ impl PrimaryClasses {
     }
 }
 
+const fn kepler_primary_classes(class_set: KeplerClassSet) -> PrimaryClasses {
+    match class_set {
+        KeplerClassSet::GenerationA => PrimaryClasses::new(0xa0c0, 0xa097, 0xa06f, 0xa0b5),
+        KeplerClassSet::GenerationB => PrimaryClasses::new(0xa1c0, 0xa197, 0xa16f, 0xa0b5),
+        KeplerClassSet::GenerationBWithGenerationAChannel => {
+            PrimaryClasses::new(0xa1c0, 0xa197, 0xa06f, 0xa0b5)
+        }
+    }
+}
+
+/// Selects the exact primary class metadata for a `(family, boot42_arch, boot42_impl)` tuple.
+pub const fn primary_classes_for_chip(
+    family: ArchFamily,
+    boot42_arch: u32,
+    boot42_impl: u32,
+) -> PrimaryClasses {
+    match family {
+        ArchFamily::Kepler => kepler_primary_classes(kepler_class_set(boot42_arch, boot42_impl)),
+        _ => primary_classes(family, boot42_impl),
+    }
+}
+
 /// Primary engine class IDs by architecture family and `PMC_BOOT_42` implementation ID.
 pub const fn primary_classes(family: ArchFamily, boot42_impl: u32) -> PrimaryClasses {
     match (family, boot42_impl) {
+        (ArchFamily::Kepler, _) => kepler_primary_classes(KeplerClassSet::GenerationA),
         (ArchFamily::Maxwell1, _) => PrimaryClasses::new(0xb0c0, 0xb097, 0xb06f, 0xb0b5),
         (ArchFamily::Maxwell2, _) => PrimaryClasses::new(0xb1c0, 0xb197, 0xb06f, 0xb0b5),
         (ArchFamily::Pascal, 0) => PrimaryClasses::new(0xc0c0, 0xc097, 0xc06f, 0xc0b5),

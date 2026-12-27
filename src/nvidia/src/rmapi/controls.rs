@@ -487,6 +487,23 @@ pub(super) fn chip_specs(identity: Option<ProbedIdentity>) -> ChipSpecs {
             power_mw: (38_000, 300_000),
             bar0_mb: 16,
         },
+        ArchFamily::Kepler => ChipSpecs {
+            name: b"NVIDIA GeForce GTX 770\0",
+            short_name: b"GK104\0",
+            pci_device_id: 0x1184,
+            vram_mb: 2 * 1024,
+            bus_width_bits: 256,
+            sm_count: 8,
+            max_threads_per_sm: 2048,
+            cc_major: 3,
+            pcie_gen: 3,
+            pcie_lanes: 16,
+            uses_gsp: false,
+            gb202_row: false,
+            clocks_khz: (1_046_000, 1_752_000),
+            power_mw: (38_000, 230_000),
+            bar0_mb: 16,
+        },
         ArchFamily::Maxwell1 | ArchFamily::Maxwell2 => ChipSpecs {
             name: b"NVIDIA GeForce GTX 980 Ti\0",
             short_name: b"GM200\0",
@@ -610,6 +627,7 @@ fn handle_sys_features(params: &mut [u8]) -> NvStatus {
 /// (Linux commit `238454ee`, issues `#274`, `#256`).
 fn fill_chip_classlist(family: ArchFamily, boot42_impl: u32, out: &mut [u32; 16]) -> usize {
     let (compute, graphics, channel, copy) = match (family, boot42_impl) {
+        (ArchFamily::Kepler, _) => (0xa0c0, 0xa097, 0xa06f, 0xa0b5),
         (ArchFamily::Maxwell1, _) => (0xb0c0, 0xb097, 0xb06f, 0xb0b5),
         (ArchFamily::Maxwell2, _) => (0xb1c0, 0xb197, 0xb06f, 0xb0b5),
         (ArchFamily::Pascal, 0) => (0xc0c0, 0xc097, 0xc06f, 0xc0b5),
@@ -625,7 +643,9 @@ fn fill_chip_classlist(family: ArchFamily, boot42_impl: u32, out: &mut [u32; 16]
         (ArchFamily::Rubin, _) => (0xcfc0, 0xcf97, 0xcb6f, 0xcbb5),
     };
     let usermode = match family {
-        ArchFamily::Maxwell1 | ArchFamily::Maxwell2 | ArchFamily::Pascal => None,
+        ArchFamily::Kepler | ArchFamily::Maxwell1 | ArchFamily::Maxwell2 | ArchFamily::Pascal => {
+            None
+        }
         ArchFamily::Volta => Some(0xc361),
         ArchFamily::Turing | ArchFamily::Ampere | ArchFamily::Ada => Some(0xc461),
         ArchFamily::Hopper | ArchFamily::Blackwell1 => Some(0xc661),
@@ -633,6 +653,7 @@ fn fill_chip_classlist(family: ArchFamily, boot42_impl: u32, out: &mut [u32; 16]
     };
     let (nvdec, nvenc, nvjpg, ofa): (u32, Option<u32>, Option<u32>, Option<u32>) =
         match (family, boot42_impl) {
+            (ArchFamily::Kepler, _) => (0xa0b0, Some(0xa0b7), None, None),
             (ArchFamily::Maxwell1, 7) => (0xa0b0, Some(0xc0b7), None, None),
             (ArchFamily::Maxwell1, _) => (0xb0b0, Some(0xc0b7), None, None),
             (ArchFamily::Maxwell2, _) => (0xb6b0, Some(0xd0b7), None, None),
