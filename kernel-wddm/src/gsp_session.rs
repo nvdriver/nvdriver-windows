@@ -588,6 +588,11 @@ impl GspRuntimeSession {
     }
 
     /// Allocates and zero-initializes a `GspRuntimeSession` in NonPagedPool.
+    ///
+    /// # Safety
+    ///
+    /// Must be called at `IRQL <= DISPATCH_LEVEL`. Any non-null pointer returned
+    /// is owned by the caller and must eventually be freed via [`Self::destroy`].
     #[inline(never)]
     pub unsafe fn alloc_uninit() -> *mut Self {
         let raw =
@@ -1266,6 +1271,11 @@ impl GspRuntimeSession {
 
     /// Cleanly tears down a live `GB202` GSP-RM session (`UNLOADING_GUEST_DRIVER` -> wait HALTED)
     /// and frees DMA only once GSP RISC-V is confirmed halted (preventing DMA-after-free).
+    ///
+    /// # Safety
+    ///
+    /// Must be called at `PASSIVE_LEVEL` while holding exclusive ownership of `self`
+    /// (GSP lock held, no concurrent RPC senders) with a valid mapped or unmapped `bar0`.
     #[inline(never)]
     pub unsafe fn stop_live(&mut self, bar0: &mut MappedBar0) {
         if !self.fsp_sent && !self.ready {
@@ -1363,6 +1373,11 @@ impl GspRuntimeSession {
     /// bounded. A failure is recorded and never returned: the power DDI
     /// succeeds whatever GSP-RM does. The DMA stays allocated; a later
     /// StopDevice releases it through `stop_live` once the halt is seen.
+    ///
+    /// # Safety
+    ///
+    /// Must be called at `PASSIVE_LEVEL` while holding exclusive ownership of `self`
+    /// (GSP lock held) during system shutdown/power-down with a valid `bar0`.
     #[inline(never)]
     pub unsafe fn shutdown_unload(&mut self, bar0: &mut MappedBar0) {
         const SUSPENDED: u32 = 1 << 31;
@@ -1549,6 +1564,11 @@ impl GspRuntimeSession {
     }
 
     /// Destroys a NonPagedPool `GspRuntimeSession` pointer safely.
+    ///
+    /// # Safety
+    ///
+    /// `ptr` must be null or a pointer returned by [`Self::alloc_uninit`] with no
+    /// remaining aliases or in-flight callers; must be called at `IRQL <= DISPATCH_LEVEL`.
     #[inline(never)]
     pub unsafe fn destroy(ptr: *mut Self) {
         if !ptr.is_null() {
@@ -3607,6 +3627,11 @@ impl GspRuntimeSession {
     /// Queries live GPU temperature in deci-Celsius (`1 = 0.1 C`, matching `DXGK_ADAPTER_PERFDATA`)
     /// from the live RTX 5090 GSP-RM via `NV2080_CTRL_CMD_THERM_POLICY_GET_STATUS` (`0x2080_852b`,
     /// `0xcfc` B). Uses caller-provided NonPagedPool `params_buf` to keep stack usage minimal.
+    ///
+    /// # Safety
+    ///
+    /// Must be called at `PASSIVE_LEVEL` while holding exclusive ownership of `self`
+    /// (GSP lock held) with a valid mapped `bar0` and nonpaged `params_buf`.
     #[inline(never)]
     pub unsafe fn query_live_temp_deci_c(
         &mut self,
@@ -3696,6 +3721,11 @@ impl GspRuntimeSession {
     /// reported missing (klog `ThermSlow`: time spent in microseconds, source state).
     ///
     /// `buf` is non-paged and at least `ThermalSource::BUFFER` bytes. PASSIVE_LEVEL, GSP owner held.
+    ///
+    /// # Safety
+    ///
+    /// Must be called at `PASSIVE_LEVEL` while holding the GSP owner lock and
+    /// exclusive access to `self`, with a valid mapped `bar0` and nonpaged `buf`.
     #[inline(never)]
     pub unsafe fn poll_thermal(&mut self, bar0: &mut MappedBar0, buf: &mut [u8]) -> ThermalSample {
         if !self.ready || buf.len() < ThermalSource::BUFFER {
@@ -4510,6 +4540,12 @@ impl GspRuntimeSession {
     /// Dispatches a WDDM escape through `RmServer`, forwarding flat `NV0080`/`NV2080`
     /// `RM_CONTROL_INLINE` (`0x0500_002b`) controls directly over the live `GB202` GSP-RM ring
     /// using GSP's pre-allocated shadow handles and multi-record `CONTINUATION_RECORD` framing.
+    ///
+    /// # Safety
+    ///
+    /// Must be called at `PASSIVE_LEVEL` in the requesting user process context
+    /// while holding the GSP owner lock and exclusive access to `self`, with a
+    /// valid mapped `bar0` (embedded user-pointer controls copy via `MmCopyVirtualMemory`).
     #[inline(never)]
     pub unsafe fn dispatch_escape(
         &mut self,

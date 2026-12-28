@@ -1451,6 +1451,11 @@ impl HwExecManager {
     }
 
     /// Allocates and zero-initializes `HwExecManager` in NonPagedPool.
+    ///
+    /// # Safety
+    ///
+    /// Must be called at `IRQL <= DISPATCH_LEVEL`. Any non-null pointer returned
+    /// is owned by the caller and must be torn down via [`Self::teardown_and_free`].
     #[inline(never)]
     pub unsafe fn alloc_uninit() -> *mut Self {
         let raw =
@@ -2870,6 +2875,11 @@ impl HwExecManager {
     ///
     /// A failed batch stays owned for release. No later request may
     /// schedule a group containing an incompletely constructed member.
+    ///
+    /// # Safety
+    ///
+    /// Must be called at `PASSIVE_LEVEL` while holding the GSP owner lock and
+    /// exclusive access to `self`, with a valid mapped `bar0`.
     #[inline(never)]
     pub unsafe fn materialize_members(
         &mut self,
@@ -3235,6 +3245,12 @@ impl HwExecManager {
     }
 
     /// Ensures the `HwVaSpace` has a live GSP-RM `FERMI_VASPACE_A` bound to `PD4 -> PD3 -> root_pd2_pa`.
+    ///
+    /// # Safety
+    ///
+    /// Must be called at `PASSIVE_LEVEL` while holding the GSP owner lock and
+    /// exclusive access to `self`, with `root_pd2_pa` naming a valid 4 KiB-aligned
+    /// root page directory in `root_ap`.
     #[inline(never)]
     pub unsafe fn bind_vaspace_live(
         &mut self,
@@ -3334,6 +3350,11 @@ impl HwExecManager {
     }
 
     /// Ensures WDDM context `context_handle` (`node_ordinal`) has a live scheduled Blackwell hardware channel.
+    ///
+    /// # Safety
+    ///
+    /// Must be called at `PASSIVE_LEVEL` while holding the GSP owner lock and
+    /// exclusive access to `self`, with a valid mapped `bar0`.
     #[inline(never)]
     pub unsafe fn ensure_channel_live(
         &mut self,
@@ -4109,6 +4130,12 @@ impl HwExecManager {
     /// Enqueues pre-encoded 64-bit Blackwell GPFIFO entries onto channel `ch_idx`, appends a
     /// 64-bit WFI semaphore release + `NON_STALL_INTERRUPT`, rings BAR0 `0x00BB_0090`, and
     /// waits (up to `timeout_us`) for the RTX 5090 to write `fence_id` to `sem_dma`.
+    ///
+    /// # Safety
+    ///
+    /// `ch_idx` must be in bounds (`< MAX_HW_CHANNELS`) for an initialized channel
+    /// whose DMA rings are resident, and `bar0` must be validly mapped. Caller holds
+    /// exclusive access to `self` at `IRQL <= DISPATCH_LEVEL`.
     #[inline(never)]
     pub unsafe fn submit_and_wait(
         &mut self,
@@ -4211,6 +4238,12 @@ impl HwExecManager {
     /// Returns `true` if hardware already completed `fence_id` (caller notifies immediately),
     /// or `false` if left pending for the background completion poller thread (preventing
     /// `GR0` <-> `COPY0` cross-channel scheduler deadlocks on `dxgmms2`).
+    ///
+    /// # Safety
+    ///
+    /// `ch_idx` must be in bounds (`< MAX_HW_CHANNELS`) for an initialized channel,
+    /// `bar0` must be validly mapped, and caller holds exclusive access to `self`
+    /// at `IRQL <= DISPATCH_LEVEL`.
     #[inline(never)]
     pub unsafe fn submit_async(
         &mut self,
@@ -4280,6 +4313,13 @@ impl HwExecManager {
     /// first `routes[0]` entries go to the channel itself and the next
     /// `routes[s + 1]` to sibling `s`, every one of them. The caller has
     /// checked each written sibling with `group_readiness`.
+    ///
+    /// # Safety
+    ///
+    /// `ch_idx` must be in bounds (`< MAX_HW_CHANNELS`) for an initialized channel,
+    /// `bar0` must be validly mapped, caller holds exclusive access to `self` at
+    /// `IRQL <= DISPATCH_LEVEL`, and every sibling written via `routes` must have
+    /// been verified ready with [`Self::group_readiness`].
     #[inline(never)]
     pub unsafe fn submit_async_ex(
         &mut self,
@@ -4910,6 +4950,13 @@ impl HwExecManager {
         (found, released)
     }
 
+    /// Maps a 4 KiB physical page at `pa` and reads the `qidx`-th `u64` entry.
+    ///
+    /// # Safety
+    ///
+    /// `pa` must be a valid 4 KiB-aligned host physical RAM page safe to map with
+    /// `MmMapIoSpaceEx`, `qidx` must be `< 512` (within the single mapped 4 KiB page),
+    /// and caller must execute at `IRQL <= DISPATCH_LEVEL`.
     #[inline(never)]
     pub unsafe fn read_phys_u64(pa: u64, qidx: usize) -> u64 {
         if pa == 0 || (pa & 0xfff) != 0 {
@@ -4924,6 +4971,14 @@ impl HwExecManager {
         v
     }
 
+    /// Walks the 5-level Blackwell GPU page tables for channel `ch_idx` to translate `va`
+    /// into `(physical_address, page_size)`.
+    ///
+    /// # Safety
+    ///
+    /// `ch_idx` must be in bounds (`< MAX_HW_CHANNELS`), the channel's sysmem page-table
+    /// hierarchy must remain valid and resident for the duration of the walk, and caller
+    /// must execute at `IRQL <= DISPATCH_LEVEL`.
     #[inline(never)]
     pub unsafe fn walk_va_to_pa(&self, ch_idx: usize, va: u64) -> Result<(u64, u64), u32> {
         let va_i = self.channels[ch_idx].vaspace_idx;
@@ -5101,6 +5156,12 @@ impl HwExecManager {
     /// Distinguishes transient ring/channel backpressure (`Busy`) from
     /// permanent per-submission defects (`Rejected`, such as oversize
     /// counts or an unconstructed sibling stream).
+    ///
+    /// # Safety
+    ///
+    /// `id` must be in bounds (`< MAX_HW_CHANNELS`) and the caller must hold
+    /// synchronization ensuring the channel and sibling DMA rings remain alive
+    /// for the duration of the check (`IRQL <= DISPATCH_LEVEL`).
     pub unsafe fn group_readiness(
         &self,
         id: usize,
@@ -5184,12 +5245,22 @@ impl HwExecManager {
 
     /// Readiness of a legacy submission, including the sibling channel
     /// that the pushbuffer ring of its entry selects.
+    ///
+    /// # Safety
+    ///
+    /// Same preconditions as [`Self::group_readiness`]: `id < MAX_HW_CHANNELS`
+    /// with channel and sibling DMA rings kept alive across the call.
     #[inline(never)]
     pub unsafe fn legacy_readiness(&self, id: usize, fence_id: u32, entries: &[u64]) -> Readiness {
         let routes = self.ring_routes(id, entries);
         unsafe { self.group_readiness(id, fence_id, 0, entries.len(), false, &[], routes.as_ref()) }
     }
 
+    /// Returns `true` when [`Self::group_readiness`] reports `Readiness::Ready`.
+    ///
+    /// # Safety
+    ///
+    /// Same preconditions as [`Self::group_readiness`].
     pub unsafe fn group_ready(
         &self,
         id: usize,
@@ -5284,6 +5355,12 @@ impl HwExecManager {
 
     /// Reads D3D12 GPFIFO entries from GPU memory and submits them in-order to the channel.
     /// Must be called at PASSIVE_LEVEL.
+    ///
+    /// # Safety
+    ///
+    /// Must be called at `PASSIVE_LEVEL` while holding exclusive access to `self`
+    /// with `ch_idx < MAX_HW_CHANNELS` and a validly mapped `bar0`; `gp_va` and
+    /// channel page tables must remain valid for the duration of the read/submit.
     #[inline(never)]
     pub unsafe fn submit_d3d_async(
         &mut self,

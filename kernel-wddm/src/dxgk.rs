@@ -1855,6 +1855,11 @@ const REGISTERED_INTERFACE: u32 = nv_win_abi::wddm::DXGKDDI_INTERFACE_VERSION_WD
 
 impl DriverInitializationData {
     /// Initializes a zeroed NonPagedPool `DriverInitializationData` in-place (zero stack footprint).
+    ///
+    /// # Safety
+    ///
+    /// `dst` must be non-null, properly aligned, and valid for writes of
+    /// `size_of::<DriverInitializationData>()` bytes with exclusive access.
     pub unsafe fn init_in_place(dst: *mut Self) {
         unsafe {
             core::ptr::write_bytes(dst, 0, 1);
@@ -2038,6 +2043,12 @@ unsafe fn query_dxgkrnl_init_fn(
 }
 
 /// Exact REA-verified `displib!DxgkInitialize` sequence (`0x1400e2b1c`).
+///
+/// # Safety
+///
+/// Must be called from `DriverEntry` at `PASSIVE_LEVEL` with valid OS-owned
+/// `driver_object` and `registry_path` pointers and an initialized nonpaged
+/// `init_data` table.
 pub unsafe fn dxgk_initialize(
     driver_object: *mut DriverObject,
     registry_path: *const UnicodeString,
@@ -2104,6 +2115,11 @@ pub unsafe fn dxgk_initialize(
 
 /// Allocates `DriverInitializationData` in NonPagedPool, populates it, runs `dxgk_initialize`,
 /// hooks `\Device\NvAdminDevice`, and frees the init table.
+///
+/// # Safety
+///
+/// Must be called once from `DriverEntry` at `PASSIVE_LEVEL` with the OS-supplied
+/// `driver_object` and `registry_path` pointers.
 pub unsafe fn initialize_miniport_driver(
     driver_object: *mut DriverObject,
     registry_path: *const UnicodeString,
