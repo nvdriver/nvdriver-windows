@@ -64,7 +64,7 @@ fn exit_releases_the_clients_of_that_process_on_a_started_adapter() {
         assert_eq!(left(unsafe { &mut *server }, GONE), 0);
 
         // One removal is enough after the repeated add, and stops all access.
-        remove_adapter(p);
+        unsafe { remove_adapter(p) };
         notify(ALIVE, null_mut());
         assert_eq!(left(unsafe { &mut *server }, ALIVE), 1);
     });
@@ -80,7 +80,7 @@ fn a_thousand_exits_never_fill_the_client_table() {
             assert_eq!(root(unsafe { &mut *server }, pid), 0);
             notify(pid, null_mut());
         }
-        remove_adapter(p);
+        unsafe { remove_adapter(p) };
     });
 }
 
@@ -239,7 +239,7 @@ fn exit_synchronously_drains_cuda_limit_disable_on_exiting_thread() {
             assert!(params.is_empty());
         }
 
-        remove_adapter(p);
+        unsafe { remove_adapter(p) };
         assert_eq!(unsafe { crate::dxgk::stop_cuda_limit_retry_worker(p) }, 0);
         unsafe {
             GspRuntimeSession::destroy(ctx.gsp_session);
@@ -392,7 +392,7 @@ fn exit_fallback_retry_worker_finishes_after_immediate_limit_exhausted() {
         assert_eq!(gsp.rpc_seq, 12);
 
         // Stop joins the executive thread object BEFORE closing its handle (no unload race).
-        remove_adapter(p);
+        unsafe { remove_adapter(p) };
         assert_eq!(unsafe { crate::dxgk::stop_cuda_limit_retry_worker(p) }, 0);
         assert_eq!(
             crate::host::worker::calls(),
@@ -425,13 +425,13 @@ fn remove_adapter_waits_only_for_its_own_drain_users() {
             assert_eq!(ctx_b.cuda_limit_drain_users.load(Ordering::SeqCst), 1);
 
             // Stopping adapter A must return immediately without waiting on adapter B.
-            remove_adapter(ptr_a);
+            unsafe { remove_adapter(ptr_a) };
             assert!(unsafe { (*ptr_a).cuda_limit_retry_stop.load(Ordering::SeqCst) });
             assert!(!ctx_b.cuda_limit_retry_stop.load(Ordering::SeqCst));
             assert_eq!(ctx_b.cuda_limit_drain_users.load(Ordering::SeqCst), 1);
 
             unsafe { unpin_drain_user(ptr_b) };
-            remove_adapter(ptr_b);
+            unsafe { remove_adapter(ptr_b) };
             assert_eq!(ctx_b.cuda_limit_drain_users.load(Ordering::SeqCst), 0);
         });
     });
@@ -635,7 +635,7 @@ fn inline_cuda_limit_on_kernel_issued_handles_is_answered_like_stock() {
         assert!(!ctx.rm_server.has_active_cuda_limit());
         assert_eq!(gsp.rpc_seq, 4);
 
-        remove_adapter(p);
+        unsafe { remove_adapter(p) };
         assert_eq!(unsafe { crate::dxgk::stop_cuda_limit_retry_worker(p) }, 0);
         unsafe {
             GspRuntimeSession::destroy(ctx.gsp_session);
@@ -781,7 +781,7 @@ fn unrelated_process_exit_does_not_drain_pending_cuda_limit_disable() {
         assert!(!ctx.cuda_limit_disable_pending.load(Ordering::Acquire));
         assert!(crate::host::worker::calls().is_empty());
 
-        remove_adapter(p);
+        unsafe { remove_adapter(p) };
         assert_eq!(unsafe { crate::dxgk::stop_cuda_limit_retry_worker(p) }, 0);
         unsafe {
             GspRuntimeSession::destroy(ctx.gsp_session);

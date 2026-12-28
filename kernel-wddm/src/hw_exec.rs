@@ -1713,7 +1713,7 @@ impl HwExecManager {
         }
         let rd_sz = |buf: &[u8], idx: usize| -> usize {
             let off = idx * 8;
-            u32::from_le_bytes(buf[off..off + 4].try_into().unwrap()) as usize
+            nv_win_core::le::idx::u32(buf, off) as usize
         };
         let main_raw = rd_sz(&self.rpc_buf, 0x00);
         let patch_raw = rd_sz(&self.rpc_buf, 0x10);
@@ -1751,12 +1751,8 @@ impl HwExecManager {
             b"GrZcBuf",
             self.gr_global.zcull.size as u64,
             self.gr_global.zcull.alignment as u64,
-            u64::from(u32::from_le_bytes(
-                self.rpc_buf[0x40..0x44].try_into().unwrap(),
-            )),
-            u64::from(u32::from_le_bytes(
-                self.rpc_buf[0x44..0x48].try_into().unwrap(),
-            )),
+            u64::from(nv_win_core::le::idx::u32(&self.rpc_buf, 0x40)),
+            u64::from(nv_win_core::le::idx::u32(&self.rpc_buf, 0x44)),
         );
         let specs = &mut self.gr_global.specs;
         // GFXP control storage accompanies the preemption pool.
@@ -3660,7 +3656,7 @@ impl HwExecManager {
             &mut self.rpc_buf[..0x178],
         );
         let st_ch = res_ch.status().0;
-        let class_output = u32::from_le_bytes(self.rpc_buf[0x8c..0x90].try_into().unwrap());
+        let class_output = nv_win_core::le::idx::u32(&self.rpc_buf, 0x8c);
         // The top byte of `c` is the number of channel slots in use.
         let in_use = self.channels.iter().filter(|c| c.in_use).count() as u64;
         klog::record(
@@ -4116,7 +4112,7 @@ impl HwExecManager {
             return (0, 0, 0);
         }
         let ch = &mut self.channels[ch_idx];
-        let (Some(ref mut gpfifo), Some(ref mut fence_pb), Some(ref mut userd), Some(ref sem)) = (
+        let (Some(gpfifo), Some(fence_pb), Some(userd), Some(sem)) = (
             ch.gpfifo_dma.as_mut(),
             ch.fence_pb_dma.as_mut(),
             ch.userd_dma.as_mut(),

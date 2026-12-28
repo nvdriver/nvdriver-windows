@@ -7780,8 +7780,9 @@ fn clock_offsets_discover_apply_restore_and_preserve_underclock() {
     // After the initial apply (+150 MHz GPC, -200 MHz effective MCLK), firmware reports
     // +150_000 kHz on slot 0 and -100_000 kHz on slot 4 in GET_CONTROL.
     let mut ctrl_applied = ctrl;
-    ctrl_applied[8 + 0 * 48 + 8..8 + 0 * 48 + 12].copy_from_slice(&150_000i32.to_le_bytes());
-    ctrl_applied[8 + 4 * 48 + 8..8 + 4 * 48 + 12].copy_from_slice(&(-100_000i32).to_le_bytes());
+    let delta_off = |slot: usize| 8 + slot * 48 + 8;
+    ctrl_applied[delta_off(0)..delta_off(0) + 4].copy_from_slice(&150_000i32.to_le_bytes());
+    ctrl_applied[delta_off(4)..delta_off(4) + 4].copy_from_slice(&(-100_000i32).to_le_bytes());
 
     let mut next_slot = 0u32;
     // 1) Initial apply (+150 MHz GPC, -200 MHz effective MCLK): GET_INFO (seq 0), GET_CONTROL (seq 1), SET_CONTROL (seq 2).

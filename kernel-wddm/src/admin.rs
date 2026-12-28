@@ -173,7 +173,7 @@ mod trial_tests {
         4 * (2 + crate::hw_exec::TRIAL_COUNTERS + 2 * crate::hw_exec::FLUSH_SITES);
 
     fn word(buf: &[u8], at: usize) -> u32 {
-        u32::from_le_bytes(buf[at..at + 4].try_into().unwrap())
+        nv_win_core::le::idx::u32(buf, at)
     }
 
     /// A request with a mask and a completion mode whose reply buffer is
@@ -505,8 +505,12 @@ pub fn set_active_adapter_ctx(ctx: *mut WddmAdapterContext) {
 
 /// Clears the active `WddmAdapterContext` if it matches `ctx` (called during `StopDevice`/`RemoveDevice`).
 /// Requests already counted keep using it until [`drain_adapter_users`] returns.
-pub fn clear_active_adapter_ctx(ctx: *mut WddmAdapterContext) {
-    process_exit::remove_adapter(ctx);
+///
+/// # Safety
+/// If `ctx` is non-null, it must point to a valid, live [`WddmAdapterContext`] that remains
+/// allocated until this function returns.
+pub unsafe fn clear_active_adapter_ctx(ctx: *mut WddmAdapterContext) {
+    unsafe { process_exit::remove_adapter(ctx) };
     let _ = ACTIVE_ADAPTER_CTX.compare_exchange(
         ctx,
         core::ptr::null_mut(),
@@ -741,8 +745,8 @@ pub(crate) unsafe fn admin_gpu_get_engines_v1(
         Ok(n) => n,
         Err(st) => return st,
     };
-    let requested = u32::from_le_bytes(params[0..4].try_into().unwrap()) as usize;
-    let list_ptr = u64::from_le_bytes(params[8..16].try_into().unwrap());
+    let requested = nv_win_core::le::idx::u32(params, 0) as usize;
+    let list_ptr = nv_win_core::le::idx::u64(params, 8);
     if list_ptr != 0 {
         if requested < count {
             return NvStatus::BUFFER_TOO_SMALL;
@@ -988,8 +992,8 @@ pub(crate) unsafe fn handle_admin_rm_control_nvos54(
     // `+0x00 grInfoListSize`, `+0x08 NvP64 grInfoList`) at PASSIVE_LEVEL.
     if req.cmd == 0x2080_1201 && !bounce_raw.is_null() && psize >= 16 {
         let bslice = unsafe { core::slice::from_raw_parts(bounce_raw.cast::<u8>(), psize) };
-        let cnt = u32::from_le_bytes(bslice[0x00..0x04].try_into().unwrap()) as usize;
-        let ptr = u64::from_le_bytes(bslice[0x08..0x10].try_into().unwrap());
+        let cnt = nv_win_core::le::idx::u32(bslice, 0x00) as usize;
+        let ptr = nv_win_core::le::idx::u64(bslice, 0x08);
         let st_gr = unsafe {
             admin_gr_get_info(
                 ctx_ptr,
@@ -1093,8 +1097,8 @@ pub(crate) unsafe fn handle_admin_rm_control_nvos54(
     let mut clk_info_count: usize = 0;
     if req.cmd == 0x2080_1002 && !bounce_raw.is_null() && psize >= 16 {
         let bslice = unsafe { core::slice::from_raw_parts(bounce_raw.cast::<u8>(), psize) };
-        let cnt = u32::from_le_bytes(bslice[0x04..0x08].try_into().unwrap()) as usize;
-        let ptr = u64::from_le_bytes(bslice[0x08..0x10].try_into().unwrap());
+        let cnt = nv_win_core::le::idx::u32(bslice, 0x04) as usize;
+        let ptr = nv_win_core::le::idx::u64(bslice, 0x08);
         if cnt > 0 && cnt <= 32 && ptr != 0 {
             const CLK_1037_SIZE: usize = 0x1788;
             let vp = unsafe { ExAllocatePool2(POOL_FLAG_NON_PAGED, CLK_1037_SIZE, NVWIN_POOL_TAG) };
@@ -1112,8 +1116,8 @@ pub(crate) unsafe fn handle_admin_rm_control_nvos54(
     }
     if req.cmd == 0x2080_1802 && !bounce_raw.is_null() && psize >= 16 {
         let bslice = unsafe { core::slice::from_raw_parts(bounce_raw.cast::<u8>(), psize) };
-        let cnt = u32::from_le_bytes(bslice[0x00..0x04].try_into().unwrap()) as usize;
-        let ptr = u64::from_le_bytes(bslice[0x08..0x10].try_into().unwrap());
+        let cnt = nv_win_core::le::idx::u32(bslice, 0x00) as usize;
+        let ptr = nv_win_core::le::idx::u64(bslice, 0x08);
         if cnt > 0 && cnt <= 52 && ptr != 0 {
             // Verified in `621.01` `nvlddmkm.sys` (`0x14015eaf7`): `NV2080_CTRL_BUS_GET_INFO_V2_PARAMS`
             // is 0x1a4 = 420 bytes (4B listSize + 52 * 8B entries).
@@ -1314,14 +1318,14 @@ pub(crate) unsafe fn handle_admin_rm_control_nvos54(
         if rm_st == NvStatus::OK && clk_info_user_ptr != 0 && clk_info_count > 0 {
             let vslice =
                 unsafe { core::slice::from_raw_parts(clk_v2_raw.cast::<u8>(), clk_v2_len) };
-            let gpc_khz = u32::from_le_bytes(vslice[0x20..0x24].try_into().unwrap());
-            let mclk_khz = u32::from_le_bytes(vslice[0x24..0x28].try_into().unwrap());
-            let vid_khz = u32::from_le_bytes(vslice[0x28..0x2c].try_into().unwrap());
+            let gpc_khz = nv_win_core::le::idx::u32(vslice, 0x20);
+            let mclk_khz = nv_win_core::le::idx::u32(vslice, 0x24);
+            let vid_khz = nv_win_core::le::idx::u32(vslice, 0x28);
             let mut entry = [0u8; 28];
             for i in 0..clk_info_count {
                 let ea = clk_info_user_ptr.wrapping_add((i * 28) as u64);
                 if unsafe { copy_from_user(ea, &mut entry) } {
-                    let dom = u32::from_le_bytes(entry[4..8].try_into().unwrap());
+                    let dom = nv_win_core::le::idx::u32(&entry, 4);
                     let freq_khz = match dom {
                         0x0000_0020 | 0x0000_0040 => mclk_khz,
                         0x0000_0001 | 0x0000_0080 | 0x0001_0000 => gpc_khz,
@@ -1342,9 +1346,9 @@ pub(crate) unsafe fn handle_admin_rm_control_nvos54(
             // Populate nested user-mode output string buffers for pointer-bearing NV0000 controls
             // at PASSIVE_LEVEL (safely via `MmCopyVirtualMemory`).
             if req.cmd == 0x0000_0101 && psize >= 0x20 {
-                let p_drv = u64::from_le_bytes(slice[0x08..0x10].try_into().unwrap());
-                let p_ver = u64::from_le_bytes(slice[0x10..0x18].try_into().unwrap());
-                let p_tit = u64::from_le_bytes(slice[0x18..0x20].try_into().unwrap());
+                let p_drv = nv_win_core::le::idx::u64(slice, 0x08);
+                let p_ver = nv_win_core::le::idx::u64(slice, 0x10);
+                let p_tit = nv_win_core::le::idx::u64(slice, 0x18);
                 if p_drv != 0 {
                     let _ = unsafe { copy_to_user(p_drv, b"621.47\0") };
                 }
@@ -1355,7 +1359,7 @@ pub(crate) unsafe fn handle_admin_rm_control_nvos54(
                     let _ = unsafe { copy_to_user(p_tit, b"nvdriver-windows\0") };
                 }
             } else if req.cmd == 0x0000_0202 && psize >= 0x28 {
-                let p_name = u64::from_le_bytes(slice[0x10..0x18].try_into().unwrap());
+                let p_name = nv_win_core::le::idx::u64(slice, 0x10);
                 if p_name != 0 {
                     let name = if !ctx_ptr.is_null() {
                         unsafe { (*ctx_ptr).adapter.identity }
@@ -1400,13 +1404,13 @@ pub(crate) fn refuse_unelevated_set(buf: &mut [u8]) -> bool {
     if buf.len() < ESC + 0x3c {
         return false;
     }
-    let eid = u32::from_le_bytes(buf[ESC + 0x10..ESC + 0x14].try_into().unwrap());
+    let eid = nv_win_core::le::idx::u32(buf, ESC + 0x10);
     let status_off = match eid {
         0x0500_002b => ESC + 0x40,
         0x0500_0024 => ESC + 0x4c,
         _ => return false,
     };
-    let cmd = u32::from_le_bytes(buf[ESC + 0x38..ESC + 0x3c].try_into().unwrap());
+    let cmd = nv_win_core::le::idx::u32(buf, ESC + 0x38);
     if !nv_win_core::rmapi::set_gate::is_set_control(cmd) {
         return false;
     }
@@ -1563,17 +1567,15 @@ unsafe fn handle_admin_device_control(irp: *mut Irp) -> NtStatusRaw {
     let (esc_id, esc_sub) = if ioctl == IOCTL_NV_ADMIN_ESCAPE && buf.len() >= 0x3c {
         // NvAdminIoctlHeader is 12 bytes (0x00..0x0c); NvlEscapeHeader starts at +0x0c:
         // +0x0c: sig, +0x10: ver, +0x14: size, +0x18: client_sig, +0x1c: escape_id, +0x3c: payload
-        let eid = u32::from_le_bytes(buf[0x1c..0x20].try_into().unwrap());
+        let eid = nv_win_core::le::idx::u32(buf, 0x1c);
         let sub = match eid {
-            0x0500_002b | 0x0500_0024 if buf.len() >= 0x48 => {
-                u32::from_le_bytes(buf[0x44..0x48].try_into().unwrap())
-            }
+            0x0500_002b | 0x0500_0024 if buf.len() >= 0x48 => nv_win_core::le::idx::u32(buf, 0x44),
             0x0500_0003 | 0x0500_000a | 0x0500_001d | 0x0500_0022 | 0x0500_002a
                 if buf.len() >= 0x4c =>
             {
-                u32::from_le_bytes(buf[0x48..0x4c].try_into().unwrap())
+                nv_win_core::le::idx::u32(buf, 0x48)
             }
-            _ => u32::from_le_bytes(buf[0x0c..0x10].try_into().unwrap()),
+            _ => nv_win_core::le::idx::u32(buf, 0x0c),
         };
         (eid, sub)
     } else {
@@ -1584,8 +1586,7 @@ unsafe fn handle_admin_device_control(irp: *mut Irp) -> NtStatusRaw {
         && esc_sub == 0x0000_0135
         && crate::nt::caller_is_administrator();
     let res = if ioctl == IOCTL_NV_ADMIN_ESCAPE && refuse_unelevated_set(buf) {
-        let total =
-            NvAdminIoctlHeader::SIZE + u32::from_le_bytes(buf[8..12].try_into().unwrap()) as usize;
+        let total = NvAdminIoctlHeader::SIZE + nv_win_core::le::idx::u32(buf, 8) as usize;
         Ok(total.min(buf.len()))
     } else if ioctl == IOCTL_NV_ADMIN_ESCAPE && esc_id == esc_id::RM_CONTROL {
         unsafe { handle_admin_rm_control_nvos54(ctx_ptr, buf) }
@@ -1651,9 +1652,9 @@ unsafe fn handle_admin_device_control(irp: *mut Irp) -> NtStatusRaw {
         && esc_id == esc_id::RM_ALLOC_NVOS21
         && buf.len() >= 0x5c
     {
-        let class_id = u32::from_le_bytes(buf[0x48..0x4c].try_into().unwrap());
-        let h_new = u32::from_le_bytes(buf[0x44..0x48].try_into().unwrap());
-        let p_alloc = u64::from_le_bytes(buf[0x4c..0x54].try_into().unwrap());
+        let class_id = nv_win_core::le::idx::u32(buf, 0x48);
+        let h_new = nv_win_core::le::idx::u32(buf, 0x44);
+        let p_alloc = nv_win_core::le::idx::u64(buf, 0x4c);
         if matches!(
             class_id,
             rm_class::NV01_ROOT | rm_class::NV01_ROOT_NON_PRIV | rm_class::NV01_ROOT_CLIENT
