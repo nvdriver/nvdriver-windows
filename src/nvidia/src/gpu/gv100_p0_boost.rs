@@ -739,12 +739,18 @@ impl SavedP0State {
         }
     }
 
+    /// Returns `true` when the live GPC NAFLL `SW_FREQ_REQ` matches `self.cur_gpc_ndiv`.
+    pub fn gpc_request_confirmed(&self, regs: &mut impl RegisterIo) -> bool {
+        read_gv100_gpc_nafll_ndiv(regs) == Some(self.cur_gpc_ndiv)
+    }
+
     /// Reconciles cached live boost state after a failed runtime `boost_gv100_p0` call:
     /// marks `cur_vid_duty` unknown so `thermal_tick_gv100_p0` will re-verify and reprogram
-    /// `VID0_PWM` on the next readable tick, and refreshes `cur_gpc_ndiv` from hardware in
+    /// `VID0_PWM` on the next eligible tick, and refreshes `cur_gpc_ndiv` from hardware in
     /// case a pre-voltage clock reduction already lowered GPC.
     pub fn sync_after_failed_boost<R: RegisterIo>(&mut self, regs: &mut R) {
         self.cur_vid_duty = VID_DUTY_UNKNOWN;
+        self.fabric_pending = true;
         if let Some(live) = read_gv100_gpc_nafll_ndiv(regs) {
             if (MIN_SAFE_GPC_NDIV..=MAX_SAFE_GPC_NDIV).contains(&live) {
                 self.cur_gpc_ndiv = live;
@@ -1422,6 +1428,7 @@ pub fn thermal_tick_gv100_p0_on_rail<R: RegisterIo, D: FnMut(u32)>(
     state: &mut SavedP0State,
     volt_raised: bool,
     rail_uv: Option<u32>,
+    hold_rail: bool,
     delay_us: D,
 ) -> bool {
     if state.fabric_pending {
@@ -1436,7 +1443,7 @@ pub fn thermal_tick_gv100_p0_on_rail<R: RegisterIo, D: FnMut(u32)>(
     {
         state.max_gpc_ndiv = max_ndiv.min(state.cur_gpc_ndiv);
     }
-    let _ = thermal_tick_gv100_p0(regs, state, delay_us);
+    let _ = thermal_tick_gv100_p0(regs, state, hold_rail, delay_us);
     let held = state.max_gpc_ndiv < max_ndiv.min(state.tier.max_gpc_ndiv());
     state.max_gpc_ndiv = max_ndiv;
     held
@@ -1551,6 +1558,7 @@ pub fn sample_gv100_thermal_tier<R: RegisterIo>(
 fn thermal_tick_gv100_p0<R: RegisterIo, D: FnMut(u32)>(
     regs: &mut R,
     state: &mut SavedP0State,
+    hold_rail: bool,
     mut delay_us: D,
 ) -> Option<(u32, u32)> {
     let (temp_c, next_tier) = read_gv100_thermal_tier(regs, state.tier)?;
@@ -1558,7 +1566,7 @@ fn thermal_tick_gv100_p0<R: RegisterIo, D: FnMut(u32)>(
     state.record_thermal_tier(next_tier, false);
     let next_ndiv = state.max_gpc_ndiv.min(next_tier.max_gpc_ndiv());
     let next_duty = vid_duty_for_ndiv(next_ndiv);
-    let volt_synced = state.cur_vid_duty != VID_DUTY_UNKNOWN && state.cur_vid_duty == next_duty;
+    let skip_pwm = hold_rail || state.cur_vid_duty == next_duty;
     let live = ramp_ndiv(rd(regs, NAFLL_GPC + NAFLL_OFF_SW_FREQ_REQ))?;
     if live < next_ndiv && state.cur_gpc_ndiv == next_ndiv {
         // A lower live request alone does not schedule a thermal raise.
@@ -1567,7 +1575,7 @@ fn thermal_tick_gv100_p0<R: RegisterIo, D: FnMut(u32)>(
     if !tier_changed
         && live == next_ndiv
         && state.cur_gpc_ndiv == next_ndiv
-        && volt_synced
+        && skip_pwm
         && !state.fabric_pending
     {
         return None;
@@ -1583,14 +1591,14 @@ fn thermal_tick_gv100_p0<R: RegisterIo, D: FnMut(u32)>(
         }
         state.cur_gpc_ndiv = next_ndiv;
         state.fabric_pending = !followed;
-        if !volt_synced {
+        if !skip_pwm {
             lower_thermal_rail(regs, state, next_ndiv, &mut delay_us);
         }
-    } else if !volt_synced && live == next_ndiv && state.cur_gpc_ndiv == next_ndiv {
+    } else if !skip_pwm && live == next_ndiv && state.cur_gpc_ndiv == next_ndiv {
         lower_fabric(regs, live, &mut delay_us);
         lower_thermal_rail(regs, state, next_ndiv, &mut delay_us);
     } else {
-        if !volt_synced {
+        if !skip_pwm {
             lower_fabric(regs, live, &mut delay_us);
             if !thermal_rail_may_change(regs, state.cur_vid_duty, next_ndiv) {
                 return None;
@@ -1609,7 +1617,9 @@ fn thermal_tick_gv100_p0<R: RegisterIo, D: FnMut(u32)>(
             state.cur_vid_duty = VID_DUTY_UNKNOWN;
             return None;
         }
-        state.cur_vid_duty = next_duty;
+        if !hold_rail {
+            state.cur_vid_duty = next_duty;
+        }
         state.fabric_pending = true;
         let [x, n, s, gpc] = locked_ndivs(regs).ok()?;
         if gpc != live || !ramp_single_gpc(regs, live, next_ndiv, &mut delay_us) {
@@ -1831,6 +1841,15 @@ pub fn restore_gv100_p0<R: RegisterIo, D: FnMut(u32)>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn thermal_tick_gv100_p0<R: RegisterIo, D: FnMut(u32)>(
+        regs: &mut R,
+        state: &mut SavedP0State,
+        delay_us: D,
+    ) -> Option<(u32, u32)> {
+        super::thermal_tick_gv100_p0(regs, state, false, delay_us)
+    }
+
     use nv_win_abi::NvStatus;
     extern crate std;
     use std::collections::BTreeMap;
@@ -5004,13 +5023,15 @@ mod tests {
                 &mut saved,
                 true,
                 hot,
+                false,
                 |_| {}
             ));
             assert_eq!(saved.cur_gpc_ndiv, HOT_GPC_NDIV);
             gpu.set_rail(rail_uv);
             gpu.0.regs.insert(THERM_TEMP_C, 65);
             saved.max_gpc_ndiv = ceiling;
-            let low = thermal_tick_gv100_p0_on_rail(&mut gpu, &mut saved, true, reported, |_| {});
+            let low =
+                thermal_tick_gv100_p0_on_rail(&mut gpu, &mut saved, true, reported, false, |_| {});
             let running = (rd(&mut gpu, NAFLL_GPC + NAFLL_OFF_SW_FREQ_REQ) >> 4) & 0x1ff;
             assert_eq!(
                 (running, low),
@@ -5605,5 +5626,70 @@ mod tests {
             assert_eq!(rd(&mut gpu.inner, VID0_PWM_0) & 0xfff, orig_vid0 & 0xfff);
             assert_eq!(rd(&mut gpu.inner, VID0_PWM_1) & 0xfff, orig_vid1 & 0xfff);
         }
+    }
+
+    #[test]
+    fn gpc_request_confirmed_and_hold_rail_leave_vid_pwm_untouched() {
+        let mut gpu = MockGv100::new(BOOT0_GV100);
+        let P0BoostStatus::Boosted { mut saved, .. } =
+            boost_gv100_p0(&mut gpu, DEFAULT_P0_GPC_NDIV, |_| {})
+        else {
+            panic!("expected boost");
+        };
+        assert!(saved.gpc_request_confirmed(&mut gpu));
+
+        // Drifting live SW_FREQ_REQ must fail confirmation.
+        let orig_req = rd(&mut gpu, NAFLL_GPC + NAFLL_OFF_SW_FREQ_REQ);
+        gpu.regs.insert(
+            NAFLL_GPC + NAFLL_OFF_SW_FREQ_REQ,
+            (orig_req & !(0x1ff << 4)) | (u32::from(HOT_GPC_NDIV) << 4),
+        );
+        assert!(!saved.gpc_request_confirmed(&mut gpu));
+
+        // sync_after_failed_boost marks fabric_pending and reconciles cur_gpc_ndiv.
+        saved.fabric_pending = false;
+        saved.sync_after_failed_boost(&mut gpu);
+        assert!(saved.fabric_pending);
+        assert_eq!(saved.cur_vid_duty, VID_DUTY_UNKNOWN);
+        assert_eq!(saved.cur_gpc_ndiv, HOT_GPC_NDIV);
+        assert!(saved.gpc_request_confirmed(&mut gpu));
+
+        // Restore full boost, then run a hot thermal step with hold_rail = true:
+        // GPC steps down while VID0_PWM_1 and cur_vid_duty remain untouched.
+        gpu.regs.insert(NAFLL_GPC + NAFLL_OFF_SW_FREQ_REQ, orig_req);
+        let P0BoostStatus::Boosted { mut saved, .. } =
+            boost_gv100_p0(&mut gpu, DEFAULT_P0_GPC_NDIV, |_| {})
+        else {
+            panic!("expected boost");
+        };
+        let pwm1_before = rd(&mut gpu, VID0_PWM_1);
+        let duty_before = saved.cur_vid_duty;
+        gpu.regs.insert(THERM_TEMP_C, 82);
+        assert!(!thermal_tick_gv100_p0_on_rail(
+            &mut gpu,
+            &mut saved,
+            false,
+            None,
+            true,
+            |_| {}
+        ));
+        assert_eq!(saved.cur_gpc_ndiv, HOT_GPC_NDIV);
+        assert_eq!(rd(&mut gpu, VID0_PWM_1), pwm1_before);
+        assert_eq!(saved.cur_vid_duty, duty_before);
+
+        // Cooling back with hold_rail = true raises GPC without overwriting cur_vid_duty or VID0_PWM_1.
+        saved.cur_vid_duty = VID_DUTY_UNKNOWN;
+        gpu.regs.insert(THERM_TEMP_C, 65);
+        assert!(!thermal_tick_gv100_p0_on_rail(
+            &mut gpu,
+            &mut saved,
+            false,
+            None,
+            true,
+            |_| {}
+        ));
+        assert_eq!(saved.cur_gpc_ndiv, DEFAULT_P0_GPC_NDIV);
+        assert_eq!(rd(&mut gpu, VID0_PWM_1), pwm1_before);
+        assert_eq!(saved.cur_vid_duty, VID_DUTY_UNKNOWN);
     }
 }
