@@ -161,6 +161,25 @@ fn vsync_v3_checks_mappings_and_preserves_other_sources() {
 }
 
 #[test]
+fn the_table_leaves_control_interrupt3_empty_at_either_version() {
+    use nv_win_abi::wddm::{DXGKDDI_INTERFACE_VERSION_WDDM2_6, DXGKDDI_INTERFACE_VERSION_WDDM2_7};
+
+    for version in [
+        DXGKDDI_INTERFACE_VERSION_WDDM2_6,
+        DXGKDDI_INTERFACE_VERSION_WDDM2_7,
+    ] {
+        let mut table = Box::<DriverInitializationData>::new_uninit();
+        let table = unsafe {
+            DriverInitializationData::init_in_place(table.as_mut_ptr(), version);
+            table.assume_init()
+        };
+        assert_eq!(table.version, version);
+        assert!(table.dxgk_ddi_control_interrupt2.is_some());
+        assert!(table.dxgk_ddi_control_interrupt3.is_none());
+    }
+}
+
+#[test]
 fn non_vsync_does_not_alias_the_vsync_mask() {
     with_adapter(|ctx| {
         let a = DxgkArgControlInterrupt2 {
@@ -4887,6 +4906,126 @@ fn early_model_query_caches_the_actual_request_and_driver_caps_use_that_choice()
                 );
             }
         });
+    });
+}
+
+#[test]
+fn early_model_and_driver_caps_respect_the_registration_in_the_same_host() {
+    // Registration publishes process-wide PCI, registry and dispatch state.
+    const CASES: [&str; 9] = [
+        "missing", "2700", "0", "1", "2600", "2701", "3200", "c004", "ffffffff",
+    ];
+    const CASE_ENV: &str = "NV_MINIPORT_WDDM_TRIAL_CASE";
+    let thread = std::thread::current();
+    let args = ["--exact", thread.name().unwrap(), "--nocapture"];
+    if !std::env::args().skip(1).eq(args) || std::env::var_os(CASE_ENV).is_none() {
+        for case in CASES {
+            let child = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(args)
+                .env(CASE_ENV, case)
+                .output()
+                .unwrap();
+            assert!(child.status.success(), "{child:?}");
+            let output = std::str::from_utf8(&child.stdout).unwrap();
+            assert!(output.contains(&std::format!("registration checked {case} ")));
+            std::println!("{output}");
+        }
+        return;
+    }
+
+    let case = std::env::var(CASE_ENV).unwrap();
+    assert!(CASES.contains(&case.as_str()));
+    let trial = (case != "missing").then(|| u32::from_str_radix(&case, 16).unwrap());
+    driver_settings::tests::with_trial(trial, crate::pci::bus::tests::register_miniport);
+    assert_eq!(registered_interface(), 0xb004);
+    let mut bytes = [0; 4096];
+    let count = crate::klog::read_into(&mut bytes);
+    let log = std::str::from_utf8(&bytes[..count]).unwrap();
+    let recorded_trial = log.lines().find(|line| line.contains("TrialWddm"));
+    if let Some(value) = trial {
+        assert!(recorded_trial
+            .unwrap()
+            .contains(&std::format!("TrialWddm a=0x{value:08x} b=0x0000b004")));
+    } else {
+        assert!(recorded_trial.is_none());
+    }
+    assert!(log.contains("DxgkInit a=0x0000b004 b=0x00000000"));
+    std::println!("registration checked {case} {recorded_trial:?} CI2+ CI3- slots=7 null");
+    check_registered_model_queries();
+}
+
+fn check_registered_model_queries() {
+    const HIGH: u32 = 0x11007;
+    const LOW: u32 = 0x6011;
+    const PROFILE: u32 = 0x3200;
+    with_adapter(|ctx| {
+        ctx.platform.os = crate::dma::policy::Windows {
+            major: 10,
+            minor: 0,
+            build: 26300,
+        };
+        ctx.physical_device_object = core::ptr::dangling_mut();
+
+        // The same mock inputs do yield a higher model when passed to the
+        // selector directly without the DDI's registration clamp.
+        driver_settings::with_model(PROFILE, || {
+            let uncapped = unsafe {
+                driver_settings::DeviceModel::default().select(
+                    ctx.platform.os,
+                    ctx.physical_device_object,
+                    &UnicodeString::empty(),
+                    HIGH,
+                    false,
+                )
+            };
+            assert_eq!(uncapped, 0x2900); // DriverModel from the mock device key.
+            std::println!("uncapped request={HIGH:#x} model={uncapped:#x}");
+        });
+
+        for (first, second, expected) in [(HIGH, LOW, 0x2600), (LOW, HIGH, 0x2106)] {
+            driver_settings::with_model(PROFILE, || {
+                ctx.model = driver_settings::DeviceModel::default();
+                let mut first_input = first;
+                let mut output = 0xcccc_ccccu32;
+                let mut q = DxgkArgQueryAdapterInfo {
+                    r#type: QueryAdapterInfoType::WddmDeviceCaps as u32,
+                    _pad0: 0,
+                    input_data: from_mut(&mut first_input).cast(),
+                    input_data_size: 4,
+                    _pad1: 0,
+                    output_data: from_mut(&mut output).cast(),
+                    output_data_size: 4,
+                    flags: 0,
+                    h_kmd_process_handle: null_mut(),
+                };
+                let mut query = |q: &mut DxgkArgQueryAdapterInfo| unsafe {
+                    dxgk_ddi_query_adapter_info(from_mut(ctx).cast(), q)
+                };
+                assert_eq!(query(&mut q), 0);
+                assert_eq!(output, expected);
+
+                let mut second_input = second;
+                q.input_data = from_mut(&mut second_input).cast();
+                output = 0xcccc_cccc;
+                assert_eq!(query(&mut q), 0);
+                assert_eq!(output, expected);
+
+                let mut caps = [0xccu8; 0x200];
+                q.r#type = QueryAdapterInfoType::DriverCaps as u32;
+                q.input_data = null_mut();
+                q.input_data_size = 0;
+                q.output_data = caps.as_mut_ptr().cast();
+                q.output_data_size = caps.len() as u32;
+                assert_eq!(query(&mut q), 0);
+                let cap_model = allocation_word(&caps, 0x150);
+                assert_eq!(cap_model, expected);
+                assert_eq!(ctx.model.adapter(), expected);
+                assert_eq!(ctx.model.provider(), expected);
+                std::println!(
+                    "queries {first:#x}->{second:#x}: cached={output:#x} DriverCaps={cap_model:#x}"
+                );
+            });
+        }
     });
 }
 

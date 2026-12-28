@@ -7,6 +7,7 @@ use std::{boxed::Box, cell::RefCell, vec::Vec};
 
 #[derive(Default)]
 struct TestBus {
+    registration: Option<(u32, [bool; 7], bool, bool)>,
     fault: u32,
     mode: u32,
     callbacks: u32,
@@ -171,6 +172,9 @@ unsafe extern "system" fn read(c: Pvoid, space: u32, out: Pvoid, off: u32, n: u3
 
 #[unsafe(no_mangle)]
 unsafe extern "system" fn IofCallDriver(dev: *mut DeviceObject, irp: *mut Irp) -> i32 {
+    if dev == dxgkrnl() {
+        return NtStatus::SUCCESS.raw();
+    }
     assert_eq!(dev, top());
     // Complete and release before returning, testing the driver's IOSB
     // lifetime independently of how quickly the simulated IRP completes.
@@ -360,6 +364,48 @@ fn retained_interface_uses_pci_space_and_native_request_widths() {
 use crate::nt::{DriverObject, FileObject, UnicodeString};
 use nv_win_core::gpu::pci_inventory::Inventory;
 
+fn dxgkrnl() -> *mut DeviceObject {
+    core::ptr::without_provenance_mut(0x17300)
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "system" fn IoBuildDeviceIoControlRequest(
+    code: u32,
+    dev: *mut DeviceObject,
+    _: Pvoid,
+    _: u32,
+    out: Pvoid,
+    len: u32,
+    internal: u8,
+    _: *mut KEvent,
+    _: *mut IoStatusBlock,
+) -> *mut Irp {
+    assert_eq!(dev, dxgkrnl());
+    assert_eq!(code, nv_win_abi::wddm::IOCTL_DXGK_INITIALIZE_V2);
+    assert_eq!((len, internal), (8, 1));
+    unsafe { out.cast::<usize>().write(register as *const () as usize) };
+    core::ptr::dangling_mut()
+}
+
+unsafe extern "system" fn register(
+    _: *mut DriverObject,
+    _: *const UnicodeString,
+    data: *mut crate::dxgk::DriverInitializationData,
+) -> i32 {
+    let table = unsafe { &*data };
+    let reserved = [3, 4, 5, 6, 7, 8, 14].map(|i| table._reserved_408_480[i].is_null());
+    DEVICE.with_borrow_mut(|d| {
+        assert!(d.registration.is_none());
+        d.registration = Some((
+            table.version,
+            reserved,
+            table.dxgk_ddi_control_interrupt2.is_some(),
+            table.dxgk_ddi_control_interrupt3.is_some(),
+        ))
+    });
+    NtStatus::SUCCESS.raw()
+}
+
 #[unsafe(no_mangle)]
 unsafe extern "system" fn IoGetDeviceObjectPointer(
     path: *const UnicodeString,
@@ -368,6 +414,16 @@ unsafe extern "system" fn IoGetDeviceObjectPointer(
     device: *mut *mut DeviceObject,
 ) -> i32 {
     let path = unsafe { &*path };
+    if access == 0xc0000000 {
+        let text =
+            unsafe { core::slice::from_raw_parts(path.buffer, usize::from(path.length / 2)) };
+        assert!(text.iter().copied().eq(r"\Device\DxgKrnl".encode_utf16()));
+        unsafe {
+            *file = core::ptr::without_provenance_mut(0x17100);
+            *device = dxgkrnl();
+        }
+        return 0;
+    }
     assert_eq!(
         (path.length, path.maximum_length, access),
         (42, 42, 0x80000000)
@@ -435,15 +491,38 @@ unsafe extern "system" fn IoEnumerateDeviceObjectList(
     })
 }
 
-fn scan(fault: u32, bytes: u32, callbacks: u32) -> (NtStatus, Inventory) {
-    start(fault, 0, callbacks, bytes, 0, 7);
+fn with_survey<T>(f: impl FnOnce() -> T) -> T {
     let mut device: Box<DeviceObject> = Box::new(unsafe { core::mem::zeroed() });
     device.flags = 0x1000;
     device.driver_object = core::ptr::without_provenance_mut(0x17200);
     SURVEY.set(from_mut(&mut *device));
-    let mut result = Inventory::EMPTY;
-    let status = result.scan(&mut inventory::Pci::default());
+    let result = f();
     SURVEY.set(null_mut());
+    result
+}
+
+pub(crate) fn register_miniport() {
+    start(0, 0, 7, 256, 0, 7);
+    let mut driver: DriverObject = unsafe { core::mem::zeroed() };
+    let mut name = [65u16];
+    let path = UnicodeString {
+        length: 2,
+        maximum_length: 2,
+        buffer: name.as_mut_ptr(),
+    };
+    let status =
+        with_survey(|| unsafe { crate::dxgk::initialize_miniport_driver(&mut driver, &path) });
+    assert_eq!(status, NtStatus::SUCCESS);
+    let (version, reserved, ci2, ci3) = DEVICE.with_borrow(|d| d.registration.unwrap());
+    assert_eq!(version, 0xb004);
+    assert_eq!(reserved, [true; 7]);
+    assert!(ci2 && !ci3);
+}
+
+fn scan(fault: u32, bytes: u32, callbacks: u32) -> (NtStatus, Inventory) {
+    start(fault, 0, callbacks, bytes, 0, 7);
+    let mut result = Inventory::EMPTY;
+    let status = with_survey(|| result.scan(&mut inventory::Pci::default()));
     assert_eq!(pool_balance(), 0);
     (status, result)
 }

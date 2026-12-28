@@ -393,7 +393,7 @@ pub(super) fn with_model(value: u32, f: impl FnOnce()) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::super::boot_registry::tests as boot;
     use super::*;
     use core::ffi::c_void;
@@ -404,6 +404,21 @@ mod tests {
     // isolated WDK implementation. No system keys are opened by tests.
     std::thread_local! {
         static EVENTS:RefCell<Vec<(u32,u32)>>=const{RefCell::new(Vec::new())};
+        static TRIAL: std::cell::Cell<Option<Option<u32>>> = const { std::cell::Cell::new(None) };
+    }
+
+    pub(crate) fn with_trial(value: Option<u32>, register: impl FnOnce()) {
+        TRIAL.set(Some(value));
+        register();
+        TRIAL.set(None);
+        let expected = if let Some(v) = value {
+            std::vec![(8, KEY_READ), (9, v), (10, 0)]
+        } else {
+            std::vec![(8, KEY_READ)]
+        };
+        EVENTS.with_borrow(|events| {
+            assert!(events.iter().copied().filter(|e| e.0 >= 8).eq(expected));
+        });
     }
     fn event(kind: u32, val: u32) {
         EVENTS.with(|s| s.borrow_mut().push((kind, val)));
@@ -464,6 +479,23 @@ mod tests {
         if attrs.length != 48 || attrs.attributes != 0x240 || attrs.object_name.is_null() {
             return -1;
         }
+        if let Some(value) = TRIAL.get() {
+            let name = unsafe { &*attrs.object_name };
+            if !name.buffer.is_null() && name.length == 142 {
+                let path =
+                    unsafe { core::slice::from_raw_parts(name.buffer, name.length as usize / 2) };
+                let trial =
+                    r"\Registry\Machine\System\CurrentControlSet\Services\nvdriver_wddm\Trial";
+                if path.iter().copied().eq(trial.encode_utf16()) {
+                    event(8, access);
+                    if value.is_none() {
+                        return 0xc0000034_u32 as i32;
+                    }
+                    unsafe { *out = 0x153usize as Handle };
+                    return 0;
+                }
+            }
+        }
         unsafe {
             *out = 2usize as Handle;
         }
@@ -487,6 +519,17 @@ mod tests {
         }
         let name = unsafe { &*name };
         let text = unsafe { core::slice::from_raw_parts(name.buffer, (name.length / 2) as usize) };
+        if key as usize == 0x153 && text.iter().copied().eq("Wddm".encode_utf16()) {
+            if let Some(Some(value)) = TRIAL.get() {
+                event(9, value);
+                let p = unsafe { &mut *out.cast::<PartialValue>() };
+                p.kind = 4;
+                p.len = 4;
+                p.data[..4].copy_from_slice(&value.to_le_bytes());
+                unsafe { *used = 16 };
+                return 0;
+            }
+        }
         let names = core::iter::once(settings::VPR_PAGING_CONTEXT)
             .chain(settings::PREEMPTION_NAMES)
             .chain(["Emulator", settings::DRIVER_MODEL])
@@ -521,6 +564,10 @@ mod tests {
     }
     #[unsafe(no_mangle)]
     unsafe extern "system" fn ZwClose(key: Handle) -> i32 {
+        if key as usize == 0x153 && TRIAL.get().is_some() {
+            event(10, 0);
+            return 0;
+        }
         if let Some(status) = crate::host::worker::try_close(key) {
             return status;
         }
