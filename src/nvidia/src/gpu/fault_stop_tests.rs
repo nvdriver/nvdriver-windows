@@ -239,7 +239,7 @@ fn failed_pause_read_preempts_all_known_runlists_even_on_a_later_tick() {
 
 #[test]
 fn an_unconfirmed_release_retries_the_pause_and_refuses_to_open() {
-    for (refusals, mask) in [(1, 0x1fff), (3, 2)] {
+    for (refusals, mask) in [(1, 0x1fff), (2, 0x1fff), (3, 2)] {
         let mut card = Card::new(None);
         card.disabled = 0x1fff;
         card.reject_release_readback = true;
