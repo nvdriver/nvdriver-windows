@@ -360,10 +360,10 @@ impl<C, G, U, const NG: usize, const NC: usize, const NU: usize> Runtime<C, G, U
         if key.owner != self.owner || key.index >= self.ng {
             return Err(Error::Key);
         }
-        Ok(self.groups[key.index].as_ref().unwrap().scheduler)
+        Ok(self.groups[key.index].as_ref().ok_or(Error::Key)?.scheduler)
     }
     fn managed(&self, index: usize) -> Result<bool, Error> {
-        let g = self.groups[index].as_ref().unwrap();
+        let g = self.groups[index].as_ref().ok_or(Error::Missing)?;
         self.policy.engine_managed(g.identity.runlist, g.map)
     }
     fn pause<B: Services<C, G, U>>(
@@ -372,7 +372,7 @@ impl<C, G, U, const NG: usize, const NC: usize, const NU: usize> Runtime<C, G, U
         index: usize,
         max_polls: usize,
     ) -> Result<NvStatus, Error> {
-        let g = self.groups[index].as_mut().unwrap();
+        let g = self.groups[index].as_mut().ok_or(Error::Missing)?;
         let mut send = true;
         if g.scheduler.state == 4 {
             if g.scheduler.references != 0 {
@@ -431,7 +431,7 @@ impl<C, G, U, const NG: usize, const NC: usize, const NU: usize> Runtime<C, G, U
         io: &mut B,
         index: usize,
     ) -> Result<NvStatus, Error> {
-        let g = self.groups[index].as_mut().unwrap();
+        let g = self.groups[index].as_mut().ok_or(Error::Missing)?;
         if g.scheduler.references == 0 || g.scheduler.state != 3 {
             return Ok(NvStatus(0x40));
         }
@@ -485,15 +485,21 @@ impl<C, G, U, const NG: usize, const NC: usize, const NU: usize> Runtime<C, G, U
         if variant != RuntimeVariant::PfMonolithic {
             return Err(Error::Unsupported);
         }
-        let trigger_index = self.members[..self.nc]
+        let (trigger_index, original) = self.members[..self.nc]
             .iter()
-            .position(|m| m.as_ref().unwrap().metadata.id == trigger)
+            .enumerate()
+            .find_map(|(i, m)| {
+                m.as_ref()
+                    .filter(|m| m.metadata.id == trigger)
+                    .map(|m| (i, m.group))
+            })
             .ok_or(Error::Missing)?;
-        let original = self.members[trigger_index].as_ref().unwrap().group;
+        let group = self.groups[original].as_mut().ok_or(Error::Missing)?;
+        let member = self.members[trigger_index].as_mut().ok_or(Error::Missing)?;
         io.validate_context(
             self.policy.gpu,
-            &mut self.groups[original].as_mut().unwrap().resources,
-            &mut self.members[trigger_index].as_mut().unwrap().resources,
+            &mut group.resources,
+            &mut member.resources,
             trigger,
         )
         .map_err(Error::Backend)?;
@@ -502,12 +508,9 @@ impl<C, G, U, const NG: usize, const NC: usize, const NU: usize> Runtime<C, G, U
         self.statuses.initial = Some(if self.managed(original)? {
             self.pause(io, original, max_polls)?
         } else {
-            io.set_group_use(
-                &mut self.groups[original].as_mut().unwrap().resources,
-                false,
-                1,
-            )
-            .map_err(Error::Backend)?
+            let group = self.groups[original].as_mut().ok_or(Error::Missing)?;
+            io.set_group_use(&mut group.resources, false, 1)
+                .map_err(Error::Backend)?
         });
         self.progress.phase = Phase::MarkUsers;
         for user in self.users[..self.nu].iter_mut().flatten() {
@@ -520,7 +523,7 @@ impl<C, G, U, const NG: usize, const NC: usize, const NU: usize> Runtime<C, G, U
         let mut last_group = original;
         for index in 0..self.nc {
             self.progress.member = index;
-            let m = self.members[index].as_mut().unwrap();
+            let m = self.members[index].as_mut().ok_or(Error::Missing)?;
             last_group = m.group;
             let saved = m.binding;
             self.progress.phase = Phase::DisableChannel;
@@ -544,8 +547,8 @@ impl<C, G, U, const NG: usize, const NC: usize, const NU: usize> Runtime<C, G, U
         // while the final group enable/resume targets the original triggering group.
         if self.managed(last_group)? {
             self.progress.phase = Phase::PreemptGroup;
-            let m = self.members[self.nc - 1].as_ref().unwrap();
-            let g = self.groups[last_group].as_mut().unwrap();
+            let m = self.members[self.nc - 1].as_ref().ok_or(Error::Missing)?;
+            let g = self.groups[last_group].as_mut().ok_or(Error::Missing)?;
             self.statuses.preempt = Some(
                 io.submit(&mut g.resources, &channel_message(g.identity, m.metadata))
                     .map_err(Error::Backend)?,
@@ -554,13 +557,10 @@ impl<C, G, U, const NG: usize, const NC: usize, const NU: usize> Runtime<C, G, U
             self.statuses.resume = Some(self.resume(io, original)?);
         } else {
             self.progress.phase = Phase::EnableGroup;
+            let group = self.groups[original].as_mut().ok_or(Error::Missing)?;
             self.statuses.enable = Some(
-                io.set_group_use(
-                    &mut self.groups[original].as_mut().unwrap().resources,
-                    true,
-                    0,
-                )
-                .map_err(Error::Backend)?,
+                io.set_group_use(&mut group.resources, true, 0)
+                    .map_err(Error::Backend)?,
             );
         }
         Ok(())
