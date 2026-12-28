@@ -151,10 +151,10 @@ fn encode(command: Command, wide_signal: bool, out: &mut [u32]) -> Result<usize,
 }
 
 fn get32(p: &[u8], i: usize) -> u32 {
-    u32::from_le_bytes(p[i..i + 4].try_into().unwrap())
+    crate::le::idx::u32(p, i)
 }
 fn get64(p: &[u8], i: usize) -> u64 {
-    u64::from_le_bytes(p[i..i + 8].try_into().unwrap())
+    crate::le::idx::u64(p, i)
 }
 
 /// Validate all ranges before the caller publishes the queue slot.

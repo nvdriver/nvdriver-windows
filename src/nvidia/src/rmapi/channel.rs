@@ -214,8 +214,7 @@ impl RmServer {
                 return Ok(());
             };
             let read = |at: usize| -> Result<u32, NvStatus> {
-                let word = data.get(at..at + 4).ok_or(NvStatus::INVALID_ARGUMENT)?;
-                Ok(u32::from_le_bytes(word.try_into().unwrap()))
+                crate::le::get::u32(data, at).ok_or(NvStatus::INVALID_ARGUMENT)
             };
             let route = if family == 0xa06c {
                 Route::group(read(12)?)?

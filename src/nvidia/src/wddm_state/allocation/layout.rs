@@ -77,7 +77,7 @@ impl Metadata {
         desc.flags = self.record_word(4);
         desc.width = self.record_word(8);
         desc.height = self.record_word(12);
-        desc.size = u64::from_le_bytes(self.record[0x14..0x1c].try_into().unwrap());
+        desc.size = crate::le::idx::u64(&self.record, 0x14);
         desc.rows = desc.height;
 
         // Jump table 1418cec14. Invalid low bits fail after copying
@@ -145,7 +145,7 @@ impl Metadata {
         } else {
             0
         };
-        let tail: [u8; 12] = self.record[0x3c..0x48].try_into().unwrap();
+        let tail: [u8; 12] = core::array::from_fn(|i| self.record[0x3c + i]);
         self.record.fill(0);
         self.set_record_word(0, desc.surface_type);
         self.set_record_word(8, desc.width);

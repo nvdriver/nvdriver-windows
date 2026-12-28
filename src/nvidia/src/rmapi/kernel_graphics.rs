@@ -149,11 +149,11 @@ pub const INTERNAL_STATIC_SM_ISSUE_THROTTLE_BYTES: usize = 8 * SM_ISSUE_THROTTLE
 const INVALID_PARAM_STRUCT: NvStatus = NvStatus(0x3a);
 
 fn read_u32(buf: &[u8], off: usize) -> u32 {
-    u32::from_le_bytes(buf[off..off + 4].try_into().unwrap())
+    crate::le::idx::u32(buf, off)
 }
 
 fn write_u32(buf: &mut [u8], off: usize, val: u32) {
-    buf[off..off + 4].copy_from_slice(&val.to_le_bytes());
+    crate::le::idx::put_u32(buf, off, val);
 }
 
 /// `findSmIssueThrottleCtrl` (580.178.04 `kernel_graphics.c:3337-3353`): data of the first

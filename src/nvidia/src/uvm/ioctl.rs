@@ -529,7 +529,7 @@ pub fn put64(block: &mut [u8], offset: usize, value: u64) {
 }
 
 pub fn uuid(block: &[u8], offset: usize) -> [u8; 16] {
-    block[offset..offset + 16].try_into().unwrap()
+    core::array::from_fn(|i| block[offset + i])
 }
 
 /// `UvmGpuMappingAttributes` as the handlers read it.

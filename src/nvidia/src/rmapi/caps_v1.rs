@@ -231,16 +231,8 @@ pub fn prepare_caps_v1(cmd: u32, v1_params: &[u8]) -> Option<Result<PreparedCaps
         return Some(Err(INVALID_PARAM_STRUCT));
     }
 
-    let caps_tbl_size = u32::from_le_bytes(
-        v1_params[spec.caps_size_offset..spec.caps_size_offset + 4]
-            .try_into()
-            .unwrap(),
-    );
-    let user_caps_ptr = u64::from_le_bytes(
-        v1_params[spec.caps_ptr_offset..spec.caps_ptr_offset + 8]
-            .try_into()
-            .unwrap(),
-    );
+    let caps_tbl_size = crate::le::idx::u32(v1_params, spec.caps_size_offset);
+    let user_caps_ptr = crate::le::idx::u64(v1_params, spec.caps_ptr_offset);
 
     if user_caps_ptr == 0 || caps_tbl_size as usize != spec.caps_tbl_size {
         return Some(Err(NvStatus::INVALID_ARGUMENT));

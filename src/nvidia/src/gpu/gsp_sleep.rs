@@ -54,17 +54,17 @@ pub const RM_ARGS_SR_MIN_BYTES: usize = RM_ARGS_SR_OFFSET + 9;
 
 #[inline]
 fn rd64(buf: &[u8], off: usize) -> u64 {
-    u64::from_le_bytes(buf[off..off + 8].try_into().unwrap())
+    crate::le::idx::u64(buf, off)
 }
 
 #[inline]
 fn wr32(buf: &mut [u8], off: usize, v: u32) {
-    buf[off..off + 4].copy_from_slice(&v.to_le_bytes());
+    crate::le::idx::put_u32(buf, off, v);
 }
 
 #[inline]
 fn wr64(buf: &mut [u8], off: usize, v: u64) {
-    buf[off..off + 8].copy_from_slice(&v.to_le_bytes());
+    crate::le::idx::put_u64(buf, off, v);
 }
 
 #[inline]

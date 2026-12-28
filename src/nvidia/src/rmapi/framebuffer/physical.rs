@@ -66,7 +66,7 @@ struct Child<B> {
 impl<B: AsRef<[u8]> + AsMut<[u8]>> Child<B> {
     fn layout(&self) -> Layout {
         let b = self.record.as_ref();
-        let get = |n| u64::from_le_bytes(b[n..n + 8].try_into().unwrap());
+        let get = |n| crate::le::idx::u64(b, n);
         Layout {
             base_bytes: get(0),
             pages: get(8) as u32,

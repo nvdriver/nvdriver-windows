@@ -37,7 +37,7 @@ impl Factory {
         if p.len() != self.input_size() {
             return None;
         }
-        let word = |i: usize| u32::from_le_bytes(p[i..i + 4].try_into().unwrap());
+        let word = |i: usize| crate::le::idx::u32(p, i);
         if word(0) != 0x4e56_4441 || p[6..8] != [1, 0] || word(8) != p.len() as u32 || word(12) == 0
         {
             return None;

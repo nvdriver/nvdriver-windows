@@ -168,7 +168,7 @@ impl<I: MmioAccess, C: Clock, S: Storage<I>> Transport<'_, I, C, S> {
         if data.len() < 13 {
             return Err(NvStatus::INVALID_DATA);
         }
-        let word = |off: usize| u32::from_le_bytes(data[off..off + 4].try_into().unwrap());
+        let word = |off: usize| crate::le::idx::u32(data, off);
         let reply = FspReply {
             task_id: word(1),
             command: word(5),

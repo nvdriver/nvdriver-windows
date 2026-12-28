@@ -170,7 +170,7 @@ pub fn keeps_local_for(identity: Option<crate::gpu::ProbedIdentity>, cmd: u32) -
 /// What host RM does to a request before it is sent to the firmware.
 pub fn prepare_forward(cmd: u32, params: &mut [u8]) {
     if cmd == THERMAL_SYSTEM_EXECUTE_V2 && params.len() == THERMAL_SYSTEM_EXECUTE_V2_SIZE {
-        let count = u32::from_le_bytes(params[20..24].try_into().unwrap()).min(32) as usize;
+        let count = crate::le::idx::u32(params, 20).min(32) as usize;
         for i in 0..count {
             let executed = 24 + 44 * i + 4;
             params[executed..executed + 4].fill(0);
@@ -322,9 +322,7 @@ pub fn answer_with(cmd: u32, params: &mut [u8], host: Host) -> Option<NvStatus> 
         (NVENC_SW_SESSION_UPDATE_INFO | NVENC_SW_SESSION_UPDATE_INFO_V2, n) => {
             if n < 32 {
                 INVALID_PARAM_STRUCT
-            } else if u32::from_le_bytes(params[16..20].try_into().unwrap())
-                > NVENC_MAX_BUFFER_ENTRIES
-            {
+            } else if crate::le::idx::u32(params, 16) > NVENC_MAX_BUFFER_ENTRIES {
                 NvStatus::INVALID_ARGUMENT
             } else {
                 NvStatus::OK

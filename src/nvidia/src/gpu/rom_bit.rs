@@ -84,7 +84,7 @@ pub fn check_versions(data: &[u8], offset: u32, read_disabled: bool) -> NvStatus
             let record_offset = if format_bytes == 6 {
                 u16::from_le_bytes([entry[4], entry[5]]) as usize
             } else {
-                u32::from_le_bytes(entry[4..8].try_into().unwrap()) as usize
+                crate::le::idx::u32(entry, 4) as usize
             };
             let needed = match entry[0] {
                 b'B' => 22,
@@ -96,7 +96,7 @@ pub fn check_versions(data: &[u8], offset: u32, read_disabled: bool) -> NvStatus
                 else {
                     return NvStatus(0xffff);
                 };
-                let version = u32::from_le_bytes(record[..4].try_into().unwrap());
+                let version = crate::le::idx::u32(record, 0);
                 if entry[0] == b'B' {
                     bios = Some(version);
                 } else {

@@ -41,11 +41,11 @@ impl PteKinds {
 }
 
 fn put(p: &mut Payload, offset: usize, value: u32) {
-    p[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+    crate::le::idx::put_u32(p, offset, value);
 }
 
 fn word(p: &Payload, offset: usize) -> u32 {
-    u32::from_le_bytes(p[offset..offset + 4].try_into().unwrap())
+    crate::le::idx::u32(p, offset)
 }
 
 impl Rm {
