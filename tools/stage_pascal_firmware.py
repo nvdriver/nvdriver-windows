@@ -498,11 +498,11 @@ def load_source(path: Path) -> Source:
     try:
         data = path.read_bytes()
     except OSError as error:
-        raise SystemExit(f"{path}: cannot read ({error.strerror or error})")
+        raise SystemExit(f"{path}: cannot read ({error.strerror or error})") from error
     try:
         pe = PeImage(data)
     except ValueError as error:
-        raise SystemExit(f"{path}: {error}")
+        raise SystemExit(f"{path}: {error}") from error
     selected, missing = select(pe)
     return Source(path, data, selected, missing)
 

@@ -324,8 +324,8 @@ def extract(raw_bytes, ce_class):
 
 def run_oracle(raw_bytes, files, units, defines):
     """Build the oracle over the extracted units twice (debug assertions, then release) and return its vectors."""
-    with tempfile.TemporaryDirectory() as tmp:
-        tmp = Path(tmp)
+    with tempfile.TemporaryDirectory() as tmpdir:
+        tmp = Path(tmpdir)
         snapshot = tmp / "stock"
         for rel in CLASS_HEADERS + COMMON_HEADERS:
             dst = snapshot / rel

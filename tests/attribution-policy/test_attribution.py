@@ -4,7 +4,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 workflow = Path(__file__).resolve().parents[2] / '.github/workflows/attribution.yml'
-text = workflow.read_text().split("          python3 - <<'PYCODE'\n", 1)[1].split('          PYCODE\n', 1)[0]
+text = workflow.read_text(encoding='utf-8').split("          python3 - <<'PYCODE'\n", 1)[1].split('          PYCODE\n', 1)[0]
 namespace = {'__name__': 'attribution_test'}
 exec('\n'.join(line[10:] if line.startswith('          ') else line for line in text.splitlines()), namespace)
 

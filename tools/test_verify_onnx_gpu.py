@@ -12,7 +12,7 @@ from types import SimpleNamespace
 try:
     import verify_onnx_gpu as v
 except ImportError as e:  # numpy missing in this interpreter
-    raise unittest.SkipTest(f"verify_onnx_gpu needs numpy: {e}")
+    raise unittest.SkipTest(f"verify_onnx_gpu needs numpy: {e}") from e
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 SCRIPT = os.path.join(HERE, "verify_onnx_gpu.py")
@@ -59,7 +59,13 @@ class PlacementTests(unittest.TestCase):
 
 class ArgumentTests(unittest.TestCase):
     def run_script(self, *args: str) -> subprocess.CompletedProcess:
-        return subprocess.run([sys.executable, SCRIPT, *args], capture_output=True, text=True, timeout=120)
+        return subprocess.run(
+            [sys.executable, SCRIPT, *args],
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
 
     def test_non_positive_runs_are_rejected_before_any_work(self) -> None:
         for runs in ("0", "-3"):

@@ -173,7 +173,7 @@ def d3dcompile(src, target, entry=b"main"):
 def run(cmd, timeout=60, **kw):
     """Run a command; never raises. Returns (rc, stdout, stderr); rc is None on timeout, -1 if not startable."""
     try:
-        p = subprocess.run(cmd, capture_output=True, timeout=timeout, text=True, errors="replace",
+        p = subprocess.run(cmd, check=False, capture_output=True, timeout=timeout, text=True, errors="replace",
                            creationflags=0x08000000, **kw)
         return p.returncode, p.stdout, p.stderr
     except subprocess.TimeoutExpired as e:
@@ -193,6 +193,8 @@ def find_ffmpeg():
 
 def gpu_temp():
     rc, out, _ = run(["nvidia-smi", "--query-gpu=temperature.gpu", "--format=csv,noheader"], timeout=15)
+    if rc != 0:
+        return None
     try:
         return float(out.strip().splitlines()[0].split()[0])
     except Exception:

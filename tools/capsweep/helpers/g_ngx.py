@@ -208,7 +208,7 @@ if params:
     feature_test("ngx.dlss_ray_reconstruction", "SuperSamplingDenoising", "nvngx_dlssd.dll", "DLSS Ray Reconstruction")
 else:
     for cid in ("ngx.dlss_super_resolution", "ngx.dlss_frame_generation", "ngx.dlss_ray_reconstruction"):
-        R.add(cid, "FAIL" if ngx is not None else "FAIL", {}, "NGX did not initialise (see ngx.core_dll / ngx.d3d12_init)")
+        R.add(cid, "FAIL", {}, "NGX did not initialise (see ngx.core_dll / ngx.d3d12_init)")
 
 if ngx is not None and dev is not None:
     with R.test("ngx.shutdown") as t:
