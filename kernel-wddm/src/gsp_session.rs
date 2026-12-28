@@ -4083,18 +4083,18 @@ impl GspRuntimeSession {
             let domains = match self.clk_domains {
                 Some(d) => d,
                 None => {
-                    zero_bytes(&mut buf[..co::GET_INFO_BYTES]);
+                    zero_bytes(&mut buf[..co::GET_INFO_BYTES_R620]);
                     let st = self.forward_rm_control_obj_live(
                         bar0,
                         client,
                         subdev,
                         co::CMD_CLK_DOMAINS_GET_INFO,
-                        &mut buf[..co::GET_INFO_BYTES],
+                        &mut buf[..co::GET_INFO_BYTES_R620],
                     )?;
                     if st != NvStatus::OK {
                         return Err(st);
                     }
-                    let parsed = co::parse_prog_domains(&buf[..co::GET_INFO_BYTES])
+                    let parsed = co::parse_prog_domains_r620(&buf[..co::GET_INFO_BYTES_R620])
                         .ok_or(NvStatus::NOT_SUPPORTED)?;
                     self.clk_domains = Some(parsed);
                     parsed

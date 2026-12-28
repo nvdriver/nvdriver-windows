@@ -4,7 +4,8 @@
 //! `#![forbid(unsafe_code)]`).
 //!
 //! Wire layouts verified against stock 580.178.04 / 620.x GSP-RM:
-//! - `0x2080_9029` (`NV2080_CTRL_CMD_CLK_CLK_DOMAINS_GET_INFO`, 904 B): discovers programmable
+//! - `0x2080_9029` (`NV2080_CTRL_CMD_CLK_CLK_DOMAINS_GET_INFO`, 904 B on R580 / 908 B on R620
+//!   with an extra 4-byte field at `+0x08` shifting records to `+0x0c`): discovers programmable
 //!   `GPCCLK` (`0x1`) and `MCLK` (`0x10`) slots and their VBIOS `[min_khz, max_khz]` bounds.
 //! - `0x2080_9030` (`GET_CONTROL`, 1544 B) / `0x2080_d031` (`SET_CONTROL`, 1544 B): reads and
 //!   patches per-domain signed kHz offsets, including explicit zero-reset patching.
@@ -21,6 +22,8 @@ pub const CMD_PERF_LIMITS_SET_STATUS_V2: u32 = 0x2080_e0af;
 pub const CMD_PERF_LOCKED_CLOCKS_RESET: u32 = 0x2080_206f;
 
 pub const GET_INFO_BYTES: usize = 904;
+/// R620 (`621.47`) `0x2080_9029` reply size: 12-byte header (4-byte field at `+0x08`) + 32 x 28 B.
+pub const GET_INFO_BYTES_R620: usize = 908;
 pub const CONTROL_BYTES: usize = 1544;
 pub const PERF_LIMITS_SET_STATUS_V2_BYTES: usize = 80_904;
 pub const PERF_LIMIT_ENTRY_STRIDE: usize = 0x13c;
@@ -37,6 +40,7 @@ pub const MIN_GPC_CLK_MAX_MHZ: u32 = 210;
 pub const MAX_GPC_CLK_MAX_MHZ: u32 = 5_000;
 
 const HEADER_BYTES: usize = 8;
+const HEADER_BYTES_R620: usize = 12;
 const MAX_DOMAINS: usize = 32;
 const INFO_STRIDE: usize = 28;
 const CTRL_STRIDE: usize = 48;
@@ -159,10 +163,13 @@ pub struct AppliedOffsets {
     pub patched_mask: u32,
 }
 
-/// Parses `0x2080_9029` (`GET_INFO`, 904 B) and returns programmable GPCCLK/MCLK ranges.
 #[inline(never)]
-pub fn parse_prog_domains(info: &[u8]) -> Option<ProgDomains> {
-    if info.len() < GET_INFO_BYTES {
+fn parse_prog_domains_with_header(
+    info: &[u8],
+    header_bytes: usize,
+    min_bytes: usize,
+) -> Option<ProgDomains> {
+    if info.len() < min_bytes {
         return None;
     }
     let obj_mask = rd_u32(info, 0)?;
@@ -175,7 +182,7 @@ pub fn parse_prog_domains(info: &[u8]) -> Option<ProgDomains> {
     let mut i = 0usize;
     while i < MAX_DOMAINS {
         if (prog_mask & (1u32 << i)) != 0 {
-            let base = HEADER_BYTES + i * INFO_STRIDE;
+            let base = header_bytes + i * INFO_STRIDE;
             let domain = rd_u32(info, base + 0x04)?;
             let max_khz = rd_u32(info, base + 0x10)? as i32;
             let min_khz = rd_u32(info, base + 0x14)? as i32;
@@ -195,6 +202,20 @@ pub fn parse_prog_domains(info: &[u8]) -> Option<ProgDomains> {
         i += 1;
     }
     Some(out)
+}
+
+/// Parses an R580 `0x2080_9029` (`GET_INFO`, 904 B, records at `+0x08`) reply and returns
+/// programmable GPCCLK/MCLK ranges.
+#[inline(never)]
+pub fn parse_prog_domains(info: &[u8]) -> Option<ProgDomains> {
+    parse_prog_domains_with_header(info, HEADER_BYTES, GET_INFO_BYTES)
+}
+
+/// Parses an R620 `0x2080_9029` (`GET_INFO`, 908 B, 4-byte field at `+0x08`, records at `+0x0c`)
+/// reply and returns programmable GPCCLK/MCLK ranges (`#267`).
+#[inline(never)]
+pub fn parse_prog_domains_r620(info: &[u8]) -> Option<ProgDomains> {
+    parse_prog_domains_with_header(info, HEADER_BYTES_R620, GET_INFO_BYTES_R620)
 }
 
 /// Prepares a `0x2080_9030` (`GET_CONTROL`, 1544 B) request buffer with the
@@ -753,6 +774,85 @@ mod tests {
         wr_u32(&mut buf, 0x08, 0x0000_0101);
         wr_u32(&mut buf, 0x38, 0x0000_0101);
         buf
+    }
+
+    #[test]
+    fn parses_r620_908_byte_domains_measured_on_gb202() {
+        // Measured RTX 5090 (GB202) stock 621.47 0x2080_9029 reply (#267):
+        // 908 bytes = 12-byte header (extra u32 = 1 at +0x08) + 32 x 28-byte records.
+        let mut info = [0u8; GET_INFO_BYTES_R620];
+        wr_u32(&mut info, 0x00, 0x0000_00ff);
+        wr_u32(&mut info, 0x04, 0x0000_0003);
+        wr_u32(&mut info, 0x08, 0x0000_0001);
+        // Slot 0 at +0x0c: GPCCLK [-1_000_000, +1_000_000] kHz
+        wr_u32(&mut info, 0x0c, 0x0000_0101);
+        wr_u32(&mut info, 0x10, CLK_DOMAIN_GPCCLK);
+        wr_u32(&mut info, 0x14, 0x0000_0001);
+        wr_u32(&mut info, 0x1c, 1_000_000u32);
+        wr_u32(&mut info, 0x20, (-1_000_000i32) as u32);
+        wr_u32(&mut info, 0x24, 0x0000_7e00);
+        // Slot 1 at +0x28: MCLK [-1_000_000, +3_000_000] kHz
+        wr_u32(&mut info, 0x28, 0x0000_0101);
+        wr_u32(&mut info, 0x2c, CLK_DOMAIN_MCLK);
+        wr_u32(&mut info, 0x30, 0x0000_0004);
+        wr_u32(&mut info, 0x38, 3_000_000u32);
+        wr_u32(&mut info, 0x3c, (-1_000_000i32) as u32);
+        wr_u32(&mut info, 0x40, 0x0000_837f);
+
+        let domains = parse_prog_domains_r620(&info).expect("valid 908-byte R620 info");
+        assert_eq!(domains.prog_mask, 0x0000_0003);
+        assert_eq!(
+            domains.gpc,
+            Some(DomainRange {
+                index: 0,
+                min_khz: -1_000_000,
+                max_khz: 1_000_000,
+            })
+        );
+        assert_eq!(
+            domains.mclk,
+            Some(DomainRange {
+                index: 1,
+                min_khz: -1_000_000,
+                max_khz: 3_000_000,
+            })
+        );
+
+        // Using the 8-byte R580 parser on a 908-byte R620 reply reads 4 bytes early and misses both domains.
+        let misparsed = parse_prog_domains(&info).expect("len >= 904");
+        assert_eq!(misparsed.gpc, None);
+        assert_eq!(misparsed.mclk, None);
+
+        // Short buffers (< 908 B, including 904 B R580 replies) are rejected by parse_prog_domains_r620.
+        assert_eq!(parse_prog_domains_r620(&info[..GET_INFO_BYTES]), None);
+        assert_eq!(
+            parse_prog_domains_r620(&info[..GET_INFO_BYTES_R620 - 1]),
+            None
+        );
+
+        // Round-trip: pre_gsp_clk_domains_info in 908-byte R620 mode parses identically via parse_prog_domains_r620.
+        let mut pre_gsp = [0u8; GET_INFO_BYTES_R620];
+        assert_eq!(
+            pre_gsp_clk_domains_info(CLK_DOMAIN_GPCCLK, &mut pre_gsp),
+            nv_win_abi::NvStatus::OK
+        );
+        let pre_domains = parse_prog_domains_r620(&pre_gsp).expect("valid 908-byte pre-GSP info");
+        assert_eq!(
+            pre_domains.gpc,
+            Some(DomainRange {
+                index: 0,
+                min_khz: 0,
+                max_khz: 0,
+            })
+        );
+        assert_eq!(
+            pre_domains.mclk,
+            Some(DomainRange {
+                index: 1,
+                min_khz: 0,
+                max_khz: 0,
+            })
+        );
     }
 
     #[test]

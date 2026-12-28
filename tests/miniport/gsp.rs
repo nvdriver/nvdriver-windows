@@ -7724,7 +7724,7 @@ fn cuda_limit_control_translates_refcounts_and_disables_on_teardown() {
 fn clock_offsets_discover_apply_restore_and_preserve_underclock() {
     use nv_win_core::gpu::gsp_clk_offset::{
         CLK_DOMAIN_GPCCLK, CLK_DOMAIN_MCLK, CMD_CLK_DOMAINS_GET_CONTROL, CMD_CLK_DOMAINS_GET_INFO,
-        CMD_CLK_DOMAINS_SET_CONTROL, CONTROL_BYTES, GET_INFO_BYTES,
+        CMD_CLK_DOMAINS_SET_CONTROL, CONTROL_BYTES, GET_INFO_BYTES_R620,
     };
     use nv_win_core::gpu::gsp_rpc::{
         func, pack_message_620, RmControlHeader, RpcHeader, NVDM_TYPE_RM_RPC,
@@ -7764,12 +7764,14 @@ fn clock_offsets_discover_apply_restore_and_preserve_underclock() {
             slot + count
         };
 
-    // Build 0x2080_9029 GET_INFO: GPCCLK at slot 0 ([-500, +300] MHz), MCLK at slot 4 ([-1000, +1500] MHz).
-    let mut info = [0u8; GET_INFO_BYTES];
+    // Build R620 0x2080_9029 GET_INFO (908 B, 12-byte header with +0x08 = 1):
+    // GPCCLK at slot 0 ([-500, +300] MHz), MCLK at slot 4 ([-1000, +1500] MHz).
+    let mut info = [0u8; GET_INFO_BYTES_R620];
     info[0..4].copy_from_slice(&0x11u32.to_le_bytes()); // objMask: slots 0 and 4
     info[4..8].copy_from_slice(&0x11u32.to_le_bytes()); // prog_mask: slots 0 and 4
+    info[8..12].copy_from_slice(&1u32.to_le_bytes()); // R620 extra header u32
     let put_info = |buf: &mut [u8], idx: usize, domain: u32, min_khz: i32, max_khz: i32| {
-        let off = 8 + idx * 28;
+        let off = 12 + idx * 28;
         buf[off..off + 4].copy_from_slice(&0x03u32.to_le_bytes()); // 3X_PROG
         buf[off + 4..off + 8].copy_from_slice(&domain.to_le_bytes());
         buf[off + 16..off + 20].copy_from_slice(&(max_khz as u32).to_le_bytes());
@@ -7815,6 +7817,21 @@ fn clock_offsets_discover_apply_restore_and_preserve_underclock() {
     assert_eq!(applied.patched_mask, 3);
     assert_eq!(s.clock_override_state(), (150, -200, 0));
     assert_eq!(s.rpc_seq, 3);
+    // Verify the outgoing 0x2080_9029 GET_INFO request (cmdq slot 0) used the R620 908-byte size.
+    let info_hdr_off = s.queues.cmdq_entry(0) as usize + MSG_ELEM_HDR_620_NO_ENC + RPC_HEADER_BYTES;
+    let mem0 = unsafe { s.shm_dma.as_ref().unwrap().as_bytes() };
+    let sent_info_cmd = u32::from_le_bytes(
+        mem0[info_hdr_off + 8..info_hdr_off + 12]
+            .try_into()
+            .unwrap(),
+    );
+    let sent_info_size = u32::from_le_bytes(
+        mem0[info_hdr_off + 16..info_hdr_off + 20]
+            .try_into()
+            .unwrap(),
+    );
+    assert_eq!(sent_info_cmd, CMD_CLK_DOMAINS_GET_INFO);
+    assert_eq!(sent_info_size, GET_INFO_BYTES_R620 as u32);
 
     // Idempotent repeat sends zero RPCs.
     let noop = s.apply_clock_offsets_live(&mut f.bar, 150, -200).unwrap();
@@ -7862,7 +7879,7 @@ fn clock_offsets_discover_apply_restore_and_preserve_underclock() {
 fn full_cmdq_underclock_send_failure_does_not_mark_uncertain_or_clear_underclock() {
     use nv_win_core::gpu::gsp_clk_offset::{
         CLK_DOMAIN_GPCCLK, CLK_DOMAIN_MCLK, CMD_CLK_DOMAINS_GET_CONTROL, CMD_CLK_DOMAINS_GET_INFO,
-        CMD_CLK_DOMAINS_SET_CONTROL, CONTROL_BYTES, GET_INFO_BYTES,
+        CMD_CLK_DOMAINS_SET_CONTROL, CONTROL_BYTES, GET_INFO_BYTES_R620,
     };
     use nv_win_core::gpu::gsp_rpc::{
         func, pack_message_620, RmControlHeader, RpcHeader, NVDM_TYPE_RM_RPC,
@@ -7902,14 +7919,15 @@ fn full_cmdq_underclock_send_failure_does_not_mark_uncertain_or_clear_underclock
             slot + count
         };
 
-    let mut info = [0u8; GET_INFO_BYTES];
+    let mut info = [0u8; GET_INFO_BYTES_R620];
     info[0..4].copy_from_slice(&0x11u32.to_le_bytes());
     info[4..8].copy_from_slice(&0x11u32.to_le_bytes());
+    info[8..12].copy_from_slice(&1u32.to_le_bytes());
     for (idx, domain, min_khz, max_khz) in [
         (0usize, CLK_DOMAIN_GPCCLK, -500_000i32, 300_000i32),
         (4usize, CLK_DOMAIN_MCLK, -1_000_000i32, 1_500_000i32),
     ] {
-        let off = 8 + idx * 28;
+        let off = 12 + idx * 28;
         info[off..off + 4].copy_from_slice(&0x03u32.to_le_bytes());
         info[off + 4..off + 8].copy_from_slice(&domain.to_le_bytes());
         info[off + 16..off + 20].copy_from_slice(&(max_khz as u32).to_le_bytes());

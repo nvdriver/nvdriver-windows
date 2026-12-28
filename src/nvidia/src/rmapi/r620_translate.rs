@@ -246,7 +246,7 @@ pub const SIZE_610_CLK_DOMAINS_GET_INFO: usize = 12_336;
 /// to 908 B (R620) with a 4-byte field inserted at `+0x08` (`client_path` byte at `+0x08`).
 pub const CMD_CLK_CLIENT_DOMAINS_GET_INFO: u32 = crate::rmapi::ctrl_ext4::CMD_CLK_9029;
 pub const SIZE_580_CLK_CLIENT_DOMAINS_INFO: usize = crate::gpu::gsp_clk_offset::GET_INFO_BYTES;
-pub const SIZE_620_CLK_CLIENT_DOMAINS_INFO: usize = 908;
+pub const SIZE_620_CLK_CLIENT_DOMAINS_INFO: usize = crate::gpu::gsp_clk_offset::GET_INFO_BYTES_R620;
 pub const CLK_CLIENT_DOMAINS_RECORDS_580: usize = 0x08;
 pub const CLK_CLIENT_DOMAINS_RECORDS_620: usize = 0x0c;
 
