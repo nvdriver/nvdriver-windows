@@ -273,10 +273,9 @@ impl Channel {
         };
         let result = match (
             descriptors.as_mut().get_mut(..80),
-            block.as_mut().get_mut(..376),
+            block.as_mut().first_chunk_mut::<376>(),
         ) {
-            (Some(d), Some(b)) => {
-                let params: &mut [u8; 376] = b.try_into().unwrap();
+            (Some(d), Some(params)) => {
                 pointer(d, 0, params);
                 put(d, 8, Scratch::Parameters.tag());
                 self.construct(p, owner, cfg, handle, params)

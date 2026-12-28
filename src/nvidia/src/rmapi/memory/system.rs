@@ -76,7 +76,7 @@ fn system(packet: &mut [u8; 48], mut send: impl FnMut(Request<'_>) -> NvStatus) 
         return NvStatus::NOT_SUPPORTED;
     }
     let flags = word(packet, 16);
-    let bytes = u64::from_le_bytes(packet[32..40].try_into().unwrap()).wrapping_add(1);
+    let bytes = crate::le::idx::u64(packet, 32).wrapping_add(1);
     let mut parameters = match parameters(flags, bytes) {
         Ok(v) => v,
         Err(status) => return status,

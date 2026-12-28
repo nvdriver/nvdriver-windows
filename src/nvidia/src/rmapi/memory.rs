@@ -47,11 +47,11 @@ pub(crate) use table::{space_pdb_key, space_sid_key};
 pub type Packet = [u8; 184];
 
 pub(in crate::rmapi) fn word(b: &[u8], i: usize) -> u32 {
-    u32::from_le_bytes(b[i..i + 4].try_into().unwrap())
+    crate::le::idx::u32(b, i)
 }
 
 pub(in crate::rmapi) fn put(b: &mut [u8], i: usize, v: u32) {
-    b[i..i + 4].copy_from_slice(&v.to_le_bytes());
+    crate::le::idx::put_u32(b, i, v);
 }
 
 pub(in crate::rmapi) fn context(object: u64) -> [u8; 40] {
@@ -262,7 +262,7 @@ impl Resource {
                 owner,
                 tag,
                 handle: word(&b, 0x2c),
-                extent: u64::from_le_bytes(b[0x58..0x60].try_into().unwrap()),
+                extent: crate::le::idx::u64(&b, 0x58),
             }),
             Some(status) => Err(Failure::Provider(status)),
         }

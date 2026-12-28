@@ -50,8 +50,8 @@ pub fn construct(
     if existing {
         return NvStatus::OK;
     }
-    let base = u64::from_le_bytes(p[..8].try_into().unwrap());
-    let limit = u64::from_le_bytes(p[8..16].try_into().unwrap());
+    let base = crate::le::idx::u64(p, 0);
+    let limit = crate::le::idx::u64(p, 8);
     let selector = word(p, 16);
     let explicit = !matches!(selector, 0 | u32::MAX);
     let mut end = 0;

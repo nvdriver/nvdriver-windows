@@ -75,8 +75,8 @@ impl Auxiliary {
         if status != Some(NvStatus::OK) {
             return Err(Failure::Backing(0, status));
         }
-        let cpu = u64::from_le_bytes(b[24..32].try_into().unwrap());
-        let limit = u64::from_le_bytes(b[32..40].try_into().unwrap());
+        let cpu = crate::le::idx::u64(&b, 24);
+        let limit = crate::le::idx::u64(&b, 32);
 
         for (i, row) in rows.iter().enumerate().skip(1) {
             let mut b = duplicate_packet(row.client, row.device, MEMORY, first.client, MEMORY);

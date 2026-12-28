@@ -90,8 +90,8 @@ fn reserve(
     }
     Ok(Reservation {
         handle: word(&b, 44),
-        address: u64::from_le_bytes(b[104..112].try_into().unwrap()),
-        extent: u64::from_le_bytes(b[88..96].try_into().unwrap()),
+        address: crate::le::idx::u64(&b, 104),
+        extent: crate::le::idx::u64(&b, 88),
     })
 }
 

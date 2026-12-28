@@ -142,7 +142,7 @@ impl Queue {
                 let status = p.system(self, &mut b);
                 if status == NvStatus::OK {
                     self.source.handle = HANDLE;
-                    self.buffer.cpu = u64::from_le_bytes(b[24..32].try_into().unwrap());
+                    self.buffer.cpu = crate::le::idx::u64(&b, 24);
                     if self.buffer.cpu != 0 {
                         return Ok(g);
                     }

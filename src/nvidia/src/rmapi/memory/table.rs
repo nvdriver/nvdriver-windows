@@ -148,10 +148,10 @@ const GIB4: u64 = 1 << 32;
 pub const FRAME: u64 = PAGE_64K;
 
 fn word(bytes: &[u8], offset: usize) -> u32 {
-    u32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap())
+    crate::le::idx::u32(bytes, offset)
 }
 fn quad(bytes: &[u8], offset: usize) -> u64 {
-    u64::from_le_bytes(bytes[offset..offset + 8].try_into().unwrap())
+    crate::le::idx::u64(bytes, offset)
 }
 fn put(bytes: &mut [u8], offset: usize, value: u32) {
     crate::le::idx::put_u32(bytes, offset, value);

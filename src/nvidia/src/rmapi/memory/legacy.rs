@@ -206,9 +206,12 @@ impl RmServer {
         class: u32,
         parameters: &[u8],
     ) -> NvStatus {
-        if class != 2 || parameters.len() != 32 {
+        if class != 2 {
             return NvStatus::NOT_SUPPORTED;
         }
+        let Ok(params): Result<&[u8; 32], _> = parameters.try_into() else {
+            return NvStatus::NOT_SUPPORTED;
+        };
         self.owned_allocation(client, parent, handle, class, |server, selected| {
             let provider = server.registration.context_dma;
             let make = |initial: &context::State, memory: Option<&Owner>| {
@@ -237,7 +240,7 @@ impl RmServer {
             context::initialize(
                 &mut None,
                 parent,
-                parameters.try_into().unwrap(),
+                params,
                 |h| {
                     let i = server.object_index(client, h)?;
                     Ok((server.objects[i].h_parent, i))
