@@ -412,9 +412,18 @@ unsafe extern "system" {
     pub fn IoAllocateIrp(stack_size: i8, charge_quota: u8) -> *mut Irp;
     pub fn IoFreeIrp(irp: *mut Irp);
     pub fn IoGetCurrentProcess() -> Pvoid;
+    pub fn IoGetRequestorProcess(irp: *mut Irp) -> Pvoid;
     pub fn IofCallDriver(device_object: *mut DeviceObject, irp: *mut Irp) -> NtStatusRaw;
     pub fn IofCompleteRequest(irp: *mut Irp, priority_boost: i8);
     pub fn ObfDereferenceObject(object: Pvoid);
+    pub fn ObReferenceObjectByHandle(
+        handle: Handle,
+        access: u32,
+        object_type: Pvoid,
+        mode: i8,
+        object: *mut Pvoid,
+        info: Pvoid,
+    ) -> NtStatusRaw;
 
     pub fn MmCopyVirtualMemory(
         source_process: Pvoid,
@@ -456,6 +465,7 @@ unsafe extern "system" {
     pub fn KfRaiseIrql(new_irql: Kirql) -> Kirql;
     pub fn KeLowerIrql(previous: Kirql);
     pub fn PsGetCurrentProcessId() -> Handle;
+    pub fn PsGetProcessId(process: Pvoid) -> Handle;
     pub fn PsSetCreateProcessNotifyRoutineEx(
         notify_routine: CreateProcessNotifyEx,
         remove: u8,
@@ -594,6 +604,34 @@ unsafe extern "system" {
     pub fn RtlGetVersion(version: *mut OsVersionInfoEx) -> NtStatusRaw;
 
     pub fn ZwClose(handle: Handle) -> NtStatusRaw;
+    pub fn ZwCreateSection(
+        section: *mut Handle,
+        access: u32,
+        attrs: *const ObjectAttributes,
+        size: *const i64,
+        protection: u32,
+        allocation: u32,
+        file: Handle,
+    ) -> NtStatusRaw;
+    pub fn ZwMapViewOfSection(
+        section: Handle,
+        process: Handle,
+        base: *mut Pvoid,
+        zero_bits: usize,
+        commit: usize,
+        offset: *mut i64,
+        size: *mut usize,
+        inherit: u32,
+        allocation: u32,
+        protection: u32,
+    ) -> NtStatusRaw;
+    pub fn ZwUnmapViewOfSection(process: Handle, base: Pvoid) -> NtStatusRaw;
+    pub fn MmMapViewInSystemSpace(
+        section: Pvoid,
+        base: *mut Pvoid,
+        size: *mut usize,
+    ) -> NtStatusRaw;
+    pub fn MmUnmapViewInSystemSpace(base: Pvoid) -> NtStatusRaw;
     /// WDK wdm.h, PASSIVE_LEVEL: sends the file's cached data and metadata to the disk.
     pub fn ZwFlushBuffersFile(
         file_handle: Handle,

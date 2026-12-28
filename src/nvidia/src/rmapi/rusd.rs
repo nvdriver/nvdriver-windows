@@ -23,6 +23,8 @@ pub const CMD_REQUEST_POLL_INTERVAL: u32 = 0x00de_0002;
 pub const CMD_INIT_USER_SHARED_DATA: u32 = 0x2080_0afe;
 /// `NV2080_CTRL_CMD_INTERNAL_USER_SHARED_DATA_SET_DATA_POLL`.
 pub const CMD_SET_DATA_POLL: u32 = 0x2080_0aff;
+/// 621.47 141946c10: the WDDM subscription remains live for the whole start.
+pub const WDDM_POLL_MASK: u64 = 0x5f;
 /// `NV2080_CTRL_CMD_RUSD_GET_SUPPORTED_FEATURES` on R620/R615.
 pub const CMD_GET_SUPPORTED_FEATURES_620: u32 = 0x2080_01ea;
 /// `NV2080_CTRL_CMD_RUSD_GET_SUPPORTED_FEATURES` on R580.
@@ -54,6 +56,115 @@ pub const FEATURES_GSP_CLIENT: u32 = 0x1 | 0x2;
 pub const SHARED_DATA_BYTES_580: usize = 2608;
 /// `sizeof(NV00DE_SHARED_DATA)` in R620 (`620.85.02` / `621.47`).
 pub const SHARED_DATA_BYTES_620: usize = 3184;
+
+/// One private read-only view per RM object. The miniport serializes view
+/// creation and retirement; freeing the object cancels even an in-flight map.
+pub const VIEW_SLOTS: usize = super::MAX_OBJECTS;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[repr(u8)]
+pub(super) enum View {
+    None = 0,
+    Pending,
+    Mapped,
+}
+
+impl super::RmServer {
+    fn readings_object(&self, pid: u64, client: u32, memory: u32) -> Option<usize> {
+        if pid == 0
+            || !self
+                .clients
+                .iter()
+                .any(|c| c.handle == client && c.owner == pid)
+        {
+            return None;
+        }
+        let i = self.object_index(client, memory).ok()?;
+        (self.objects[i].class_id == CLASS).then_some(i)
+    }
+
+    fn readings_slot(&self, pid: u64, client: u32, device: u32, memory: u32) -> Option<usize> {
+        let i = self.readings_object(pid, client, memory)?;
+        let parent = self.object_index(client, self.objects[i].h_parent).ok()?;
+        let subdevice = &self.objects[parent];
+        if subdevice.class_id != super::rm_class::NV20_SUBDEVICE_0
+            || subdevice.h_parent != device
+            || subdevice.subdevice_index != 0
+        {
+            return None;
+        }
+        let dev = self.object_index(client, device).ok()?;
+        (self.objects[dev].class_id == super::rm_class::NV01_DEVICE_0).then_some(i)
+    }
+
+    pub fn begin_readings_map(
+        &mut self,
+        pid: u64,
+        p: &nv_win_abi::wddm::RmMapMemory,
+    ) -> Option<usize> {
+        if p.flags != 1
+            || p.offset != 0
+            || p.length != SHARED_DATA_BYTES_620 as u64
+            || p.linear_address != 0
+        {
+            return None;
+        }
+        let i = self.readings_slot(pid, p.h_client, p.h_device, p.h_memory)?;
+        if self.objects[i].readings != View::None {
+            return None;
+        }
+        self.objects[i].readings = View::Pending;
+        Some(i)
+    }
+
+    pub fn finish_readings_map(&mut self, slot: usize, success: bool) -> bool {
+        let Some(o) = self
+            .objects
+            .get_mut(slot)
+            .filter(|o| o.readings == View::Pending)
+        else {
+            return false;
+        };
+        o.readings = if success { View::Mapped } else { View::None };
+        success
+    }
+
+    pub fn readings_mapped(&self, slot: usize) -> bool {
+        self.objects
+            .get(slot)
+            .is_some_and(|o| o.readings == View::Mapped)
+    }
+
+    pub fn readings_unmap_slot(
+        &self,
+        pid: u64,
+        p: &nv_win_abi::wddm::RmUnmapMemory,
+    ) -> Option<usize> {
+        let i = self.readings_slot(pid, p.h_client, p.h_device, p.h_memory)?;
+        (self.readings_mapped(i) && p.linear_address != 0 && p.flags == 0).then_some(i)
+    }
+
+    pub fn clear_readings_map(&mut self, slot: usize) {
+        if let Some(o) = self.objects.get_mut(slot) {
+            o.readings = View::None;
+        }
+    }
+
+    // 1402d9eb0 -> 1402d8eb0 -> 1402d90a0: union with the kernel mask.
+    // The existing subscription already covers this subset; no SET is sent.
+    pub(super) fn readings_poll(&self, client: u32, memory: u32, params: &[u8]) -> NvStatus {
+        if params.len() != 8 {
+            return status::INVALID_PARAM_STRUCT;
+        }
+        let Some(slot) = self.readings_object(self.caller, client, memory) else {
+            return status::NOT_SUPPORTED;
+        };
+        if !self.readings_mapped(slot) || crate::le::idx::u64(params, 0) & !WDDM_POLL_MASK != 0 {
+            return status::NOT_SUPPORTED;
+        }
+        status::OK
+    }
+}
 
 /// Active profile's `sizeof(NV00DE_SHARED_DATA)` in bytes.
 pub fn shared_data_bytes() -> u64 {
@@ -296,21 +407,33 @@ pub fn refresh_shadow(io: &mut impl ShadowIo) -> u32 {
         },
     ));
     for &(src_off, dst, bytes) in &SHADOW_BLOCKS {
-        published += u32::from(publish_block(
-            io,
-            SHADOW_GSP_OFFSET + src_off,
-            dst,
-            |io, src, dst| {
-                let mut i = 8usize;
-                while i < bytes {
-                    let v = io.load(src + i);
-                    io.store(dst + i, v);
-                    i += 8;
-                }
-            },
-        ));
+        published += copy_block(io, src_off, dst, bytes);
     }
     published
+}
+
+fn copy_block(io: &mut impl ShadowIo, src: usize, dst: usize, bytes: usize) -> u32 {
+    u32::from(publish_block(
+        io,
+        SHADOW_GSP_OFFSET + src,
+        dst,
+        |io, src, dst| {
+            for i in (8..bytes).step_by(8) {
+                let v = io.load(src + i);
+                io.store(dst + i, v);
+            }
+        },
+    ))
+}
+
+/// Same-layout R620 shadow. Only publish known, firmware-owned sections;
+/// the CPU memory accounting fields and the remainder of the page stay zero.
+pub fn refresh_wddm_view(io: &mut impl ShadowIo) {
+    let clocks = CLK_PUBLIC_DOMAIN_INFOS_620;
+    copy_block(io, clocks, clocks, CLK_PUBLIC_DOMAIN_INFOS_BYTES_620);
+    for &(_, offset, bytes) in &SHADOW_BLOCKS {
+        copy_block(io, offset, offset, bytes);
+    }
 }
 
 /// `RUSD_BAR1_MEMORY_INFO` (`bar1Size` and `bar1AvailSize`, KiB, at +8 and +12).

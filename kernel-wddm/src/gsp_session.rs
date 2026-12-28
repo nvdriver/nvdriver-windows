@@ -3689,7 +3689,7 @@ impl GspRuntimeSession {
         };
         send(rusd::CMD_INIT_USER_SHARED_DATA, &init)?;
         // The initial subscription has no objects. WDDM then opens class DE with mask 5Fh.
-        for mask in [0, 0x5f] {
+        for mask in [0, rusd::WDDM_POLL_MASK] {
             let request = rusd::PollRequest {
                 mask,
                 interval_ms: nv_win_core::profile::v620_85_02::PROFILE
@@ -3728,6 +3728,11 @@ impl GspRuntimeSession {
             return None;
         }
         self.rusd_dma.as_ref().map(SharedReadings)
+    }
+
+    /// Valid until the worker has joined and admin users have drained at stop.
+    pub(crate) fn readings_source(&self) -> Option<*const u8> {
+        Some(self.readings()?.0.as_ptr())
     }
 
     pub(crate) fn shared_clocks(&self) -> Option<(u32, u32, u32)> {

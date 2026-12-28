@@ -222,6 +222,7 @@ impl RmClient {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct RmObjectEntry {
     in_use: bool,
+    readings: rusd::View,
     depth: u8,
     subdevice_index: u32,
     channel_cursor: channel::Cursor,
@@ -247,6 +248,7 @@ impl RmObjectEntry {
             engine: None,
             channel_child: None,
             in_use: false,
+            readings: rusd::View::None,
             h_client: 0,
             h_parent: 0,
             h_object: 0,
@@ -1991,6 +1993,9 @@ impl RmServer {
     ) -> NvStatus {
         if let Err(st) = self.check_control_handles(h_client, h_object) {
             return st;
+        }
+        if cmd == rusd::CMD_REQUEST_DATA_POLL {
+            return self.readings_poll(h_client, h_object, params);
         }
         // Host answers of stock 621.47 (see `stock_local`). Only the time queries read the clock.
         if identity.is_none_or(|id| id.gsp_abi == crate::gpu::gsp_rpc::GspAbiVersion::R620) {

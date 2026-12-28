@@ -521,6 +521,9 @@ mod tests {
     }
     #[unsafe(no_mangle)]
     unsafe extern "system" fn ZwClose(key: Handle) -> i32 {
+        if crate::dxgk::readings::tests::close_section(key) {
+            return 0;
+        }
         if let Some(status) = crate::host::worker::try_close(key) {
             return status;
         }

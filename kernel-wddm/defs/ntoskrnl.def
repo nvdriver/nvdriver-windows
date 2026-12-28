@@ -14,6 +14,7 @@ EXPORTS
     IoFreeIrp
     IoGetAttachedDeviceReference
     IoGetCurrentProcess
+    IoGetRequestorProcess
     IoGetDeviceAttachmentBaseRef
     IoGetDeviceObjectPointer
     IoGetDeviceProperty
@@ -53,13 +54,16 @@ EXPORTS
     MmMapIoSpace
     MmMapIoSpaceEx
     MmMapLockedPagesSpecifyCache
+    MmMapViewInSystemSpace
     MmUnmapIoSpace
     MmUnmapLockedPages
+    MmUnmapViewInSystemSpace
     ObReferenceObjectByHandle
     ObfDereferenceObject
     PsCreateSystemThread
     PsGetCurrentProcessId
     PsGetCurrentThread
+    PsGetProcessId
     PsSetCreateProcessNotifyRoutineEx
     PsTerminateSystemThread
     RtlAnsiStringToUnicodeString
@@ -75,11 +79,14 @@ EXPORTS
     SeTokenIsAdmin
     ZwClose
     ZwCreateFile
+    ZwCreateSection
     ZwEnumerateValueKey
     ZwFlushBuffersFile
+    ZwMapViewOfSection
     ZwOpenKey
     ZwQueryInformationFile
     ZwQueryKey
     ZwQueryValueKey
     ZwReadFile
+    ZwUnmapViewOfSection
     ZwWriteFile

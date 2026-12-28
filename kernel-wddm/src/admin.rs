@@ -257,6 +257,13 @@ impl Drop for AdapterUse {
     }
 }
 
+/// KMT mappings need the same lifetime as the admin path once the spinlocks drop.
+pub(crate) fn complete_readings_escape(ctx: *mut WddmAdapterContext, buf: &mut [u8]) {
+    if let Some(adapter) = AdapterUse::enter().filter(|a| a.0 == ctx) {
+        unsafe { crate::dxgk::readings::complete(adapter.0, buf) };
+    }
+}
+
 /// Wait until no request of this control device uses an adapter context.
 /// Call after [`clear_active_adapter_ctx`], before unmapping BAR0 or
 /// freeing the context. The requests are bounded, so the wait ends.
@@ -1145,7 +1152,12 @@ pub(crate) unsafe fn handle_admin_rm_control_nvos54(
                 } else {
                     unsafe { (*gsp_ptr).recovery.action() }
                 });
-                rm_server.with_caller_priv(0, caller_admin, |server| {
+                let caller = if req.cmd == nv_win_core::rmapi::rusd::CMD_REQUEST_DATA_POLL {
+                    process_exit::current_process()
+                } else {
+                    0
+                };
+                rm_server.with_caller_priv(caller, caller_admin, |server| {
                     server.dispatch_control_params(
                         identity,
                         req.h_client,
@@ -1515,6 +1527,20 @@ unsafe fn handle_admin_device_control(irp: *mut Irp) -> NtStatusRaw {
             })
         }
     };
+
+    // NVML maps over NvAdminDevice even when it allocated the object via KMT.
+    if res.is_ok()
+        && ioctl == IOCTL_NV_ADMIN_ESCAPE
+        && mode == 1
+        && !ctx_ptr.is_null()
+        && crate::dxgk::readings::is_view_escape(esc_id)
+        && unsafe { crate::nt::IoGetRequestorProcess(irp) == crate::nt::IoGetCurrentProcess() }
+    {
+        let n = nv_win_core::le::idx::u32(buf, 8) as usize;
+        if let Some(escape) = buf[NvAdminIoctlHeader::SIZE..].get_mut(..n) {
+            unsafe { crate::dxgk::readings::complete(ctx_ptr, escape) };
+        }
+    }
 
     // For pointer-based root client allocation (`0x05000003`), write the allocated
     // `h_client` into `*pAllocParms` back at PASSIVE_LEVEL so `nvml.dll` / `nvcuda64.dll` receive it.

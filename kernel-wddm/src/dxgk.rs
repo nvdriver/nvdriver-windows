@@ -19,6 +19,8 @@ mod paging_sync;
 mod poller;
 #[path = "dxgk/present.rs"]
 mod present;
+#[path = "dxgk/readings.rs"]
+pub(crate) mod readings;
 
 #[path = "cpu_sample.rs"]
 mod cpu_sample;
@@ -558,6 +560,7 @@ pub struct WddmAdapterContext {
     pub gsp_session: *mut GspRuntimeSession,
     pub hw_exec: *mut HwExecManager,
     poller: poller::Worker,
+    views: readings::Views,
     pub gsp_lock: GspLock,
     // Owned by this adapter. gp_lane uses 8 * NodeOrdinal + EngineOrdinal.
     lanes: [SchedulerLane; GP_LANES],
@@ -2231,6 +2234,7 @@ unsafe extern "system" fn dxgk_ddi_add_device(
         c.state_lock.init();
         c.dispatch_mutex.init();
         c.paging_mutex.init();
+        c.views.init();
         (&raw mut c.bar1).write(crate::bar1::Bar1::new());
         c.bar1_mutex.init();
         c.paging_events.init();
@@ -3307,6 +3311,7 @@ unsafe fn stop_runtime_for(ctx_ptr: *mut WddmAdapterContext, kind: StopKind) -> 
     if retry_status != 0 {
         return retry_status;
     }
+    unsafe { readings::stop(ctx_ptr) };
     let ctx = unsafe { &mut *ctx_ptr };
     // Preserve the queried progress until StartDevice resets this adapter.
     for records in &mut ctx.tracking {
@@ -5389,6 +5394,7 @@ unsafe extern "system" fn hw_completion_poller(start_ctx: Pvoid) {
     }
     let mut last_active_us: u64 = 0;
     let mut last_retire_us: u64 = 0;
+    let mut last_readings_us: u64 = 0;
     // Completion by interrupt: the thread waits instead of polling. The
     // switch can change while the device runs (`IOCTL_NV_ADMIN_TRIAL`).
     let mut enabled = false;
@@ -5446,6 +5452,13 @@ unsafe extern "system" fn hw_completion_poller(start_ctx: Pvoid) {
         let run_retire = fences_advanced || periodic_retire;
         if run_retire {
             last_retire_us = cur_us;
+        }
+        // A busy queue can advance a fence on every pass and defer periodic retirement forever.
+        if cur_us.saturating_sub(last_readings_us)
+            >= u64::from(nv_win_core::rmapi::rusd::POLL_INTERVAL_MIN_MS) * 1000
+        {
+            last_readings_us = cur_us;
+            unsafe { readings::refresh(ptr) };
         }
         let ctx = unsafe { &mut *ptr };
         let mut any_pending = fences_pending;
@@ -9527,6 +9540,11 @@ unsafe extern "system" fn dxgk_ddi_escape(
             })
         }
     };
+    if res.is_ok() && readings::is_view_escape(esc_id) {
+        drop(_guard);
+        drop(_gsp_guard);
+        crate::admin::complete_readings_escape(ctx_ptr, buf);
+    }
     if let Err(nv_err) = res {
         klog::record(
             b"DgkEsErr",

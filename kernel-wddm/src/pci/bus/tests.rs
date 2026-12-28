@@ -220,6 +220,9 @@ unsafe extern "system" fn IofCallDriver(dev: *mut DeviceObject, irp: *mut Irp) -
 
 #[unsafe(no_mangle)]
 unsafe extern "system" fn ObfDereferenceObject(p: Pvoid) {
+    if crate::dxgk::readings::tests::release_section(p) {
+        return;
+    }
     if !SURVEY.get().is_null() && p != top().cast() {
         let op = if p as usize == 0x17100 {
             "file"
