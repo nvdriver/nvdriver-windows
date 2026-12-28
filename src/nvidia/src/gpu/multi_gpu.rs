@@ -372,7 +372,11 @@ impl FabricExportTable {
 
     /// Initializes `self` in place without placing the table on the kernel stack.
     pub fn init_in_place(&mut self) {
-        self.entries.fill(FabricExportEntry::empty());
+        // Avoid `slice::fill` which LLVM can lower to `memset` in the kernel object.
+        #[allow(clippy::manual_slice_fill)]
+        for entry in self.entries.iter_mut() {
+            *entry = FabricExportEntry::empty();
+        }
     }
 
     #[cfg(test)]

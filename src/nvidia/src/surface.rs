@@ -10,16 +10,16 @@ use nv_win_abi::NtStatus;
 type Descriptor = [u8; AllocationInput::PRIVATE_BYTES];
 
 fn put(p: &mut Descriptor, offset: usize, value: u32) {
-    p[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+    crate::le::idx::put_u32(p, offset, value);
 }
 
 fn put64(p: &mut Descriptor, offset: usize, value: u64) {
-    p[offset..offset + 8].copy_from_slice(&value.to_le_bytes());
+    crate::le::idx::put_u64(p, offset, value);
 }
 
 /// 1418c9053..90d4. The unlinked path retains a zero adapter mask.
 pub fn initialize(p: &mut Descriptor) {
-    p.fill(0);
+    crate::le::idx::zero(p);
     put(p, 0, nv_win_abi::wddm::NVL_ESC_SIGNATURE);
     put(p, 4, 0x0001_0004);
     put(p, 8, AllocationInput::PRIVATE_BYTES as u32);

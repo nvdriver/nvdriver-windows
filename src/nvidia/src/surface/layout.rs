@@ -406,7 +406,7 @@ impl Compression {
     ) -> Result<S, NvStatus> {
         let mut owner = allocate().ok_or(NvStatus::INSUFFICIENT_RESOURCES)?;
         let data = &mut owner.borrow_mut().0;
-        data.fill(0);
+        crate::le::idx::zero(data);
         match control(client, object, 0x2080_0a1c, data) {
             NvStatus::OK => Ok(owner),
             status => Err(status),
@@ -417,7 +417,7 @@ impl Compression {
     /// Leave the MMU, memory manager and override inputs intact.
     pub fn apply(&self, policy: &mut Policy, kinds: &mut Kinds) {
         policy.compression_floor = self.0[1] != 0;
-        policy.compression_quantum = u32::from_le_bytes(self.0[0x14..0x18].try_into().unwrap());
+        policy.compression_quantum = crate::le::idx::u32(&self.0, 0x14);
         kinds.disable_compression = self.0[3] != 0;
         kinds.prefer_kind_9 = self.0[4] != 0;
     }
