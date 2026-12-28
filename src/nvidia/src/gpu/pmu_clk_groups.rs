@@ -414,7 +414,7 @@ impl<'a> ClkTables<'a> {
                 } else {
                     let offset = 0x5e + slave * 4;
                     entry[offset] = bios[0];
-                    set::u16(entry, offset + 2, get::u16(bios, 1).unwrap() & 0x3fff);
+                    set::u16(entry, offset + 2, idx::u16(bios, 1) & 0x3fff);
                 }
             }
             // Zero-filled here; on captured GV100 starts, stock `_nv052695rm` copies in
@@ -524,11 +524,7 @@ impl<'a> ClkTables<'a> {
 
     fn encode_controllers(&self, out: &mut [u8]) {
         write_clk_header(out, ClkGroup::FreqController, 1, 0xff, NAFLL_COUNT as u8);
-        set::u32(
-            out,
-            0x0c,
-            u32::from(get::u16(self.controllers.header(), 4).unwrap()),
-        );
+        set::u32(out, 0x0c, u32::from(idx::u16(self.controllers.header(), 4)));
         out[0x11] = self.controllers.header()[6] & 1;
         for (i, row) in self.controllers.rows().enumerate() {
             let entry = clk_entry(out, FC_SET, i);

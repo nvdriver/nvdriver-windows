@@ -157,14 +157,8 @@ impl<B: AsRef<[u8]> + AsMut<[u8]>> Child<B> {
                 v.wrapping_add(n)
             };
         };
-        if let Some(k) = layout.group(pages.start) {
-            let groups = self
-                .groups
-                .as_mut()
-                .unwrap()
-                .as_mut()
-                .as_chunks_mut::<4>()
-                .0;
+        if let (Some(k), Some(groups)) = (layout.group(pages.start), self.groups.as_mut()) {
+            let groups = groups.as_mut().as_chunks_mut::<4>().0;
             let record = &mut groups[k];
             let alternate = single && record[0] & 1 != 0;
             let old = u16::from_le_bytes([record[2], record[3]]);

@@ -210,7 +210,7 @@ impl<T, const N: usize> Channels<T, N> {
         if self.channel_mut(token)?.recovery.is_some() {
             return Err(Error::Busy);
         }
-        Ok(self.slots[token.slot].take().unwrap().resources)
+        Ok(self.slots[token.slot].take().ok_or(Error::Token)?.resources)
     }
     /// The mask must be the actual selected RC HAL result. The engine-cache view
     /// must belong to this GPU; cross-GPU masks/caches are never silently reused.
@@ -245,14 +245,15 @@ impl<T, const N: usize> Channels<T, N> {
         )
         .map_err(Error::Original)?
         .value;
+        let rc_column = Column::new(5).map_err(Error::Original)?;
         let rc_engine = engine_discovery::translate(
             engines.records(),
             Selector::Column(Column::DESCRIPTOR, descriptor),
-            Column::new(5).unwrap(),
+            rc_column,
         )
         .map_err(Error::Original)?
         .value;
-        c.recovery = Some(Prepared {
+        let prepared = c.recovery.insert(Prepared {
             gpu: mask.gpu,
             gr_recorded: false,
             descriptor,
@@ -262,7 +263,10 @@ impl<T, const N: usize> Channels<T, N> {
             parsed: fault,
             state: RecoveryState::Prepared,
         });
-        Ok(Recovery { channel: c })
+        Ok(Recovery {
+            prepared,
+            resources: &mut c.resources,
+        })
     }
     pub fn recovery(&mut self, token: Token) -> Result<Option<&Prepared>, Error> {
         Ok(self.channel_mut(token)?.recovery.as_ref())
@@ -271,17 +275,18 @@ impl<T, const N: usize> Channels<T, N> {
 /// Exclusive actual channel resources remain owned by the registry throughout
 /// future reset operations. Dropping this borrow does not mark recovery complete.
 pub struct Recovery<'a, T> {
-    channel: &'a mut Channel<T>,
+    prepared: &'a mut Prepared,
+    resources: &'a mut T,
 }
 impl<T> Recovery<'_, T> {
     pub fn prepared(&self) -> &Prepared {
-        self.channel.recovery.as_ref().unwrap()
+        self.prepared
     }
     pub fn resources(&mut self) -> &mut T {
-        &mut self.channel.resources
+        self.resources
     }
     pub fn fail(&mut self, status: NvStatus) {
-        self.channel.recovery.as_mut().unwrap().state = RecoveryState::Failed(status);
+        self.prepared.state = RecoveryState::Failed(status);
     }
 }
 impl<R, G> Recovery<'_, super::gr_fault::Runtime<R, G>> {
@@ -300,7 +305,7 @@ impl<R, G> Recovery<'_, super::gr_fault::Runtime<R, G>> {
         if prepared.exception.0[4] & 255 == 0 {
             return Ok(Disposition::NonGpc);
         }
-        let Some(context) = self.channel.resources.gr.as_mut() else {
+        let Some(context) = self.resources.gr.as_mut() else {
             self.fail(NvStatus(0x57));
             return Err(Error::Original(NvStatus(0x57)));
         };
@@ -309,7 +314,7 @@ impl<R, G> Recovery<'_, super::gr_fault::Runtime<R, G>> {
             return Err(Error::Gpu);
         }
         context.record(&prepared.parsed);
-        self.channel.recovery.as_mut().unwrap().gr_recorded = true;
+        self.prepared.gr_recorded = true;
         Ok(Disposition::Recorded)
     }
 }

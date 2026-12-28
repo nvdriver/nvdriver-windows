@@ -286,10 +286,8 @@ impl<B: Backing, const N: usize> Ring<B, N> {
             let packet = self.queue[self.head];
             self.head = (self.head + 1) % N;
             self.count -= 1;
-            self.failed = Some(packet);
-            deferred
-                .handle(self.failed.as_ref().unwrap())
-                .map_err(Error::Backend)?;
+            let failed = self.failed.insert(packet);
+            deferred.handle(failed).map_err(Error::Backend)?;
             self.failed = None;
             self.notified_work = true;
         }

@@ -2004,7 +2004,11 @@ impl Space {
         policy: Invalidate,
     ) -> Result<(), NvStatus> {
         let range = self.ranges[entry];
-        let range_id = NonZeroU8::new((entry + 1) as u8).unwrap();
+        let range_id = entry
+            .checked_add(1)
+            .and_then(|v| u8::try_from(v).ok())
+            .and_then(NonZeroU8::new)
+            .ok_or(NvStatus::INVALID_ARGUMENT)?;
         let pending = range.kind == RangeKind::PendingHuge;
         if matches!(policy, Invalidate::Checked) {
             self.ranges[entry].checked_unmap_pending = true;
