@@ -7,6 +7,7 @@ pub mod alloc_registry;
 mod allocation;
 #[cfg(test)]
 mod allocation_tests;
+pub mod backing_set;
 mod capabilities;
 pub mod caps_v1;
 pub mod channel;
@@ -21,6 +22,7 @@ mod identity;
 pub mod memory;
 pub use identity::ControlStorage;
 mod packet;
+pub mod page_set;
 pub mod pid_info;
 pub mod process;
 pub mod recovery;
