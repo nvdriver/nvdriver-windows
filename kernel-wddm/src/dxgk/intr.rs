@@ -177,6 +177,7 @@ fn elapsed_100ns(from: u64, to: u64, hz: u64) -> u32 {
     to_100ns(to.saturating_sub(from), hz).min(u64::from(u32::MAX)) as u32
 }
 
+#[cfg_attr(test, allow(dead_code))]
 pub(crate) fn high_priority() -> bool {
     MODE.load(Ordering::Relaxed) & 9 == 9
 }

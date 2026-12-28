@@ -1152,17 +1152,17 @@ impl GspRuntimeSession {
             u64::from(bar0.read32(fsp::FSP_SCRATCH_GROUP_2)),
             u64::from(bar0.read32(0x0011_0804)),
         );
-        if log_init_put > 0 {
-            if let Some(d) = self.log_init_dma.as_ref() {
-                let p = d.as_ptr();
-                // Contiguous LOGINIT ring starts at +0x0008 right after the put pointer (+0x0000).
-                let w0 = unsafe { ptr::read_volatile(p.add(0x0008).cast::<u64>()) };
-                let w1 = unsafe { ptr::read_volatile(p.add(0x0010).cast::<u64>()) };
-                let w2 = unsafe { ptr::read_volatile(p.add(0x0018).cast::<u64>()) };
-                let w3 = unsafe { ptr::read_volatile(p.add(0x0020).cast::<u64>()) };
-                klog::record_u64x2(b"GspLogI0", w0, w1);
-                klog::record_u64x2(b"GspLogI1", w2, w3);
-            }
+        if log_init_put > 0
+            && let Some(d) = self.log_init_dma.as_ref()
+        {
+            let p = d.as_ptr();
+            // Contiguous LOGINIT ring starts at +0x0008 right after the put pointer (+0x0000).
+            let w0 = unsafe { ptr::read_volatile(p.add(0x0008).cast::<u64>()) };
+            let w1 = unsafe { ptr::read_volatile(p.add(0x0010).cast::<u64>()) };
+            let w2 = unsafe { ptr::read_volatile(p.add(0x0018).cast::<u64>()) };
+            let w3 = unsafe { ptr::read_volatile(p.add(0x0020).cast::<u64>()) };
+            klog::record_u64x2(b"GspLogI0", w0, w1);
+            klog::record_u64x2(b"GspLogI1", w2, w3);
         }
         if let Some(wm) = self.wpr_meta_dma.as_ref() {
             let p = wm.as_ptr();
@@ -1301,16 +1301,17 @@ impl GspRuntimeSession {
             let unloading = self.push_wire_gmcapi(Some(bar0), gmcapi_cmd::GSP_UNLOAD, 8, 0);
             let dl = now_us().saturating_add(5_000_000);
             while now_us() < dl {
-                if let Ok(Some(Msg620::GmcApi(hdr, _))) = self.recv_msg_620(bar0, 5000) {
-                    if hdr.command_id() == gmcapi_cmd::GSP_UNLOAD && unloading == Ok(hdr.sequence) {
-                        klog::record(
-                            b"GspUnlRx",
-                            u64::from(hdr.command),
-                            u64::from(hdr.param),
-                            hdr.sequence,
-                            0,
-                        );
-                    }
+                if let Ok(Some(Msg620::GmcApi(hdr, _))) = self.recv_msg_620(bar0, 5000)
+                    && hdr.command_id() == gmcapi_cmd::GSP_UNLOAD
+                    && unloading == Ok(hdr.sequence)
+                {
+                    klog::record(
+                        b"GspUnlRx",
+                        u64::from(hdr.command),
+                        u64::from(hdr.param),
+                        hdr.sequence,
+                        0,
+                    );
                 }
                 let cpuctl = bar0.read32(NV_PGSP_RISCV_CPUCTL);
                 if cpuctl != u32::MAX && (cpuctl & RISCV_CPUCTL_HALTED) != 0 {
@@ -2165,56 +2166,54 @@ impl GspRuntimeSession {
             &mut self.wire_buf[..16],
             fsp::NVDM_TYPE_FSP_QUERY_CAPS,
             fsp::NVDM_TYPE_FSP_R620_INIT,
-        ) {
-            if fsp::send(bar0, &self.wire_buf[..len16]).is_ok() {
-                let mut rep16 = None;
-                let dl16 = now_us().saturating_add(1_000_000);
-                while now_us() < dl16 {
-                    match fsp::take_reply(bar0) {
-                        Ok(Some(r)) => {
-                            rep16 = Some(r);
-                            break;
-                        }
-                        Ok(None) => sleep_us(1_000),
-                        Err(_) => break,
+        ) && fsp::send(bar0, &self.wire_buf[..len16]).is_ok()
+        {
+            let mut rep16 = None;
+            let dl16 = now_us().saturating_add(1_000_000);
+            while now_us() < dl16 {
+                match fsp::take_reply(bar0) {
+                    Ok(Some(r)) => {
+                        rep16 = Some(r);
+                        break;
                     }
+                    Ok(None) => sleep_us(1_000),
+                    Err(_) => break,
                 }
-                if let Some(r16) = rep16 {
-                    klog::record(
-                        b"GspFsp16",
-                        u64::from(r16.task_id),
-                        u64::from(r16.command),
-                        u64::from(r16.error),
-                        0,
-                    );
-                    if r16.error == 0 {
-                        let dl_c2 = now_us().saturating_add(1_000_000);
-                        while !fsp::can_send(bar0) && now_us() < dl_c2 {
-                            sleep_us(1_000);
-                        }
-                        if let Ok(len20) = fsp::write_nvdm_byte_packet(
-                            &mut self.wire_buf[..16],
-                            fsp::NVDM_TYPE_FSP_R620_INIT,
-                            1,
-                        ) {
-                            if fsp::send(bar0, &self.wire_buf[..len20]).is_ok() {
-                                let dl20 = now_us().saturating_add(1_000_000);
-                                while now_us() < dl20 {
-                                    match fsp::take_reply(bar0) {
-                                        Ok(Some(r20)) => {
-                                            klog::record(
-                                                b"GspFsp20",
-                                                u64::from(r20.task_id),
-                                                u64::from(r20.command),
-                                                u64::from(r20.error),
-                                                0,
-                                            );
-                                            break;
-                                        }
-                                        Ok(None) => sleep_us(1_000),
-                                        Err(_) => break,
-                                    }
+            }
+            if let Some(r16) = rep16 {
+                klog::record(
+                    b"GspFsp16",
+                    u64::from(r16.task_id),
+                    u64::from(r16.command),
+                    u64::from(r16.error),
+                    0,
+                );
+                if r16.error == 0 {
+                    let dl_c2 = now_us().saturating_add(1_000_000);
+                    while !fsp::can_send(bar0) && now_us() < dl_c2 {
+                        sleep_us(1_000);
+                    }
+                    if let Ok(len20) = fsp::write_nvdm_byte_packet(
+                        &mut self.wire_buf[..16],
+                        fsp::NVDM_TYPE_FSP_R620_INIT,
+                        1,
+                    ) && fsp::send(bar0, &self.wire_buf[..len20]).is_ok()
+                    {
+                        let dl20 = now_us().saturating_add(1_000_000);
+                        while now_us() < dl20 {
+                            match fsp::take_reply(bar0) {
+                                Ok(Some(r20)) => {
+                                    klog::record(
+                                        b"GspFsp20",
+                                        u64::from(r20.task_id),
+                                        u64::from(r20.command),
+                                        u64::from(r20.error),
+                                        0,
+                                    );
+                                    break;
                                 }
+                                Ok(None) => sleep_us(1_000),
+                                Err(_) => break,
                             }
                         }
                     }
@@ -4527,96 +4526,94 @@ impl GspRuntimeSession {
         use nv_win_core::gpu::gsp_pointer_controls;
         use nv_win_core::gpu::gsp_rpc::GspAbiVersion;
 
-        if self.ready && buf.len() >= NVL_ESC_HEADER_BYTES {
-            if let Ok(hdr) = NvlEscapeHeader::decode(&buf[..NVL_ESC_HEADER_BYTES]) {
-                let total_size = hdr.size as usize;
-                if hdr.is_valid_signature()
-                    && hdr.escape_id == esc_id::RM_CONTROL_INLINE
-                    && total_size >= NVL_ESC_HEADER_BYTES + RmControlInlineHeader::SIZE
-                    && total_size <= buf.len()
+        if self.ready
+            && buf.len() >= NVL_ESC_HEADER_BYTES
+            && let Ok(hdr) = NvlEscapeHeader::decode(&buf[..NVL_ESC_HEADER_BYTES])
+        {
+            let total_size = hdr.size as usize;
+            if hdr.is_valid_signature()
+                && hdr.escape_id == esc_id::RM_CONTROL_INLINE
+                && total_size >= NVL_ESC_HEADER_BYTES + RmControlInlineHeader::SIZE
+                && total_size <= buf.len()
+            {
+                let payload = &mut buf[NVL_ESC_HEADER_BYTES..total_size];
+                if let Ok(mut ch) =
+                    RmControlInlineHeader::decode(&payload[..RmControlInlineHeader::SIZE])
                 {
-                    let payload = &mut buf[NVL_ESC_HEADER_BYTES..total_size];
-                    if let Ok(mut ch) =
-                        RmControlInlineHeader::decode(&payload[..RmControlInlineHeader::SIZE])
-                    {
-                        if let Err(st) = rm_server.check_control_handles(ch.h_client, ch.h_object) {
+                    if let Err(st) = rm_server.check_control_handles(ch.h_client, ch.h_object) {
+                        ch.status = st.0;
+                        let _ = ch.encode(&mut payload[..RmControlInlineHeader::SIZE]);
+                        buf[0x2c..0x30].copy_from_slice(&NVL_ESC_STATUS_SUCCESS.to_le_bytes());
+                        return Ok(total_size);
+                    }
+                    let abi = identity.map_or(GspAbiVersion::R620, |id| id.gsp_abi);
+                    let is_cpu_local = matches!(
+                        ch.cmd,
+                        0x0080_0289 // Device role from host RM
+                            | 0x2080_0142 // CPU-side timer/OS info
+                            | 0x2080_0406 // TIMER_GET_GPU_CPU_TIME_CORRELATION_INFO
+                    );
+                    let need = RmControlInlineHeader::SIZE.saturating_add(ch.params_size as usize);
+                    // 1404ad0d0 walks the list in host RM. Only a list holding
+                    // firmware-owned entries reaches GSP, with those marked.
+                    if ch.cmd == nv_win_core::rmapi::gpu_info::CMD && need <= payload.len() {
+                        let params = &mut payload[RmControlInlineHeader::SIZE..need];
+                        let uptime_s = rm_server.uptime_seconds();
+                        if let Some(st) = self.gpu_info_host_pass(bar0, params, uptime_s) {
                             ch.status = st.0;
                             let _ = ch.encode(&mut payload[..RmControlInlineHeader::SIZE]);
                             buf[0x2c..0x30].copy_from_slice(&NVL_ESC_STATUS_SUCCESS.to_le_bytes());
                             return Ok(total_size);
                         }
-                        let abi = identity.map_or(GspAbiVersion::R620, |id| id.gsp_abi);
-                        let is_cpu_local = matches!(
-                            ch.cmd,
-                            0x0080_0289 // Device role from host RM
-                                | 0x2080_0142 // CPU-side timer/OS info
-                                | 0x2080_0406 // TIMER_GET_GPU_CPU_TIME_CORRELATION_INFO
-                        );
-                        let need =
-                            RmControlInlineHeader::SIZE.saturating_add(ch.params_size as usize);
-                        // 1404ad0d0 walks the list in host RM. Only a list holding
-                        // firmware-owned entries reaches GSP, with those marked.
-                        if ch.cmd == nv_win_core::rmapi::gpu_info::CMD && need <= payload.len() {
-                            let params = &mut payload[RmControlInlineHeader::SIZE..need];
-                            let uptime_s = rm_server.uptime_seconds();
-                            if let Some(st) = self.gpu_info_host_pass(bar0, params, uptime_s) {
+                    }
+                    if !is_cpu_local
+                        && need <= payload.len()
+                        && gsp_pointer_controls::forwards_flat(abi, ch.cmd)
+                        && !nv_win_core::rmapi::stock_local::keeps_local_for(identity, ch.cmd)
+                    {
+                        let params = &mut payload[RmControlInlineHeader::SIZE..need];
+                        let sent = if ch.cmd
+                            == nv_win_core::gpu::cuda_limit::CMD_PERF_CUDA_LIMIT_SET_CONTROL
+                        {
+                            self.set_cuda_limit_for_caller(
+                                bar0,
+                                rm_server,
+                                ch.h_client,
+                                ch.h_object,
+                                params,
+                            )
+                        } else {
+                            nv_win_core::rmapi::stock_local::prepare_forward(ch.cmd, params);
+                            let vetted = self.vet_set_control(bar0, ch.cmd, params);
+                            let sent = vetted
+                                .and_then(|()| self.forward_rm_control_live(bar0, ch.cmd, params));
+                            self.note_set_result(ch.cmd, &sent);
+                            sent
+                        };
+                        match sent {
+                            Ok(st) => {
+                                let st = if ch.cmd == 0x2080_1823 {
+                                    nv_win_core::rmapi::controls::finish_bus_info(
+                                        st,
+                                        rm_server.gpu_id(),
+                                        params,
+                                    )
+                                } else {
+                                    st
+                                };
                                 ch.status = st.0;
                                 let _ = ch.encode(&mut payload[..RmControlInlineHeader::SIZE]);
                                 buf[0x2c..0x30]
                                     .copy_from_slice(&NVL_ESC_STATUS_SUCCESS.to_le_bytes());
                                 return Ok(total_size);
                             }
-                        }
-                        if !is_cpu_local
-                            && need <= payload.len()
-                            && gsp_pointer_controls::forwards_flat(abi, ch.cmd)
-                            && !nv_win_core::rmapi::stock_local::keeps_local_for(identity, ch.cmd)
-                        {
-                            let params = &mut payload[RmControlInlineHeader::SIZE..need];
-                            let sent = if ch.cmd
-                                == nv_win_core::gpu::cuda_limit::CMD_PERF_CUDA_LIMIT_SET_CONTROL
-                            {
-                                self.set_cuda_limit_for_caller(
-                                    bar0,
-                                    rm_server,
-                                    ch.h_client,
-                                    ch.h_object,
-                                    params,
-                                )
-                            } else {
-                                nv_win_core::rmapi::stock_local::prepare_forward(ch.cmd, params);
-                                let vetted = self.vet_set_control(bar0, ch.cmd, params);
-                                let sent = vetted.and_then(|()| {
-                                    self.forward_rm_control_live(bar0, ch.cmd, params)
-                                });
-                                self.note_set_result(ch.cmd, &sent);
-                                sent
-                            };
-                            match sent {
-                                Ok(st) => {
-                                    let st = if ch.cmd == 0x2080_1823 {
-                                        nv_win_core::rmapi::controls::finish_bus_info(
-                                            st,
-                                            rm_server.gpu_id(),
-                                            params,
-                                        )
-                                    } else {
-                                        st
-                                    };
-                                    ch.status = st.0;
-                                    let _ = ch.encode(&mut payload[..RmControlInlineHeader::SIZE]);
-                                    buf[0x2c..0x30]
-                                        .copy_from_slice(&NVL_ESC_STATUS_SUCCESS.to_le_bytes());
-                                    return Ok(total_size);
-                                }
-                                Err(NvStatus::NOT_SUPPORTED) => {}
-                                Err(e) => {
-                                    ch.status = e.0;
-                                    let _ = ch.encode(&mut payload[..RmControlInlineHeader::SIZE]);
-                                    buf[0x2c..0x30]
-                                        .copy_from_slice(&NVL_ESC_STATUS_SUCCESS.to_le_bytes());
-                                    return Ok(total_size);
-                                }
+                            Err(NvStatus::NOT_SUPPORTED) => {}
+                            Err(e) => {
+                                ch.status = e.0;
+                                let _ = ch.encode(&mut payload[..RmControlInlineHeader::SIZE]);
+                                buf[0x2c..0x30]
+                                    .copy_from_slice(&NVL_ESC_STATUS_SUCCESS.to_le_bytes());
+                                return Ok(total_size);
                             }
                         }
                     }

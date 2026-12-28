@@ -132,14 +132,20 @@ impl Shared {
     /// Writes the state report. `None` when `out` is too small.
     pub(crate) fn report(&self, out: &mut [u8]) -> Option<usize> {
         let out = out.get_mut(..STATE_WORDS * 4)?;
-        for (i, (bytes, word)) in out.chunks_exact_mut(4).zip(&self.words).enumerate() {
+        for (i, (bytes, word)) in out
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .zip(&self.words)
+            .enumerate()
+        {
             let value = match i {
                 W_VERSION => VERSION,
                 W_BLOCKED => self.blocked.load(Ordering::Acquire),
                 W_REFUSED => self.refused.load(Ordering::Relaxed),
                 _ => word.load(Ordering::Relaxed),
             };
-            bytes.copy_from_slice(&value.to_le_bytes());
+            *bytes = value.to_le_bytes();
         }
         Some(STATE_WORDS * 4)
     }

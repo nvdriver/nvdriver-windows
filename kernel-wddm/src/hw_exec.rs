@@ -98,6 +98,7 @@ const KMD_ZCULL_VA_END: u64 = KMD_VA_BASE;
 ///
 /// GR global buffers in local video memory (IDs 3..7).
 const KMD_GR_FB_BASE: u64 = 0x0000_0007_8000_0000;
+type PromotedGrCtx = (Option<DmaAllocation>, Option<DmaAllocation>, u64, u64, bool);
 const KMD_GR_FB_END: u64 = 0x0000_0007_8400_0000;
 /// Local video memory behind the ZCull images, directly above the GR
 /// global reserve and outside the 30 GiB VidMm local segment. 621.47
@@ -1482,16 +1483,14 @@ impl HwExecManager {
         if root_pd2_pa == 0 || root_pd2_pa & 0xfff != 0 {
             return None;
         }
-        for i in 0..MAX_HW_VASPACES {
-            if self.vaspaces[i].in_use && self.vaspaces[i].root_pd2_pa == root_pd2_pa {
+        for (i, vs) in self.vaspaces.iter().enumerate() {
+            if vs.in_use && vs.root_pd2_pa == root_pd2_pa {
                 return Some(i);
             }
         }
         let mut slot = None;
-        for i in 0..MAX_HW_VASPACES {
-            if !self.vaspaces[i].in_use
-                && matches!(self.vaspaces[i].paging_backing, primary::Backing::Empty)
-            {
+        for (i, vs) in self.vaspaces.iter().enumerate() {
+            if !vs.in_use && matches!(vs.paging_backing, primary::Backing::Empty) {
                 slot = Some(i);
                 break;
             }
@@ -1828,7 +1827,7 @@ impl HwExecManager {
         va_idx: usize,
         ch_idx: usize,
         chan_h: u32,
-    ) -> Option<(Option<DmaAllocation>, Option<DmaAllocation>, u64, u64, bool)> {
+    ) -> Option<PromotedGrCtx> {
         if !unsafe { self.ensure_gr_global_ctx(gsp, bar0) } {
             return None;
         }
@@ -1859,14 +1858,14 @@ impl HwExecManager {
         // Ensure GPU-global GR buffers are mapped into `va_idx` (once per VASpace).
         let mut g = 0usize;
         while g < GR_GLOBAL_COUNT {
-            if self.vaspaces[va_idx].global_gr_vas[g] == 0 {
-                if let Some((pa, sz)) = self.gr_global.backing(g) {
-                    let alignment = self.gr_global.specs[g].alignment;
-                    let is_vram = self.gr_global.is_vram(g);
-                    self.vaspaces[va_idx].global_gr_vas[g] = unsafe {
-                        self.alloc_and_map_gr_va(va_idx, pa, sz as usize, alignment, is_vram)?
-                    };
-                }
+            if self.vaspaces[va_idx].global_gr_vas[g] == 0
+                && let Some((pa, sz)) = self.gr_global.backing(g)
+            {
+                let alignment = self.gr_global.specs[g].alignment;
+                let is_vram = self.gr_global.is_vram(g);
+                self.vaspaces[va_idx].global_gr_vas[g] = unsafe {
+                    self.alloc_and_map_gr_va(va_idx, pa, sz as usize, alignment, is_vram)?
+                };
             }
             g += 1;
         }
@@ -2403,10 +2402,9 @@ impl HwExecManager {
                 self.gr_partners = GrPartners::discover(&mut self.rpc_buf, |cmd, p| {
                     // Reuse the same ordered class inventory as KMT and RM.
                     if cmd == nv_win_core::rmapi::controls::cmd::NV2080_CTRL_CMD_GPU_GET_ENGINES_V2
+                        && let Some(inv) = &gsp.r620_engines
                     {
-                        if let Some(inv) = &gsp.r620_engines {
-                            return inv.write(p) == NvStatus::OK;
-                        }
+                        return inv.write(p) == NvStatus::OK;
                     }
                     let result = gsp.forward_rm_control_obj_live(bar0, client, subdev, cmd, p);
                     if !matches!(result, Ok(NvStatus::OK)) {
@@ -3986,23 +3984,30 @@ impl HwExecManager {
         let total = 16 + live * SLOT_RECORD_BYTES + spaces * VA_RECORD_BYTES;
         let out = out.get_mut(..total)?;
         let (head, body) = out.split_at_mut(16);
-        for (dst, value) in
-            head.chunks_exact_mut(4)
-                .zip([1u32, MAX_HW_CHANNELS as u32, live as u32, spaces as u32])
-        {
-            dst.copy_from_slice(&value.to_le_bytes());
+        for (dst, value) in head.as_chunks_mut::<4>().0.iter_mut().zip([
+            1u32,
+            MAX_HW_CHANNELS as u32,
+            live as u32,
+            spaces as u32,
+        ]) {
+            *dst = value.to_le_bytes();
         }
         let (slots, vas) = body.split_at_mut(live * SLOT_RECORD_BYTES);
         let in_use = self.channels.iter().enumerate().filter(|(_, c)| c.in_use);
-        for (dst, (i, c)) in slots.chunks_exact_mut(SLOT_RECORD_BYTES).zip(in_use) {
+        for (dst, (i, c)) in slots
+            .as_chunks_mut::<SLOT_RECORD_BYTES>()
+            .0
+            .iter_mut()
+            .zip(in_use)
+        {
             let words = [
                 i as u32,
                 c.context_handle,
                 c.owner_pid,
                 c.submissions.load(Ordering::Relaxed),
             ];
-            for (d, w) in dst.chunks_exact_mut(4).zip(words) {
-                d.copy_from_slice(&w.to_le_bytes());
+            for (d, w) in dst.as_chunks_mut::<4>().0.iter_mut().zip(words) {
+                *d = w.to_le_bytes();
             }
             dst[16..].copy_from_slice(&[
                 c.node_ordinal as u8,
@@ -4016,7 +4021,12 @@ impl HwExecManager {
             ]);
         }
         let in_use = self.vaspaces.iter().enumerate().filter(|(_, v)| v.in_use);
-        for (dst, (i, v)) in vas.chunks_exact_mut(VA_RECORD_BYTES).zip(in_use) {
+        for (dst, (i, v)) in vas
+            .as_chunks_mut::<VA_RECORD_BYTES>()
+            .0
+            .iter_mut()
+            .zip(in_use)
+        {
             let channels = self
                 .channels
                 .iter()
@@ -4959,27 +4969,27 @@ impl HwExecManager {
             return Ok((pa, ap));
         }
         let hi_ap = (hi >> 1) & 3;
-        if hi_ap != 0 {
-            if let Some(pt_pa) = host_pa(hi & 0x000f_ffff_ffff_f000, hi_ap) {
-                let pte_idx = ((va >> 12) & 0x1ff) as usize;
-                let pte = unsafe { Self::read_phys_u64(pt_pa, pte_idx) };
-                if (pte & 1) != 0 {
-                    let ap = (pte >> 1) & 3;
-                    let pa = (pte & 0x000f_ffff_ffff_f000) | (va & 0xfff);
-                    return Ok((pa, ap));
-                }
+        if hi_ap != 0
+            && let Some(pt_pa) = host_pa(hi & 0x000f_ffff_ffff_f000, hi_ap)
+        {
+            let pte_idx = ((va >> 12) & 0x1ff) as usize;
+            let pte = unsafe { Self::read_phys_u64(pt_pa, pte_idx) };
+            if (pte & 1) != 0 {
+                let ap = (pte >> 1) & 3;
+                let pa = (pte & 0x000f_ffff_ffff_f000) | (va & 0xfff);
+                return Ok((pa, ap));
             }
         }
         let lo_ap = (lo >> 1) & 3;
-        if lo_ap != 0 {
-            if let Some(pt_pa) = host_pa(lo & 0x000f_ffff_ffff_f000, lo_ap) {
-                let pte_idx = ((va >> 16) & 0x1f) as usize;
-                let pte = unsafe { Self::read_phys_u64(pt_pa, pte_idx) };
-                if (pte & 1) != 0 {
-                    let ap = (pte >> 1) & 3;
-                    let pa = (pte & 0x000f_ffff_ffff_0000) | (va & 0xffff);
-                    return Ok((pa, ap));
-                }
+        if lo_ap != 0
+            && let Some(pt_pa) = host_pa(lo & 0x000f_ffff_ffff_f000, lo_ap)
+        {
+            let pte_idx = ((va >> 16) & 0x1f) as usize;
+            let pte = unsafe { Self::read_phys_u64(pt_pa, pte_idx) };
+            if (pte & 1) != 0 {
+                let ap = (pte >> 1) & 3;
+                let pa = (pte & 0x000f_ffff_ffff_0000) | (va & 0xffff);
+                return Ok((pa, ap));
             }
         }
         Err(if hi_ap == 0 && lo_ap == 0 { 5 } else { 6 })
@@ -5348,11 +5358,10 @@ impl HwExecManager {
             unsafe { self.publish_group_sync(bar0, ch_idx, gate, fence_id, false, own) };
         }
         let mut any_sib_rang = sync.is_some();
-        for s in 1..lim {
+        for (s, &sc) in sub_counts.iter().enumerate().take(lim).skip(1) {
             let Some(GpRoute::Auxiliary(sib_idx)) = descriptor_route(s) else {
                 continue;
             };
-            let sc = sub_counts[s];
             if sc > 0 {
                 any_sib_rang = true;
                 self.channels[ch_idx].siblings[sib_idx].arm_fence(fence_id);
@@ -5361,17 +5370,17 @@ impl HwExecManager {
                 };
             }
         }
-        if let Some(gate) = acquire {
-            if has_main {
-                // The main range below writes GP_PUT and rings once more.
-                let own = !(gp_va != 0 && exp(EXP_ONE_MAIN_KICK));
-                trial_count(if own {
-                    TC_ACQUIRE_KICK
-                } else {
-                    TC_ACQUIRE_FOLDED
-                });
-                unsafe { self.publish_group_sync(bar0, ch_idx, gate, fence_id, true, own) };
-            }
+        if let Some(gate) = acquire
+            && has_main
+        {
+            // The main range below writes GP_PUT and rings once more.
+            let own = !(gp_va != 0 && exp(EXP_ONE_MAIN_KICK));
+            trial_count(if own {
+                TC_ACQUIRE_KICK
+            } else {
+                TC_ACQUIRE_FOLDED
+            });
+            unsafe { self.publish_group_sync(bar0, ch_idx, gate, fence_id, true, own) };
         }
 
         if (gp_va != 0 && has_main) || !setup.is_empty() || any_sib_rang {

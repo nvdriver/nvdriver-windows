@@ -271,14 +271,13 @@ impl HwVaSpace {
             super::KMD_CH_GR_VA_BASE + slot as u64 * super::KMD_CH_GR_STRIDE,
             super::KMD_CH_GR_STRIDE,
         );
-        if let Some((start, len)) = zcull {
-            if start >= KMD_ZCULL_VA_BASE
-                && start
-                    .checked_add(len)
-                    .is_some_and(|e| e <= KMD_ZCULL_VA_END)
-            {
-                self.clear_range(start, len);
-            }
+        if let Some((start, len)) = zcull
+            && start >= KMD_ZCULL_VA_BASE
+            && start
+                .checked_add(len)
+                .is_some_and(|e| e <= KMD_ZCULL_VA_END)
+        {
+            self.clear_range(start, len);
         }
         for aux in auxiliary {
             if let Some(i) = usize::from(aux).checked_sub(1) {

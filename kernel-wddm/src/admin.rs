@@ -159,8 +159,8 @@ fn trial_exchange(buf: &mut [u8], in_len: usize, live: &TrialWords) -> Result<us
         .chain(sites)
         .chain([live.mode])
         .chain(crate::dxgk::intr::COUNT.iter());
-    for (dst, word) in buf.chunks_exact_mut(4).zip(words) {
-        dst.copy_from_slice(&word.load(Ordering::Relaxed).to_le_bytes());
+    for (dst, word) in buf.as_chunks_mut::<4>().0.iter_mut().zip(words) {
+        *dst = word.load(Ordering::Relaxed).to_le_bytes();
     }
     Ok(TRIAL_REPLY_BYTES)
 }
@@ -455,9 +455,15 @@ unsafe fn handle_peek(buf: &mut [u8], in_len: usize) -> Result<usize, NtStatus> 
             if end.is_none_or(|end| end > bar0.len() as u64) {
                 return Err(NtStatus::INVALID_PARAMETER);
             }
-            for (i, out) in buf.chunks_exact_mut(4).take(words).enumerate() {
+            for (i, out) in buf
+                .as_chunks_mut::<4>()
+                .0
+                .iter_mut()
+                .take(words)
+                .enumerate()
+            {
                 let value = bar0.read32(address as u32 + (i as u32) * 4);
-                out.copy_from_slice(&value.to_le_bytes());
+                *out = value.to_le_bytes();
             }
         }
         1 => {
@@ -483,9 +489,9 @@ unsafe fn handle_peek(buf: &mut [u8], in_len: usize) -> Result<usize, NtStatus> 
                 }
                 for (value, out) in chunk[..n]
                     .iter()
-                    .zip(buf.chunks_exact_mut(4).skip(done).take(n))
+                    .zip(buf.as_chunks_mut::<4>().0.iter_mut().skip(done).take(n))
                 {
-                    out.copy_from_slice(&value.to_le_bytes());
+                    *out = value.to_le_bytes();
                 }
                 done += n;
             }

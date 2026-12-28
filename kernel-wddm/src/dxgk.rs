@@ -2318,12 +2318,11 @@ fn boot_board(
         selector: platform.hypervisor.map(|vendor| vendor as u32),
         stb: 0,
     };
-    if device.passthrough {
-        if let Some(bus) = &ctx.pci_bus {
-            if let Some(head) = bus.config_word(0).and_then(|_| bus.capabilities()) {
-                record.scan_stb(head, |off| bus.config_word(off));
-            }
-        }
+    if device.passthrough
+        && let Some(bus) = &ctx.pci_bus
+        && let Some(head) = bus.config_word(0).and_then(|_| bus.capabilities())
+    {
+        record.scan_stb(head, |off| bus.config_word(off));
     }
     let header = &ctx.pci_snapshot.config;
     let dword = |off: usize| {
@@ -2958,8 +2957,8 @@ unsafe fn start_runtime(
                 match gsp.forward_rm_control_live(&mut ctx.bar0_map, 0x2080_1206, &mut reply) {
                     Ok(nv_win_abi::NvStatus::OK) => {
                         let mut words = [0u32; 10];
-                        for (word, bytes) in words.iter_mut().zip(reply.chunks_exact(4)) {
-                            *word = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+                        for (word, bytes) in words.iter_mut().zip(reply.as_chunks::<4>().0) {
+                            *word = u32::from_le_bytes(*bytes);
                         }
                         ctx.rm_server.set_zcull_info(Some(words));
                     }
@@ -7402,10 +7401,10 @@ unsafe extern "system" fn dxgk_ddi_submit_command(
         let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
         let records = &mut ctx.tracking[i];
         if let Some(finished) = done {
-            if records.end_issue(ticket, finished) {
-                if let Some(index) = selected {
-                    hw.publish_channel(lane, index, false, original_device, ch);
-                }
+            if records.end_issue(ticket, finished)
+                && let Some(index) = selected
+            {
+                hw.publish_channel(lane, index, false, original_device, ch);
             }
         } else if let Some(r) = records.record(ticket) {
             r.check_channel(false, true);
@@ -7702,16 +7701,15 @@ unsafe extern "system" fn dxgk_ddi_submit_command_virtual(
         && arg.dma_buffer_virtual_address >= 0x10000
         && arg.dma_buffer_size >= 8
         && (arg.dma_buffer_size & 3) == 0
-    {
-        if let Ok(gp) = nv_win_core::channels::GpEntry::encode(
+        && let Ok(gp) = nv_win_core::channels::GpEntry::encode(
             nv_win_core::channels::HostFormat::Hopper { segment_base: 0 },
             arg.dma_buffer_virtual_address,
             arg.dma_buffer_size,
             false,
-        ) {
-            prefix[0] = gp.0;
-            gp_count = 1;
-        }
+        )
+    {
+        prefix[0] = gp.0;
+        gp_count = 1;
     }
     let Some(queue_index) = gp_lane(node_ord, eng_ord) else {
         return NtStatus::INVALID_PARAMETER.raw();
@@ -9557,10 +9555,10 @@ unsafe extern "system" fn dxgk_ddi_dpc_routine(miniport_device_context: Pvoid) {
         Some((access, dpc)),
         || {
             let _guard = unsafe { lock.lock_at_dpc() };
-            if let Some(gsp) = unsafe { (*adapter).gsp_session.as_ref() } {
-                if gsp.ready {
-                    let _ = gsp.msgq_used(unsafe { &(*adapter).bar0_map });
-                }
+            if let Some(gsp) = unsafe { (*adapter).gsp_session.as_ref() }
+                && gsp.ready
+            {
+                let _ = gsp.msgq_used(unsafe { &(*adapter).bar0_map });
             }
         },
         || {
@@ -9671,14 +9669,15 @@ unsafe fn recover_hung_channels_until(
         retained_directories(paging_batches, &tracking[..])
     };
     let mut all_released = true;
-    let mut done = 0usize;
-    for i in (0..crate::hw_exec::MAX_HW_CHANNELS).filter(|i| hung[i / 64] >> (i % 64) & 1 != 0) {
+    for (done, i) in (0..crate::hw_exec::MAX_HW_CHANNELS)
+        .filter(|i| hung[i / 64] >> (i % 64) & 1 != 0)
+        .enumerate()
+    {
         if deadline_passed(deadline_us, unsafe { KeQueryUnbiasedInterruptTime() / 10 }) {
             klog::record(b"TdrDeadl", (n - done) as u64, done as u64, 0, 0);
             all_released = false;
             break;
         }
-        done += 1;
         // Every record is dropped above, so the channels that joined this
         // channel's group go with it and no slot is left holding a group
         // unless a release fails. A slot released as such a channel by an
@@ -10067,11 +10066,11 @@ unsafe extern "system" fn dxgk_ddi_collect_dbg_info(adapter: Pvoid, args: Pvoid)
     // SAFETY: Dxgkrnl provides DXGKARG_COLLECTDBGINFO and owns the
     // writable output. Leave its size and optional extension alone.
     let request = unsafe { &*args.cast::<CollectDebugInfo>() };
-    if !request.buffer.is_null() {
-        if let Some(header) = nv_win_core::rmapi::recovery::diagnostic_header(request.capacity) {
-            unsafe {
-                request.buffer.cast::<[u8; 28]>().write(header);
-            }
+    if !request.buffer.is_null()
+        && let Some(header) = nv_win_core::rmapi::recovery::diagnostic_header(request.capacity)
+    {
+        unsafe {
+            request.buffer.cast::<[u8; 28]>().write(header);
         }
     }
     // The required RM diagnostic serializer is not yet available.
