@@ -7342,15 +7342,20 @@ unsafe extern "system" fn dxgk_ddi_submit_command(
         if ctx.tracking[i].full() || (defer && !scheduler::slot_available(head, tail)) {
             return NtStatus::SUCCESS.raw();
         }
-        let seq = reserve_gp_sequence(&mut ctx.gp_sequences, lane).unwrap();
-        ticket = source.queue(
+        let Some(seq) = reserve_gp_sequence(&mut ctx.gp_sequences, lane) else {
+            return NtStatus::SUCCESS.raw();
+        };
+        let Some(queued_ticket) = source.queue(
             &ctx.lanes[i],
             &mut ctx.tracking[i],
             seq,
             fence_id,
             ch,
             defer,
-        );
+        ) else {
+            return NtStatus::SUCCESS.raw();
+        };
+        ticket = queued_ticket;
         let _ = ctx.wddm_state.submit_command(ch, fence_id, false);
         if defer {
             let slot = &mut ctx.d3d_q[scheduler::dispatch_slot(tail)];
@@ -7754,6 +7759,9 @@ unsafe extern "system" fn dxgk_ddi_submit_command_virtual(
         let head = ctx.d3d_q_head.load(Ordering::Acquire);
         let tail = ctx.d3d_q_tail.load(Ordering::Acquire);
         let records = &mut ctx.tracking[queue_index];
+        if lane >= ctx.gp_sequences.len() {
+            return NtStatus::INVALID_PARAMETER.raw();
+        }
         if records.full() {
             return NtStatus::NO_MEMORY.raw();
         }
@@ -7808,18 +7816,23 @@ unsafe extern "system" fn dxgk_ddi_submit_command_virtual(
                 slot.pre_n = n as u16;
                 slot.pre_gp[..n].copy_from_slice(&prefix[..n]);
             }
-            let sequence = reserve_gp_sequence(&mut ctx.gp_sequences, lane).unwrap();
-            slot.kind = scheduler::SUBMIT;
-            slot.legacy = false;
-            slot.submitter = submitter;
-            slot.ticket = source.queue(
+            let Some(sequence) = reserve_gp_sequence(&mut ctx.gp_sequences, lane) else {
+                return NtStatus::INVALID_PARAMETER.raw();
+            };
+            let Some(ticket) = source.queue(
                 &ctx.lanes[queue_index],
                 records,
                 sequence,
                 fence_id,
                 ch,
                 true,
-            );
+            ) else {
+                return NtStatus::NO_MEMORY.raw();
+            };
+            slot.kind = scheduler::SUBMIT;
+            slot.legacy = false;
+            slot.submitter = submitter;
+            slot.ticket = ticket;
             slot.sequence = sequence;
             slot.lane = lane as u8;
             slot.indexed = indexed;
@@ -7844,8 +7857,13 @@ unsafe extern "system" fn dxgk_ddi_submit_command_virtual(
                 .store(tail.wrapping_add(1), Ordering::Release);
             return NtStatus::SUCCESS.raw();
         }
-        let seq = reserve_gp_sequence(&mut ctx.gp_sequences, lane).unwrap();
-        let ticket = source.queue(&ctx.lanes[queue_index], records, seq, fence_id, ch, false);
+        let Some(seq) = reserve_gp_sequence(&mut ctx.gp_sequences, lane) else {
+            return NtStatus::INVALID_PARAMETER.raw();
+        };
+        let Some(ticket) = source.queue(&ctx.lanes[queue_index], records, seq, fence_id, ch, false)
+        else {
+            return NtStatus::NO_MEMORY.raw();
+        };
         mark_lane_active(&ctx.lane_mask_used, &ctx.active_lanes_mask, queue_index);
         records.begin_issue(ticket, 0, scheduler_ticks());
         records.end_issue(ticket, true);
@@ -7903,7 +7921,7 @@ impl RecordSource {
         fence: u32,
         context: u32,
         deferred: bool,
-    ) -> u32 {
+    ) -> Option<u32> {
         let mut r = scheduler::SubmissionRecord::new(sequence, fence, context, self.present);
         if self.contextless {
             r.flags |= 0x40;
@@ -7946,6 +7964,7 @@ fn accept_submission(
         records,
         scheduler::SubmissionRecord::new(sequence, fence, context, private),
     )
+    .expect("test submission tracking capacity exhausted")
 }
 
 /// The caller owns state_lock and has reserved physical storage.
@@ -7953,9 +7972,9 @@ fn queue_record(
     lane: &SchedulerLane,
     records: &mut scheduler::Tracking,
     record: scheduler::SubmissionRecord,
-) -> u32 {
+) -> Option<u32> {
     let fence = record.fence;
-    let ticket = records.accept(record).unwrap();
+    let ticket = records.accept(record)?;
     lane.tracked.store(true, Ordering::Release);
     lane.submitted
         .update(Ordering::AcqRel, Ordering::Acquire, |old| {
@@ -7965,7 +7984,7 @@ fn queue_record(
                 old
             }
         });
-    ticket
+    Some(ticket)
 }
 
 /// One retained submission lane. The caller owns state_lock at DISPATCH
