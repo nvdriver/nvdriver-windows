@@ -23,6 +23,66 @@ pub struct NvdecTarget {
     pub is_gv100: bool,
     pub is_virtual: bool,
     pub pci_device_id: u32,
+    pub has_video_strap_bits: bool,
+    pub vbios_nvenc_flags: Option<u32>,
+    pub vbios_nvenc_flags_failed: bool,
+}
+
+impl NvdecTarget {
+    /// Builds an [`NvdecTarget`] from `NV_PMC_BOOT_0` and PCI device ID for a pre-GSP GPU with
+    /// an NVDEC engine (`GM107`, `GM200..GM206`, `GP100..GP108`, `GV100`), returning `None` for
+    /// `GM108`, Kepler, or GSP-RM chips. Matches [`crate::rmapi::gpu::GpuFacts::has_nvdec_engine`]
+    /// without staging a `GpuFacts` struct on the kernel stack.
+    pub fn for_pre_gsp_boot0(boot0: u32, pci_device_id: u16) -> Option<Self> {
+        let architecture = (((boot0 >> 3) & 0x20) | ((boot0 >> 24) & 0x1f)) << 4;
+        let implementation = (boot0 >> 20) & 0xf;
+        let is_gv100 = (architecture, implementation) == (0x140, 0);
+        let arch_hi = u8::try_from(architecture >> 4).ok()?;
+        let chip =
+            crate::gpu::legacy_hal::chip::profile_for_arch_impl(arch_hi, implementation as u8)
+                .filter(|profile| !profile.id.is_kepler())
+                .map(|profile| profile.id);
+        let has_nvdec = is_gv100
+            || matches!(
+                chip,
+                Some(
+                    ChipId::Gm107
+                        | ChipId::Gm200
+                        | ChipId::Gm204
+                        | ChipId::Gm206
+                        | ChipId::Gp100
+                        | ChipId::Gp102
+                        | ChipId::Gp104
+                        | ChipId::Gp106
+                        | ChipId::Gp107
+                        | ChipId::Gp108
+                )
+            );
+        if !has_nvdec {
+            return None;
+        }
+        let has_video_strap_bits = is_gv100
+            || matches!(
+                chip,
+                Some(
+                    ChipId::Gp100
+                        | ChipId::Gp102
+                        | ChipId::Gp104
+                        | ChipId::Gp106
+                        | ChipId::Gp107
+                        | ChipId::Gp108
+                )
+            );
+        Some(Self {
+            chip,
+            is_gv100,
+            is_virtual: false,
+            pci_device_id: (u32::from(pci_device_id) << 16) | 0x10de,
+            has_video_strap_bits,
+            vbios_nvenc_flags: None,
+            vbios_nvenc_flags_failed: false,
+        })
+    }
 }
 
 impl From<&crate::rmapi::gpu::GpuFacts> for NvdecTarget {
@@ -32,15 +92,18 @@ impl From<&crate::rmapi::gpu::GpuFacts> for NvdecTarget {
             is_gv100: gpu.is_gv100(),
             is_virtual: gpu.props.is_virtual,
             pci_device_id: gpu.pci_device_id,
+            has_video_strap_bits: gpu.has_video_strap_bits(),
+            vbios_nvenc_flags: gpu.vbios_nvenc_flags,
+            vbios_nvenc_flags_failed: gpu.vbios_nvenc_flags_failed,
         }
     }
 }
 
-/// The table of decoder `instance` of `target`, from its fuses and from the capability register of the decoder.
+/// The table of decoder `instance` of `target`, from its fuses, VBIOS BIT `'B'` v2 flags,
+/// `0x22408` strap bits (Pascal/GV100), and the capability register of the decoder.
 ///
-/// A register that does not answer (the decoder is held in reset: `0xbadf1201` on a GTX 750 Ti) gives
-/// `NOT_SUPPORTED`. Bytes 1 to 3 and some bits of byte 0 come from VBIOS flags in stock and stay 0 (stock divergence
-/// SD-126).
+/// A register that does not answer (the decoder is held in reset: `0xbadf1201` on a GTX 750 Ti)
+/// or an unrecovered VBIOS PROM read failure gives `NOT_SUPPORTED` (stock divergence SD-126).
 pub fn table(
     target: NvdecTarget,
     instance: u32,
@@ -52,6 +115,10 @@ pub fn table(
     }
     // Stock takes an index above 7 as 0.
     if chip == Some(ChipId::Gm108) || matches!(instance, 1..=7) {
+        return Err(status::NOT_SUPPORTED);
+    }
+    // Fail closed if the VBIOS BIT 'B' v2 PROM read failed and has not been recovered yet.
+    if target.vbios_nvenc_flags.is_none() && target.vbios_nvenc_flags_failed {
         return Err(status::NOT_SUPPORTED);
     }
     let mut read = |register| match read32(register)? {
@@ -67,6 +134,20 @@ pub fn table(
         read(0x2_1644)? & 1 == 0
     };
     flags |= u8::from(bit6) << 6;
+    // `_nv018405rm` bytes 1..=3 come from OBJVBIOS+0x1690/0x1691/0x1694/0x1695 (`_nv037435rm`:
+    // BIT 'B' v2 flags + `gpu+0x608` strap bits from `0x22408` on Pascal `_nv031120rm` and GV100
+    // `_nv031121rm`; Maxwell `_nv031119rm` returns 0 for `0x22408` bits 28/30). Fuse options
+    // `0xff000090`/`0x99..=0x9c` exist only on Turing (`_nv029007rm`) and later.
+    let vbios = target.vbios_nvenc_flags.unwrap_or(0);
+    let strap = if target.has_video_strap_bits {
+        read(0x2_2408)?
+    } else {
+        0
+    };
+    let bit = |word: u32, at: u32| ((word >> at) & 1) as u8;
+    let b1 = bit(vbios, 2) | bit(strap, 30);
+    let b2 = bit(vbios, 0) | bit(strap, 28);
+    let b3 = bit(vbios, 13) | (bit(vbios, 12) << 1);
     let mut codecs = read(if gm107 { 0x8_4644 } else { 0x8_5304 })?;
     let device = (target.pci_device_id >> 16) as u16;
     let fused = match chip {
@@ -85,7 +166,7 @@ pub fn table(
     {
         codecs |= NO_VP8;
     }
-    let mut table = [flags, 0, 0, 0, 0, 0, 0, 0];
+    let mut table = [flags, b1, b2, b3, 0, 0, 0, 0];
     crate::le::idx::put_u32(&mut table, 4, codecs);
     Ok(table)
 }
@@ -129,7 +210,7 @@ mod tests {
             );
         }
         let res = table(NvdecTarget::from(&gv100), 8, |reg| match reg {
-            0x2_1500 | 0x2_1644 => Ok(0),
+            0x2_1500 | 0x2_1644 | 0x2_2408 => Ok(0),
             0x8_5304 => Ok(0x0000_0016),
             _ => panic!("unexpected reg {reg:#x}"),
         });
@@ -172,8 +253,7 @@ mod tests {
         // GV100: fuse bits are active-low (0 -> set), codec reg is 0x85304, no NO_VP8 added.
         let gv100 = GpuFacts::new(0x1400_00a1, 0x1db5_10de, 0, 0xa1);
         let t_gv_low = table(NvdecTarget::from(&gv100), 0, |reg| match reg {
-            0x2_1500 => Ok(0),
-            0x2_1644 => Ok(0),
+            0x2_1500 | 0x2_1644 | 0x2_2408 => Ok(0),
             0x8_5304 => Ok(0x0000_0003),
             _ => panic!("unexpected GV100 reg {reg:#x}"),
         })
@@ -182,8 +262,8 @@ mod tests {
         assert_eq!(get_u32(&t_gv_low, 4), 0x0000_0003);
 
         let t_gv_high = table(NvdecTarget::from(&gv100), 0, |reg| match reg {
-            0x2_1500 => Ok(1),
-            0x2_1644 => Ok(1),
+            0x2_1500 | 0x2_1644 => Ok(1),
+            0x2_2408 => Ok(0),
             0x8_5304 => Ok(0x0000_0003),
             _ => panic!("unexpected GV100 reg {reg:#x}"),
         })
@@ -197,7 +277,7 @@ mod tests {
 
         // Fused via 0x21ea8 clears both VP8 and NO_VP8.
         let fused = table(NvdecTarget::from(&gp104), 0, |reg| match reg {
-            0x2_1500 | 0x2_1644 => Ok(0),
+            0x2_1500 | 0x2_1644 | 0x2_2408 => Ok(0),
             0x8_5304 => Ok(0x0000_00ff),
             0x2_1ea8 => Ok(1),
             0x2_1eac => Ok(0),
@@ -208,7 +288,7 @@ mod tests {
 
         // Unfused with VP8 absent sets NO_VP8.
         let no_vp8 = table(NvdecTarget::from(&gp104), 0, |reg| match reg {
-            0x2_1500 | 0x2_1644 => Ok(0),
+            0x2_1500 | 0x2_1644 | 0x2_2408 => Ok(0),
             0x8_5304 => Ok(0x0000_0003),
             0x2_1ea8 | 0x2_1eac => Ok(0),
             _ => panic!("unexpected reg {reg:#x}"),
@@ -218,7 +298,7 @@ mod tests {
 
         // Unfused with VP8 present leaves NO_VP8 clear.
         let with_vp8 = table(NvdecTarget::from(&gp104), 0, |reg| match reg {
-            0x2_1500 | 0x2_1644 => Ok(0),
+            0x2_1500 | 0x2_1644 | 0x2_2408 => Ok(0),
             0x8_5304 => Ok(0x0000_0003 | VP8),
             0x2_1ea8 | 0x2_1eac => Ok(0),
             _ => panic!("unexpected reg {reg:#x}"),
@@ -229,7 +309,7 @@ mod tests {
         // GP106 exempted board (0x1c61 & !0x40 == 0x1c21) skips reading 0x21ea8/0x21eac.
         let gp106_exempt = GpuFacts::new(0x1360_00a1, 0x1c61_10de, 0, 0xa1);
         let exempt = table(NvdecTarget::from(&gp106_exempt), 0, |reg| match reg {
-            0x2_1500 | 0x2_1644 => Ok(0),
+            0x2_1500 | 0x2_1644 | 0x2_2408 => Ok(0),
             0x8_5304 => Ok(0x0000_0002),
             _ => panic!("exempt GP106 must not read {reg:#x}"),
         })
@@ -239,7 +319,7 @@ mod tests {
         // Regular GP106 (0x1c03) checks 0x21ea8 | 0x21eac and clears VP8 | NO_VP8 when 0x21eac bit 0 is set.
         let gp106_regular = GpuFacts::new(0x1360_00a1, 0x1c03_10de, 0, 0xa1);
         let reg_fused = table(NvdecTarget::from(&gp106_regular), 0, |reg| match reg {
-            0x2_1500 | 0x2_1644 => Ok(0),
+            0x2_1500 | 0x2_1644 | 0x2_2408 => Ok(0),
             0x8_5304 => Ok(VP8 | NO_VP8 | 0x2),
             0x2_1ea8 => Ok(0),
             0x2_1eac => Ok(1),

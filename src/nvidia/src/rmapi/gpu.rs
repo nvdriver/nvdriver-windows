@@ -3062,10 +3062,14 @@ pub struct GpuFacts {
     pub attach_regs_attempted: bool,
     /// BAR0 0x21610 (fuse id `0xff000026`) and 0x22408 as the attach of a pre-GSP GPU with NVENC read them.
     pub nvenc_caps_words: Option<[u32; 2]>,
-    /// The NVENC capability bits of the VBIOS of a pre-GSP GPU with NVENC (`nvml_ctrl::read_prom_nvenc_flags`).
+    /// The BIT `'B'` v2 video capability flags (`+0x0c`) of a pre-GSP GPU with NVENC or NVDEC
+    /// (`nvml_ctrl::read_prom_nvenc_flags`, `_nv037435rm`).
     pub vbios_nvenc_flags: Option<u32>,
     /// A PROM read of those bits failed and none has given them since: the next open reads again.
     pub vbios_nvenc_flags_failed: bool,
+    /// A PROM read of those bits succeeded (even if the VBIOS has no BIT `'B'` v2 token), so
+    /// subsequent `gpu_attach_prom` calls do not re-read PROM.
+    pub vbios_nvenc_flags_probed: bool,
     /// Bit i: attach register i came unread the last time that it was asked for, and the chip takes a value
     /// from it. The next open reads it again (`lacks_attach_register`).
     pub attach_unread: u64,
@@ -3578,6 +3582,7 @@ impl GpuFacts {
             nvenc_caps_words: None,
             vbios_nvenc_flags: None,
             vbios_nvenc_flags_failed: false,
+            vbios_nvenc_flags_probed: false,
             attach_unread: 0,
             ce_words: 0,
             fb_words: 0,
@@ -4488,6 +4493,7 @@ impl GpuFacts {
             Some(flags) => {
                 self.vbios_nvenc_flags = flags.or(self.vbios_nvenc_flags);
                 self.vbios_nvenc_flags_failed = false;
+                self.vbios_nvenc_flags_probed = true;
             }
             None => self.vbios_nvenc_flags_failed = self.vbios_nvenc_flags.is_none(),
         }
@@ -4512,15 +4518,38 @@ impl GpuFacts {
                 )
             )
     }
-    /// Whether stock's `gpu+0x608` strap HAL reads `0x22408` bits 29 and 31 for NVENC caps:
-    /// Pascal (`_nv031120rm`) and Volta (`_nv031121rm`) do; Maxwell (`_nv031119rm`) returns 0.
-    pub fn has_nvenc_strap_bits(&self) -> bool {
+    /// Whether this pre-GSP GPU has an OBJBSP/NVDEC engine (`_nv018405rm`).
+    /// `GM107`, `GM200..GM206`, `GP100..GP108`, and `GV100` have one; `GM108` has none.
+    pub fn has_nvdec_engine(&self) -> bool {
+        use crate::gpu::legacy_hal::chip::ChipId;
+        self.has_nvenc_engine()
+            || self
+                .maxwell_pascal_chip()
+                .is_some_and(|profile| profile.id == ChipId::Gp108)
+    }
+    /// Whether stock's `gpu+0x608` strap HAL reads `0x22408` video-capability bits:
+    /// Pascal (`_nv031120rm`, `GP100..GP108`) and Volta (`_nv031121rm`, `GV100`) do;
+    /// Maxwell (`_nv031119rm`) returns 0.
+    pub fn has_video_strap_bits(&self) -> bool {
         use crate::gpu::legacy_hal::chip::ChipId;
         self.is_gv100()
             || matches!(
                 self.maxwell_pascal_chip().map(|profile| profile.id),
-                Some(ChipId::Gp100 | ChipId::Gp102 | ChipId::Gp104 | ChipId::Gp106 | ChipId::Gp107)
+                Some(
+                    ChipId::Gp100
+                        | ChipId::Gp102
+                        | ChipId::Gp104
+                        | ChipId::Gp106
+                        | ChipId::Gp107
+                        | ChipId::Gp108
+                )
             )
+    }
+    /// Whether stock's `gpu+0x608` strap HAL reads `0x22408` bits 29 and 31 for NVENC caps:
+    /// Pascal (`_nv031120rm`, excluding `GP108` which has no NVENC) and Volta (`_nv031121rm`) do;
+    /// Maxwell (`_nv031119rm`) returns 0.
+    pub fn has_nvenc_strap_bits(&self) -> bool {
+        self.has_nvenc_engine() && self.has_video_strap_bits()
     }
     /// Whether this chip has attach register `index` (`node::ATTACH_REGISTERS`): Maxwell, Pascal and GV100 have the
     /// branding registers, only GV100 the Titan fuse, pre-GSP NVENC chips the `0x21610` fuse, and Pascal/GV100 the
