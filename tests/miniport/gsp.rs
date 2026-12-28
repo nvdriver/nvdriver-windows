@@ -5750,10 +5750,54 @@ fn fb_stats_get_writes_cpu_entry_and_fetches_gsp_entry() {
         )
     );
     let rd64 = |off: usize| u64::from_le_bytes(out[off..off + 8].try_into().unwrap());
-    assert_eq!(rd64(0), 25_757_220_864);
+    let expected_usable = 0x5_e6f0_0000 - 0x3_0000;
+    let base_heap = nv_win_core::gpu::fb_heap_gmc::reserved_heap(expected_usable, 0, 0);
+    let expected_heap = nv_win_core::gpu::fb_heap_gmc::reserved_heap(
+        expected_usable,
+        0,
+        nv_win_core::gpu::fb_heap_gmc::GB20X_CLIENT_CONTEXT_RESERVE,
+    );
+    assert_eq!(
+        expected_heap,
+        base_heap + nv_win_core::gpu::fb_heap_gmc::GB20X_CLIENT_CONTEXT_RESERVE
+    );
+    let expected_total = 25_757_220_864u64;
+    let expected_os = expected_total - (0x65a_0000 + 0xcfd_0000) - 0x3_0000 - expected_heap;
+    assert_eq!(rd64(0), expected_total);
+    assert_eq!(rd64(8), expected_os);
     assert_eq!(rd64(16), 0x9f0_0000);
     assert_eq!(rd64(24), 0x65a_0000);
+    assert_eq!(rd64(32), expected_heap);
+    assert_eq!(rd64(32 + 8), expected_heap);
     assert_eq!(rd64(32 + 16), 0x3_0000); // CPU-RM reserved (display enabled)
+                                         // Owner 2 (`CONTEXT_BUFFER`) includes GB20X_CLIENT_CONTEXT_RESERVE (+50 MiB).
+    let mut base_out = std::vec![0u8; FB_STATS_BYTES];
+    let mut base_pma = nv_win_core::gpu::fb_heap_gmc::PmaRegions::default();
+    base_pma.add_region(0, 0x5_e6f0_0000 - 1, 0, false).unwrap();
+    assert!(nv_win_core::gpu::fb_heap_gmc::FbStats {
+        fb_length: 0x5_ff40_0000,
+        limit: 0,
+        regions: nv_win_core::gpu::fb_heap_gmc::ReservedRegions {
+            total: 0x65a_0000 + 0xcfd_0000,
+            gsp_carveout: 0x9f0_0000,
+            untagged: 0x65a_0000,
+        },
+        cut: base_pma.cpu_rm_cut(
+            0,
+            nv_win_core::gpu::fb_heap_gmc::cpu_rm_reserved(true, true),
+            0,
+        ),
+        access_map: 0,
+        extra_context: 0,
+        used: 0,
+    }
+    .write(&mut base_out));
+    let ctx_off = 32 + 24 + 24 + 16;
+    let base_ctx = u64::from_le_bytes(base_out[ctx_off..ctx_off + 8].try_into().unwrap());
+    assert_eq!(
+        rd64(ctx_off),
+        base_ctx + nv_win_core::gpu::fb_heap_gmc::GB20X_CLIENT_CONTEXT_RESERVE
+    );
     assert_eq!(rd64(FB_STATS_GSP_ENTRY), 0x380_0000);
     assert_eq!(rd64(FB_STATS_GSP_ENTRY + 8), 0x1c0_0000);
     assert_eq!(rd64(FB_STATS_GSP_ENTRY + 16), 0x100_0000);

@@ -3389,7 +3389,13 @@ impl GspRuntimeSession {
         if params.len() != fb_heap_gmc::FB_STATS_BYTES {
             return Ok(NvStatus(0x3a));
         }
-        let stats = self.config.fb_stats(!self.config.is_tesla(), true, 0, 0, 0);
+        let stats = self.config.fb_stats(
+            !self.config.is_tesla(),
+            true,
+            0,
+            fb_heap_gmc::GB20X_CLIENT_CONTEXT_RESERVE,
+            0,
+        );
         if !stats.write(params) {
             return Ok(NvStatus(0xffff));
         }
