@@ -32598,6 +32598,148 @@ mod pr10_tests {
     }
 
     #[test]
+    fn nvos32_pinned_depth_and_stencil_kinds_reach_dma_map_and_surface_phys_attr() {
+        const BLOCK_LINEAR: u32 = 2 << 16;
+        for (boot, pci) in [
+            (0x1620_00a1u32, 0x1e30_10deu32),
+            (0x1720_00a1, 0x2204_10de),
+            (0x1920_00a1, 0x2684_10de),
+        ] {
+            for (idx, (alloc_type, layout, expected_attr_kind, expected_dma_kind)) in [
+                (16u32, BLOCK_LINEAR | 1, 2u8, 2u8),     // S8
+                (1, BLOCK_LINEAR | 2 | (7 << 19), 1, 1), // Z16
+                (0, 0, 0, 6),                            // default -> Turing+ pitch/generic 6
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let mut node = Box::new(Node::new());
+                let gpu_id = 0x1088u32;
+                let mut gpu = ga106(0, gpu_id);
+                gpu.card.pci_info.device_id = (pci >> 16) as u16;
+                gpu.facts = Some(GpuFacts::new(boot, pci, 0, 0xa1));
+                node.gpus.add(gpu).unwrap();
+                node.gpu_open(0).unwrap();
+
+                let who = caller(89, true, 1);
+                let mut os = TestOs {
+                    gtt: true,
+                    ..TestOs::default()
+                };
+                let mut eng = TestEngine::active();
+                let cl = root(&mut node, &who);
+                let mut dev_p = device_block(cl);
+                dev_p[48] = 0;
+                let (st, dev) = alloc(&mut node, &who, cl, CLASS_DEVICE, &dev_p);
+                assert_eq!(st, 0);
+
+                let mut dyn_p = [0u8; 24];
+                dyn_p[8..16].copy_from_slice(&0x1000_0000u64.to_le_bytes());
+                assert_eq!(
+                    alloc_with(
+                        &mut node, &mut os, &mut eng, who, cl, dev, 0x70f3, 0x70, &mut dyn_p
+                    ),
+                    0
+                );
+
+                let handle = 0x5c00_0080 + idx as u32;
+                let mut top = [0u8; 0xb8];
+                top[0..4].copy_from_slice(&cl.to_le_bytes());
+                top[4..8].copy_from_slice(&dev.to_le_bytes());
+                top[8..12].copy_from_slice(&27u32.to_le_bytes());
+                top[0x28..0x2c].copy_from_slice(&handle.to_le_bytes());
+                top[0x2c..0x30].copy_from_slice(&alloc_type.to_le_bytes());
+                top[0x30..0x34].copy_from_slice(&0x400du32.to_le_bytes());
+                top[0x34..0x38].copy_from_slice(&(0xaa80_0000u32 | layout).to_le_bytes());
+                top[0x38..0x3c].copy_from_slice(&4u32.to_le_bytes());
+                top[0x40..0x48].copy_from_slice(&0x7f00_0000u64.to_le_bytes());
+                top[0x48..0x50].copy_from_slice(&0x1fffu64.to_le_bytes());
+                let mut pin = memory::OsDescPin {
+                    address: 0x7f00_0000,
+                    pages: 2,
+                    token: 0x2000_0100 + idx as u64,
+                    status: 0,
+                    writable: true,
+                    taken: false,
+                    created_id: 0,
+                };
+                let call = Call {
+                    caller: who,
+                    escape: escape::RM_VID_HEAP_CONTROL,
+                    control_node: true,
+                };
+                assert_eq!(
+                    node.execute_full_with_file_owner(
+                        &mut os,
+                        &mut eng,
+                        &call,
+                        who.owner,
+                        &mut top,
+                        &mut [],
+                        &mut [],
+                        &mut UserWrites::default(),
+                        Some(&mut pin),
+                    ),
+                    0
+                );
+                assert_eq!(word(&top, 0x14), 0);
+                assert!(pin.taken);
+
+                // 1. surface_phys_attr (0x0041_0103) returns the retained uncompressed PTE kind.
+                crate::rmapi::abi::set_thread_override(Some(crate::rmapi::abi::Abi::Gmc));
+                let mut attr_top = [0u8; 32];
+                attr_top[0..4].copy_from_slice(&cl.to_le_bytes());
+                attr_top[4..8].copy_from_slice(&handle.to_le_bytes());
+                attr_top[8..12].copy_from_slice(&memory::CMD_MEM_SURFACE_PHYS_ATTR.to_le_bytes());
+                attr_top[16..24].copy_from_slice(&0x7ffe_3000u64.to_le_bytes());
+                attr_top[24..28].copy_from_slice(&48u32.to_le_bytes());
+                let mut attr_params = [0u8; 48];
+                let attr_st = run_escape(
+                    &mut node,
+                    &mut os,
+                    &mut eng,
+                    who,
+                    escape::RM_CONTROL,
+                    &mut attr_top,
+                    &mut attr_params,
+                );
+                crate::rmapi::abi::set_thread_override(None);
+                assert_eq!(attr_st, 0, "boot={boot:#x} alloc_type={alloc_type}");
+                assert_eq!(
+                    word(&attr_params, 8),
+                    u32::from(expected_attr_kind),
+                    "surface_phys_attr kind mismatch for boot={boot:#x} alloc_type={alloc_type}"
+                );
+
+                // 2. RM_MAP_MEMORY_DMA forwards the retained kind to map_space_sysmem_with_flags.
+                let mut map_top = [0u8; 0x40];
+                map_top[0..4].copy_from_slice(&cl.to_le_bytes());
+                map_top[4..8].copy_from_slice(&dev.to_le_bytes());
+                map_top[8..12].copy_from_slice(&0x70f3u32.to_le_bytes());
+                map_top[12..16].copy_from_slice(&handle.to_le_bytes());
+                map_top[0x18..0x20].copy_from_slice(&0x2000u64.to_le_bytes());
+                assert_eq!(
+                    run_escape(
+                        &mut node,
+                        &mut os,
+                        &mut eng,
+                        who,
+                        0x57,
+                        &mut map_top,
+                        &mut []
+                    ),
+                    0
+                );
+                assert_eq!(
+                    eng.sysmem_maps.last().unwrap().4,
+                    expected_dma_kind,
+                    "DMA map pte_kind mismatch for boot={boot:#x} alloc_type={alloc_type}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn r8_exact_remap_failure_before_any_pte_write_preserves_old_live_mapping() {
         let mut node = Box::new(Node::new());
         let gpu_id = 0x1087u32;
