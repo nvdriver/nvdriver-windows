@@ -388,6 +388,7 @@ pub struct RmServer {
     vbios_volt_devices: nvml_ctrl::VbiosVoltDevices,
     vbios_volt_policies: nvml_ctrl::VbiosVoltPolicies,
     vbios_pwr_devices: nvml_ctrl::VbiosPwrDevices,
+    vbios_nvdec_caps: Option<[u8; providers::nvdec_caps::TABLE_BYTES]>,
     clients: [RmClient; MAX_CLIENTS],
     objects: [RmObjectEntry; MAX_OBJECTS],
     heap_owners: [Option<memory::objects::Owner>; MAX_OBJECTS],
@@ -442,6 +443,7 @@ impl RmServer {
             vbios_volt_devices: nvml_ctrl::VbiosVoltDevices::EMPTY,
             vbios_volt_policies: nvml_ctrl::VbiosVoltPolicies::EMPTY,
             vbios_pwr_devices: nvml_ctrl::VbiosPwrDevices::EMPTY,
+            vbios_nvdec_caps: None,
             clients: [RmClient::EMPTY; MAX_CLIENTS],
             objects: [RmObjectEntry::empty(); MAX_OBJECTS],
             heap_owners: [const { None }; MAX_OBJECTS],
@@ -487,6 +489,7 @@ impl RmServer {
         self.vbios_volt_devices.reset();
         self.vbios_volt_policies.reset();
         self.vbios_pwr_devices.reset();
+        self.vbios_nvdec_caps = None;
     }
 
     /// Registers an OS-managed per-PID resident VRAM enumerator (such as the WDDM
@@ -662,11 +665,69 @@ impl RmServer {
         )
     }
 
+    /// Decodes VBIOS BIT `'B'` v2 video capability flags from PROM (`0x0030_0000`) and computes
+    /// the pre-GSP `NVDEC_GET_CAPS_V2` (`0x0080_1c02`) table from live BAR0 fuse/strap/codec
+    /// registers during adapter start. Covers all pre-GSP GPUs with NVDEC (`GM107`,
+    /// `GM200..GM206`, `GP100..GP108`, `GV100`); `GM108` and GSP-RM GPUs return `false` without
+    /// touching BAR0 or PROM, and any PROM/PRI fault fails closed and clears the cached table.
+    #[inline(never)]
+    pub fn probe_vbios_nvdec_caps(
+        &mut self,
+        boot0: u32,
+        pci_device_id: u16,
+        bar0_size: u64,
+        mmio: &impl crate::gpu::MmioAccess,
+    ) -> bool {
+        self.vbios_nvdec_caps = None;
+        let Some(mut target) =
+            providers::nvdec_caps::NvdecTarget::for_pre_gsp_boot0(boot0, pci_device_id)
+        else {
+            return false;
+        };
+        if bar0_size < crate::gpu::prom_vbios::PROM_MIN_BAR0_BYTES {
+            target.vbios_nvenc_flags = None;
+            target.vbios_nvenc_flags_failed = true;
+        } else {
+            match nvml_ctrl::read_prom_nvenc_flags(|addr| {
+                let end = addr.checked_add(4)?;
+                let off = u32::try_from(addr).ok()?;
+                (end <= bar0_size).then(|| mmio.read32(off))
+            }) {
+                Some(flags) => {
+                    target.vbios_nvenc_flags = flags;
+                    target.vbios_nvenc_flags_failed = false;
+                }
+                None => {
+                    target.vbios_nvenc_flags = None;
+                    target.vbios_nvenc_flags_failed = true;
+                }
+            }
+        }
+        let result = providers::nvdec_caps::table(target, 0, |reg| {
+            let end = u64::from(reg)
+                .checked_add(4)
+                .ok_or(NvStatus::NOT_SUPPORTED)?;
+            if end <= bar0_size {
+                Ok(mmio.read32(reg))
+            } else {
+                Err(NvStatus::NOT_SUPPORTED)
+            }
+        });
+        match result {
+            Ok(table) => {
+                self.vbios_nvdec_caps = Some(table);
+                true
+            }
+            Err(_) => false,
+        }
+    }
+
     pub fn unregister_gpu(&mut self) {
         self.drain_heap();
         self.vbios_volt_devices.reset();
         self.vbios_volt_policies.reset();
         self.vbios_pwr_devices.reset();
+        self.vbios_nvdec_caps = None;
         self.registration.remove();
     }
 
@@ -1985,6 +2046,20 @@ impl RmServer {
         }
         if cmd == ctrl_ext4::CMD_PMGR_A610 {
             return nvml_ctrl::pmgr_pwr_devices_info(&self.vbios_pwr_devices, params);
+        }
+        if cmd == caps_v1::cmd::NV0080_CTRL_CMD_NVDEC_GET_CAPS_V2 {
+            if let Some(table) = self.vbios_nvdec_caps {
+                if params.len() < 12 {
+                    return NvStatus(0x3a);
+                }
+                let instance = crate::le::idx::u32(params, 8);
+                if matches!(instance, 1..=7) {
+                    return NvStatus::NOT_SUPPORTED;
+                }
+                crate::le::idx::copy(&mut params[..providers::nvdec_caps::TABLE_BYTES], &table);
+                crate::le::idx::put_u32(params, 8, 0);
+                return NvStatus::OK;
+            }
         }
         if cmd == controls::cmd::NV2080_CTRL_CMD_FB_GET_INFO_V2
             && capabilities::gb202(identity)
@@ -9272,6 +9347,172 @@ pub(crate) mod tests {
             NvStatus::NOT_SUPPORTED
         );
         assert!(after_stop.iter().all(|&b| b == 0x55));
+    }
+
+    #[test]
+    fn rm_server_probes_and_serves_pre_gsp_nvdec_caps_0x00801c02() {
+        struct NvdecMmio {
+            prom: [u8; 0x300],
+            strap_22408: u32,
+            fail_prom: bool,
+        }
+        impl crate::gpu::MmioAccess for NvdecMmio {
+            fn read32(&self, offset: u32) -> u32 {
+                if offset >= 0x30_0000 {
+                    if self.fail_prom {
+                        return 0xbadf_1100;
+                    }
+                    let off = (offset - 0x30_0000) as usize;
+                    if off + 4 <= self.prom.len() {
+                        return crate::le::idx::u32(&self.prom, off);
+                    }
+                    return 0;
+                }
+                match offset {
+                    0x2_1500 | 0x2_1644 => 0,
+                    0x2_2408 => self.strap_22408,
+                    0x8_5304 => 0x16,
+                    _ => 0,
+                }
+            }
+            fn write32(&mut self, _offset: u32, _value: u32) {}
+        }
+
+        // Verify NvdecTarget::for_pre_gsp_boot0 agrees with GpuFacts across Maxwell/Pascal/Volta/GSP.
+        for (boot0, pci, expected_some) in [
+            (0x1170_00a2u32, 0x1391u16, true),  // GM107
+            (0x1180_00a2u32, 0x1341u16, false), // GM108 (no NVDEC)
+            (0x1340_00a1u32, 0x1bb3u16, true),  // GP104
+            (0x1380_00a1u32, 0x1d01u16, true),  // GP108 (NVDEC, no NVENC)
+            (0x1400_00a1u32, 0x1db5u16, true),  // GV100
+            (0x1b20_00a1u32, 0x2b85u16, false), // GB202 (GSP-RM)
+        ] {
+            let got = providers::nvdec_caps::NvdecTarget::for_pre_gsp_boot0(boot0, pci);
+            let facts = gpu::GpuFacts::new(
+                boot0,
+                (u32::from(pci) << 16) | 0x10de,
+                0,
+                (boot0 & 0xff) as u8,
+            );
+            assert_eq!(got.is_some(), expected_some, "boot0={boot0:#x}");
+            assert_eq!(facts.has_nvdec_engine(), expected_some, "boot0={boot0:#x}");
+            if let Some(target) = got {
+                assert_eq!(
+                    target,
+                    providers::nvdec_caps::NvdecTarget::from(&facts),
+                    "boot0={boot0:#x}"
+                );
+            }
+        }
+
+        let mut prom = [0u8; 0x300];
+        prom[0x100..0x10b].copy_from_slice(&[0xff, 0xb8, b'B', b'I', b'T', 0, 0, 1, 12, 6, 1]);
+        prom[0x10b] =
+            0u8.wrapping_sub(prom[0x100..0x10b].iter().copied().fold(0, u8::wrapping_add));
+        prom[0x10c..0x112].copy_from_slice(&[b'B', 2, 0x10, 0, 0x00, 0x02]);
+        // BIT 'B' v2 flags: bit 13 -> byte 3 bit 0; strap 0x22408 sets bits 30 (byte 1) & 28 (byte 2).
+        prom[0x20c..0x210].copy_from_slice(&0x2110u32.to_le_bytes());
+
+        let mut srv = std::boxed::Box::new(RmServer::new());
+        let c = srv
+            .alloc_object(0, 0, 0, rm_class::NV01_ROOT_CLIENT)
+            .unwrap();
+        let d = srv
+            .alloc_object(c, c, 0x0080_0001, rm_class::NV01_DEVICE_0)
+            .unwrap();
+
+        // GP108 (NVDEC without NVENC) populates VBIOS flags + 0x22408 strap during startup probe.
+        let mmio = NvdecMmio {
+            prom,
+            strap_22408: (1 << 30) | (1 << 28),
+            fail_prom: false,
+        };
+        assert!(srv.probe_vbios_nvdec_caps(0x1380_00a1, 0x1d01, 0x40_0000, &mmio));
+        let mut out = [0xaau8; 12];
+        out[8..12].copy_from_slice(&0u32.to_le_bytes());
+        assert_eq!(
+            srv.dispatch_control_params(
+                None,
+                c,
+                d,
+                caps_v1::cmd::NV0080_CTRL_CMD_NVDEC_GET_CAPS_V2,
+                &mut out
+            ),
+            NvStatus::OK
+        );
+        assert_eq!(&out[..8], &[0x41, 0x01, 0x01, 0x01, 0x16, 0, 0, 0]);
+        assert_eq!(&out[8..12], &[0, 0, 0, 0]);
+
+        // Instance 1..=7 fails closed without mutating params; instance 8 is treated as 0.
+        let mut bad_inst = [0xbbu8; 12];
+        bad_inst[8..12].copy_from_slice(&1u32.to_le_bytes());
+        let before = bad_inst;
+        assert_eq!(
+            srv.dispatch_control_params(
+                None,
+                c,
+                d,
+                caps_v1::cmd::NV0080_CTRL_CMD_NVDEC_GET_CAPS_V2,
+                &mut bad_inst
+            ),
+            NvStatus::NOT_SUPPORTED
+        );
+        assert_eq!(bad_inst, before);
+
+        let mut inst8 = [0u8; 12];
+        inst8[8..12].copy_from_slice(&8u32.to_le_bytes());
+        assert_eq!(
+            srv.dispatch_control_params(
+                None,
+                c,
+                d,
+                caps_v1::cmd::NV0080_CTRL_CMD_NVDEC_GET_CAPS_V2,
+                &mut inst8
+            ),
+            NvStatus::OK
+        );
+        assert_eq!(&inst8[..8], &[0x41, 0x01, 0x01, 0x01, 0x16, 0, 0, 0]);
+        assert_eq!(&inst8[8..12], &[0, 0, 0, 0]);
+
+        // PROM read failure fails closed and clears cached caps.
+        let bad_prom = NvdecMmio {
+            prom,
+            strap_22408: 0,
+            fail_prom: true,
+        };
+        assert!(!srv.probe_vbios_nvdec_caps(0x1380_00a1, 0x1d01, 0x40_0000, &bad_prom));
+        assert!(srv.vbios_nvdec_caps.is_none());
+        let mut after_fail = [0xccu8; 12];
+        after_fail[8..12].copy_from_slice(&0u32.to_le_bytes());
+        let before_fail = after_fail;
+        assert_eq!(
+            srv.dispatch_control_params(
+                None,
+                c,
+                d,
+                caps_v1::cmd::NV0080_CTRL_CMD_NVDEC_GET_CAPS_V2,
+                &mut after_fail
+            ),
+            NvStatus::NOT_SUPPORTED
+        );
+        assert_eq!(after_fail, before_fail);
+
+        // Re-probe and confirm unregister_gpu clears the cached caps.
+        assert!(srv.probe_vbios_nvdec_caps(0x1380_00a1, 0x1d01, 0x40_0000, &mmio));
+        assert!(srv.vbios_nvdec_caps.is_some());
+        srv.unregister_gpu();
+        assert!(srv.vbios_nvdec_caps.is_none());
+
+        // GM108 and GB202 (GSP-RM) never touch BAR0/PROM.
+        struct PanicMmio;
+        impl crate::gpu::MmioAccess for PanicMmio {
+            fn read32(&self, offset: u32) -> u32 {
+                panic!("unexpected BAR0 read at {offset:#x}");
+            }
+            fn write32(&mut self, _offset: u32, _value: u32) {}
+        }
+        assert!(!srv.probe_vbios_nvdec_caps(0x1180_00a2, 0x1341, 0x40_0000, &PanicMmio));
+        assert!(!srv.probe_vbios_nvdec_caps(0x1b20_00a1, 0x2b85, 0x40_0000, &PanicMmio));
     }
 }
 

@@ -28,6 +28,63 @@ pub struct NvdecTarget {
     pub vbios_nvenc_flags_failed: bool,
 }
 
+impl NvdecTarget {
+    /// Builds an [`NvdecTarget`] from `NV_PMC_BOOT_0` and PCI device ID for a pre-GSP GPU with
+    /// an NVDEC engine (`GM107`, `GM200..GM206`, `GP100..GP108`, `GV100`), returning `None` for
+    /// `GM108`, Kepler, or GSP-RM chips. Matches [`crate::rmapi::gpu::GpuFacts::has_nvdec_engine`]
+    /// without staging a `GpuFacts` struct on the kernel stack.
+    pub fn for_pre_gsp_boot0(boot0: u32, pci_device_id: u16) -> Option<Self> {
+        let architecture = (((boot0 >> 3) & 0x20) | ((boot0 >> 24) & 0x1f)) << 4;
+        let implementation = (boot0 >> 20) & 0xf;
+        let is_gv100 = (architecture, implementation) == (0x140, 0);
+        let arch_hi = u8::try_from(architecture >> 4).ok()?;
+        let chip =
+            crate::gpu::legacy_hal::chip::profile_for_arch_impl(arch_hi, implementation as u8)
+                .filter(|profile| !profile.id.is_kepler())
+                .map(|profile| profile.id);
+        let has_nvdec = is_gv100
+            || matches!(
+                chip,
+                Some(
+                    ChipId::Gm107
+                        | ChipId::Gm200
+                        | ChipId::Gm204
+                        | ChipId::Gm206
+                        | ChipId::Gp100
+                        | ChipId::Gp102
+                        | ChipId::Gp104
+                        | ChipId::Gp106
+                        | ChipId::Gp107
+                        | ChipId::Gp108
+                )
+            );
+        if !has_nvdec {
+            return None;
+        }
+        let has_video_strap_bits = is_gv100
+            || matches!(
+                chip,
+                Some(
+                    ChipId::Gp100
+                        | ChipId::Gp102
+                        | ChipId::Gp104
+                        | ChipId::Gp106
+                        | ChipId::Gp107
+                        | ChipId::Gp108
+                )
+            );
+        Some(Self {
+            chip,
+            is_gv100,
+            is_virtual: false,
+            pci_device_id: (u32::from(pci_device_id) << 16) | 0x10de,
+            has_video_strap_bits,
+            vbios_nvenc_flags: None,
+            vbios_nvenc_flags_failed: false,
+        })
+    }
+}
+
 impl From<&crate::rmapi::gpu::GpuFacts> for NvdecTarget {
     fn from(gpu: &crate::rmapi::gpu::GpuFacts) -> Self {
         Self {
