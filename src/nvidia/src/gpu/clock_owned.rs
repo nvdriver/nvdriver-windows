@@ -179,6 +179,7 @@ pub struct Registry<'a, B> {
     _resource: &'a mut [u8],
     services: &'a mut B,
     namespace: u32,
+    namespace_hi: NonZeroU32,
     owner: NonZeroU32,
     len: usize,
     failed: Option<NvStatus>,
@@ -221,12 +222,15 @@ impl<'a, B: Services> Registry<'a, B> {
                 (n <= u16::MAX as u32).then_some(n + 1)
             })
             .map_err(|_| BuildError::NamespaceExhausted)?;
+        let namespace_hi =
+            NonZeroU32::new(namespace << 16).ok_or(BuildError::NamespaceExhausted)?;
         let owner = services.owner_key();
         let mut registry = Self {
             slots,
             _resource: backing.bytes,
             services,
             namespace,
+            namespace_hi,
             owner,
             len: 0,
             failed: None,
@@ -336,8 +340,8 @@ impl<'a, B: Services> Registry<'a, B> {
     }
     fn object_id(&self, index: usize) -> ObjectId {
         ObjectId(
-            NonZeroU32::new((self.namespace << 16) | (index as u32 + 1))
-                .expect("validated namespace/capacity"),
+            self.namespace_hi
+                .saturating_add((index as u32).wrapping_add(1) & 0xffff),
         )
     }
     pub fn find(&self, location: Location) -> Option<ObjectId> {

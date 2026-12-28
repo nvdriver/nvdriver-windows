@@ -107,6 +107,7 @@ pub struct Registry<'a, B: Services> {
     storage: Storage<'a>,
     images: level::Images,
     namespace: u32,
+    pool_id: pool::PoolId,
     objects: usize,
     nodes: usize,
     pending: Pending,
@@ -194,11 +195,13 @@ impl<'a, B: Services> Registry<'a, B> {
         if objects == 0 || nodes == 0 {
             return Err(INVALID);
         }
+        let pool_id = pool::PoolId(token(namespace, 0)?);
         Ok(Self {
             io,
             storage,
             images,
             namespace,
+            pool_id,
             objects,
             nodes,
             pending: Pending::None,
@@ -215,7 +218,7 @@ impl<'a, B: Services> Registry<'a, B> {
         self.io
     }
     fn id(&self) -> pool::PoolId {
-        pool::PoolId(token(self.namespace, 0).expect("allocated namespace"))
+        self.pool_id
     }
     fn index(&self, id: NonZeroU32, len: usize) -> Result<usize, NvStatus> {
         if id.get() >> 16 != self.namespace {
@@ -899,6 +902,7 @@ pub struct Factory<'a, 'storage, B: Services> {
     storage: Option<Storage<'a>>,
     arguments: Arguments,
     namespace: u32,
+    pool_id: pool::PoolId,
     cache: Option<u64>,
     captured_parent: Option<(factory::ParentId, u64)>,
     failed: Option<NvStatus>,
@@ -923,6 +927,7 @@ impl<'a, 'storage, B: Services> Factory<'a, 'storage, B> {
                 (n <= u16::MAX as u32).then_some(n + 1)
             })
             .map_err(|_| NvStatus::INSUFFICIENT_RESOURCES)?;
+        let pool_id = pool::PoolId(token(namespace, 0)?);
         storage.completed.fill_with(|| None);
         Ok(Self {
             producer: Some(level::Producer::with_journal(io, journal)),
@@ -930,6 +935,7 @@ impl<'a, 'storage, B: Services> Factory<'a, 'storage, B> {
             storage: Some(storage),
             arguments,
             namespace,
+            pool_id,
             cache: None,
             captured_parent: None,
             failed: None,
@@ -966,12 +972,14 @@ impl<'a, 'storage, B: Services> Factory<'a, 'storage, B> {
         {
             return Err(INVALID);
         }
+        let pool_id = pool::PoolId(token(state.namespace, 0)?);
         storage.completed.fill_with(|| None);
         let registry = Registry {
             io,
             storage,
             images: state.images,
             namespace: state.namespace,
+            pool_id,
             objects: state.objects,
             nodes: state.nodes,
             pending: Pending::None,
@@ -989,6 +997,7 @@ impl<'a, 'storage, B: Services> Factory<'a, 'storage, B> {
             storage: None,
             arguments,
             namespace: state.namespace,
+            pool_id,
             cache: Some(state.images.cache),
             captured_parent: None,
             failed: None,
@@ -1084,7 +1093,7 @@ impl<'a, 'storage, B: Services> Factory<'a, 'storage, B> {
         Ok(self.producer.as_mut().ok_or(INVALID)?.source())
     }
     fn id(&self) -> pool::PoolId {
-        pool::PoolId(token(self.namespace, 0).expect("allocated namespace"))
+        self.pool_id
     }
     fn registry(&mut self) -> Result<&mut Registry<'a, B>, NvStatus> {
         self.guard()?;
