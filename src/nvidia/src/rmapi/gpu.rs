@@ -6202,6 +6202,27 @@ pub fn bar1_stats(bar1_size_bytes: u64, mapped_bytes: u64, fragmented_bytes: u64
     }
 }
 
+/// [`Bar1Stats`] of a `bar1_size_bytes` aperture that shows all client video memory through a static 1:1 mapping of
+/// `static_bytes`, with `fb_in_use_bytes` of the client heap in use (`HEAP_SIZE` less `HEAP_FREE`).
+///
+/// Every client mapping is already there, so stock counts the video memory in use as the BAR1 use:
+/// `freeSize + staticBar1.size - fbInUse` (`kbusUpdateRusdStatistics_IMPL`, `memmgrGetBAR1InfoForDevice_GM107`; the
+/// same in 580.178.04, 615.71.09, 620.70.06 and 621.73.03). The largest block is the one outside the static mapping,
+/// as nothing else is mapped here (stock divergence SD-161).
+pub fn static_bar1_stats(
+    bar1_size_bytes: u64,
+    static_bytes: u64,
+    fb_in_use_bytes: u64,
+) -> Bar1Stats {
+    let kib = |bytes: u64| (bytes >> 10).min(u64::from(u32::MAX)) as u32;
+    let free = bar1_size_bytes.saturating_sub(static_bytes);
+    Bar1Stats {
+        size_kib: kib(bar1_size_bytes),
+        avail_kib: kib(bar1_size_bytes.saturating_sub(fb_in_use_bytes)),
+        max_contig_kib: kib(free),
+    }
+}
+
 /// Same as [`patch_fb_info_v2_gsp_reply`], plus BAR1 availability indices
 /// (`BAR1_AVAIL_SIZE` `0x1d` and `BAR1_MAX_CONTIGUOUS_AVAIL_SIZE` `0x1f`, in KiB) when
 /// `bar1_stats` is `Some((avail_bytes, max_contiguous_bytes))`.
