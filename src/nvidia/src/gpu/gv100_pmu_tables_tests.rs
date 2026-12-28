@@ -3741,3 +3741,15 @@ fn parse_clk_prog_master_ratio_uses_last_bit_c_v2_token() {
     let got = parse_clk_prog_master_ratio(&rom, 0, 0x140, 0, 0).expect("v2 before short v2");
     assert_eq!(got.max_mhz, 0x1234);
 }
+
+#[test]
+fn volt_pwm_step_uv_allow_zero_step_edges() {
+    for (per, base, sc, min, max) in [
+        (40, 300_000, 100_000, 500_000, 600_000),
+        (40, 500_000, 100_000, 500_000, 500_000),
+        (40, 500_000, 1, 500_000, 600_000),
+    ] {
+        assert_eq!(volt_pwm_step_uv(per, base, sc, min, max, 1, true), Some(0));
+        assert_eq!(volt_pwm_step_uv(per, base, sc, min, max, 1, false), None);
+    }
+}
