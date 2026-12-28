@@ -45,12 +45,22 @@ pub fn current_process() -> u64 {
 }
 
 /// Call once from `DriverEntry`, before any other function of this module.
+///
+/// # Safety
+///
+/// Must be called once during single-threaded driver initialization (`DriverEntry`)
+/// before any concurrent access to the process-exit adapter table.
 pub unsafe fn init() {
     // SAFETY: nothing else can hold the lock yet.
     unsafe { ADAPTERS_LOCK.init() };
 }
 
 /// Starts listening for process exits. `PASSIVE_LEVEL`. Does nothing if already registered.
+///
+/// # Safety
+///
+/// Must be called at `PASSIVE_LEVEL` after [`init`] and paired with [`unregister`]
+/// before the driver image unloads.
 pub unsafe fn register() -> NtStatus {
     if REGISTERED.swap(true, Ordering::AcqRel) {
         return NtStatus::SUCCESS;
@@ -64,6 +74,11 @@ pub unsafe fn register() -> NtStatus {
 }
 
 /// Stops listening and waits for a running callback. `PASSIVE_LEVEL`, no lock held.
+///
+/// # Safety
+///
+/// Must be called at `PASSIVE_LEVEL` with no spinlocks or adapter locks held that
+/// could deadlock against an in-flight process-exit notification callback.
 pub unsafe fn unregister() {
     if REGISTERED.swap(false, Ordering::AcqRel) {
         // SAFETY: `register` installed this exact callback.

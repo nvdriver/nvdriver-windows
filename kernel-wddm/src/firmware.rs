@@ -325,6 +325,11 @@ impl FirmwareResources {
 /// Loads the DriverStore GSP firmware image (`gsp_ga10x.bin` or `gsp_tu10x.bin`) for `family`
 /// from `\SystemRoot\System32\drivers\<filename>`. Returns `Err(STATUS_NOT_SUPPORTED)` for
 /// Pre-GSP GPUs (`Maxwell..Volta`).
+///
+/// # Safety
+///
+/// Must be called at `PASSIVE_LEVEL` with kernel filesystem I/O available
+/// (`ZwCreateFile` / `ZwReadFile`).
 #[inline(never)]
 pub unsafe fn load_driver_store_gsp(family: ArchFamily) -> Result<FirmwareBuffer, NtStatus> {
     const GA10X_PATH: [u16; 44] = [
@@ -431,6 +436,10 @@ pub unsafe fn load_driver_store_gsp(family: ArchFamily) -> Result<FirmwareBuffer
 }
 
 /// Loads the staged GB20x ELF32 GSP-FMC container (`\SystemRoot\System32\drivers\fmc_gb202.bin`).
+///
+/// # Safety
+///
+/// Must be called at `PASSIVE_LEVEL` with kernel filesystem I/O available.
 #[inline(never)]
 pub unsafe fn load_driver_store_fmc_gb202() -> Result<FirmwareBuffer, NtStatus> {
     const FMC_PATH: [u16; 44] = [
@@ -485,6 +494,10 @@ pub unsafe fn load_driver_store_fmc_gb202() -> Result<FirmwareBuffer, NtStatus> 
 }
 
 /// Loads the staged GB20x RISC-V bootloader (`\SystemRoot\System32\drivers\bootloader_gb202.bin`).
+///
+/// # Safety
+///
+/// Must be called at `PASSIVE_LEVEL` with kernel filesystem I/O available.
 #[inline(never)]
 pub unsafe fn load_driver_store_bootloader_gb202() -> Result<FirmwareBuffer, NtStatus> {
     const BL_PATH: [u16; 52] = [
@@ -547,6 +560,10 @@ pub unsafe fn load_driver_store_bootloader_gb202() -> Result<FirmwareBuffer, NtS
 }
 
 /// Loads the staged R620 secondary falcon microcode archive (`\SystemRoot\System32\drivers\ucodes_ga10x.bin`).
+///
+/// # Safety
+///
+/// Must be called at `PASSIVE_LEVEL` with kernel filesystem I/O available.
 #[inline(never)]
 pub unsafe fn load_driver_store_ucodes_ga10x() -> Result<FirmwareBuffer, NtStatus> {
     const UCODES_PATH: [u16; 48] = [

@@ -1727,6 +1727,11 @@ unsafe extern "system" fn nvwin_major_dispatch(
 /// Hooks `DriverObject->MajorFunction` after `DxgkInitialize` (matching `0x1461f05bd..0x1461f0a15`)
 /// and saves `driver_object` so `\Device\NvAdminDevice` can be created in `DxgkDdiAddDevice` and
 /// deleted in `DxgkDdiRemoveDevice` for clean zero-reboot driver unloads.
+///
+/// # Safety
+///
+/// Must be called once from `DriverEntry` at `PASSIVE_LEVEL` after `DxgkInitialize`
+/// with a valid `driver_object` pointer owned by the OS for the lifetime of the driver.
 pub unsafe fn hook_major_functions(driver_object: *mut DriverObject) -> NtStatus {
     if driver_object.is_null() {
         return NtStatus::INVALID_PARAMETER;
@@ -1747,6 +1752,11 @@ pub unsafe fn hook_major_functions(driver_object: *mut DriverObject) -> NtStatus
 
 /// Ensures `\Device\NvAdminDevice` (or fallback `\Device\NvAdminDeviceDiag` on name collision)
 /// and its NonPagedPool `RmServer` exist for active adapters.
+///
+/// # Safety
+///
+/// Must be called at `PASSIVE_LEVEL` after [`hook_major_functions`] has initialized
+/// the global admin state and saved the driver object.
 pub unsafe fn ensure_admin_device_created() -> NtStatus {
     let notify_st = unsafe { process_exit::register() };
     if !notify_st.is_success() {
@@ -1850,6 +1860,11 @@ pub(crate) fn release_process_client(pid: u64) -> bool {
 
 /// Tears down `\DosDevices\NvAdminDevice`, `\Device\NvAdminDevice`, and the global `RmServer`.
 /// Calling this when the last adapter is removed allows Windows to unload the `.sys` cleanly without reboot.
+///
+/// # Safety
+///
+/// Must be called at `PASSIVE_LEVEL` during last-adapter removal or driver unload,
+/// with no concurrent admin IOCTLs or active adapters still referencing `ADMIN_RM_SERVER`.
 pub unsafe fn destroy_admin_device() {
     // Waits for a running callback, which may be using the server freed below.
     unsafe { process_exit::unregister() };

@@ -703,6 +703,12 @@ pub fn is_valid_user_range(user_va: u64, len: usize) -> bool {
 /// Safely copies `dst.len()` bytes from the current process's user-mode address `user_va` into
 /// kernel memory using `ntoskrnl!MmCopyVirtualMemory` (internal SEH, zero BSOD risk).
 /// Must be called at `PASSIVE_LEVEL`.
+///
+/// # Safety
+///
+/// Must be called in the target user process context at `PASSIVE_LEVEL` without
+/// holding spinlocks (`MmCopyVirtualMemory` may page fault). `user_va` is range-checked
+/// against `USER_VA_MAX` before dereferencing.
 #[inline(never)]
 pub unsafe fn copy_from_user(user_va: u64, dst: &mut [u8]) -> bool {
     if dst.is_empty() {
@@ -733,6 +739,12 @@ pub unsafe fn copy_from_user(user_va: u64, dst: &mut [u8]) -> bool {
 /// Safely copies `src.len()` bytes from kernel memory into the current process's user-mode
 /// address `user_va` using `ntoskrnl!MmCopyVirtualMemory` (internal SEH, zero BSOD risk).
 /// Must be called at `PASSIVE_LEVEL`.
+///
+/// # Safety
+///
+/// Must be called in the target user process context at `PASSIVE_LEVEL` without
+/// holding spinlocks (`MmCopyVirtualMemory` may page fault). `user_va` is range-checked
+/// against `USER_VA_MAX` before writing.
 #[inline(never)]
 pub unsafe fn copy_to_user(user_va: u64, src: &[u8]) -> bool {
     if src.is_empty() {

@@ -27,11 +27,22 @@ impl SpinLock {
     }
 
     /// Initializes the underlying `KSPIN_LOCK` via `KeInitializeSpinLock`.
+    ///
+    /// # Safety
+    ///
+    /// Must be called once after the enclosing object reaches its final nonpaged
+    /// address, before any concurrent acquisition on `self`.
     pub unsafe fn init(&self) {
         unsafe { KeInitializeSpinLock(self.raw.get()) };
     }
 
     /// Acquires the spinlock, raising IRQL to `DISPATCH_LEVEL` (`IRQL <= DISPATCH_LEVEL`).
+    ///
+    /// # Safety
+    ///
+    /// `self` must reside in nonpaged memory and have been initialized with
+    /// [`Self::init`]. Caller must be at `IRQL <= DISPATCH_LEVEL` and must not
+    /// recursively re-acquire the same lock or violate lock ordering.
     #[inline]
     pub unsafe fn lock_raise_to_dpc(&self) -> SpinLockGuard<'_> {
         let old_irql = unsafe { KeAcquireSpinLockRaiseToDpc(self.raw.get()) };
@@ -42,6 +53,12 @@ impl SpinLock {
     }
 
     /// Acquires the spinlock when already executing at `DISPATCH_LEVEL` (e.g., inside `DxgkDdiDpcRoutine`).
+    ///
+    /// # Safety
+    ///
+    /// `self` must reside in nonpaged memory and have been initialized with
+    /// [`Self::init`]. Caller must already be executing at `IRQL == DISPATCH_LEVEL`
+    /// and must not recursively re-acquire the same lock.
     #[inline]
     pub unsafe fn lock_at_dpc(&self) -> SpinLockDpcGuard<'_> {
         unsafe { KeAcquireSpinLockAtDpcLevel(self.raw.get()) };
@@ -100,12 +117,23 @@ impl DispatchMutex {
 
     /// Initialize exactly once after allocating the resident object. The caller
     /// keeps the mutex resident at this address until the last release.
+    ///
+    /// # Safety
+    ///
+    /// `self` must reside in nonpaged memory at a fixed address that outlives all
+    /// subsequent waits and releases, and must not be concurrently accessed.
     pub unsafe fn init(&self) {
         unsafe { crate::nt::KeInitializeMutex(self.0.get().cast(), 0) };
     }
 
     /// The caller must be a passive worker or a PASSIVE_LEVEL DDI in
     /// thread context. Never acquire under the node spinlock or at DPC.
+    ///
+    /// # Safety
+    ///
+    /// `self` must have been initialized with [`Self::init`] in nonpaged memory
+    /// and remain live until the returned [`DispatchGuard`] is dropped on the same
+    /// thread. Caller must be at `PASSIVE_LEVEL` without holding any spinlock.
     #[must_use]
     pub unsafe fn acquire(&self) -> Option<DispatchGuard<'_>> {
         unsafe { Self::acquire_resident(self) }
@@ -113,6 +141,11 @@ impl DispatchMutex {
 
     /// As [`Self::acquire`], but gives up after `timeout_ms` (`None` on a
     /// timeout as well). For callers that run under a deadline.
+    ///
+    /// # Safety
+    ///
+    /// Same preconditions as [`Self::acquire`]: `self` must be initialized, resident
+    /// in nonpaged memory for the guard's lifetime, and dropped on the acquiring thread.
     #[must_use]
     pub unsafe fn acquire_within(&self, timeout_ms: u32) -> Option<DispatchGuard<'_>> {
         let address: crate::nt::Pvoid = core::ptr::from_ref(self).cast_mut().cast();
@@ -133,6 +166,12 @@ impl DispatchMutex {
     /// acquire(), and keeps this embedded KMUTEX at a fixed address for
     /// the guard lifetime. Do not retain a Rust borrow of an adapter
     /// field across callbacks that also access the adapter.
+    ///
+    /// # Safety
+    ///
+    /// `mutex` must point to a valid, nonpaged, [`Self::init`]-initialized
+    /// `DispatchMutex` that remains resident at that address for lifetime `'a`
+    /// (until the returned [`DispatchGuard`] is dropped on the same thread).
     #[must_use]
     pub unsafe fn acquire_resident<'a>(mutex: *const Self) -> Option<DispatchGuard<'a>> {
         // DispatchMutex is transparent over the native KMUTEX storage.
@@ -174,12 +213,24 @@ impl QueuedSpinLock {
         Self(UnsafeCell::new(0))
     }
     /// Initialize once, after the device has reached its final address.
+    ///
+    /// # Safety
+    ///
+    /// Must be called once in nonpaged memory before any concurrent acquisition
+    /// on `self`.
     pub unsafe fn init(&self) {
         unsafe { KeInitializeSpinLock(self.0.get()) };
     }
     /// The caller provides a distinct local for every acquisition.
     /// The borrow pins that slot until release at DISPATCH_LEVEL. The
     /// critical section must be resident, bounded and nonblocking.
+    ///
+    /// # Safety
+    ///
+    /// `self` must reside in nonpaged memory and have been initialized with
+    /// [`Self::init`]. Caller must execute at `IRQL <= DISPATCH_LEVEL`, must not
+    /// recursively acquire `self`, and must keep `handle` pinned until the
+    /// returned [`QueuedGuard`] is dropped.
     #[must_use]
     pub unsafe fn acquire<'a>(
         &'a self,
