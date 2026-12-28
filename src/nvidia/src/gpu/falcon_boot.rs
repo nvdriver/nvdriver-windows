@@ -160,8 +160,9 @@ impl<B: BootIo> Bootstrap<B> {
             return Err(Error::Service(ServiceError::Executed(NvStatus(99))));
         }
         let privileged = self.io.engine().privileged;
-        self.bootloader = Some(self.io.bootloader().map_err(Error::Service)?);
-        let bootloader = self.bootloader.as_ref().unwrap();
+        let bootloader = self
+            .bootloader
+            .insert(self.io.bootloader().map_err(Error::Service)?);
         let metadata = B::metadata(bootloader);
         let code = B::code(bootloader);
         let header = metadata
@@ -197,19 +198,19 @@ impl<B: BootIo> Bootstrap<B> {
         self.io.engine().virtual_dma = true;
         self.io.write32(4, 0).map_err(Error::Register)?;
         self.io.engine().second_mapping = false;
-        self.ownership.vm = Some(self.io.create_vm().map_err(Error::Service)?);
-        self.ownership.image = Some(
-            self.io
-                .map_image(self.ownership.vm.as_mut().unwrap(), image)
-                .map_err(Error::Service)?,
-        );
-        let address = B::mapped_address(self.ownership.image.as_ref().unwrap());
+        let vm = self
+            .ownership
+            .vm
+            .insert(self.io.create_vm().map_err(Error::Service)?);
+        let mapped = self
+            .ownership
+            .image
+            .insert(self.io.map_image(vm, image).map_err(Error::Service)?);
+        let address = B::mapped_address(mapped);
         crate::le::idx::put_u64(descriptor, 0x24, address);
         let data = crate::le::idx::u64(descriptor, 0x40);
         crate::le::idx::put_u64(descriptor, 0x40, data.wrapping_add(address));
-        self.io
-            .bind_instance(self.ownership.vm.as_mut().unwrap(), 1)
-            .map_err(Error::Unavailable)?;
+        self.io.bind_instance(vm, 1).map_err(Error::Unavailable)?;
         if !self.io.engine().virtual_dma {
             self.io.write32(0x10c, 0).map_err(Error::Register)?;
             self.io.legacy_dma_setup().map_err(Error::Unavailable)?;

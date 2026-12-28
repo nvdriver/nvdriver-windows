@@ -192,10 +192,9 @@ impl<B: AsRef<[u8]> + AsMut<[u8]>, const N: usize> Heap<B, N> {
             return false;
         };
         self.len = index;
-        self.children[index]
-            .take()
-            .unwrap()
-            .release(&mut self.counters);
+        if let Some(child) = self.children[index].take() {
+            child.release(&mut self.counters);
+        }
         true
     }
 

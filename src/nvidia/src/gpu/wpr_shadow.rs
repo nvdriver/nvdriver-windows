@@ -268,20 +268,19 @@ impl<B: CpuCopyIo> Gather<B> {
             {
                 return Err(Error::Budget);
             }
-            self.owners.buffer = self
-                .io
-                .allocate_buffer(copy_bytes as u32)
-                .map_err(Error::Unavailable)?;
-            if self.owners.buffer.is_none() {
-                return Err(Error::Executed(NvStatus(0x1a)));
-            }
-            self.owners.group = Some(self.io.begin_group().map_err(Error::Unavailable)?);
+            let buffer = self.owners.buffer.insert(
+                self.io
+                    .allocate_buffer(copy_bytes as u32)
+                    .map_err(Error::Unavailable)?
+                    .ok_or(Error::Executed(NvStatus(0x1a)))?,
+            );
+            let group = self
+                .owners
+                .group
+                .insert(self.io.begin_group().map_err(Error::Unavailable)?);
             let mut visited = 0;
             loop {
-                let next = self
-                    .io
-                    .next_gpu(self.owners.group.as_mut().unwrap())
-                    .map_err(Error::Unavailable)?;
+                let next = self.io.next_gpu(group).map_err(Error::Unavailable)?;
                 let Some(gpu) = next else {
                     if visited == 0 {
                         return Err(Error::EmptyGroup);
@@ -294,61 +293,46 @@ impl<B: CpuCopyIo> Gather<B> {
                 visited += 1;
                 if !self
                     .io
-                    .should_copy(self.owners.group.as_mut().unwrap(), &gpu)
+                    .should_copy(group, &gpu)
                     .map_err(Error::Unavailable)?
                 {
                     continue;
                 }
                 self.owners.mapping_target = Some((index, false));
-                self.owners.mapping = self
-                    .io
-                    .map(&gpu, &mut region.primary)
-                    .map_err(Error::Unavailable)?;
-                if self.owners.mapping.is_none() {
-                    return Err(Error::Executed(NvStatus(0x1a)));
-                }
+                let mapping = self.owners.mapping.insert(
+                    self.io
+                        .map(&gpu, &mut region.primary)
+                        .map_err(Error::Unavailable)?
+                        .ok_or(Error::Executed(NvStatus(0x1a)))?,
+                );
                 self.io
-                    .read(
-                        self.owners.mapping.as_mut().unwrap(),
-                        self.owners.buffer.as_mut().unwrap(),
-                        copy_bytes as u32,
-                    )
+                    .read(mapping, buffer, copy_bytes as u32)
                     .map_err(Error::Unavailable)?;
                 self.io
-                    .unmap(
-                        &mut region.primary,
-                        self.owners.mapping.as_mut().unwrap(),
-                        0x10,
-                    )
+                    .unmap(&mut region.primary, mapping, 0x10)
                     .map_err(Error::Unavailable)?;
                 self.owners.mapping = None;
                 self.owners.mapping_target = None;
                 self.owners.mapping_target = Some((index, true));
-                self.owners.mapping = self.io.map(&gpu, shadow).map_err(Error::Unavailable)?;
-                if self.owners.mapping.is_none() {
-                    return Err(Error::Executed(NvStatus(0x1a)));
-                }
+                let mapping = self.owners.mapping.insert(
+                    self.io
+                        .map(&gpu, shadow)
+                        .map_err(Error::Unavailable)?
+                        .ok_or(Error::Executed(NvStatus(0x1a)))?,
+                );
                 self.io
-                    .write(
-                        self.owners.mapping.as_mut().unwrap(),
-                        self.owners.buffer.as_ref().unwrap(),
-                        copy_bytes as u32,
-                    )
+                    .write(mapping, buffer, copy_bytes as u32)
                     .map_err(Error::Unavailable)?;
                 self.io
-                    .unmap(shadow, self.owners.mapping.as_mut().unwrap(), 0x10)
+                    .unmap(shadow, mapping, 0x10)
                     .map_err(Error::Unavailable)?;
                 self.owners.mapping = None;
                 self.owners.mapping_target = None;
                 self.copied_gpus = self.copied_gpus.checked_add(1).ok_or(Error::Budget)?;
             }
-            self.io
-                .end_group(self.owners.group.as_mut().unwrap())
-                .map_err(Error::Unavailable)?;
+            self.io.end_group(group).map_err(Error::Unavailable)?;
             self.owners.group = None;
-            self.io
-                .release_buffer(self.owners.buffer.as_mut().unwrap())
-                .map_err(Error::Unavailable)?;
+            self.io.release_buffer(buffer).map_err(Error::Unavailable)?;
             self.owners.buffer = None;
         }
         // Selected+368=016963 is a proven return0. Original016932 clears both output

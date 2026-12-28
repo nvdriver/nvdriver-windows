@@ -12,7 +12,10 @@ pub const RM_ALLOC_LEGACY_IOCTL: u32 = 0xc020462b;
 /// not a native/compat distinction. Both are used unchanged on i386/x86_64.
 pub fn decode_alloc(top: &[u8]) -> Result<RmAlloc, TransportError> {
     if top.len() == 48 {
-        return Ok(RmAlloc::decode(top).expect("fixed length"));
+        return RmAlloc::decode(top).map_err(|_| TransportError::TopLength {
+            expected: 48,
+            actual: top.len(),
+        });
     }
     if top.len() != 32 {
         return Err(TransportError::TopLength {
@@ -24,7 +27,10 @@ pub fn decode_alloc(top: &[u8]) -> Result<RmAlloc, TransportError> {
     crate::le::idx::copy(&mut expanded[..24], &top[..24]);
     crate::le::idx::copy(&mut expanded[32..36], &top[24..28]);
     crate::le::idx::copy(&mut expanded[40..44], &top[28..32]);
-    Ok(RmAlloc::decode(&expanded).expect("fixed length"))
+    RmAlloc::decode(&expanded).map_err(|_| TransportError::TopLength {
+        expected: 48,
+        actual: expanded.len(),
+    })
 }
 pub trait RmBackend {
     /// Read-only validation before the OS adapter follows nested user pointers.
@@ -97,7 +103,10 @@ pub fn preflight_control<B: RmBackend>(
     backend: &mut B,
 ) -> Result<bool, TransportError> {
     top_length(top, RmControl::SIZE)?;
-    let args = RmControl::decode(top).expect("length checked");
+    let args = RmControl::decode(top).map_err(|_| TransportError::TopLength {
+        expected: RmControl::SIZE,
+        actual: top.len(),
+    })?;
     let status = if is_null_control(args.cmd) {
         Some(NvStatus::OK)
     } else {
@@ -122,7 +131,10 @@ pub fn dispatch<B: RmBackend>(
     match request {
         RM_CONTROL_IOCTL => {
             top_length(top, RmControl::SIZE)?;
-            let mut args = RmControl::decode(top).expect("length checked");
+            let mut args = RmControl::decode(top).map_err(|_| TransportError::TopLength {
+                expected: RmControl::SIZE,
+                actual: top.len(),
+            })?;
             let status = if is_null_control(args.cmd) {
                 NvStatus::OK
             } else if let Some(status) = control_flags_status(args.cmd, args.flags) {
@@ -136,13 +148,16 @@ pub fn dispatch<B: RmBackend>(
                 backend.control(&mut args, params)
             };
             args.status = status.0;
-            args.encode(top).expect("length checked");
+            args.encode(top).map_err(|_| TransportError::TopLength {
+                expected: RmControl::SIZE,
+                actual: top.len(),
+            })?;
             Ok(status)
         }
         RM_ALLOC_IOCTL | RM_ALLOC_LEGACY_IOCTL => {
             let legacy = request == RM_ALLOC_LEGACY_IOCTL;
             top_length(top, if legacy { 32 } else { 48 })?;
-            let mut args = decode_alloc(top).expect("length checked");
+            let mut args = decode_alloc(top)?;
             // Linux escape.c forces all userspace root classes to ROOT_CLIENT.
             if matches!(args.class, 0 | 1 | 0x41) {
                 args.class = 0x41;
@@ -162,7 +177,11 @@ pub fn dispatch<B: RmBackend>(
             args.status = status.0;
             // NVOS64 has four trailing padding bytes. Do not overwrite them.
             let mut encoded = [0u8; 48];
-            args.encode(&mut encoded).expect("fixed buffer");
+            args.encode(&mut encoded)
+                .map_err(|_| TransportError::TopLength {
+                    expected: 48,
+                    actual: encoded.len(),
+                })?;
             if legacy {
                 crate::le::idx::copy(&mut top[..24], &encoded[..24]);
                 crate::le::idx::copy(&mut top[24..28], &encoded[32..36]);
@@ -177,10 +196,16 @@ pub fn dispatch<B: RmBackend>(
             if nested.is_some_and(|bytes| !bytes.is_empty()) {
                 return Err(TransportError::UnexpectedNested);
             }
-            let mut args = RmFree::decode(top).expect("length checked");
+            let mut args = RmFree::decode(top).map_err(|_| TransportError::TopLength {
+                expected: RmFree::SIZE,
+                actual: top.len(),
+            })?;
             let status = backend.free(&mut args);
             args.status = status.0;
-            args.encode(top).expect("length checked");
+            args.encode(top).map_err(|_| TransportError::TopLength {
+                expected: RmFree::SIZE,
+                actual: top.len(),
+            })?;
             Ok(status)
         }
         _ => Err(TransportError::UnsupportedRequest),
