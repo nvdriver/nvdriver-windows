@@ -98,7 +98,7 @@ impl<'a> GspLockGuard<'a> {
             {
                 Ok(_) => break,
                 Err(owner) => {
-                    if waited_ms == 100 || (waited_ms != 0 && waited_ms % 1000 == 0) {
+                    if waited_ms == 100 || (waited_ms != 0 && waited_ms.is_multiple_of(1000)) {
                         klog::record(b"GspWait", u64::from(owner), u64::from(waited_ms), 0, 0);
                         if waited_ms >= 1000 {
                             unsafe { klog::flush_to_tdr_file() };
@@ -3246,7 +3246,7 @@ unsafe fn stop_runtime_for(ctx_ptr: *mut WddmAdapterContext, kind: StopKind) -> 
             .cuda_limit_retry_stop
             .store(true, Ordering::SeqCst);
     }
-    clear_active_adapter_ctx(ctx_ptr);
+    unsafe { clear_active_adapter_ctx(ctx_ptr) };
     // Requests of the control device that read the context before it was
     // withdrawn finish before BAR0 is unmapped or the context is freed.
     unsafe { crate::admin::drain_adapter_users() };
@@ -6259,8 +6259,7 @@ unsafe extern "system" fn dxgk_ddi_unmap_cpu_host_aperture(
         // SAFETY: `wddm_state` is only reached under `state_lock`.
         let _state = unsafe { (*(&raw const (*ctx).state_lock)).lock_raise_to_dpc() };
         unsafe {
-            (*(&raw mut (*ctx).wddm_state))
-                .sub_cpu_aperture_bytes(u64::from(arg.number_of_pages) << 16)
+            (*(&raw mut (*ctx).wddm_state)).sub_cpu_aperture_bytes(arg.number_of_pages << 16)
         };
         NtStatus::SUCCESS.raw()
     } else {
@@ -8659,8 +8658,8 @@ unsafe fn service_deferred_submissions_ex(
                             CompletionTarget {
                                 interface: &ctx.dxgk_interface,
                                 dpc: &ctx.dpc,
-                                lane: lane,
-                                index: index,
+                                lane,
+                                index,
                                 emulator: ctx.emulator,
                             },
                             records,
@@ -9056,8 +9055,7 @@ unsafe extern "system" fn dxgk_ddi_escape(
             let psize = u32::from_le_bytes(buf[0x48..0x4c].try_into().unwrap()) as usize;
             if cmd == 0x2080_1201
                 && psize >= 16
-                && params_uptr >= 0x10000
-                && params_uptr < 0x0000_7fff_ffff_0000
+                && (0x10000..0x0000_7fff_ffff_0000).contains(&params_uptr)
             {
                 let mut hdr16 = [0u8; 16];
                 unsafe {
@@ -9072,7 +9070,7 @@ unsafe extern "system" fn dxgk_ddi_escape(
         } else {
             (0, 0, 0)
         };
-        if gr_cnt > 0 && gr_cnt <= 64 && gr_uptr >= 0x10000 && gr_uptr < 0x0000_7fff_ffff_0000 {
+        if (1..=64).contains(&gr_cnt) && (0x10000..0x0000_7fff_ffff_0000).contains(&gr_uptr) {
             let h_client = u32::from_le_bytes(buf[0x30..0x34].try_into().unwrap());
             let h_object = u32::from_le_bytes(buf[0x34..0x38].try_into().unwrap());
             let handle_check = {
@@ -9194,8 +9192,7 @@ unsafe extern "system" fn dxgk_ddi_escape(
             let psize = u32::from_le_bytes(buf[0x48..0x4c].try_into().unwrap()) as usize;
             if (cmd == 0x2080_1802 || cmd == 0x2080_1002)
                 && psize >= 16
-                && params_uptr >= 0x10000
-                && params_uptr < 0x0000_7fff_ffff_0000
+                && (0x10000..0x0000_7fff_ffff_0000).contains(&params_uptr)
             {
                 let mut h = [0u8; 16];
                 unsafe {
@@ -9213,7 +9210,7 @@ unsafe extern "system" fn dxgk_ddi_escape(
             let h_object = u32::from_le_bytes(buf[0x34..0x38].try_into().unwrap());
             let cnt = u32::from_le_bytes(hdr16[0..4].try_into().unwrap()) as usize;
             let uptr = u64::from_le_bytes(hdr16[8..16].try_into().unwrap());
-            if cnt > 0 && cnt <= 52 && uptr >= 0x10000 && uptr < 0x0000_7fff_ffff_0000 {
+            if (1..=52).contains(&cnt) && (0x10000..0x0000_7fff_ffff_0000).contains(&uptr) {
                 const BUS_V2_SIZE: usize = 4 + 52 * 8;
                 let vp =
                     unsafe { ExAllocatePool2(POOL_FLAG_NON_PAGED, BUS_V2_SIZE, NVWIN_POOL_TAG) };
@@ -9282,7 +9279,7 @@ unsafe extern "system" fn dxgk_ddi_escape(
             let h_object = u32::from_le_bytes(buf[0x34..0x38].try_into().unwrap());
             let cnt = u32::from_le_bytes(hdr16[4..8].try_into().unwrap()) as usize;
             let uptr = u64::from_le_bytes(hdr16[8..16].try_into().unwrap());
-            if cnt > 0 && cnt <= 32 && uptr >= 0x10000 && uptr < 0x0000_7fff_ffff_0000 {
+            if (1..=32).contains(&cnt) && (0x10000..0x0000_7fff_ffff_0000).contains(&uptr) {
                 // R620 `0x2080_1037` (`0x1788` B, REA 1030 `clocks1030.out:37`):
                 // input `+0x14 = 1`, output kHz at `+0x20` (GPC), `+0x24` (MCLK), `+0x28` (VIDEO).
                 const CLK_1037_SIZE: usize = 0x1788;
@@ -9360,8 +9357,7 @@ unsafe extern "system" fn dxgk_ddi_escape(
             let cmd = u32::from_le_bytes(buf[0x38..0x3c].try_into().unwrap());
             let params_uptr = u64::from_le_bytes(buf[0x40..0x48].try_into().unwrap());
             let psize = u32::from_le_bytes(buf[0x48..0x4c].try_into().unwrap()) as usize;
-            let uptr_ok =
-                psize == 0 || (params_uptr >= 0x10000 && params_uptr < 0x0000_7fff_ffff_0000);
+            let uptr_ok = psize == 0 || (0x10000..0x0000_7fff_ffff_0000).contains(&params_uptr);
             if psize <= 65536 && uptr_ok {
                 let total = 0x44 + psize;
                 let bp = unsafe { ExAllocatePool2(POOL_FLAG_NON_PAGED, total, NVWIN_POOL_TAG) };
@@ -10229,7 +10225,7 @@ unsafe extern "system" fn dxgk_ddi_notify_surprise_removal(
             unsafe { GspRuntimeSession::mark_gone(session) };
             klog::record(b"GspGone", u64::from(_removal_type), 0, 0, 0);
         }
-        clear_active_adapter_ctx(miniport_device_context.cast::<WddmAdapterContext>());
+        unsafe { clear_active_adapter_ctx(miniport_device_context.cast::<WddmAdapterContext>()) };
     }
     NtStatus::SUCCESS.raw()
 }

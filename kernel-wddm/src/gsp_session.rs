@@ -653,13 +653,7 @@ impl GspRuntimeSession {
                 // scratch reuse. The second tuple member is a length.
                 Ok(Some(Msg620::Rpc(_, _))) => {}
                 Ok(Some(Msg620::GmcApi(hdr, _))) => {
-                    klog::record(
-                        b"GspGmc",
-                        u64::from(hdr.command),
-                        u64::from(hdr.sequence),
-                        0,
-                        0,
-                    );
+                    klog::record(b"GspGmc", u64::from(hdr.command), hdr.sequence, 0, 0);
                 }
                 _ => break,
             }
@@ -4558,9 +4552,8 @@ impl GspRuntimeSession {
                                 | 0x2080_0142 // CPU-side timer/OS info
                                 | 0x2080_0406 // TIMER_GET_GPU_CPU_TIME_CORRELATION_INFO
                         );
-                        let need = RmControlInlineHeader::SIZE
-                            .checked_add(ch.params_size as usize)
-                            .unwrap_or(usize::MAX);
+                        let need =
+                            RmControlInlineHeader::SIZE.saturating_add(ch.params_size as usize);
                         // 1404ad0d0 walks the list in host RM. Only a list holding
                         // firmware-owned entries reaches GSP, with those marked.
                         if ch.cmd == nv_win_core::rmapi::gpu_info::CMD && need <= payload.len() {

@@ -505,8 +505,12 @@ pub fn set_active_adapter_ctx(ctx: *mut WddmAdapterContext) {
 
 /// Clears the active `WddmAdapterContext` if it matches `ctx` (called during `StopDevice`/`RemoveDevice`).
 /// Requests already counted keep using it until [`drain_adapter_users`] returns.
-pub fn clear_active_adapter_ctx(ctx: *mut WddmAdapterContext) {
-    process_exit::remove_adapter(ctx);
+///
+/// # Safety
+/// If `ctx` is non-null, it must point to a valid, live [`WddmAdapterContext`] that remains
+/// allocated until this function returns.
+pub unsafe fn clear_active_adapter_ctx(ctx: *mut WddmAdapterContext) {
+    unsafe { process_exit::remove_adapter(ctx) };
     let _ = ACTIVE_ADAPTER_CTX.compare_exchange(
         ctx,
         core::ptr::null_mut(),

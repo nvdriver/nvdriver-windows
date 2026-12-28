@@ -94,11 +94,11 @@ fn main() {
         Path::new(r"C:\Program Files (x86)\Windows Kits\10\Lib"),
         Path::new(r"C:\Program Files (x86)\Windows Kits\10\bin"),
     ] {
-        if let Some(existing) = target.ancestors().find(|p| p.exists()) {
-            if !watched_kit_paths.contains(&existing) {
-                println!("cargo:rerun-if-changed={}", existing.display());
-                watched_kit_paths.push(existing);
-            }
+        if let Some(existing) = target.ancestors().find(|p| p.exists())
+            && !watched_kit_paths.contains(&existing)
+        {
+            println!("cargo:rerun-if-changed={}", existing.display());
+            watched_kit_paths.push(existing);
         }
     }
     if let Some(wdk_dir) = find_wdk_km_x64_dir() {

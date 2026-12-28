@@ -140,9 +140,6 @@ impl Worker {
         let status = unsafe {
             KeWaitForMultipleObjects(2, events.as_mut_ptr(), 1, 0, 0, 0, null(), null_mut())
         };
-        status == 0
-            || status < 0
-            || self.stopping()
-            || unsafe { KeReadStateEvent(self.stop.get()) } != 0
+        status <= 0 || self.stopping() || unsafe { KeReadStateEvent(self.stop.get()) } != 0
     }
 }

@@ -4116,7 +4116,7 @@ impl HwExecManager {
             return (0, 0, 0);
         }
         let ch = &mut self.channels[ch_idx];
-        let (Some(ref mut gpfifo), Some(ref mut fence_pb), Some(ref mut userd), Some(ref sem)) = (
+        let (Some(gpfifo), Some(fence_pb), Some(userd), Some(sem)) = (
             ch.gpfifo_dma.as_mut(),
             ch.fence_pb_dma.as_mut(),
             ch.userd_dma.as_mut(),

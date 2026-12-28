@@ -76,10 +76,10 @@ pub fn add_adapter(ctx: *mut WddmAdapterContext) {
     // SAFETY: called at PASSIVE_LEVEL without any other lock.
     let _guard = unsafe { ADAPTERS_LOCK.lock_raise_to_dpc() };
     let holds = |p| ADAPTERS.iter().find(|s| s.load(Ordering::Relaxed) == p);
-    if holds(ctx).is_none() {
-        if let Some(slot) = holds(core::ptr::null_mut()) {
-            slot.store(ctx, Ordering::Relaxed);
-        }
+    if holds(ctx).is_none()
+        && let Some(slot) = holds(core::ptr::null_mut())
+    {
+        slot.store(ctx, Ordering::Relaxed);
     }
 }
 
@@ -124,7 +124,11 @@ pub(crate) fn wait_for_drain_users(ctx: *mut WddmAdapterContext) {
 
 /// Hides `ctx` from the callback and waits for any in-flight `PASSIVE_LEVEL` CUDA-limit teardown
 /// drain on `ctx` to finish. On return the callback no longer uses `ctx`.
-pub fn remove_adapter(ctx: *mut WddmAdapterContext) {
+///
+/// # Safety
+/// If `ctx` is non-null, it must point to a valid, live [`WddmAdapterContext`] that remains
+/// allocated until this function returns.
+pub unsafe fn remove_adapter(ctx: *mut WddmAdapterContext) {
     // Signal any sleeping fallback CUDA-limit retry worker on this adapter to exit immediately.
     if !ctx.is_null() {
         unsafe {
