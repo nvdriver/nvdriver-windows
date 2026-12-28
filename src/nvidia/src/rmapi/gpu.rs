@@ -3058,6 +3058,8 @@ pub struct GpuFacts {
     pub is_vgx: bool,
     /// The attach has read the VGX branding fuse, so a false `is_vgx` is a clear fuse.
     pub vgx_fuse_read: bool,
+    /// `gpu_attach_registers` has been called at least once (even if some fuse reads faulted).
+    pub attach_regs_attempted: bool,
     /// BAR0 0x21610 (fuse id `0xff000026`) and 0x22408 as the attach of a pre-GSP GPU with NVENC read them.
     pub nvenc_caps_words: Option<[u32; 2]>,
     /// The NVENC capability bits of the VBIOS of a pre-GSP GPU with NVENC (`nvml_ctrl::read_prom_nvenc_flags`).
@@ -3562,6 +3564,7 @@ impl GpuFacts {
             pci_revision: revision as u32,
             is_vgx: false,
             vgx_fuse_read: false,
+            attach_regs_attempted: false,
             nvenc_caps_words: None,
             vbios_nvenc_flags: None,
             vbios_nvenc_flags_failed: false,
@@ -3949,6 +3952,20 @@ impl GpuFacts {
         };
         self.live_volt_uv = uv.unwrap_or(0);
         uv.is_none()
+    }
+    /// `NV0080_CTRL_GR_INFO_INDEX_MAXCLIPS` (`0x00`): stock `_nv033663rm` sets `0x1604` to 8 when
+    /// `OBJGPU+0x541b` (`brand_caps::QUADRO`, `_nv030821rm`) is set and 1 otherwise.
+    /// Synthetic GV100 nodes before any attach-register attempt (`!attach_regs_attempted`) keep 8.
+    /// After attach, PRI-faulting brand/fuse reads intentionally leave `QUADRO` clear (stock
+    /// divergence SD-165), matching `0x00800294` and `gpuFlags` bit 4 until a later open succeeds.
+    pub(super) fn gr_max_clips(&self) -> u32 {
+        if self.brand_caps & super::brand_caps::QUADRO != 0
+            || (self.is_gv100() && !self.attach_regs_attempted)
+        {
+            8
+        } else {
+            1
+        }
     }
     /// The chip the commands of this module were established for (`GV100`, `0x140:0`).
     pub fn is_gv100(&self) -> bool {
@@ -6524,7 +6541,12 @@ pub fn gr_info_for_arch(
     let Some(entries) = gr_info_list(params, nested) else {
         return status::INVALID_ARGUMENT;
     };
-    fill_gr_info(arch, fs, entries)
+    let max_clips = if matches!(arch[0], 0x110 | 0x120 | 0x130) {
+        1
+    } else {
+        8
+    };
+    fill_gr_info(arch, fs, max_clips, entries)
 }
 
 fn gr_info_list<'a>(params: &[u8], nested: &'a mut [u8]) -> Option<&'a mut [[u8; 8]]> {
@@ -6553,7 +6575,7 @@ fn gr_info_v2_list(params: &mut [u8]) -> Option<&mut [[u8; 8]]> {
 /// as stock 580.178.04 returns them on a GTX 850M (`10de:1391`).
 const fn gm107_gr_info(idx: u32, sm_count: u32) -> Option<u32> {
     Some(match idx {
-        0x00 | 0x14 | 0x1f | 0x20 | 0x2c..=0x2e => 1,
+        0x14 | 0x1f | 0x20 | 0x2c..=0x2e => 1,
         0x15 | 0x1b | 0x1c | 0x25 => 2,
         0x17 => 5,
         0x19 => 4,
@@ -6567,8 +6589,8 @@ const fn gm107_gr_info(idx: u32, sm_count: u32) -> Option<u32> {
 /// Each row is `NV0080_CTRL_GR_INFO_INDEX_*` (`ctrl0080gr.h`) for [GP100; GP102, GP104, GP106; GP107, GP108].
 /// Stock 580.178.04: the unit tables of `_nv030621rm`, `_nv030622rm` and `_nv030623rm` (0 past index 0x2a),
 /// `_nv033076rm` for index 0x20 and `_nv040327rm` for 0x2c and 0x2e. Index 0x0d: a Tesla P100 (`10de:15f8`)
-/// answers 128, the other chips keep the 64 they had. Index 0 (MAXCLIPS) is not here: stock sets it for each
-/// board (stock divergence SD-209).
+/// answers 128, the other chips keep the 64 they had. Index 0 (`MAXCLIPS`) is selected per board in
+/// `fill_gr_info` from `GpuFacts::gr_max_clips` (`_nv033663rm` / `brand_caps::QUADRO`).
 const fn pascal_gr_info(chip: u32, idx: u32) -> Option<u32> {
     let row = match idx {
         // MAX_WARPS_PER_SM
@@ -6598,7 +6620,12 @@ const fn pascal_gr_info(chip: u32, idx: u32) -> Option<u32> {
     Some(row[group])
 }
 
-fn fill_gr_info(arch: [u32; 3], fs: &GrFloorsweeping, entries: &mut [[u8; 8]]) -> NvStatus {
+fn fill_gr_info(
+    arch: [u32; 3],
+    fs: &GrFloorsweeping,
+    max_clips: u32,
+    entries: &mut [[u8; 8]],
+) -> NvStatus {
     // Both pointer-based controls copy their temporary list back only after every index succeeds.
     if entries.iter().any(|entry| get(entry, 0) > 0x39) {
         return status::INVALID_ARGUMENT;
@@ -6613,7 +6640,7 @@ fn fill_gr_info(arch: [u32; 3], fs: &GrFloorsweeping, entries: &mut [[u8; 8]]) -
     for entry in entries {
         let idx = get(entry, 0);
         let val: u32 = match idx {
-            0x00 => 0x8,
+            0x00 => max_clips,
             0x03 => 0x200,
             0x05 => 0x10,
             0x07 => gpc_count,
@@ -18248,7 +18275,7 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                     return status::INVALID_STATE;
                 }
                 match &gpu.gr_fs {
-                    Some(fs) => fill_gr_info(gpu.arch(), fs, entries),
+                    Some(fs) => fill_gr_info(gpu.arch(), fs, gpu.gr_max_clips(), entries),
                     None => status::NOT_SUPPORTED,
                 }
             }
