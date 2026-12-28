@@ -11,7 +11,10 @@ use crate::rmapi::client::{
 };
 use crate::rmapi::clock_log::ClockLog;
 use crate::rmapi::gpu::{GpuFacts, SystemProps};
-use crate::rmapi::nvml_ctrl::{try_read_prom_vbios_volt_devices_into, VbiosVoltDevices};
+use crate::rmapi::nvml_ctrl::{
+    try_read_prom_vbios_pwr_devices_into, try_read_prom_vbios_volt_devices_into, VbiosPwrDevices,
+    VbiosVoltDevices,
+};
 use crate::rmapi::power_log::PowerLog;
 use crate::rmapi::server::Caller;
 use crate::rmapi::status;
@@ -96,6 +99,8 @@ pub struct GpuTable {
     util_logs: [UtilLog; MAX_GPUS],
     /// Per-GPU VBIOS Voltage Device Table 1.0 (`BIT 'P'` slot `0x6c`) decoded during setup (`0x2080b205`).
     volt_devices: [VbiosVoltDevices; MAX_GPUS],
+    /// Per-GPU VBIOS Power Sensors Table 2.0 (`BIT 'P'` slot `0x28`) decoded during setup (`0x2080a610`).
+    pwr_devices: [VbiosPwrDevices; MAX_GPUS],
     /// `NVreg_ImexChannelCount` where IMEX channels exist; 0 otherwise.
     pub imex_channels: u32,
     /// Configurable PCIe P2P override (`force_p2p`, default `0x11`; `0x211` opts into Atomics).
@@ -128,6 +133,7 @@ impl GpuTable {
         init_status: [None; MAX_GPUS],
         util_logs: [const { UtilLog::EMPTY }; MAX_GPUS],
         volt_devices: [VbiosVoltDevices::EMPTY; MAX_GPUS],
+        pwr_devices: [VbiosPwrDevices::EMPTY; MAX_GPUS],
         imex_channels: 0,
         force_p2p: 0x11,
         props: SystemProps::new(),
@@ -160,6 +166,9 @@ impl GpuTable {
         for devices in &mut self.volt_devices {
             devices.reset();
         }
+        for devices in &mut self.pwr_devices {
+            devices.reset();
+        }
         self.imex_channels = 0;
         self.force_p2p = 0x11;
         self.props = SystemProps::new();
@@ -183,6 +192,7 @@ impl GpuTable {
             init_status: [None; MAX_GPUS],
             util_logs: [const { UtilLog::EMPTY }; MAX_GPUS],
             volt_devices: [VbiosVoltDevices::EMPTY; MAX_GPUS],
+            pwr_devices: [VbiosPwrDevices::EMPTY; MAX_GPUS],
             imex_channels: 0,
             force_p2p: crate::rmapi::client::FORCE_P2P_DEFAULT,
             props: SystemProps::new(),
@@ -222,6 +232,7 @@ impl GpuTable {
         self.init_status[slot] = None;
         self.util_logs[slot].clear();
         self.volt_devices[slot].reset();
+        self.pwr_devices[slot].reset();
         Ok(position)
     }
     /// The GPU at `index` in probe order.
@@ -253,6 +264,7 @@ impl GpuTable {
         self.energy_accumulators[slot].clear();
         self.util_logs[slot].clear();
         self.volt_devices[slot].reset();
+        self.pwr_devices[slot].reset();
         let position = self
             .order
             .iter()
@@ -614,6 +626,26 @@ impl GpuTable {
     pub fn volt_devices(&self, gpu_id: u32) -> Option<&VbiosVoltDevices> {
         let slot = self.slot_of_gpu(gpu_id)?;
         (self.volt_devices[slot].obj_mask != 0).then_some(&self.volt_devices[slot])
+    }
+    /// Decodes VBIOS Power Sensors Table 2.0 (`BIT 'P'` slot `0x28`) into the per-GPU slot
+    /// for `gpu_id`, failing closed and clearing the slot on any read or format error.
+    pub fn refresh_pwr_devices(
+        &mut self,
+        gpu_id: u32,
+        pri: bool,
+        try_rd32: impl FnMut(u64) -> Option<u32>,
+    ) -> bool {
+        let Some(slot) = self.slot_of_gpu(gpu_id) else {
+            return false;
+        };
+        try_read_prom_vbios_pwr_devices_into(try_rd32, pri, &mut self.pwr_devices[slot])
+    }
+    /// The decoded VBIOS Power Sensors Table 2.0 of `gpu_id`, or `None` when none is loaded.
+    pub fn pwr_devices(&self, gpu_id: u32) -> Option<&VbiosPwrDevices> {
+        let slot = self.slot_of_gpu(gpu_id)?;
+        self.pwr_devices[slot]
+            .is_valid()
+            .then_some(&self.pwr_devices[slot])
     }
     pub fn clock_log(&self, gpu_id: u32) -> Option<&ClockLog> {
         Some(&self.clock_logs[self.slot_of_gpu(gpu_id)?])

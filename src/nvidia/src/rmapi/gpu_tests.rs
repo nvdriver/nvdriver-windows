@@ -44132,7 +44132,7 @@ fn vbios_pwr_devices_match_stock_tesla_p4_0x2080a610() {
         let (c, p) = (crate::rmapi::ctrl_ext4::CMD_PMGR_A610, std::vec![0xa5; LEN]);
         subdevice_control_with(0x1340_00a1, 0x1bb3, move |f| f.vbios_pwr_devices = d, c, p)
     };
-    assert_eq!(call(Some(leaked)), (0, want));
+    assert_eq!(call(Some(leaked)), (0, want.clone()));
     let (st, untouched) = call(None);
     assert!(st == status::NOT_SUPPORTED.0 && untouched.iter().all(|&b| b == 0xa5));
     // Secondary classes + non-zero currCorrectM/B (es=21) + short INA3221 (es=16/17/20) + pure-BA.
@@ -44182,4 +44182,41 @@ fn vbios_pwr_devices_match_stock_tesla_p4_0x2080a610() {
         copy = devs;
         assert!(!parse_pwr(|a| rd(&bad, a), true, &mut copy) && copy == empty);
     }
+
+    // End-to-end GPU setup paths without manual GpuFacts::vbios_pwr_devices assignment:
+    // 1. GpuFacts::refresh_pwr_devices publishes on valid PROM and clears on invalid PROM.
+    let slot = std::boxed::Box::leak(std::boxed::Box::new(VbiosPwrDevices::EMPTY));
+    let mut sub = Gp100Subdevice::with_chip(0x1340_00a1, 0x1bb3_10de);
+    assert!(sub
+        .facts()
+        .refresh_pwr_devices(true, |a| rd(&prom, a), slot));
+    let mut out = std::vec![0xa5; LEN];
+    assert_eq!(
+        sub.control(crate::rmapi::ctrl_ext4::CMD_PMGR_A610, &mut out),
+        0
+    );
+    assert_eq!(out, want);
+    let slot2 = std::boxed::Box::leak(std::boxed::Box::new(VbiosPwrDevices::EMPTY));
+    assert!(!sub.facts().refresh_pwr_devices(true, |_| None, slot2));
+    assert!(sub.facts().vbios_pwr_devices.is_none());
+
+    // 2. ControlNode::gpu_attach_pwr_devices populates GpuTable without manual field assignment.
+    let mut attached = Gp100Subdevice::with_chip(0x1340_00a1, 0x1bb3_10de);
+    assert!(attached
+        .node
+        .gpu_attach_pwr_devices(0, true, |a| rd(&prom, a)));
+    assert!(attached.facts().vbios_pwr_devices.is_none());
+    let mut attached_out = std::vec![0xa5; LEN];
+    assert_eq!(
+        attached.control(crate::rmapi::ctrl_ext4::CMD_PMGR_A610, &mut attached_out),
+        0
+    );
+    assert_eq!(attached_out, want);
+    assert!(!attached.node.gpu_attach_pwr_devices(0, true, |_| None));
+    let mut cleared = std::vec![0xa5; LEN];
+    assert_eq!(
+        attached.control(crate::rmapi::ctrl_ext4::CMD_PMGR_A610, &mut cleared),
+        status::NOT_SUPPORTED.0
+    );
+    assert!(cleared.iter().all(|&b| b == 0xa5));
 }

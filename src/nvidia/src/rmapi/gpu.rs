@@ -4126,6 +4126,24 @@ impl GpuFacts {
         }
     }
 
+    /// Activation: decodes VBIOS Power Sensors Table 2.0 (`BIT 'P'` slot `0x28`) into `slot`
+    /// and publishes it on `self.vbios_pwr_devices` on success, or clears it when absent/invalid.
+    #[inline(never)]
+    pub fn refresh_pwr_devices(
+        &mut self,
+        pri: bool,
+        try_rd32: impl FnMut(u64) -> Option<u32>,
+        slot: &'static mut crate::rmapi::nvml_ctrl::VbiosPwrDevices,
+    ) -> bool {
+        self.vbios_pwr_devices = None;
+        if crate::rmapi::nvml_ctrl::try_read_prom_vbios_pwr_devices_into(try_rd32, pri, slot) {
+            self.vbios_pwr_devices = Some(slot);
+            true
+        } else {
+            false
+        }
+    }
+
     /// Whether this board answers `0x20809001`, `0x20809004`, `0x20809019`, `0x20809064`,
     /// `0x2080a026`, `0x2080a060` and `0x2080a0a4`/`a6`/`a7`/`a8` in stock's 2x domains. NVML
     /// joins these by domain and row position, so all of them ask this one question. `0x2080a026`
@@ -17222,10 +17240,12 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 let st = nvml::perf_pstates_status_with_clocks(gpu.vbios_clocks, params);
                 nvml::with_max_clocks(st, gpu.vbios_max_clocks, 0x750, params)
             }
-            ctrl_ext4::CMD_PMGR_A610
-                if let Some(devs) = gpu.vbios_pwr_devices.filter(|d| d.is_valid()) =>
-            {
-                crate::rmapi::nvml_ctrl::pmgr_pwr_devices_info(devs, params)
+            ctrl_ext4::CMD_PMGR_A610 => {
+                let explicit = gpu.vbios_pwr_devices.filter(|d| d.is_valid());
+                match explicit.or_else(|| self.gpus.pwr_devices(entry.gpu_id)) {
+                    Some(devs) => crate::rmapi::nvml_ctrl::pmgr_pwr_devices_info(devs, params),
+                    None => status::NOT_SUPPORTED,
+                }
             }
             CMD_PMGR_PWR_MONITOR_GET_INFO => crate::rmapi::nvml_ctrl::pmgr_pwr_monitor_info(params),
             // Integrated energy from runtime worker power readings (stock divergence SD-3278).

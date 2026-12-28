@@ -7530,6 +7530,24 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         self.gpus.refresh_volt_devices(gpu_id, pri, rd32)
     }
 
+    /// Decodes VBIOS Power Sensors Table 2.0 (`BIT 'P'` slot `0x28`) from PROM for `minor`
+    /// during GPU setup so `0x2080a610` serves the table without manual field assignment.
+    /// Clears any stale reference on `GpuFacts` and fails closed on read/format error.
+    pub fn gpu_attach_pwr_devices(
+        &mut self,
+        minor: u32,
+        pri: bool,
+        rd32: impl FnMut(u64) -> Option<u32>,
+    ) -> bool {
+        let Some(gpu_id) = self.gpus.gpu_id_of_minor(minor) else {
+            return false;
+        };
+        if let Some(facts) = self.gpus.facts_mut(gpu_id) {
+            facts.vbios_pwr_devices = None;
+        }
+        self.gpus.refresh_pwr_devices(gpu_id, pri, rd32)
+    }
+
     /// The values the adapter read from [`ATTACH_REGISTERS`], in that order.
     pub fn gpu_attach_registers(
         &mut self,
