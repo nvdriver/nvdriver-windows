@@ -1252,11 +1252,7 @@ impl Transport {
                 Self::check_msgq_head_nonempty(io, position)
                     .map_err(|status| self.keep_queued(before, status))?;
             }
-            // Byte by byte through opaque values: the kernel module cannot
-            // call the compiler's copy routine.
-            for (kept, byte) in self.message[..taken].iter_mut().zip(&element[..taken]) {
-                *kept = core::hint::black_box(*byte);
-            }
+            crate::le::idx::copy(&mut self.message[..taken], &element[..taken]);
             let declared = usize::from(message.length) + 4;
             if declared > taken {
                 self.store_msgq_tail(io, position, before)?;

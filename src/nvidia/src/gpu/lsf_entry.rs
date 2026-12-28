@@ -291,12 +291,8 @@ impl<'a> Entry<'a> {
     ) -> Result<(), Error> {
         let wpr = wpr.get_mut(..24).ok_or(Error::Bounds)?;
         let lsb = lsb.get_mut(..240).ok_or(Error::Bounds)?;
-        for byte in lsb.iter_mut() {
-            *byte = core::hint::black_box(0);
-        }
-        for (d, s) in lsb.iter_mut().zip(self.signature.bytes()) {
-            *d = core::hint::black_box(*s);
-        }
+        crate::le::idx::zero(lsb);
+        crate::le::idx::copy(lsb, self.signature.bytes());
         let id = self.signature.falcon_id();
         let placement = self.placement;
         let version = if populate {
@@ -429,9 +425,7 @@ impl AllocationRequest {
     /// Physical allocation/state remain zero until their actual owning stage.
     pub fn write_registered_fields(&self, record: &mut [u8]) -> Result<(), Error> {
         let record = record.get_mut(..48).ok_or(Error::Bounds)?;
-        for b in record.iter_mut() {
-            *b = core::hint::black_box(0);
-        }
+        crate::le::idx::zero(record);
         for (offset, value) in [
             (0, 1),
             (4, self.allocation_bytes),
@@ -467,9 +461,7 @@ fn loader_boot_descriptor(
         .checked_add(u64::from(loader.data_offset))
         .ok_or(Error::Overflow)?;
     let output = output.get_mut(..84).ok_or(Error::Bounds)?;
-    for b in output.iter_mut() {
-        *b = core::hint::black_box(0);
-    }
+    crate::le::idx::zero(output);
     word(output, 0x20, dma_context);
     crate::le::idx::put_u64(output, 0x24, code);
     word(output, 0x2c, loader.code_offset);

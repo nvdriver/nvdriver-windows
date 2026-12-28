@@ -3229,16 +3229,12 @@ impl VgpuHostBackend for MockVgpuHostBackend {
 
 #[inline]
 fn zero_bytes(buf: &mut [u8]) {
-    for b in buf.iter_mut() {
-        *b = core::hint::black_box(0);
-    }
+    crate::le::idx::zero(buf);
 }
 
 #[inline]
 fn copy_bytes(dst: &mut [u8], src: &[u8]) {
-    for (d, &s) in dst.iter_mut().zip(src.iter()) {
-        *d = core::hint::black_box(s);
-    }
+    crate::le::idx::copy(dst, src);
 }
 
 #[cfg(test)]

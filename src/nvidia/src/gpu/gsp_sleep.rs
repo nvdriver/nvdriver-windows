@@ -137,9 +137,7 @@ pub fn heap_bytes(wpr_meta: &[u8], kernel_end: u64) -> Option<u64> {
 /// `radix3` is the physical address of the save area's radix-3 page table, `bytes` is
 /// `sizeOfSuspendResumeData`, and `flags` mirrors `GspFwWprMeta::flags`.
 pub fn write_sr_meta(out: &mut [u8; SR_META_BYTES], radix3: u64, bytes: u64, flags: u8) {
-    for byte in out.iter_mut() {
-        *byte = core::hint::black_box(0);
-    }
+    crate::le::idx::zero(out);
     wr64(out, 0x00, SR_META_MAGIC);
     wr64(out, 0x08, SR_META_REVISION);
     wr64(out, 0x10, radix3);

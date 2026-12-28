@@ -683,9 +683,7 @@ impl Space {
             // A dual entry: no big-page table, then the 4 KiB page table.
             let mut entry = [0u8; 16];
             let pointer = bar2_setup::directory_pointer(level.address).to_le_bytes();
-            for (destination, source) in entry[8..].iter_mut().zip(pointer) {
-                *destination = core::hint::black_box(source);
-            }
+            crate::le::idx::copy(&mut entry[8..], &pointer);
             let first = VA_START + ((table as u64) << 21);
             io.bar2_copy_to(directory.bar2 + entry_offset(UPPER - 1, first), &entry)?;
             Self::unmap_kept(io, plan)?;
