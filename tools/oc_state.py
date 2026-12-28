@@ -21,6 +21,6 @@ for i in range(count):
         if name.endswith('_mc') and name[0] in 'ghm': return 'none' if v == 0x80000000 else '%.2f' % (struct.unpack('<i', struct.pack('<I', v))[0] / 1000)
         if name == 'last_action': return '%d/%d' % (v & 0xff, v >> 8)
         return str(v)
-    print(time.strftime('%H:%M:%S'), ' '.join('%s=%s' % (n, show(n, v)) for n, v in zip(NAMES, words)), flush=True)
+    print(time.strftime('%H:%M:%S'), ' '.join('%s=%s' % (n, show(n, v)) for n, v in zip(NAMES, words, strict=True)), flush=True)
     if i + 1 < count: time.sleep(interval)
 k.CloseHandle(h)

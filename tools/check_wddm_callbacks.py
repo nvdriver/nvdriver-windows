@@ -43,7 +43,7 @@ def check(source):
     offsets = [int(row["offset"], 16) for row in rows]
     if offsets != list(range(0, 0x608, 8)):
         raise ValueError("Missing or duplicated WDK offsets")
-    by_offset = dict(zip(offsets, rows))
+    by_offset = dict(zip(offsets, rows, strict=True))
     code = re.sub(r"//.*", "", source.read_text(encoding="utf-8"))
     proofs = dict(re.findall(
         r"offset_of!\(\s*DriverInitializationData,\s*(\w+)\s*\)\s*==\s*(0x[\da-f]+)",

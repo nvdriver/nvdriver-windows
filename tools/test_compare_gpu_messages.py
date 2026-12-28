@@ -24,7 +24,7 @@ class FakePair:
         self.rings = [pages[2:65], pages[66:]]
         self.memory = {p: bytearray(4096) for p in pages}
         struct.pack_into(f"<{len(pages)}Q", self.memory[4096], 0, *pages)
-        for p, n in zip(self.headers, self.n):
+        for p, n in zip(self.headers, self.n, strict=True):
             struct.pack_into("<5I", self.memory[p], 0, 2, (n + 1) * 4096, 4096, n, 4096)
         self.layout = gpu.discover(self.read, 4096)
 
@@ -58,7 +58,7 @@ class Messages(unittest.TestCase):
     def test_reused_slot_and_u32_rollover(self):
         a = FakePair()
         a.put(0, 0xFFFFFFFF, packet(0))
-        for unused in range(2):
+        for _ in range(2):
             self.assertEqual(a.visit((0xFFFFFFFF, 5), (0, 0, 5, 5)), [(0, packet(0))])
         self.assertEqual(a.visit((0, 5), (1, 0, 5, 5)), [])
 

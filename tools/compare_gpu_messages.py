@@ -106,7 +106,7 @@ class Layout:
                 remaining -= pages
                 cursor = (cursor + pages) & MASK
         after = positions(old, resample(), self.capacity)
-        require(all(x <= y for x, y in zip(counts, after)), "cursor regression")
+        require(all(x <= y for x, y in zip(counts, after, strict=True)), "cursor regression")
         self.verify(read)
         return batch
 
@@ -297,7 +297,7 @@ def compare_order(reference, observed):
             common = min(len(left), len(right))
             first = next((i for i in range(common) if left[i] != right[i]), common)
             positions = abs(len(left) - len(right)) + sum(
-                a != b for a, b in zip(left, right)
+                a != b for a, b in zip(left, right, strict=False)
             )
             changes.append(
                 {
