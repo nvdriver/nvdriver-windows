@@ -21,80 +21,268 @@ DEF = DEFS_DIR / "ntoskrnl.def"
 HAL_DEF = DEFS_DIR / "hal.def"
 BUILD_RS = ROOT / "kernel-wddm" / "build.rs"
 
-_LINK_LIB_RE = re.compile(r'\blink\s*\([^)]*\bname\s*=\s*"([^"]+)"')
-_LINK_NAME_RE = re.compile(r'\blink_name\s*=\s*"([^"]+)"')
-_EXTERN_RE = re.compile(r"^\s*(?:unsafe\s+)?extern\b")
-_ITEM_RE = re.compile(
-    r"^\s*(?:pub(?:\([^)]*\))?\s+)?(?:unsafe\s+)?(?:const\s+|static\s+|fn\s+|struct\s+|enum\s+|type\s+|trait\s+|impl\b|mod\s+|use\s+)"
+_LINK_OPEN_RE = re.compile(r"\blink\s*\(")
+_LINK_NAME_ATTR_RE = re.compile(r'\bname\s*=\s*"([^"]+)"', re.DOTALL)
+_LINK_SYMBOL_RE = re.compile(r'\blink_name\s*=\s*"([^"]+)"', re.DOTALL)
+_EXTERN_HEAD_RE = re.compile(r'(?:unsafe\s+)?extern(?:\s+"[^"]*")?\s*\{', re.DOTALL)
+_FN_DECL_RE = re.compile(
+    r"^(?:pub(?:\([^)]*\))?\s+)?(?:(?:un)?safe\s+)?fn\s+([A-Za-z_][A-Za-z0-9_]*)\b"
 )
-_FN_RE = re.compile(
-    r"^\s*(?:pub(?:\([^)]*\))?\s+)?(?:unsafe\s+)?fn\s+([A-Za-z_][A-Za-z0-9_]*)\s*[<(]"
-)
-_STATIC_RE = re.compile(
-    r"^\s*(?:pub(?:\([^)]*\))?\s+)?static\s+(?:mut\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*:"
+_STATIC_DECL_RE = re.compile(
+    r"^(?:pub(?:\([^)]*\))?\s+)?(?:(?:un)?safe\s+)?static\s+(?:mut\s+)?([A-Za-z_][A-Za-z0-9_]*)\b"
 )
 
 
-def _extract_decl(line: str, pending_link_name: str | None) -> tuple[str | None, str | None]:
-    link_name_match = _LINK_NAME_RE.search(line)
-    if link_name_match:
-        pending_link_name = link_name_match.group(1)
-    decl_match = _FN_RE.match(line) or _STATIC_RE.match(line)
-    if decl_match:
-        return (pending_link_name or decl_match.group(1), None)
-    return (None, pending_link_name)
+def _match_raw_string(text: str, idx: int) -> int | None:
+    """If a Rust raw string (`r"..."`, `br#"..."#`, `cr#"..."#`) starts at `idx`, return end index."""
+    n = len(text)
+    pos = idx
+    if pos < n and text[pos] in ("b", "c") and pos + 1 < n and text[pos + 1] == "r":
+        pos += 2
+    elif pos < n and text[pos] == "r":
+        pos += 1
+    else:
+        return None
+    if idx > 0 and (text[idx - 1].isalnum() or text[idx - 1] == "_"):
+        return None
+    hashes = 0
+    while pos < n and text[pos] == "#":
+        hashes += 1
+        pos += 1
+    if pos >= n or text[pos] != '"':
+        return None
+    pos += 1
+    closing = '"' + "#" * hashes
+    end = text.find(closing, pos)
+    return n if end == -1 else end + len(closing)
+
+
+def _match_quoted_string(text: str, idx: int) -> int | None:
+    """If a regular Rust string literal (`"..."`, `b"..."`, `c"..."`) starts at `idx`, return end."""
+    n = len(text)
+    pos = idx
+    if pos < n and text[pos] in ("b", "c") and pos + 1 < n and text[pos + 1] == '"':
+        if idx > 0 and (text[idx - 1].isalnum() or text[idx - 1] == "_"):
+            return None
+        pos += 2
+    elif pos < n and text[pos] == '"':
+        pos += 1
+    else:
+        return None
+    while pos < n:
+        ch = text[pos]
+        if ch == "\\":
+            pos += 2
+            continue
+        if ch == '"':
+            return pos + 1
+        pos += 1
+    return n
+
+
+def _match_char_literal(text: str, idx: int) -> int | None:
+    """If a Rust char/byte literal (`'x'`, `'\\''`, `b'"'`) starts at `idx`, return end index."""
+    n = len(text)
+    pos = idx
+    if pos < n and text[pos] == "b" and pos + 1 < n and text[pos + 1] == "'":
+        if idx > 0 and (text[idx - 1].isalnum() or text[idx - 1] == "_"):
+            return None
+        pos += 2
+    elif pos < n and text[pos] == "'":
+        pos += 1
+    else:
+        return None
+    if pos >= n:
+        return None
+    if text[pos] == "\\":
+        pos += 1
+        while pos < n and text[pos] not in ("'", "\n"):
+            if text[pos] == "\\":
+                pos += 2
+            else:
+                pos += 1
+        return pos + 1 if pos < n and text[pos] == "'" else None
+    if pos + 1 < n and text[pos] != "\n" and text[pos + 1] == "'":
+        return pos + 2
+    return None
+
+
+def _skip_literal(text: str, idx: int) -> int | None:
+    return (
+        _match_raw_string(text, idx)
+        or _match_quoted_string(text, idx)
+        or _match_char_literal(text, idx)
+    )
+
+
+def _strip_rust_comments(source: str) -> str:
+    """Strip `//` and nested `/* ... */` comments while preserving Rust string/char literals."""
+    out: list[str] = []
+    i = 0
+    n = len(source)
+    while i < n:
+        lit_end = _skip_literal(source, i)
+        if lit_end is not None:
+            out.append(source[i:lit_end])
+            i = lit_end
+            continue
+        if source.startswith("//", i):
+            nl = source.find("\n", i + 2)
+            if nl == -1:
+                break
+            out.append("\n")
+            i = nl + 1
+            continue
+        if source.startswith("/*", i):
+            depth = 1
+            i += 2
+            while i < n and depth > 0:
+                if source.startswith("/*", i):
+                    depth += 1
+                    i += 2
+                elif source.startswith("*/", i):
+                    depth -= 1
+                    i += 2
+                else:
+                    i += 1
+            out.append(" ")
+            continue
+        out.append(source[i])
+        i += 1
+    return "".join(out)
+
+
+def _find_matching(text: str, open_idx: int, open_ch: str, close_ch: str) -> int:
+    """Return index of matching `close_ch` for `open_ch` at `open_idx`, or -1 if unbalanced."""
+    depth = 0
+    i = open_idx
+    n = len(text)
+    while i < n:
+        lit_end = _skip_literal(text, i)
+        if lit_end is not None:
+            i = lit_end
+            continue
+        ch = text[i]
+        if ch == open_ch:
+            depth += 1
+        elif ch == close_ch:
+            depth -= 1
+            if depth == 0:
+                return i
+        i += 1
+    return -1
+
+
+def _extract_link_lib(attr_inner: str) -> str | None:
+    """Extract `name = "..."` from a `link(...)` clause inside an outer attribute body."""
+    for match in _LINK_OPEN_RE.finditer(attr_inner):
+        open_paren = match.end() - 1
+        close_paren = _find_matching(attr_inner, open_paren, "(", ")")
+        if close_paren == -1:
+            continue
+        name_match = _LINK_NAME_ATTR_RE.search(attr_inner[open_paren + 1 : close_paren])
+        if name_match:
+            return name_match.group(1)
+    return None
+
+
+def _skip_ws(text: str, idx: int) -> int:
+    n = len(text)
+    while idx < n and text[idx].isspace():
+        idx += 1
+    return idx
+
+
+def _parse_extern_body(body: str) -> set[str]:
+    """Parse all `fn` / `static` declarations inside an `extern { ... }` block body."""
+    names: set[str] = set()
+    i = 0
+    n = len(body)
+    while i < n:
+        i = _skip_ws(body, i)
+        if i >= n:
+            break
+        link_name: str | None = None
+        while body.startswith("#[", i):
+            close_br = _find_matching(body, i + 1, "[", "]")
+            if close_br == -1:
+                return names
+            attr_inner = body[i + 2 : close_br]
+            sym_match = _LINK_SYMBOL_RE.search(attr_inner)
+            if sym_match:
+                link_name = sym_match.group(1)
+            i = _skip_ws(body, close_br + 1)
+
+        stmt_start = i
+        paren = bracket = brace = 0
+        while i < n:
+            lit_end = _skip_literal(body, i)
+            if lit_end is not None:
+                i = lit_end
+                continue
+            ch = body[i]
+            if ch == "(":
+                paren += 1
+            elif ch == ")":
+                paren = max(0, paren - 1)
+            elif ch == "[":
+                bracket += 1
+            elif ch == "]":
+                bracket = max(0, bracket - 1)
+            elif ch == "{":
+                brace += 1
+            elif ch == "}":
+                brace = max(0, brace - 1)
+            elif ch == ";" and paren == 0 and bracket == 0 and brace == 0:
+                stmt = body[stmt_start:i].strip()
+                decl_match = _FN_DECL_RE.match(stmt) or _STATIC_DECL_RE.match(stmt)
+                if decl_match:
+                    names.add(link_name or decl_match.group(1))
+                i += 1
+                break
+            i += 1
+    return names
 
 
 def ffi_names_by_lib(source: str) -> dict[str, set[str]]:
     """Extract imported symbol names grouped by `link(name = "<lib>")` from Rust source."""
+    cleaned = _strip_rust_comments(source)
     by_lib: dict[str, set[str]] = {}
-    pending_lib: str | None = None
-    active_lib: str | None = None
-    pending_link_name: str | None = None
-    seen_open_brace = False
-    depth = 0
-
-    for raw_line in source.splitlines():
-        line = raw_line.split("//", 1)[0]
-
-        if active_lib is None:
-            link_match = _LINK_LIB_RE.search(line)
-            if link_match:
-                pending_lib = link_match.group(1)
-                continue
-            if pending_lib is not None:
-                if _EXTERN_RE.match(line):
-                    active_lib = pending_lib
-                    pending_lib = None
-                    pending_link_name = None
-                    by_lib.setdefault(active_lib, set())
-                    depth = line.count("{") - line.count("}")
-                    seen_open_brace = "{" in line
-                    if seen_open_brace:
-                        after_brace = line.split("{", 1)[1]
-                        sym, pending_link_name = _extract_decl(after_brace, pending_link_name)
-                        if sym:
-                            by_lib[active_lib].add(sym)
-                        if depth <= 0:
-                            active_lib = None
-                            pending_link_name = None
-                            seen_open_brace = False
-                    continue
-                if _ITEM_RE.match(line):
-                    pending_lib = None
+    i = 0
+    n = len(cleaned)
+    while i < n:
+        lit_end = _skip_literal(cleaned, i)
+        if lit_end is not None:
+            i = lit_end
             continue
-
-        if "{" in line:
-            seen_open_brace = True
-        depth += line.count("{") - line.count("}")
-        sym, pending_link_name = _extract_decl(line, pending_link_name)
-        if sym:
-            by_lib[active_lib].add(sym)
-        if seen_open_brace and depth <= 0:
-            active_lib = None
-            pending_link_name = None
-            seen_open_brace = False
-
+        if cleaned.startswith("#[", i):
+            attrs: list[str] = []
+            j = i
+            while cleaned.startswith("#[", j):
+                close_br = _find_matching(cleaned, j + 1, "[", "]")
+                if close_br == -1:
+                    return by_lib
+                attrs.append(cleaned[j + 2 : close_br])
+                j = _skip_ws(cleaned, close_br + 1)
+            lib: str | None = None
+            for attr_inner in attrs:
+                found = _extract_link_lib(attr_inner)
+                if found is not None:
+                    lib = found
+            if lib is not None:
+                ext_match = _EXTERN_HEAD_RE.match(cleaned, j)
+                if ext_match is not None:
+                    open_brace = ext_match.end() - 1
+                    close_brace = _find_matching(cleaned, open_brace, "{", "}")
+                    if close_brace == -1:
+                        return by_lib
+                    body = cleaned[open_brace + 1 : close_brace]
+                    by_lib.setdefault(lib, set()).update(_parse_extern_body(body))
+                    i = close_brace + 1
+                    continue
+            i = j
+            continue
+        i += 1
     return by_lib
 
 
@@ -182,24 +370,29 @@ class NtoskrnlDefTests(unittest.TestCase):
                 f"duplicate EXPORTS entries in {def_path.name}: {duplicates}",
             )
 
-    def test_parser_handles_link_name_visibility_statics_and_multiline_forms(self) -> None:
-        sample = """
-        // #[link(name = "fake")]
+    def test_parser_handles_multiline_attrs_inline_link_name_and_single_line_blocks(self) -> None:
+        sample = r'''
+        // #[link(name = "fake")] extern "C" { fn CommentedOut(); }
+        /* #[link(name = "fake_block")] /* nested */ extern "C" { fn BlockCommented(); } */
+        const NOT_AN_IMPORT: &str = r#"#[link(name = "fake_str")] extern "C" { fn InString(); }"#;
         #[cfg_attr(
             not(test),
-            link(name = "hal")
+            link(
+                name = "hal"
+            )
         )]
         #[allow(dead_code)]
         unsafe extern "system"
         {
             pub(crate) fn KeStallExecutionProcessor(us: u32);
-            #[link_name = "KeQueryPerformanceCounter"]
-            fn query_perf(freq: *mut i64) -> i64;
+            #[link_name = "KeQueryPerformanceCounter"] fn query_perf(freq: *mut i64) -> i64;
             pub static KdDebuggerEnabled: *const u8;
         }
-        #[link(name = "ntoskrnl")]
-        extern "C" { fn DbgPrintEx(comp: u32, level: u32, fmt: *const u8) -> u32; }
-        """
+        #[link(
+            name = "ntoskrnl"
+        )]
+        extern "C" { fn DbgPrintEx(comp: u32, level: u32, fmt: *const u8) -> u32; #[link_name = "KeBugCheckEx"] fn bugcheck(code: u32); pub static InitSafeBootMode: u32; }
+        '''
         parsed = ffi_names_by_lib(sample)
         self.assertEqual(
             parsed,
@@ -209,10 +402,13 @@ class NtoskrnlDefTests(unittest.TestCase):
                     "KeQueryPerformanceCounter",
                     "KdDebuggerEnabled",
                 },
-                "ntoskrnl": {"DbgPrintEx"},
+                "ntoskrnl": {"DbgPrintEx", "KeBugCheckEx", "InitSafeBootMode"},
             },
         )
-        self.assertEqual(ntoskrnl_ffi_names(sample), {"DbgPrintEx"})
+        self.assertEqual(
+            ntoskrnl_ffi_names(sample),
+            {"DbgPrintEx", "KeBugCheckEx", "InitSafeBootMode"},
+        )
 
     def test_def_exports_ignores_comments_and_handles_aliases(self) -> None:
         sample = """
