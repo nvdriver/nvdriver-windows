@@ -14,16 +14,22 @@ import capsweep  # noqa: E402
 
 
 class _FakeJob:
-    def __init__(self, active_sequence, assign_ok=True):
+    def __init__(self, active_sequence, assign_ok=True, resume_ok=True):
         self._active = list(active_sequence)
         self._assign_ok = assign_ok
+        self._resume_ok = resume_ok
         self.assigned = False
+        self.resumed = False
         self.terminated = False
         self.closed = False
 
     def assign(self, _proc):
         self.assigned = self._assign_ok
         return self._assign_ok
+
+    def resume(self, _proc):
+        self.resumed = self._resume_ok
+        return self._resume_ok
 
     def active_processes(self):
         if len(self._active) > 1:
@@ -79,12 +85,35 @@ class CapsweepCleanupTests(unittest.TestCase):
 
             self.assertTrue(tree_stopped)
             self.assertTrue(job.assigned)
+            self.assertTrue(job.resumed)
             self.assertTrue(job.terminated)
             self.assertTrue(job.closed)
             rec = items[-1]
             self.assertEqual(rec["status"], "FAIL")
+            self.assertTrue(rec["evidence"]["job_assigned"])
             self.assertTrue(rec["evidence"]["tree_stopped"])
             self.assertIn("process tree killed", rec["detail"])
+
+    def test_assign_failure_kills_suspended_helper_without_resuming(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            job = _FakeJob(active_sequence=[0], assign_ok=False)
+            proc = _FakeProc(wait_side_effect=[1])
+            with (
+                mock.patch.object(capsweep, "WORK", tmp),
+                mock.patch.object(capsweep, "_open_process_tree_job", return_value=job),
+                mock.patch.object(capsweep.subprocess, "Popen", return_value=proc),
+            ):
+                items, _secs, tree_stopped = capsweep.run_group("nvenc", "g_nvenc.py", 5)
+
+            self.assertTrue(tree_stopped)
+            self.assertFalse(job.assigned)
+            self.assertFalse(job.resumed)
+            self.assertTrue(proc.killed)
+            self.assertTrue(job.closed)
+            rec = items[-1]
+            self.assertEqual(rec["status"], "FAIL")
+            self.assertFalse(rec["evidence"]["job_assigned"])
+            self.assertIn("could not assign suspended helper", rec["detail"])
 
     def test_timeout_without_job_object_and_taskkill_timeout_fails_closed(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -154,6 +183,7 @@ class CapsweepCleanupTests(unittest.TestCase):
                 items, _secs, tree_stopped = capsweep.run_group("nvenc", "g_nvenc.py", 5)
 
             self.assertTrue(tree_stopped)
+            self.assertTrue(job.resumed)
             self.assertTrue(job.terminated)
             self.assertTrue(job.closed)
             rec = items[-1]
@@ -230,12 +260,18 @@ class CapsweepCleanupTests(unittest.TestCase):
             with (
                 mock.patch.object(capsweep, "WORK", tmp),
                 mock.patch.object(capsweep, "HELPERS", tmp),
+                mock.patch.object(
+                    capsweep.subprocess,
+                    "run",
+                    side_effect=AssertionError("taskkill fallback must not be used when Job Object succeeds"),
+                ),
             ):
                 items, _secs, tree_stopped = capsweep.run_group("nvenc", "g_hang_with_child.py", 4)
 
             self.assertTrue(tree_stopped)
             rec = items[-1]
             self.assertEqual(rec["status"], "FAIL")
+            self.assertTrue(rec["evidence"]["job_assigned"])
             self.assertTrue(rec["evidence"]["tree_stopped"])
             self.assertIn("process tree killed", rec["detail"])
             self.assertTrue(os.path.exists(child_pid_file))

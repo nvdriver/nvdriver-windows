@@ -96,6 +96,8 @@ def _k32():
 _JOB_OBJECT_BASIC_ACCOUNTING_INFORMATION = 1
 _JOB_OBJECT_EXTENDED_LIMIT_INFORMATION = 9
 _JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x00002000
+_CREATE_SUSPENDED = 0x00000004
+_CREATE_NO_WINDOW = 0x08000000
 
 
 class _ProcessTreeJob:
@@ -152,6 +154,10 @@ class _ProcessTreeJob:
         self._ctypes = ctypes
         self._accounting_cls = _BasicAccountingInfo
         self._k = _k32()
+        ntdll = ctypes.WinDLL("ntdll")
+        ntdll.NtResumeProcess.restype = ctypes.c_long
+        ntdll.NtResumeProcess.argtypes = [ctypes.c_void_p]
+        self._ntdll = ntdll
         handle = self._k.CreateJobObjectW(None, None)
         if not handle:
             raise OSError("CreateJobObjectW failed (winerr=%d)" % ctypes.get_last_error())
@@ -170,6 +176,11 @@ class _ProcessTreeJob:
         if not self._handle or not hasattr(proc, "_handle"):
             return False
         return bool(self._k.AssignProcessToJobObject(self._handle, self._ctypes.c_void_p(int(proc._handle))))
+
+    def resume(self, proc):
+        if not hasattr(proc, "_handle"):
+            return False
+        return self._ntdll.NtResumeProcess(self._ctypes.c_void_p(int(proc._handle))) == 0
 
     def active_processes(self):
         if not self._handle:
@@ -326,33 +337,56 @@ def run_group(name, script, timeout):
     t0 = time.time()
     rc, note = None, ""
     tree_stopped = True
+    assigned = False
     with open(log, "w", encoding="utf-8", errors="replace") as lf:
         job = _open_process_tree_job()
         try:
+            creationflags = 0
+            if sys.platform == "win32":
+                creationflags = _CREATE_NO_WINDOW | (_CREATE_SUSPENDED if job is not None else 0)
             p = subprocess.Popen([sys.executable, os.path.join(HELPERS, script), out], cwd=HELPERS, stdout=lf, stderr=lf,
-                                 stdin=subprocess.DEVNULL, creationflags=0x08000000 if sys.platform == "win32" else 0)
-            assigned = job.assign(p) if job is not None else False
-            try:
-                rc = p.wait(timeout)
-            except subprocess.TimeoutExpired:
-                tree_stopped = _terminate_process_tree(p, job, assigned, wait_timeout=30.0)
-                if tree_stopped:
-                    note = "TIMEOUT after %ds; process tree killed" % timeout
-                else:
-                    note = (
-                        "TIMEOUT after %ds; process tree termination NOT confirmed "
-                        "(GPU workloads may still be running)" % timeout
-                    )
-            else:
-                if job is not None and assigned and not _wait_process_tree_stopped(p, job, wait_timeout=2.0):
+                                 stdin=subprocess.DEVNULL, creationflags=creationflags)
+            start_ok = True
+            if job is not None:
+                assigned = job.assign(p)
+                if not assigned:
+                    start_ok = False
+                    try:
+                        p.kill()
+                    except OSError:
+                        pass
+                    try:
+                        p.wait(30)
+                    except subprocess.TimeoutExpired:
+                        pass
+                    tree_stopped = p.poll() is not None
+                    note = "could not assign suspended helper to Windows Job Object"
+                elif not job.resume(p):
+                    start_ok = False
+                    tree_stopped = _terminate_process_tree(p, job, assigned, wait_timeout=30.0)
+                    note = "could not resume suspended helper process"
+            if start_ok:
+                try:
+                    rc = p.wait(timeout)
+                except subprocess.TimeoutExpired:
                     tree_stopped = _terminate_process_tree(p, job, assigned, wait_timeout=30.0)
                     if tree_stopped:
-                        note = "orphaned child process(es) survived helper exit; process tree killed"
+                        note = "TIMEOUT after %ds; process tree killed" % timeout
                     else:
                         note = (
-                            "orphaned child process(es) survived helper exit; "
-                            "process tree termination NOT confirmed (GPU workloads may still be running)"
+                            "TIMEOUT after %ds; process tree termination NOT confirmed "
+                            "(GPU workloads may still be running)" % timeout
                         )
+                else:
+                    if job is not None and assigned and not _wait_process_tree_stopped(p, job, wait_timeout=2.0):
+                        tree_stopped = _terminate_process_tree(p, job, assigned, wait_timeout=30.0)
+                        if tree_stopped:
+                            note = "orphaned child process(es) survived helper exit; process tree killed"
+                        else:
+                            note = (
+                                "orphaned child process(es) survived helper exit; "
+                                "process tree termination NOT confirmed (GPU workloads may still be running)"
+                            )
         except OSError as e:
             note = "could not start: %s" % e
         finally:
@@ -373,8 +407,8 @@ def run_group(name, script, timeout):
     proc_ok = (rc == 0 and not note and tree_stopped)
     items.append({"id": "%s.__process__" % name, "group": name, "status": "PASS" if proc_ok else "FAIL",
                   "evidence": {"exit_code": rc, "exit_code_hex": ("0x%08X" % (rc & 0xffffffff)) if rc is not None else None,
-                               "seconds": secs, "records_written": len(items), "tree_stopped": tree_stopped,
-                               "log_tail": tail if not proc_ok else []},
+                               "seconds": secs, "records_written": len(items), "job_assigned": assigned,
+                               "tree_stopped": tree_stopped, "log_tail": tail if not proc_ok else []},
                   "detail": "group subprocess completed" if proc_ok else
                             (note or "group subprocess exited with code %s after writing %d record(s); later tests in this group did not run" % (rc, len(items)))})
     return items, secs, tree_stopped
