@@ -2939,6 +2939,8 @@ unsafe fn start_runtime(
     ctx.rm_server
         .probe_vbios_volt_devices(ctx.adapter.bar0.size, &ctx.bar0_map);
     ctx.rm_server
+        .probe_vbios_volt_policies(ctx.adapter.bar0.size, &ctx.bar0_map);
+    ctx.rm_server
         .probe_vbios_pwr_devices(ctx.adapter.bar0.size, &ctx.bar0_map);
 
     // The live session implementation supports Blackwell2. A terminal
