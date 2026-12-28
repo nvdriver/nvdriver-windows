@@ -58,7 +58,10 @@ def _verified_candidate(path: Path, variable: str | None, expected: str):
     """Open once, validate type/size/digest, then yield the checked stream."""
     fd = -1
     try:
-        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
+        fd = os.open(
+            path,
+            os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0),
+        )
         file_stat = os.fstat(fd)
         if not stat.S_ISREG(file_stat.st_mode):
             raise ValueError("not a regular file")
@@ -130,9 +133,14 @@ def _private_snapshot_mapping(size: int):
     """Map an anonymous private snapshot for this trusted in-process tool."""
     if size == 0:
         return b""
-    return mmap.mmap(-1, size,
-                     flags=mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS,
-                     prot=mmap.PROT_READ | mmap.PROT_WRITE)
+    if hasattr(mmap, "MAP_PRIVATE") and hasattr(mmap, "MAP_ANONYMOUS"):
+        return mmap.mmap(
+            -1,
+            size,
+            flags=mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS,
+            prot=mmap.PROT_READ | mmap.PROT_WRITE,
+        )
+    return mmap.mmap(-1, size, access=mmap.ACCESS_WRITE)
 
 
 def file_sha256(path: Path) -> str:
@@ -224,7 +232,8 @@ def private_object_copy(data: bytes):
     try:
         stream.write(data)
         stream.flush()
-        os.fchmod(stream.fileno(), 0o400)
+        if hasattr(os, "fchmod"):
+            os.fchmod(stream.fileno(), 0o400)
         stream.close()
     except BaseException:
         try:

@@ -78,13 +78,18 @@ def _candidate_originals() -> list[Path]:
     return stock_object_candidates()
 
 
-def _resolve_original() -> Path:
+def _resolve_original(rm_object: str | Path | None = None) -> Path:
     global ORIGINAL, ORIGINAL_BYTES, ORIGINAL_SHA256
     try:
-        override = selected_object_override()
-        candidates = [] if override else _candidate_originals()
-        path, ORIGINAL_BYTES, ORIGINAL_SHA256 = pinned_object_snapshot(
-            candidates, DIGEST)
+        if rm_object is not None:
+            resolved = str(Path(rm_object).expanduser().resolve())
+            path, ORIGINAL_BYTES, ORIGINAL_SHA256 = pinned_object_snapshot(
+                [], DIGEST, environment={"NV_RS_RM_OBJECT": resolved})
+        else:
+            override = selected_object_override()
+            candidates = [] if override else _candidate_originals()
+            path, ORIGINAL_BYTES, ORIGINAL_SHA256 = pinned_object_snapshot(
+                candidates, DIGEST)
         ORIGINAL = path
     except (FileNotFoundError, ValueError) as error:
         raise RuntimeError(str(error)) from error
@@ -189,12 +194,14 @@ MASK = (1 << 64) - 1
 
 
 class Emulator:
-    def __init__(self):
+    def __init__(self, rm_object: str | Path | None = None):
         if _UNICORN_IMPORT_ERROR is not None:
             raise RuntimeError(
                 "Unicorn (`unicorn`) is required to run Emulator"
             ) from _UNICORN_IMPORT_ERROR
-        if not ORIGINAL_BYTES:
+        if rm_object is not None:
+            _resolve_original(rm_object)
+        elif not ORIGINAL_BYTES:
             _resolve_original()
         raw = ORIGINAL_BYTES
         index, sec_map = read_elf64_sections(raw)

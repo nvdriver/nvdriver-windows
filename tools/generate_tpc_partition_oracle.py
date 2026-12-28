@@ -12,7 +12,6 @@ from __future__ import annotations
 
 import argparse
 import itertools
-import os
 import sys
 from pathlib import Path
 
@@ -45,10 +44,10 @@ def table_entries(kind: str, tpcs: int) -> list[tuple[int, int]]:
 
 
 class Stock:
-    def __init__(self):
+    def __init__(self, rm_object: str | Path | None = None):
         from rmapi_binary_emulator import Emulator
 
-        self.emu = emu = Emulator()
+        self.emu = emu = Emulator(rm_object=rm_object)
         self.slots = {}
         zero = lambda _args: 0  # noqa: E731
         for name in ("_nv047869rm", "_nv046745rm", "_nv046747rm", "_nv052701rm", "_nv031390rm"):
@@ -266,9 +265,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--check", action="store_true", help="compare with the recorded vectors, write nothing")
     parser.add_argument("--rm-object", help="path of the 580.178.04 nv-kernel.o_binary")
     options = parser.parse_args(argv)
-    if options.rm_object:
-        os.environ["NV_RS_RM_OBJECT"] = str(Path(options.rm_object).resolve())
-    stock = Stock()
+    stock = Stock(rm_object=options.rm_object)
     stock.check_route()
     write_or_check_text(OUTPUT, render(stock), options.check, "TPC partition vectors")
     return 0
