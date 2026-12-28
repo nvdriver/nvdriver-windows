@@ -37724,6 +37724,91 @@ fn a_tesla_v100_has_a_virtual_head_in_place_of_a_display() {
     }
 }
 
+#[test]
+fn serialized_device_class_list_skips_the_embedded_copy() {
+    use super::{ctrl_ext7::CMD_DEV_0201, server::CONTROL_FLAG_SERIALIZED};
+    let (mut node, call, client, device, _) = pre_gsp_caps_node(0x1320_00a1, 0x1b38_10de);
+    let mut req = [0u8; 32];
+    req[..4].copy_from_slice(&client.to_le_bytes());
+    req[4..8].copy_from_slice(&device.to_le_bytes());
+    req[8..12].copy_from_slice(&CMD_DEV_0201.to_le_bytes());
+    req[16..24].copy_from_slice(&0x1000u64.to_le_bytes());
+    req[24..28].copy_from_slice(&16u32.to_le_bytes());
+    for count in [1u32, 200, 201, 0x4_0000, 0x4_0001, u32::MAX] {
+        let mut params = std::vec![0u8; 16];
+        params[..4].copy_from_slice(&count.to_le_bytes());
+        params[8..].copy_from_slice(&0x2000u64.to_le_bytes());
+        req[12..16].fill(0);
+        let plan = Node::nested_plan(&req, &params);
+        if count <= super::abi::EMBEDDED_WORDS_MAX {
+            let plan = plan.unwrap();
+            assert_eq!(
+                (plan.input, plan.output, plan.len),
+                (0x2000, 0x2000, 4 * count as usize)
+            );
+        } else {
+            assert!(plan.is_none());
+        }
+        req[12..16].copy_from_slice(&CONTROL_FLAG_SERIALIZED.to_le_bytes());
+        assert!(
+            Node::nested_plan(&req, &params).is_none(),
+            "capacity {count}"
+        );
+        let original = params.clone();
+        let (rc, top) = escape_call(&mut node, &call, &req, &mut params);
+        assert_eq!((rc, word(&top, 28)), (0, status::LIB_RM_VERSION_MISMATCH.0));
+        assert_eq!(params, original);
+    }
+}
+
+#[test]
+fn device_class_list_v1_uses_the_embedded_copy_limit() {
+    use super::ctrl_ext7::CMD_DEV_0201;
+    let (mut node, call, client, device, _) = pre_gsp_caps_node(0x1320_00a1, 0x1b38_10de);
+    let facts = node.gpus.facts_mut(v100(0).card.gpu_id).unwrap();
+    facts.swept = true;
+    facts.display_fuse = Some(DisplayFuse { jtag: 0, fuse: 1 });
+    let mut top = [0u8; 32];
+    top[8..12].copy_from_slice(&CMD_DEV_0201.to_le_bytes());
+    let mut query = |count: u32, list: u64, object| {
+        let mut params = [0u8; 16];
+        params[..4].copy_from_slice(&count.to_le_bytes());
+        params[8..].copy_from_slice(&list.to_le_bytes());
+        let len = Node::nested_plan(&top, &params).map_or(0, |plan| plan.len);
+        let mut nested = std::vec![0xa5; len];
+        let rc = capability_control(
+            &mut node,
+            &mut super::channel::NoEngine,
+            &call,
+            [client, object],
+            CMD_DEV_0201,
+            &mut params,
+            &mut nested,
+        );
+        (nv_win_abi::NvStatus(rc), word(&params, 0), nested)
+    };
+    let (rc, count, _) = query(0, 0, device);
+    assert_eq!(rc, status::OK);
+    assert!(count > 1 && count <= 200);
+    let (rc, written, exact) = query(count, 0x2000, device);
+    assert_eq!((rc, written), (status::OK, count));
+    for capacity in [200, 201, 0x4_0000] {
+        let (rc, written, list) = query(capacity, 0x2000, device);
+        assert_eq!((rc, written), (status::OK, count), "capacity {capacity}");
+        assert_eq!(list.len(), 4 * capacity as usize);
+        assert_eq!(&list[..exact.len()], &exact);
+        assert!(list[exact.len()..].iter().all(|&b| b == 0xa5));
+    }
+    for (n, ptr) in [(0, 0x2000), (1, 0), (0x4_0001, 0x2000), (u32::MAX, 0x2000)] {
+        for object in [device, 0xbad] {
+            assert_eq!(
+                query(n, ptr, object),
+                (status::INVALID_ARGUMENT, n, Vec::new())
+            );
+        }
+    }
+}
+
 /// Stock's PreInit deletes class 0xa083 unless the board has virtual heads. The GTX 750 Ti and Tesla P40 (greg-a-atkinson,
 /// #2573) rows are from recordings of stock 580.178.04 on the cards, the V100 and TITAN V rows from stock run offline.
 #[test]
