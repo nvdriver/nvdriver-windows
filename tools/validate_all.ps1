@@ -75,6 +75,8 @@ try {
         python (Join-Path $RepoRoot "tests\kernel-module-gate\test_pe_gate_cases.py") -v
         if ($LASTEXITCODE -ne 0) { return }
         python (Join-Path $RepoRoot "tests\kernel-module-gate\test_ntoskrnl_def.py") -v
+        if ($LASTEXITCODE -ne 0) { return }
+        python (Join-Path $RepoRoot "tests\kernel-module-gate\test_wddm_callbacks_gate.py") -v
     }
 
     if ($SkipChecks) {

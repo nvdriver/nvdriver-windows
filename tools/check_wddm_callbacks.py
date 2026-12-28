@@ -45,10 +45,15 @@ def check(source):
         raise ValueError("Missing or duplicated WDK offsets")
     by_offset = dict(zip(offsets, rows, strict=True))
     code = re.sub(r"//.*", "", source.read_text(encoding="utf-8"))
-    proofs = dict(re.findall(
-        r"offset_of!\(\s*DriverInitializationData,\s*(\w+)\s*\)\s*==\s*(0x[\da-f]+)",
+    proofs = {}
+    for field, raw_offset in re.findall(
+        r"offset_of!\(\s*DriverInitializationData,\s*(\w+)\s*\)\s*==\s*(0x[\da-fA-F]+)",
         code,
-    ))
+    ):
+        offset_val = int(raw_offset, 16)
+        if field in proofs and proofs[field] != offset_val:
+            raise ValueError(f"Conflicting offset_of! proofs for {field}")
+        proofs[field] = offset_val
     assignments = re.findall(
         r"table\.(dxgk_ddi_\w+)\s*=\s*Some\(\s*(\w+)\s*\)", code,
     )
@@ -63,7 +68,10 @@ def check(source):
         if field not in proofs:
             errors.append(f"Missing offset_of! proof for {field}")
             continue
-        offset = int(proofs[field], 16)
+        offset = proofs[field]
+        if offset not in by_offset:
+            errors.append(f"Unknown WDK offset {offset:#05x} for {field}")
+            continue
         wdk = by_offset[offset]["wdk_field"]
         name = field.replace("_mpo3", "_with_multi_plane_overlay3")
         if name.replace("_", "") != wdk.lower():
