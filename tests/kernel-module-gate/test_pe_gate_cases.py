@@ -121,6 +121,29 @@ class PeKernelGateTests(unittest.TestCase):
         self.assertFalse(report["passed"])
         self.assertTrue(any("__chkstk" in e for e in report["errors"]))
 
+    def test_run_llvm_objdump_bounds_subprocess_with_timeout(self):
+        import subprocess
+        from unittest import mock
+
+        import check_kernel_module
+
+        with (
+            mock.patch.object(check_kernel_module.shutil, "which", return_value="/usr/bin/llvm-objdump"),
+            mock.patch.object(
+                check_kernel_module.subprocess,
+                "run",
+                side_effect=subprocess.TimeoutExpired(
+                    ["/usr/bin/llvm-objdump"],
+                    check_kernel_module.OBJDUMP_TIMEOUT_SECONDS,
+                ),
+            ) as run_mock,
+        ):
+            with self.assertRaisesRegex(RuntimeError, "timed out"):
+                check_kernel_module.run_llvm_objdump(Path("nvdriver_wddm.sys"))
+            _, kwargs = run_mock.call_args
+            self.assertEqual(kwargs.get("timeout"), check_kernel_module.OBJDUMP_TIMEOUT_SECONDS)
+            self.assertIs(kwargs.get("check"), False)
+
 
 if __name__ == "__main__":
     unittest.main()

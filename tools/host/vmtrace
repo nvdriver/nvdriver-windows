@@ -13,7 +13,7 @@ Lines look like: vfio_region_write  (0000:01:00.0:region0+0x110040, 0x1, 4)
 import subprocess, sys, os, tempfile, xml.etree.ElementTree as ET
 V = ["virsh", "-c", "qemu:///system"]; D = os.environ.get("VM", "win10"); NS = "http://libvirt.org/schemas/domain/qemu/1.0"
 ET.register_namespace("qemu", NS)
-def sh(*a): return subprocess.run(a, check=True, text=True, capture_output=True).stdout
+def sh(*a): return subprocess.run(a, check=True, text=True, capture_output=True, timeout=120).stdout
 def hmp(c): return sh(*V, "qemu-monitor-command", D, "--hmp", c)
 def armed(root): return any(p.get("name") == "x-no-mmap" and p.get("value") == "true" for p in root.iter(f"{{{NS}}}property"))
 c = sys.argv[1] if len(sys.argv) > 1 else "status"

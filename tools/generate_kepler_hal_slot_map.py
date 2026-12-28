@@ -110,7 +110,12 @@ BYTE_REG = {"al", "ah", "bl", "bh", "cl", "ch", "dl", "dh"} | {
 def read_symbols(binary: Path) -> tuple[dict[str, tuple[int, int]], dict[int, str]]:
     """Return name -> (st_value, size) and exact st_value -> `_nv...rm` name."""
     env = dict(os.environ, LC_ALL="C")
-    out = subprocess.check_output(["readelf", "-sW", str(binary)], env=env, text=True)
+    out = subprocess.check_output(
+        ["readelf", "-sW", str(binary)],
+        env=env,
+        text=True,
+        timeout=120,
+    )
     by_name: dict[str, tuple[int, int]] = {}
     by_addr: dict[int, str] = {}
     for line in out.splitlines():
@@ -144,6 +149,7 @@ def objdump_window(binary: Path, start: int, stop: int) -> list[dict]:
         ],
         env=env,
         text=True,
+        timeout=120,
     )
     ins: list[dict] = []
     for line in out.splitlines():

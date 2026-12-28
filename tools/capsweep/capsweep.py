@@ -39,7 +39,7 @@ def video_controllers():
           "AdapterCompatibility,VideoProcessor | ConvertTo-Json -Compress")
     try:
         out = subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-Command", ps], capture_output=True,
-                             text=True, timeout=90, creationflags=0x08000000).stdout.strip()
+                             text=True, timeout=90, check=False, creationflags=0x08000000).stdout.strip()
         data = json.loads(out)
         if isinstance(data, dict):
             data = [data]
@@ -150,8 +150,19 @@ def run_group(name, script, timeout):
             try:
                 rc = p.wait(timeout)
             except subprocess.TimeoutExpired:
-                subprocess.run(["taskkill", "/F", "/T", "/PID", str(p.pid)], capture_output=True)
-                p.wait(30)
+                try:
+                    subprocess.run(
+                        ["taskkill", "/F", "/T", "/PID", str(p.pid)],
+                        capture_output=True,
+                        timeout=30,
+                        check=False,
+                    )
+                except (OSError, subprocess.TimeoutExpired):
+                    p.kill()
+                try:
+                    p.wait(30)
+                except subprocess.TimeoutExpired:
+                    p.kill()
                 note = "TIMEOUT after %ds; process tree killed" % timeout
         except OSError as e:
             note = "could not start: %s" % e
@@ -247,7 +258,11 @@ def main():
                 print("WARNING: could not remove gpu lock: %s" % e, flush=True)
     if a.md:
         # The JSON is already saved; a failed report must still be visible to the caller.
-        return subprocess.run([sys.executable, os.path.join(ROOT, "report.py"), a.out, a.md, "--claims", a.claims]).returncode
+        return subprocess.run(
+            [sys.executable, os.path.join(ROOT, "report.py"), a.out, a.md, "--claims", a.claims],
+            timeout=120,
+            check=False,
+        ).returncode
     return 0
 
 
