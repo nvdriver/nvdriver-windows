@@ -315,17 +315,18 @@ impl<const N: usize> ShareTable<N> {
             // Original first resolves share client, then its first Device of
             // this instance. Only concrete roots may be lazily initialized.
             services.lookup_client(share.params.client_share)?;
-            let target = self
+            let (target, target_share) = self
                 .entries
                 .iter()
-                .position(|s| {
-                    s.is_some_and(|s| {
+                .enumerate()
+                .find_map(|(i, s)| {
+                    s.filter(|s| {
                         s.root == share.params.client_share
                             && s.params.instance == share.params.instance
                     })
+                    .map(|s| (i, s))
                 })
                 .ok_or(NvStatus(0x57))?;
-            let target_share = self.entries[target].unwrap();
             if target_share.vaspace.is_none() && !target_share.concrete_root() {
                 return Err(NvStatus::INVALID_ARGUMENT);
             }
@@ -333,7 +334,7 @@ impl<const N: usize> ShareTable<N> {
             services.retain(token)?;
             token
         };
-        self.entries[slot].as_mut().unwrap().vaspace = Some(token);
+        self.entries[slot].as_mut().ok_or(NvStatus(0x57))?.vaspace = Some(token);
         Ok(token)
     }
     pub fn remove<S: VaspaceServices>(
@@ -342,12 +343,16 @@ impl<const N: usize> ShareTable<N> {
         device: u32,
         services: &mut S,
     ) -> Result<(), NvStatus> {
-        let slot = self
+        let (slot, vaspace) = self
             .entries
             .iter()
-            .position(|s| s.is_some_and(|s| s.root == root && s.device == device))
+            .enumerate()
+            .find_map(|(i, s)| {
+                s.filter(|s| s.root == root && s.device == device)
+                    .map(|s| (i, s.vaspace))
+            })
             .ok_or(NvStatus(0x57))?;
-        if let Some(token) = self.entries[slot].unwrap().vaspace {
+        if let Some(token) = vaspace {
             services.release(token)?;
         }
         self.entries[slot] = None;

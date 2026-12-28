@@ -1003,13 +1003,9 @@ impl<A: RmAlloc> Table<A> {
 
     /// The object a handle refers to: itself, or the object a copy of it shares.
     fn resolve(&self, client: u32, handle: u32) -> (u32, u32) {
-        match self.alias_slot(client, handle) {
-            Some(i) => {
-                let (_, _, c, h) = self.aliases.as_slice()[i].expect("alias slot is live");
-                (c, h)
-            }
-            None => (client, handle),
-        }
+        self.alias_slot(client, handle)
+            .and_then(|i| self.aliases.as_slice()[i])
+            .map_or((client, handle), |(_, _, c, h)| (c, h))
     }
 
     fn object_slot(&self, client: u32, handle: u32) -> Option<usize> {
@@ -1113,9 +1109,8 @@ impl<A: RmAlloc> Table<A> {
             .aliases
             .iter()
             .position(|a| a.is_some_and(|(_, _, c, h)| c == client && h == handle));
-        if let Some(i) = heir {
-            let (new_client, new_handle, _, _) =
-                self.aliases.clear_slot(i).expect("alias slot is live");
+        if let Some((new_client, new_handle, _, _)) = heir.and_then(|i| self.aliases.clear_slot(i))
+        {
             if let Some(o) = self.objects.as_mut_slice()[slot].as_mut() {
                 o.client = new_client;
                 o.handle = new_handle;

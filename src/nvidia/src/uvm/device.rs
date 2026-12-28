@@ -298,10 +298,17 @@ impl<A: RmApi, O: Objects> Work<'_, A, O> {
     /// nvGpuOpsRmSubDeviceCreate.
     fn rm_subdevice_create(&mut self, device: &mut Device) -> Result<NvStatus, Unavailable> {
         let rm_device = self.devices.device(device.at.0)?;
-        if let Some(index) = rm_device.subdevices.iter().position(|slot| {
-            slot.is_some_and(|subdevice| subdevice.instance == device.subdevice_instance)
-        }) {
-            let subdevice = rm_device.subdevices[index].as_mut().unwrap();
+        if let Some((index, subdevice)) =
+            rm_device
+                .subdevices
+                .iter_mut()
+                .enumerate()
+                .find_map(|(i, slot)| {
+                    slot.as_mut()
+                        .filter(|subdevice| subdevice.instance == device.subdevice_instance)
+                        .map(|subdevice| (i, subdevice))
+                })
+        {
             subdevice.ref_count += 1;
             device.at.1 = index;
             device.subhandle = subdevice.handle;

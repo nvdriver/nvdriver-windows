@@ -287,14 +287,16 @@ impl<B: Backend, const N: usize> SystemMemory<B, N> {
         self.dma.sync_for_cpu(d.dma, offset, bytes).map_err(status)
     }
     pub fn free(&mut self, root: u32, object: u32) -> Result<(), NvStatus> {
-        let slot = self
+        let (slot, dma_handle) = self
             .descriptors
             .iter()
-            .position(|d| d.is_some_and(|d| d.root == root && d.object == object))
+            .enumerate()
+            .find_map(|(i, d)| {
+                d.filter(|d| d.root == root && d.object == object)
+                    .map(|d| (i, d.dma))
+            })
             .ok_or(NvStatus(0x57))?;
-        self.dma
-            .free(self.descriptors[slot].unwrap().dma)
-            .map_err(status)?;
+        self.dma.free(dma_handle).map_err(status)?;
         self.descriptors[slot] = None;
         Ok(())
     }

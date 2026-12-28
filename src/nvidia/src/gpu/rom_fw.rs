@@ -152,14 +152,20 @@ impl<B: Backend> CopyOwner<B> {
             Ok(value) => value,
             Err(_) => return self.failed(),
         };
-        self.resource.as_mut().unwrap().mapping = Some(mapping);
+        let Some(resource) = self.resource.as_mut() else {
+            return self.failed();
+        };
+        resource.mapping = Some(mapping);
         if self.backend.copy(descriptor, mapping, image).is_err() {
             return self.failed();
         }
         if self.backend.unmap_cpu(descriptor, mapping).is_err() {
             return self.failed();
         }
-        self.resource.as_mut().unwrap().mapping = None;
+        let Some(resource) = self.resource.as_mut() else {
+            return self.failed();
+        };
+        resource.mapping = None;
         self.ready = true;
         self.outcome(0)
     }

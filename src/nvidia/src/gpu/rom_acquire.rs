@@ -204,12 +204,11 @@ impl<S: Storage> Attempt<S> {
     }
     pub fn into_selected(mut self) -> Result<Selected<S>, Self> {
         if self.decision == Decision::Selected {
-            Ok(Selected {
-                temporary: self.temporary.take().unwrap(),
-            })
-        } else {
-            Err(self)
+            if let Some(temporary) = self.temporary.take() {
+                return Ok(Selected { temporary });
+            }
         }
+        Err(self)
     }
 }
 /// Executes the actual supported provided-image path, with real unresolved
@@ -290,7 +289,10 @@ pub fn supplied<const N: usize, S: Storage, B: RegisterIo, D: RegisterIo>(
         result.decision = Decision::Safety(Error::Bounds(SafetyError::Bounds));
         return result;
     }
-    let temporary = result.temporary.as_mut().unwrap();
+    let Some(temporary) = result.temporary.as_mut() else {
+        result.decision = Decision::Safety(Error::StorageBounds);
+        return result;
+    };
     if provided.len() > ACQUISITION_BYTES {
         if let Err(e) = temporary.reallocate(provided.len()) {
             result.temporary = None;
@@ -304,7 +306,11 @@ pub fn supplied<const N: usize, S: Storage, B: RegisterIo, D: RegisterIo>(
             return result;
         }
     }
-    let data = temporary.buffer.as_mut().unwrap().as_mut();
+    let Some(buffer) = temporary.buffer.as_mut() else {
+        result.decision = Decision::Safety(Error::StorageBounds);
+        return result;
+    };
+    let data = buffer.as_mut();
     if data.len() < provided.len() {
         result.decision = Decision::Safety(Error::StorageBounds);
         return result;

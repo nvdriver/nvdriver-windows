@@ -103,7 +103,7 @@ impl<B: VramIo> Image<B> {
             .map(|n| n & !255)
             .ok_or(Error::Size)?;
         let source = padded.get(..bytes as usize).ok_or(Error::Padding)?;
-        self.allocation = Some(
+        let allocation = self.allocation.insert(
             io.create(Request {
                 bytes,
                 alignment: 256,
@@ -115,12 +115,12 @@ impl<B: VramIo> Image<B> {
             .map_err(Error::Service)?,
         );
         self.bytes = bytes;
-        let allocation = self.allocation.as_mut().unwrap();
         io.allocate(allocation).map_err(Error::Service)?;
-        self.mapping = Some(io.map_cpu(allocation).map_err(Error::Service)?);
-        io.copy(self.mapping.as_mut().unwrap(), source)
-            .map_err(Error::Service)?;
-        io.unmap_cpu(allocation, self.mapping.as_mut().unwrap(), 0x10)
+        let mapping = self
+            .mapping
+            .insert(io.map_cpu(allocation).map_err(Error::Service)?);
+        io.copy(mapping, source).map_err(Error::Service)?;
+        io.unmap_cpu(allocation, mapping, 0x10)
             .map_err(Error::Service)?;
         self.mapping = None;
         self.copied = true;
@@ -208,7 +208,7 @@ impl<B: VramIo> Region<B> {
             if index == 1 && !spec.shadow || index == 2 && !spec.backup {
                 continue;
             }
-            self.allocations[index] = Some(
+            let allocation = self.allocations[index].insert(
                 io.create(Request {
                     bytes: self.bytes,
                     alignment: spec.alignment,
@@ -219,8 +219,7 @@ impl<B: VramIo> Region<B> {
                 })
                 .map_err(Error::Service)?,
             );
-            io.allocate(self.allocations[index].as_mut().unwrap())
-                .map_err(Error::Service)?;
+            io.allocate(allocation).map_err(Error::Service)?;
         }
         if spec.backup {
             self.allocations.swap(0, 2)

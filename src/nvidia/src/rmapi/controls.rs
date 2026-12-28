@@ -706,13 +706,15 @@ fn fill_chip_classlist(
 
 #[inline(never)]
 fn handle_dev_classlist(identity: Option<ProbedIdentity>, params: &mut [u8]) -> NvStatus {
-    if super::capabilities::gb202(identity) {
+    let Some(id) = identity else {
+        return super::classes::write_list(super::classes::GB202, params);
+    };
+    if super::capabilities::gb202(Some(id)) {
         return super::classes::write_list(super::classes::GB202, params);
     }
     if params.len() < 8 {
         return NvStatus::INVALID_ARGUMENT;
     }
-    let id = identity.expect("gb202(None) handled above");
     let mut classes = [0u32; 16];
     let total = fill_chip_classlist(
         id.arch_family,
