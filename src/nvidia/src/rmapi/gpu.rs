@@ -20639,3 +20639,7 @@ mod lowest_indexed_slot_tests {
         assert_eq!(classes.dma_maps_live, 0);
     }
 }
+
+#[cfg(test)]
+#[path = "semsurf_poll_tests.rs"]
+mod semsurf_poll_tests;
