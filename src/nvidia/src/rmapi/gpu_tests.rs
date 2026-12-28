@@ -44348,6 +44348,69 @@ fn ce_caps_v2_gives_one_engine_of_the_all_caps_reply() {
 }
 
 #[test]
+fn ce_caps_v2_r580_aliases_ten_slots_and_padding_preservation() {
+    // COPY0..9 (0x09..=0x12) and COMP_DECOMP_COPY0..9 (0x40..=0x49) map to slots 0..10.
+    for slot in 0..10usize {
+        assert_eq!(ce_caps_v2_index(9 + slot as u32), Some(slot));
+        assert_eq!(ce_caps_v2_index(0x40 + slot as u32), Some(slot));
+    }
+    // Non-copy engines (including 0x13 = NVDEC0) and COPY10.. / COMP_DECOMP_COPY10.. are rejected.
+    for bad in [0, 1, 8, 0x13, 0x14, 0x34, 0x3d, 0x4a, 0x53, 0x1000] {
+        assert_eq!(ce_caps_v2_index(bad), None, "engine {bad:#x}");
+    }
+
+    // Exercise all 10 slots (including slots 8 and 9 above the first mask byte) plus an absent slot.
+    let mut all = [0u8; 0x88];
+    let present_mask: u64 = 0x3ff & !(1u64 << 7); // 0..=6, 8, 9 present; slot 7 absent
+    all[0x80..0x88].copy_from_slice(&present_mask.to_le_bytes());
+    for slot in 0..10usize {
+        let word = 0x03e0u16 + slot as u16;
+        all[2 * slot..2 * slot + 2].copy_from_slice(&word.to_le_bytes());
+    }
+
+    let query = |all_buf: &[u8], engine: u32| {
+        let mut params = [0, 0, 0, 0, 0xef, 0xbe, 0xa5, 0x5a];
+        params[..4].copy_from_slice(&engine.to_le_bytes());
+        let st = ce_caps_v2(all_buf, &mut params);
+        (st, params)
+    };
+
+    for slot in 0..10usize {
+        let expected_word = (0x03e0u16 + slot as u16).to_le_bytes();
+        for engine in [9 + slot as u32, 0x40 + slot as u32] {
+            let (st, params) = query(&all, engine);
+            if slot == 7 {
+                assert_eq!(st, status::NOT_SUPPORTED);
+                assert_eq!(&params[4..8], &[0xef, 0xbe, 0xa5, 0x5a]);
+            } else {
+                assert_eq!(st, status::OK, "slot {slot} engine {engine:#x}");
+                assert_eq!(&params[4..6], &expected_word);
+                assert_eq!(&params[6..8], &[0xa5, 0x5a], "padding preserved");
+            }
+        }
+    }
+
+    // Non-copy engine (0x13 = NVDEC0) and out-of-range alias (0x4a) leave params untouched.
+    for engine in [0x13, 0x34, 0x4a] {
+        let (st, params) = query(&all, engine);
+        assert_eq!(st, status::NOT_SUPPORTED);
+        assert_eq!(&params[4..8], &[0xef, 0xbe, 0xa5, 0x5a]);
+    }
+
+    // Short aggregate buffer or short params buffer returns INVALID_PARAM_STRUCT without writes.
+    let (st, params) = query(&all[..0x87], 9);
+    assert_eq!(st, status::INVALID_PARAM_STRUCT);
+    assert_eq!(&params[4..8], &[0xef, 0xbe, 0xa5, 0x5a]);
+
+    let mut short_params = [9, 0, 0, 0, 0xef, 0xbe, 0xa5];
+    assert_eq!(
+        ce_caps_v2(&all, &mut short_params),
+        status::INVALID_PARAM_STRUCT
+    );
+    assert_eq!(short_params, [9, 0, 0, 0, 0xef, 0xbe, 0xa5]);
+}
+
+#[test]
 fn perf_boost_validates_cmd_and_duration_like_stock_580() {
     use super::channel_rm_tests::RecordingEngine;
 
