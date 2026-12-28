@@ -40855,29 +40855,32 @@ fn tesla_p40_clock_steps_with_slave_and_vf_records() {
     }
 }
 
+fn p4_nafll_rom() -> std::vec::Vec<u8> {
+    let mut rom = P4_ROM.prom();
+    rom[0x10e] = 0x14; // Widen BIT 'C' v2 token to 20 B for +0x10 NAFLL table ptr.
+    crate::le::idx::put_u32(&mut rom, 0x210, 0xd00);
+    rom[0xd00..0xd06].copy_from_slice(&[0x10, 6, 15, 9, 0x8f, 0x03]);
+    #[rustfmt::skip]
+    let rows = [(0u8, 3u8, 0u8, 0u8), (0, 4, 1, 1), (0, 5, 2, 2), (0, 6, 3, 3), (3, 0, 5, 4), (1, 2, 5, 5)];
+    for (i, (d, id, al, vfe)) in rows.into_iter().enumerate() {
+        #[rustfmt::skip]
+        let row = [1, d, id, 0x29, 0, al, 4, 0x10, 0, 0x0a, vfe, 0x95, 1, 0x2a, 3];
+        rom[0xd06 + i * 15..0xd15 + i * 15].copy_from_slice(&row);
+    }
+    for i in 6..9 {
+        #[rustfmt::skip]
+        let dis = [0, 0, 0xff, 0, 0, 0xff, 0xff, 0, 0, 0xff, 0xff, 0, 0, 0, 0];
+        rom[0xd06 + i * 15..0xd15 + i * 15].copy_from_slice(&dis);
+    }
+    rom
+}
+
 #[test]
 fn tesla_p4_nafll_devices_info_matches_stock_0x208090b0() {
     use crate::le::idx::{put_u32, u32 as le_u32};
     use crate::rmapi::ctrl_ext4::CMD_CLK_90B0;
     const NAFLL_OFF: usize = 0xd00;
-    // Exact NAFLL Device Table 1.0 from physical Tesla P4 PROM (0x757a): 6 active + 3 disabled.
-    let mut rom = P4_ROM.prom();
-    rom[0x10e] = 0x14; // Widen BIT 'C' v2 token to 20 B for +0x10 NAFLL table ptr.
-    put_u32(&mut rom, 0x210, NAFLL_OFF as u32);
-    rom[NAFLL_OFF..NAFLL_OFF + 6].copy_from_slice(&[0x10, 6, 15, 9, 0x8f, 0x03]);
-    #[rustfmt::skip]
-    let rows = [(0u8, 3u8, 0u8, 0u8), (0, 4, 1, 1), (0, 5, 2, 2), (0, 6, 3, 3), (3, 0, 5, 4), (1, 2, 5, 5)];
-    for (i, (dom, id, adc_l, vfe)) in rows.into_iter().enumerate() {
-        let at = NAFLL_OFF + 6 + i * 15;
-        rom[at..at + 15].copy_from_slice(&[
-            1, dom, id, 0x29, 0, adc_l, 4, 0x10, 0, 0x0a, vfe, 0x95, 1, 0x2a, 3,
-        ]);
-    }
-    for i in 6..9 {
-        let at = NAFLL_OFF + 6 + i * 15;
-        rom[at..at + 15]
-            .copy_from_slice(&[0, 0, 0xff, 0, 0, 0xff, 0xff, 0, 0, 0xff, 0xff, 0, 0, 0, 0]);
-    }
+    let rom = p4_nafll_rom();
     let mut p4 = tesla_subdevice(P4_IDS.0, P4_IDS.1, &rom);
     assert!(p4.facts().tesla_clocks().is_some_and(|c| c.nafll_read));
 
@@ -40968,6 +40971,99 @@ fn tesla_p4_nafll_devices_info_matches_stock_0x208090b0() {
         status::NOT_SUPPORTED.0
     );
     assert!(bad_buf.iter().all(|&b| b == 0x5a));
+}
+
+#[test]
+fn tesla_p4_adc_devices_info_matches_stock_0x208090a0() {
+    use super::channel_rm_tests::RecordingEngine;
+    use super::nvml_ctrl::clk_adc_devices_info_tesla as adc_info;
+    use crate::le::idx::{put_u32, u32 as w};
+    use crate::rmapi::ctrl_ext4::CMD_CLK_90A0;
+    let mut rom = p4_nafll_rom();
+    rom[0x10e] = 0x18; // Widen BIT 'C' v2 token to 24 B for +0x14 ADC table ptr.
+    put_u32(&mut rom, 0x214, 0xe00);
+    #[rustfmt::skip]
+    let tbl: [u8; 36] = [
+        0x10, 9, 3, 9, 0x0a, 0x00, 0x28, 0x08, 0x07,
+        1, 0, 3, 1, 0, 4, 1, 0, 5, 1, 0, 6, 1, 1, 0x0a, 1, 0, 0,
+        0, 0, 0xff, 0, 0, 0xff, 0, 0, 0xff,
+    ];
+    rom[0xe00..0xe24].copy_from_slice(&tbl);
+    let mut p4 = tesla_subdevice(P4_IDS.0, P4_IDS.1, &rom);
+    assert!(p4.facts().tesla_clocks().is_some_and(|c| c.adc_count == 6));
+    let mut want = std::vec![0u8; 1704]; // Stock 580.178.04 P4 0x208090a0 capture (34 dwords).
+    #[rustfmt::skip]
+    [(0, 3u32), (4, 0x3f), (8, 0x0101), (0xc, 0x0002_0200)].into_iter().for_each(|(o, v)| put_u32(&mut want, o, v));
+    #[rustfmt::skip]
+    let devs: [(u32, u32, u32, u32); 6] = [
+        (0x0103_0101, 0x08, 9916, 447_250), (0x0104_0101, 0x10, 10228, 448_750),
+        (0x0105_0101, 0x20, 10400, 459_500), (0x0106_0101, 0x40, 10181, 435_250),
+        (0x020a_0101, 0x7d, 10123, 436_250), (0x0100_0101, 0x05, 10096, 442_000),
+    ];
+    for (i, (w0, sh, sl, ic)) in devs.into_iter().enumerate() {
+        #[rustfmt::skip]
+        [(0, w0), (4, 1), (8, sh), (0x14, sl), (0x18, ic)].into_iter().for_each(|(o, v)| put_u32(&mut want, 0x28 + i * 0x34 + o, v));
+    }
+    #[rustfmt::skip]
+    let fuses = [
+        (0x2_164c, 2), (0x2_1650, 0x01bf_67aa), (0x2_1654, 0x0000_6140), (0x2_1658, 0x0003_11f0),
+        (0x2_165c, 0x0043_0110), (0x2_166c, 0x0041_60d4), (0x2_1668, 0x0041_50b9),
+    ];
+    let mut eng = RecordingEngine::default();
+    eng.bar0 = fuses.into();
+    let (at, mut buf) = ([p4.client, p4.subdevice], std::vec![0xa5u8; 1704]);
+    #[rustfmt::skip]
+    let call = Call { caller: p4.who, escape: escape::RM_CONTROL, control_node: true };
+    let ask = |n: &mut Node, e: &mut RecordingEngine, b: &mut [u8]| {
+        capability_control(n, e, &call, at, CMD_CLK_90A0, b, &mut [])
+    };
+    assert_eq!((ask(&mut p4.node, &mut eng, &mut buf), &buf), (0, &want));
+    // Floorsweep + unfused base, rev 1 (GPC0/1/SRAM), nonzero rev 0, delta underflow, P40 GPC4/5.
+    let (clocks, mut sw) = (*p4.facts().tesla_clocks().unwrap(), std::vec![0xa5u8; 1704]);
+    let mut p40 = clocks;
+    (p40.adc_devices[1], p40.adc_devices[2]) = ([1, 0, 7], [2, 0, 8]);
+    type AdcCase<'a> = (
+        &'a super::nvml_ctrl::VbiosTeslaClocks,
+        u32,
+        &'a [(u32, u32)],
+        &'a [(usize, u32)],
+    );
+    #[rustfmt::skip]
+    let cases: &[AdcCase<'_>] = &[
+        (&clocks, 0b1011, &[(0x2_1654, 0x0041_0900)], &[(4, 0x3b), (0xc, 0x0200), (0x100, 0x5d), (0x3c, 10_000), (0x40, 450_000), (0x70, 10_000), (0x74, 450_000)]),
+        (&clocks, 0xf, &[(0x2_164c, 1), (0x2_1650, 0x01c2_a864), (0x2_1654, 0x70c8), (0x2_166c, 0x0040_5864)], &[(0x3c, 10_100), (0x40, 450_200), (0x70, 10_300), (0x74, 451_500), (0x10c, 10_000), (0x110, 448_100)]),
+        (&clocks, 0xf, &[(0x2_1650, 0x06e1_65f4), (0x2_1654, 0x0003_7432)], &[(0x3c, 9_500), (0x40, 440_500), (0x70, 10_550), (0x74, 443_570)]),
+        (&clocks, 0xf, &[(0x2_1650, 0x0004_01f4), (0x2_1654, 0x0042_0c64), (0x2_1658, 0xc64)], &[(0x3c, 500), (0x40, 1_000), (0x70, 10_000), (0x74, 450_000), (0xa4, 10_000), (0xa8, 450_000)]),
+        (&p40, 0x3f, &[(0x2_164c, 2), (0x2_1650, 0x01bf_67aa), (0x2_1660, 0x6140), (0x2_1664, 0x0003_11f0)], &[(0x70, 10_228), (0x74, 448_750), (0xa4, 10_400), (0xa8, 459_500)]),
+        (&p40, 0x0f, &[], &[(4, 0x39)]),
+    ];
+    for &(c, mask, regs, want_w) in cases {
+        sw.fill(0xa5);
+        let rd = |r| Ok(regs.iter().find(|&&(k, _)| k == r).map_or(0, |&(_, v)| v));
+        assert_eq!(adc_info(c, mask, rd, &mut sw), status::OK);
+        assert!(want_w.iter().all(|&(o, v)| w(&sw, o) == v));
+        assert!(mask != 0b1011 || sw[0x90..0xc4] == [0u8; 0x34]);
+    }
+    // Fail-closed paths leave params untouched: short buf (0 reads), PRI/unblown/Err, virtual GPU.
+    let (mut short, unt) = (std::vec![0xa5u8; 1703], |b: &[u8]| {
+        b.iter().all(|&x| x == 0xa5)
+    });
+    assert!(adc_info(&clocks, 0xf, |_| panic!(), &mut short) == status::INVALID_PARAM_STRUCT);
+    assert!(unt(&short));
+    #[rustfmt::skip]
+    let bad_fuses = [(0x2_1650, Ok(0xbadf_1100)), (0x2_1650, Ok(0x0fff_ffff)), (0x2_1654, Ok(0x7f_ffff)), (0x2_164c, Err(status::NOT_SUPPORTED))];
+    for (reg, bad) in bad_fuses {
+        sw.fill(0xa5);
+        let rd = |r| if r == reg { bad } else { Ok(2) };
+        assert!(adc_info(&clocks, 0xf, rd, &mut sw) == status::NOT_SUPPORTED && unt(&sw));
+    }
+    p4.facts().props.is_virtual = true;
+    eng.bar0.clear();
+    buf.fill(0xa5);
+    assert!(ask(&mut p4.node, &mut eng, &mut buf) == 0 && unt(&buf));
+    assert!(tesla_tables(&P4_ROM.prom()).read && tesla_tables(&P4_ROM.prom()).adc_count == 0);
+    rom[0xe04] = 0x1a; // unsupported cal_type = 1 (V20)
+    assert!(tesla_tables(&rom).read && tesla_tables(&rom).adc_count == 0);
 }
 
 fn tesla_tables_need_every_read_of(rom: &[u8]) {
