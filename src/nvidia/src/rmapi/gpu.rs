@@ -3067,6 +3067,9 @@ pub struct GpuFacts {
     pub vbios_nvenc_flags: Option<u32>,
     /// A PROM read of those bits failed and none has given them since: the next open reads again.
     pub vbios_nvenc_flags_failed: bool,
+    /// A PROM read of those bits succeeded (even if the VBIOS has no BIT `'B'` v2 token), so
+    /// subsequent `gpu_attach_prom` calls do not re-read PROM.
+    pub vbios_nvenc_flags_probed: bool,
     /// Bit i: attach register i came unread the last time that it was asked for, and the chip takes a value
     /// from it. The next open reads it again (`lacks_attach_register`).
     pub attach_unread: u64,
@@ -3577,6 +3580,7 @@ impl GpuFacts {
             nvenc_caps_words: None,
             vbios_nvenc_flags: None,
             vbios_nvenc_flags_failed: false,
+            vbios_nvenc_flags_probed: false,
             attach_unread: 0,
             ce_words: 0,
             fb_words: 0,
@@ -4468,6 +4472,7 @@ impl GpuFacts {
             Some(flags) => {
                 self.vbios_nvenc_flags = flags.or(self.vbios_nvenc_flags);
                 self.vbios_nvenc_flags_failed = false;
+                self.vbios_nvenc_flags_probed = true;
             }
             None => self.vbios_nvenc_flags_failed = self.vbios_nvenc_flags.is_none(),
         }
