@@ -4318,10 +4318,10 @@ fn expect_events(acq: usize, release: usize, base: isize, surviving: usize) {
     HANDLES.with_borrow(|t| {
         assert!(!t.malformed);
         assert_eq!(t.events.len(), acq + release);
-        for i in 0..acq {
+        for (i, &event) in t.events[..acq].iter().enumerate() {
             // Array, current tracking node, and two records for
             // each previously successful opening.
-            assert_eq!(t.events[i], (0, i + 1, base + 2 + 2 * i as isize));
+            assert_eq!(event, (0, i + 1, base + 2 + 2 * i as isize));
         }
         for i in 0..release {
             // Scratch and any failed batch's published H are gone.
@@ -5299,7 +5299,7 @@ fn residency_case(run: impl FnOnce(&mut WddmAdapterContext, &mut DxgkArgBuildPag
         c.node_ordinal = 2;
         let mut private = private_allocation([2; 3]);
         private[0x112..0x116].copy_from_slice(&0x5000u32.to_le_bytes());
-        private[0xe6..0xee].copy_from_slice(&0x1234_5678_abcdef01u64.to_le_bytes());
+        private[0xe6..0xee].copy_from_slice(&0x1234_5678_abcd_ef01u64.to_le_bytes());
         let mut info = from_private(&mut private);
         unsafe { create_allocation_record(ctx, &mut info) }.unwrap();
         let mut arg: DxgkArgBuildPagingBuffer = unsafe { core::mem::zeroed() };
@@ -5370,7 +5370,7 @@ fn residency_registration_survives_eviction_in_reopened_descriptor() {
             (inactive.address, inactive.members, inactive.segment),
             ([0; 2], 0, 15)
         );
-        assert_eq!(before, 0x1234_5678_abcdef01);
+        assert_eq!(before, 0x1234_5678_abcd_ef01);
         assert_eq!((reg, release), (0, 0));
         assert_eq!((registered, evicted), (q.payload[2], q.payload[2]));
         assert_eq!((mid, q.multipass_offset), (10, 10));
@@ -5528,7 +5528,7 @@ fn paging_signals_cross_both_callbacks_with_zero_private_used() {
             writes,
             [[28, 1, 0x4000, 1], [28, 2, 0x4000, 2], [28, 3, 0x4000, 3]]
         );
-        for (i, words) in page.0[..21].chunks_exact(7).enumerate() {
+        for (i, &words) in page.0[..21].as_chunks::<7>().0.iter().enumerate() {
             assert_eq!(
                 words,
                 [

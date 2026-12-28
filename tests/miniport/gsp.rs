@@ -1441,7 +1441,9 @@ fn queue_pages(hw: &crate::hw_exec::HwExecManager) -> usize {
         .flatten()
         .map(|pt| {
             unsafe { pt.as_bytes() }
-                .chunks_exact(8)
+                .as_chunks::<8>()
+                .0
+                .iter()
                 .filter(|x| x[0] & 1 != 0)
                 .count()
         })
@@ -1456,7 +1458,7 @@ fn check_queue_words(hw: &crate::hw_exec::HwExecManager, flags: u64) {
     let leaf = hw.vaspaces[0].kmd_gr_pts[192].as_ref().unwrap();
     let bytes = unsafe { leaf.as_bytes() };
     assert_eq!(bytes.len(), 4096);
-    for (i, word) in bytes.chunks_exact(8).enumerate() {
+    for (i, &word) in bytes.as_chunks::<8>().0.iter().enumerate() {
         let run = match i {
             0..=6 => 0,
             7..=24 => 0x20000,
@@ -1467,11 +1469,7 @@ fn check_queue_words(hw: &crate::hw_exec::HwExecManager, flags: u64) {
         } else {
             0
         };
-        assert_eq!(
-            u64::from_le_bytes(word.try_into().unwrap()),
-            expected,
-            "primary leaf word {i}"
-        );
+        assert_eq!(u64::from_le_bytes(word), expected, "primary leaf word {i}");
     }
     assert_eq!(queue_pages(hw), 43);
 }
@@ -1558,6 +1556,8 @@ fn fail_copy_channel(
         _ => failed + 1,
     };
     let received = issued - usize::from(fault == Construction::Lost);
+    // `received` may exceed `classes.len()` because rollback frees follow allocations.
+    #[allow(clippy::needless_range_loop)]
     for i in 0..received {
         let mut body = [0; RM_ALLOC_HEADER_BYTES];
         let (function, bytes) = if i <= failed {
@@ -1729,6 +1729,8 @@ fn fail_copy_channel(
     assert_eq!(f.bar.read32(NV_PGSP_QUEUE_HEAD_0), issued as u32);
     assert_eq!(f.bar.read32(NV_PGSP_MSGQ_TAIL_0), received as u32);
     let mem = unsafe { s.shm_dma.as_ref().unwrap().as_bytes() };
+    // `issued` may exceed `classes.len()` because rollback frees follow allocations.
+    #[allow(clippy::needless_range_loop)]
     for i in 0..issued {
         let start = s.queues.cmdq_entry(i as u32) as usize;
         let (kind, rpc, bytes) =
@@ -2593,7 +2595,11 @@ fn gr_replies(
                     // Match gr_setup's MAIN after 64 subcontext headers and its PATCH.
                     props[..4].copy_from_slice(&(0x201000u32 - 64 * 4096).to_le_bytes());
                     props[0x80..0x84].copy_from_slice(&4096u32.to_le_bytes());
-                    for (pair, size) in props[0x88..].chunks_exact_mut(8).zip(sizes.next().unwrap())
+                    for (pair, size) in props[0x88..]
+                        .as_chunks_mut::<8>()
+                        .0
+                        .iter_mut()
+                        .zip(sizes.next().unwrap())
                     {
                         pair[..4].copy_from_slice(&size.to_le_bytes());
                     }
@@ -4548,8 +4554,7 @@ fn adapter_slots_outnumber_and_do_not_select_the_slots_of_an_address_space() {
     va.kmd_pd0_dma = Some(private_pd0());
     // Another address space holds every table slot the old table had,
     // and with them all of its own slots.
-    for i in 0..MAX_VA_CHANNELS {
-        let ch = &mut hw.channels[i];
+    for (i, ch) in hw.channels[..MAX_VA_CHANNELS].iter_mut().enumerate() {
         ch.in_use = true;
         ch.vaspace_idx = 1;
         ch.va_slot = i;
@@ -4572,10 +4577,10 @@ fn adapter_slots_outnumber_and_do_not_select_the_slots_of_an_address_space() {
     // pages and the slot wait for an invalidate this BAR never completes.
     assert_eq!(queue_pages(hw), 96);
     // With every table slot taken nothing is sent, mapped or allocated.
-    for i in MAX_VA_CHANNELS..own {
-        hw.channels[i].in_use = true;
-        hw.channels[i].vaspace_idx = 2;
-        hw.channels[i].va_slot = i % MAX_VA_CHANNELS;
+    for (offset, ch) in hw.channels[MAX_VA_CHANNELS..own].iter_mut().enumerate() {
+        ch.in_use = true;
+        ch.vaspace_idx = 2;
+        ch.va_slot = (MAX_VA_CHANNELS + offset) % MAX_VA_CHANNELS;
     }
     let held = crate::host::pool_balance();
     let handle = hw.next_rm_handle;
@@ -5324,8 +5329,8 @@ fn the_fault_notice_is_recorded_and_changes_nothing() {
         (r.inst_hi, 0x7711_0008),
     ];
     let mut payload = [0u8; 28];
-    for (i, word) in payload.chunks_exact_mut(4).enumerate() {
-        word.copy_from_slice(&(0x6600_0000u32 + i as u32).to_le_bytes());
+    for (i, word) in payload.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+        *word = (0x6600_0000u32 + i as u32).to_le_bytes();
     }
     let expected = [
         "GspMmuQ a=0x0000001c b=0x66000000 c=0x66000001 d=0x66000002",

@@ -217,7 +217,7 @@ fn adapter_indices_use_one_queued_lock_and_restore_irql() {
     host::set_irql(0);
     assert_eq!(events.len(), 132 * 2);
     let addr = events[0].1;
-    for pair in events.chunks_exact(2) {
+    for &pair in events.as_chunks::<2>().0 {
         assert_eq!(
             pair,
             [(3, addr, nt::DISPATCH_LEVEL), (4, addr, nt::DISPATCH_LEVEL)]
