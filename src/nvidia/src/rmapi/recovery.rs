@@ -78,9 +78,9 @@ impl RecoveryCounters {
         if b.len() != 0x54 {
             return Err(NvStatus::INVALID_ARGUMENT);
         }
-        let selector = u32::from_le_bytes(b[48..52].try_into().unwrap());
-        let mut node = u32::from_le_bytes(b[52..56].try_into().unwrap());
-        let mut physical = u32::from_le_bytes(b[56..60].try_into().unwrap());
+        let selector = crate::le::idx::u32(b, 48);
+        let mut node = crate::le::idx::u32(b, 52);
+        let mut physical = crate::le::idx::u32(b, 56);
         if selector == 0 || node > SCHEDULER_NODES || physical > PHYSICAL_COUNT {
             packet::reply(b, -14);
             return Err(NvStatus::INVALID_ARGUMENT);

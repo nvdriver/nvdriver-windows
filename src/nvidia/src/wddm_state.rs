@@ -774,12 +774,12 @@ impl AllocationInput {
     ) -> Result<Self, nv_win_abi::NtStatus> {
         use nv_win_abi::NtStatus;
         let selectors = crate::segments::Selectors::decode(p).ok_or(NtStatus::INVALID_PARAMETER)?;
-        let word = |i: usize| u32::from_le_bytes(p[i..i + 4].try_into().unwrap());
-        let attrs = u64::from_le_bytes(p[0x10..0x18].try_into().unwrap());
+        let word = |i: usize| crate::le::idx::u32(p, i);
+        let attrs = crate::le::idx::u64(p, 0x10);
         let usage = word(0x20);
         let wide = attrs & (1 << 50) != 0;
         let x = word(0x112);
-        let y = u64::from_le_bytes(p[0x116..0x11e].try_into().unwrap());
+        let y = crate::le::idx::u64(p, 0x116);
         let standard_type = word(0x1e6);
         let layout = word(0x11e) & 0x20000 != 0;
         if (attrs & (1 << 46) != 0 && attrs & 6 == 0)

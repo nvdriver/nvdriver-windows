@@ -213,10 +213,10 @@ pub struct Work {
 
 pub type Payload = [u8; BYTES];
 fn word(p: &Payload, offset: usize) -> u32 {
-    u32::from_le_bytes(p[offset..offset + 4].try_into().unwrap())
+    crate::le::idx::u32(p, offset)
 }
 fn put(p: &mut Payload, offset: usize, value: u32) {
-    p[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+    crate::le::idx::put_u32(p, offset, value);
 }
 
 impl Policy {
@@ -236,7 +236,7 @@ impl Policy {
             return NvStatus::INVALID_ARGUMENT;
         }
         let mut request = Request {
-            size: u64::from_le_bytes(p[0x10..0x18].try_into().unwrap()),
+            size: crate::le::idx::u64(p, 0x10),
             flags: word(p, 8),
             attributes: Attributes {
                 primary: word(p, 4),

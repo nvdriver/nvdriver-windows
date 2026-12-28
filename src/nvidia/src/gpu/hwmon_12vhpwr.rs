@@ -537,17 +537,17 @@ pub fn parse_i2c_buffer_rw_params(
         return Err(nv_win_abi::NvStatus(0x3a));
     }
     let port_id = params[0x00];
-    let flags = u32::from_le_bytes(params[0x04..0x08].try_into().unwrap());
-    let device_address = u16::from_le_bytes(params[0x08..0x0a].try_into().unwrap());
-    let trans_type = u32::from_le_bytes(params[0x0c..0x10].try_into().unwrap());
+    let flags = crate::le::idx::u32(params, 0x04);
+    let device_address = crate::le::idx::u16(params, 0x08);
+    let trans_type = crate::le::idx::u32(params, 0x0c);
     if trans_type != I2C_TRANS_TYPE_BUFFER_RW {
         return Err(nv_win_abi::NvStatus::NOT_SUPPORTED);
     }
     let write = params[0x10] != 0;
-    let war_flags = u32::from_le_bytes(params[0x14..0x18].try_into().unwrap());
+    let war_flags = crate::le::idx::u32(params, 0x14);
     let register_address = params[0x18];
-    let message_length = u32::from_le_bytes(params[0x1c..0x20].try_into().unwrap());
-    let message_ptr = u64::from_le_bytes(params[0x20..0x28].try_into().unwrap());
+    let message_length = crate::le::idx::u32(params, 0x1c);
+    let message_ptr = crate::le::idx::u64(params, 0x20);
     if message_length == 0
         || (message_length as usize) > NV402C_CTRL_I2C_MESSAGE_LENGTH_MAX
         || message_ptr == 0

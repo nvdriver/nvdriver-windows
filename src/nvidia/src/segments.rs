@@ -118,7 +118,7 @@ impl Selectors {
         if private.len() != 0x24a {
             return None;
         }
-        let word = |i: usize| u32::from_le_bytes(private[i..i + 4].try_into().unwrap());
+        let word = |i: usize| crate::le::idx::u32(private, i);
         if word(0) != nv_win_abi::wddm::NVL_ESC_SIGNATURE
             || word(4) >> 16 != 1
             || word(8) != 0x24a

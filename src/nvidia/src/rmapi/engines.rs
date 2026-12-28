@@ -164,7 +164,7 @@ impl EngineInventory {
             if cmd == super::controls::cmd::NV2080_CTRL_CMD_GPU_GET_ENGINES_V2 {
                 return self.write(p) == NvStatus::OK;
             }
-            let queue = u32::from_le_bytes(p[8..12].try_into().unwrap()) as usize;
+            let queue = crate::le::idx::u32(p, 8) as usize;
             let status = read(cmd, p).unwrap_or_else(|s| s);
             if status != NvStatus::OK {
                 self.related[queue] = Err(status);
@@ -179,7 +179,7 @@ impl EngineInventory {
     /// each owner. Its result count retains duplicate associations, even
     /// when a WDDM availability mask would collapse them into one bit.
     fn resolve_related(&self, p: &[u8]) -> Result<u32, NvStatus> {
-        let n = u32::from_le_bytes(p[12..16].try_into().unwrap()) as usize;
+        let n = crate::le::idx::u32(p, 12) as usize;
         let ids = p[16..]
             .as_chunks::<4>()
             .0
@@ -210,7 +210,7 @@ impl EngineInventory {
     }
 
     fn load(&mut self, bytes: &[u8; SIZE], stubbed: u32) -> NvStatus {
-        let count = u32::from_le_bytes(bytes[..4].try_into().unwrap()) as usize;
+        let count = crate::le::idx::u32(bytes, 0) as usize;
         if count > CAPACITY {
             return NvStatus(0x40);
         }
@@ -278,9 +278,9 @@ impl EngineInventory {
         if self.status != NvStatus::OK {
             return self.status;
         }
-        out[..4].copy_from_slice(&u32::from(self.count).to_le_bytes());
+        crate::le::idx::put_u32(out, 0, u32::from(self.count));
         for (slot, &id) in out[4..].as_chunks_mut::<4>().0.iter_mut().zip(&self.ids) {
-            slot.copy_from_slice(&u32::from(id).to_le_bytes());
+            *slot = u32::from(id).to_le_bytes();
         }
         NvStatus::OK
     }
@@ -311,10 +311,10 @@ impl EngineInventory {
             return self.status;
         }
         let count = u32::from(self.count);
-        let requested = u32::from_le_bytes(params[0..4].try_into().unwrap());
-        let list_ptr = u64::from_le_bytes(params[8..16].try_into().unwrap());
+        let requested = crate::le::idx::u32(params, 0);
+        let list_ptr = crate::le::idx::u64(params, 8);
         if list_ptr == 0 {
-            params[0..4].copy_from_slice(&count.to_le_bytes());
+            crate::le::idx::put_u32(params, 0, count);
             return NvStatus::OK;
         }
         if requested < count {
@@ -331,7 +331,7 @@ impl EngineInventory {
         if params.len() != Self::V1_SIZE {
             return NvStatus(0x3a);
         }
-        let engine_type = u32::from_le_bytes(params[0..4].try_into().unwrap());
+        let engine_type = crate::le::idx::u32(params, 0);
         if engine_type == 0 || engine_type >= CAPACITY as u32 {
             return NvStatus::INVALID_ARGUMENT;
         }
