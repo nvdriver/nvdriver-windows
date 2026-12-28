@@ -881,7 +881,7 @@ pub(crate) unsafe fn admin_i2c_transaction_buffer_rw(
         }
         NvStatus::OK
     } else {
-        msg_slice.fill(0);
+        nv_win_core::le::idx::zero(msg_slice);
         NvStatus::OK
     };
     if status == NvStatus::OK {
@@ -1101,7 +1101,7 @@ pub(crate) unsafe fn handle_admin_rm_control_nvos54(
             if !vp.is_null() {
                 let vslice =
                     unsafe { core::slice::from_raw_parts_mut(vp.cast::<u8>(), CLK_1037_SIZE) };
-                vslice.fill(0);
+                nv_win_core::le::idx::zero(vslice);
                 vslice[0x14..0x18].copy_from_slice(&1u32.to_le_bytes());
                 clk_info_user_ptr = ptr;
                 clk_info_count = cnt;
@@ -1125,7 +1125,7 @@ pub(crate) unsafe fn handle_admin_rm_control_nvos54(
                 let vslice = unsafe {
                     core::slice::from_raw_parts_mut(vp.cast::<u8>(), BUS_GET_INFO_V2_SIZE)
                 };
-                vslice.fill(0);
+                nv_win_core::le::idx::zero(vslice);
                 vslice[0..4].copy_from_slice(&(cnt as u32).to_le_bytes());
                 if unsafe { copy_from_user(ptr, &mut vslice[4..4 + cnt * 8]) } {
                     bus_info_user_ptr = ptr;

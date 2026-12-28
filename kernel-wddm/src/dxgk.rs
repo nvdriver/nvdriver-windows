@@ -2455,7 +2455,9 @@ unsafe fn admit_start(
     for records in &mut ctx.tracking {
         records.clear();
     }
-    ctx.gp_sequences.fill(0);
+    for seq in &mut ctx.gp_sequences {
+        *seq = core::hint::black_box(0);
+    }
     ctx.d3d_q_head.store(0, Ordering::Release);
     ctx.d3d_q_tail.store(0, Ordering::Release);
     ctx.gsp_lock.word.store(0, Ordering::Release);
@@ -3276,7 +3278,9 @@ unsafe fn stop_runtime_for(ctx_ptr: *mut WddmAdapterContext, kind: StopKind) -> 
     for records in &mut ctx.tracking {
         records.clear();
     }
-    ctx.gp_sequences.fill(0);
+    for seq in &mut ctx.gp_sequences {
+        *seq = core::hint::black_box(0);
+    }
     ctx.d3d_q_head.store(0, Ordering::Release);
     ctx.d3d_q_tail.store(0, Ordering::Release);
     if !ctx.hw_exec.is_null() {
@@ -3976,7 +3980,7 @@ unsafe fn live_clocks_khz(ctx: &WddmAdapterContext) -> Option<(u32, u32, u32)> {
         return None;
     }
     let vslice = unsafe { core::slice::from_raw_parts_mut(vp.cast::<u8>(), CLK_1037_SIZE) };
-    vslice.fill(0);
+    nv_win_core::le::idx::zero(vslice);
     vslice[0x14..0x18].copy_from_slice(&1u32.to_le_bytes());
     let status = {
         let _gsp_guard = GspLockGuard::acquire(&ctx.gsp_lock);
@@ -4213,7 +4217,7 @@ unsafe extern "system" fn dxgk_ddi_query_adapter_info(
                     )
                 };
                 // Zeroed DXGK_COLORIMETRY signals "no EDID colorimetry overrides".
-                out.fill(0);
+                nv_win_core::le::idx::zero(out);
                 NtStatus::SUCCESS.raw()
             }
         }
@@ -4294,7 +4298,7 @@ unsafe extern "system" fn dxgk_ddi_query_adapter_info(
                         q.output_data_size as usize,
                     )
                 };
-                out.fill(0);
+                nv_win_core::le::idx::zero(out);
                 // DXGK_ADAPTER_PERFDATACAPS (d3dkmdt.h, 0x1c B)
                 let bandwidth = nv_win_core::rmapi::controls::qai_captured_memory_bandwidth(
                     ctx.adapter.identity,
@@ -4318,7 +4322,7 @@ unsafe extern "system" fn dxgk_ddi_query_adapter_info(
                         q.output_data_size as usize,
                     )
                 };
-                out.fill(0);
+                nv_win_core::le::idx::zero(out);
                 // DXGK_GPUVERSION: BiosVersion[32] (UTF-16LE @ +0x00), GpuArchitecture[32] (@ +0x40).
                 // Use the live PROM BIT BIOSDATA revision when probed (#236); fall back to the
                 // captured GB202 string or placeholder when PROM is unavailable.
@@ -4364,7 +4368,7 @@ unsafe extern "system" fn dxgk_ddi_query_adapter_info(
             } else {
                 let out =
                     unsafe { core::slice::from_raw_parts_mut(q.output_data.cast::<u8>(), 0x150) };
-                out.fill(0);
+                nv_win_core::le::idx::zero(out);
                 NtStatus::SUCCESS.raw()
             }
         }
@@ -4391,7 +4395,7 @@ unsafe extern "system" fn dxgk_ddi_query_adapter_info(
                         q.output_data_size as usize,
                     )
                 };
-                out.fill(0);
+                nv_win_core::le::idx::zero(out);
                 // Stock 0x141955e90: zero unusable memory ranges.
                 NtStatus::SUCCESS.raw()
             }
@@ -4412,7 +4416,7 @@ unsafe extern "system" fn dxgk_ddi_query_adapter_info(
                         q.output_data_size as usize,
                     )
                 };
-                out.fill(0);
+                nv_win_core::le::idx::zero(out);
                 NtStatus::SUCCESS.raw()
             }
         }
@@ -4437,7 +4441,7 @@ unsafe extern "system" fn dxgk_ddi_query_adapter_info(
                         q.output_data_size as usize,
                     )
                 };
-                out.fill(0);
+                nv_win_core::le::idx::zero(out);
                 NtStatus::SUCCESS.raw()
             }
         }
@@ -4509,7 +4513,7 @@ unsafe extern "system" fn dxgk_ddi_query_adapter_info(
                         q.output_data_size as usize,
                     )
                 };
-                out.fill(0);
+                nv_win_core::le::idx::zero(out);
                 NtStatus::SUCCESS.raw()
             }
         }
@@ -4532,7 +4536,7 @@ unsafe extern "system" fn dxgk_ddi_query_adapter_info(
                         q.output_data_size as usize,
                     )
                 };
-                out.fill(0);
+                nv_win_core::le::idx::zero(out);
                 // Stock 0x141952cfc: MonitoredValueStride = 8 bytes.
                 out[0..4].copy_from_slice(&8u32.to_le_bytes());
                 NtStatus::SUCCESS.raw()
@@ -4562,7 +4566,7 @@ unsafe extern "system" fn dxgk_ddi_query_adapter_info(
                         q.output_data_size as usize,
                     )
                 };
-                out.fill(0);
+                nv_win_core::le::idx::zero(out);
                 NtStatus::SUCCESS.raw()
             }
         }
@@ -9216,7 +9220,7 @@ unsafe extern "system" fn dxgk_ddi_escape(
                 if !vp.is_null() {
                     let vslice =
                         unsafe { core::slice::from_raw_parts_mut(vp.cast::<u8>(), BUS_V2_SIZE) };
-                    vslice.fill(0);
+                    nv_win_core::le::idx::zero(vslice);
                     vslice[0..4].copy_from_slice(&(cnt as u32).to_le_bytes());
                     unsafe {
                         core::ptr::copy_nonoverlapping(
@@ -9287,7 +9291,7 @@ unsafe extern "system" fn dxgk_ddi_escape(
                 if !vp.is_null() {
                     let vslice =
                         unsafe { core::slice::from_raw_parts_mut(vp.cast::<u8>(), CLK_1037_SIZE) };
-                    vslice.fill(0);
+                    nv_win_core::le::idx::zero(vslice);
                     vslice[0x14..0x18].copy_from_slice(&1u32.to_le_bytes());
                     let rm_st = {
                         let _gsp_guard =
@@ -10393,7 +10397,7 @@ unsafe extern "system" fn dxgk_ddi_query_connection_change(
 ) -> NtStatusRaw {
     if !args.is_null() {
         let out = unsafe { core::slice::from_raw_parts_mut(args.cast::<u8>(), 24) };
-        out.fill(0);
+        nv_win_core::le::idx::zero(out);
     }
     NtStatus::SUCCESS.raw()
 }

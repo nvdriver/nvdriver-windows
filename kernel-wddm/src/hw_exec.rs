@@ -3229,7 +3229,9 @@ impl HwExecManager {
         for slot in &mut va.private {
             slot.take();
         }
-        va.auxiliary.fill(0);
+        for word in &mut va.auxiliary {
+            *word = core::hint::black_box(0);
+        }
         va.paging_backing.retire();
         va.paging = primary::Source::Absent;
         va.paging_aliases_mapped = false;
