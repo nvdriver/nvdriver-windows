@@ -39107,6 +39107,31 @@ fn pascal_video_clock_is_the_live_sys_clock() {
     }
 }
 
+#[test]
+fn gm107_gpc_voltage_part_follows_arch_flag_and_voltage_table() {
+    use crate::gpu::maxwell_clock::GpcVoltagePart;
+
+    let voltage = crate::rmapi::nvml_ctrl::VbiosVoltPwmV50 {
+        min_uv: 600_000,
+        max_uv: 1_200_000,
+        base_uv: 600_000,
+        offset_scale_uv: 600_000,
+    };
+    let mut facts = GpuFacts::new(0x1300_00a1, 0x15f8_10de, 0, 0xa1);
+    facts.vbios_gm107_gpc_volt = Some(true);
+    facts.vbios_volt_pwm = Some(voltage);
+    assert_eq!(facts.gpc_voltage_part(), GpcVoltagePart::Off);
+
+    let mut facts = GpuFacts::new(0x1170_00a2, 0x1380_10de, 0, 0xa2);
+    assert_eq!(facts.gpc_voltage_part(), GpcVoltagePart::Unknown);
+    facts.vbios_gm107_gpc_volt = Some(false);
+    assert_eq!(facts.gpc_voltage_part(), GpcVoltagePart::Off);
+    facts.vbios_gm107_gpc_volt = Some(true);
+    assert_eq!(facts.gpc_voltage_part(), GpcVoltagePart::Unknown);
+    facts.vbios_volt_pwm = Some(voltage);
+    assert_eq!(facts.gpc_voltage_part(), GpcVoltagePart::On(voltage));
+}
+
 /// A GTX 750 Ti (GM107, bit 27 of 0x137198 set) shows the SYS clock as the video clock, 405 MHz
 /// at P8 where NVDCLK is 648 MHz, and keeps its maximum of 1164 MHz. Both are stock's values [O].
 #[test]
@@ -39127,7 +39152,10 @@ fn gm107_video_clock_is_the_sys_clock_when_the_board_names_it() {
         (0x13_7180, 3),
         (0x13_7270, 0x8120_0303),
     ];
-    let clocks = live_core_clocks_khz(|at| p8.iter().find(|w| w.0 == at).map(|w| w.1));
+    let clocks = live_core_clocks_khz(
+        |at| p8.iter().find(|w| w.0 == at).map(|w| w.1),
+        crate::gpu::maxwell_clock::GpcVoltagePart::Off,
+    );
     // "Clocks / Video" and "Max Clocks / Video" in MHz, joined from the replies as NVML does.
     let shown = |(boot0, pci), word: Option<u32>| {
         let mut sub = Gp100Subdevice::with_chip(boot0, pci);
