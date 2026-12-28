@@ -165,141 +165,6 @@ fn trial_exchange(buf: &mut [u8], in_len: usize, live: &TrialWords) -> Result<us
     Ok(TRIAL_REPLY_BYTES)
 }
 
-#[cfg(test)]
-mod trial_tests {
-    use super::*;
-
-    const MODE_WORD: usize =
-        4 * (2 + crate::hw_exec::TRIAL_COUNTERS + 2 * crate::hw_exec::FLUSH_SITES);
-
-    fn word(buf: &[u8], at: usize) -> u32 {
-        nv_win_core::le::idx::u32(buf, at)
-    }
-
-    /// A request with a mask and a completion mode whose reply buffer is
-    /// one byte short, and every shorter length down to the request itself.
-    #[test]
-    fn a_reply_that_does_not_fit_leaves_the_mask_and_the_mode_as_they_were() {
-        let (admitted, mask, mode) = (AtomicU32::new(1), AtomicU32::new(0x21), AtomicU32::new(3));
-        let live = TrialWords {
-            admitted: &admitted,
-            mask: &mask,
-            mode: &mode,
-            administrator: true,
-        };
-        for len in [4, 8, 9, TRIAL_REPLY_BYTES / 2, TRIAL_REPLY_BYTES - 1] {
-            let mut buf = std::vec![0u8; len];
-            buf[..4].copy_from_slice(&0x0cu32.to_le_bytes());
-            let in_len = if len >= 8 {
-                buf[4..8].copy_from_slice(&0x1409u32.to_le_bytes());
-                8
-            } else {
-                4
-            };
-            let request = buf.clone();
-            assert_eq!(
-                trial_exchange(&mut buf, in_len, &live),
-                Err(NtStatus::BUFFER_TOO_SMALL),
-                "length {len}"
-            );
-            assert_eq!(mask.load(Ordering::Relaxed), 0x21, "length {len}");
-            assert_eq!(mode.load(Ordering::Relaxed), 3, "length {len}");
-            assert_eq!(buf, request, "length {len}");
-        }
-    }
-
-    #[test]
-    fn a_reply_that_fits_stores_the_request_and_reports_it() {
-        let (admitted, mask, mode) = (AtomicU32::new(1), AtomicU32::new(0x21), AtomicU32::new(3));
-        let live = TrialWords {
-            admitted: &admitted,
-            mask: &mask,
-            mode: &mode,
-            administrator: true,
-        };
-        // No request: a report only.
-        let mut buf = std::vec![0u8; TRIAL_REPLY_BYTES];
-        assert_eq!(trial_exchange(&mut buf, 0, &live), Ok(TRIAL_REPLY_BYTES));
-        assert_eq!(
-            (word(&buf, 0), word(&buf, 4), word(&buf, MODE_WORD)),
-            (0x21, 1, 3)
-        );
-        // The mask alone keeps the mode.
-        buf[..4].copy_from_slice(&0x0cu32.to_le_bytes());
-        assert_eq!(trial_exchange(&mut buf, 4, &live), Ok(TRIAL_REPLY_BYTES));
-        assert_eq!((word(&buf, 0), word(&buf, MODE_WORD)), (0x0c, 3));
-        // Mask and mode.
-        buf[..4].copy_from_slice(&4u32.to_le_bytes());
-        buf[4..8].copy_from_slice(&0x1409u32.to_le_bytes());
-        assert_eq!(trial_exchange(&mut buf, 8, &live), Ok(TRIAL_REPLY_BYTES));
-        assert_eq!((word(&buf, 0), word(&buf, MODE_WORD)), (4, 0x1409));
-        assert_eq!(mask.load(Ordering::Relaxed), 4);
-        assert_eq!(mode.load(Ordering::Relaxed), 0x1409);
-        // Not admitted at device start: refused, nothing stored.
-        admitted.store(0, Ordering::Relaxed);
-        buf[..4].copy_from_slice(&0xffu32.to_le_bytes());
-        assert_eq!(
-            trial_exchange(&mut buf, 8, &live),
-            Err(NtStatus::INVALID_DEVICE_REQUEST)
-        );
-        assert_eq!(mask.load(Ordering::Relaxed), 4);
-        assert_eq!(mode.load(Ordering::Relaxed), 0x1409);
-    }
-
-    /// Measured on the RTX 5090 before this check: an unelevated process cleared the bit
-    /// that arms the safety watchdog (state 1 -> 0).
-    #[test]
-    fn a_caller_without_administrator_rights_reads_but_cannot_replace_the_mask() {
-        let armed = crate::hw_exec::EXP_OC_WATCHDOG_TEST;
-        let (admitted, mask, mode) = (AtomicU32::new(1), AtomicU32::new(armed), AtomicU32::new(3));
-        let live = TrialWords {
-            admitted: &admitted,
-            mask: &mask,
-            mode: &mode,
-            administrator: false,
-        };
-        let mut buf = std::vec![0u8; TRIAL_REPLY_BYTES];
-        for in_len in [4, 8] {
-            buf[..8].fill(0);
-            assert_eq!(
-                trial_exchange(&mut buf, in_len, &live),
-                Err(NtStatus::ACCESS_DENIED)
-            );
-            assert_eq!(mask.load(Ordering::Relaxed), armed);
-            assert_eq!(mode.load(Ordering::Relaxed), 3);
-        }
-        // A report needs no rights.
-        assert_eq!(trial_exchange(&mut buf, 0, &live), Ok(TRIAL_REPLY_BYTES));
-        assert_eq!((word(&buf, 0), word(&buf, MODE_WORD)), (armed, 3));
-    }
-
-    /// The control device dispatches by number, first match wins: two requests with one
-    /// number means the second can never be reached (`OC_STATE` had `READ_KLOG`'s).
-    #[test]
-    fn every_request_of_the_control_device_has_its_own_number() {
-        let numbers = [
-            ("ENUM_ADAPTERS", IOCTL_NV_ADMIN_ENUM_ADAPTERS),
-            ("ESCAPE", IOCTL_NV_ADMIN_ESCAPE),
-            ("TRIAL", IOCTL_NV_ADMIN_TRIAL),
-            ("PEEK", IOCTL_NV_ADMIN_PEEK),
-            ("FORCE_HANG", IOCTL_NV_ADMIN_FORCE_HANG),
-            ("CHANNELS", IOCTL_NV_ADMIN_CHANNELS),
-            ("FORCE_NO_ROOT", IOCTL_NV_ADMIN_FORCE_NO_ROOT),
-            ("READ_KLOG", IOCTL_NV_ADMIN_READ_KLOG),
-            ("CLEAR_KLOG", IOCTL_NV_ADMIN_CLEAR_KLOG),
-            ("OC_STATE", IOCTL_NV_ADMIN_OC_STATE),
-        ];
-        for (i, (name, number)) in numbers.iter().enumerate() {
-            // METHOD_BUFFERED, as the dispatch routine requires.
-            assert_eq!(number & 3, 0, "{name}");
-            for (other, other_number) in &numbers[i + 1..] {
-                assert_ne!(number, other_number, "{name} and {other}");
-            }
-        }
-        assert_eq!(IOCTL_NV_ADMIN_OC_STATE, 0x08DE_00F8);
-    }
-}
-
 /// # Safety
 /// PASSIVE_LEVEL, with `out` the METHOD_BUFFERED system buffer.
 #[inline(never)]
@@ -1887,5 +1752,140 @@ pub unsafe fn destroy_admin_device() {
         // The last adapter is quiescent and the server is unpublished.
         unsafe { (*srv_ptr).unregister_gpu() };
         unsafe { ExFreePoolWithTag(srv_ptr.cast(), NVWIN_POOL_TAG) };
+    }
+}
+
+#[cfg(test)]
+mod trial_tests {
+    use super::*;
+
+    const MODE_WORD: usize =
+        4 * (2 + crate::hw_exec::TRIAL_COUNTERS + 2 * crate::hw_exec::FLUSH_SITES);
+
+    fn word(buf: &[u8], at: usize) -> u32 {
+        nv_win_core::le::idx::u32(buf, at)
+    }
+
+    /// A request with a mask and a completion mode whose reply buffer is
+    /// one byte short, and every shorter length down to the request itself.
+    #[test]
+    fn a_reply_that_does_not_fit_leaves_the_mask_and_the_mode_as_they_were() {
+        let (admitted, mask, mode) = (AtomicU32::new(1), AtomicU32::new(0x21), AtomicU32::new(3));
+        let live = TrialWords {
+            admitted: &admitted,
+            mask: &mask,
+            mode: &mode,
+            administrator: true,
+        };
+        for len in [4, 8, 9, TRIAL_REPLY_BYTES / 2, TRIAL_REPLY_BYTES - 1] {
+            let mut buf = std::vec![0u8; len];
+            buf[..4].copy_from_slice(&0x0cu32.to_le_bytes());
+            let in_len = if len >= 8 {
+                buf[4..8].copy_from_slice(&0x1409u32.to_le_bytes());
+                8
+            } else {
+                4
+            };
+            let request = buf.clone();
+            assert_eq!(
+                trial_exchange(&mut buf, in_len, &live),
+                Err(NtStatus::BUFFER_TOO_SMALL),
+                "length {len}"
+            );
+            assert_eq!(mask.load(Ordering::Relaxed), 0x21, "length {len}");
+            assert_eq!(mode.load(Ordering::Relaxed), 3, "length {len}");
+            assert_eq!(buf, request, "length {len}");
+        }
+    }
+
+    #[test]
+    fn a_reply_that_fits_stores_the_request_and_reports_it() {
+        let (admitted, mask, mode) = (AtomicU32::new(1), AtomicU32::new(0x21), AtomicU32::new(3));
+        let live = TrialWords {
+            admitted: &admitted,
+            mask: &mask,
+            mode: &mode,
+            administrator: true,
+        };
+        // No request: a report only.
+        let mut buf = std::vec![0u8; TRIAL_REPLY_BYTES];
+        assert_eq!(trial_exchange(&mut buf, 0, &live), Ok(TRIAL_REPLY_BYTES));
+        assert_eq!(
+            (word(&buf, 0), word(&buf, 4), word(&buf, MODE_WORD)),
+            (0x21, 1, 3)
+        );
+        // The mask alone keeps the mode.
+        buf[..4].copy_from_slice(&0x0cu32.to_le_bytes());
+        assert_eq!(trial_exchange(&mut buf, 4, &live), Ok(TRIAL_REPLY_BYTES));
+        assert_eq!((word(&buf, 0), word(&buf, MODE_WORD)), (0x0c, 3));
+        // Mask and mode.
+        buf[..4].copy_from_slice(&4u32.to_le_bytes());
+        buf[4..8].copy_from_slice(&0x1409u32.to_le_bytes());
+        assert_eq!(trial_exchange(&mut buf, 8, &live), Ok(TRIAL_REPLY_BYTES));
+        assert_eq!((word(&buf, 0), word(&buf, MODE_WORD)), (4, 0x1409));
+        assert_eq!(mask.load(Ordering::Relaxed), 4);
+        assert_eq!(mode.load(Ordering::Relaxed), 0x1409);
+        // Not admitted at device start: refused, nothing stored.
+        admitted.store(0, Ordering::Relaxed);
+        buf[..4].copy_from_slice(&0xffu32.to_le_bytes());
+        assert_eq!(
+            trial_exchange(&mut buf, 8, &live),
+            Err(NtStatus::INVALID_DEVICE_REQUEST)
+        );
+        assert_eq!(mask.load(Ordering::Relaxed), 4);
+        assert_eq!(mode.load(Ordering::Relaxed), 0x1409);
+    }
+
+    /// Measured on the RTX 5090 before this check: an unelevated process cleared the bit
+    /// that arms the safety watchdog (state 1 -> 0).
+    #[test]
+    fn a_caller_without_administrator_rights_reads_but_cannot_replace_the_mask() {
+        let armed = crate::hw_exec::EXP_OC_WATCHDOG_TEST;
+        let (admitted, mask, mode) = (AtomicU32::new(1), AtomicU32::new(armed), AtomicU32::new(3));
+        let live = TrialWords {
+            admitted: &admitted,
+            mask: &mask,
+            mode: &mode,
+            administrator: false,
+        };
+        let mut buf = std::vec![0u8; TRIAL_REPLY_BYTES];
+        for in_len in [4, 8] {
+            buf[..8].fill(0);
+            assert_eq!(
+                trial_exchange(&mut buf, in_len, &live),
+                Err(NtStatus::ACCESS_DENIED)
+            );
+            assert_eq!(mask.load(Ordering::Relaxed), armed);
+            assert_eq!(mode.load(Ordering::Relaxed), 3);
+        }
+        // A report needs no rights.
+        assert_eq!(trial_exchange(&mut buf, 0, &live), Ok(TRIAL_REPLY_BYTES));
+        assert_eq!((word(&buf, 0), word(&buf, MODE_WORD)), (armed, 3));
+    }
+
+    /// The control device dispatches by number, first match wins: two requests with one
+    /// number means the second can never be reached (`OC_STATE` had `READ_KLOG`'s).
+    #[test]
+    fn every_request_of_the_control_device_has_its_own_number() {
+        let numbers = [
+            ("ENUM_ADAPTERS", IOCTL_NV_ADMIN_ENUM_ADAPTERS),
+            ("ESCAPE", IOCTL_NV_ADMIN_ESCAPE),
+            ("TRIAL", IOCTL_NV_ADMIN_TRIAL),
+            ("PEEK", IOCTL_NV_ADMIN_PEEK),
+            ("FORCE_HANG", IOCTL_NV_ADMIN_FORCE_HANG),
+            ("CHANNELS", IOCTL_NV_ADMIN_CHANNELS),
+            ("FORCE_NO_ROOT", IOCTL_NV_ADMIN_FORCE_NO_ROOT),
+            ("READ_KLOG", IOCTL_NV_ADMIN_READ_KLOG),
+            ("CLEAR_KLOG", IOCTL_NV_ADMIN_CLEAR_KLOG),
+            ("OC_STATE", IOCTL_NV_ADMIN_OC_STATE),
+        ];
+        for (i, (name, number)) in numbers.iter().enumerate() {
+            // METHOD_BUFFERED, as the dispatch routine requires.
+            assert_eq!(number & 3, 0, "{name}");
+            for (other, other_number) in &numbers[i + 1..] {
+                assert_ne!(number, other_number, "{name} and {other}");
+            }
+        }
+        assert_eq!(IOCTL_NV_ADMIN_OC_STATE, 0x08DE_00F8);
     }
 }
