@@ -118,17 +118,15 @@ class AttributionTests(unittest.TestCase):
                 return pr
             raise AssertionError(path)
 
-        with tempfile.NamedTemporaryFile(mode='w', encoding='utf-8') as f:
-            env = {'GITHUB_EVENT_PATH': f.name, 'GITHUB_EVENT_NAME': 'pull_request', 'GITHUB_SHA': merge, 'GITHUB_REPOSITORY': repo}
+        with tempfile.TemporaryDirectory() as tmpdir:
+            event_path = Path(tmpdir) / 'event.json'
+            env = {'GITHUB_EVENT_PATH': str(event_path), 'GITHUB_EVENT_NAME': 'pull_request', 'GITHUB_SHA': merge, 'GITHUB_REPOSITORY': repo}
             replacements = {'load_base_policy': lambda event, kind: POLICIES, 'api': api, 'pr_commits': lambda base, head: commits}
             with patch.dict(os.environ, env, clear=True), patch.dict(namespace, replacements):
                 for stale in (None, 'd' * 40):
                     with self.subTest(merge_commit_sha=stale):
                         event['pull_request']['merge_commit_sha'] = stale
-                        f.seek(0)
-                        json.dump(event, f)
-                        f.truncate()
-                        f.flush()
+                        event_path.write_text(json.dumps(event), encoding='utf-8')
                         namespace['main']()
 
                 for field, prefix, suffix in (('title', '', '\r\n'), ('body', 'Summary\n\r\n', '\r\n')):
@@ -193,10 +191,10 @@ class AttributionTests(unittest.TestCase):
                     return {'total_commits': len(commits), 'commits': commits}
             raise AssertionError(path)
 
-        with tempfile.NamedTemporaryFile(mode='w', encoding='utf-8') as f:
-            json.dump({'number': 42, 'pull_request': event_pr}, f)
-            f.flush()
-            env = {'GITHUB_EVENT_PATH': f.name, 'GITHUB_EVENT_NAME': 'pull_request',
+        with tempfile.TemporaryDirectory() as tmpdir:
+            event_path = Path(tmpdir) / 'event.json'
+            event_path.write_text(json.dumps({'number': 42, 'pull_request': event_pr}), encoding='utf-8')
+            env = {'GITHUB_EVENT_PATH': str(event_path), 'GITHUB_EVENT_NAME': 'pull_request',
                    'GITHUB_SHA': merge, 'GITHUB_REPOSITORY': repo}
             replacements = {'load_base_policy': lambda event, kind: POLICIES, 'api': api}
             with patch.dict(os.environ, env, clear=True), patch.dict(namespace, replacements):
@@ -215,10 +213,10 @@ class AttributionTests(unittest.TestCase):
         import os
         import tempfile
         event = {'merge_group': {'base_sha': 'a' * 40, 'head_sha': 'b' * 40}}
-        with tempfile.NamedTemporaryFile(mode='w', encoding='utf-8') as f:
-            json.dump(event, f)
-            f.flush()
-            env = {'GITHUB_EVENT_PATH': f.name, 'GITHUB_EVENT_NAME': 'merge_group', 'GITHUB_SHA': 'c' * 40}
+        with tempfile.TemporaryDirectory() as tmpdir:
+            event_path = Path(tmpdir) / 'event.json'
+            event_path.write_text(json.dumps(event), encoding='utf-8')
+            env = {'GITHUB_EVENT_PATH': str(event_path), 'GITHUB_EVENT_NAME': 'merge_group', 'GITHUB_SHA': 'c' * 40}
             with patch.dict(os.environ, env, clear=True), patch.dict(namespace, {'load_base_policy': lambda event, kind: POLICIES}):
                 with self.assertRaisesRegex(ValueError, 'merge group refs'):
                     namespace['main']()
@@ -228,7 +226,7 @@ class AttributionTests(unittest.TestCase):
         path = os.environ.get('ATTRIBUTION_3243_FIXTURE')
         if not path:
             self.skipTest('set ATTRIBUTION_3243_FIXTURE to API fixture')
-        for item in json.loads(Path(path).read_text()):
+        for item in json.loads(Path(path).read_text(encoding='utf-8')):
             self.assertTrue(namespace['check_commit'](item), item['sha'])
             message = item['commit']['message'].rstrip('\r\n')
             for eol in ('\n', '\r\n'):
