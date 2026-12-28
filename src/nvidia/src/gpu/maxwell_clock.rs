@@ -324,8 +324,9 @@ fn gm107_dfs_term(
     rd: &mut impl FnMut(u32) -> Option<u32>,
     dvfs1: u32,
     volt: VbiosVoltPwmV50,
-) -> Option<i64> {
-    let coefficient = i64::from(rd(GPCPLL_DVFS0)? & 0x7f);
+) -> Option<(i64, u32, u32)> {
+    let dvfs0 = rd(GPCPLL_DVFS0)?;
+    let coefficient = i64::from(dvfs0 & 0x7f);
     // `_nv019849rm`: slope and offset of the detector, in uV.
     let fuse = rd(GPCPLL_CAL_FUSE)?;
     let slope = i64::from(((fuse >> 14) & 0x3ff) + ((fuse >> 24) & 0x3f) * 1000);
@@ -342,7 +343,7 @@ fn gm107_dfs_term(
         .filter(|&uv| uv != 0)?;
     let above = i64::from(uv) - offset;
     let steps = (above + if above < 0 { -(slope / 2) } else { slope / 2 }) / slope;
-    Some(coefficient * steps * 128)
+    Some((coefficient * steps * 128, dvfs0, uv))
 }
 
 /// Reads the dedicated 2x PLL (`GPCPLL`, `XBARPLL`, `SYSPLL`) output in kHz.
@@ -376,12 +377,17 @@ fn read_2x_pll_khz(
         return None;
     }
     let mut dfs = 0;
+    let mut dfs_snapshot: Option<(VbiosVoltPwmV50, u32, u32)> = None;
     let (sdm_ctrl, sdm_raw, sdm_din) = match dom.sdm {
         PllSdmRegs::GpcNaPll { cfg2, dvfs1 } => {
             let ctrl = rd(dvfs1)?;
             if (ctrl & GPCPLL_DVFS1_EN_SDM) != 0 {
                 match gm107_volt {
-                    GpcVoltagePart::On(volt) => dfs = gm107_dfs_term(rd, ctrl, volt)?,
+                    GpcVoltagePart::On(volt) => {
+                        let (term, dvfs0, uv) = gm107_dfs_term(rd, ctrl, volt)?;
+                        dfs = term;
+                        dfs_snapshot = Some((volt, dvfs0, uv));
+                    }
                     GpcVoltagePart::Unknown => return None,
                     GpcVoltagePart::Off => {}
                 }
@@ -415,7 +421,7 @@ fn read_2x_pll_khz(
         u64::from(ref_khz).checked_mul(n as u64)? / m
     };
     let khz = u32::try_from(vco_khz / pl).ok().filter(|&khz| khz != 0)?;
-    // Discard torn samples if PLL config, coefficients, or SDM state changed mid-read.
+    // Discard torn samples if PLL config, coefficients, SDM, DVFS0, or PWM voltage changed mid-read.
     if rd(dom.pll_cfg)? != cfg || rd(dom.pll_coeff)? != coeff {
         return None;
     }
@@ -423,6 +429,14 @@ fn read_2x_pll_khz(
         PllSdmRegs::GpcNaPll { cfg2, dvfs1 } => {
             if rd(dvfs1)? != sdm_ctrl || (sdm_din.is_some() && rd(cfg2)? != sdm_raw) {
                 return None;
+            }
+            if let Some((volt, dvfs0, uv)) = dfs_snapshot {
+                let current_uv = volt
+                    .live_volt_uv(|at| rd(at as u32).unwrap_or(u32::MAX))
+                    .filter(|&v| v != 0)?;
+                if rd(GPCPLL_DVFS0)? != dvfs0 || current_uv != uv {
+                    return None;
+                }
             }
         }
         PllSdmRegs::SdmVco { cfg2, ssd0 } => {
@@ -595,6 +609,70 @@ mod tests {
                 "{fuse:#x}"
             );
         }
+    }
+
+    #[test]
+    fn gm107_gpc_clock_discards_torn_dvfs0_or_pwm_voltage_samples() {
+        let volt = VbiosVoltPwmV50 {
+            min_uv: 600_000,
+            max_uv: 1_200_000,
+            base_uv: 600_000,
+            offset_scale_uv: 600_000,
+        };
+        let regs = [
+            (CRYSTAL_STRAP, 0x8040_009a),
+            (SEL_VCO, 5),
+            (SPPLL0_CFG, 0x0103_0005),
+            (SPPLL0_COEFF, 0x0506_3c01),
+            (GPC2CLK.ref_src, 3),
+            (GPC2CLK.ref_ldiv, 0x8710_0606),
+            (GPC2CLK.pll_cfg, 0x0003_0025),
+            (GPC2CLK.pll_coeff, 0x1_2908),
+            (0x13_700c, 0x0200_f4f4),
+            (0x13_7010, 0x1e0b),
+            (0x13_7014, 0xe600_1e00),
+            (0x02_12ac, 0x89bc_a991),
+            (0x02_0340, 0x60),
+            (0x02_0344, 0x60),
+        ];
+
+        // Steady state succeeds.
+        assert_eq!(
+            super::live_core_clocks_khz(|reg| lookup(&regs, reg), GpcVoltagePart::On(volt)).gpc_khz,
+            Some(1_149_741)
+        );
+
+        // Changing GPCPLL_DVFS0 mid-read (while PLL cfg/coeff/DVFS1/CFG2 stay unchanged) is discarded.
+        let mut dvfs0_reads = 0usize;
+        let torn_dvfs0 = super::live_core_clocks_khz(
+            |reg| {
+                if reg == GPCPLL_DVFS0 {
+                    dvfs0_reads += 1;
+                    return Some(if dvfs0_reads == 1 { 0x1e0b } else { 0x1e10 });
+                }
+                lookup(&regs, reg)
+            },
+            GpcVoltagePart::On(volt),
+        )
+        .gpc_khz;
+        assert_eq!(torn_dvfs0, None);
+        assert!(dvfs0_reads >= 2);
+
+        // Changing PWM duty mid-read (voltage shifts between first and confirmation read) is discarded.
+        let mut duty_reads = 0usize;
+        let torn_duty = super::live_core_clocks_khz(
+            |reg| {
+                if reg == 0x02_0344 {
+                    duty_reads += 1;
+                    return Some(if duty_reads == 1 { 0x60 } else { 0x3c });
+                }
+                lookup(&regs, reg)
+            },
+            GpcVoltagePart::On(volt),
+        )
+        .gpc_khz;
+        assert_eq!(torn_duty, None);
+        assert!(duty_reads >= 2);
     }
 
     /// Physical MSI GeForce GTX 980 Ti (GM200, 10de:17c8 / 1462:3232, VBIOS 84.00.36.00.07)
