@@ -3250,7 +3250,11 @@ impl HwExecManager {
     ///
     /// Must be called at `PASSIVE_LEVEL` while holding the GSP owner lock and
     /// exclusive access to `self`, with `root_pd2_pa` naming a valid 4 KiB-aligned
-    /// root page directory in `root_ap`.
+    /// root page directory in `root_ap`. `retained` must have bit `1u64 << slot`
+    /// set for every VA-space slot whose page tables may still be referenced by
+    /// queued or in-flight GPU work until that work completes; any unretained
+    /// channel-less slot may have its page tables reclaimed and freed by
+    /// `reclaim_directory` during this call.
     #[inline(never)]
     pub unsafe fn bind_vaspace_live(
         &mut self,

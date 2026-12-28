@@ -4543,9 +4543,12 @@ impl GspRuntimeSession {
     ///
     /// # Safety
     ///
-    /// Must be called at `PASSIVE_LEVEL` in the requesting user process context
-    /// while holding the GSP owner lock and exclusive access to `self`, with a
-    /// valid mapped `bar0` (embedded user-pointer controls copy via `MmCopyVirtualMemory`).
+    /// Must be called at `IRQL <= DISPATCH_LEVEL` while holding exclusive access
+    /// to `self` and `rm_server` (e.g., under the GSP owner lock and `state_lock`),
+    /// with a valid mapped `bar0` and a caller-staged nonpaged `buf`. This method
+    /// does not copy embedded user-mode pointers (`MmCopyVirtualMemory`); callers
+    /// must stage/copy out any user-mode buffers at `PASSIVE_LEVEL` before and
+    /// after calling `dispatch_escape`.
     #[inline(never)]
     pub unsafe fn dispatch_escape(
         &mut self,
