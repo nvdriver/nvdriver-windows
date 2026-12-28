@@ -586,7 +586,7 @@ fn handle_sys_build_version(params: &mut [u8]) -> NvStatus {
     // +0x18 pTitleBuffer, +0x20 changelistNumber, +0x24 officialChangelistNumber.
     // Preserve caller user-mode pointers at +0x08..+0x20!
     if params.len() >= 48 {
-        params.fill(0);
+        crate::le::idx::zero(params);
         wr32(params, 0, 32);
         let n = DRIVER_VERSION.len().min(31);
         params[16..16 + n].copy_from_slice(&DRIVER_VERSION[..n]);
@@ -743,7 +743,7 @@ fn handle_gpu_name(specs: &ChipSpecs, short: bool, params: &mut [u8]) -> NvStatu
     } else {
         (specs.name, 4)
     };
-    params.fill(0);
+    crate::le::idx::zero(params);
     let max_len = params.len().saturating_sub(dst_off).saturating_sub(1);
     let trimmed = src.strip_suffix(b"\0").unwrap_or(src);
     let n = trimmed.len().min(max_len);
@@ -891,7 +891,7 @@ fn handle_bus_pci_bar_info(specs: &ChipSpecs, params: &mut [u8]) -> NvStatus {
     if params.len() < 200 {
         return NvStatus::INVALID_ARGUMENT;
     }
-    params.fill(0);
+    crate::le::idx::zero(params);
     // 4 BARs matching live RTX 5090: BAR0 64 MiB, BAR1 full ReBAR VRAM, BAR2 32 MiB, BAR3 IO
     wr32(params, 0x00, 4);
     // Each entry is 24 bytes starting at +0x08: [flags:u32, barSizeMB:u32, barSizeBytes:u64, barOffset:u64]
@@ -1442,7 +1442,7 @@ pub(super) fn dispatch_registered(
             if params.len() < 16 {
                 return NvStatus::INVALID_ARGUMENT;
             }
-            params[0..16].fill(0xff);
+            crate::le::idx::fill(&mut params[0..16], 0xff);
             NvStatus::OK
         }
         cmd::NV0000_CTRL_CMD_GPU_GET_SLI_CONFIG_INFO => {
@@ -1552,7 +1552,7 @@ pub(super) fn dispatch_registered(
             if params.len() < 4 {
                 return NvStatus::INVALID_ARGUMENT;
             }
-            params.fill(0);
+            crate::le::idx::zero(params);
             NvStatus::OK
         }
         cmd::NV2080_CTRL_CMD_GSP_GET_FEATURES => {
@@ -1566,7 +1566,7 @@ pub(super) fn dispatch_registered(
             if params.len() < 4 {
                 return NvStatus::INVALID_ARGUMENT;
             }
-            params.fill(0);
+            crate::le::idx::zero(params);
             NvStatus::OK
         }
         cmd::NV2080_CTRL_CMD_EVENT_SET_NOTIFICATION => NvStatus::OK,
@@ -1599,7 +1599,7 @@ pub(super) fn dispatch_registered(
             if params.len() < 16 {
                 return NvStatus::INVALID_ARGUMENT;
             }
-            params.fill(0);
+            crate::le::idx::zero(params);
             wr32(params, 0, 1); // 1% idle GPU util
             NvStatus::OK
         }
@@ -1616,7 +1616,7 @@ pub(super) fn dispatch_registered(
         cmd::NV2080_CTRL_CMD_NVLINK_GET_NVLINK_CAPS => handle_nvlink_caps(identity, params),
         cmd::NV2080_CTRL_CMD_NVLINK_GET_NVLINK_STATUS
         | cmd::NV2080_CTRL_CMD_ECC_GET_AGGREGATE_ERROR_COUNTS => {
-            params.fill(0);
+            crate::le::idx::zero(params);
             NvStatus::OK
         }
         cmd::NV90F1_CTRL_CMD_VASPACE_GET_GMMU_FORMAT => {

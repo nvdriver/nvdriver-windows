@@ -285,7 +285,7 @@ pub fn write_nvdm_byte_packet(
         return Err(FspError::Truncated);
     }
     let pkt = &mut out[..12];
-    pkt.fill(0);
+    crate::le::idx::zero(pkt);
     pkt[0..4].copy_from_slice(&MCTP_SINGLE_PACKET.to_le_bytes());
     pkt[4..8].copy_from_slice(&mctp_create_nvdm_header(nvdm_type).to_le_bytes());
     pkt[8] = payload;
@@ -333,7 +333,7 @@ pub fn write_cot_packet_for_profile(
         CotProfile::Sec2Rsa3k => MCTP_SOM_EOM,
     };
     let pkt = &mut out[..COT_PACKET_BYTES];
-    pkt.fill(0);
+    crate::le::idx::zero(pkt);
     pkt[0..4].copy_from_slice(&mctp_hdr.to_le_bytes());
     pkt[4..8].copy_from_slice(&mctp_create_nvdm_header(NVDM_TYPE_COT).to_le_bytes());
 
@@ -409,7 +409,7 @@ pub fn cot_packet_for_resume(packet: &mut [u8]) -> Result<(), FspError> {
     let payload = packet
         .get_mut(8..COT_PACKET_BYTES)
         .ok_or(FspError::Truncated)?;
-    payload[12..36].fill(0);
+    crate::le::idx::zero(&mut payload[12..36]);
     Ok(())
 }
 
@@ -419,7 +419,7 @@ pub fn write_fmc_args(out: &mut [u8], wpr_meta_dma: u64, libos_dma: u64) -> Resu
         return Err(FspError::Truncated);
     }
     let dst = &mut out[..FMC_ARGS_BYTES];
-    dst.fill(0);
+    crate::le::idx::zero(dst);
     dst[8..12].copy_from_slice(&DMA_TARGET_COHERENT_SYSTEM.to_le_bytes());
     dst[12..16].copy_from_slice(&256u32.to_le_bytes());
     dst[16..24].copy_from_slice(&wpr_meta_dma.to_le_bytes());

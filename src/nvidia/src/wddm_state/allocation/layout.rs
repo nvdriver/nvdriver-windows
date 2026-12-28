@@ -146,7 +146,7 @@ impl Metadata {
             0
         };
         let tail: [u8; 12] = core::array::from_fn(|i| self.record[0x3c + i]);
-        self.record.fill(0);
+        crate::le::idx::zero(&mut self.record);
         self.set_record_word(0, desc.surface_type);
         self.set_record_word(8, desc.width);
         self.set_record_word(12, desc.rows);

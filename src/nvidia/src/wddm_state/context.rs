@@ -207,7 +207,7 @@ pub fn write_private_channel(private: &mut [u8], channel: Option<ChannelInfo>) -
         return false;
     };
     let Some(c) = channel else {
-        out.fill(0);
+        crate::le::idx::zero(out);
         return true;
     };
     let flags = u32::from(c.channel_flags);
@@ -223,10 +223,10 @@ pub fn write_private_channel(private: &mut [u8], channel: Option<ChannelInfo>) -
     {
         out[i * 4..i * 4 + 4].copy_from_slice(&n.to_le_bytes());
     }
-    out[0x14..0x20].fill(0);
+    crate::le::idx::zero(&mut out[0x14..0x20]);
     out[0x20..0x28].copy_from_slice(&c.provider_value.to_le_bytes());
     out[0x3c..0x40].copy_from_slice(&c.channel_value.to_le_bytes());
-    out[0x40..0x44].fill(0xff);
+    crate::le::idx::fill(&mut out[0x40..0x44], 0xff);
     let extra = if matches!(c.role,0x0a|0x13..=0x15|0x36..=0x3b) {
         c.role_value
     } else {

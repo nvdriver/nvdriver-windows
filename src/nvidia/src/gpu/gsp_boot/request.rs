@@ -225,7 +225,7 @@ impl Writer<'_> {
         let (header, body) = dest.split_at_mut(8);
         header[..4].copy_from_slice(&tag.to_le_bytes());
         header[4..].copy_from_slice(&count.to_le_bytes());
-        body.fill(0);
+        crate::le::idx::zero(body);
         Some(&mut body[..payload])
     }
 

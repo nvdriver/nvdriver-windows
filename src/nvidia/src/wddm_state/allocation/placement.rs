@@ -191,7 +191,7 @@ impl<H> Resident<H> {
 
     fn apply(&mut self, p: &mut impl Provider<Handle = H>, m: &mut Metadata, q: &Packet) {
         let c = self.context;
-        self.kinds[1..].fill(q[0xb0 / 4] as u8);
+        crate::le::idx::fill(&mut self.kinds[1..], q[0xb0 / 4] as u8);
         let mask = c.mask();
         let flags = q[0x74 / 4] & MASK;
         let attrs = q[0x8c / 4] & mask;

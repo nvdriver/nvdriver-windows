@@ -298,7 +298,7 @@ impl Metadata {
         let mut record = [0; 0x54];
         record.copy_from_slice(&p[Self::RECORD..Self::RECORD + 0x54]);
         if record[0x3c..0x44] == [0; 8] {
-            record[0x3c..0x44].fill(0xff);
+            crate::le::idx::fill(&mut record[0x3c..0x44], 0xff);
         }
         let mut layout = [0; 7];
         for i in 0..3 {

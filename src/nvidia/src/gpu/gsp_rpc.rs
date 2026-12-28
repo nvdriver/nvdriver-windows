@@ -795,7 +795,7 @@ impl GmcApiHeader {
         out[0x04..0x08].copy_from_slice(&self.size.to_le_bytes());
         out[0x08..0x10].copy_from_slice(&self.sequence.to_le_bytes());
         out[0x10..0x14].copy_from_slice(&self.param.to_le_bytes());
-        out[0x14..GMCAPI_HEADER_BYTES].fill(0);
+        crate::le::idx::zero(&mut out[0x14..GMCAPI_HEADER_BYTES]);
         Ok(())
     }
 
@@ -936,7 +936,7 @@ pub fn pack_message_620(
     if frame.len() < total {
         return Err(Error::BufferTooSmall);
     }
-    frame[..hdr_bytes].fill(0);
+    crate::le::idx::zero(&mut frame[..hdr_bytes]);
     frame[0x00..0x04].copy_from_slice(&MCTP_MAGIC.to_le_bytes());
     frame[0x04..0x08].copy_from_slice(&(mctp_payload_size as u32).to_le_bytes());
     frame[0x08..0x0c].copy_from_slice(&mctp_create_transport_header(1, 1, 0, 0, 0).to_le_bytes());
@@ -990,7 +990,7 @@ pub fn pack_gmcapi_620(
     if frame.len() < total {
         return Err(Error::BufferTooSmall);
     }
-    frame[..MSG_ELEM_HDR_620_NO_ENC].fill(0);
+    crate::le::idx::zero(&mut frame[..MSG_ELEM_HDR_620_NO_ENC]);
     frame[0x00..0x04].copy_from_slice(&MCTP_MAGIC.to_le_bytes());
     frame[0x04..0x08].copy_from_slice(&(total as u32).to_le_bytes());
     frame[0x08..0x0c].copy_from_slice(&mctp_create_transport_header(1, 1, 0, 0, 0).to_le_bytes());
