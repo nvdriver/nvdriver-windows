@@ -496,12 +496,23 @@ mod tests {
             );
         }
 
+        // 5. Short bus region (1 byte shorter than 0x668) fails preflight with NOT_SUPPORTED
+        let mut short_bus_buf = [0x5au8; 0x667];
+        regions[4].bytes = &mut short_bus_buf;
+        let mut short_bus = base_inputs(1, false);
+        short_bus.clock.tables[17] = None;
+        {
+            let mut mem = Memory::bind(gpu_owner, &mut regions).unwrap();
+            assert_eq!(assemble(&mut mem, &short_bus), Err(NvStatus::NOT_SUPPORTED));
+        }
+
         // Every writable facts buffer must still hold its untouched 0x5a sentinel.
         assert!(gpu_buf.iter().all(|&b| b == 0x5a));
         assert!(clk_buf.iter().all(|&b| b == 0x5a));
         assert!(mem_buf.iter().all(|&b| b == 0x5a));
         assert!(fuse_buf.iter().all(|&b| b == 0x5a));
         assert!(bus_buf.iter().all(|&b| b == 0x5a));
+        assert!(short_bus_buf.iter().all(|&b| b == 0x5a));
         assert!(disp_buf.iter().all(|&b| b == 0x5a));
     }
 }
