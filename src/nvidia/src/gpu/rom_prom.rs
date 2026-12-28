@@ -361,15 +361,23 @@ impl<'a, I: RegisterIo> Reader<'a, I> {
     /// signature, PCI Data Structure header, optional NPDE bounds/length, `last` indicator,
     /// absence of an `"ISBN"` record at its extension/fallback offsets (guarding against a
     /// `0x70` image whose `code_type` byte flipped to `3`), and—when terminal—erased/zeroed
-    /// flash immediately after `end` (guarding against a `last=1` bit-flip truncating a
-    /// following `0x70 RI` image).
+    /// flash immediately after `image_base + d.relative_offset + d.bytes` (guarding against a
+    /// `last=1` bit-flip truncating a following `0x70 RI` image).
+    ///
+    /// `image_base` is the `Descriptors::image_base` from which `d.relative_offset` is measured
+    /// (`0` for zero-based PROM windows, or the `NVGI`-prefixed base such as `0x600`).
     pub fn verify_uefi_code3_descriptor(
         &mut self,
+        image_base: u32,
         d: &Descriptor,
         is_last: bool,
-        end: u32,
     ) -> bool {
-        let offset = d.relative_offset;
+        let Some(offset) = image_base.checked_add(d.relative_offset) else {
+            return false;
+        };
+        let Some(end) = offset.checked_add(d.bytes) else {
+            return false;
+        };
         if d.code_type != 3 || (offset & 3) != 0 {
             return false;
         }
@@ -943,5 +951,95 @@ mod tests {
         assert_eq!(desc6.entries[0].extension_offset, 0x80);
         assert!(audit6.entry_checksummed(0));
         assert_eq!(audit6.isbn_kind(0), Some(u16::from_le_bytes(*b"BV")));
+    }
+
+    #[test]
+    fn verify_uefi_code3_descriptor_supports_nvgi_prefixed_images_and_rejects_tampered_tail() {
+        struct RomIo(Vec<u8>);
+        impl RegisterIo for RomIo {
+            fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+                let rel = (offset - PROM_BASE) as usize;
+                Ok(if rel + 4 <= self.0.len() {
+                    u32::from_le_bytes([
+                        self.0[rel],
+                        self.0[rel + 1],
+                        self.0[rel + 2],
+                        self.0[rel + 3],
+                    ])
+                } else {
+                    u32::MAX
+                })
+            }
+            fn write32(&mut self, _: u32, _: u32) -> Result<(), NvStatus> {
+                panic!("no writes")
+            }
+        }
+
+        // Build an NVGI v1-prefixed ROM with image_base == 0x600:
+        // - 0x600..0xe00: code_type 0x00 legacy image (checksummed, last = 0)
+        // - 0xe00..0x1600: code_type 0x03 UEFI GOP image (unchecksummed, last = 1)
+        // - 0x1600..: erased flash (0xff)
+        let mut rom = std::vec![0xffu8; 0x2000];
+        rom[0..4].copy_from_slice(b"NVGI");
+        rom[4..8].copy_from_slice(&((0x10u32 << 16) | (1u32 << 8)).to_le_bytes());
+        rom[0x14..0x18].copy_from_slice(&0x600u32.to_le_bytes());
+        for (at, code_type, last) in [(0x600usize, 0x00u8, 0u8), (0xe00usize, 0x03u8, 0x80u8)] {
+            rom[at..at + 0x800].fill(0);
+            rom[at..at + 2].copy_from_slice(&[0x55, 0xaa]);
+            rom[at + 0x18..at + 0x1a].copy_from_slice(&0x40u16.to_le_bytes());
+            let h = at + 0x40;
+            rom[h..h + 4].copy_from_slice(b"PCIR");
+            rom[h + 0x0a..h + 0x0c].copy_from_slice(&0x18u16.to_le_bytes());
+            rom[h + 0x10..h + 0x12].copy_from_slice(&4u16.to_le_bytes());
+            rom[h + 0x14] = code_type;
+            rom[h + 0x15] = last;
+            if code_type == 0x00 {
+                let sum = rom[at..at + 0x7ff]
+                    .iter()
+                    .fold(0u8, |acc, &b| acc.wrapping_add(b));
+                rom[at + 0x7ff] = 0u8.wrapping_sub(sum);
+            }
+        }
+
+        let mut io = RomIo(rom.clone());
+        let mut desc = rom_descriptors::Descriptors::<8>::EMPTY;
+        let mut audit = DescriptorAudit::default();
+        let mut reader = Reader::new(gm107(), &mut io);
+        reader
+            .descriptors_into_with_audit(&mut desc, Some(&mut audit))
+            .unwrap();
+        assert_eq!(desc.image_base, 0x600);
+        assert_eq!(desc.count, 2);
+        assert!(audit.entry_checksummed(0));
+        assert!(!audit.entry_checksummed(1));
+        assert_eq!(desc.entries[1].relative_offset, 0x800);
+        assert_eq!(desc.entries[1].code_type, 3);
+        assert!(reader.verify_uefi_code3_descriptor(desc.image_base, &desc.entries[1], true));
+        // Wrong base (0 instead of 0x600) must fail closed.
+        assert!(!reader.verify_uefi_code3_descriptor(0, &desc.entries[1], true));
+
+        // Non-erased trailing image signature after terminal code_type == 3 must fail closed.
+        let mut trailing_rom = rom.clone();
+        trailing_rom[0x1600..0x1604].copy_from_slice(&[0x55, 0xaa, 0x04, 0x00]);
+        let mut trailing_io = RomIo(trailing_rom);
+        assert!(
+            !Reader::new(gm107(), &mut trailing_io).verify_uefi_code3_descriptor(
+                desc.image_base,
+                &desc.entries[1],
+                true
+            )
+        );
+
+        // A 0x70 ISBN image whose code_type flipped to 3 must fail closed.
+        let mut isbn_rom = rom;
+        isbn_rom[0xe00 + 0x58..0xe00 + 0x5c].copy_from_slice(b"ISBN");
+        let mut isbn_io = RomIo(isbn_rom);
+        assert!(
+            !Reader::new(gm107(), &mut isbn_io).verify_uefi_code3_descriptor(
+                desc.image_base,
+                &desc.entries[1],
+                true
+            )
+        );
     }
 }
