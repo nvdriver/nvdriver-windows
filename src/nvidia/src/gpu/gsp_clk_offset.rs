@@ -201,7 +201,7 @@ pub fn parse_prog_domains(info: &[u8]) -> Option<ProgDomains> {
 /// `progMask` from `0x2080_9029` at offset `+0x04` (required input for GSP-RM).
 #[inline(never)]
 pub fn prepare_get_control(domains: &ProgDomains, control: &mut [u8]) {
-    control.fill(0);
+    crate::le::idx::zero(control);
     let _ = wr_u32(control, 4, domains.prog_mask);
 }
 
@@ -472,7 +472,7 @@ pub fn encode_gpc_clk_max_ceiling(buf: &mut [u8], max_mhz: u32) -> Option<u32> {
     if buf.len() < PERF_LIMITS_SET_STATUS_V2_BYTES {
         return None;
     }
-    buf[..PERF_LIMITS_SET_STATUS_V2_BYTES].fill(0);
+    crate::le::idx::zero(&mut buf[..PERF_LIMITS_SET_STATUS_V2_BYTES]);
     let _ = wr_u32(buf, 0x00, 1);
     let _ = wr_u32(buf, 0x04, 0);
     // Entry 0 at +0x08 (`NV2080_CTRL_PERF_LIMIT_SET_STATUS`, stride 0x13c):
@@ -496,7 +496,7 @@ pub fn encode_gpc_clk_lock_reset(buf: &mut [u8]) -> bool {
     if buf.len() < PERF_LOCKED_CLOCKS_RESET_BYTES {
         return false;
     }
-    buf[..PERF_LOCKED_CLOCKS_RESET_BYTES].fill(0);
+    crate::le::idx::zero(&mut buf[..PERF_LOCKED_CLOCKS_RESET_BYTES]);
     let _ = wr_u32(buf, 0x00, PERF_LOCKED_CLOCKS_RESET_CLIENT_NVML);
     let _ = wr_u32(buf, 0x04, 0);
     let _ = wr_u32(buf, 0x08, 0);

@@ -136,8 +136,8 @@ impl<'a> Table<'a> {
         }
     }
 
-    fn row(&self, index: usize) -> &'a [u8] {
-        self.rows().nth(index).unwrap()
+    fn row(&self, index: usize) -> Option<&'a [u8]> {
+        self.rows().nth(index)
     }
 }
 
@@ -195,7 +195,11 @@ impl<'a> ClkTables<'a> {
                 _ => return None,
             }
             if domain[0] == 2
-                && (domain[3] >= DOMAIN_COUNT || self.domains.row(domain[3] as usize)[0] != 1)
+                && (domain[3] >= DOMAIN_COUNT
+                    || self
+                        .domains
+                        .row(domain[3] as usize)
+                        .is_none_or(|d| d[0] != 1))
             {
                 return None;
             }
@@ -288,9 +292,9 @@ impl<'a> ClkTables<'a> {
         match group {
             ClkGroup::Domain => self.encode_domains(out),
             ClkGroup::Prog => self.encode_progs(out),
-            ClkGroup::Adc => self.encode_adcs(out, calibration?),
+            ClkGroup::Adc => self.encode_adcs(out, calibration?)?,
             ClkGroup::Nafll => self.encode_naflls(out),
-            ClkGroup::VfPoint => self.encode_vf_points(out),
+            ClkGroup::VfPoint => self.encode_vf_points(out)?,
             ClkGroup::FreqController => self.encode_controllers(out),
         }
         Some(())
@@ -312,7 +316,7 @@ impl<'a> ClkTables<'a> {
             .filter(|(_, row)| row[0] == 1)
         {
             for id in row[1]..=row[2] {
-                let prog = self.progs.row(usize::from(id));
+                let prog = self.progs.row(usize::from(id))?;
                 if prog[0] & 0xf == 2
                     || seen & (1 << id) != 0
                     || (prog_source(prog) == 2) != (count == 0)
@@ -431,7 +435,7 @@ impl<'a> ClkTables<'a> {
         }
     }
 
-    fn encode_adcs(&self, out: &mut [u8], calibration: &[(u8, i8, i8); ADC_COUNT]) {
+    fn encode_adcs(&self, out: &mut [u8], calibration: &[(u8, i8, i8); ADC_COUNT]) -> Option<()> {
         let mut shared = [0u32; ADC_COUNT];
         for row in self.naflls.rows() {
             shared[row[5] as usize] |= 1 << row[2];
@@ -442,7 +446,7 @@ impl<'a> ClkTables<'a> {
         set::u32(out, 0x10, mask);
         for (i, row) in self.adcs.rows().enumerate() {
             let entry = clk_entry(out, ADC_SET, i);
-            let &(_, offset, gain) = calibration.iter().find(|pair| pair.0 == row[2]).unwrap();
+            let &(_, offset, gain) = calibration.iter().find(|pair| pair.0 == row[2])?;
             entry[0] = row[0];
             entry[4] = row[2];
             entry[7] = 1;
@@ -452,6 +456,7 @@ impl<'a> ClkTables<'a> {
             entry[0x19] = gain as u8;
             entry[0x1c] = 0xff;
         }
+        Some(())
     }
 
     fn encode_naflls(&self, out: &mut [u8]) {
@@ -505,7 +510,7 @@ impl<'a> ClkTables<'a> {
         }
     }
 
-    fn encode_vf_points(&self, out: &mut [u8]) {
+    fn encode_vf_points(&self, out: &mut [u8]) -> Option<()> {
         write_clk_header(out, ClkGroup::VfPoint, 5, 0xff, VF_COUNT as u8);
         for i in 0..GPC_VF_POINTS {
             let entry = clk_entry(out, VF_SET, i);
@@ -513,13 +518,12 @@ impl<'a> ClkTables<'a> {
             set::u32(entry, 8, LUT_MIN_UV + i as u32 * LUT_STEP_UV);
         }
         for (i, &program) in self.vf_programs[1..].iter().enumerate() {
+            let prog = self.progs.row(usize::from(program))?;
             let entry = clk_entry(out, VF_SET, GPC_VF_POINTS + i);
             entry[0] = 2;
-            idx::copy(
-                &mut entry[6..8],
-                &self.progs.row(usize::from(program))[1..3],
-            );
+            idx::copy(&mut entry[6..8], &prog[1..3]);
         }
+        Some(())
     }
 
     fn encode_controllers(&self, out: &mut [u8]) {
