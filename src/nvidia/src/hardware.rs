@@ -524,6 +524,12 @@ pub const PRODUCTS: &[Product] = &[
         Route::BothGsp,
     ),
     p(
+        0x24dd,
+        "NVIDIA GeForce RTX 3070 Laptop GPU",
+        ArchFamily::Ampere,
+        Route::BothGsp,
+    ),
+    p(
         0x2503,
         "NVIDIA GeForce RTX 3060",
         ArchFamily::Ampere,
@@ -1044,6 +1050,11 @@ mod tests {
             (0x2208, "NVIDIA GeForce RTX 3080 Ti", ArchFamily::Ampere),
             (0x2482, "NVIDIA GeForce RTX 3070 Ti", ArchFamily::Ampere),
             (0x2486, "NVIDIA GeForce RTX 3060 Ti", ArchFamily::Ampere),
+            (
+                0x24dd,
+                "NVIDIA GeForce RTX 3070 Laptop GPU",
+                ArchFamily::Ampere,
+            ),
             (0x2504, "NVIDIA GeForce RTX 3060", ArchFamily::Ampere),
             (0x2507, "NVIDIA GeForce RTX 3050", ArchFamily::Ampere),
             (0x2705, "NVIDIA GeForce RTX 4070 Ti SUPER", ArchFamily::Ada),
