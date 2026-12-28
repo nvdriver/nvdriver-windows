@@ -216,6 +216,8 @@ mod tests {
         idle1: u32,
         writes: usize,
         fail_reg: Option<u32>,
+        fail_read_reg: Option<u32>,
+        fail_write_match: Option<(u32, u32)>,
     }
 
     impl MockRegs {
@@ -226,12 +228,17 @@ mod tests {
                 idle1: 0x9abc_def0,
                 writes: 0,
                 fail_reg: None,
+                fail_read_reg: None,
+                fail_write_match: None,
             }
         }
     }
 
     impl RegisterIo for MockRegs {
         fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+            if self.fail_read_reg == Some(offset) {
+                return Err(NvStatus(0x40));
+            }
             if offset == ELCG_IDLE_FILTER_0 {
                 return Ok(self.idle0);
             }
@@ -246,7 +253,7 @@ mod tests {
         }
 
         fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
-            if self.fail_reg == Some(offset) {
+            if self.fail_reg == Some(offset) || self.fail_write_match == Some((offset, value)) {
                 return Err(NvStatus(0x40));
             }
             self.writes += 1;
@@ -375,6 +382,82 @@ mod tests {
             // Other registers must still have been restored despite the mismatch.
             assert_eq!(stale.inner.slots[0], 0x2200_2254);
             assert_eq!(stale.inner.idle1, 0x9abc_def0);
+        }
+    }
+
+    #[test]
+    fn apply_tracks_failed_init_enable_and_idle_filter_writes() {
+        // 1. Failed init write leaves slot out of valid_mask and enabled_mask.
+        let mut io = MockRegs::k2200_boot();
+        io.slots[2] = 0x2200_0000;
+        io.fail_reg = Some(slot_reg(2));
+        let saved = apply_maxwell_elcg(&mut io, ElcgMode::EnableAll);
+        assert_eq!(saved.valid_mask & (1 << 2), 0);
+        assert_eq!(saved.enabled_mask & (1 << 2), 0);
+        assert_eq!(io.slots[2], 0x2200_0000);
+        assert_ne!(saved.valid_mask & (1 << 3), 0);
+        assert_ne!(saved.enabled_mask & (1 << 3), 0);
+
+        // 2. Init write succeeds, enable write fails: slot stays in valid_mask (for baseline
+        //    restore) and out of enabled_mask.
+        let mut io = MockRegs::k2200_boot();
+        let orig_4 = 0x2200_0000;
+        io.slots[4] = orig_4;
+        let init_4 = elcg_init_value(orig_4);
+        io.fail_write_match = Some((slot_reg(4), elcg_enable_value(init_4)));
+        let saved = apply_maxwell_elcg(&mut io, ElcgMode::StockFirstEight);
+        assert_ne!(saved.valid_mask & (1 << 4), 0);
+        assert_eq!(saved.enabled_mask & (1 << 4), 0);
+        assert_eq!(saved.orig[4], orig_4);
+        assert_eq!(io.slots[4], init_4);
+        io.fail_write_match = None;
+        let (_, failed) = restore_maxwell_elcg(&mut io, &saved);
+        assert!(!failed);
+        assert_eq!(io.slots[4], orig_4);
+
+        // 3. Failed idle-filter writes omit idle0/idle1 from saved state without blocking slots.
+        for (idle_reg, expect_idle0, expect_idle1) in [
+            (ELCG_IDLE_FILTER_0, None, Some(0x9abc_def0)),
+            (ELCG_IDLE_FILTER_1, Some(0x1234_5678), None),
+        ] {
+            let mut io = MockRegs::k2200_boot();
+            io.fail_reg = Some(idle_reg);
+            let saved = apply_maxwell_elcg(&mut io, ElcgMode::StockFirstEight);
+            assert_eq!(saved.idle0, expect_idle0);
+            assert_eq!(saved.idle1, expect_idle1);
+            assert_eq!(saved.valid_mask, (1u32 << ELCG_SLOT_COUNT) - 1);
+            assert_eq!(saved.enabled_mask, (1u32 << ELCG_STOCK_ACTIVE_SLOTS) - 1);
+            io.fail_reg = None;
+            let (_, failed) = restore_maxwell_elcg(&mut io, &saved);
+            assert!(!failed);
+            assert_eq!(io.idle0, 0x1234_5678);
+            assert_eq!(io.idle1, 0x9abc_def0);
+            assert_eq!(io.slots, [0x2200_2254; ELCG_SLOT_COUNT]);
+        }
+    }
+
+    #[test]
+    fn restore_handles_read_errors_without_stopping_remaining_restores() {
+        for fail_read in [
+            slot_reg(6),
+            ELCG_IDLE_FILTER_1,
+            ELCG_IDLE_FILTER_0,
+            slot_reg(10),
+        ] {
+            let mut io = MockRegs::k2200_boot();
+            let saved = apply_maxwell_elcg(&mut io, ElcgMode::StockFirstEight);
+            io.fail_read_reg = Some(fail_read);
+            let (writes, failed) = restore_maxwell_elcg(&mut io, &saved);
+            assert!(
+                failed,
+                "expected restore failure for read error on {fail_read:#x}"
+            );
+            assert!(writes > 0);
+            // Later registers in the restore sequence must still be restored to saved baselines.
+            assert_eq!(io.slots[0], 0x2200_2254);
+            assert_eq!(io.slots[7], 0x2200_2254);
+            assert_eq!(io.idle0, 0x1234_5678);
+            assert_eq!(io.idle1, 0x9abc_def0);
         }
     }
 }
