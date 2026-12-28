@@ -918,24 +918,41 @@ pub fn sample_from_rusd(
     s
 }
 
-/// Extracts `(rail_mask, primary_rail_idx)` from a `0x2080_b201` (`VOLT_RAILS_GET_INFO`) reply.
-///
-/// Prefers the first rail whose `voltDomain` (`+0x3f + idx * 0x44`) equals
-/// [`VOLT_RAIL_DOMAIN_LOGIC`], falling back to the lowest set bit in `railMask` (`+0x04`).
-pub fn parse_volt_rails_info(buf: &[u8]) -> Option<(u32, u8)> {
-    if buf.len() < LEN_VOLT_RAILS_GET_INFO {
-        return None;
-    }
-    let mask = rd32(buf, 0x04)?;
-    if mask == 0 {
-        return None;
-    }
-    for idx in 0..32usize {
-        if (mask & (1u32 << idx)) != 0 && buf[0x3f + idx * 0x44] == VOLT_RAIL_DOMAIN_LOGIC {
-            return Some((mask, idx as u8));
+/// Static voltage discovery. The lowest rail may itself be labelled LOGIC,
+/// so its index alone cannot distinguish a confirmed selection from a fallback.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct VoltRailMap {
+    pub mask: u32,
+    pub primary: u8,
+    pub is_logic: bool,
+}
+
+impl VoltRailMap {
+    /// Prefer the first selected LOGIC `voltDomain` in a `0x2080_b201` reply.
+    /// Otherwise use the lowest set bit in `railMask`.
+    pub fn from_info(buf: &[u8]) -> Option<Self> {
+        if buf.len() < LEN_VOLT_RAILS_GET_INFO {
+            return None;
         }
+        let mask = rd32(buf, 0x04)?;
+        if mask == 0 {
+            return None;
+        }
+        let logic = (0..32u8).find(|&idx| {
+            super::gv100_pmu_tables::e32_contains(mask, idx)
+                && buf[0x3f + usize::from(idx) * 0x44] == VOLT_RAIL_DOMAIN_LOGIC
+        });
+        Some(Self {
+            mask,
+            primary: logic.unwrap_or_else(|| mask.trailing_zeros() as u8),
+            is_logic: logic.is_some(),
+        })
     }
-    Some((mask, mask.trailing_zeros() as u8))
+}
+
+/// Extracts `(rail_mask, primary_rail_idx)` from one `VOLT_RAILS_GET_INFO` reply.
+pub fn parse_volt_rails_info(buf: &[u8]) -> Option<(u32, u8)> {
+    VoltRailMap::from_info(buf).map(|rails| (rails.mask, rails.primary))
 }
 
 /// Encodes a `0x2080_b202` (`VOLT_RAILS_GET_STATUS`) request for `rail_mask`.
@@ -2139,5 +2156,59 @@ mod tests {
         s.set_source_age(u64::MAX - 1_000_000, 5_000_000);
         assert_eq!(s.source_time_ms, monotonic_ms(u64::MAX - 1_000_000));
         assert_eq!(s.source_deadline_ms, monotonic_ms(u64::MAX));
+    }
+
+    #[test]
+    fn volt_rail_map_distinguishes_confirmed_logic_from_fallback() {
+        assert_eq!(VoltRailMap::from_info(&[0u8; 8]), None);
+
+        let mut info = [0u8; LEN_VOLT_RAILS_GET_INFO];
+        assert_eq!(VoltRailMap::from_info(&info), None);
+
+        // Unlabelled rails fall back to the lowest set bit with is_logic = false.
+        wr32(&mut info, 0x04, 0b110);
+        assert_eq!(
+            VoltRailMap::from_info(&info),
+            Some(VoltRailMap {
+                mask: 0b110,
+                primary: 1,
+                is_logic: false,
+            })
+        );
+
+        // A LOGIC label on an unselected slot (bit 0) is ignored.
+        info[0x3f] = VOLT_RAIL_DOMAIN_LOGIC;
+        assert_eq!(
+            VoltRailMap::from_info(&info),
+            Some(VoltRailMap {
+                mask: 0b110,
+                primary: 1,
+                is_logic: false,
+            })
+        );
+
+        // Lowest selected rail labelled LOGIC yields primary = 1 AND is_logic = true.
+        info[0x3f + 0x44] = VOLT_RAIL_DOMAIN_LOGIC;
+        assert_eq!(
+            VoltRailMap::from_info(&info),
+            Some(VoltRailMap {
+                mask: 0b110,
+                primary: 1,
+                is_logic: true,
+            })
+        );
+
+        // Non-lowest LOGIC rail is preferred over unlabelled lower rail.
+        info[0x3f + 0x44] = 0;
+        info[0x3f + 2 * 0x44] = VOLT_RAIL_DOMAIN_LOGIC;
+        assert_eq!(
+            VoltRailMap::from_info(&info),
+            Some(VoltRailMap {
+                mask: 0b110,
+                primary: 2,
+                is_logic: true,
+            })
+        );
+        assert_eq!(parse_volt_rails_info(&info), Some((0b110, 2)));
     }
 }
