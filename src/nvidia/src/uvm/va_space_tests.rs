@@ -105,6 +105,8 @@ struct Mock {
     next_pin: u32,
     /// The memory mapped next is system memory that goes through the GPU's L2.
     last_attributes: Option<MappingAttributes>,
+    /// Every `(token, attributes)` pair passed to `map_external`, in call order.
+    mapped_attributes: Vec<(u64, MappingAttributes)>,
     cached_sysmem: bool,
     /// `VaSpace` tables allocated and not yet freed (not logged).
     tables: usize,
@@ -157,6 +159,7 @@ impl Default for Mock {
             pins: Vec::new(),
             next_pin: 0,
             last_attributes: None,
+            mapped_attributes: Vec::new(),
             cached_sysmem: false,
             tables: 0,
             no_table_memory: false,
@@ -388,6 +391,7 @@ impl Backend for Mock {
         attributes: &MappingAttributes,
     ) -> Result<NvStatus, Unavailable> {
         self.last_attributes = Some(*attributes);
+        self.mapped_attributes.push((token, *attributes));
         let mut result = self.step(
             "map_external",
             format!(
@@ -8551,10 +8555,104 @@ fn initial_external_map_rejects_a_later_unsupported_layout_before_publication() 
     }
     mock.read_only_backing = false;
     mock.fail = None;
+    mock.mapped_attributes.clear();
     both[1] = attributes(&UUID_B, [0, 0, 1, 1, 0]);
     assert_eq!(map(&mut file, &mut mock, base, PAGE_SIZE, &both, 2), 0);
     assert_eq!(checked_maps(&file).len(), 2);
     assert!(mock.prepare_replace_calls.is_empty());
+    assert_eq!(
+        mock.mapped_attributes
+            .iter()
+            .map(|(token, a)| (
+                *token,
+                a.mapping_type,
+                a.caching_type,
+                a.format_type,
+                a.element_bits,
+                a.compression_type
+            ))
+            .collect::<Vec<_>>(),
+        vec![(0x101, 0, 0, 0, 0, 0), (0x102, 0, 0, 1, 1, 0)]
+    );
+}
+
+#[test]
+fn external_peer_map_and_update_preserve_layout_attributes_and_reject_unsupported_updates() {
+    let (mut file, mut mock) = ready();
+    assert_eq!(register_gpu(&mut file, &mut mock, &UUID_B).0, 0);
+    assert_eq!(register_va_space(&mut file, &mut mock, &UUID_B), 0);
+    let base = 0x2_0000_0000;
+    assert_eq!(
+        range(
+            &mut file,
+            &mut mock,
+            ioctl::UVM_CREATE_EXTERNAL_RANGE,
+            base,
+            PAGE_SIZE
+        ),
+        0
+    );
+    mock.taken();
+    mock.mapped_attributes.clear();
+    mock.unsupported_layout = Some(0x102);
+
+    // Initial multi-GPU map with distinct non-default format/element attributes on both peers.
+    let initial = [
+        attributes(&UUID_A, [0, 0, 1, 2, 0]),
+        attributes(&UUID_B, [1, 1, 1, 4, 0]),
+    ];
+    assert_eq!(map(&mut file, &mut mock, base, PAGE_SIZE, &initial, 2), 0);
+    assert_eq!(checked_maps(&file).len(), 2);
+    assert_eq!(
+        mock.mapped_attributes
+            .iter()
+            .map(|(token, a)| (
+                *token,
+                a.mapping_type,
+                a.caching_type,
+                a.format_type,
+                a.element_bits,
+                a.compression_type
+            ))
+            .collect::<Vec<_>>(),
+        vec![(0x101, 0, 0, 1, 2, 0), (0x102, 1, 1, 1, 4, 0)]
+    );
+
+    // A later update back to an unsupported layout on GPU B fails closed without disturbing
+    // the published peer mappings.
+    mock.taken();
+    mock.mapped_attributes.clear();
+    let bad_update = [attributes(&UUID_B, [0, 0, 0, 0, 0])];
+    assert_eq!(
+        map(&mut file, &mut mock, base, PAGE_SIZE, &bad_update, 1),
+        status::NOT_SUPPORTED.0
+    );
+    assert!(mock.log.is_empty(), "unexpected GPU work: {:?}", mock.log);
+    assert!(mock.mapped_attributes.is_empty());
+    assert_eq!(checked_maps(&file).len(), 2);
+
+    // A later valid update on GPU B replaces the mapping with the new non-default layout
+    // attributes preserved intact.
+    let good_update = [attributes(&UUID_B, [2, 2, 1, 6, 0])];
+    assert_eq!(
+        map(&mut file, &mut mock, base, PAGE_SIZE, &good_update, 1),
+        0
+    );
+    assert_eq!(checked_maps(&file).len(), 2);
+    assert_eq!(
+        mock.mapped_attributes
+            .iter()
+            .map(|(token, a)| (
+                *token,
+                a.mapping_type,
+                a.caching_type,
+                a.format_type,
+                a.element_bits,
+                a.compression_type
+            ))
+            .collect::<Vec<_>>(),
+        vec![(0x102, 2, 2, 1, 6, 0)]
+    );
 }
 
 fn three_gpu_layout_fixture<const R: usize>() -> (File<R, 4>, Mock, u64) {
