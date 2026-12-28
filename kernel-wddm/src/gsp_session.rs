@@ -4301,15 +4301,16 @@ impl GspRuntimeSession {
                 Ok(Some(Msg620::Rpc(rpc, plen))) => {
                     let pstart = MSG_ELEM_HDR_620_NO_ENC + RPC_HEADER_BYTES;
                     let rd = |off: usize| -> u32 {
-                        if plen >= off + 4 && pstart + off + 4 <= self.scratch.len() {
-                            u32::from_le_bytes(
-                                self.scratch[pstart + off..pstart + off + 4]
-                                    .try_into()
-                                    .unwrap(),
-                            )
-                        } else {
-                            0
+                        let Some(end) = off.checked_add(4) else {
+                            return 0;
+                        };
+                        if plen < end {
+                            return 0;
                         }
+                        pstart
+                            .checked_add(off)
+                            .and_then(|at| nv_win_core::le::get::u32(&self.scratch, at))
+                            .unwrap_or(0)
                     };
                     if rpc.function != event::GSP_POST_NOCAT_RECORD {
                         klog::record(

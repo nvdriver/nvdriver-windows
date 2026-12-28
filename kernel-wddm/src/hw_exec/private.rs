@@ -450,7 +450,7 @@ impl HwVaSpace {
                 let slot = ((va - KMD_GR_VA_BASE) >> 21) as usize;
                 let idx = ((va >> 12) & 511) as usize;
                 // All tables and indices were checked under the same lock.
-                let page = self.kmd_gr_pts[slot].as_mut().unwrap();
+                let page = self.kmd_gr_pts[slot].as_mut()?;
                 let entry = span.first + (va - span.start);
                 unsafe {
                     page.as_mut_ptr()
