@@ -185,7 +185,7 @@ def run(cmd, timeout=60, **kw):
 def find_ffmpeg():
     """Locate tools\\ffmpeg\\**\\bin\\ffmpeg.exe (downloaded static build)."""
     base = os.path.join(TOOLS, "ffmpeg")
-    for dp, dn, fn in os.walk(base):
+    for dp, _dn, fn in os.walk(base):
         if "ffmpeg.exe" in fn:
             return os.path.join(dp, "ffmpeg.exe")
     return None

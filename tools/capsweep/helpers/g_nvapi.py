@@ -270,7 +270,7 @@ def b_mem(t):
         if r == 0:
             t.ev["memory_info_v3_kb"] = dict(zip(["dedicatedVideoMemory", "availableDedicatedVideoMemory", "systemVideoMemory",
                                                   "sharedSystemMemory", "curAvailableDedicatedVideoMemory",
-                                                  "dedicatedVideoMemoryEvictionsSize", "dedicatedVideoMemoryEvictionCount"], list(a[1:8])))
+                                                  "dedicatedVideoMemoryEvictionsSize", "dedicatedVideoMemoryEvictionCount"], list(a[1:8]), strict=True))
         out.append(("NvAPI_GPU_GetMemoryInfo", r))
     except RuntimeError as e:
         t.ev["NvAPI_GPU_GetMemoryInfo"] = str(e)
@@ -284,7 +284,7 @@ def b_mem(t):
         t.ev["memory_info_ex_bytes"] = dict(zip(["dedicatedVideoMemory", "availableDedicatedVideoMemory", "systemVideoMemory",
                                                  "sharedSystemMemory", "curAvailableDedicatedVideoMemory",
                                                  "dedicatedVideoMemoryEvictionsSize", "dedicatedVideoMemoryEvictionCount",
-                                                 "dedicatedVideoMemoryPromotionsSize", "dedicatedVideoMemoryPromotionCount"], list(m.v)))
+                                                 "dedicatedVideoMemoryPromotionsSize", "dedicatedVideoMemoryPromotionCount"], list(m.v), strict=True))
     out.append(("NvAPI_GPU_GetMemoryInfoEx", r))
     return out
 

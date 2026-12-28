@@ -1,7 +1,7 @@
 # Direct3D 11 group: device creation on the NVIDIA adapter, feature level, compute-shader smoke test.
 import ctypes, struct, sys
-from common import (Results, hx, guid, vcall, hr, failed, release, nvidia_adapter, d3dcompile,
-                    c_void_p, c_uint, c_long, c_uint64, c_int, c_size_t, P)
+from common import (Results, hx, vcall, hr, failed, nvidia_adapter, d3dcompile,
+                    c_void_p, c_uint, c_long, c_size_t, P)
 
 R = Results("d3d11")
 FL_NAMES = {0x9100: "9_1", 0x9200: "9_2", 0x9300: "9_3", 0xa000: "10_0", 0xa100: "10_1", 0xb000: "11_0",

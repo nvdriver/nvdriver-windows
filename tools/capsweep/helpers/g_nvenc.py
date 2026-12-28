@@ -165,23 +165,23 @@ with R.test("nvenc.session_limit") as t:
         t.ev["sessions_opened"] = len(procs)
         if thermal:
             # Thermal abort: take the load off first, measure nothing at peak.
-            for p, pr, e in procs:
+            for p, _pr, _e in procs:
                 if p.poll() is None:
                     p.kill()
         else:
             # all sessions that were opened must still be alive and advancing
-            alive_before = [last_frame(pr) for (p, pr, e) in procs]
+            alive_before = [last_frame(pr) for (_p, pr, _e) in procs]
             time.sleep(2.5)
-            alive_after = [last_frame(pr) for (p, pr, e) in procs]
-            advancing = sum(1 for (p, pr, e), a, b in zip(procs, alive_before, alive_after) if p.poll() is None and b > a)
+            alive_after = [last_frame(pr) for (_p, pr, _e) in procs]
+            advancing = sum(1 for (p, _pr, _e), a, b in zip(procs, alive_before, alive_after, strict=True) if p.poll() is None and b > a)
             t.ev["nvidia_smi_at_peak(sessionCount, averageFps, utilization.encoder)"] = smi_sessions()
             t.ev["gpu_temp_c_at_peak"] = gpu_temp()
         t.ev["sessions_alive_and_advancing_at_peak"] = advancing
     finally:
-        for p, pr, e in procs:
+        for p, _pr, _e in procs:
             if p.poll() is None:
                 p.terminate()
-        for p, pr, e in procs:
+        for p, _pr, _e in procs:
             try:
                 p.wait(10)
             except Exception:

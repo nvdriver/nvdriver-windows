@@ -1,8 +1,8 @@
 # Video decode group: nvcuvid decoder caps, ffmpeg hwaccel decode (cuda / d3d11va / d3d12va) checked bit-exact
 # against software decode, and the D3D11 / D3D12 video decoder profile lists.
-import ctypes, os, re, sys
+import ctypes, os, re
 from common import (Results, hx, run, find_ffmpeg, WORK, guid, guid_str, vcall, hr, failed, qi, nvidia_adapter,
-                    c_void_p, c_uint, c_long, P)
+                    c_void_p, c_uint, c_long)
 
 R = Results("video_decode")
 
