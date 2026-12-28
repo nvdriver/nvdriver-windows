@@ -47,6 +47,8 @@ try {
             if ($LASTEXITCODE -ne 0) { return }
             python (Join-Path $RepoRoot "tools\test_compare_gpu_messages.py")
             if ($LASTEXITCODE -ne 0) { return }
+            python (Join-Path $RepoRoot "tools\test_decode_gsp_logs.py")
+            if ($LASTEXITCODE -ne 0) { return }
             python (Join-Path $RepoRoot "tools\test_stage_gsp_firmware.py")
             if ($LASTEXITCODE -ne 0) { return }
             python (Join-Path $RepoRoot "tools\capsweep\test_capsweep.py")
