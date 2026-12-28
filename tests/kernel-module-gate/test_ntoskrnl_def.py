@@ -196,8 +196,14 @@ def _skip_ws(text: str, idx: int) -> int:
 def _parse_extern_body(body: str) -> set[str]:
     """Parse all `fn` / `static` declarations inside an `extern { ... }` block body."""
     names: set[str] = set()
-    i = 0
     n = len(body)
+    i = _skip_ws(body, 0)
+    while body.startswith("#![", i):
+        close_br = _find_matching(body, i + 2, "[", "]")
+        if close_br == -1:
+            return names
+        i = _skip_ws(body, close_br + 1)
+
     while i < n:
         i = _skip_ws(body, i)
         if i >= n:
@@ -384,6 +390,7 @@ class NtoskrnlDefTests(unittest.TestCase):
         #[allow(dead_code)]
         unsafe extern "system"
         {
+            #![allow(non_snake_case)]
             pub(crate) fn KeStallExecutionProcessor(us: u32);
             #[link_name = "KeQueryPerformanceCounter"] fn query_perf(freq: *mut i64) -> i64;
             pub static KdDebuggerEnabled: *const u8;
@@ -391,7 +398,7 @@ class NtoskrnlDefTests(unittest.TestCase):
         #[link(
             name = "ntoskrnl"
         )]
-        extern "C" { fn DbgPrintEx(comp: u32, level: u32, fmt: *const u8) -> u32; #[link_name = "KeBugCheckEx"] fn bugcheck(code: u32); pub static InitSafeBootMode: u32; }
+        extern "C" { #![allow(dead_code)] fn DbgPrintEx(comp: u32, level: u32, fmt: *const u8) -> u32; #[link_name = "KeBugCheckEx"] fn bugcheck(code: u32); pub static InitSafeBootMode: u32; }
         '''
         parsed = ffi_names_by_lib(sample)
         self.assertEqual(
