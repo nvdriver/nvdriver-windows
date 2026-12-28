@@ -1551,8 +1551,8 @@ impl RmServer {
                 self.client_has_class(h_client, rm_class::NV20_SUBDEVICE_0)
             }
             pid_info::PidQuery::MpsCompute => {
-                self.client_has_class(h_client, 0x900e)
-                    && self.client_has_class(h_client, rm_class::NV20_SUBDEVICE_0)
+                self.client_has_class(h_client, gpu::CLASS_MPS_COMPUTE)
+                    && self.client_has_class(h_client, rm_class::NV01_DEVICE_0)
             }
             pid_info::PidQuery::ChannelObject(class_id) => self.objects.iter().any(|o| {
                 o.in_use
@@ -8877,13 +8877,62 @@ pub(crate) mod tests {
         // Query MPS_COMPUTE (0x900e): only process 4200 matches.
         p.fill(0);
         p[0..4].copy_from_slice(&0u32.to_le_bytes());
-        p[4..8].copy_from_slice(&0x900eu32.to_le_bytes());
+        p[4..8].copy_from_slice(&gpu::CLASS_MPS_COMPUTE.to_le_bytes());
         assert_eq!(
             srv.dispatch_control_params(None, c1, s1, pid_info::CMD_GET_PIDS, &mut p),
             NvStatus::OK
         );
         assert_eq!(u32::from_le_bytes(p[8..12].try_into().unwrap()), 1);
         assert_eq!(u32::from_le_bytes(p[12..16].try_into().unwrap()), 4200);
+
+        // Process 4300: MPS_COMPUTE alone is not reported until it holds a device,
+        // and no subdevice is required for MPS_COMPUTE GET_PIDS.
+        let c3 = srv.with_caller(4300, |srv| {
+            let c3 = srv
+                .alloc_object(0, 0, 0, rm_class::NV01_ROOT_CLIENT)
+                .unwrap();
+            let _mps3 = srv
+                .alloc_object(c3, c3, 0x900e_0001, gpu::CLASS_MPS_COMPUTE)
+                .unwrap();
+            c3
+        });
+        p.fill(0);
+        p[0..4].copy_from_slice(&0u32.to_le_bytes());
+        p[4..8].copy_from_slice(&gpu::CLASS_MPS_COMPUTE.to_le_bytes());
+        assert_eq!(
+            srv.dispatch_control_params(None, c1, s1, pid_info::CMD_GET_PIDS, &mut p),
+            NvStatus::OK
+        );
+        assert_eq!(u32::from_le_bytes(p[8..12].try_into().unwrap()), 1);
+        assert_eq!(u32::from_le_bytes(p[12..16].try_into().unwrap()), 4200);
+
+        srv.with_caller(4300, |srv| {
+            let _d3 = srv
+                .alloc_object(c3, c3, 0x0080_0001, rm_class::NV01_DEVICE_0)
+                .unwrap();
+        });
+        p.fill(0);
+        p[0..4].copy_from_slice(&0u32.to_le_bytes());
+        p[4..8].copy_from_slice(&gpu::CLASS_MPS_COMPUTE.to_le_bytes());
+        assert_eq!(
+            srv.dispatch_control_params(None, c1, s1, pid_info::CMD_GET_PIDS, &mut p),
+            NvStatus::OK
+        );
+        assert_eq!(u32::from_le_bytes(p[8..12].try_into().unwrap()), 2);
+        assert_eq!(u32::from_le_bytes(p[12..16].try_into().unwrap()), 4200);
+        assert_eq!(u32::from_le_bytes(p[16..20].try_into().unwrap()), 4300);
+
+        // Process 4300 still does not appear in a subdevice query (no NV20_SUBDEVICE_0).
+        p.fill(0);
+        p[0..4].copy_from_slice(&0u32.to_le_bytes());
+        p[4..8].copy_from_slice(&rm_class::NV20_SUBDEVICE_0.to_le_bytes());
+        assert_eq!(
+            srv.dispatch_control_params(None, c1, s1, pid_info::CMD_GET_PIDS, &mut p),
+            NvStatus::OK
+        );
+        assert_eq!(u32::from_le_bytes(p[8..12].try_into().unwrap()), 2);
+        assert_eq!(u32::from_le_bytes(p[12..16].try_into().unwrap()), 4100);
+        assert_eq!(u32::from_le_bytes(p[16..20].try_into().unwrap()), 4200);
 
         // Query vGPU guest idType == 1: returns 0 PIDs.
         p.fill(0);

@@ -8,6 +8,7 @@
 //! Both controls are CPU-RM host controls (no `ROUTE_TO_PHYSICAL`; firmware refuses them with
 //! `NV_ERR_NOT_SUPPORTED`).
 
+use crate::rmapi::gpu::CLASS_MPS_COMPUTE;
 use nv_win_abi::NvStatus;
 
 /// `NV2080_CTRL_CMD_GPU_GET_PIDS`.
@@ -29,7 +30,6 @@ pub const GET_PID_INFO_PARAMS: usize = 8 + PID_INFO * GET_PID_INFO_MAX;
 
 const INVALID_PARAM_STRUCT: NvStatus = NvStatus(0x3a);
 const CLASS_SUBDEVICE: u32 = 0x2080;
-const CLASS_MPS_COMPUTE: u32 = 0x900e;
 /// `sizeof(NV2080_CTRL_GPU_PID_INFO)`: `pid` +0, `index` +4, `result` +8, `data` +16 (48 B),
 /// `smcSubscription` +64 (8 B).
 const PID_INFO: usize = 72;
@@ -54,7 +54,7 @@ pub enum PidQuery {
     Subdevice,
     /// A channel descendant (compute, 3D, copy, ...) of this external class on a GPU channel.
     ChannelObject(u32),
-    /// Clients holding an `MPS_COMPUTE` (`0x900e`) object and a subdevice on the GPU.
+    /// Clients holding an `MPS_COMPUTE` (`0x900e`) root-child object and a device on the GPU.
     MpsCompute,
     /// vGPU guests (`idType == 1`): none on a discrete WDDM host.
     Nothing,
