@@ -596,6 +596,8 @@ impl GpuTable {
         };
         let dst = &mut self.pbl_entries[slot];
         dst.status = entries.status;
+        dst.confirmed_absent = entries.confirmed_absent;
+        dst.carve_unverified = entries.carve_unverified;
         dst.count = entries.count;
         let mut i = 0usize;
         while i < INFOROM_PBL_MAX_ENTRIES {
@@ -617,6 +619,32 @@ impl GpuTable {
     pub fn pbl_status(&self, gpu_id: u32) -> NvStatus {
         self.slot_of_gpu(gpu_id)
             .map_or(PblEntries::NOT_READ, |slot| self.pbl_entries[slot].status)
+    }
+    /// True when `gpu_id`'s retired-page state is verified safe for VRAM carving: either a valid
+    /// `PBL` object was applied (`status == OK`) or the activation scan cleanly confirmed no `PBL`
+    /// exists on this board.
+    pub fn pbl_carve_verified(&self, gpu_id: u32) -> bool {
+        self.slot_of_gpu(gpu_id)
+            .is_some_and(|slot| self.pbl_entries[slot].is_carve_verified())
+    }
+    /// Reconciles `carve_unverified` on a retained `OK` `PBL` list on reactivation without
+    /// dropping or altering retired pages (`SD-111`):
+    /// - a clean `OK` scan verifying the exact same retired-page exclusions clears
+    ///   `carve_unverified`;
+    /// - a failed reactivation scan (`latest.status != NvStatus::OK`), a fallback `OK` scan
+    ///   (`latest.carve_unverified`), or a conflicting `OK` retired-page list sets
+    ///   `carve_unverified = true` (revoking carve eligibility).
+    pub fn reconcile_retained_pbl_carve(&mut self, gpu_id: u32, latest: &PblEntries) {
+        let Some(slot) = self.slot_of_gpu(gpu_id) else {
+            return;
+        };
+        let dst = &mut self.pbl_entries[slot];
+        if dst.status != NvStatus::OK {
+            return;
+        }
+        dst.carve_unverified = latest.status != NvStatus::OK
+            || latest.carve_unverified
+            || !dst.same_retired_pages(latest);
     }
     /// Decodes VBIOS Voltage Device Table 1.0 (`BIT 'P'` slot `0x6c`) into the per-GPU slot
     /// for `gpu_id`, failing closed and clearing the slot on any read or format error.
@@ -1825,5 +1853,62 @@ mod tests {
         let gpu_id = table.gpu_id_of_minor(0).expect("probed minor 0");
         assert_eq!(gpu_id, 0x0400);
         assert_eq!(table.instance_gen(gpu_id), Some(1));
+    }
+
+    #[test]
+    fn pbl_carve_verified_and_reconcile_retained_pbl_carve() {
+        extern crate std;
+        let mut table = std::boxed::Box::new(GpuTable::EMPTY);
+        assert_eq!(
+            table.add(Gpu {
+                card: card(0x05, 0),
+                extra: 0,
+                excluded: false,
+                attached: None,
+                facts: None,
+                opens: 0,
+            }),
+            Ok(0)
+        );
+        let gpu_id = table.gpu_id_of_minor(0).expect("probed minor 0");
+        assert!(!table.pbl_carve_verified(gpu_id));
+
+        // Confirmed absence (status == NOT_READ, count == 0, confirmed_absent == true) verifies carve.
+        let mut absent = PblEntries::EMPTY;
+        absent.confirmed_absent = true;
+        table.set_pbl_entries(gpu_id, &absent);
+        assert!(table.pbl_carve_verified(gpu_id));
+
+        // Fallback OK recovery retains retired pages while leaving carve unverified.
+        let mut fallback = PblEntries::EMPTY;
+        fallback.status = NvStatus::OK;
+        fallback.carve_unverified = true;
+        fallback.count = 1;
+        fallback.ecc_on[0] = 0x1234;
+        fallback.ecc_off[0] = 0x5678;
+        table.set_pbl_entries(gpu_id, &fallback);
+        assert!(!table.pbl_carve_verified(gpu_id));
+        assert_eq!(table.pbl_entries(gpu_id).map(|p| p.count), Some(1));
+
+        // A clean identical reactivation scan clears carve_unverified without altering pages.
+        let mut clean_same = fallback;
+        clean_same.carve_unverified = false;
+        table.reconcile_retained_pbl_carve(gpu_id, &clean_same);
+        assert!(table.pbl_carve_verified(gpu_id));
+
+        // A conflicting OK list revokes carve eligibility while preserving retained pages.
+        let mut conflicting = clean_same;
+        conflicting.ecc_on[0] = 0x9999;
+        table.reconcile_retained_pbl_carve(gpu_id, &conflicting);
+        assert!(!table.pbl_carve_verified(gpu_id));
+        assert_eq!(table.pbl_entries(gpu_id).map(|p| p.ecc_on[0]), Some(0x1234));
+
+        // Re-verify cleanly, then ensure a failed reactivation scan revokes carve eligibility.
+        table.reconcile_retained_pbl_carve(gpu_id, &clean_same);
+        assert!(table.pbl_carve_verified(gpu_id));
+        let failed = PblEntries::EMPTY;
+        table.reconcile_retained_pbl_carve(gpu_id, &failed);
+        assert!(!table.pbl_carve_verified(gpu_id));
+        assert_eq!(table.pbl_entries(gpu_id).map(|p| p.count), Some(1));
     }
 }
