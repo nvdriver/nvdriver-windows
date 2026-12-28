@@ -6,7 +6,7 @@
 //! - `NvlEscapeHeader` (`0x30` bytes) and `NvAdminIoctlHeader` (`0x0c` bytes, `0x08DE0008`)
 //!   verified from `621.47` `nvlddmkm.sys` (`0x140e4d0f0`) and `nvcuda64.dll` (`0x180283f40`, `0x18028511b`, `0x18041260c`).
 
-use crate::{check, Wire, WireError};
+use crate::{check, wire, Wire, WireError};
 
 /// REA-verified `DXGKDDI_INTERFACE_VERSION_*` constants accepted by `displib!DxgkInitialize`.
 pub const DXGKDDI_INTERFACE_VERSION_WDDM2_0: u32 = 0x5023;
@@ -172,20 +172,20 @@ impl Wire for PciResourceBar {
     fn decode(bytes: &[u8]) -> Result<Self, WireError> {
         check(bytes, Self::SIZE)?;
         Ok(Self {
-            bar_index: u32::from_le_bytes(bytes[0..4].try_into().unwrap()),
-            flags: u32::from_le_bytes(bytes[4..8].try_into().unwrap()),
-            physical_address: u64::from_le_bytes(bytes[8..16].try_into().unwrap()),
-            size: u64::from_le_bytes(bytes[16..24].try_into().unwrap()),
+            bar_index: wire::u32(bytes, 0),
+            flags: wire::u32(bytes, 4),
+            physical_address: wire::u64(bytes, 8),
+            size: wire::u64(bytes, 16),
         })
     }
 
     fn encode(&self, bytes: &mut [u8]) -> Result<(), WireError> {
         check(bytes, Self::SIZE)?;
-        bytes.fill(0);
-        bytes[0..4].copy_from_slice(&self.bar_index.to_le_bytes());
-        bytes[4..8].copy_from_slice(&self.flags.to_le_bytes());
-        bytes[8..16].copy_from_slice(&self.physical_address.to_le_bytes());
-        bytes[16..24].copy_from_slice(&self.size.to_le_bytes());
+        wire::zero(bytes);
+        wire::put_u32(bytes, 0, self.bar_index);
+        wire::put_u32(bytes, 4, self.flags);
+        wire::put_u64(bytes, 8, self.physical_address);
+        wire::put_u64(bytes, 16, self.size);
         Ok(())
     }
 }
@@ -399,26 +399,26 @@ impl Wire for RmAlloc21 {
     fn decode(bytes: &[u8]) -> Result<Self, WireError> {
         check(bytes, Self::SIZE)?;
         Ok(Self {
-            h_root: u32::from_le_bytes(bytes[0..4].try_into().unwrap()),
-            h_parent: u32::from_le_bytes(bytes[4..8].try_into().unwrap()),
-            h_new: u32::from_le_bytes(bytes[8..12].try_into().unwrap()),
-            class: u32::from_le_bytes(bytes[12..16].try_into().unwrap()),
-            params: u64::from_le_bytes(bytes[16..24].try_into().unwrap()),
-            status: u32::from_le_bytes(bytes[24..28].try_into().unwrap()),
-            _pad: u32::from_le_bytes(bytes[28..32].try_into().unwrap()),
+            h_root: wire::u32(bytes, 0),
+            h_parent: wire::u32(bytes, 4),
+            h_new: wire::u32(bytes, 8),
+            class: wire::u32(bytes, 12),
+            params: wire::u64(bytes, 16),
+            status: wire::u32(bytes, 24),
+            _pad: wire::u32(bytes, 28),
         })
     }
 
     fn encode(&self, bytes: &mut [u8]) -> Result<(), WireError> {
         check(bytes, Self::SIZE)?;
-        bytes.fill(0);
-        bytes[0..4].copy_from_slice(&self.h_root.to_le_bytes());
-        bytes[4..8].copy_from_slice(&self.h_parent.to_le_bytes());
-        bytes[8..12].copy_from_slice(&self.h_new.to_le_bytes());
-        bytes[12..16].copy_from_slice(&self.class.to_le_bytes());
-        bytes[16..24].copy_from_slice(&self.params.to_le_bytes());
-        bytes[24..28].copy_from_slice(&self.status.to_le_bytes());
-        bytes[28..32].copy_from_slice(&self._pad.to_le_bytes());
+        wire::zero(bytes);
+        wire::put_u32(bytes, 0, self.h_root);
+        wire::put_u32(bytes, 4, self.h_parent);
+        wire::put_u32(bytes, 8, self.h_new);
+        wire::put_u32(bytes, 12, self.class);
+        wire::put_u64(bytes, 16, self.params);
+        wire::put_u32(bytes, 24, self.status);
+        wire::put_u32(bytes, 28, self._pad);
         Ok(())
     }
 }
@@ -442,26 +442,26 @@ impl Wire for RmDupObject {
     fn decode(bytes: &[u8]) -> Result<Self, WireError> {
         check(bytes, Self::SIZE)?;
         Ok(Self {
-            h_client: u32::from_le_bytes(bytes[0..4].try_into().unwrap()),
-            h_parent: u32::from_le_bytes(bytes[4..8].try_into().unwrap()),
-            h_object: u32::from_le_bytes(bytes[8..12].try_into().unwrap()),
-            h_client_src: u32::from_le_bytes(bytes[12..16].try_into().unwrap()),
-            h_object_src: u32::from_le_bytes(bytes[16..20].try_into().unwrap()),
-            flags: u32::from_le_bytes(bytes[20..24].try_into().unwrap()),
-            status: u32::from_le_bytes(bytes[24..28].try_into().unwrap()),
+            h_client: wire::u32(bytes, 0),
+            h_parent: wire::u32(bytes, 4),
+            h_object: wire::u32(bytes, 8),
+            h_client_src: wire::u32(bytes, 12),
+            h_object_src: wire::u32(bytes, 16),
+            flags: wire::u32(bytes, 20),
+            status: wire::u32(bytes, 24),
         })
     }
 
     fn encode(&self, bytes: &mut [u8]) -> Result<(), WireError> {
         check(bytes, Self::SIZE)?;
-        bytes.fill(0);
-        bytes[0..4].copy_from_slice(&self.h_client.to_le_bytes());
-        bytes[4..8].copy_from_slice(&self.h_parent.to_le_bytes());
-        bytes[8..12].copy_from_slice(&self.h_object.to_le_bytes());
-        bytes[12..16].copy_from_slice(&self.h_client_src.to_le_bytes());
-        bytes[16..20].copy_from_slice(&self.h_object_src.to_le_bytes());
-        bytes[20..24].copy_from_slice(&self.flags.to_le_bytes());
-        bytes[24..28].copy_from_slice(&self.status.to_le_bytes());
+        wire::zero(bytes);
+        wire::put_u32(bytes, 0, self.h_client);
+        wire::put_u32(bytes, 4, self.h_parent);
+        wire::put_u32(bytes, 8, self.h_object);
+        wire::put_u32(bytes, 12, self.h_client_src);
+        wire::put_u32(bytes, 16, self.h_object_src);
+        wire::put_u32(bytes, 20, self.flags);
+        wire::put_u32(bytes, 24, self.status);
         Ok(())
     }
 }
@@ -489,28 +489,28 @@ impl Wire for RmShare {
     fn decode(bytes: &[u8]) -> Result<Self, WireError> {
         check(bytes, Self::SIZE)?;
         Ok(Self {
-            h_client: u32::from_le_bytes(bytes[0..4].try_into().unwrap()),
-            h_object: u32::from_le_bytes(bytes[4..8].try_into().unwrap()),
-            target: u32::from_le_bytes(bytes[8..12].try_into().unwrap()),
-            access_mask: u32::from_le_bytes(bytes[12..16].try_into().unwrap()),
-            share_type: u16::from_le_bytes(bytes[16..18].try_into().unwrap()),
+            h_client: wire::u32(bytes, 0),
+            h_object: wire::u32(bytes, 4),
+            target: wire::u32(bytes, 8),
+            access_mask: wire::u32(bytes, 12),
+            share_type: wire::u16(bytes, 16),
             action: bytes[18],
             _pad: bytes[19],
-            status: u32::from_le_bytes(bytes[20..24].try_into().unwrap()),
+            status: wire::u32(bytes, 20),
         })
     }
 
     fn encode(&self, bytes: &mut [u8]) -> Result<(), WireError> {
         check(bytes, Self::SIZE)?;
-        bytes.fill(0);
-        bytes[0..4].copy_from_slice(&self.h_client.to_le_bytes());
-        bytes[4..8].copy_from_slice(&self.h_object.to_le_bytes());
-        bytes[8..12].copy_from_slice(&self.target.to_le_bytes());
-        bytes[12..16].copy_from_slice(&self.access_mask.to_le_bytes());
-        bytes[16..18].copy_from_slice(&self.share_type.to_le_bytes());
+        wire::zero(bytes);
+        wire::put_u32(bytes, 0, self.h_client);
+        wire::put_u32(bytes, 4, self.h_object);
+        wire::put_u32(bytes, 8, self.target);
+        wire::put_u32(bytes, 12, self.access_mask);
+        wire::put_u16(bytes, 16, self.share_type);
         bytes[18] = self.action;
         bytes[19] = self._pad;
-        bytes[20..24].copy_from_slice(&self.status.to_le_bytes());
+        wire::put_u32(bytes, 20, self.status);
         Ok(())
     }
 }
@@ -535,15 +535,15 @@ impl Wire for KmdAdapterInfo {
     fn decode(bytes: &[u8]) -> Result<Self, WireError> {
         check(bytes, Self::SIZE)?;
         let mut branch_name = [0u8; 64];
-        branch_name.copy_from_slice(&bytes[0x10..0x50]);
+        wire::copy(&mut branch_name, &bytes[0x10..0x50]);
         let mut adapter_name = [0u8; 64];
-        adapter_name.copy_from_slice(&bytes[0x50..0x90]);
+        wire::copy(&mut adapter_name, &bytes[0x50..0x90]);
         Ok(Self {
-            driver_version_num: u32::from_le_bytes(bytes[0x00..0x04].try_into().unwrap()),
+            driver_version_num: wire::u32(bytes, 0x00),
             reserved0: [
-                u32::from_le_bytes(bytes[0x04..0x08].try_into().unwrap()),
-                u32::from_le_bytes(bytes[0x08..0x0c].try_into().unwrap()),
-                u32::from_le_bytes(bytes[0x0c..0x10].try_into().unwrap()),
+                wire::u32(bytes, 0x04),
+                wire::u32(bytes, 0x08),
+                wire::u32(bytes, 0x0c),
             ],
             branch_name,
             adapter_name,
@@ -552,13 +552,13 @@ impl Wire for KmdAdapterInfo {
 
     fn encode(&self, bytes: &mut [u8]) -> Result<(), WireError> {
         check(bytes, Self::SIZE)?;
-        bytes.fill(0);
-        bytes[0x00..0x04].copy_from_slice(&self.driver_version_num.to_le_bytes());
-        bytes[0x04..0x08].copy_from_slice(&self.reserved0[0].to_le_bytes());
-        bytes[0x08..0x0c].copy_from_slice(&self.reserved0[1].to_le_bytes());
-        bytes[0x0c..0x10].copy_from_slice(&self.reserved0[2].to_le_bytes());
-        bytes[0x10..0x50].copy_from_slice(&self.branch_name);
-        bytes[0x50..0x90].copy_from_slice(&self.adapter_name);
+        wire::zero(bytes);
+        wire::put_u32(bytes, 0x00, self.driver_version_num);
+        wire::put_u32(bytes, 0x04, self.reserved0[0]);
+        wire::put_u32(bytes, 0x08, self.reserved0[1]);
+        wire::put_u32(bytes, 0x0c, self.reserved0[2]);
+        wire::copy(&mut bytes[0x10..0x50], &self.branch_name);
+        wire::copy(&mut bytes[0x50..0x90], &self.adapter_name);
         Ok(())
     }
 }
@@ -587,28 +587,31 @@ impl Wire for KmdVramMemoryInfo {
 
     fn decode(bytes: &[u8]) -> Result<Self, WireError> {
         check(bytes, Self::SIZE)?;
-        let rd = |o: usize| u32::from_le_bytes(bytes[o..o + 4].try_into().unwrap());
         Ok(Self {
-            total_vram_kb: rd(0x00),
-            usable_vram_kb: rd(0x04),
-            free_vram_kb: rd(0x08),
-            reserved0: rd(0x0c),
-            shared_sysmem_kb: rd(0x10),
-            reserved1: [rd(0x14), rd(0x18), rd(0x1c), rd(0x20)],
+            total_vram_kb: wire::u32(bytes, 0x00),
+            usable_vram_kb: wire::u32(bytes, 0x04),
+            free_vram_kb: wire::u32(bytes, 0x08),
+            reserved0: wire::u32(bytes, 0x0c),
+            shared_sysmem_kb: wire::u32(bytes, 0x10),
+            reserved1: [
+                wire::u32(bytes, 0x14),
+                wire::u32(bytes, 0x18),
+                wire::u32(bytes, 0x1c),
+                wire::u32(bytes, 0x20),
+            ],
         })
     }
 
     fn encode(&self, bytes: &mut [u8]) -> Result<(), WireError> {
         check(bytes, Self::SIZE)?;
-        bytes.fill(0);
-        bytes[0x00..0x04].copy_from_slice(&self.total_vram_kb.to_le_bytes());
-        bytes[0x04..0x08].copy_from_slice(&self.usable_vram_kb.to_le_bytes());
-        bytes[0x08..0x0c].copy_from_slice(&self.free_vram_kb.to_le_bytes());
-        bytes[0x0c..0x10].copy_from_slice(&self.reserved0.to_le_bytes());
-        bytes[0x10..0x14].copy_from_slice(&self.shared_sysmem_kb.to_le_bytes());
+        wire::zero(bytes);
+        wire::put_u32(bytes, 0x00, self.total_vram_kb);
+        wire::put_u32(bytes, 0x04, self.usable_vram_kb);
+        wire::put_u32(bytes, 0x08, self.free_vram_kb);
+        wire::put_u32(bytes, 0x0c, self.reserved0);
+        wire::put_u32(bytes, 0x10, self.shared_sysmem_kb);
         for (i, &v) in self.reserved1.iter().enumerate() {
-            let off = 0x14 + i * 4;
-            bytes[off..off + 4].copy_from_slice(&v.to_le_bytes());
+            wire::put_u32(bytes, 0x14 + i * 4, v);
         }
         Ok(())
     }
@@ -632,26 +635,24 @@ impl Wire for NvAdminEnumAdapters {
 
     fn decode(bytes: &[u8]) -> Result<Self, WireError> {
         check(bytes, Self::SIZE)?;
-        let rd = |o: usize| u32::from_le_bytes(bytes[o..o + 4].try_into().unwrap());
         let mut adapter_ids = [0u32; 32];
         for (i, slot) in adapter_ids.iter_mut().enumerate() {
-            *slot = rd(0x08 + i * 4);
+            *slot = wire::u32(bytes, 0x08 + i * 4);
         }
         Ok(Self {
-            mode: rd(0x00),
-            adapter_count: rd(0x04),
+            mode: wire::u32(bytes, 0x00),
+            adapter_count: wire::u32(bytes, 0x04),
             adapter_ids,
         })
     }
 
     fn encode(&self, bytes: &mut [u8]) -> Result<(), WireError> {
         check(bytes, Self::SIZE)?;
-        bytes.fill(0);
-        bytes[0x00..0x04].copy_from_slice(&self.mode.to_le_bytes());
-        bytes[0x04..0x08].copy_from_slice(&self.adapter_count.to_le_bytes());
+        wire::zero(bytes);
+        wire::put_u32(bytes, 0x00, self.mode);
+        wire::put_u32(bytes, 0x04, self.adapter_count);
         for (i, &id) in self.adapter_ids.iter().enumerate() {
-            let off = 0x08 + i * 4;
-            bytes[off..off + 4].copy_from_slice(&id.to_le_bytes());
+            wire::put_u32(bytes, 0x08 + i * 4, id);
         }
         Ok(())
     }
@@ -674,21 +675,21 @@ impl Wire for RmAllocObject {
     fn decode(bytes: &[u8]) -> Result<Self, WireError> {
         check(bytes, Self::SIZE)?;
         Ok(Self {
-            h_client: u32::from_le_bytes(bytes[0..4].try_into().unwrap()),
-            h_parent: u32::from_le_bytes(bytes[4..8].try_into().unwrap()),
-            h_new: u32::from_le_bytes(bytes[8..12].try_into().unwrap()),
-            class: u32::from_le_bytes(bytes[12..16].try_into().unwrap()),
-            status: u32::from_le_bytes(bytes[16..20].try_into().unwrap()),
+            h_client: wire::u32(bytes, 0),
+            h_parent: wire::u32(bytes, 4),
+            h_new: wire::u32(bytes, 8),
+            class: wire::u32(bytes, 12),
+            status: wire::u32(bytes, 16),
         })
     }
 
     fn encode(&self, bytes: &mut [u8]) -> Result<(), WireError> {
         check(bytes, Self::SIZE)?;
-        bytes[0..4].copy_from_slice(&self.h_client.to_le_bytes());
-        bytes[4..8].copy_from_slice(&self.h_parent.to_le_bytes());
-        bytes[8..12].copy_from_slice(&self.h_new.to_le_bytes());
-        bytes[12..16].copy_from_slice(&self.class.to_le_bytes());
-        bytes[16..20].copy_from_slice(&self.status.to_le_bytes());
+        wire::put_u32(bytes, 0, self.h_client);
+        wire::put_u32(bytes, 4, self.h_parent);
+        wire::put_u32(bytes, 8, self.h_new);
+        wire::put_u32(bytes, 12, self.class);
+        wire::put_u32(bytes, 16, self.status);
         Ok(())
     }
 }
@@ -715,33 +716,33 @@ impl Wire for RmVidHeapControl {
     fn decode(bytes: &[u8]) -> Result<Self, WireError> {
         check(bytes, Self::SIZE)?;
         let mut data = [0u8; 144];
-        data.copy_from_slice(&bytes[0x28..0xb8]);
+        wire::copy(&mut data, &bytes[0x28..0xb8]);
         Ok(Self {
-            h_root: u32::from_le_bytes(bytes[0x00..0x04].try_into().unwrap()),
-            h_object_parent: u32::from_le_bytes(bytes[0x04..0x08].try_into().unwrap()),
-            function: u32::from_le_bytes(bytes[0x08..0x0c].try_into().unwrap()),
-            h_vaspace: u32::from_le_bytes(bytes[0x0c..0x10].try_into().unwrap()),
-            ivc_heap_number: u16::from_le_bytes(bytes[0x10..0x12].try_into().unwrap()),
-            _pad0: u16::from_le_bytes(bytes[0x12..0x14].try_into().unwrap()),
-            status: u32::from_le_bytes(bytes[0x14..0x18].try_into().unwrap()),
-            total: u64::from_le_bytes(bytes[0x18..0x20].try_into().unwrap()),
-            free: u64::from_le_bytes(bytes[0x20..0x28].try_into().unwrap()),
+            h_root: wire::u32(bytes, 0x00),
+            h_object_parent: wire::u32(bytes, 0x04),
+            function: wire::u32(bytes, 0x08),
+            h_vaspace: wire::u32(bytes, 0x0c),
+            ivc_heap_number: wire::u16(bytes, 0x10),
+            _pad0: wire::u16(bytes, 0x12),
+            status: wire::u32(bytes, 0x14),
+            total: wire::u64(bytes, 0x18),
+            free: wire::u64(bytes, 0x20),
             data,
         })
     }
 
     fn encode(&self, bytes: &mut [u8]) -> Result<(), WireError> {
         check(bytes, Self::SIZE)?;
-        bytes[0x00..0x04].copy_from_slice(&self.h_root.to_le_bytes());
-        bytes[0x04..0x08].copy_from_slice(&self.h_object_parent.to_le_bytes());
-        bytes[0x08..0x0c].copy_from_slice(&self.function.to_le_bytes());
-        bytes[0x0c..0x10].copy_from_slice(&self.h_vaspace.to_le_bytes());
-        bytes[0x10..0x12].copy_from_slice(&self.ivc_heap_number.to_le_bytes());
-        bytes[0x12..0x14].copy_from_slice(&self._pad0.to_le_bytes());
-        bytes[0x14..0x18].copy_from_slice(&self.status.to_le_bytes());
-        bytes[0x18..0x20].copy_from_slice(&self.total.to_le_bytes());
-        bytes[0x20..0x28].copy_from_slice(&self.free.to_le_bytes());
-        bytes[0x28..0xb8].copy_from_slice(&self.data);
+        wire::put_u32(bytes, 0x00, self.h_root);
+        wire::put_u32(bytes, 0x04, self.h_object_parent);
+        wire::put_u32(bytes, 0x08, self.function);
+        wire::put_u32(bytes, 0x0c, self.h_vaspace);
+        wire::put_u16(bytes, 0x10, self.ivc_heap_number);
+        wire::put_u16(bytes, 0x12, self._pad0);
+        wire::put_u32(bytes, 0x14, self.status);
+        wire::put_u64(bytes, 0x18, self.total);
+        wire::put_u64(bytes, 0x20, self.free);
+        wire::copy(&mut bytes[0x28..0xb8], &self.data);
         Ok(())
     }
 }
@@ -765,25 +766,25 @@ impl Wire for RmI2cAccess {
     fn decode(bytes: &[u8]) -> Result<Self, WireError> {
         check(bytes, Self::SIZE)?;
         Ok(Self {
-            h_client: u32::from_le_bytes(bytes[0x00..0x04].try_into().unwrap()),
-            h_device: u32::from_le_bytes(bytes[0x04..0x08].try_into().unwrap()),
-            param_size: u32::from_le_bytes(bytes[0x08..0x0c].try_into().unwrap()),
-            _pad0: u32::from_le_bytes(bytes[0x0c..0x10].try_into().unwrap()),
-            param_struct_ptr: u64::from_le_bytes(bytes[0x10..0x18].try_into().unwrap()),
-            status: u32::from_le_bytes(bytes[0x18..0x1c].try_into().unwrap()),
-            _pad1: u32::from_le_bytes(bytes[0x1c..0x20].try_into().unwrap()),
+            h_client: wire::u32(bytes, 0x00),
+            h_device: wire::u32(bytes, 0x04),
+            param_size: wire::u32(bytes, 0x08),
+            _pad0: wire::u32(bytes, 0x0c),
+            param_struct_ptr: wire::u64(bytes, 0x10),
+            status: wire::u32(bytes, 0x18),
+            _pad1: wire::u32(bytes, 0x1c),
         })
     }
 
     fn encode(&self, bytes: &mut [u8]) -> Result<(), WireError> {
         check(bytes, Self::SIZE)?;
-        bytes[0x00..0x04].copy_from_slice(&self.h_client.to_le_bytes());
-        bytes[0x04..0x08].copy_from_slice(&self.h_device.to_le_bytes());
-        bytes[0x08..0x0c].copy_from_slice(&self.param_size.to_le_bytes());
-        bytes[0x0c..0x10].copy_from_slice(&self._pad0.to_le_bytes());
-        bytes[0x10..0x18].copy_from_slice(&self.param_struct_ptr.to_le_bytes());
-        bytes[0x18..0x1c].copy_from_slice(&self.status.to_le_bytes());
-        bytes[0x1c..0x20].copy_from_slice(&self._pad1.to_le_bytes());
+        wire::put_u32(bytes, 0x00, self.h_client);
+        wire::put_u32(bytes, 0x04, self.h_device);
+        wire::put_u32(bytes, 0x08, self.param_size);
+        wire::put_u32(bytes, 0x0c, self._pad0);
+        wire::put_u64(bytes, 0x10, self.param_struct_ptr);
+        wire::put_u32(bytes, 0x18, self.status);
+        wire::put_u32(bytes, 0x1c, self._pad1);
         Ok(())
     }
 }
@@ -811,33 +812,33 @@ impl Wire for RmIdleChannels {
     fn decode(bytes: &[u8]) -> Result<Self, WireError> {
         check(bytes, Self::SIZE)?;
         Ok(Self {
-            h_client: u32::from_le_bytes(bytes[0x00..0x04].try_into().unwrap()),
-            h_device: u32::from_le_bytes(bytes[0x04..0x08].try_into().unwrap()),
-            h_channel: u32::from_le_bytes(bytes[0x08..0x0c].try_into().unwrap()),
-            count: u32::from_le_bytes(bytes[0x0c..0x10].try_into().unwrap()),
-            clients: u64::from_le_bytes(bytes[0x10..0x18].try_into().unwrap()),
-            devices: u64::from_le_bytes(bytes[0x18..0x20].try_into().unwrap()),
-            channels: u64::from_le_bytes(bytes[0x20..0x28].try_into().unwrap()),
-            flags: u32::from_le_bytes(bytes[0x28..0x2c].try_into().unwrap()),
-            timeout: u32::from_le_bytes(bytes[0x2c..0x30].try_into().unwrap()),
-            status: u32::from_le_bytes(bytes[0x30..0x34].try_into().unwrap()),
-            _pad: u32::from_le_bytes(bytes[0x34..0x38].try_into().unwrap()),
+            h_client: wire::u32(bytes, 0x00),
+            h_device: wire::u32(bytes, 0x04),
+            h_channel: wire::u32(bytes, 0x08),
+            count: wire::u32(bytes, 0x0c),
+            clients: wire::u64(bytes, 0x10),
+            devices: wire::u64(bytes, 0x18),
+            channels: wire::u64(bytes, 0x20),
+            flags: wire::u32(bytes, 0x28),
+            timeout: wire::u32(bytes, 0x2c),
+            status: wire::u32(bytes, 0x30),
+            _pad: wire::u32(bytes, 0x34),
         })
     }
 
     fn encode(&self, bytes: &mut [u8]) -> Result<(), WireError> {
         check(bytes, Self::SIZE)?;
-        bytes[0x00..0x04].copy_from_slice(&self.h_client.to_le_bytes());
-        bytes[0x04..0x08].copy_from_slice(&self.h_device.to_le_bytes());
-        bytes[0x08..0x0c].copy_from_slice(&self.h_channel.to_le_bytes());
-        bytes[0x0c..0x10].copy_from_slice(&self.count.to_le_bytes());
-        bytes[0x10..0x18].copy_from_slice(&self.clients.to_le_bytes());
-        bytes[0x18..0x20].copy_from_slice(&self.devices.to_le_bytes());
-        bytes[0x20..0x28].copy_from_slice(&self.channels.to_le_bytes());
-        bytes[0x28..0x2c].copy_from_slice(&self.flags.to_le_bytes());
-        bytes[0x2c..0x30].copy_from_slice(&self.timeout.to_le_bytes());
-        bytes[0x30..0x34].copy_from_slice(&self.status.to_le_bytes());
-        bytes[0x34..0x38].copy_from_slice(&self._pad.to_le_bytes());
+        wire::put_u32(bytes, 0x00, self.h_client);
+        wire::put_u32(bytes, 0x04, self.h_device);
+        wire::put_u32(bytes, 0x08, self.h_channel);
+        wire::put_u32(bytes, 0x0c, self.count);
+        wire::put_u64(bytes, 0x10, self.clients);
+        wire::put_u64(bytes, 0x18, self.devices);
+        wire::put_u64(bytes, 0x20, self.channels);
+        wire::put_u32(bytes, 0x28, self.flags);
+        wire::put_u32(bytes, 0x2c, self.timeout);
+        wire::put_u32(bytes, 0x30, self.status);
+        wire::put_u32(bytes, 0x34, self._pad);
         Ok(())
     }
 }
@@ -863,29 +864,29 @@ impl Wire for RmMapMemory {
     fn decode(bytes: &[u8]) -> Result<Self, WireError> {
         check(bytes, Self::SIZE)?;
         Ok(Self {
-            h_client: u32::from_le_bytes(bytes[0x00..0x04].try_into().unwrap()),
-            h_device: u32::from_le_bytes(bytes[0x04..0x08].try_into().unwrap()),
-            h_memory: u32::from_le_bytes(bytes[0x08..0x0c].try_into().unwrap()),
-            _pad: u32::from_le_bytes(bytes[0x0c..0x10].try_into().unwrap()),
-            offset: u64::from_le_bytes(bytes[0x10..0x18].try_into().unwrap()),
-            length: u64::from_le_bytes(bytes[0x18..0x20].try_into().unwrap()),
-            linear_address: u64::from_le_bytes(bytes[0x20..0x28].try_into().unwrap()),
-            status: u32::from_le_bytes(bytes[0x28..0x2c].try_into().unwrap()),
-            flags: u32::from_le_bytes(bytes[0x2c..0x30].try_into().unwrap()),
+            h_client: wire::u32(bytes, 0x00),
+            h_device: wire::u32(bytes, 0x04),
+            h_memory: wire::u32(bytes, 0x08),
+            _pad: wire::u32(bytes, 0x0c),
+            offset: wire::u64(bytes, 0x10),
+            length: wire::u64(bytes, 0x18),
+            linear_address: wire::u64(bytes, 0x20),
+            status: wire::u32(bytes, 0x28),
+            flags: wire::u32(bytes, 0x2c),
         })
     }
 
     fn encode(&self, bytes: &mut [u8]) -> Result<(), WireError> {
         check(bytes, Self::SIZE)?;
-        bytes[0x00..0x04].copy_from_slice(&self.h_client.to_le_bytes());
-        bytes[0x04..0x08].copy_from_slice(&self.h_device.to_le_bytes());
-        bytes[0x08..0x0c].copy_from_slice(&self.h_memory.to_le_bytes());
-        bytes[0x0c..0x10].copy_from_slice(&self._pad.to_le_bytes());
-        bytes[0x10..0x18].copy_from_slice(&self.offset.to_le_bytes());
-        bytes[0x18..0x20].copy_from_slice(&self.length.to_le_bytes());
-        bytes[0x20..0x28].copy_from_slice(&self.linear_address.to_le_bytes());
-        bytes[0x28..0x2c].copy_from_slice(&self.status.to_le_bytes());
-        bytes[0x2c..0x30].copy_from_slice(&self.flags.to_le_bytes());
+        wire::put_u32(bytes, 0x00, self.h_client);
+        wire::put_u32(bytes, 0x04, self.h_device);
+        wire::put_u32(bytes, 0x08, self.h_memory);
+        wire::put_u32(bytes, 0x0c, self._pad);
+        wire::put_u64(bytes, 0x10, self.offset);
+        wire::put_u64(bytes, 0x18, self.length);
+        wire::put_u64(bytes, 0x20, self.linear_address);
+        wire::put_u32(bytes, 0x28, self.status);
+        wire::put_u32(bytes, 0x2c, self.flags);
         Ok(())
     }
 }
@@ -909,25 +910,25 @@ impl Wire for RmUnmapMemory {
     fn decode(bytes: &[u8]) -> Result<Self, WireError> {
         check(bytes, Self::SIZE)?;
         Ok(Self {
-            h_client: u32::from_le_bytes(bytes[0x00..0x04].try_into().unwrap()),
-            h_device: u32::from_le_bytes(bytes[0x04..0x08].try_into().unwrap()),
-            h_memory: u32::from_le_bytes(bytes[0x08..0x0c].try_into().unwrap()),
-            _pad: u32::from_le_bytes(bytes[0x0c..0x10].try_into().unwrap()),
-            linear_address: u64::from_le_bytes(bytes[0x10..0x18].try_into().unwrap()),
-            status: u32::from_le_bytes(bytes[0x18..0x1c].try_into().unwrap()),
-            flags: u32::from_le_bytes(bytes[0x1c..0x20].try_into().unwrap()),
+            h_client: wire::u32(bytes, 0x00),
+            h_device: wire::u32(bytes, 0x04),
+            h_memory: wire::u32(bytes, 0x08),
+            _pad: wire::u32(bytes, 0x0c),
+            linear_address: wire::u64(bytes, 0x10),
+            status: wire::u32(bytes, 0x18),
+            flags: wire::u32(bytes, 0x1c),
         })
     }
 
     fn encode(&self, bytes: &mut [u8]) -> Result<(), WireError> {
         check(bytes, Self::SIZE)?;
-        bytes[0x00..0x04].copy_from_slice(&self.h_client.to_le_bytes());
-        bytes[0x04..0x08].copy_from_slice(&self.h_device.to_le_bytes());
-        bytes[0x08..0x0c].copy_from_slice(&self.h_memory.to_le_bytes());
-        bytes[0x0c..0x10].copy_from_slice(&self._pad.to_le_bytes());
-        bytes[0x10..0x18].copy_from_slice(&self.linear_address.to_le_bytes());
-        bytes[0x18..0x1c].copy_from_slice(&self.status.to_le_bytes());
-        bytes[0x1c..0x20].copy_from_slice(&self.flags.to_le_bytes());
+        wire::put_u32(bytes, 0x00, self.h_client);
+        wire::put_u32(bytes, 0x04, self.h_device);
+        wire::put_u32(bytes, 0x08, self.h_memory);
+        wire::put_u32(bytes, 0x0c, self._pad);
+        wire::put_u64(bytes, 0x10, self.linear_address);
+        wire::put_u32(bytes, 0x18, self.status);
+        wire::put_u32(bytes, 0x1c, self.flags);
         Ok(())
     }
 }
@@ -957,37 +958,37 @@ impl Wire for RmMapMemoryDma {
     fn decode(bytes: &[u8]) -> Result<Self, WireError> {
         check(bytes, Self::SIZE)?;
         Ok(Self {
-            h_client: u32::from_le_bytes(bytes[0x00..0x04].try_into().unwrap()),
-            h_device: u32::from_le_bytes(bytes[0x04..0x08].try_into().unwrap()),
-            h_dma: u32::from_le_bytes(bytes[0x08..0x0c].try_into().unwrap()),
-            h_memory: u32::from_le_bytes(bytes[0x0c..0x10].try_into().unwrap()),
-            offset: u64::from_le_bytes(bytes[0x10..0x18].try_into().unwrap()),
-            length: u64::from_le_bytes(bytes[0x18..0x20].try_into().unwrap()),
-            flags: u32::from_le_bytes(bytes[0x20..0x24].try_into().unwrap()),
-            input_24: u32::from_le_bytes(bytes[0x24..0x28].try_into().unwrap()),
-            input_28: u32::from_le_bytes(bytes[0x28..0x2c].try_into().unwrap()),
-            _pad0: u32::from_le_bytes(bytes[0x2c..0x30].try_into().unwrap()),
-            dma_offset: u64::from_le_bytes(bytes[0x30..0x38].try_into().unwrap()),
-            status: u32::from_le_bytes(bytes[0x38..0x3c].try_into().unwrap()),
-            _pad1: u32::from_le_bytes(bytes[0x3c..0x40].try_into().unwrap()),
+            h_client: wire::u32(bytes, 0x00),
+            h_device: wire::u32(bytes, 0x04),
+            h_dma: wire::u32(bytes, 0x08),
+            h_memory: wire::u32(bytes, 0x0c),
+            offset: wire::u64(bytes, 0x10),
+            length: wire::u64(bytes, 0x18),
+            flags: wire::u32(bytes, 0x20),
+            input_24: wire::u32(bytes, 0x24),
+            input_28: wire::u32(bytes, 0x28),
+            _pad0: wire::u32(bytes, 0x2c),
+            dma_offset: wire::u64(bytes, 0x30),
+            status: wire::u32(bytes, 0x38),
+            _pad1: wire::u32(bytes, 0x3c),
         })
     }
 
     fn encode(&self, bytes: &mut [u8]) -> Result<(), WireError> {
         check(bytes, Self::SIZE)?;
-        bytes[0x00..0x04].copy_from_slice(&self.h_client.to_le_bytes());
-        bytes[0x04..0x08].copy_from_slice(&self.h_device.to_le_bytes());
-        bytes[0x08..0x0c].copy_from_slice(&self.h_dma.to_le_bytes());
-        bytes[0x0c..0x10].copy_from_slice(&self.h_memory.to_le_bytes());
-        bytes[0x10..0x18].copy_from_slice(&self.offset.to_le_bytes());
-        bytes[0x18..0x20].copy_from_slice(&self.length.to_le_bytes());
-        bytes[0x20..0x24].copy_from_slice(&self.flags.to_le_bytes());
-        bytes[0x24..0x28].copy_from_slice(&self.input_24.to_le_bytes());
-        bytes[0x28..0x2c].copy_from_slice(&self.input_28.to_le_bytes());
-        bytes[0x2c..0x30].copy_from_slice(&self._pad0.to_le_bytes());
-        bytes[0x30..0x38].copy_from_slice(&self.dma_offset.to_le_bytes());
-        bytes[0x38..0x3c].copy_from_slice(&self.status.to_le_bytes());
-        bytes[0x3c..0x40].copy_from_slice(&self._pad1.to_le_bytes());
+        wire::put_u32(bytes, 0x00, self.h_client);
+        wire::put_u32(bytes, 0x04, self.h_device);
+        wire::put_u32(bytes, 0x08, self.h_dma);
+        wire::put_u32(bytes, 0x0c, self.h_memory);
+        wire::put_u64(bytes, 0x10, self.offset);
+        wire::put_u64(bytes, 0x18, self.length);
+        wire::put_u32(bytes, 0x20, self.flags);
+        wire::put_u32(bytes, 0x24, self.input_24);
+        wire::put_u32(bytes, 0x28, self.input_28);
+        wire::put_u32(bytes, 0x2c, self._pad0);
+        wire::put_u64(bytes, 0x30, self.dma_offset);
+        wire::put_u32(bytes, 0x38, self.status);
+        wire::put_u32(bytes, 0x3c, self._pad1);
         Ok(())
     }
 }
@@ -1014,31 +1015,31 @@ impl Wire for RmUnmapMemoryDma {
     fn decode(bytes: &[u8]) -> Result<Self, WireError> {
         check(bytes, Self::SIZE)?;
         Ok(Self {
-            h_client: u32::from_le_bytes(bytes[0x00..0x04].try_into().unwrap()),
-            h_device: u32::from_le_bytes(bytes[0x04..0x08].try_into().unwrap()),
-            h_dma: u32::from_le_bytes(bytes[0x08..0x0c].try_into().unwrap()),
-            h_memory: u32::from_le_bytes(bytes[0x0c..0x10].try_into().unwrap()),
-            flags: u32::from_le_bytes(bytes[0x10..0x14].try_into().unwrap()),
-            _pad0: u32::from_le_bytes(bytes[0x14..0x18].try_into().unwrap()),
-            dma_offset: u64::from_le_bytes(bytes[0x18..0x20].try_into().unwrap()),
-            length: u64::from_le_bytes(bytes[0x20..0x28].try_into().unwrap()),
-            status: u32::from_le_bytes(bytes[0x28..0x2c].try_into().unwrap()),
-            _pad1: u32::from_le_bytes(bytes[0x2c..0x30].try_into().unwrap()),
+            h_client: wire::u32(bytes, 0x00),
+            h_device: wire::u32(bytes, 0x04),
+            h_dma: wire::u32(bytes, 0x08),
+            h_memory: wire::u32(bytes, 0x0c),
+            flags: wire::u32(bytes, 0x10),
+            _pad0: wire::u32(bytes, 0x14),
+            dma_offset: wire::u64(bytes, 0x18),
+            length: wire::u64(bytes, 0x20),
+            status: wire::u32(bytes, 0x28),
+            _pad1: wire::u32(bytes, 0x2c),
         })
     }
 
     fn encode(&self, bytes: &mut [u8]) -> Result<(), WireError> {
         check(bytes, Self::SIZE)?;
-        bytes[0x00..0x04].copy_from_slice(&self.h_client.to_le_bytes());
-        bytes[0x04..0x08].copy_from_slice(&self.h_device.to_le_bytes());
-        bytes[0x08..0x0c].copy_from_slice(&self.h_dma.to_le_bytes());
-        bytes[0x0c..0x10].copy_from_slice(&self.h_memory.to_le_bytes());
-        bytes[0x10..0x14].copy_from_slice(&self.flags.to_le_bytes());
-        bytes[0x14..0x18].copy_from_slice(&self._pad0.to_le_bytes());
-        bytes[0x18..0x20].copy_from_slice(&self.dma_offset.to_le_bytes());
-        bytes[0x20..0x28].copy_from_slice(&self.length.to_le_bytes());
-        bytes[0x28..0x2c].copy_from_slice(&self.status.to_le_bytes());
-        bytes[0x2c..0x30].copy_from_slice(&self._pad1.to_le_bytes());
+        wire::put_u32(bytes, 0x00, self.h_client);
+        wire::put_u32(bytes, 0x04, self.h_device);
+        wire::put_u32(bytes, 0x08, self.h_dma);
+        wire::put_u32(bytes, 0x0c, self.h_memory);
+        wire::put_u32(bytes, 0x10, self.flags);
+        wire::put_u32(bytes, 0x14, self._pad0);
+        wire::put_u64(bytes, 0x18, self.dma_offset);
+        wire::put_u64(bytes, 0x20, self.length);
+        wire::put_u32(bytes, 0x28, self.status);
+        wire::put_u32(bytes, 0x2c, self._pad1);
         Ok(())
     }
 }
@@ -1067,35 +1068,35 @@ impl Wire for RmAllocContextDma2 {
     fn decode(bytes: &[u8]) -> Result<Self, WireError> {
         check(bytes, Self::SIZE)?;
         Ok(Self {
-            h_client: u32::from_le_bytes(bytes[0x00..0x04].try_into().unwrap()),
-            h_sub_device: u32::from_le_bytes(bytes[0x04..0x08].try_into().unwrap()),
-            h_object_new: u32::from_le_bytes(bytes[0x08..0x0c].try_into().unwrap()),
-            h_class: u32::from_le_bytes(bytes[0x0c..0x10].try_into().unwrap()),
-            flags: u32::from_le_bytes(bytes[0x10..0x14].try_into().unwrap()),
-            selector: u32::from_le_bytes(bytes[0x14..0x18].try_into().unwrap()),
-            h_memory: u32::from_le_bytes(bytes[0x18..0x1c].try_into().unwrap()),
-            _pad0: u32::from_le_bytes(bytes[0x1c..0x20].try_into().unwrap()),
-            offset: u64::from_le_bytes(bytes[0x20..0x28].try_into().unwrap()),
-            limit: u64::from_le_bytes(bytes[0x28..0x30].try_into().unwrap()),
-            status: u32::from_le_bytes(bytes[0x30..0x34].try_into().unwrap()),
-            _pad1: u32::from_le_bytes(bytes[0x34..0x38].try_into().unwrap()),
+            h_client: wire::u32(bytes, 0x00),
+            h_sub_device: wire::u32(bytes, 0x04),
+            h_object_new: wire::u32(bytes, 0x08),
+            h_class: wire::u32(bytes, 0x0c),
+            flags: wire::u32(bytes, 0x10),
+            selector: wire::u32(bytes, 0x14),
+            h_memory: wire::u32(bytes, 0x18),
+            _pad0: wire::u32(bytes, 0x1c),
+            offset: wire::u64(bytes, 0x20),
+            limit: wire::u64(bytes, 0x28),
+            status: wire::u32(bytes, 0x30),
+            _pad1: wire::u32(bytes, 0x34),
         })
     }
 
     fn encode(&self, bytes: &mut [u8]) -> Result<(), WireError> {
         check(bytes, Self::SIZE)?;
-        bytes[0x00..0x04].copy_from_slice(&self.h_client.to_le_bytes());
-        bytes[0x04..0x08].copy_from_slice(&self.h_sub_device.to_le_bytes());
-        bytes[0x08..0x0c].copy_from_slice(&self.h_object_new.to_le_bytes());
-        bytes[0x0c..0x10].copy_from_slice(&self.h_class.to_le_bytes());
-        bytes[0x10..0x14].copy_from_slice(&self.flags.to_le_bytes());
-        bytes[0x14..0x18].copy_from_slice(&self.selector.to_le_bytes());
-        bytes[0x18..0x1c].copy_from_slice(&self.h_memory.to_le_bytes());
-        bytes[0x1c..0x20].copy_from_slice(&self._pad0.to_le_bytes());
-        bytes[0x20..0x28].copy_from_slice(&self.offset.to_le_bytes());
-        bytes[0x28..0x30].copy_from_slice(&self.limit.to_le_bytes());
-        bytes[0x30..0x34].copy_from_slice(&self.status.to_le_bytes());
-        bytes[0x34..0x38].copy_from_slice(&self._pad1.to_le_bytes());
+        wire::put_u32(bytes, 0x00, self.h_client);
+        wire::put_u32(bytes, 0x04, self.h_sub_device);
+        wire::put_u32(bytes, 0x08, self.h_object_new);
+        wire::put_u32(bytes, 0x0c, self.h_class);
+        wire::put_u32(bytes, 0x10, self.flags);
+        wire::put_u32(bytes, 0x14, self.selector);
+        wire::put_u32(bytes, 0x18, self.h_memory);
+        wire::put_u32(bytes, 0x1c, self._pad0);
+        wire::put_u64(bytes, 0x20, self.offset);
+        wire::put_u64(bytes, 0x28, self.limit);
+        wire::put_u32(bytes, 0x30, self.status);
+        wire::put_u32(bytes, 0x34, self._pad1);
         Ok(())
     }
 }
@@ -1116,19 +1117,19 @@ impl Wire for RmBindContextDma {
     fn decode(bytes: &[u8]) -> Result<Self, WireError> {
         check(bytes, Self::SIZE)?;
         Ok(Self {
-            h_client: u32::from_le_bytes(bytes[0x00..0x04].try_into().unwrap()),
-            h_channel: u32::from_le_bytes(bytes[0x04..0x08].try_into().unwrap()),
-            h_ctx_dma: u32::from_le_bytes(bytes[0x08..0x0c].try_into().unwrap()),
-            status: u32::from_le_bytes(bytes[0x0c..0x10].try_into().unwrap()),
+            h_client: wire::u32(bytes, 0x00),
+            h_channel: wire::u32(bytes, 0x04),
+            h_ctx_dma: wire::u32(bytes, 0x08),
+            status: wire::u32(bytes, 0x0c),
         })
     }
 
     fn encode(&self, bytes: &mut [u8]) -> Result<(), WireError> {
         check(bytes, Self::SIZE)?;
-        bytes[0x00..0x04].copy_from_slice(&self.h_client.to_le_bytes());
-        bytes[0x04..0x08].copy_from_slice(&self.h_channel.to_le_bytes());
-        bytes[0x08..0x0c].copy_from_slice(&self.h_ctx_dma.to_le_bytes());
-        bytes[0x0c..0x10].copy_from_slice(&self.status.to_le_bytes());
+        wire::put_u32(bytes, 0x00, self.h_client);
+        wire::put_u32(bytes, 0x04, self.h_channel);
+        wire::put_u32(bytes, 0x08, self.h_ctx_dma);
+        wire::put_u32(bytes, 0x0c, self.status);
         Ok(())
     }
 }
@@ -1155,31 +1156,31 @@ impl Wire for RmAllocMemory64 {
     fn decode(bytes: &[u8]) -> Result<Self, WireError> {
         check(bytes, Self::SIZE)?;
         Ok(Self {
-            h_root: u32::from_le_bytes(bytes[0x00..0x04].try_into().unwrap()),
-            h_object_parent: u32::from_le_bytes(bytes[0x04..0x08].try_into().unwrap()),
-            h_object_new: u32::from_le_bytes(bytes[0x08..0x0c].try_into().unwrap()),
-            h_class: u32::from_le_bytes(bytes[0x0c..0x10].try_into().unwrap()),
-            flags: u32::from_le_bytes(bytes[0x10..0x14].try_into().unwrap()),
-            _pad0: u32::from_le_bytes(bytes[0x14..0x18].try_into().unwrap()),
-            p_memory: u64::from_le_bytes(bytes[0x18..0x20].try_into().unwrap()),
-            limit: u64::from_le_bytes(bytes[0x20..0x28].try_into().unwrap()),
-            status: u32::from_le_bytes(bytes[0x28..0x2c].try_into().unwrap()),
-            _pad1: u32::from_le_bytes(bytes[0x2c..0x30].try_into().unwrap()),
+            h_root: wire::u32(bytes, 0x00),
+            h_object_parent: wire::u32(bytes, 0x04),
+            h_object_new: wire::u32(bytes, 0x08),
+            h_class: wire::u32(bytes, 0x0c),
+            flags: wire::u32(bytes, 0x10),
+            _pad0: wire::u32(bytes, 0x14),
+            p_memory: wire::u64(bytes, 0x18),
+            limit: wire::u64(bytes, 0x20),
+            status: wire::u32(bytes, 0x28),
+            _pad1: wire::u32(bytes, 0x2c),
         })
     }
 
     fn encode(&self, bytes: &mut [u8]) -> Result<(), WireError> {
         check(bytes, Self::SIZE)?;
-        bytes[0x00..0x04].copy_from_slice(&self.h_root.to_le_bytes());
-        bytes[0x04..0x08].copy_from_slice(&self.h_object_parent.to_le_bytes());
-        bytes[0x08..0x0c].copy_from_slice(&self.h_object_new.to_le_bytes());
-        bytes[0x0c..0x10].copy_from_slice(&self.h_class.to_le_bytes());
-        bytes[0x10..0x14].copy_from_slice(&self.flags.to_le_bytes());
-        bytes[0x14..0x18].copy_from_slice(&self._pad0.to_le_bytes());
-        bytes[0x18..0x20].copy_from_slice(&self.p_memory.to_le_bytes());
-        bytes[0x20..0x28].copy_from_slice(&self.limit.to_le_bytes());
-        bytes[0x28..0x2c].copy_from_slice(&self.status.to_le_bytes());
-        bytes[0x2c..0x30].copy_from_slice(&self._pad1.to_le_bytes());
+        wire::put_u32(bytes, 0x00, self.h_root);
+        wire::put_u32(bytes, 0x04, self.h_object_parent);
+        wire::put_u32(bytes, 0x08, self.h_object_new);
+        wire::put_u32(bytes, 0x0c, self.h_class);
+        wire::put_u32(bytes, 0x10, self.flags);
+        wire::put_u32(bytes, 0x14, self._pad0);
+        wire::put_u64(bytes, 0x18, self.p_memory);
+        wire::put_u64(bytes, 0x20, self.limit);
+        wire::put_u32(bytes, 0x28, self.status);
+        wire::put_u32(bytes, 0x2c, self._pad1);
         Ok(())
     }
 }
@@ -1202,23 +1203,23 @@ impl Wire for RmAllocInlineHeader {
     fn decode(bytes: &[u8]) -> Result<Self, WireError> {
         check(bytes, Self::SIZE)?;
         Ok(Self {
-            h_root: u32::from_le_bytes(bytes[0x00..0x04].try_into().unwrap()),
-            h_parent: u32::from_le_bytes(bytes[0x04..0x08].try_into().unwrap()),
-            h_new: u32::from_le_bytes(bytes[0x08..0x0c].try_into().unwrap()),
-            class: u32::from_le_bytes(bytes[0x0c..0x10].try_into().unwrap()),
-            params_size: u32::from_le_bytes(bytes[0x10..0x14].try_into().unwrap()),
-            status: u32::from_le_bytes(bytes[0x14..0x18].try_into().unwrap()),
+            h_root: wire::u32(bytes, 0x00),
+            h_parent: wire::u32(bytes, 0x04),
+            h_new: wire::u32(bytes, 0x08),
+            class: wire::u32(bytes, 0x0c),
+            params_size: wire::u32(bytes, 0x10),
+            status: wire::u32(bytes, 0x14),
         })
     }
 
     fn encode(&self, bytes: &mut [u8]) -> Result<(), WireError> {
         check(bytes, Self::SIZE)?;
-        bytes[0x00..0x04].copy_from_slice(&self.h_root.to_le_bytes());
-        bytes[0x04..0x08].copy_from_slice(&self.h_parent.to_le_bytes());
-        bytes[0x08..0x0c].copy_from_slice(&self.h_new.to_le_bytes());
-        bytes[0x0c..0x10].copy_from_slice(&self.class.to_le_bytes());
-        bytes[0x10..0x14].copy_from_slice(&self.params_size.to_le_bytes());
-        bytes[0x14..0x18].copy_from_slice(&self.status.to_le_bytes());
+        wire::put_u32(bytes, 0x00, self.h_root);
+        wire::put_u32(bytes, 0x04, self.h_parent);
+        wire::put_u32(bytes, 0x08, self.h_new);
+        wire::put_u32(bytes, 0x0c, self.class);
+        wire::put_u32(bytes, 0x10, self.params_size);
+        wire::put_u32(bytes, 0x14, self.status);
         Ok(())
     }
 }
@@ -1240,21 +1241,21 @@ impl Wire for RmControlInlineHeader {
     fn decode(bytes: &[u8]) -> Result<Self, WireError> {
         check(bytes, Self::SIZE)?;
         Ok(Self {
-            h_client: u32::from_le_bytes(bytes[0x00..0x04].try_into().unwrap()),
-            h_object: u32::from_le_bytes(bytes[0x04..0x08].try_into().unwrap()),
-            cmd: u32::from_le_bytes(bytes[0x08..0x0c].try_into().unwrap()),
-            params_size: u32::from_le_bytes(bytes[0x0c..0x10].try_into().unwrap()),
-            status: u32::from_le_bytes(bytes[0x10..0x14].try_into().unwrap()),
+            h_client: wire::u32(bytes, 0x00),
+            h_object: wire::u32(bytes, 0x04),
+            cmd: wire::u32(bytes, 0x08),
+            params_size: wire::u32(bytes, 0x0c),
+            status: wire::u32(bytes, 0x10),
         })
     }
 
     fn encode(&self, bytes: &mut [u8]) -> Result<(), WireError> {
         check(bytes, Self::SIZE)?;
-        bytes[0x00..0x04].copy_from_slice(&self.h_client.to_le_bytes());
-        bytes[0x04..0x08].copy_from_slice(&self.h_object.to_le_bytes());
-        bytes[0x08..0x0c].copy_from_slice(&self.cmd.to_le_bytes());
-        bytes[0x0c..0x10].copy_from_slice(&self.params_size.to_le_bytes());
-        bytes[0x10..0x14].copy_from_slice(&self.status.to_le_bytes());
+        wire::put_u32(bytes, 0x00, self.h_client);
+        wire::put_u32(bytes, 0x04, self.h_object);
+        wire::put_u32(bytes, 0x08, self.cmd);
+        wire::put_u32(bytes, 0x0c, self.params_size);
+        wire::put_u32(bytes, 0x10, self.status);
         Ok(())
     }
 }
@@ -1328,39 +1329,39 @@ impl Wire for NvlEscapeHeader {
     fn decode(bytes: &[u8]) -> Result<Self, WireError> {
         check(bytes, Self::SIZE)?;
         Ok(Self {
-            signature: u32::from_le_bytes(bytes[0x00..0x04].try_into().unwrap()),
-            version: u32::from_le_bytes(bytes[0x04..0x08].try_into().unwrap()),
-            size: u32::from_le_bytes(bytes[0x08..0x0c].try_into().unwrap()),
-            client_signature: u32::from_le_bytes(bytes[0x0c..0x10].try_into().unwrap()),
-            escape_id: u32::from_le_bytes(bytes[0x10..0x14].try_into().unwrap()),
+            signature: wire::u32(bytes, 0x00),
+            version: wire::u32(bytes, 0x04),
+            size: wire::u32(bytes, 0x08),
+            client_signature: wire::u32(bytes, 0x0c),
+            escape_id: wire::u32(bytes, 0x10),
             reserved0: [
-                u32::from_le_bytes(bytes[0x14..0x18].try_into().unwrap()),
-                u32::from_le_bytes(bytes[0x18..0x1c].try_into().unwrap()),
-                u32::from_le_bytes(bytes[0x1c..0x20].try_into().unwrap()),
+                wire::u32(bytes, 0x14),
+                wire::u32(bytes, 0x18),
+                wire::u32(bytes, 0x1c),
             ],
-            context_id: u32::from_le_bytes(bytes[0x20..0x24].try_into().unwrap()),
+            context_id: wire::u32(bytes, 0x20),
             reserved1: [
-                u32::from_le_bytes(bytes[0x24..0x28].try_into().unwrap()),
-                u32::from_le_bytes(bytes[0x28..0x2c].try_into().unwrap()),
-                u32::from_le_bytes(bytes[0x2c..0x30].try_into().unwrap()),
+                wire::u32(bytes, 0x24),
+                wire::u32(bytes, 0x28),
+                wire::u32(bytes, 0x2c),
             ],
         })
     }
 
     fn encode(&self, bytes: &mut [u8]) -> Result<(), WireError> {
         check(bytes, Self::SIZE)?;
-        bytes.fill(0);
-        bytes[0x00..0x04].copy_from_slice(&self.signature.to_le_bytes());
-        bytes[0x04..0x08].copy_from_slice(&self.version.to_le_bytes());
-        bytes[0x08..0x0c].copy_from_slice(&self.size.to_le_bytes());
-        bytes[0x0c..0x10].copy_from_slice(&self.client_signature.to_le_bytes());
-        bytes[0x10..0x14].copy_from_slice(&self.escape_id.to_le_bytes());
-        for (i, v) in self.reserved0.iter().enumerate() {
-            bytes[0x14 + i * 4..0x18 + i * 4].copy_from_slice(&v.to_le_bytes());
+        wire::zero(bytes);
+        wire::put_u32(bytes, 0x00, self.signature);
+        wire::put_u32(bytes, 0x04, self.version);
+        wire::put_u32(bytes, 0x08, self.size);
+        wire::put_u32(bytes, 0x0c, self.client_signature);
+        wire::put_u32(bytes, 0x10, self.escape_id);
+        for (i, &v) in self.reserved0.iter().enumerate() {
+            wire::put_u32(bytes, 0x14 + i * 4, v);
         }
-        bytes[0x20..0x24].copy_from_slice(&self.context_id.to_le_bytes());
-        for (i, v) in self.reserved1.iter().enumerate() {
-            bytes[0x24 + i * 4..0x28 + i * 4].copy_from_slice(&v.to_le_bytes());
+        wire::put_u32(bytes, 0x20, self.context_id);
+        for (i, &v) in self.reserved1.iter().enumerate() {
+            wire::put_u32(bytes, 0x24 + i * 4, v);
         }
         Ok(())
     }
@@ -1382,18 +1383,18 @@ impl Wire for NvAdminIoctlHeader {
     fn decode(bytes: &[u8]) -> Result<Self, WireError> {
         check(bytes, Self::SIZE)?;
         Ok(Self {
-            adapter_id: u32::from_le_bytes(bytes[0..4].try_into().unwrap()),
-            flags: u32::from_le_bytes(bytes[4..8].try_into().unwrap()),
-            escape_size: u32::from_le_bytes(bytes[8..12].try_into().unwrap()),
+            adapter_id: wire::u32(bytes, 0),
+            flags: wire::u32(bytes, 4),
+            escape_size: wire::u32(bytes, 8),
         })
     }
 
     fn encode(&self, bytes: &mut [u8]) -> Result<(), WireError> {
         check(bytes, Self::SIZE)?;
-        bytes.fill(0);
-        bytes[0..4].copy_from_slice(&self.adapter_id.to_le_bytes());
-        bytes[4..8].copy_from_slice(&self.flags.to_le_bytes());
-        bytes[8..12].copy_from_slice(&self.escape_size.to_le_bytes());
+        wire::zero(bytes);
+        wire::put_u32(bytes, 0, self.adapter_id);
+        wire::put_u32(bytes, 4, self.flags);
+        wire::put_u32(bytes, 8, self.escape_size);
         Ok(())
     }
 }
@@ -1443,20 +1444,20 @@ impl Wire for EscapeHeader {
     fn decode(bytes: &[u8]) -> Result<Self, WireError> {
         check(bytes, Self::SIZE)?;
         Ok(Self {
-            magic: u32::from_le_bytes(bytes[0..4].try_into().unwrap()),
-            op: u32::from_le_bytes(bytes[4..8].try_into().unwrap()),
-            payload_size: u32::from_le_bytes(bytes[8..12].try_into().unwrap()),
-            status: u32::from_le_bytes(bytes[12..16].try_into().unwrap()),
+            magic: wire::u32(bytes, 0),
+            op: wire::u32(bytes, 4),
+            payload_size: wire::u32(bytes, 8),
+            status: wire::u32(bytes, 12),
         })
     }
 
     fn encode(&self, bytes: &mut [u8]) -> Result<(), WireError> {
         check(bytes, Self::SIZE)?;
-        bytes.fill(0);
-        bytes[0..4].copy_from_slice(&self.magic.to_le_bytes());
-        bytes[4..8].copy_from_slice(&self.op.to_le_bytes());
-        bytes[8..12].copy_from_slice(&self.payload_size.to_le_bytes());
-        bytes[12..16].copy_from_slice(&self.status.to_le_bytes());
+        wire::zero(bytes);
+        wire::put_u32(bytes, 0, self.magic);
+        wire::put_u32(bytes, 4, self.op);
+        wire::put_u32(bytes, 8, self.payload_size);
+        wire::put_u32(bytes, 12, self.status);
         Ok(())
     }
 }
