@@ -7496,8 +7496,30 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             })
     }
 
-    /// Reads the NVENC flags of the VBIOS again for a pre-GSP GPU whose earlier PROM read failed.
-    /// `rd32` reads one BAR0 word of the GPU behind `minor`.
+    /// Performs the initial VBIOS BIT `'B'` v2 video-capability PROM read during GPU setup for
+    /// pre-GSP GPUs with NVDEC (`GM107`, `GM200..GM206`, `GP100..GP108`, `GV100`). Chips without
+    /// a pre-GSP NVDEC engine (`GM108`, Turing+ GSP-RM) return `false` without touching PROM.
+    /// On a PROM read failure, `vbios_nvenc_flags_failed` is latched so `NVDEC_GET_CAPS_V2` fails
+    /// closed until a subsequent [`Self::gpu_attach_prom`] succeeds.
+    pub fn gpu_attach_video_flags(
+        &mut self,
+        minor: u32,
+        rd32: impl FnMut(u64) -> Option<u32>,
+    ) -> bool {
+        let Some(facts) = self
+            .gpus
+            .gpu_id_of_minor(minor)
+            .and_then(|gpu_id| self.gpus.facts_mut(gpu_id))
+            .filter(|facts| facts.has_nvdec_engine())
+        else {
+            return false;
+        };
+        facts.read_vbios_nvenc_flags(rd32);
+        !facts.vbios_nvenc_flags_failed
+    }
+
+    /// Reads the BIT `'B'` v2 video-capability flags of the VBIOS again for a pre-GSP GPU whose
+    /// earlier PROM read failed. `rd32` reads one BAR0 word of the GPU behind `minor`.
     pub fn gpu_attach_prom(&mut self, minor: u32, rd32: impl FnMut(u64) -> Option<u32>) {
         if let Some(facts) = self
             .gpus

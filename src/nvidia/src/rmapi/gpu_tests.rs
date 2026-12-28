@@ -38087,6 +38087,78 @@ fn nvdec_caps_bytes_1_to_3_follow_vbios_flags_and_22408_strap() {
             "chip {boot0:#x}"
         );
     }
+
+    // Initial setup PROM read via `gpu_attach_video_flags` populates GP108 (NVDEC without NVENC),
+    // fails closed on PROM read error, recovers via `gpu_attach_prom`, and skips GM108/TU104.
+    let mut prom = [0u8; 0x300];
+    prom[0x100..0x10b].copy_from_slice(&[0xff, 0xb8, b'B', b'I', b'T', 0, 0, 1, 12, 6, 1]);
+    prom[0x10b] = 0u8.wrapping_sub(prom[0x100..0x10b].iter().copied().fold(0, u8::wrapping_add));
+    prom[0x10c..0x112].copy_from_slice(&[b'B', 2, 0x10, 0, 0x00, 0x02]);
+    prom[0x20c..0x210].copy_from_slice(&0x3115u32.to_le_bytes());
+    let prom_rd = |addr: u64| {
+        let off = usize::try_from(addr.checked_sub(0x30_0000)?).ok()?;
+        Some(crate::le::idx::u32(prom.get(off..off + 4)?, 0))
+    };
+
+    let (mut gp108_node, call, owner, device, _) = pre_gsp_caps_node(GP108.0, GP108.1);
+    let mut gp108_engine = RecordingEngine::default();
+    gp108_engine.bar0 = pascal_bar0(0).into();
+    // 1. Initial PROM read fails -> vbios_nvenc_flags_failed latched -> 0x801c02 refuses.
+    assert!(!gp108_node.gpu_attach_video_flags(0, |_| None));
+    assert!(gp108_node.gpu_needs_attach_registers(0));
+    let mut v2 = [0xaa_u8; 12];
+    v2[8..12].copy_from_slice(&0u32.to_le_bytes());
+    let sent = v2;
+    assert_eq!(
+        capability_control(
+            &mut gp108_node,
+            &mut gp108_engine,
+            &call,
+            [owner, device],
+            0x80_1c02,
+            &mut v2,
+            &mut [],
+        ),
+        status::NOT_SUPPORTED.0
+    );
+    assert_eq!(v2, sent);
+    // 2. Subsequent gpu_attach_prom recovers VBIOS flags -> 0x801c02 returns bytes 1..=3.
+    gp108_node.gpu_attach_prom(0, prom_rd);
+    assert_eq!(
+        capability_control(
+            &mut gp108_node,
+            &mut gp108_engine,
+            &call,
+            [owner, device],
+            0x80_1c02,
+            &mut v2,
+            &mut [],
+        ),
+        0
+    );
+    assert_eq!(&v2[1..4], &[0x01, 0x01, 0x03]);
+    // 3. Successful initial read on a fresh GP108 node works on the first call without retry.
+    let (mut fresh_gp108, call2, owner2, device2, _) = pre_gsp_caps_node(GP108.0, GP108.1);
+    assert!(fresh_gp108.gpu_attach_video_flags(0, prom_rd));
+    let mut v2_fresh = [0u8; 12];
+    assert_eq!(
+        capability_control(
+            &mut fresh_gp108,
+            &mut gp108_engine,
+            &call2,
+            [owner2, device2],
+            0x80_1c02,
+            &mut v2_fresh,
+            &mut [],
+        ),
+        0
+    );
+    assert_eq!(&v2_fresh[1..4], &[0x01, 0x01, 0x03]);
+    // 4. GM108 and Turing+ (GSP-RM) do not touch PROM during gpu_attach_video_flags.
+    for (boot0, pci) in [(0x1180_00a2, 0x1341_10de), (0x1640_00a1, 0x1e87_10de)] {
+        let (mut skip_node, _, _, _, _) = pre_gsp_caps_node(boot0, pci);
+        assert!(!skip_node.gpu_attach_video_flags(0, |_| panic!("must not read PROM")));
+    }
 }
 
 #[test]
