@@ -974,6 +974,13 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             .is_some_and(|major| major >= 620)
     }
 
+    /// The issuing file's negotiated or hinted release, then its registered
+    /// target's. Without either record, return `None` even if the host
+    /// advertises a newer release.
+    pub fn explicit_major_for(&self, file_owner: u64, caller_owner: u64) -> Option<u32> {
+        self.caller_negotiated_major(file_owner, caller_owner, 0, None)
+    }
+
     pub fn userspace_from_r620_for(&self, file_owner: u64, caller_owner: u64) -> bool {
         self.userspace_from_r620_for_caller(file_owner, caller_owner, 0, None)
     }
@@ -8408,11 +8415,16 @@ mod version_negotiation_tests {
         );
         assert!(node.userspace_from_r620_for(r620_fd, r580_fd));
         assert!(!node.userspace_from_r620_for(r580_fd, r620_fd));
+        assert_eq!(node.explicit_major_for(r620_fd, r580_fd), Some(620));
+        assert_eq!(node.explicit_major_for(r580_fd, r620_fd), Some(580));
         // an issuing fd that never negotiated takes its registered target's version
         assert!(node.userspace_from_r620_for(quiet_fd, r620_fd));
         assert!(!node.userspace_from_r620_for(quiet_fd, r580_fd));
+        assert_eq!(node.explicit_major_for(quiet_fd, r620_fd), Some(620));
+        assert_eq!(node.explicit_major_for(quiet_fd, r580_fd), Some(580));
         // and with no negotiation anywhere it is not R620, while the advertised version is
         assert_eq!(node.negotiated_major(quiet_fd), Some(620));
+        assert_eq!(node.explicit_major_for(quiet_fd, quiet_fd), None);
         assert!(!node.userspace_from_r620_for(quiet_fd, quiet_fd));
     }
 
