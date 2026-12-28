@@ -596,6 +596,14 @@ mod tests {
         yield_calls: usize,
         invalid_seen: Option<(Side, u32)>,
         failure_seen: Option<(FailureKind, u32, u32, u32)>,
+        fail_read: Option<NvStatus>,
+        fail_reset: Option<u8>,
+        fail_start_timer: Option<u8>,
+        fail_check_timeout: Option<u8>,
+        fail_invalid_condition: Option<u8>,
+        fail_extra_work: Option<u8>,
+        fail_yield: Option<u8>,
+        fail_report_failure: Option<u8>,
     }
 
     impl MockWait {
@@ -612,6 +620,14 @@ mod tests {
                 yield_calls: 0,
                 invalid_seen: None,
                 failure_seen: None,
+                fail_read: None,
+                fail_reset: None,
+                fail_start_timer: None,
+                fail_check_timeout: None,
+                fail_invalid_condition: None,
+                fail_extra_work: None,
+                fail_yield: None,
+                fail_report_failure: None,
             }
         }
     }
@@ -619,6 +635,9 @@ mod tests {
     impl RegisterIo for MockWait {
         fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
             self.last_offset = Some(offset);
+            if let Some(err) = self.fail_read {
+                return Err(err);
+            }
             let value = self.reads[self.read_pos];
             self.read_pos += 1;
             Ok(value)
@@ -634,16 +653,25 @@ mod tests {
 
         fn reset_timeout(&mut self) -> Result<NvStatus, u8> {
             self.reset_calls += 1;
+            if let Some(err) = self.fail_reset {
+                return Err(err);
+            }
             // Non-OK executed reset status is deliberately ignored by wait().
             Ok(NvStatus(0x33))
         }
 
         fn start_timer(&mut self, window: Window) -> Result<(), u8> {
             self.timer_window = Some(window);
+            if let Some(err) = self.fail_start_timer {
+                return Err(err);
+            }
             Ok(())
         }
 
         fn check_timeout(&mut self) -> Result<NvStatus, u8> {
+            if let Some(err) = self.fail_check_timeout {
+                return Err(err);
+            }
             let status = self.timeouts[self.timeout_pos];
             self.timeout_pos += 1;
             Ok(status)
@@ -651,16 +679,25 @@ mod tests {
 
         fn invalid_condition(&mut self, side: Side, operation: u32) -> Result<(), u8> {
             self.invalid_seen = Some((side, operation));
+            if let Some(err) = self.fail_invalid_condition {
+                return Err(err);
+            }
             Ok(())
         }
 
         fn extra_work_033180(&mut self) -> Result<(), u8> {
             self.extra_calls += 1;
+            if let Some(err) = self.fail_extra_work {
+                return Err(err);
+            }
             Ok(())
         }
 
         fn yield_049819(&mut self) -> Result<(), u8> {
             self.yield_calls += 1;
+            if let Some(err) = self.fail_yield {
+                return Err(err);
+            }
             Ok(())
         }
 
@@ -672,6 +709,9 @@ mod tests {
             value: u32,
         ) -> Result<(), u8> {
             self.failure_seen = Some((kind, tag, index, value));
+            if let Some(err) = self.fail_report_failure {
+                return Err(err);
+            }
             Ok(())
         }
     }
@@ -824,6 +864,123 @@ mod tests {
         assert_eq!(
             io.failure_seen,
             Some((FailureKind::Rejected, 0x444, 1, 0x55))
+        );
+    }
+
+    #[test]
+    fn wait_propagates_register_and_wait_io_errors_without_running_later_calls() {
+        let base_req = || Request {
+            index: 3,
+            success: Condition {
+                operation: 0,
+                value: 0xaa,
+            },
+            failure: Condition {
+                operation: 5,
+                value: 0x77,
+            },
+            extra_work: true,
+            timing: Timing {
+                field_1e18: 1,
+                field_90e: false,
+                field_4de2: false,
+            },
+        };
+
+        // 1. reset_timeout Unavailable stops before start_timer or read32.
+        let mut io = MockWait::new([0; 4], [NvStatus::OK; 4]);
+        io.fail_reset = Some(1);
+        assert_eq!(wait(&mut io, base_req()), Err(Error::Unavailable(1)));
+        assert_eq!(io.reset_calls, 1);
+        assert_eq!(io.timer_window, None);
+        assert_eq!(io.last_offset, None);
+
+        // 2. start_timer Unavailable stops before read32.
+        let mut io = MockWait::new([0; 4], [NvStatus::OK; 4]);
+        io.fail_start_timer = Some(2);
+        assert_eq!(wait(&mut io, base_req()), Err(Error::Unavailable(2)));
+        assert_eq!(io.reset_calls, 1);
+        assert!(io.timer_window.is_some());
+        assert_eq!(io.last_offset, None);
+
+        // 3. read32 Register error stops before check_timeout, extra_work, yield, or report_failure.
+        let mut io = MockWait::new([0; 4], [NvStatus::OK; 4]);
+        io.fail_read = Some(NvStatus(0x2b));
+        assert_eq!(
+            wait(&mut io, base_req()),
+            Err(Error::Register(NvStatus(0x2b)))
+        );
+        assert_eq!(io.last_offset, Some(MAILBOX_BASE + 12));
+        assert_eq!(
+            (io.read_pos, io.timeout_pos, io.extra_calls, io.yield_calls),
+            (0, 0, 0, 0)
+        );
+        assert_eq!(io.invalid_seen, None);
+        assert_eq!(io.failure_seen, None);
+
+        // 4. invalid_condition Unavailable stops before report_failure or check_timeout.
+        let mut io = MockWait::new([0x55, 0, 0, 0], [NvStatus::OK; 4]);
+        io.fail_invalid_condition = Some(3);
+        let invalid_req = Request {
+            failure: Condition {
+                operation: 9,
+                value: 0x444,
+            },
+            ..base_req()
+        };
+        assert_eq!(wait(&mut io, invalid_req), Err(Error::Unavailable(3)));
+        assert_eq!(io.invalid_seen, Some((Side::Failure, 9)));
+        assert_eq!(io.failure_seen, None);
+        assert_eq!((io.timeout_pos, io.extra_calls, io.yield_calls), (0, 0, 0));
+
+        // 5. check_timeout Unavailable stops before extra_work, yield, and second read.
+        let mut io = MockWait::new([0; 4], [NvStatus::OK; 4]);
+        io.fail_check_timeout = Some(4);
+        assert_eq!(wait(&mut io, base_req()), Err(Error::Unavailable(4)));
+        assert_eq!(
+            (io.read_pos, io.timeout_pos, io.extra_calls, io.yield_calls),
+            (1, 0, 0, 0)
+        );
+        assert_eq!(io.failure_seen, None);
+
+        // 6. extra_work_033180 Unavailable stops before yield and second read.
+        let mut io = MockWait::new([0; 4], [NvStatus::OK; 4]);
+        io.fail_extra_work = Some(5);
+        assert_eq!(wait(&mut io, base_req()), Err(Error::Unavailable(5)));
+        assert_eq!(
+            (io.read_pos, io.timeout_pos, io.extra_calls, io.yield_calls),
+            (1, 1, 1, 0)
+        );
+        assert_eq!(io.failure_seen, None);
+
+        // 7. yield_049819 Unavailable stops before second read.
+        let mut io = MockWait::new([0; 4], [NvStatus::OK; 4]);
+        io.fail_yield = Some(6);
+        assert_eq!(wait(&mut io, base_req()), Err(Error::Unavailable(6)));
+        assert_eq!(
+            (io.read_pos, io.timeout_pos, io.extra_calls, io.yield_calls),
+            (1, 1, 1, 1)
+        );
+        assert_eq!(io.failure_seen, None);
+
+        // 8. report_failure Unavailable propagates instead of returning Ok(Completion).
+        let mut io = MockWait::new([0x55, 0, 0, 0], [NvStatus::OK; 4]);
+        io.fail_report_failure = Some(7);
+        let reject_req = Request {
+            failure: Condition {
+                operation: 0,
+                value: 0x55,
+            },
+            ..base_req()
+        };
+        assert_eq!(wait(&mut io, reject_req), Err(Error::Unavailable(7)));
+        assert_eq!(
+            io.failure_seen,
+            Some((FailureKind::Rejected, 0x55, 3, 0x55))
+        );
+        assert_eq!(
+            (io.read_pos, io.timeout_pos, io.extra_calls, io.yield_calls),
+            (1, 0, 0, 0)
         );
     }
 }
