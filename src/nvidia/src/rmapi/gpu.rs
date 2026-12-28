@@ -4084,6 +4084,25 @@ impl GpuFacts {
         self.vbios_tesla_clocks = Some(slot);
     }
 
+    /// Activation: decodes VBIOS Voltage Device Table 1.0 (`BIT 'P'` slot `0x6c`) into `slot`
+    /// and publishes it through [`crate::rmapi::nvml_ctrl::VbiosTableRef::Static`] on success,
+    /// or clears `self.vbios_volt_devices` when the table is absent or invalid.
+    #[inline(never)]
+    pub fn refresh_volt_devices(
+        &mut self,
+        pri: bool,
+        try_rd32: impl FnMut(u64) -> Option<u32>,
+        slot: &'static mut crate::rmapi::nvml_ctrl::VbiosVoltDevices,
+    ) -> bool {
+        self.vbios_volt_devices = None;
+        if crate::rmapi::nvml_ctrl::try_read_prom_vbios_volt_devices_into(pri, try_rd32, slot) {
+            self.vbios_volt_devices = Some(crate::rmapi::nvml_ctrl::VbiosTableRef::Static(slot));
+            true
+        } else {
+            false
+        }
+    }
+
     /// Whether this board answers `0x20809001`, `0x20809004`, `0x20809019`, `0x20809064`,
     /// `0x2080a026`, `0x2080a060` and `0x2080a0a4`/`a6`/`a7`/`a8` in stock's 2x domains. NVML
     /// joins these by domain and row position, so all of them ask this one question. `0x2080a026`
@@ -19401,7 +19420,10 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                 Some(h) => {
                     h.with_table(|t| crate::rmapi::nvml_ctrl::volt_devices_get_info(t, params))
                 }
-                None => crate::rmapi::nvml_ctrl::volt_devices_get_info(None, params),
+                None => crate::rmapi::nvml_ctrl::volt_devices_get_info(
+                    self.gpus.volt_devices(entry.gpu_id),
+                    params,
+                ),
             },
             // `_nv017863rm` and `_nv017864rm`: is a virtual head active, and is there one. Only a vGPU makes a head
             // active, and nvdriver runs none.

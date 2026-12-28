@@ -43654,10 +43654,13 @@ fn vbios_volt_devices_match_stock_tesla_p4_0x2080b205() {
     let p4_rows = spec.map(|s| row(s.0, s.1, 0x0104_93e0, s.3));
     let (p4_rom, mut decoded) = (build_prom(24, &p4_rows, 8, true), VbiosVoltDevices::EMPTY);
     assert!(decode(&p4_rom, &mut decoded));
+    let volt_slot = || -> &'static mut VbiosVoltDevices {
+        std::boxed::Box::leak(std::boxed::Box::new(VbiosVoltDevices::EMPTY))
+    };
     let mut p4 = Gp100Subdevice::with_chip(0x1340_00a1, 0x1bb3_10de);
-    let leaked: &'static VbiosVoltDevices = std::boxed::Box::leak(decoded.into());
-    let f = p4.node.gpus.facts_mut(p4.gpu_id).unwrap();
-    f.vbios_volt_devices = Some(VbiosTableRef::Static(leaked));
+    assert!(p4
+        .facts()
+        .refresh_volt_devices(true, |a| read_at(&p4_rom, a), volt_slot()));
     // Stock 580.178.04 [O] Tesla P4 0x2080b205 (1800 B): verify all 1800 bytes bit-for-bit.
     let mut out = std::vec![0u8; 0x708];
     assert_eq!(p4.control(CMD, &mut out), status::OK.0);
@@ -43670,6 +43673,14 @@ fn vbios_volt_devices_match_stock_tesla_p4_0x2080b205() {
         assert_eq!((&got[..6], &got[6..]), (&w0[..], &w1[..]), "slot {i}");
     }
     assert!(out[8 + 6 * 56..].iter().all(|&b| b == 0));
+    // Re-running refresh_volt_devices on a bad PROM clears the VbiosTableRef and fails closed.
+    let mut cleared = std::vec![0x77u8; 0x708];
+    assert!(!p4.facts().refresh_volt_devices(true, |_| None, volt_slot()));
+    assert_eq!(p4.control(CMD, &mut cleared), status::NOT_SUPPORTED.0);
+    assert!(cleared.iter().all(|&b| b == 0x77));
+    assert!(p4
+        .facts()
+        .refresh_volt_devices(true, |a| read_at(&p4_rom, a), volt_slot()));
     // `super.objMask` is OUT-only on GET_INFO: dirty 0xaa buffer succeeds and matches `out`.
     let (mut dirty, mut short) = (std::vec![0xaau8; 0x708], std::vec![0u8; 0x707]);
     assert_eq!(p4.control(CMD, &mut dirty), status::OK.0);
@@ -43677,6 +43688,36 @@ fn vbios_volt_devices_match_stock_tesla_p4_0x2080b205() {
     assert_eq!(p4.control(CMD, &mut short), status::INVALID_ARGUMENT.0);
     let s = info(Some(&decoded), &mut short);
     assert_eq!(s, status::INVALID_PARAM_STRUCT);
+    // `RmNode::gpu_attach_volt_devices` reaches the exact same 1800-byte reply without any
+    // manual `GpuFacts::vbios_volt_devices` assignment, and fails closed on a later bad PROM.
+    let mut attached = Gp100Subdevice::with_chip(0x1340_00a1, 0x1bb3_10de);
+    assert!(attached
+        .node
+        .gpu_attach_volt_devices(0, true, |a| read_at(&p4_rom, a)));
+    assert!(attached.facts().vbios_volt_devices.is_none());
+    let mut via_attach = std::vec![0u8; 0x708];
+    assert_eq!(attached.control(CMD, &mut via_attach), status::OK.0);
+    assert_eq!(via_attach, out);
+    // A retired `VbiosTableRef::Live` handle returns NOT_SUPPORTED rather than falling back.
+    fn retired(_gpu_id: u32, _generation: u64, cb: &mut dyn FnMut(Option<&VbiosVoltDevices>)) {
+        cb(None);
+    }
+    attached.facts().vbios_volt_devices = Some(VbiosTableRef::Live {
+        gpu_id: attached.gpu_id,
+        generation: 1,
+        with_table: retired,
+    });
+    let mut retired_buf = std::vec![0x33u8; 0x708];
+    assert_eq!(
+        attached.control(CMD, &mut retired_buf),
+        status::NOT_SUPPORTED.0
+    );
+    assert!(retired_buf.iter().all(|&b| b == 0x33));
+    assert!(!attached.node.gpu_attach_volt_devices(0, true, |_| None));
+    assert_eq!(
+        attached.control(CMD, &mut retired_buf),
+        status::NOT_SUPPORTED.0
+    );
     // `pri == false` keeps PROM_BASE and tolerates `0xbad*` payload; `hw == 0x5e` -> 27 MHz src 3.
     let (mut tmp, mut xtal) = (VbiosVoltDevices::EMPTY, p4_rom);
     xtal[0x648] = 0x5e;
