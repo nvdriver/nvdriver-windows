@@ -5432,3 +5432,54 @@ fn receive_init_after_shutdown_resets_region_sent_and_next_number() {
     assert!(transport.region_sent());
     assert_eq!(transport.next_number, 3);
 }
+
+#[test]
+fn high_queue_startup_vf_status_timeout_does_not_block_try_settle_timeouts() {
+    use super::super::pmu_clk_vf_status::RM_WINDOW_BYTES;
+    use super::super::pmu_vfe::build_gv100_vfe_load_rpc;
+
+    let (mut model, mut transport) = ready();
+    model.registers.insert(HPQ_HEAD, 0);
+    let mut bytes = vec![0; RM_WINDOW_BYTES];
+    let out = bytes.first_chunk_mut::<RM_WINDOW_BYTES>().unwrap();
+    model.checks = vec![0x65];
+    assert_eq!(
+        transport.read_gv100_vf_status_on(&mut model, out, Queue::High),
+        Err(TIMEOUT)
+    );
+    assert_eq!(
+        transport.fixed_surface_owner(FixedSurface::ClkVfPointStatus),
+        Some(1)
+    );
+    assert!(transport.cancelled_offset(1).is_some());
+    // Isolated high-queue startup timeout keeps its reservation without blocking low-queue monitor reads.
+    assert_eq!(transport.try_settle_timeouts(&mut model), Ok(NvStatus::OK));
+
+    // High-queue VFE LOAD startup timeout is also isolated from try_settle_timeouts.
+    let mut vfe_req = build_gv100_vfe_load_rpc(true);
+    model.checks = vec![0x65];
+    assert_eq!(
+        transport.execute_on(&mut model, Queue::High, &mut vfe_req),
+        Ok(TIMEOUT)
+    );
+    assert!(transport.cancelled_offset(2).is_some());
+    assert_eq!(transport.try_settle_timeouts(&mut model), Ok(NvStatus::OK));
+
+    // Late replies retire both cancelled startup sequences and clear the fixed surface owner.
+    inject_reply(&mut model, 1, transport.next_number);
+    assert_eq!(transport.receive(&mut model, &mut []), Ok(()));
+    assert_eq!(transport.cancelled_offset(1), None);
+    assert!(!transport.is_fixed_surface_held(FixedSurface::ClkVfPointStatus));
+
+    inject_reply(&mut model, 2, transport.next_number);
+    assert_eq!(transport.receive(&mut model, &mut []), Ok(()));
+    assert_eq!(transport.cancelled_offset(2), None);
+
+    // A low-queue VF status timeout is not an isolated startup command and still blocks try_settle_timeouts.
+    model.checks = vec![0x65];
+    assert_eq!(
+        transport.read_gv100_vf_status(&mut model, out),
+        Err(TIMEOUT)
+    );
+    assert_eq!(transport.try_settle_timeouts(&mut model), Ok(STATE_IN_USE));
+}

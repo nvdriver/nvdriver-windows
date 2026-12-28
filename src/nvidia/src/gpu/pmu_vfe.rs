@@ -20,9 +20,14 @@ pub const fn build_gv100_vfe_load_rpc(load: bool) -> [u8; 0x14] {
     rpc
 }
 
+/// Match the startup LOAD before the transport fills in its header.
+pub fn is_gv100_vfe_load(request: &[u8]) -> bool {
+    crate::le::idx::eq(request, &build_gv100_vfe_load_rpc(true))
+}
+
 #[cfg(test)]
 mod tests {
-    use super::build_gv100_vfe_load_rpc;
+    use super::{build_gv100_vfe_load_rpc, is_gv100_vfe_load};
 
     #[test]
     fn gv100_vfe_load_and_unload_match_stock_request_bytes() {
@@ -35,5 +40,15 @@ mod tests {
             build_gv100_vfe_load_rpc(false),
             [0, 0x13, 0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
         );
+    }
+
+    #[test]
+    fn is_gv100_vfe_load_matches_only_startup_load_bytes() {
+        let mut req = build_gv100_vfe_load_rpc(true);
+        assert!(is_gv100_vfe_load(&req));
+        assert!(!is_gv100_vfe_load(&build_gv100_vfe_load_rpc(false)));
+        assert!(!is_gv100_vfe_load(&req[..req.len() - 1]));
+        req[0] = 1;
+        assert!(!is_gv100_vfe_load(&req));
     }
 }
