@@ -42278,6 +42278,24 @@ fn nvenc_caps_v2_of_gv100_come_from_the_fuse_the_strap_and_the_vbios() {
             &mut [],
         );
         assert_eq!(params[5..], [0xee; 7]);
+        if boot0 < 0x1600_0000 {
+            // R580 converts MSENC_GET_CAPS to the same first-engine V2 request.
+            let mut legacy = [0u8; 16];
+            legacy[0] = 5;
+            legacy[8] = 1;
+            let mut table = [0xee; 5];
+            let st = capability_control(
+                &mut node,
+                &mut super::channel::NoEngine,
+                &call,
+                [owner, device],
+                0x0080_1b01,
+                &mut legacy,
+                &mut table,
+            );
+            assert_eq!(st, rc);
+            assert_eq!(table, params[..5]);
+        }
         (rc, <[u8; 5]>::try_from(&params[..5]).unwrap())
     };
     let ask = |fuse, strap, flags| ask_chip(0x1400_00a1, 0x1db5_10de, fuse, strap, flags);
@@ -42340,6 +42358,49 @@ fn nvenc_caps_v2_of_gv100_come_from_the_fuse_the_strap_and_the_vbios() {
         ask_chip(0x1340_00a1, 0x1bb3_10de, 0, 0xbadf_5040, Some(0)),
         refused
     );
+}
+
+#[test]
+fn msenc_caps_v1_table_validates_sizes_and_nested_plan_caps_r580() {
+    use super::gpu::{msenc_caps_v1_table, CMD_MSENC_GET_CAPS, MSENC_CAPS_TBL_SIZE};
+
+    let short_params = [0u8; 12];
+    let mut nested = [0xa5u8; 8];
+    assert_eq!(
+        msenc_caps_v1_table(&short_params, &mut nested),
+        Err(status::INVALID_PARAM_STRUCT)
+    );
+
+    let mut top = [0u8; 32];
+    top[8..12].copy_from_slice(&CMD_MSENC_GET_CAPS.to_le_bytes());
+    top[24..28].copy_from_slice(&16u32.to_le_bytes());
+    for (size, ptr, expected) in [
+        (0u32, 0u64, Err(status::INVALID_ARGUMENT)),
+        (1, 0x1000, Err(status::INVALID_ARGUMENT)),
+        (4, 0x1000, Err(status::INVALID_ARGUMENT)),
+        (5, 0, Err(status::INVALID_ARGUMENT)),
+        (6, 0, Err(status::OUT_OF_RANGE)),
+        (8, 0x1000, Err(status::OUT_OF_RANGE)),
+        (65, 0x1000, Err(status::OUT_OF_RANGE)),
+        (5, 0x1000, Ok(MSENC_CAPS_TBL_SIZE)),
+    ] {
+        let mut params = [0u8; 16];
+        params[0..4].copy_from_slice(&size.to_le_bytes());
+        params[8..16].copy_from_slice(&ptr.to_le_bytes());
+        let plan_len = Node::nested_plan(&top, &params).map_or(0, |plan| plan.len);
+        assert_eq!(
+            plan_len,
+            if ptr != 0 && size <= MSENC_CAPS_TBL_SIZE as u32 {
+                size as usize
+            } else {
+                0
+            },
+            "R580 nested_plan size={size} ptr={ptr:#x}"
+        );
+        let mut buf = std::vec![0xa5u8; plan_len];
+        let res = msenc_caps_v1_table(&params, &mut buf).map(|slice| slice.len());
+        assert_eq!(res, expected, "size={size} ptr={ptr:#x}");
+    }
 }
 
 /// `GET_COMPUTE_POLICY_CONFIG` lists the policies of the caller's release: TIMESLICE for R580 (580.178.04

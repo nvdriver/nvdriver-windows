@@ -3482,7 +3482,9 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             && object.class == 0x2080
             && request.params_size == 16)
             || (request.cmd == 0x2080_183c && object.class == 0x2080 && request.params_size == 28)
-            || (request.cmd == 0x80_1b01 && object.class == 0x80 && request.params_size == 16)
+            || (request.cmd == crate::rmapi::gpu::CMD_MSENC_GET_CAPS
+                && object.class == 0x80
+                && request.params_size == 16)
             || (request.cmd == 0x80_1c01 && object.class == 0x80 && request.params_size == 24)
             || (request.cmd == 0x2080_2002 && object.class == 0x2080 && request.params_size == 24)
         {
