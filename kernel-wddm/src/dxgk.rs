@@ -3910,13 +3910,10 @@ unsafe fn query_segments(ctx: &WddmAdapterContext, q: &mut DxgkArgQueryAdapterIn
     let (stride, len) = match q.r#type {
         2 => (0x38, 0x38),
         5 => (0x48, 0x48),
-        _ => (
-            usize::from_le_bytes(out[0x20..0x28].try_into().unwrap()),
-            0x58,
-        ),
+        _ => (nv_win_core::le::idx::u64(out, 0x20) as usize, 0x58),
     };
     if !ptr.is_null() {
-        let count = u32::from_le_bytes(out[..4].try_into().unwrap());
+        let count = nv_win_core::le::idx::u32(out, 0);
         // Keep the FFI bounded even when a caller supplies a bad extent.
         if count < segments::COUNT
             || stride < len
@@ -4767,9 +4764,9 @@ unsafe fn layout_rm(
                 klog::record(
                     b"MemSys",
                     u64::from(status.0),
-                    u64::from_le_bytes(answer[0..8].try_into().unwrap()),
-                    u64::from_le_bytes(answer[0x10..0x18].try_into().unwrap()),
-                    u64::from_le_bytes(answer[0x18..0x20].try_into().unwrap()),
+                    nv_win_core::le::idx::u64(&answer, 0),
+                    nv_win_core::le::idx::u64(&answer, 0x10),
+                    nv_win_core::le::idx::u64(&answer, 0x18),
                 );
                 if status == nv_win_abi::NvStatus::OK {
                     ctx.memsys = answer;
@@ -4834,8 +4831,7 @@ unsafe fn create_allocation_record(
     // for the compressible kind (1419b2330). The request bits are tested
     // before normalisation, so a request that loses compression there is
     // rounded as well.
-    let compression_requested =
-        u32::from_le_bytes(pdata[0x11e..0x122].try_into().unwrap()) & 0x3000 != 0;
+    let compression_requested = nv_win_core::le::idx::u32(pdata, 0x11e) & 0x3000 != 0;
     if rm.is_some()
         && compression_requested
         && input.policy.placement.preferred & 31 == segments::LOCAL
@@ -7532,18 +7528,18 @@ unsafe extern "system" fn dxgk_ddi_submit_command_virtual(
                 umd_priv_sz as usize,
             )
         };
-        let magic = u32::from_le_bytes(pdata[0..4].try_into().unwrap());
+        let magic = nv_win_core::le::idx::u32(pdata, 0);
         if magic == nv_win_abi::wddm::NVL_ESC_SIGNATURE {
             // The effective converted record at 140e3c478 is type 1.
             kind = 1;
-            let off = u32::from_le_bytes(pdata[0x0c..0x10].try_into().unwrap()) as usize;
+            let off = nv_win_core::le::idx::u32(pdata, 0x0c) as usize;
             let h18_hdr = if pdata.len() >= 0x1c {
-                u32::from_le_bytes(pdata[0x18..0x1c].try_into().unwrap())
+                nv_win_core::le::idx::u32(pdata, 0x18)
             } else {
                 0
             };
             let h20_hdr = if pdata.len() >= 0x28 {
-                u64::from_le_bytes(pdata[0x20..0x28].try_into().unwrap())
+                nv_win_core::le::idx::u64(pdata, 0x20)
             } else {
                 0
             };
@@ -7582,7 +7578,7 @@ unsafe extern "system" fn dxgk_ddi_submit_command_virtual(
                 // - pdata[0x274]: TSG sub-channel count (0..=16)
                 // - pdata[0x27c + s*8] / pdata[0x280 + s*8]: (u32 count, u32 byte_offset) for sub-channel s
                 let redirect = if pdata.len() >= 0x168 && pdata[0x28] & 0x20 != 0 {
-                    Some(u32::from_le_bytes(pdata[0x164..0x168].try_into().unwrap()))
+                    Some(nv_win_core::le::idx::u32(pdata, 0x164))
                 } else {
                     None
                 };
@@ -7609,12 +7605,12 @@ unsafe extern "system" fn dxgk_ddi_submit_command_virtual(
                     GpContext::default()
                 };
                 let h18 = if pdata.len() >= 0x1c {
-                    u32::from_le_bytes(pdata[0x18..0x1c].try_into().unwrap())
+                    nv_win_core::le::idx::u32(pdata, 0x18)
                 } else {
                     0
                 };
                 let h20 = if pdata.len() >= 0x28 {
-                    u64::from_le_bytes(pdata[0x20..0x28].try_into().unwrap())
+                    nv_win_core::le::idx::u64(pdata, 0x20)
                 } else {
                     0
                 };
@@ -7651,7 +7647,7 @@ unsafe extern "system" fn dxgk_ddi_submit_command_virtual(
                     }
                     // Multi-subchannel TSG table at pdata[0x274..] for ALL nodes (0x140e5920b..0x140e59597).
                     if group && pdata.len() >= 0x284 {
-                        let sub_n = u32::from_le_bytes(pdata[0x274..0x278].try_into().unwrap());
+                        let sub_n = nv_win_core::le::idx::u32(pdata, 0x274);
                         if sub_n != 0 && route.mode == 1 && !indexed {
                             return NtStatus::INVALID_PARAMETER.raw();
                         }
@@ -7659,12 +7655,8 @@ unsafe extern "system" fn dxgk_ddi_submit_command_virtual(
                             let lim = sub_n as usize;
                             let mut s = 0usize;
                             while s < lim && 0x284 + s * 8 <= pdata.len() {
-                                let sc = u32::from_le_bytes(
-                                    pdata[0x27c + s * 8..0x280 + s * 8].try_into().unwrap(),
-                                );
-                                let so = u32::from_le_bytes(
-                                    pdata[0x280 + s * 8..0x284 + s * 8].try_into().unwrap(),
-                                ) & !7u32;
+                                let sc = nv_win_core::le::idx::u32(pdata, 0x27c + s * 8);
+                                let so = nv_win_core::le::idx::u32(pdata, 0x280 + s * 8) & !7u32;
                                 d3d_sub_counts[s] = sc;
                                 d3d_sub_offsets[s] = so;
                                 if sc > 0 && (s > 0 || d3d_gp_count == 0) {
@@ -7676,9 +7668,9 @@ unsafe extern "system" fn dxgk_ddi_submit_command_virtual(
                         }
                     }
                 } else if pdata.len() >= 0x278 {
-                    let first_pre = u64::from_le_bytes(pdata[0x170..0x178].try_into().unwrap());
-                    let last_pre = u32::from_le_bytes(pdata[0x270..0x274].try_into().unwrap());
-                    let sub_n = u32::from_le_bytes(pdata[0x274..0x278].try_into().unwrap());
+                    let first_pre = nv_win_core::le::idx::u64(pdata, 0x170);
+                    let last_pre = nv_win_core::le::idx::u32(pdata, 0x270);
+                    let sub_n = nv_win_core::le::idx::u32(pdata, 0x274);
                     if first_pre != 0 || last_pre != 0 || sub_n != 0 || h18 != 0 {
                         klog::record(
                             b"D3dNo20",
@@ -8830,13 +8822,13 @@ unsafe fn dxgk_try_caps_v1(ctx_ptr: *mut WddmAdapterContext, buf: &mut [u8]) -> 
     if buf.len() < 0x44 {
         return None;
     }
-    let eid = u32::from_le_bytes(buf[0x10..0x14].try_into().unwrap());
-    let cmd = u32::from_le_bytes(buf[0x38..0x3c].try_into().unwrap());
+    let eid = nv_win_core::le::idx::u32(buf, 0x10);
+    let cmd = nv_win_core::le::idx::u32(buf, 0x38);
     let spec = caps_v1::lookup_caps_v1(cmd)?;
-    let h_client = u32::from_le_bytes(buf[0x30..0x34].try_into().unwrap());
-    let h_object = u32::from_le_bytes(buf[0x34..0x38].try_into().unwrap());
+    let h_client = nv_win_core::le::idx::u32(buf, 0x30);
+    let h_object = nv_win_core::le::idx::u32(buf, 0x34);
     if eid == 0x0500_002b {
-        let psize = u32::from_le_bytes(buf[0x3c..0x40].try_into().unwrap()) as usize;
+        let psize = nv_win_core::le::idx::u32(buf, 0x3c) as usize;
         let rm_st = if psize != spec.v1_size || 0x44usize.saturating_add(psize) > buf.len() {
             caps_v1::INVALID_PARAM_STRUCT
         } else {
@@ -8857,8 +8849,8 @@ unsafe fn dxgk_try_caps_v1(ctx_ptr: *mut WddmAdapterContext, buf: &mut [u8]) -> 
         return Some(NtStatus::SUCCESS.raw());
     }
     if eid == 0x0500_0024 && buf.len() >= 0x50 {
-        let params_uptr = u64::from_le_bytes(buf[0x40..0x48].try_into().unwrap());
-        let psize = u32::from_le_bytes(buf[0x48..0x4c].try_into().unwrap()) as usize;
+        let params_uptr = nv_win_core::le::idx::u64(buf, 0x40);
+        let psize = nv_win_core::le::idx::u32(buf, 0x48) as usize;
         let rm_st = if psize != spec.v1_size || psize > 24 {
             caps_v1::INVALID_PARAM_STRUCT
         } else {
@@ -8897,20 +8889,19 @@ unsafe fn dxgk_try_i2c_transaction(
     buf: &mut [u8],
 ) -> Option<i32> {
     use nv_win_core::gpu::hwmon_12vhpwr as i2c;
-    if buf.len() < 0x44
-        || u32::from_le_bytes(buf[0..4].try_into().unwrap()) != nv_win_abi::wddm::NVL_ESC_SIGNATURE
+    if buf.len() < 0x44 || nv_win_core::le::idx::u32(buf, 0) != nv_win_abi::wddm::NVL_ESC_SIGNATURE
     {
         return None;
     }
-    let eid = u32::from_le_bytes(buf[0x10..0x14].try_into().unwrap());
-    let cmd = u32::from_le_bytes(buf[0x38..0x3c].try_into().unwrap());
+    let eid = nv_win_core::le::idx::u32(buf, 0x10);
+    let cmd = nv_win_core::le::idx::u32(buf, 0x38);
     if cmd != i2c::CMD_I2C_TRANSACTION {
         return None;
     }
-    let h_client = u32::from_le_bytes(buf[0x30..0x34].try_into().unwrap());
-    let h_object = u32::from_le_bytes(buf[0x34..0x38].try_into().unwrap());
+    let h_client = nv_win_core::le::idx::u32(buf, 0x30);
+    let h_object = nv_win_core::le::idx::u32(buf, 0x34);
     if eid == 0x0500_002b {
-        let psize = u32::from_le_bytes(buf[0x3c..0x40].try_into().unwrap()) as usize;
+        let psize = nv_win_core::le::idx::u32(buf, 0x3c) as usize;
         let params_opt = if psize == i2c::NV402C_CTRL_I2C_TRANSACTION_PARAMS_BYTES
             && 0x44usize.saturating_add(psize) <= buf.len()
         {
@@ -8933,8 +8924,8 @@ unsafe fn dxgk_try_i2c_transaction(
         return Some(NtStatus::SUCCESS.raw());
     }
     if eid == 0x0500_0024 && buf.len() >= 0x50 {
-        let params_uptr = u64::from_le_bytes(buf[0x40..0x48].try_into().unwrap());
-        let psize = u32::from_le_bytes(buf[0x48..0x4c].try_into().unwrap()) as usize;
+        let params_uptr = nv_win_core::le::idx::u64(buf, 0x40);
+        let psize = nv_win_core::le::idx::u32(buf, 0x48) as usize;
         let mut pbuf = [0u8; i2c::NV402C_CTRL_I2C_TRANSACTION_PARAMS_BYTES];
         let params_opt = if psize != i2c::NV402C_CTRL_I2C_TRANSACTION_PARAMS_BYTES {
             Some(&[][..])
@@ -9011,14 +9002,14 @@ unsafe extern "system" fn dxgk_ddi_escape(
     // parameter is touched.
     let mut caller_admin = false;
     if buf.len() >= 0x3c {
-        let eid = u32::from_le_bytes(buf[0x10..0x14].try_into().unwrap());
+        let eid = nv_win_core::le::idx::u32(buf, 0x10);
         let status_off = match eid {
             0x0500_002b => 0x40usize,
             0x0500_0024 => 0x4c,
             _ => 0,
         };
         if status_off != 0 {
-            let cmd = u32::from_le_bytes(buf[0x38..0x3c].try_into().unwrap());
+            let cmd = nv_win_core::le::idx::u32(buf, 0x38);
             if nv_win_core::rmapi::set_gate::is_set_control(cmd) {
                 let admin = crate::nt::caller_is_administrator();
                 if let Err(st) = nv_win_core::rmapi::set_gate::caller_may_send(cmd, admin) {
@@ -9038,21 +9029,21 @@ unsafe extern "system" fn dxgk_ddi_escape(
     // Handle pointer-bearing `NV2080_CTRL_CMD_GR_GET_INFO` (`0x2080_1201`) at PASSIVE_LEVEL
     // before raising to DISPATCH_LEVEL (for both RM_CONTROL 0x0500_0024 and RM_CONTROL_INLINE 0x0500_002b).
     if buf.len() >= 0x50 {
-        let eid = u32::from_le_bytes(buf[0x10..0x14].try_into().unwrap());
+        let eid = nv_win_core::le::idx::u32(buf, 0x10);
         let (gr_cnt, gr_uptr, status_off) = if eid == 0x0500_002b && buf.len() >= 0x54 {
-            let cmd = u32::from_le_bytes(buf[0x38..0x3c].try_into().unwrap());
-            let psize = u32::from_le_bytes(buf[0x3c..0x40].try_into().unwrap()) as usize;
+            let cmd = nv_win_core::le::idx::u32(buf, 0x38);
+            let psize = nv_win_core::le::idx::u32(buf, 0x3c) as usize;
             if cmd == 0x2080_1201 && psize >= 16 {
-                let cnt = u32::from_le_bytes(buf[0x44..0x48].try_into().unwrap()) as usize;
-                let uptr = u64::from_le_bytes(buf[0x4c..0x54].try_into().unwrap());
+                let cnt = nv_win_core::le::idx::u32(buf, 0x44) as usize;
+                let uptr = nv_win_core::le::idx::u64(buf, 0x4c);
                 (cnt, uptr, 0x40usize)
             } else {
                 (0, 0, 0)
             }
         } else if eid == 0x0500_0024 && buf.len() >= 0x50 {
-            let cmd = u32::from_le_bytes(buf[0x38..0x3c].try_into().unwrap());
-            let params_uptr = u64::from_le_bytes(buf[0x40..0x48].try_into().unwrap());
-            let psize = u32::from_le_bytes(buf[0x48..0x4c].try_into().unwrap()) as usize;
+            let cmd = nv_win_core::le::idx::u32(buf, 0x38);
+            let params_uptr = nv_win_core::le::idx::u64(buf, 0x40);
+            let psize = nv_win_core::le::idx::u32(buf, 0x48) as usize;
             if cmd == 0x2080_1201
                 && psize >= 16
                 && (0x10000..0x0000_7fff_ffff_0000).contains(&params_uptr)
@@ -9061,8 +9052,8 @@ unsafe extern "system" fn dxgk_ddi_escape(
                 unsafe {
                     core::ptr::copy_nonoverlapping(params_uptr as *const u8, hdr16.as_mut_ptr(), 16)
                 };
-                let cnt = u32::from_le_bytes(hdr16[0..4].try_into().unwrap()) as usize;
-                let uptr = u64::from_le_bytes(hdr16[8..16].try_into().unwrap());
+                let cnt = nv_win_core::le::idx::u32(&hdr16, 0) as usize;
+                let uptr = nv_win_core::le::idx::u64(&hdr16, 8);
                 (cnt, uptr, 0x4cusize)
             } else {
                 (0, 0, 0)
@@ -9071,8 +9062,8 @@ unsafe extern "system" fn dxgk_ddi_escape(
             (0, 0, 0)
         };
         if (1..=64).contains(&gr_cnt) && (0x10000..0x0000_7fff_ffff_0000).contains(&gr_uptr) {
-            let h_client = u32::from_le_bytes(buf[0x30..0x34].try_into().unwrap());
-            let h_object = u32::from_le_bytes(buf[0x34..0x38].try_into().unwrap());
+            let h_client = nv_win_core::le::idx::u32(buf, 0x30);
+            let h_object = nv_win_core::le::idx::u32(buf, 0x34);
             let handle_check = {
                 let _state_guard =
                     unsafe { (&*(&raw const (*ctx_ptr).state_lock)).lock_raise_to_dpc() };
@@ -9109,13 +9100,13 @@ unsafe extern "system" fn dxgk_ddi_escape(
     // Handle pointer-bearing `NV2080_CTRL_CMD_GPU_GET_ENGINES` (`0x2080_0123`, 16 B) at
     // PASSIVE_LEVEL before raising to DISPATCH_LEVEL (both 0x0500_002b and 0x0500_0024, #297).
     if buf.len() >= 0x50 {
-        let eid = u32::from_le_bytes(buf[0x10..0x14].try_into().unwrap());
-        let cmd = u32::from_le_bytes(buf[0x38..0x3c].try_into().unwrap());
+        let eid = nv_win_core::le::idx::u32(buf, 0x10);
+        let cmd = nv_win_core::le::idx::u32(buf, 0x38);
         if cmd == 0x2080_0123 {
-            let h_client = u32::from_le_bytes(buf[0x30..0x34].try_into().unwrap());
-            let h_object = u32::from_le_bytes(buf[0x34..0x38].try_into().unwrap());
+            let h_client = nv_win_core::le::idx::u32(buf, 0x30);
+            let h_object = nv_win_core::le::idx::u32(buf, 0x34);
             if eid == 0x0500_002b && buf.len() >= 0x54 {
-                let psize = u32::from_le_bytes(buf[0x3c..0x40].try_into().unwrap()) as usize;
+                let psize = nv_win_core::le::idx::u32(buf, 0x3c) as usize;
                 if psize == 16 {
                     let rm_st = unsafe {
                         crate::admin::admin_gpu_get_engines_v1(
@@ -9131,8 +9122,8 @@ unsafe extern "system" fn dxgk_ddi_escape(
                     return NtStatus::SUCCESS.raw();
                 }
             } else if eid == 0x0500_0024 {
-                let params_uptr = u64::from_le_bytes(buf[0x40..0x48].try_into().unwrap());
-                let psize = u32::from_le_bytes(buf[0x48..0x4c].try_into().unwrap()) as usize;
+                let params_uptr = nv_win_core::le::idx::u64(buf, 0x40);
+                let psize = nv_win_core::le::idx::u32(buf, 0x48) as usize;
                 if psize == 16 {
                     let mut p16 = [0u8; 16];
                     let mut rm_st = if unsafe { crate::nt::copy_from_user(params_uptr, &mut p16) } {
@@ -9175,10 +9166,10 @@ unsafe extern "system" fn dxgk_ddi_escape(
     // `NV2080_CTRL_CMD_CLK_GET_INFO` (`0x2080_1002`) at PASSIVE_LEVEL for D3DKMTEscape callers
     // (such as `nvml.dll` / `nvidia-smi` / `nvcuda64.dll`).
     if buf.len() >= 0x50 {
-        let eid = u32::from_le_bytes(buf[0x10..0x14].try_into().unwrap());
+        let eid = nv_win_core::le::idx::u32(buf, 0x10);
         let (esc_cmd, hdr16, status_off) = if eid == 0x0500_002b && buf.len() >= 0x54 {
-            let cmd = u32::from_le_bytes(buf[0x38..0x3c].try_into().unwrap());
-            let psize = u32::from_le_bytes(buf[0x3c..0x40].try_into().unwrap()) as usize;
+            let cmd = nv_win_core::le::idx::u32(buf, 0x38);
+            let psize = nv_win_core::le::idx::u32(buf, 0x3c) as usize;
             if (cmd == 0x2080_1802 || cmd == 0x2080_1002) && psize >= 16 {
                 let mut h = [0u8; 16];
                 h.copy_from_slice(&buf[0x44..0x54]);
@@ -9187,9 +9178,9 @@ unsafe extern "system" fn dxgk_ddi_escape(
                 (0, [0u8; 16], 0)
             }
         } else if eid == 0x0500_0024 && buf.len() >= 0x50 {
-            let cmd = u32::from_le_bytes(buf[0x38..0x3c].try_into().unwrap());
-            let params_uptr = u64::from_le_bytes(buf[0x40..0x48].try_into().unwrap());
-            let psize = u32::from_le_bytes(buf[0x48..0x4c].try_into().unwrap()) as usize;
+            let cmd = nv_win_core::le::idx::u32(buf, 0x38);
+            let params_uptr = nv_win_core::le::idx::u64(buf, 0x40);
+            let psize = nv_win_core::le::idx::u32(buf, 0x48) as usize;
             if (cmd == 0x2080_1802 || cmd == 0x2080_1002)
                 && psize >= 16
                 && (0x10000..0x0000_7fff_ffff_0000).contains(&params_uptr)
@@ -9206,10 +9197,10 @@ unsafe extern "system" fn dxgk_ddi_escape(
             (0, [0u8; 16], 0)
         };
         if esc_cmd == 0x2080_1802 {
-            let h_client = u32::from_le_bytes(buf[0x30..0x34].try_into().unwrap());
-            let h_object = u32::from_le_bytes(buf[0x34..0x38].try_into().unwrap());
-            let cnt = u32::from_le_bytes(hdr16[0..4].try_into().unwrap()) as usize;
-            let uptr = u64::from_le_bytes(hdr16[8..16].try_into().unwrap());
+            let h_client = nv_win_core::le::idx::u32(buf, 0x30);
+            let h_object = nv_win_core::le::idx::u32(buf, 0x34);
+            let cnt = nv_win_core::le::idx::u32(&hdr16, 0) as usize;
+            let uptr = nv_win_core::le::idx::u64(&hdr16, 8);
             if (1..=52).contains(&cnt) && (0x10000..0x0000_7fff_ffff_0000).contains(&uptr) {
                 const BUS_V2_SIZE: usize = 4 + 52 * 8;
                 let vp =
@@ -9275,10 +9266,10 @@ unsafe extern "system" fn dxgk_ddi_escape(
         } else if esc_cmd == 0x2080_1002
             && !unsafe { (&raw const (*ctx_ptr).gsp_session).read() }.is_null()
         {
-            let h_client = u32::from_le_bytes(buf[0x30..0x34].try_into().unwrap());
-            let h_object = u32::from_le_bytes(buf[0x34..0x38].try_into().unwrap());
-            let cnt = u32::from_le_bytes(hdr16[4..8].try_into().unwrap()) as usize;
-            let uptr = u64::from_le_bytes(hdr16[8..16].try_into().unwrap());
+            let h_client = nv_win_core::le::idx::u32(buf, 0x30);
+            let h_object = nv_win_core::le::idx::u32(buf, 0x34);
+            let cnt = nv_win_core::le::idx::u32(&hdr16, 4) as usize;
+            let uptr = nv_win_core::le::idx::u64(&hdr16, 8);
             if (1..=32).contains(&cnt) && (0x10000..0x0000_7fff_ffff_0000).contains(&uptr) {
                 // R620 `0x2080_1037` (`0x1788` B, REA 1030 `clocks1030.out:37`):
                 // input `+0x14 = 1`, output kHz at `+0x20` (GPC), `+0x24` (MCLK), `+0x28` (VIDEO).
@@ -9312,9 +9303,9 @@ unsafe extern "system" fn dxgk_ddi_escape(
                         }
                     };
                     if rm_st == nv_win_abi::NvStatus::OK {
-                        let gpc_khz = u32::from_le_bytes(vslice[0x20..0x24].try_into().unwrap());
-                        let mclk_khz = u32::from_le_bytes(vslice[0x24..0x28].try_into().unwrap());
-                        let vid_khz = u32::from_le_bytes(vslice[0x28..0x2c].try_into().unwrap());
+                        let gpc_khz = nv_win_core::le::idx::u32(vslice, 0x20);
+                        let mclk_khz = nv_win_core::le::idx::u32(vslice, 0x24);
+                        let vid_khz = nv_win_core::le::idx::u32(vslice, 0x28);
                         let mut entry = [0u8; 28];
                         for i in 0..cnt {
                             let ea = uptr.wrapping_add((i * 28) as u64);
@@ -9325,7 +9316,7 @@ unsafe extern "system" fn dxgk_ddi_escape(
                                     28,
                                 );
                             }
-                            let dom = u32::from_le_bytes(entry[4..8].try_into().unwrap());
+                            let dom = nv_win_core::le::idx::u32(&entry, 4);
                             let freq_khz = match dom {
                                 0x0000_0020 | 0x0000_0040 => mclk_khz,
                                 0x0000_0001 | 0x0000_0080 | 0x0001_0000 => gpc_khz,
@@ -9350,13 +9341,13 @@ unsafe extern "system" fn dxgk_ddi_escape(
     // (`0x0500_0024`, used by `nvEncodeAPI64.dll`, `nvcuvid.dll`, and legacy RM clients):
     // bounce `params` into an inline `0x0500_002b` buffer so live GSP-RM + local RM controls work.
     if buf.len() >= 0x50 {
-        let eid = u32::from_le_bytes(buf[0x10..0x14].try_into().unwrap());
+        let eid = nv_win_core::le::idx::u32(buf, 0x10);
         if eid == 0x0500_0024 {
-            let h_client = u32::from_le_bytes(buf[0x30..0x34].try_into().unwrap());
-            let h_object = u32::from_le_bytes(buf[0x34..0x38].try_into().unwrap());
-            let cmd = u32::from_le_bytes(buf[0x38..0x3c].try_into().unwrap());
-            let params_uptr = u64::from_le_bytes(buf[0x40..0x48].try_into().unwrap());
-            let psize = u32::from_le_bytes(buf[0x48..0x4c].try_into().unwrap()) as usize;
+            let h_client = nv_win_core::le::idx::u32(buf, 0x30);
+            let h_object = nv_win_core::le::idx::u32(buf, 0x34);
+            let cmd = nv_win_core::le::idx::u32(buf, 0x38);
+            let params_uptr = nv_win_core::le::idx::u64(buf, 0x40);
+            let psize = nv_win_core::le::idx::u32(buf, 0x48) as usize;
             let uptr_ok = psize == 0 || (0x10000..0x0000_7fff_ffff_0000).contains(&params_uptr);
             if psize <= 65536 && uptr_ok {
                 let total = 0x44 + psize;
@@ -9403,7 +9394,7 @@ unsafe extern "system" fn dxgk_ddi_escape(
                             })
                         }
                     };
-                    let rm_st = u32::from_le_bytes(bslice[0x40..0x44].try_into().unwrap());
+                    let rm_st = nv_win_core::le::idx::u32(bslice, 0x40);
                     // Stock leaves the caller's parameters untouched when an out-of-line
                     // control fails (#212, measured on 621.47).
                     if psize > 0 && nv_win_core::rmapi::stock_local::pointer_form_copies_back(rm_st)
@@ -9416,7 +9407,7 @@ unsafe extern "system" fn dxgk_ddi_escape(
                             );
                         }
                     }
-                    let esc_st = u32::from_le_bytes(bslice[0x2c..0x30].try_into().unwrap());
+                    let esc_st = nv_win_core::le::idx::u32(bslice, 0x2c);
                     if rm_st != 0 {
                         klog::record(
                             b"Esc2bSt",
@@ -9444,17 +9435,15 @@ unsafe extern "system" fn dxgk_ddi_escape(
     rm_server.set_resident_bytes(resident);
     let (esc_id, esc_sub) = if buf.len() >= 0x30 {
         // NvlEscapeHeader: +0x00 sig, +0x04 ver, +0x08 size, +0x0c client_sig, +0x10 escape_id
-        let eid = u32::from_le_bytes(buf[0x10..0x14].try_into().unwrap());
+        let eid = nv_win_core::le::idx::u32(buf, 0x10);
         let sub = match eid {
-            0x0500_002b | 0x0500_0024 if buf.len() >= 0x3c => {
-                u32::from_le_bytes(buf[0x38..0x3c].try_into().unwrap())
-            }
+            0x0500_002b | 0x0500_0024 if buf.len() >= 0x3c => nv_win_core::le::idx::u32(buf, 0x38),
             0x0500_0003 | 0x0500_000a | 0x0500_001d | 0x0500_0022 | 0x0500_002a
                 if buf.len() >= 0x40 =>
             {
-                u32::from_le_bytes(buf[0x3c..0x40].try_into().unwrap())
+                nv_win_core::le::idx::u32(buf, 0x3c)
             }
-            _ => u32::from_le_bytes(buf[0x00..0x04].try_into().unwrap()),
+            _ => nv_win_core::le::idx::u32(buf, 0x00),
         };
         (eid, sub)
     } else {
@@ -9484,7 +9473,7 @@ unsafe extern "system" fn dxgk_ddi_escape(
             u64::from(nv_err.0),
         );
     } else if buf.len() >= 0x30 {
-        let esc_st = u32::from_le_bytes(buf[0x2c..0x30].try_into().unwrap());
+        let esc_st = nv_win_core::le::idx::u32(buf, 0x2c);
         if esc_st != 1 {
             klog::record(
                 b"DgkEsN1",
