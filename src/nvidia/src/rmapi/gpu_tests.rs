@@ -41062,8 +41062,22 @@ fn tesla_p4_adc_devices_info_matches_stock_0x208090a0() {
     buf.fill(0xa5);
     assert!(ask(&mut p4.node, &mut eng, &mut buf) == 0 && unt(&buf));
     assert!(tesla_tables(&P4_ROM.prom()).read && tesla_tables(&P4_ROM.prom()).adc_count == 0);
+    let mut missing = tesla_subdevice(P4_IDS.0, P4_IDS.1, &P4_ROM.prom());
+    let mut missing_buf = std::vec![0xa5u8; 1704];
+    assert_eq!(
+        missing.control(CMD_CLK_90A0, &mut missing_buf),
+        status::NOT_SUPPORTED.0
+    );
+    assert!(unt(&missing_buf));
     rom[0xe04] = 0x1a; // unsupported cal_type = 1 (V20)
     assert!(tesla_tables(&rom).read && tesla_tables(&rom).adc_count == 0);
+    let mut bad_cal = tesla_subdevice(P4_IDS.0, P4_IDS.1, &rom);
+    let mut bad_cal_buf = std::vec![0xa5u8; 1704];
+    assert_eq!(
+        bad_cal.control(CMD_CLK_90A0, &mut bad_cal_buf),
+        status::NOT_SUPPORTED.0
+    );
+    assert!(unt(&bad_cal_buf));
 }
 
 fn tesla_tables_need_every_read_of(rom: &[u8]) {
