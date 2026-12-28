@@ -576,12 +576,16 @@ pub fn native_body_applies(abi: Abi, cmd: u32, size: u32) -> bool {
         // (`subdevice_ctrl_gpu_kernel.c:3291-3295`), so nvdriver's body (`state` only) matches both.
         // `0x0041_0103` (`GET_SURFACE_PHYS_ATTR`, CPU-RM local) is not in 580's table;
         // nvdriver's body is the 620.85.02 one (`gpu::surface_phys_attr`).
+        // `0x2080_132f` (`FB_STATS_GET`, 615+, flags 0x8, no ROUTE_TO_PHYSICAL) is not in 580's
+        // table; nvdriver's CPU-side body is `gpu::fb_heap_gmc::FbStats::write`.
         Abi::Gmc => {
             !gss_legacy(abi, cmd)
                 && if cmd == CMD_GPU_GET_FABRIC_PROBE_STATE {
                     size == crate::rmapi::r620_translate::SIZE_620_GPU_FABRIC_PROBE_INFO as u32
                 } else if cmd == crate::rmapi::memory::CMD_MEM_SURFACE_PHYS_ATTR {
                     size == crate::rmapi::memory::SURFACE_PHYS_ATTR_PARAMS
+                } else if cmd == crate::gpu::fb_heap_gmc::CMD_FB_STATS_GET {
+                    size == crate::gpu::fb_heap_gmc::FB_STATS_BYTES as u32
                 } else {
                     control_info_in(Abi::R580, cmd).is_some_and(|m| m.param_size == size)
                 }

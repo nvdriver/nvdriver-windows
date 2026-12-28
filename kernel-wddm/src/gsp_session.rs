@@ -2722,6 +2722,9 @@ impl GspRuntimeSession {
         if cmd == nv_win_core::rmapi::controls::cmd::NV2080_CTRL_CMD_CE_GET_CAPS_V2 {
             return self.query_ce_caps_v2(bar0, params);
         }
+        if cmd == nv_win_core::gpu::fb_heap_gmc::CMD_FB_STATS_GET {
+            return self.query_fb_stats_get(bar0, params);
+        }
         if cmd == nv_win_core::gpu::cuda_limit::CMD_PERF_CUDA_LIMIT_SET_CONTROL {
             // Caller-owned 0x0080 refcounting requires `(h_client, h_object)` via
             // `set_cuda_limit_for_caller`; never forward untranslated 0x0080_1909 flat.
@@ -3367,6 +3370,37 @@ impl GspRuntimeSession {
         };
         unsafe { ExFreePoolWithTag(raw, NVWIN_POOL_TAG) };
         Ok(st)
+    }
+
+    /// `NV2080_CTRL_CMD_FB_STATS_GET` (`0x2080_132f`, 9,728 B):
+    /// writes the global totals and CPU-RM entry from the decoded static config's FB regions
+    /// (`subdeviceCtrlCmdFbStatsGet_IMPL`, 615+), then queries GSP-RM's entry via internal
+    /// control `NV2080_CTRL_CMD_GSP_FB_STATS_GET` (`0x2080_132a`, 4,848 B).
+    #[inline(never)]
+    fn query_fb_stats_get(
+        &mut self,
+        bar0: &mut MappedBar0,
+        params: &mut [u8],
+    ) -> Result<NvStatus, NvStatus> {
+        use nv_win_core::gpu::fb_heap_gmc;
+        if !self.ready || self.static_info.internal_client == 0 || self.internal_subdevice == 0 {
+            return Err(NvStatus::NOT_SUPPORTED);
+        }
+        if params.len() != fb_heap_gmc::FB_STATS_BYTES {
+            return Ok(NvStatus(0x3a));
+        }
+        let stats = self.config.fb_stats(!self.config.is_tesla(), true, 0, 0, 0);
+        if !stats.write(params) {
+            return Ok(NvStatus(0xffff));
+        }
+        zero_bytes(&mut params[fb_heap_gmc::FB_STATS_GSP_ENTRY..]);
+        self.forward_rm_control_obj_live(
+            bar0,
+            self.static_info.internal_client,
+            self.internal_subdevice,
+            fb_heap_gmc::CMD_GSP_FB_STATS_GET,
+            &mut params[fb_heap_gmc::FB_STATS_GSP_ENTRY..],
+        )
     }
 
     /// Translates `0x2080_9004` (`NV2080_CTRL_CMD_CLK_GET_INFO_V2`, stride `0x30`) to

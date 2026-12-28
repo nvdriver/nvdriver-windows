@@ -486,19 +486,24 @@ pub struct ReservedRegions {
 }
 
 impl ReservedRegions {
+    /// Accumulates one region in GSP-RM table order.
+    pub fn add(&mut self, base: u64, limit: u64, reserved: u64, tag: u32) {
+        if reserved == 0 || limit < base {
+            return;
+        }
+        let size = (limit - base).saturating_add(1);
+        self.total = self.total.saturating_add(size);
+        if tag == REGION_TAG_NONE {
+            self.untagged = self.untagged.saturating_add(size);
+        } else if tag == REGION_TAG_GSP_CARVEOUT && self.gsp_carveout == 0 {
+            self.gsp_carveout = reserved;
+        }
+    }
+
     pub fn of(regions: &[FbRegion]) -> Self {
         let mut sum = Self::default();
         for r in regions {
-            if r.reserved == 0 || r.limit < r.base {
-                continue;
-            }
-            let size = (r.limit - r.base).saturating_add(1);
-            sum.total = sum.total.saturating_add(size);
-            if r.tag == REGION_TAG_NONE {
-                sum.untagged = sum.untagged.saturating_add(size);
-            } else if r.tag == REGION_TAG_GSP_CARVEOUT && sum.gsp_carveout == 0 {
-                sum.gsp_carveout = r.reserved;
-            }
+            sum.add(r.base, r.limit, r.reserved, r.tag);
         }
         sum
     }
@@ -606,6 +611,7 @@ impl FbStats {
             let at = 24 + (index - 1) * FB_STATS_OWNER_BYTES;
             set::u64(entry, at, used);
             set::u32(entry, at + 8, u32::from(used != 0));
+            set::u32(entry, at + 12, 0);
             set::u64(entry, at + 16, reserved);
         }
         true

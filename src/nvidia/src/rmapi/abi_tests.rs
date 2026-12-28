@@ -252,6 +252,17 @@ fn native_bodies_only_on_unchanged_blocks() {
     // with `NvU8 state` at offset 0 (`0 = UNSUPPORTED`), so nvdriver's body (`state` only) matches both layouts
     assert!(abi::native_body_applies(Abi::Gmc, 0x2080_01a3, 320));
     assert!(!abi::native_body_applies(Abi::Gmc, 0x2080_01a3, 56));
+    // FB_STATS_GET (0x2080_132f, 615+, flags 0x8, no ROUTE_TO_PHYSICAL): 9728-byte GMC native body
+    assert!(abi::native_body_applies(
+        Abi::Gmc,
+        crate::gpu::fb_heap_gmc::CMD_FB_STATS_GET,
+        crate::gpu::fb_heap_gmc::FB_STATS_BYTES as u32,
+    ));
+    assert!(!abi::native_body_applies(
+        Abi::Gmc,
+        crate::gpu::fb_heap_gmc::CMD_FB_STATS_GET,
+        crate::gpu::fb_heap_gmc::FB_STATS_BYTES as u32 - 4,
+    ));
     // the 580 interface is not affected
     assert!(abi::native_body_applies(Abi::R580, 0x2080_0110, 132));
 }

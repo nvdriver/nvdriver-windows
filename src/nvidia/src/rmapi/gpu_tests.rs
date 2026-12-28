@@ -11634,6 +11634,52 @@ fn r620_resized_controls_execute_cleanly_on_gv100() {
     assert_eq!(st_gmc, 0);
     assert_eq!(p_01a3_gmc[0], 0);
     assert!(p_01a3_gmc[1..].iter().all(|&b| b == 0xff));
+
+    // Under Abi::Gmc, 0x2080_132f (FB_STATS_GET, 9,728 B) reaches the native CPU-RM handler:
+    // without regions it answers GENERIC (0xffff); with populated FbStats it writes the CPU-RM
+    // totals/entry and clears the GSP entry tail.
+    use crate::gpu::fb_heap_gmc::{
+        cpu_rm_reserved, FbStats, PmaRegions, ReservedRegions, CMD_FB_STATS_GET, FB_STATS_BYTES,
+        FB_STATS_GSP_ENTRY,
+    };
+    crate::rmapi::abi::set_thread_override(Some(crate::rmapi::abi::Abi::Gmc));
+    let mut p_132f = std::vec![0xa5u8; FB_STATS_BYTES];
+    let st_missing = run_ctrl(&mut node, subdev, CMD_FB_STATS_GET, &mut p_132f);
+    assert_eq!(st_missing, status::GENERIC.0);
+    assert!(p_132f.iter().all(|&b| b == 0xa5));
+
+    let mut pma = PmaRegions::default();
+    pma.add_region(0, 0x5_e6f0_0000 - 1, 0, false).unwrap();
+    let stats = FbStats {
+        fb_length: 0x5_ff40_0000,
+        limit: 0,
+        regions: ReservedRegions {
+            total: 0x65a_0000 + 0xcfd_0000,
+            gsp_carveout: 0x9f0_0000,
+            untagged: 0x65a_0000,
+        },
+        cut: pma.cpu_rm_cut(0, cpu_rm_reserved(true, false), 0),
+        access_map: 0,
+        extra_context: 0,
+        used: 0x20_0000,
+    };
+    node.gpus.facts_mut(v100(0).card.gpu_id).unwrap().fb_stats = Some(stats);
+    let st_ok = run_ctrl(&mut node, subdev, CMD_FB_STATS_GET, &mut p_132f);
+    crate::rmapi::abi::set_thread_override(None);
+    assert_eq!(st_ok, 0);
+    assert_eq!(
+        u64::from_le_bytes(p_132f[0..8].try_into().unwrap()),
+        25_757_220_864
+    );
+    assert_eq!(
+        u64::from_le_bytes(p_132f[16..24].try_into().unwrap()),
+        0x9f0_0000
+    );
+    assert_eq!(
+        u64::from_le_bytes(p_132f[24..32].try_into().unwrap()),
+        0x65a_0000
+    );
+    assert!(p_132f[FB_STATS_GSP_ENTRY..].iter().all(|&b| b == 0));
 }
 
 #[test]
