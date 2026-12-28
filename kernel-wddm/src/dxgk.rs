@@ -2921,6 +2921,8 @@ unsafe fn start_runtime(
         return status.raw();
     }
     ctx.adapter.probe_vbios_version(&ctx.bar0_map);
+    ctx.rm_server
+        .probe_vbios_volt_devices(ctx.adapter.bar0.size, &ctx.bar0_map);
 
     // The live session implementation supports Blackwell2. A terminal
     // error on this path cannot fall through to adapter publication.
