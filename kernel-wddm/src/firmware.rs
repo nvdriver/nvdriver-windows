@@ -328,7 +328,8 @@ impl FirmwareResources {
 ///
 /// # Safety
 ///
-/// Must be called at `PASSIVE_LEVEL` with kernel filesystem I/O available
+/// Must be called at `PASSIVE_LEVEL` with special kernel APCs enabled (not inside
+/// a guarded/critical region) and kernel filesystem I/O available
 /// (`ZwCreateFile` / `ZwReadFile`).
 #[inline(never)]
 pub unsafe fn load_driver_store_gsp(family: ArchFamily) -> Result<FirmwareBuffer, NtStatus> {
@@ -439,7 +440,8 @@ pub unsafe fn load_driver_store_gsp(family: ArchFamily) -> Result<FirmwareBuffer
 ///
 /// # Safety
 ///
-/// Must be called at `PASSIVE_LEVEL` with kernel filesystem I/O available.
+/// Must be called at `PASSIVE_LEVEL` with special kernel APCs enabled (not inside
+/// a guarded/critical region) and kernel filesystem I/O available.
 #[inline(never)]
 pub unsafe fn load_driver_store_fmc_gb202() -> Result<FirmwareBuffer, NtStatus> {
     const FMC_PATH: [u16; 44] = [
@@ -497,7 +499,8 @@ pub unsafe fn load_driver_store_fmc_gb202() -> Result<FirmwareBuffer, NtStatus> 
 ///
 /// # Safety
 ///
-/// Must be called at `PASSIVE_LEVEL` with kernel filesystem I/O available.
+/// Must be called at `PASSIVE_LEVEL` with special kernel APCs enabled (not inside
+/// a guarded/critical region) and kernel filesystem I/O available.
 #[inline(never)]
 pub unsafe fn load_driver_store_bootloader_gb202() -> Result<FirmwareBuffer, NtStatus> {
     const BL_PATH: [u16; 52] = [
@@ -563,7 +566,8 @@ pub unsafe fn load_driver_store_bootloader_gb202() -> Result<FirmwareBuffer, NtS
 ///
 /// # Safety
 ///
-/// Must be called at `PASSIVE_LEVEL` with kernel filesystem I/O available.
+/// Must be called at `PASSIVE_LEVEL` with special kernel APCs enabled (not inside
+/// a guarded/critical region) and kernel filesystem I/O available.
 #[inline(never)]
 pub unsafe fn load_driver_store_ucodes_ga10x() -> Result<FirmwareBuffer, NtStatus> {
     const UCODES_PATH: [u16; 48] = [

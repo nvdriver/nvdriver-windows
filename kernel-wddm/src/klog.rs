@@ -226,8 +226,9 @@ pub unsafe fn write_blob_to_file(path: &[u16], data: *const u8, len: usize) -> i
 ///
 /// # Safety
 ///
-/// Must be called after [`init`] at `PASSIVE_LEVEL` with no spinlocks held
-/// (`ZwCreateFile`/`ZwWriteFile` require `PASSIVE_LEVEL` and kernel file I/O).
+/// Must be called after [`init`] at `PASSIVE_LEVEL` with special kernel APCs
+/// enabled (not inside a guarded/critical region) and no spinlocks held
+/// (`ZwCreateFile`/`ZwWriteFile` require synchronous kernel file I/O).
 #[inline(never)]
 pub unsafe fn flush_to_file() {
     const PATH_UTF16: [u16; 32] = ascii_utf16(b"\\SystemRoot\\Temp\\nvwin_klog.txt\0");
@@ -240,7 +241,8 @@ pub unsafe fn flush_to_file() {
 ///
 /// # Safety
 ///
-/// Must be called after [`init`] at `PASSIVE_LEVEL` with no spinlocks held.
+/// Must be called after [`init`] at `PASSIVE_LEVEL` with special kernel APCs
+/// enabled (not inside a guarded/critical region) and no spinlocks held.
 #[inline(never)]
 pub unsafe fn flush_to_tdr_file() {
     const PATH_UTF16: [u16; 36] = ascii_utf16(b"\\SystemRoot\\Temp\\nvwin_klog_tdr.txt\0");

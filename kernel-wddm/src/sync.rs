@@ -41,8 +41,10 @@ impl SpinLock {
     /// # Safety
     ///
     /// `self` must reside in nonpaged memory and have been initialized with
-    /// [`Self::init`]. Caller must be at `IRQL <= DISPATCH_LEVEL` and must not
-    /// recursively re-acquire the same lock or violate lock ordering.
+    /// [`Self::init`]. Caller must be at `IRQL <= DISPATCH_LEVEL`, must not
+    /// recursively re-acquire the same lock or violate lock ordering, and while
+    /// the returned guard is held (at `DISPATCH_LEVEL`) all executed code and
+    /// accessed data must remain nonpaged with no blocking waits.
     #[inline]
     pub unsafe fn lock_raise_to_dpc(&self) -> SpinLockGuard<'_> {
         let old_irql = unsafe { KeAcquireSpinLockRaiseToDpc(self.raw.get()) };
@@ -57,8 +59,10 @@ impl SpinLock {
     /// # Safety
     ///
     /// `self` must reside in nonpaged memory and have been initialized with
-    /// [`Self::init`]. Caller must already be executing at `IRQL == DISPATCH_LEVEL`
-    /// and must not recursively re-acquire the same lock.
+    /// [`Self::init`]. Caller must already be executing at `IRQL == DISPATCH_LEVEL`,
+    /// must not recursively re-acquire the same lock, and while the returned guard
+    /// is held all executed code and accessed data must remain nonpaged with no
+    /// blocking waits.
     #[inline]
     pub unsafe fn lock_at_dpc(&self) -> SpinLockDpcGuard<'_> {
         unsafe { KeAcquireSpinLockAtDpcLevel(self.raw.get()) };
