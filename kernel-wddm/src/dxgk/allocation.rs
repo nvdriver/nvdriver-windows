@@ -212,8 +212,8 @@ pub(super) unsafe fn register(
                         klog::record(
                             b"KindErr",
                             e.0 as u32 as u64,
-                            u64::from(u32::from_le_bytes(p[0x11e..0x122].try_into().unwrap())),
-                            u64::from_le_bytes(p[0x10..0x18].try_into().unwrap()),
+                            u64::from(nv_win_core::le::idx::u32(p, 0x11e)),
+                            nv_win_core::le::idx::u64(p, 0x10),
                             input.size,
                         );
                         model::kinds::PteKinds::PLAIN
@@ -236,7 +236,7 @@ pub(super) unsafe fn register(
         addr_of_mut!((*a).charge).write(accounting::Charge::default());
         (*a).owner_pid = u32::try_from(crate::process_exit::current_process()).unwrap_or(0);
         addr_of_mut!((*a).residency).write((*a).metadata.initial_residency());
-        (*a).rows = u32::from_le_bytes(p[0x6a..0x6e].try_into().unwrap());
+        (*a).rows = nv_win_core::le::idx::u32(p, 0x6a);
         (*a).metadata.publish(&(*a).input, p);
         (*a).mutex.init();
         addr_of_mut!((*a).refs).write(model::References::construction());

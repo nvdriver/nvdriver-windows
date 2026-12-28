@@ -3394,23 +3394,23 @@ impl GspRuntimeSession {
             buf,
         );
         if matches!(res, Ok(NvStatus::OK)) {
-            let gpc_khz = u32::from_le_bytes(buf[0x20..0x24].try_into().unwrap());
-            let mclk_khz = u32::from_le_bytes(buf[0x24..0x28].try_into().unwrap());
-            let vid_khz = u32::from_le_bytes(buf[0x28..0x2c].try_into().unwrap());
-            let count = u32::from_le_bytes(params[4..8].try_into().unwrap()).min(32) as usize;
+            let gpc_khz = nv_win_core::le::idx::u32(buf, 0x20);
+            let mclk_khz = nv_win_core::le::idx::u32(buf, 0x24);
+            let vid_khz = nv_win_core::le::idx::u32(buf, 0x28);
+            let count = nv_win_core::le::idx::u32(params, 4).min(32) as usize;
             for i in 0..count {
                 let base = 8 + i * 0x30;
                 if base + 0x30 > params.len() {
                     break;
                 }
-                let rm_dom = u32::from_le_bytes(params[base + 4..base + 8].try_into().unwrap());
+                let rm_dom = nv_win_core::le::idx::u32(params, base + 4);
                 let freq = match rm_dom {
                     0x0000_0001 | 0x0000_1000 => gpc_khz,
                     0x0000_0010 => mclk_khz,
                     0x0010_0000 => vid_khz,
                     _ => 0,
                 };
-                params[base + 8..base + 12].copy_from_slice(&freq.to_le_bytes());
+                nv_win_core::le::idx::put_u32(params, base + 8, freq);
             }
         }
         unsafe { ExFreePoolWithTag(raw, NVWIN_POOL_TAG) };
@@ -3589,10 +3589,10 @@ impl GspRuntimeSession {
         }
         let buf = &mut params_buf[..THERM_POLICY_STATUS_LEN];
         zero_bytes(buf);
-        buf[0..4].copy_from_slice(&0x3u32.to_le_bytes());
+        nv_win_core::le::idx::put_u32(buf, 0, 0x3);
         match self.forward_rm_control_live(bar0, THERM_POLICY_STATUS_CMD, buf) {
             Ok(NvStatus::OK) => {
-                let t_limit_24_8 = i32::from_le_bytes(buf[0x2e0..0x2e4].try_into().unwrap());
+                let t_limit_24_8 = nv_win_core::le::idx::u32(buf, 0x2e0) as i32;
                 if t_limit_24_8 <= 0 || t_limit_24_8 > 100 * 256 {
                     return None;
                 }
