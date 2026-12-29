@@ -58,11 +58,11 @@ impl PascalDevinitChip {
     }
 
     /// Mapping from verified PCI device IDs to their expected Pascal `PMC_BOOT_0` architecture:
-    /// GTX 1080 Ti (`0x1b06`, GP102), GTX 1070 (`0x1b81`, GP104), Tesla P4 (`0x1bb3`, GP104),
-    /// and Quadro P400 (`0x1cb3`, GP107).
+    /// GTX 1080 Ti (`0x1b06`, GP102), Tesla P40 (`0x1b38`, GP102), GTX 1070 (`0x1b81`, GP104),
+    /// Tesla P4 (`0x1bb3`, GP104), and Quadro P400 (`0x1cb3`, GP107).
     pub const fn verified_chip_for_device(device: u16) -> Option<Self> {
         match device {
-            0x1b06 => Some(Self::Gp102),
+            0x1b06 | 0x1b38 => Some(Self::Gp102),
             0x1b81 | 0x1bb3 => Some(Self::Gp104),
             0x1cb3 => Some(Self::Gp107),
             _ => None,
