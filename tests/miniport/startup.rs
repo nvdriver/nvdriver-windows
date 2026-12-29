@@ -356,7 +356,10 @@ fn worker_failure_unwinds_registration_before_output_publication() {
             let mut children = 29;
             let failure = NtStatus::NO_MEMORY.raw();
             fail_create(failure);
-            let status = unsafe { finish_start(from_mut(ctx), 0, &mut sources, &mut children) };
+            let status = {
+                let _active = crate::host::lock_active_adapter_ctx();
+                unsafe { finish_start(from_mut(ctx), 0, &mut sources, &mut children) }
+            };
             assert_eq!(calls(), ["create"]);
             assert_eq!(
                 status,
@@ -392,18 +395,23 @@ fn startup_transaction_distinguishes_setup_failure_from_worker_readiness() {
         let mut children = 100;
         assert_eq!(begin(ctx), Ok(true));
         let failure = NtStatus::REVISION_MISMATCH.raw();
-        assert_eq!(
-            unsafe { finish_start(from_mut(ctx), failure, &mut sources, &mut children) },
-            failure
-        );
+        let fail_status = {
+            let _active = crate::host::lock_active_adapter_ctx();
+            unsafe { finish_start(from_mut(ctx), failure, &mut sources, &mut children) }
+        };
+        assert_eq!(fail_status, failure);
         assert!(calls().is_empty());
         assert_eq!((sources, children), (42, 100));
         assert_eq!(pool_balance(), initial + 1);
         assert_eq!(begin(ctx), Ok(true));
         let ptr = from_mut(ctx);
-        let status = unsafe { finish_start(ptr, 0, &mut sources, &mut children) };
-        let bound = unsafe { (*ptr).access.bound() };
-        let stop = unsafe { dxgk_ddi_stop_device(ptr.cast()) };
+        let (status, bound, stop) = {
+            let _active = crate::host::lock_active_adapter_ctx();
+            let status = unsafe { finish_start(ptr, 0, &mut sources, &mut children) };
+            let bound = unsafe { (*ptr).access.bound() };
+            let stop = unsafe { dxgk_ddi_stop_device(ptr.cast()) };
+            (status, bound, stop)
+        };
         assert_eq!((status, bound, stop), (0, true, 0));
         assert_eq!((sources, children), (1, 1));
         assert_eq!(calls(), ["create", "wait", "ready", "join", "close"]);

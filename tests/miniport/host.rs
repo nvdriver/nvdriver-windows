@@ -44,6 +44,16 @@ pub fn trace_end() -> std::vec::Vec<Event> {
     TRACE.with_borrow_mut(|t| t.take().unwrap())
 }
 
+static ACTIVE_ADAPTER_CTX_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Serializes offline tests that publish or clear the process-global
+/// `admin::ACTIVE_ADAPTER_CTX` pointer (directly or via `finish_start`).
+pub(crate) fn lock_active_adapter_ctx() -> std::sync::MutexGuard<'static, ()> {
+    ACTIVE_ADAPTER_CTX_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+}
+
 std::thread_local! {
     static MAPPING: core::cell::Cell<(*mut u8, usize)> = const {core::cell::Cell::new((core::ptr::null_mut(),0))};
     static REPLIES: core::cell::Cell<Option<(u32, u64)>> = const {core::cell::Cell::new(None)};

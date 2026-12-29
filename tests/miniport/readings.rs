@@ -237,14 +237,12 @@ fn objects(s: &mut RmServer, pid: u64, requested: u32) -> u32 {
     c
 }
 
-static ACTIVE_CTX_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-struct ActiveCtxGuard<'a> {
+struct ActiveCtxGuard {
     ctx: *mut WddmAdapterContext,
-    _lock: std::sync::MutexGuard<'a, ()>,
+    _lock: std::sync::MutexGuard<'static, ()>,
 }
 
-impl Drop for ActiveCtxGuard<'_> {
+impl Drop for ActiveCtxGuard {
     fn drop(&mut self) {
         unsafe { crate::admin::clear_active_adapter_ctx(self.ctx) };
     }
@@ -262,7 +260,7 @@ fn escape<T: Wire>(ctx: &mut WddmAdapterContext, id: u32, p: T) -> T {
     args.private_driver_data_size = n as u32;
     let ptr = core::ptr::from_mut(ctx);
     let st = {
-        let lock = ACTIVE_CTX_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let lock = crate::host::lock_active_adapter_ctx();
         crate::admin::set_active_adapter_ctx(ptr);
         let _active = ActiveCtxGuard {
             ctx: ptr,
