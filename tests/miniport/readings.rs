@@ -5,46 +5,95 @@ use crate::gsp_session::GspRuntimeSession;
 use core::cell::Cell;
 use nv_win_core::rmapi::rm_class;
 
-const SECTION: Handle = 0x15310usize as Handle;
-const OBJECT: Pvoid = 0x15320usize as Pvoid;
+const SLOTS: usize = 2;
+const SECTION: usize = 0x15310;
+const OBJECT: usize = 0x15320;
 const USER: usize = 0x1530_0000;
 
 #[repr(align(4096))]
 struct Page([u8; PAGE]);
 
 std::thread_local! {
-    static DATA: UnsafeCell<Page> = const { UnsafeCell::new(Page([0; PAGE])) };
+    static DATA: UnsafeCell<[Page; SLOTS]> = const {
+        UnsafeCell::new([Page([0; PAGE]), Page([0; PAGE])])
+    };
     static FAIL: Cell<u8> = const { Cell::new(0) };
-    static LIVE: Cell<u8> = const { Cell::new(0) };
+    static LIVE: Cell<[u8; SLOTS]> = const { Cell::new([0; SLOTS]) };
     static FOREIGN: Cell<bool> = const { Cell::new(false) };
 }
 
-fn system() -> Pvoid {
-    DATA.with(|page| page.get().cast())
+fn section_handle(slot: usize) -> Handle {
+    (SECTION + slot) as Handle
 }
 
-fn note(before: u8, after: u8) {
+fn section_slot(handle: Handle) -> Option<usize> {
+    let slot = (handle as usize).checked_sub(SECTION)?;
+    (slot < SLOTS).then_some(slot)
+}
+
+fn object_ptr(slot: usize) -> Pvoid {
+    (OBJECT + slot) as Pvoid
+}
+
+fn object_slot(object: Pvoid) -> Option<usize> {
+    let slot = (object as usize).checked_sub(OBJECT)?;
+    (slot < SLOTS).then_some(slot)
+}
+
+fn user_addr(slot: usize) -> usize {
+    USER + slot * PAGE
+}
+
+fn user_slot(base: Pvoid) -> Option<usize> {
+    let off = (base as usize).checked_sub(USER)?;
+    (off % PAGE == 0 && off / PAGE < SLOTS).then_some(off / PAGE)
+}
+
+fn system_slot(slot: usize) -> Pvoid {
+    DATA.with(|pages| unsafe { (*pages.get()).as_mut_ptr().add(slot).cast() })
+}
+
+fn system_slot_of(base: Pvoid) -> Option<usize> {
+    (0..SLOTS).find(|&slot| system_slot(slot) == base)
+}
+
+fn live_slot(slot: usize) -> u8 {
+    LIVE.get()[slot]
+}
+
+fn note_slot(slot: usize, before: u8, after: u8) {
     assert_eq!(SpinLock::current_irql(), nt::PASSIVE_LEVEL);
-    assert_eq!(LIVE.replace(after), before);
+    let mut state = LIVE.get();
+    assert_eq!(state[slot], before);
+    state[slot] = after;
+    LIVE.set(state);
+}
+
+fn clear_live_slot(slot: usize) -> u8 {
+    let mut state = LIVE.get();
+    let prev = state[slot];
+    state[slot] = 0;
+    LIVE.set(state);
+    prev
 }
 
 pub(crate) fn close_section(handle: Handle) -> bool {
-    if handle != SECTION {
+    let Some(slot) = section_slot(handle) else {
         return false;
-    }
-    let bits = LIVE.get();
+    };
+    let bits = live_slot(slot);
     assert_ne!(bits & 1, 0);
-    note(bits, bits & !1);
+    note_slot(slot, bits, bits & !1);
     true
 }
 
 pub(crate) fn release_section(object: Pvoid) -> bool {
-    if object != OBJECT {
+    let Some(slot) = object_slot(object) else {
         return false;
-    }
-    let bits = LIVE.get();
+    };
+    let bits = live_slot(slot);
     assert_ne!(bits & 2, 0);
-    note(bits, bits & !2);
+    note_slot(slot, bits, bits & !2);
     true
 }
 
@@ -79,8 +128,11 @@ unsafe extern "system" fn ZwCreateSection(
     if FAIL.get() == 1 {
         return -1;
     }
-    note(0, 1);
-    unsafe { out.write(SECTION) };
+    let slot = (0..SLOTS)
+        .find(|&i| live_slot(i) == 0)
+        .expect("free mock section slot");
+    note_slot(slot, 0, 1);
+    unsafe { out.write(section_handle(slot)) };
     0
 }
 
@@ -93,13 +145,14 @@ unsafe extern "system" fn ObReferenceObjectByHandle(
     out: *mut Pvoid,
     info: Pvoid,
 ) -> i32 {
-    assert_eq!((handle, access, mode), (SECTION, 0, 0));
+    let slot = section_slot(handle).expect("mock section handle");
+    assert_eq!((access, mode), (0, 0));
     assert!(ty.is_null() && info.is_null());
     if FAIL.get() == 2 {
         return -1;
     }
-    note(1, 3);
-    unsafe { out.write(OBJECT) };
+    note_slot(slot, 1, 3);
+    unsafe { out.write(object_ptr(slot)) };
     0
 }
 
@@ -109,12 +162,13 @@ unsafe extern "system" fn MmMapViewInSystemSpace(
     base: *mut Pvoid,
     size: *mut usize,
 ) -> i32 {
-    assert_eq!((object, unsafe { *size }), (OBJECT, PAGE));
+    let slot = object_slot(object).expect("mock section object");
+    assert_eq!(unsafe { *size }, PAGE);
     if FAIL.get() == 3 {
         return -1;
     }
-    note(3, 7);
-    unsafe { base.write(system()) };
+    note_slot(slot, 3, 7);
+    unsafe { base.write(system_slot(slot)) };
     0
 }
 
@@ -131,10 +185,8 @@ unsafe extern "system" fn ZwMapViewOfSection(
     allocation: u32,
     protection: u32,
 ) -> i32 {
-    assert_eq!(
-        (section, process, unsafe { *size }),
-        (SECTION, CURRENT, PAGE)
-    );
+    let slot = section_slot(section).expect("mock section handle");
+    assert_eq!((process, unsafe { *size }), (CURRENT, PAGE));
     assert!(offset.is_null() && unsafe { *base }.is_null());
     assert_eq!(
         (zero_bits, commit, inherit, allocation, protection),
@@ -143,25 +195,26 @@ unsafe extern "system" fn ZwMapViewOfSection(
     if FAIL.get() == 4 {
         return -1;
     }
-    note(5, 13);
-    unsafe { base.write(USER as Pvoid) };
+    note_slot(slot, 5, 13);
+    unsafe { base.write(user_addr(slot) as Pvoid) };
     0
 }
 
 #[unsafe(no_mangle)]
 extern "system" fn ZwUnmapViewOfSection(process: Handle, base: Pvoid) -> i32 {
-    assert_eq!((process, base as usize), (CURRENT, USER));
-    note(12, 4);
+    let slot = user_slot(base).expect("mock user view address");
+    assert_eq!(process, CURRENT);
+    note_slot(slot, 12, 4);
     0
 }
 
 #[unsafe(no_mangle)]
 unsafe extern "system" fn MmUnmapViewInSystemSpace(base: Pvoid) -> i32 {
-    assert_eq!(base, system());
+    let slot = system_slot_of(base).expect("mock system view address");
     assert!(unsafe { (*base.cast::<Page>()).0.iter().all(|b| *b == 0) });
-    let bits = LIVE.get();
+    let bits = live_slot(slot);
     assert_ne!(bits & 4, 0);
-    note(bits, bits & !4);
+    note_slot(slot, bits, bits & !4);
     0
 }
 
@@ -197,7 +250,7 @@ fn escape<T: Wire>(ctx: &mut WddmAdapterContext, id: u32, p: T) -> T {
     let ptr = core::ptr::from_mut(ctx);
     crate::admin::set_active_adapter_ctx(ptr);
     let st = unsafe { dxgk_ddi_escape(ptr.cast(), &args) };
-    crate::admin::clear_active_adapter_ctx(ptr);
+    unsafe { crate::admin::clear_active_adapter_ctx(ptr) };
     assert_eq!((st, idx::u32(&b, 0x2c)), (0, NVL_ESC_STATUS_SUCCESS));
     T::decode(&b[0x30..n]).unwrap()
 }
@@ -250,21 +303,21 @@ fn passive_map_rolls_back_failures_and_only_unmaps_the_matching_view() {
             FAIL.set(fault);
             let p = get(ctx);
             assert_eq!(
-                (p.status, p.linear_address, LIVE.get()),
+                (p.status, p.linear_address, live_slot(0)),
                 (status::NO_MEMORY.0, 0, 0)
             );
         }
         FAIL.set(0);
         let p = get(ctx);
         assert_eq!(
-            (p.status, p.linear_address, LIVE.get()),
-            (0, USER as u64, 12)
+            (p.status, p.linear_address, live_slot(0)),
+            (0, user_addr(0) as u64, 12)
         );
         assert_eq!(get(ctx).status, status::NOT_SUPPORTED.0);
         assert_eq!(poll(&mut ctx.rm_server, pid, 0x1f), status::OK);
         assert_eq!(poll(&mut ctx.rm_server, pid, 0x20), status::NOT_SUPPORTED);
         assert_eq!(poll(&mut ctx.rm_server, pid + 1, 2), status::NOT_SUPPORTED);
-        let word = |off| unsafe { system().byte_add(off).cast::<u64>().read() };
+        let word = |off| unsafe { system_slot(0).byte_add(off).cast::<u64>().read() };
         assert_eq!(word(0x908), 42);
         assert_eq!(word(0x58) >> 32, 405_000);
         assert_eq!(word(0xc70), 0);
@@ -286,10 +339,10 @@ fn passive_map_rolls_back_failures_and_only_unmaps_the_matching_view() {
             escape(ctx, esc_id::RM_UNMAP_MEMORY, unmap).status,
             status::NOT_SUPPORTED.0
         );
-        assert_eq!(LIVE.get(), 12);
+        assert_eq!(live_slot(0), 12);
         unmap.linear_address = p.linear_address;
         assert_eq!(escape(ctx, esc_id::RM_UNMAP_MEMORY, unmap).status, 0);
-        assert_eq!(LIVE.get(), 0);
+        assert_eq!(live_slot(0), 0);
         for exit in [true, false] {
             assert_eq!(get(ctx).status, 0);
             if exit {
@@ -300,9 +353,85 @@ fn passive_map_rolls_back_failures_and_only_unmaps_the_matching_view() {
                 unsafe { stop(ctx) };
             }
             // Only the OS-owned, zeroed user mapping remains until process teardown.
-            assert_eq!(LIVE.replace(0), 8);
+            assert_eq!(clear_live_slot(0), 8);
             assert_eq!(ctx.views.end.load(Ordering::Acquire), 0);
         }
+        ctx.gsp_session = null_mut();
+        unsafe { GspRuntimeSession::destroy(session) };
+    });
+}
+
+#[test]
+fn two_readers_keep_isolated_pages_across_refresh_and_retire() {
+    WddmAdapterContext::with_test_adapter(|ctx| {
+        let pid = crate::process_exit::current_process();
+        let client_a = objects(&mut ctx.rm_server, pid, 0);
+        let client_b = objects(&mut ctx.rm_server, pid, 0);
+        assert_ne!(client_a, client_b);
+        let map_a = RmMapMemory {
+            h_client: client_a,
+            h_device: 11,
+            h_memory: 13,
+            flags: 1,
+            length: 0xc70,
+            ..Default::default()
+        };
+        let map_b = RmMapMemory {
+            h_client: client_b,
+            ..map_a
+        };
+        let session = unsafe { GspRuntimeSession::alloc_uninit() };
+        ctx.gsp_session = session;
+        unsafe {
+            ctx.views.init();
+            (*session).mock_subscription();
+            (*session).mock_shared_readings(42);
+        }
+        ctx.access.bind();
+
+        let p_a = escape(ctx, esc_id::RM_MAP_MEMORY, map_a);
+        let p_b = escape(ctx, esc_id::RM_MAP_MEMORY, map_b);
+        assert_eq!((p_a.status, p_a.linear_address), (0, user_addr(0) as u64));
+        assert_eq!((p_b.status, p_b.linear_address), (0, user_addr(1) as u64));
+        assert_eq!(LIVE.get(), [12, 12]);
+        assert_ne!(system_slot(0), system_slot(1));
+
+        let word = |slot, off| unsafe { system_slot(slot).byte_add(off).cast::<u64>().read() };
+        assert_eq!((word(0, 0x908), word(1, 0x908)), (42, 42));
+
+        // Refreshing updates both isolated reader pages independently.
+        unsafe { (*session).mock_shared_readings(44) };
+        unsafe { refresh(ctx) };
+        assert_eq!((word(0, 0x908), word(1, 0x908)), (44, 44));
+
+        // Retiring reader A zeroes and unmaps only slot 0; reader B stays mapped and intact.
+        let unmap_a = RmUnmapMemory {
+            h_client: client_a,
+            h_device: 11,
+            h_memory: 13,
+            linear_address: p_a.linear_address,
+            ..Default::default()
+        };
+        assert_eq!(escape(ctx, esc_id::RM_UNMAP_MEMORY, unmap_a).status, 0);
+        assert_eq!(LIVE.get(), [0, 12]);
+        assert_eq!((word(0, 0x908), word(1, 0x908)), (0, 44));
+
+        // A later refresh updates only the remaining live reader and leaves slot 0 zeroed.
+        unsafe { (*session).mock_shared_readings(47) };
+        unsafe { refresh(ctx) };
+        assert_eq!((word(0, 0x908), word(1, 0x908)), (0, 47));
+
+        let unmap_b = RmUnmapMemory {
+            h_client: client_b,
+            h_device: 11,
+            h_memory: 13,
+            linear_address: p_b.linear_address,
+            ..Default::default()
+        };
+        assert_eq!(escape(ctx, esc_id::RM_UNMAP_MEMORY, unmap_b).status, 0);
+        assert_eq!(LIVE.get(), [0, 0]);
+        assert_eq!((word(0, 0x908), word(1, 0x908)), (0, 0));
+
         ctx.gsp_session = null_mut();
         unsafe { GspRuntimeSession::destroy(session) };
     });
