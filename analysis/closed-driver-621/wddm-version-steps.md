@@ -53,7 +53,7 @@ callbacks the OS requires.
 | 2.8 `0xD001` | `0x4D0` | none | `NoHybridDiscreteDListDllSupport` |
 | 2.9 `0xE003` | `0x4F0` | `SetFlipQueueLogBuffer`, `UpdateFlipQueueLog`, `CancelQueuedFlips`, `SetInterruptTargetPresentId` | query types 34, 35; `MaxHwQueuedFlips`; aperture caps |
 | 3.0 `0xF003` | `0x510` | `SetAllocationBackingStore`, `CreateCpuEvent`, `DestroyCpuEvent`, `CancelFlips` | `DisplayableSupport`, backing-store and CPU-event caps |
-| 3.1 `0x10004` | `0x560` | 4 native fence, 5 doorbell | query types 36 to 38, `NativeGpuFence` |
+| 3.1 `0x10004` | `0x560` | 10 slots: 4 native fence (`0x510..0x528`), 5 doorbell/work-submission (`0x530..0x550`), `Reserved4` (`0x558`) | query types 36 to 38, `NativeGpuFence` |
 | 3.2 `0x11007` (26100), `0x11008` (28000) | `0x608` | 21 slots: memory basis, dirty tracking, live migration, virtualization, native fence open/close/logs, `CollectDbgInfo2`, `NotifyContextPriorityChange`, `ResetDisplayEngine` | query types 39 to 48, feature interface |
 
 Since 2.9 a driver reports optional features to the OS through the feature
