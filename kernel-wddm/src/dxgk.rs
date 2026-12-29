@@ -2948,6 +2948,15 @@ unsafe fn start_runtime(
         .probe_vbios_volt_policies(ctx.adapter.bar0.size, &ctx.bar0_map);
     ctx.rm_server
         .probe_vbios_pwr_devices(ctx.adapter.bar0.size, &ctx.bar0_map);
+    if matches!(
+        identity.arch_family,
+        nv_win_core::gpu::chip_arch::ArchFamily::Maxwell1
+            | nv_win_core::gpu::chip_arch::ArchFamily::Maxwell2
+            | nv_win_core::gpu::chip_arch::ArchFamily::Pascal
+    ) {
+        ctx.rm_server
+            .probe_vbios_pwr_topology(ctx.adapter.bar0.size, &ctx.bar0_map);
+    }
     ctx.rm_server.probe_vbios_nvdec_caps(
         identity.boot0,
         identity.pci_device_id,

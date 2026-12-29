@@ -390,6 +390,7 @@ pub struct RmServer {
     vbios_volt_devices: nvml_ctrl::VbiosVoltDevices,
     vbios_volt_policies: nvml_ctrl::VbiosVoltPolicies,
     vbios_pwr_devices: nvml_ctrl::VbiosPwrDevices,
+    vbios_pwr_topology: nvml_ctrl::VbiosPowerTopology,
     vbios_nvdec_caps: Option<[u8; providers::nvdec_caps::TABLE_BYTES]>,
     clients: [RmClient; MAX_CLIENTS],
     objects: [RmObjectEntry; MAX_OBJECTS],
@@ -445,6 +446,7 @@ impl RmServer {
             vbios_volt_devices: nvml_ctrl::VbiosVoltDevices::EMPTY,
             vbios_volt_policies: nvml_ctrl::VbiosVoltPolicies::EMPTY,
             vbios_pwr_devices: nvml_ctrl::VbiosPwrDevices::EMPTY,
+            vbios_pwr_topology: nvml_ctrl::VbiosPowerTopology::EMPTY,
             vbios_nvdec_caps: None,
             clients: [RmClient::EMPTY; MAX_CLIENTS],
             objects: [RmObjectEntry::empty(); MAX_OBJECTS],
@@ -491,6 +493,7 @@ impl RmServer {
         self.vbios_volt_devices.reset();
         self.vbios_volt_policies.reset();
         self.vbios_pwr_devices.reset();
+        self.vbios_pwr_topology.reset();
         self.vbios_nvdec_caps = None;
     }
 
@@ -643,6 +646,30 @@ impl RmServer {
         )
     }
 
+    /// Decodes VBIOS Power Topology Table 2.0 (`BIT 'P'` v2 slot `0x3c`) from BAR0 PROM
+    /// (`0x0030_0000`) during adapter start so `0x2080_a612` serves the decoded board table.
+    /// Fails closed and resets the cached table on read or format error.
+    #[inline(never)]
+    pub fn probe_vbios_pwr_topology(
+        &mut self,
+        bar0_size: u64,
+        mmio: &impl crate::gpu::MmioAccess,
+    ) -> bool {
+        if bar0_size < crate::gpu::prom_vbios::PROM_MIN_BAR0_BYTES {
+            self.vbios_pwr_topology.reset();
+            return false;
+        }
+        nvml_ctrl::try_read_prom_vbios_power_topology_into(
+            true,
+            |addr| {
+                let end = addr.checked_add(4)?;
+                let off = u32::try_from(addr).ok()?;
+                (end <= bar0_size).then(|| mmio.read32(off))
+            },
+            &mut self.vbios_pwr_topology,
+        )
+    }
+
     /// Decodes VBIOS Voltage Policy Table 1.0 (`BIT 'P'` v2 slot `0x70`) from BAR0 PROM
     /// (`0x0030_0000`) during adapter start so `0x2080_b209` serves the decoded table.
     /// Fails closed and resets the cached table on read or format error.
@@ -729,6 +756,7 @@ impl RmServer {
         self.vbios_volt_devices.reset();
         self.vbios_volt_policies.reset();
         self.vbios_pwr_devices.reset();
+        self.vbios_pwr_topology.reset();
         self.vbios_nvdec_caps = None;
         self.registration.remove();
     }
@@ -2051,6 +2079,15 @@ impl RmServer {
         }
         if cmd == ctrl_ext4::CMD_PMGR_A610 {
             return nvml_ctrl::pmgr_pwr_devices_info(&self.vbios_pwr_devices, params);
+        }
+        if cmd == gpu::CMD_PMGR_PWR_MONITOR_GET_INFO
+            && self.vbios_pwr_topology.is_valid()
+            && !(params.len() != 11_680 && identity.is_some_and(|id| id.gsp_firmware.is_some()))
+        {
+            return nvml_ctrl::pmgr_pwr_monitor_info_with_topology(
+                Some(&self.vbios_pwr_topology),
+                params,
+            );
         }
         if cmd == caps_v1::cmd::NV0080_CTRL_CMD_NVDEC_GET_CAPS_V2 {
             if let Some(table) = self.vbios_nvdec_caps {
@@ -9289,6 +9326,95 @@ pub(crate) mod tests {
         let mut after_stop = std::vec![0x55u8; len];
         assert_eq!(
             srv.dispatch_control_params(None, c, s, ctrl_ext4::CMD_PMGR_A610, &mut after_stop),
+            NvStatus::NOT_SUPPORTED
+        );
+        assert!(after_stop.iter().all(|&b| b == 0x55));
+    }
+
+    #[test]
+    fn rm_server_probes_and_serves_vbios_pwr_topology_0x2080a612() {
+        struct PromMmio([u8; 0x1000]);
+        impl crate::gpu::MmioAccess for PromMmio {
+            fn read32(&self, offset: u32) -> u32 {
+                let Some(off) = offset.checked_sub(0x30_0000).map(|o| o as usize) else {
+                    return 0;
+                };
+                if off + 4 > self.0.len() {
+                    return 0;
+                }
+                crate::le::idx::u32(&self.0, off)
+            }
+            fn write32(&mut self, _offset: u32, _value: u32) {}
+        }
+
+        let mut rom = [0u8; 0x1000];
+        rom[0x100..0x10c].copy_from_slice(&[0xff, 0xb8, b'B', b'I', b'T', 0, 0, 1, 12, 6, 1, 0]);
+        rom[0x10b] = 0u8.wrapping_sub(rom[0x100..0x10b].iter().copied().fold(0, u8::wrapping_add));
+        rom[0x10c..0x112].copy_from_slice(&[b'P', 2, 0x40, 0, 0, 2]);
+        rom[0x23c..0x240].copy_from_slice(&0x0400u32.to_le_bytes());
+        rom[0x400..0x406].copy_from_slice(&[0x20, 6, 22, 20, 27, 15]);
+        for (i, b0, rail, v, p0, p1) in [
+            (0usize, 2u8, 0xf5u8, 0x00b7_1b00u32, 0x0100u32, 0u32),
+            (1, 1, 0xf6, 0x00b7_1b00, 0x0100, 0),
+            (2, 1, 0xf0, 0x00b7_1b00, 0x0200, 0),
+            (3, 1, 0xff, 0x00b7_1b00, 0, 0),
+            (4, 4, 0xfe, 0x0032_5aa0, 0x000b_b807, 0x000b_b80f),
+            (7, 2, 0xf1, 0x00b7_1b00, 0x0604, 0),
+            (10, 1, 1, 0x00b7_1b00, 5, 0),
+            (11, 1, 1, 0x00b7_1b00, 6, 0),
+        ] {
+            let e = 0x406 + i * 22;
+            (rom[e], rom[e + 1]) = (b0, rail);
+            for (d, w) in [(2, v), (6, 0x1000), (14, p0), (18, p1)] {
+                rom[e + d..e + d + 4].copy_from_slice(&w.to_le_bytes());
+            }
+        }
+        let rels = [0u8, 3, 1, 4, 4, 1, 5, 2, 6, 3];
+        let wts = [0x1000u32, 0x1000, 0xffff_f000, 0xffff_f000, 0x1000];
+        for (k, &wt) in wts.iter().enumerate() {
+            let r = 0x406 + 20 * 22 + rels[k * 2] as usize * 27;
+            (rom[r], rom[r + 1]) = (1, rels[k * 2 + 1]);
+            rom[r + 2..r + 6].copy_from_slice(&wt.to_le_bytes());
+        }
+
+        let mmio = PromMmio(rom);
+        let mut srv = std::boxed::Box::new(RmServer::new());
+        let c = srv
+            .alloc_object(0, 0, 0, rm_class::NV01_ROOT_CLIENT)
+            .unwrap();
+        let d = srv
+            .alloc_object(c, c, 0x0080_0001, rm_class::NV01_DEVICE_0)
+            .unwrap();
+        let s = srv
+            .alloc_object(c, d, 0x2080_0001, rm_class::NV20_SUBDEVICE_0)
+            .unwrap();
+
+        let mut out = std::vec![0xa5u8; 11680];
+        assert_eq!(
+            srv.dispatch_control_params(None, c, s, gpu::CMD_PMGR_PWR_MONITOR_GET_INFO, &mut out),
+            NvStatus::NOT_SUPPORTED
+        );
+        assert!(out.iter().all(|&b| b == 0xa5));
+
+        assert!(srv.probe_vbios_pwr_topology(0x40_0000, &mmio));
+        assert_eq!(
+            srv.dispatch_control_params(None, c, s, gpu::CMD_PMGR_PWR_MONITOR_GET_INFO, &mut out),
+            NvStatus::OK
+        );
+        assert_eq!(crate::le::idx::u32(&out, 0x0008), 0x0c9f);
+        assert_eq!(crate::le::idx::u32(&out, 0x000c), 1);
+        assert_eq!(crate::le::idx::u32(&out, 0x279c), 0x73);
+
+        srv.unregister_gpu();
+        let mut after_stop = std::vec![0x55u8; 11680];
+        assert_eq!(
+            srv.dispatch_control_params(
+                None,
+                c,
+                s,
+                gpu::CMD_PMGR_PWR_MONITOR_GET_INFO,
+                &mut after_stop
+            ),
             NvStatus::NOT_SUPPORTED
         );
         assert!(after_stop.iter().all(|&b| b == 0x55));

@@ -45066,6 +45066,54 @@ fn vbios_power_topology_matches_stock_tesla_p4_0x2080a612() {
         assert!(!decode(&prom, &mut topo));
         prom[idx] = orig;
     }
+
+    // End-to-end GPU setup paths through the RM control dispatcher (0x2080a612):
+    let rd_opt = |p: &[u8], a: u64| {
+        let off = usize::try_from(a.checked_sub(0x30_0000)?).ok()?;
+        Some(crate::le::idx::u32(p.get(off..off + 4)?, 0))
+    };
+
+    // 1. GpuFacts::refresh_pwr_topology publishes Tesla P4 mask 0x0c9f and falls back to 0x83 on error.
+    let slot = std::boxed::Box::leak(std::boxed::Box::new(nvml::VbiosPowerTopology::EMPTY));
+    let mut sub = Gp100Subdevice::with_chip(0x1340_00a1, 0x1bb3_10de);
+    assert!(sub
+        .facts()
+        .refresh_pwr_topology(true, |a| rd_opt(&prom, a), slot));
+    let mut dispatched = std::vec![0xa5; 11680];
+    assert_eq!(
+        sub.control(super::gpu::CMD_PMGR_PWR_MONITOR_GET_INFO, &mut dispatched),
+        0
+    );
+    assert_eq!(crate::le::u32(&dispatched, 8), 0x0c9f);
+    assert_eq!(crate::le::u32(&dispatched, 0x279c), 0x73);
+    let slot2 = std::boxed::Box::leak(std::boxed::Box::new(nvml::VbiosPowerTopology::EMPTY));
+    assert!(!sub.facts().refresh_pwr_topology(true, |_| None, slot2));
+    assert!(sub.facts().vbios_pwr_topology.is_none());
+    assert_eq!(
+        sub.control(super::gpu::CMD_PMGR_PWR_MONITOR_GET_INFO, &mut dispatched),
+        0
+    );
+    assert_eq!(crate::le::u32(&dispatched, 8), 0x83);
+
+    // 2. ControlNode::gpu_attach_pwr_topology populates GpuTable without manual field assignment.
+    let mut attached = Gp100Subdevice::with_chip(0x1340_00a1, 0x1bb3_10de);
+    assert!(attached
+        .node
+        .gpu_attach_pwr_topology(0, true, |a| rd_opt(&prom, a)));
+    assert!(attached.facts().vbios_pwr_topology.is_none());
+    dispatched.fill(0xa5);
+    assert_eq!(
+        attached.control(super::gpu::CMD_PMGR_PWR_MONITOR_GET_INFO, &mut dispatched),
+        0
+    );
+    assert_eq!(crate::le::u32(&dispatched, 8), 0x0c9f);
+    assert_eq!(crate::le::u32(&dispatched, 0x279c), 0x73);
+    assert!(!attached.node.gpu_attach_pwr_topology(0, true, |_| None));
+    assert_eq!(
+        attached.control(super::gpu::CMD_PMGR_PWR_MONITOR_GET_INFO, &mut dispatched),
+        0
+    );
+    assert_eq!(crate::le::u32(&dispatched, 8), 0x83);
 }
 
 #[test]

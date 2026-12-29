@@ -4180,6 +4180,25 @@ impl GpuFacts {
         }
     }
 
+    /// Activation: decodes VBIOS Power Topology Table 2.0 (`BIT 'P'` v2 slot `0x3c`) into `slot`
+    /// and publishes it through [`crate::rmapi::nvml_ctrl::VbiosTableRef::Static`] on success,
+    /// or clears `self.vbios_pwr_topology` when the table is absent or invalid.
+    #[inline(never)]
+    pub fn refresh_pwr_topology(
+        &mut self,
+        pri: bool,
+        try_rd32: impl FnMut(u64) -> Option<u32>,
+        slot: &'static mut crate::rmapi::nvml_ctrl::VbiosPowerTopology,
+    ) -> bool {
+        self.vbios_pwr_topology = None;
+        if crate::rmapi::nvml_ctrl::try_read_prom_vbios_power_topology_into(pri, try_rd32, slot) {
+            self.vbios_pwr_topology = Some(crate::rmapi::nvml_ctrl::VbiosTableRef::Static(slot));
+            true
+        } else {
+            false
+        }
+    }
+
     /// Whether this board answers `0x20809001`, `0x20809004`, `0x20809019`, `0x20809064`,
     /// `0x2080a026`, `0x2080a060` and `0x2080a0a4`/`a6`/`a7`/`a8` in stock's 2x domains. NVML
     /// joins these by domain and row position, so all of them ask this one question. `0x2080a026`
@@ -17355,9 +17374,13 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                     None => status::NOT_SUPPORTED,
                 }
             }
-            CMD_PMGR_PWR_MONITOR_GET_INFO => {
-                crate::rmapi::nvml_ctrl::pmgr_pwr_monitor_info_for_gpu(gpu, params)
-            }
+            CMD_PMGR_PWR_MONITOR_GET_INFO => match gpu.vbios_pwr_topology {
+                Some(_) => crate::rmapi::nvml_ctrl::pmgr_pwr_monitor_info_for_gpu(gpu, params),
+                None => crate::rmapi::nvml_ctrl::pmgr_pwr_monitor_info_with_topology(
+                    self.gpus.pwr_topology(entry.gpu_id),
+                    params,
+                ),
+            },
             // Integrated energy from runtime worker power readings (stock divergence SD-3278).
             CMD_PMGR_PWR_MONITOR_GET_STATUS
                 if gpu.is_gv100() || (gpu.is_physical() && gpu.maxwell_pascal_chip().is_some()) =>

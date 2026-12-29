@@ -5182,6 +5182,16 @@ impl VbiosPowerTopology {
         rel_meta: [[0xff, 0]; 32],
         rel_param0: [0; 32],
     };
+
+    /// Resets the record in place without emitting a stack temporary or `memset`.
+    pub fn reset(&mut self) {
+        reset_vbios_power_topology(self);
+    }
+
+    /// Whether a decoded VBIOS Power Topology Table 2.0 is populated.
+    pub const fn is_valid(&self) -> bool {
+        self.masks[0] != 0
+    }
 }
 
 /// Resets a `VbiosPowerTopology` record field-by-field without emitting `memset`.
