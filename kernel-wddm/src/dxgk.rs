@@ -507,6 +507,26 @@ pub struct PendingD3dSub {
     pub routes: [u16; nv_win_core::wddm_state::INLINE_ROUTES],
 }
 
+/// Projects directly to `(*ctx).d3d_q[scheduler::dispatch_slot(cursor)]` via
+/// raw pointer arithmetic without forming an intermediate reference to the
+/// whole `d3d_q` array. Producers hold `state_lock` (writing only the tail
+/// slot) while the consumer holds `dispatch_mutex` (reading only the head
+/// slot), so element-level projection keeps concurrent borrows disjoint.
+#[inline]
+unsafe fn d3d_q_slot_mut(ctx: *mut WddmAdapterContext, cursor: u32) -> *mut PendingD3dSub {
+    let idx = scheduler::dispatch_slot(cursor);
+    debug_assert!(idx < scheduler::DISPATCH_SLOTS);
+    unsafe { (&raw mut (*ctx).d3d_q).cast::<PendingD3dSub>().add(idx) }
+}
+
+/// Shared-provenance counterpart to [`d3d_q_slot_mut`] for the `dispatch_mutex` consumer.
+#[inline]
+unsafe fn d3d_q_slot(ctx: *const WddmAdapterContext, cursor: u32) -> *const PendingD3dSub {
+    let idx = scheduler::dispatch_slot(cursor);
+    debug_assert!(idx < scheduler::DISPATCH_SLOTS);
+    unsafe { (&raw const (*ctx).d3d_q).cast::<PendingD3dSub>().add(idx) }
+}
+
 /// Per-adapter kernel context allocated in NonPagedPool during `DxgkDdiAddDevice`.
 #[repr(C)]
 pub struct WddmAdapterContext {
@@ -7464,8 +7484,7 @@ unsafe extern "system" fn dxgk_ddi_submit_command(
         ticket = queued_ticket;
         let _ = wddm_state.submit_command(ch, fence_id, false);
         if defer {
-            let slot =
-                unsafe { &mut (&mut *(&raw mut (*ctx).d3d_q))[scheduler::dispatch_slot(tail)] };
+            let slot = unsafe { &mut *d3d_q_slot_mut(ctx, tail) };
             slot.ticket = ticket;
             slot.kind = scheduler::SUBMIT;
             slot.legacy = true;
@@ -7892,8 +7911,7 @@ unsafe extern "system" fn dxgk_ddi_submit_command_virtual(
             if tail.wrapping_add(1) == head || !scheduler::slot_available(head, tail) {
                 return NtStatus::NO_MEMORY.raw();
             }
-            let slot =
-                unsafe { &mut (&mut *(&raw mut (*ctx).d3d_q))[scheduler::dispatch_slot(tail)] };
+            let slot = unsafe { &mut *d3d_q_slot_mut(ctx, tail) };
             // The submitted base includes the prior flush offset. Select
             // only the newly flushed spans and snapshot them in the
             // reserved queue slot before publishing the sequence or tail.
@@ -8392,7 +8410,7 @@ unsafe fn service_deferred_submissions_ex(
             any_pending = true;
             // SAFETY: this thread is the sole consumer of `d3d_q[head]`; the producer
             // finished writing before advancing `d3d_q_tail` with Release ordering.
-            let item = unsafe { &(&*(&raw const (*ctx).d3d_q))[scheduler::dispatch_slot(head)] };
+            let item = unsafe { &*d3d_q_slot(ctx.cast_const(), head) };
             let Some(i) = gp_lane(item.node_ord, item.eng_ord) else {
                 q_head.store(head.wrapping_add(1), Ordering::Release);
                 continue;
@@ -8934,8 +8952,7 @@ unsafe extern "system" fn dxgk_ddi_preempt_command(
         let lane_mask_used = unsafe { &*(&raw const (*ctx).lane_mask_used) };
         let active_lanes_mask = unsafe { &*(&raw const (*ctx).active_lanes_mask) };
         if admission == scheduler::Admission::Deferred {
-            let slot =
-                unsafe { &mut (&mut *(&raw mut (*ctx).d3d_q))[scheduler::dispatch_slot(tail)] };
+            let slot = unsafe { &mut *d3d_q_slot_mut(ctx, tail) };
             slot.kind = scheduler::PREEMPT;
             slot.preempt_ticket = lane.preemption.defer(fence);
             mark_lane_active(lane_mask_used, active_lanes_mask, index);
