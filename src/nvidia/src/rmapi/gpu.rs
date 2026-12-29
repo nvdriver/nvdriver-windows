@@ -3223,6 +3223,10 @@ pub struct GpuFacts {
     /// GM107: word `+0x0c` of `0x2080a080` (`nvml_ctrl::read_prom_perf_points`). `None`
     /// elsewhere or when not read: the reply then keeps the GV100 word.
     pub vbios_perf_points: Option<u32>,
+    /// Pascal and GV100: whether the VBIOS gives Perf a virtual P-state
+    /// (`nvml_ctrl::read_prom_has_vpstates`), which decides `0x20800a45`. `None` elsewhere or when not
+    /// read: the control then keeps its fixed reply (stock divergence SD-246).
+    pub vbios_has_vpstates: Option<bool>,
     /// Maxwell/Pascal/GV100: the event mask of `0x20808542` (`nvml_ctrl::pre_gsp_thermal_events`),
     /// with fallback to `PASCAL_THERMAL_EVENTS` on Pascal and the GV100 mask elsewhere.
     pub thermal_events: Option<u32>,
@@ -3648,6 +3652,7 @@ impl GpuFacts {
             vbios_max_clocks: None,
             vbios_no_customer_boost: false,
             vbios_perf_points: None,
+            vbios_has_vpstates: None,
             thermal_events: None,
             gm107_video_is_sys2clk: false,
             live_gpc_khz: base_gpc_khz,
@@ -19281,6 +19286,14 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             ctrl_ext::CMD_PERF_GET_INFO_A034 => {
                 ctrl_ext::perf_get_info_a034(params, gpu.perf_test_spec.as_ref())
             }
+            // `_nv058104rm` (`0x20800a45`, no parameters): whether Perf has a virtual P-state.
+            ctrl_ext::CMD_INTERNAL_PERF_CHECK_1FF8 => match gpu.vbios_has_vpstates {
+                Some(true) => status::OK,
+                Some(false) => status::NOT_SUPPORTED,
+                None => {
+                    super::dispatch_extended(method_id, params).unwrap_or(status::NOT_SUPPORTED)
+                }
+            },
             // `_nv057392rm` (`0x2080880a`, 624 bytes): the VBIOS load record this GPU keeps.
             ctrl_ext::CMD_BIOS_GET_TABLE_880A => match gpu.vbios_load_record.as_ref() {
                 Some(record) => record.reply(params),

@@ -191,6 +191,25 @@ impl HwmonSample {
         s
     }
 
+    /// Add a decoded limit in millidegrees. Zero denotes an unavailable
+    /// boot reading and must not replace a limit learned from a later reply.
+    pub fn set_thermal_limit_mc(&mut self, event: u8, mc: i32) {
+        if mc <= 0 {
+            return;
+        }
+        match event {
+            THERMAL_EVENT_SLOWDOWN => {
+                self.temp_max_mc = mc;
+                self.valid_mask |= VALID_TEMP_MAX;
+            }
+            THERMAL_EVENT_SHUTDOWN => {
+                self.temp_crit_mc = mc;
+                self.valid_mask |= VALID_TEMP_CRIT;
+            }
+            _ => {}
+        }
+    }
+
     /// Populates `temp_mc` and `VALID_TEMP` in-place when `c` is in `1..=150` °C.
     pub fn set_temp_c(&mut self, c: u32) {
         if c > 0 && c <= 150 {
@@ -517,12 +536,18 @@ pub fn encode_thermal_event_temp_req(buf: &mut [u8], event_id: u8) -> bool {
 
 /// Decodes a thermal limit (m°C) from a `0x2080_8546` reply.
 pub fn decode_thermal_event_temp(buf: &[u8]) -> Option<i32> {
-    if buf.len() < 8 {
-        return None;
-    }
+    decode_thermal_limit(buf, 30_000..=150_000)
+}
+
+/// Boot historically validated the truncated whole degrees in 1..=150.
+pub fn decode_boot_thermal_event_temp(buf: &[u8]) -> Option<i32> {
+    decode_thermal_limit(buf, 1_000..=150_999)
+}
+
+fn decode_thermal_limit(buf: &[u8], range: core::ops::RangeInclusive<i64>) -> Option<i32> {
     let raw = rd32(buf, 0x04)? as i32;
     let mc = fxp24_8_to_millic_i64(raw);
-    if (30_000..=150_000).contains(&mc) {
+    if range.contains(&mc) {
         Some(mc as i32)
     } else {
         None
@@ -2411,5 +2436,45 @@ mod tests {
             })
         );
         assert_eq!(parse_volt_rails_info(&info), Some((0b110, 2)));
+    }
+
+    #[test]
+    fn boot_thermal_limit_preserves_fractional_half_degrees_and_ignores_zero() {
+        // TU102 reports 91.5 C (0x5b80) and 94.5 C (0x5e80) in S24.8.
+        let mut slowdown = [0u8; LEN_THERMAL_EVENT_TEMP];
+        wr32(&mut slowdown, 0x04, (91 << 8) | 0x80);
+        let mut shutdown = [0u8; LEN_THERMAL_EVENT_TEMP];
+        wr32(&mut shutdown, 0x04, (94 << 8) | 0x80);
+
+        let max_mc = decode_boot_thermal_event_temp(&slowdown).unwrap();
+        let crit_mc = decode_boot_thermal_event_temp(&shutdown).unwrap();
+        assert_eq!(max_mc, 91_500);
+        assert_eq!(crit_mc, 94_500);
+        assert_eq!(decode_thermal_event_temp(&slowdown), Some(91_500));
+
+        // Boot accepts 1.0..=150.999 C whereas lazy probe requires 30.0..=150.0 C.
+        let mut low = [0u8; LEN_THERMAL_EVENT_TEMP];
+        wr32(&mut low, 0x04, 10 << 8);
+        assert_eq!(decode_boot_thermal_event_temp(&low), Some(10_000));
+        assert_eq!(decode_thermal_event_temp(&low), None);
+
+        let mut high = [0u8; LEN_THERMAL_EVENT_TEMP];
+        wr32(&mut high, 0x04, (150 << 8) | 0x80);
+        assert_eq!(decode_boot_thermal_event_temp(&high), Some(150_500));
+        assert_eq!(decode_thermal_event_temp(&high), None);
+
+        let mut sample = HwmonSample::default();
+        sample.set_thermal_limit_mc(THERMAL_EVENT_SLOWDOWN, max_mc);
+        sample.set_thermal_limit_mc(THERMAL_EVENT_SHUTDOWN, crit_mc);
+        assert_eq!(sample.temp_max_mc, 91_500);
+        assert_eq!(sample.temp_crit_mc, 94_500);
+        assert_ne!(sample.valid_mask & VALID_TEMP_MAX, 0);
+        assert_ne!(sample.valid_mask & VALID_TEMP_CRIT, 0);
+
+        // Zero or negative reading must not overwrite an existing limit.
+        sample.set_thermal_limit_mc(THERMAL_EVENT_SLOWDOWN, 0);
+        sample.set_thermal_limit_mc(THERMAL_EVENT_SHUTDOWN, -500);
+        assert_eq!(sample.temp_max_mc, 91_500);
+        assert_eq!(sample.temp_crit_mc, 94_500);
     }
 }

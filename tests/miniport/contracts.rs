@@ -4160,11 +4160,14 @@ fn publication_recovery_latch_is_consumed_only_by_eligible_operations() {
         for phase in 0..=4 {
             for reason in 0..=6 {
                 ctx.access = Access::new(true, phase, reason, u32::MAX);
-                assert_eq!(check_engine_reset(ctx, 0, 1), Err(NtStatus::NOT_SUPPORTED));
+                assert_eq!(
+                    unsafe { check_engine_reset(ctx, 0, 1) },
+                    Err(NtStatus::NOT_SUPPORTED)
+                );
                 assert_eq!(ctx.access.latch(), u32::MAX);
                 let blocked = phase != 0 && matches!(reason, 2 | 3);
                 assert_eq!(
-                    check_engine_reset(ctx, 99, 0),
+                    unsafe { check_engine_reset(ctx, 99, 0) },
                     Err(if blocked {
                         NtStatus::NOT_SUPPORTED
                     } else {
@@ -4174,7 +4177,10 @@ fn publication_recovery_latch_is_consumed_only_by_eligible_operations() {
                 assert_eq!(ctx.access.latch(), if blocked { u32::MAX } else { 0 });
             }
             ctx.access = Access::new(true, phase, 0, 1);
-            assert_eq!(check_engine_reset(ctx, 0, 0), Err(NtStatus::NOT_SUPPORTED));
+            assert_eq!(
+                unsafe { check_engine_reset(ctx, 0, 0) },
+                Err(NtStatus::NOT_SUPPORTED)
+            );
             let d = create_owner_device(a, null_mut(), 0).unwrap();
             assert_eq!(ctx.access.latch(), 1);
             assert_eq!(unsafe { dxgk_ddi_destroy_device(d) }, 0);

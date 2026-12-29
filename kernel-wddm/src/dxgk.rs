@@ -507,6 +507,26 @@ pub struct PendingD3dSub {
     pub routes: [u16; nv_win_core::wddm_state::INLINE_ROUTES],
 }
 
+/// Projects directly to `(*ctx).d3d_q[scheduler::dispatch_slot(cursor)]` via
+/// raw pointer arithmetic without forming an intermediate reference to the
+/// whole `d3d_q` array. Producers hold `state_lock` (writing only the tail
+/// slot) while the consumer holds `dispatch_mutex` (reading only the head
+/// slot), so element-level projection keeps concurrent borrows disjoint.
+#[inline]
+unsafe fn d3d_q_slot_mut(ctx: *mut WddmAdapterContext, cursor: u32) -> *mut PendingD3dSub {
+    let idx = scheduler::dispatch_slot(cursor);
+    debug_assert!(idx < scheduler::DISPATCH_SLOTS);
+    unsafe { (&raw mut (*ctx).d3d_q).cast::<PendingD3dSub>().add(idx) }
+}
+
+/// Shared-provenance counterpart to [`d3d_q_slot_mut`] for the `dispatch_mutex` consumer.
+#[inline]
+unsafe fn d3d_q_slot(ctx: *const WddmAdapterContext, cursor: u32) -> *const PendingD3dSub {
+    let idx = scheduler::dispatch_slot(cursor);
+    debug_assert!(idx < scheduler::DISPATCH_SLOTS);
+    unsafe { (&raw const (*ctx).d3d_q).cast::<PendingD3dSub>().add(idx) }
+}
+
 /// Per-adapter kernel context allocated in NonPagedPool during `DxgkDdiAddDevice`.
 #[repr(C)]
 pub struct WddmAdapterContext {
@@ -3808,9 +3828,13 @@ unsafe extern "system" fn dxgk_ddi_query_engine_status(
 // The current port binds one physical adapter and exposes the same
 // ordinals in both reset DDIs. Validate before touching the returned
 // fence or modifying a channel. Sample IRQL outside the state lock.
-fn check_engine_reset(ctx: &WddmAdapterContext, node: u32, engine: u32) -> Result<(), NtStatus> {
-    ctx.rm_server.recovery.begin_engine_reset(
-        engine == 0 && ctx.access.engine_reset(),
+unsafe fn check_engine_reset(
+    ctx: *const WddmAdapterContext,
+    node: u32,
+    engine: u32,
+) -> Result<(), NtStatus> {
+    unsafe { &*(&raw const (*ctx).rm_server.recovery) }.begin_engine_reset(
+        engine == 0 && unsafe { (&*(&raw const (*ctx).access)).engine_reset() },
         node,
         engine,
         SpinLock::current_irql(),
@@ -3872,41 +3896,46 @@ unsafe extern "system" fn dxgk_ddi_reset_engine(
     if miniport_device_context.is_null() || p_args.is_null() {
         return NtStatus::INVALID_PARAMETER.raw();
     }
-    let ctx = unsafe { &mut *miniport_device_context.cast::<WddmAdapterContext>() };
+    let ctx = miniport_device_context.cast::<WddmAdapterContext>();
     let w = p_args.cast::<u32>();
     let (node, engine) = unsafe { (*w, *w.add(1)) };
     unsafe { record_timeout(b"RstEngine", u64::from(node), u64::from(engine)) };
-    if let Err(status) = check_engine_reset(ctx, node, engine) {
+    if let Err(status) = unsafe { check_engine_reset(ctx, node, engine) } {
         return status.raw();
     }
     let Some(i) = gp_lane(node, engine) else {
         return NtStatus::INVALID_PARAMETER.raw();
     };
-    let iface = &ctx.dxgk_interface;
+    // SAFETY: `dxgk_interface` is immutable between StartDevice and StopDevice.
+    let iface = unsafe { &*(&raw const (*ctx).dxgk_interface) };
     let Some(sync) = iface.dxgk_cb_synchronize_execution else {
         return NtStatus::UNSUCCESSFUL.raw();
     };
-    let Some(_dispatch) = (unsafe { ctx.dispatch_mutex.acquire() }) else {
+    let Some(_dispatch) = (unsafe { (&*(&raw const (*ctx).dispatch_mutex)).acquire() }) else {
         return NtStatus::UNSUCCESSFUL.raw();
     };
     // 140e7c23e waits for the adapter mutex; an owner is waited for.
-    let _owner = unsafe { GspLockGuard::acquire_passive(&ctx.gsp_lock) };
-    let device_busy = pending_channel_dma(unsafe { ctx.hw_exec.as_ref() }, Some((node, engine)));
-    let Some((_, descriptor_flags)) =
-        nv_win_core::rmapi::context_descriptor(node, ctx.preemption_caps)
-    else {
+    let _owner = unsafe { GspLockGuard::acquire_passive(&*(&raw const (*ctx).gsp_lock)) };
+    let hw_ptr = unsafe { (&raw const (*ctx).hw_exec).read() };
+    let device_busy = pending_channel_dma(unsafe { hw_ptr.as_ref() }, Some((node, engine)));
+    let caps = unsafe { (&raw const (*ctx).preemption_caps).read() };
+    let settings = unsafe { (&raw const (*ctx).preemption_settings).read() };
+    let Some((_, descriptor_flags)) = nv_win_core::rmapi::context_descriptor(node, caps) else {
         return NtStatus::INVALID_PARAMETER.raw();
     };
-    let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
-    let records = &mut ctx.tracking[i];
+    let _guard = unsafe { (&*(&raw const (*ctx).state_lock)).lock_raise_to_dpc() };
+    // SAFETY: `tracking` is serialized by `state_lock`, held above.
+    let records = unsafe { &mut (&mut *(&raw mut (*ctx).tracking))[i] };
+    // SAFETY: `lanes` holds only interior-mutable atomic/lock fields for the adapter's lifetime.
+    let lane = unsafe { &(&*(&raw const (*ctx).lanes))[i] };
     let mut payload = ResetSync {
         intervention: device_busy || records.unresolved_dma(),
-        lane: &ctx.lanes[i],
+        lane,
         records,
-        worker: ctx.preemption_caps.worker(),
+        worker: caps.worker(),
         policy: scheduler::reset::Policy {
             adapter_flags: 0, // One physical adapter, no linked group.
-            enable_kernel_reset: u8::from(ctx.preemption_settings.kernel_reset()),
+            enable_kernel_reset: u8::from(settings.kernel_reset()),
             descriptor_flags,
         },
         result: scheduler::reset::Outcome {
@@ -4767,10 +4796,9 @@ unsafe extern "system" fn dxgk_ddi_create_allocation(
     if miniport_device_context.is_null() || args.is_null() {
         return NtStatus::INVALID_PARAMETER.raw();
     }
-    let adapter_ptr = miniport_device_context.cast::<WddmAdapterContext>();
-    let ctx = unsafe { &mut *adapter_ptr };
+    let mut adapter_ptr = miniport_device_context.cast::<WddmAdapterContext>();
     let arg = unsafe { &mut *args.cast::<DxgkArgCreateAllocation>() };
-    if !ctx.access.running() {
+    if !unsafe { (&*(&raw const (*adapter_ptr).access)).running() } {
         arg.h_resource = core::ptr::null_mut();
         return NtStatus::NO_MEMORY.raw();
     }
@@ -4780,9 +4808,9 @@ unsafe extern "system" fn dxgk_ddi_create_allocation(
     let count = arg.num_allocations as usize;
     let infos = unsafe { core::slice::from_raw_parts_mut(arg.p_allocation_info, count) };
     let first = nv_win_core::wddm_state::create_allocation_batch(
-        ctx,
+        &mut adapter_ptr,
         infos,
-        |ctx, info| unsafe { create_allocation_record(ctx, info) },
+        |ctx, info| unsafe { create_allocation_record(*ctx, info) },
         |ctx, info| {
             // Clear the output before dropping its backing state. No other
             // hAllocation in the caller's array belongs to this attempt.
@@ -4790,7 +4818,7 @@ unsafe extern "system" fn dxgk_ddi_create_allocation(
             // Leave published scalar fields intact but never expose
             // the address of a usage hint after freeing the allocation.
             info.p_allocation_usage_hint = core::ptr::null_mut();
-            unsafe { release_allocation_record(ctx, raw) };
+            unsafe { release_allocation_record(*ctx, raw) };
         },
     );
     match first {
@@ -4810,27 +4838,30 @@ unsafe extern "system" fn dxgk_ddi_create_allocation(
 /// IRQL: PASSIVE_LEVEL (takes `gsp_lock`).
 #[inline(never)]
 unsafe fn layout_rm(
-    ctx: &mut WddmAdapterContext,
+    ctx: *mut WddmAdapterContext,
 ) -> Option<nv_win_core::wddm_state::allocation::kinds::Rm> {
     use nv_win_core::surface::layout::{Compression, Kinds, Mmu, Policy};
-    let family = ctx.adapter.identity.map(|id| id.arch_family);
+    let family = unsafe { (&raw const (*ctx).adapter.identity).read() }.map(|id| id.arch_family);
     if family != Some(ArchFamily::Blackwell2) {
         return None;
     }
-    match ctx.memsys_state.load(Ordering::Acquire) {
+    let memsys_state = unsafe { &*(&raw const (*ctx).memsys_state) };
+    let gsp_ptr = unsafe { (&raw const (*ctx).gsp_session).read() };
+    match memsys_state.load(Ordering::Acquire) {
         1 => {}
-        0 if !ctx.gsp_session.is_null() => {
+        0 if !gsp_ptr.is_null() => {
             // The lock is held from the state re-check to the state store, so
             // two first allocations cannot both write `memsys`, and a reader
             // that sees state 1 never observes a partial answer.
-            let _gsp_guard = GspLockGuard::acquire(&ctx.gsp_lock);
-            if ctx.memsys_state.load(Ordering::Acquire) == 0 {
+            let _gsp_guard = GspLockGuard::acquire(unsafe { &*(&raw const (*ctx).gsp_lock) });
+            if memsys_state.load(Ordering::Acquire) == 0 {
                 let mut answer = [0u8; 0x28];
                 // SAFETY: the session outlives StartDevice..StopDevice and
                 // gsp_lock serialises every RPC on it.
-                let gsp = unsafe { &mut *ctx.gsp_session };
+                let gsp = unsafe { &mut *gsp_ptr };
+                let mut bar0 = unsafe { MappedBar0::registers(&raw const (*ctx).bar0_map) };
                 let status = gsp
-                    .forward_rm_control_live(&mut ctx.bar0_map, 0x2080_0a1c, &mut answer)
+                    .forward_rm_control_live(&mut bar0, 0x2080_0a1c, &mut answer)
                     .unwrap_or_else(|status| status);
                 klog::record(
                     b"MemSys",
@@ -4840,13 +4871,15 @@ unsafe fn layout_rm(
                     nv_win_core::le::idx::u64(&answer, 0x18),
                 );
                 if status == nv_win_abi::NvStatus::OK {
-                    ctx.memsys = answer;
-                    ctx.memsys_state.store(1, Ordering::Release);
+                    // SAFETY: `memsys` is written once under `gsp_lock` before
+                    // `memsys_state` is published with Release ordering.
+                    unsafe { (&raw mut (*ctx).memsys).write(answer) };
+                    memsys_state.store(1, Ordering::Release);
                 } else {
-                    ctx.memsys_state.store(2, Ordering::Release);
+                    memsys_state.store(2, Ordering::Release);
                 }
             }
-            if ctx.memsys_state.load(Ordering::Acquire) != 1 {
+            if memsys_state.load(Ordering::Acquire) != 1 {
                 return None;
             }
         }
@@ -4864,16 +4897,17 @@ unsafe fn layout_rm(
         round_small_compressed: false,
     };
     let mut kinds = Kinds::default();
-    Compression(ctx.memsys).apply(&mut layout, &mut kinds);
+    // SAFETY: `memsys_state == 1` was observed with Acquire ordering above.
+    let memsys = unsafe { (&raw const (*ctx).memsys).read() };
+    Compression(memsys).apply(&mut layout, &mut kinds);
     Some(nv_win_core::wddm_state::allocation::kinds::Rm { layout, kinds })
 }
 
 /// The private buffer in info must be valid for the lifetime of this DDI.
 unsafe fn create_allocation_record(
-    ctx: &mut WddmAdapterContext,
+    ctx: *mut WddmAdapterContext,
     info: &mut DxgkAllocationInfo,
 ) -> Result<u32, NtStatus> {
-    let adapter_ptr = core::ptr::from_mut(ctx);
     use nv_win_core::wddm_state::AllocationInput;
     if info.p_private_driver_data.is_null()
         || info.private_driver_data_size as usize != AllocationInput::PRIVATE_BYTES
@@ -4887,12 +4921,14 @@ unsafe fn create_allocation_record(
             .p_private_driver_data
             .cast::<[u8; AllocationInput::PRIVATE_BYTES]>()
     };
+    let os = unsafe { (&raw const (*ctx).platform.os).read() };
+    let provider = unsafe { (&*(&raw const (*ctx).model)).provider() };
     let mut input = AllocationInput::decode_for(
         pdata,
         nv_win_core::wddm_state::allocation::access::Versions {
-            major: ctx.platform.os.major,
-            build: ctx.platform.os.build,
-            provider: ctx.model.provider(),
+            major: os.major,
+            build: os.build,
+            provider,
         },
     )?;
     let rm = unsafe { layout_rm(ctx) };
@@ -4915,13 +4951,14 @@ unsafe fn create_allocation_record(
     }
     let policy = &input.policy;
     let placement = policy.placement;
-    let aperture = nv_win_core::rmapi::coherent_aperture_bytes(
-        ctx.adapter.identity,
-        ctx.rm_server.system_memory_bytes,
-    );
+    let identity = unsafe { (&raw const (*ctx).adapter.identity).read() };
+    let sysmem_bytes = unsafe { (&raw const (*ctx).rm_server.system_memory_bytes).read() };
+    let aperture = nv_win_core::rmapi::coherent_aperture_bytes(identity, sysmem_bytes);
+    let bar1_size = unsafe { (&raw const (*ctx).adapter.bar1.size).read() };
+    let fb_bytes = unsafe { (&raw const (*ctx).fb_bytes).read() };
     if !placement.fits(
         input.size,
-        segments::local_bytes(segments::local_span(ctx.adapter.bar1.size, ctx.fb_bytes)),
+        segments::local_bytes(segments::local_span(bar1_size, fb_bytes)),
         segments::aperture_bytes(aperture),
     ) {
         return Err(NtStatus::NO_MEMORY);
@@ -4939,8 +4976,8 @@ unsafe fn create_allocation_record(
         return Err(NtStatus::NO_MEMORY);
     }
     let entry = {
-        let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
-        ctx.wddm_state.create_allocation(&WddmAllocationDesc {
+        let _guard = unsafe { (&*(&raw const (*ctx).state_lock)).lock_raise_to_dpc() };
+        unsafe { &mut *(&raw mut (*ctx).wddm_state) }.create_allocation(&WddmAllocationDesc {
             device_handle: 0,
             size: input.size,
             alignment: policy.alignment,
@@ -4989,7 +5026,7 @@ unsafe fn create_allocation_record(
         unsafe { core::ptr::addr_of_mut!((*raw.cast::<allocation::Backing>()).usage_hint).cast() };
     info.allocation_priority = input.priority;
     unsafe {
-        allocation::register(adapter_ptr, raw.cast(), entry, input, pdata, rm);
+        allocation::register(ctx, raw.cast(), entry, input, pdata, rm);
     }
     Ok(entry.handle)
 }
@@ -5296,23 +5333,25 @@ unsafe extern "system" fn sync_notify_preemption(context: Pvoid) -> u8 {
 
 #[inline(never)]
 unsafe fn synchronize_preemption(
-    ctx: &WddmAdapterContext,
+    ctx: *const WddmAdapterContext,
     lane: &SchedulerLane,
     data: DxgkArgCbNotifyInterruptData,
 ) -> bool {
-    let Some(sync) = ctx.dxgk_interface.dxgk_cb_synchronize_execution else {
+    // SAFETY: `dxgk_interface` and `dpc` are immutable / interior-mutable for the adapter's lifetime.
+    let iface = unsafe { &*(&raw const (*ctx).dxgk_interface) };
+    let Some(sync) = iface.dxgk_cb_synchronize_execution else {
         return false;
     };
     let mut payload = SyncNotifyCtx {
-        dpc: &ctx.dpc,
-        dxgk_interface: &ctx.dxgk_interface,
+        dpc: unsafe { &*(&raw const (*ctx).dpc) },
+        dxgk_interface: iface,
         lane,
         data,
     };
     let mut ret = 0u8;
     let status = unsafe {
         sync(
-            ctx.dxgk_interface.device_handle,
+            iface.device_handle,
             sync_notify_preemption,
             core::ptr::from_mut(&mut payload).cast(),
             0,
@@ -5476,11 +5515,10 @@ unsafe extern "system" fn hw_completion_poller(start_ctx: Pvoid) {
             last_readings_us = cur_us;
             unsafe { readings::refresh(ptr) };
         }
-        let ctx = unsafe { &mut *ptr };
         let mut any_pending = fences_pending;
-        any_pending |= unsafe { service_deferred_submissions_ex(ctx, run_retire) };
-        unsafe { watchdog.poll(ctx, cur_us) };
-        unsafe { stuck_retry_tick(ctx, cur_us) };
+        any_pending |= unsafe { service_deferred_submissions_ex(ptr, run_retire) };
+        unsafe { watchdog.poll(ptr, cur_us) };
+        unsafe { stuck_retry_tick(ptr, cur_us) };
         // Low-latency bounded spin (up to 50 us) when work is in flight or recently active
         // (20 ms burst window) so D3D12 multi-pass frames never hit 15.6 ms timer-tick stalls;
         // yield cleanly via KeDelayExecutionThread when genuinely idle.
@@ -5488,18 +5526,20 @@ unsafe extern "system" fn hw_completion_poller(start_ctx: Pvoid) {
             last_active_us = cur_us;
         }
         let recently_active = any_pending || cur_us.saturating_sub(last_active_us) < 250_000;
-        if enabled && !ctx.poller.stopping() {
+        let poller = unsafe { &*(&raw const (*ptr).poller) };
+        let q_head = unsafe { &*(&raw const (*ptr).d3d_q_head) };
+        let q_tail = unsafe { &*(&raw const (*ptr).d3d_q_tail) };
+        if enabled && !poller.stopping() {
             // Work that no interrupt announces keeps the poll: a queue
             // entry that could not be dispatched, a lock that was held,
             // the paging channel.
-            let queued =
-                ctx.d3d_q_head.load(Ordering::Acquire) != ctx.d3d_q_tail.load(Ordering::Acquire);
+            let queued = q_head.load(Ordering::Acquire) != q_tail.load(Ordering::Acquire);
             if queued {
                 intr::count(intr::C_WHY + intr::WHY_QUEUE);
             }
             // A held device guard is waited for: its release sets the
             // event. Any other reason keeps the poll.
-            let guard = state.guard_wait(&ctx.gsp_lock.word);
+            let guard = state.guard_wait(unsafe { &*(&raw const (*ptr).gsp_lock.word) });
             let blocked = state.take_poll() || (queued && !guard);
             if blocked {
                 intr::count(intr::C_POLLED);
@@ -5534,8 +5574,8 @@ unsafe extern "system" fn hw_completion_poller(start_ctx: Pvoid) {
         } else if recently_active {
             let spin_dl = unsafe { KeQueryUnbiasedInterruptTime() }.saturating_add(100);
             while unsafe { KeQueryUnbiasedInterruptTime() } < spin_dl
-                && !ctx.poller.stopping()
-                && ctx.d3d_q_head.load(Ordering::Acquire) == ctx.d3d_q_tail.load(Ordering::Acquire)
+                && !poller.stopping()
+                && q_head.load(Ordering::Acquire) == q_tail.load(Ordering::Acquire)
             {
                 core::hint::spin_loop();
             }
@@ -5550,7 +5590,7 @@ unsafe extern "system" fn hw_completion_poller(start_ctx: Pvoid) {
             // empty: the count of returned submissions covers it.
             state.idle_enter();
             if state.idle_may_wait(submit_mark)
-                && ctx.d3d_q_head.load(Ordering::Acquire) == ctx.d3d_q_tail.load(Ordering::Acquire)
+                && q_head.load(Ordering::Acquire) == q_tail.load(Ordering::Acquire)
             {
                 unsafe { state.idle_wait(10_000) };
             }
@@ -6010,7 +6050,7 @@ unsafe fn start_hw_completion_poller(ctx: &mut WddmAdapterContext) -> NtStatusRa
 #[inline(never)]
 unsafe fn install_private_root(
     state_lock: &SpinLock,
-    state: &mut WddmState,
+    state: *mut WddmState,
     handle: u32,
     pa: u64,
     pde: u64,
@@ -6021,7 +6061,7 @@ unsafe fn install_private_root(
     }
     let result = {
         let _guard = unsafe { state_lock.lock_raise_to_dpc() };
-        let result = state.publish_context_root(handle, pa, pde);
+        let result = unsafe { (&mut *state).publish_context_root(handle, pa, pde) };
         if result.is_ok() {
             unsafe {
                 core::ptr::write_volatile(
@@ -6053,7 +6093,7 @@ unsafe extern "system" fn dxgk_ddi_set_root_page_table(
     if miniport_device_context.is_null() || args.is_null() {
         return;
     }
-    let ctx = unsafe { &mut *miniport_device_context.cast::<WddmAdapterContext>() };
+    let ctx = miniport_device_context.cast::<WddmAdapterContext>();
     let arg = unsafe { &*args };
     let (ctx_h, node_ord, owner_pid) = if arg.h_context.is_null() {
         (0u32, 0u32, 0u32)
@@ -6062,9 +6102,10 @@ unsafe extern "system" fn dxgk_ddi_set_root_page_table(
         (cw.handle, cw.node_ordinal, cw.owner_pid)
     };
     let ap = segments::gmmu_aperture(arg.segment_id);
+    let state_lock = unsafe { &*(&raw const (*ctx).state_lock) };
     let members = {
-        let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
-        ctx.wddm_state.gp_members(ctx_h)
+        let _guard = unsafe { state_lock.lock_raise_to_dpc() };
+        unsafe { (&*(&raw const (*ctx).wddm_state)).gp_members(ctx_h) }
     };
     klog::record(
         b"SetRootPT",
@@ -6073,8 +6114,10 @@ unsafe extern "system" fn dxgk_ddi_set_root_page_table(
         arg.segment_offset,
         u64::from(arg.num_entries),
     );
-    if ctx.hw_exec.is_null()
-        || ctx.gsp_session.is_null()
+    let hw_ptr = unsafe { (&raw const (*ctx).hw_exec).read() };
+    let gsp_ptr = unsafe { (&raw const (*ctx).gsp_session).read() };
+    if hw_ptr.is_null()
+        || gsp_ptr.is_null()
         || arg.segment_offset == 0
         || ctx_h == 0
         || node_ord >= nv_win_core::wddm_state::SCHEDULER_NODES
@@ -6093,17 +6136,23 @@ unsafe extern "system" fn dxgk_ddi_set_root_page_table(
         );
         return;
     }
-    let _gsp_guard = GspLockGuard::acquire(&ctx.gsp_lock);
-    let hw = unsafe { &mut *ctx.hw_exec };
-    let gsp = unsafe { &mut *ctx.gsp_session };
+    let _gsp_guard = GspLockGuard::acquire(unsafe { &*(&raw const (*ctx).gsp_lock) });
+    let hw = unsafe { &mut *hw_ptr };
+    let gsp = unsafe { &mut *gsp_ptr };
+    let mut bar0 = unsafe { MappedBar0::registers(&raw const (*ctx).bar0_map) };
     // PageTableSegmentId is zero at all four levels on this adapter.
     let binding = if arg.segment_id == 0 && arg.num_entries as usize > crate::hw_exec::KMD_PD2_INDEX
     {
         let retained = {
-            let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
-            retained_directories(&ctx.paging_batches, &ctx.tracking)
+            let _guard = unsafe { state_lock.lock_raise_to_dpc() };
+            unsafe {
+                retained_directories(
+                    &*(&raw const (*ctx).paging_batches),
+                    &*(&raw const (*ctx).tracking),
+                )
+            }
         };
-        unsafe { hw.bind_vaspace_live(gsp, &mut ctx.bar0_map, arg.segment_offset, retained, ap) }
+        unsafe { hw.bind_vaspace_live(gsp, &mut bar0, arg.segment_offset, retained, ap) }
     } else {
         None
     };
@@ -6111,8 +6160,8 @@ unsafe extern "system" fn dxgk_ddi_set_root_page_table(
         let pde = hw.private_pde(idx)?;
         unsafe {
             install_private_root(
-                &ctx.state_lock,
-                &mut ctx.wddm_state,
+                state_lock,
+                &raw mut (*ctx).wddm_state,
                 ctx_h,
                 arg.segment_offset,
                 pde,
@@ -6123,14 +6172,11 @@ unsafe extern "system" fn dxgk_ddi_set_root_page_table(
         // are backed by real GSP-RM allocations rather than LocalChildren
         // (start_service binds subchannel 5 with local handle 1, which hangs
         // Node 5 on real GB202 PBDMA: 2474/2475 WATCHDOG 0x141).
-        let ch = unsafe {
-            hw.ensure_channel_live(gsp, &mut ctx.bar0_map, ctx_h, node_ord, idx, members)
-        }?;
+        let ch = unsafe { hw.ensure_channel_live(gsp, &mut bar0, ctx_h, node_ord, idx, members) }?;
         hw.channels[ch].owner_pid = owner_pid;
         let installed = hw.installed_directory(ch)?;
-        let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
-        ctx.wddm_state
-            .publish_installed(ctx_h, installed)
+        let _guard = unsafe { state_lock.lock_raise_to_dpc() };
+        unsafe { (&mut *(&raw mut (*ctx).wddm_state)).publish_installed(ctx_h, installed) }
             .then_some(ch)
     });
     if ready.is_none() {
@@ -6141,8 +6187,8 @@ unsafe extern "system" fn dxgk_ddi_set_root_page_table(
         }
         // 141896065 sets bit 2 of context +234h: its submissions are
         // refused from here on (`context_failed`).
-        let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
-        ctx.wddm_state.fail_context(ctx_h);
+        let _guard = unsafe { state_lock.lock_raise_to_dpc() };
+        unsafe { (&mut *(&raw mut (*ctx).wddm_state)).fail_context(ctx_h) };
         klog::record(
             b"RootFail",
             u64::from(ctx_h),
@@ -6998,7 +7044,7 @@ fn paging_result(arg: &DxgkArgBuildPagingBuffer, before: Pvoid, i: usize, valid:
 /// With the declared aperture VidMm supplies the DMA mapping at build time.
 #[inline(never)]
 unsafe fn build_page_dma(
-    ctx: &mut WddmAdapterContext,
+    ctx: *mut WddmAdapterContext,
     arg: &mut DxgkArgBuildPagingBuffer,
     cmd: Option<paging::Command>,
     accounting: Option<(
@@ -7009,14 +7055,19 @@ unsafe fn build_page_dma(
 ) -> Result<(), NtStatusRaw> {
     unsafe {
         build_dma_with(ctx, arg, |ctx, id, packet, dma, private| {
-            let _guard = ctx.state_lock.lock_raise_to_dpc();
-            let n = ctx
-                .paging_batches
-                .issue_with(id, packet, cmd, dma, private, || {
+            let _guard = (&*(&raw const (*ctx).state_lock)).lock_raise_to_dpc();
+            let n = (&mut *(&raw mut (*ctx).paging_batches)).issue_with(
+                id,
+                packet,
+                cmd,
+                dma,
+                private,
+                || {
                     if let Some((charge, mode, size)) = accounting {
-                        charge.update(mode, size, &mut ctx.allocations.bytes, None);
+                        charge.update(mode, size, &mut *(&raw mut (*ctx).allocations.bytes), None);
                     }
-                })?;
+                },
+            )?;
             Ok((n, ()))
         })
     }
@@ -7027,10 +7078,10 @@ unsafe fn build_page_dma(
 /// The callback returns the consumed extent separately from its progress.
 #[inline(never)]
 unsafe fn build_dma_with<R>(
-    ctx: &mut WddmAdapterContext,
+    ctx: *mut WddmAdapterContext,
     arg: &mut DxgkArgBuildPagingBuffer,
     build: impl FnOnce(
-        &mut WddmAdapterContext,
+        *mut WddmAdapterContext,
         paging::Identity,
         &mut paging::builder::Packet,
         &mut [u32],
@@ -7060,10 +7111,10 @@ unsafe fn build_dma_with<R>(
     if !core::ptr::eq(system.adapter, ctx) || system.physical_adapter != 0 {
         return Err(NtStatus::INVALID_PARAMETER.raw());
     }
-    let Some((_, paging_flags)) = nv_win_core::rmapi::context_descriptor(
-        nv_win_core::wddm_state::PAGING_NODE,
-        ctx.preemption_caps,
-    ) else {
+    let caps = unsafe { (&raw const (*ctx).preemption_caps).read() };
+    let Some((_, paging_flags)) =
+        nv_win_core::rmapi::context_descriptor(nv_win_core::wddm_state::PAGING_NODE, caps)
+    else {
         return Err(NtStatus::NOT_SUPPORTED.raw());
     };
     let cap = arg
@@ -7091,7 +7142,7 @@ unsafe fn build_dma_with<R>(
             member: system.physical_adapter,
             virtual_context: system.factory == nv_win_core::wddm_state::context::Factory::Virtual,
             paging_flags,
-            wide_signal: ctx.preemption_caps.wide_signal,
+            wide_signal: caps.wide_signal,
         },
     };
     let result = build(ctx, id, &mut packet, dma, private);
@@ -7176,7 +7227,7 @@ unsafe fn run_paging_manager(
         // This adapter negotiates WDDM 2.6. Do not translate a missing
         // newer handler or local service failure into a successful build.
         Ok(Route::MapAperture2) => NtStatus::NOT_SUPPORTED.raw(),
-        Ok(Route::Operation(operation)) => unsafe { dispatch_paging(&mut *ctx, arg, operation) },
+        Ok(Route::Operation(operation)) => unsafe { dispatch_paging(ctx, arg, operation) },
     };
     // 14194af73. No early exit here, even after a failed or empty build.
     unsafe {
@@ -7188,7 +7239,7 @@ unsafe fn run_paging_manager(
 
 #[inline(never)]
 unsafe fn dispatch_paging(
-    ctx: &mut WddmAdapterContext,
+    ctx: *mut WddmAdapterContext,
     arg: &mut DxgkArgBuildPagingBuffer,
     operation: nv_win_core::wddm_state::PagingOperation,
 ) -> NtStatusRaw {
@@ -7266,14 +7317,16 @@ unsafe fn dispatch_paging(
         }
         PagingOperation::MapAperture | PagingOperation::UnmapAperture => {
             // Aperture map/unmap. WDDM 2.6 does not expose MAP_APERTURE_SEGMENT2.
-            crate::hw_exec::flush_tlb_gb202(&mut ctx.bar0_map);
+            let mut bar0 = unsafe { MappedBar0::registers(&raw const (*ctx).bar0_map) };
+            crate::hw_exec::flush_tlb_gb202(&mut bar0);
         }
         PagingOperation::InitContextResource => {
             // DXGK_OPERATION_INIT_CONTEXT_RESOURCE (stock 0x14194aeee)
         }
         PagingOperation::UpdateContextAllocation => {
             // DXGK_OPERATION_UPDATE_CONTEXT_ALLOCATION (stock 0x14194af08)
-            crate::hw_exec::flush_tlb_gb202(&mut ctx.bar0_map);
+            let mut bar0 = unsafe { MappedBar0::registers(&raw const (*ctx).bar0_map) };
+            crate::hw_exec::flush_tlb_gb202(&mut bar0);
         }
         PagingOperation::NotifyResidency => {
             // 1419977c0 starts the builder even on the CPU-only route.
@@ -7295,10 +7348,17 @@ unsafe fn dispatch_paging(
             paging_result(arg, before, 2, true);
         }
     }
-    let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
-    let _ = ctx
-        .wddm_state
-        .build_paging_op(arg.operation, 0, 0, 0, Aperture::Video, None);
+    let _guard = unsafe { (&*(&raw const (*ctx).state_lock)).lock_raise_to_dpc() };
+    let _ = unsafe {
+        (&mut *(&raw mut (*ctx).wddm_state)).build_paging_op(
+            arg.operation,
+            0,
+            0,
+            0,
+            Aperture::Video,
+            None,
+        )
+    };
     NtStatus::SUCCESS.raw()
 }
 
@@ -7323,7 +7383,7 @@ unsafe extern "system" fn dxgk_ddi_submit_command(
         // 621.01 140DE272E-27BA, no submission and no notification.
         return NtStatus::SUCCESS.raw();
     }
-    let ctx = unsafe { &mut *miniport_device_context.cast::<WddmAdapterContext>() };
+    let ctx = miniport_device_context.cast::<WddmAdapterContext>();
     let arg = unsafe { &*args };
     let fence_id = arg.submission_fence_id;
     let (ch, node_ord, physical, policy, original_device) = if arg.h_context.is_null() {
@@ -7374,7 +7434,8 @@ unsafe extern "system" fn dxgk_ddi_submit_command(
     };
     // 140de23a0 hides negative dispatcher status. This does not
     // constitute an observation of the requested fence.
-    if ctx.hw_exec.is_null() {
+    let hw = unsafe { (&raw const (*ctx).hw_exec).read() };
+    if hw.is_null() {
         return NtStatus::SUCCESS.raw();
     }
     let source = RecordSource {
@@ -7389,8 +7450,11 @@ unsafe extern "system" fn dxgk_ddi_submit_command(
         present: !arg.dma_buffer_private_data.is_null(),
         contextless: arg.flags & 0x40 != 0,
     };
-    let owner = GspLockGuard::try_acquire(&ctx.gsp_lock);
-    let hw = ctx.hw_exec;
+    let state_lock = unsafe { &*(&raw const (*ctx).state_lock) };
+    let lanes_ref = unsafe { &(&*(&raw const (*ctx).lanes))[i] };
+    let lane_mask_used = unsafe { &*(&raw const (*ctx).lane_mask_used) };
+    let active_lanes_mask = unsafe { &*(&raw const (*ctx).active_lanes_mask) };
+    let owner = GspLockGuard::try_acquire(unsafe { &*(&raw const (*ctx).gsp_lock) });
     // Under the lifetime guard, distinguish an absent channel from
     // one still waiting for descriptor and completion ring space.
     let wait_for_ring = owner.is_some()
@@ -7404,34 +7468,32 @@ unsafe extern "system" fn dxgk_ddi_submit_command(
         };
     let ticket;
     {
-        let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
+        let _guard = unsafe { state_lock.lock_raise_to_dpc() };
+        let wddm_state = unsafe { &mut *(&raw mut (*ctx).wddm_state) };
         // 140de23a0 suppresses the refusal; reserve no ticket for a failed context.
-        if ctx.wddm_state.context_failed(ch) {
+        if wddm_state.context_failed(ch) {
             return NtStatus::SUCCESS.raw();
         }
-        let head = ctx.d3d_q_head.load(Ordering::Acquire);
-        let tail = ctx.d3d_q_tail.load(Ordering::Acquire);
+        let q_head = unsafe { &*(&raw const (*ctx).d3d_q_head) };
+        let q_tail = unsafe { &*(&raw const (*ctx).d3d_q_tail) };
+        let head = q_head.load(Ordering::Acquire);
+        let tail = q_tail.load(Ordering::Acquire);
         let defer = head != tail || owner.is_none() || wait_for_ring;
-        if ctx.tracking[i].full() || (defer && !scheduler::slot_available(head, tail)) {
+        let records = unsafe { &mut (&mut *(&raw mut (*ctx).tracking))[i] };
+        if records.full() || (defer && !scheduler::slot_available(head, tail)) {
             return NtStatus::SUCCESS.raw();
         }
-        let Some(seq) = reserve_gp_sequence(&mut ctx.gp_sequences, lane) else {
+        let Some(seq) = reserve_gp_sequence(unsafe { &mut *(&raw mut (*ctx).gp_sequences) }, lane)
+        else {
             return NtStatus::SUCCESS.raw();
         };
-        let Some(queued_ticket) = source.queue(
-            &ctx.lanes[i],
-            &mut ctx.tracking[i],
-            seq,
-            fence_id,
-            ch,
-            defer,
-        ) else {
+        let Some(queued_ticket) = source.queue(lanes_ref, records, seq, fence_id, ch, defer) else {
             return NtStatus::SUCCESS.raw();
         };
         ticket = queued_ticket;
-        let _ = ctx.wddm_state.submit_command(ch, fence_id, false);
+        let _ = wddm_state.submit_command(ch, fence_id, false);
         if defer {
-            let slot = &mut ctx.d3d_q[scheduler::dispatch_slot(tail)];
+            let slot = unsafe { &mut *d3d_q_slot_mut(ctx, tail) };
             slot.ticket = ticket;
             slot.kind = scheduler::SUBMIT;
             slot.legacy = true;
@@ -7450,36 +7512,43 @@ unsafe extern "system" fn dxgk_ddi_submit_command(
             slot.sub_n = 0;
             slot.pre_n = u16::from(entry.is_some());
             slot.pre_gp[0] = entry.unwrap_or(0);
-            ctx.lanes[i].queued.fetch_add(1, Ordering::AcqRel);
-            mark_lane_active(&ctx.lane_mask_used, &ctx.active_lanes_mask, i);
-            ctx.d3d_q_tail
-                .store(tail.wrapping_add(1), Ordering::Release);
+            lanes_ref.queued.fetch_add(1, Ordering::AcqRel);
+            mark_lane_active(lane_mask_used, active_lanes_mask, i);
+            q_tail.store(tail.wrapping_add(1), Ordering::Release);
             return NtStatus::SUCCESS.raw();
         }
     }
     let hw = unsafe { &mut *hw };
     let selected = entry.and_then(|_| hw.find_channel(ch));
+    let tracking_slot = unsafe {
+        (&raw mut (*ctx).tracking)
+            .cast::<scheduler::Tracking>()
+            .add(i)
+    };
     let done = if let Some(gp) = entry {
         if let Some(ch_idx) = selected {
-            if !issue_record(
-                &ctx.state_lock,
-                &mut ctx.tracking[i],
-                ticket,
-                hw.channels[ch_idx].chan_handle,
-            ) {
+            if !unsafe {
+                issue_record(
+                    state_lock,
+                    tracking_slot,
+                    ticket,
+                    hw.channels[ch_idx].chan_handle,
+                )
+            } {
                 return NtStatus::SUCCESS.raw();
             }
-            crate::hw_exec::flush_for_submit_gb202(&mut ctx.bar0_map);
-            Some(unsafe { hw.submit_async(&mut ctx.bar0_map, ch_idx, &[gp], fence_id, eng_ord, 0) })
+            let mut bar0 = unsafe { MappedBar0::registers(&raw const (*ctx).bar0_map) };
+            crate::hw_exec::flush_for_submit_gb202(&mut bar0);
+            Some(unsafe { hw.submit_async(&mut bar0, ch_idx, &[gp], fence_id, eng_ord, 0) })
         } else {
             None
         }
     } else {
-        issue_record(&ctx.state_lock, &mut ctx.tracking[i], ticket, 0).then_some(true)
+        unsafe { issue_record(state_lock, tracking_slot, ticket, 0) }.then_some(true)
     };
     {
-        let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
-        let records = &mut ctx.tracking[i];
+        let _guard = unsafe { state_lock.lock_raise_to_dpc() };
+        let records = unsafe { &mut *tracking_slot };
         if let Some(finished) = done {
             if records.end_issue(ticket, finished)
                 && let Some(index) = selected
@@ -7489,19 +7558,19 @@ unsafe extern "system" fn dxgk_ddi_submit_command(
         } else if let Some(r) = records.record(ticket) {
             r.check_channel(false, true);
         }
-        mark_lane_active(&ctx.lane_mask_used, &ctx.active_lanes_mask, i);
+        mark_lane_active(lane_mask_used, active_lanes_mask, i);
         retire_submissions(
             CompletionTarget {
-                interface: &ctx.dxgk_interface,
-                dpc: &ctx.dpc,
-                lane: &ctx.lanes[i],
+                interface: unsafe { &*(&raw const (*ctx).dxgk_interface) },
+                dpc: unsafe { &*(&raw const (*ctx).dpc) },
+                lane: lanes_ref,
                 index: i,
-                emulator: ctx.emulator,
+                emulator: unsafe { (&raw const (*ctx).emulator).read() },
             },
             records,
             Some(hw),
-            &mut ctx.paging_batches.progress,
-            &ctx.paging_events,
+            unsafe { &mut *(&raw mut (*ctx).paging_batches.progress) },
+            unsafe { &*(&raw const (*ctx).paging_events) },
         );
     }
     drop(owner);
@@ -7533,7 +7602,7 @@ unsafe extern "system" fn dxgk_ddi_submit_command_virtual(
     if arg.h_context.is_null() && arg.flags & 0x40 == 0 {
         return NtStatus::INVALID_PARAMETER.raw();
     }
-    let ctx = unsafe { &mut *miniport_device_context.cast::<WddmAdapterContext>() };
+    let ctx = miniport_device_context.cast::<WddmAdapterContext>();
     let (mut ch, node_ord, physical, mut policy, original_device) = if arg.h_context.is_null() {
         (
             0,
@@ -7597,6 +7666,7 @@ unsafe extern "system" fn dxgk_ddi_submit_command_virtual(
         arg.dma_buffer_private_data_size
     };
     let mut kind = unsafe { private_kind(arg.dma_buffer_private_data, umd_priv_sz) };
+    let state_lock = unsafe { &*(&raw const (*ctx).state_lock) };
     // The KMD paging path owns its own fixed-size data. UMD payloads
     // and the contiguous fallback are distinct from the private ranges.
     let paging_dma = arg.flags & 1 != 0 && arg.dma_buffer_size != 0;
@@ -7662,12 +7732,13 @@ unsafe extern "system" fn dxgk_ddi_submit_command_virtual(
                     None
                 };
                 let effective = {
-                    let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
-                    let resolved = ctx.wddm_state.effective_gp(ch, redirect);
+                    let _guard = unsafe { state_lock.lock_raise_to_dpc() };
+                    let wddm_state = unsafe { &*(&raw const (*ctx).wddm_state) };
+                    let resolved = wddm_state.effective_gp(ch, redirect);
                     if let Some((id, _)) = resolved
                         && id != ch
                     {
-                        let Some(target) = ctx.wddm_state.context_policy(id) else {
+                        let Some(target) = wddm_state.context_policy(id) else {
                             return NtStatus::INVALID_PARAMETER.raw();
                         };
                         policy = target;
@@ -7794,7 +7865,7 @@ unsafe extern "system" fn dxgk_ddi_submit_command_virtual(
     let Some(queue_index) = gp_lane(node_ord, eng_ord) else {
         return NtStatus::INVALID_PARAMETER.raw();
     };
-    if ctx.hw_exec.is_null() {
+    if unsafe { (&raw const (*ctx).hw_exec).read() }.is_null() {
         return NtStatus::NOT_SUPPORTED.raw();
     }
     let mut source = RecordSource {
@@ -7810,13 +7881,14 @@ unsafe extern "system" fn dxgk_ddi_submit_command_virtual(
         return NtStatus::INVALID_PARAMETER.raw();
     }
     {
-        let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
+        let _guard = unsafe { state_lock.lock_raise_to_dpc() };
+        let wddm_state = unsafe { &mut *(&raw mut (*ctx).wddm_state) };
         // 621.47 140e6239a..140e6210a: a context whose root page table
         // could not be set (bit 2 of +234h) takes no work. The worker
         // ends with STATUS_INVALID_PARAMETER, for which Windows puts the
         // device in error. Both the submitting context and the one the
         // private data redirects to are tested.
-        if ctx.wddm_state.submission_failed(ch, submitter) {
+        if wddm_state.submission_failed(ch, submitter) {
             static REFUSED: AtomicU32 = AtomicU32::new(0);
             if REFUSED.fetch_add(1, Ordering::Relaxed) < 64 {
                 klog::record(
@@ -7829,10 +7901,16 @@ unsafe extern "system" fn dxgk_ddi_submit_command_virtual(
             }
             return NtStatus::INVALID_PARAMETER.raw();
         }
-        let head = ctx.d3d_q_head.load(Ordering::Acquire);
-        let tail = ctx.d3d_q_tail.load(Ordering::Acquire);
-        let records = &mut ctx.tracking[queue_index];
-        if lane >= ctx.gp_sequences.len() {
+        let q_head = unsafe { &*(&raw const (*ctx).d3d_q_head) };
+        let q_tail = unsafe { &*(&raw const (*ctx).d3d_q_tail) };
+        let head = q_head.load(Ordering::Acquire);
+        let tail = q_tail.load(Ordering::Acquire);
+        let records = unsafe { &mut (&mut *(&raw mut (*ctx).tracking))[queue_index] };
+        let gp_sequences = unsafe { &mut *(&raw mut (*ctx).gp_sequences) };
+        let lane_ref = unsafe { &(&*(&raw const (*ctx).lanes))[queue_index] };
+        let lane_mask_used = unsafe { &*(&raw const (*ctx).lane_mask_used) };
+        let active_lanes_mask = unsafe { &*(&raw const (*ctx).active_lanes_mask) };
+        if lane >= gp_sequences.len() {
             return NtStatus::INVALID_PARAMETER.raw();
         }
         if records.full() {
@@ -7842,7 +7920,7 @@ unsafe extern "system" fn dxgk_ddi_submit_command_virtual(
             if tail.wrapping_add(1) == head || !scheduler::slot_available(head, tail) {
                 return NtStatus::NO_MEMORY.raw();
             }
-            let slot = &mut ctx.d3d_q[scheduler::dispatch_slot(tail)];
+            let slot = unsafe { &mut *d3d_q_slot_mut(ctx, tail) };
             // The submitted base includes the prior flush offset. Select
             // only the newly flushed spans and snapshot them in the
             // reserved queue slot before publishing the sequence or tail.
@@ -7852,7 +7930,7 @@ unsafe extern "system" fn dxgk_ddi_submit_command_virtual(
                     private: arg.dma_buffer_private_data as usize,
                     base: arg.dma_buffer_virtual_address,
                 };
-                match ctx.paging_batches.take_snapshot(
+                match unsafe { &mut *(&raw mut (*ctx).paging_batches) }.take_snapshot(
                     id,
                     arg.dma_buffer_size,
                     arg.dma_buffer_private_data_size,
@@ -7889,17 +7967,10 @@ unsafe extern "system" fn dxgk_ddi_submit_command_virtual(
                 slot.pre_n = n as u16;
                 slot.pre_gp[..n].copy_from_slice(&prefix[..n]);
             }
-            let Some(sequence) = reserve_gp_sequence(&mut ctx.gp_sequences, lane) else {
+            let Some(sequence) = reserve_gp_sequence(gp_sequences, lane) else {
                 return NtStatus::INVALID_PARAMETER.raw();
             };
-            let Some(ticket) = source.queue(
-                &ctx.lanes[queue_index],
-                records,
-                sequence,
-                fence_id,
-                ch,
-                true,
-            ) else {
+            let Some(ticket) = source.queue(lane_ref, records, sequence, fence_id, ch, true) else {
                 return NtStatus::NO_MEMORY.raw();
             };
             slot.kind = scheduler::SUBMIT;
@@ -7923,36 +7994,34 @@ unsafe extern "system" fn dxgk_ddi_submit_command_virtual(
             slot.sub_n = d3d_sub_n;
             slot.sub_counts = d3d_sub_counts;
             slot.sub_offsets = d3d_sub_offsets;
-            let _ = ctx.wddm_state.submit_command(ch, fence_id, true);
-            ctx.lanes[queue_index].queued.fetch_add(1, Ordering::AcqRel);
-            mark_lane_active(&ctx.lane_mask_used, &ctx.active_lanes_mask, queue_index);
-            ctx.d3d_q_tail
-                .store(tail.wrapping_add(1), Ordering::Release);
+            let _ = wddm_state.submit_command(ch, fence_id, true);
+            lane_ref.queued.fetch_add(1, Ordering::AcqRel);
+            mark_lane_active(lane_mask_used, active_lanes_mask, queue_index);
+            q_tail.store(tail.wrapping_add(1), Ordering::Release);
             return NtStatus::SUCCESS.raw();
         }
-        let Some(seq) = reserve_gp_sequence(&mut ctx.gp_sequences, lane) else {
+        let Some(seq) = reserve_gp_sequence(gp_sequences, lane) else {
             return NtStatus::INVALID_PARAMETER.raw();
         };
-        let Some(ticket) = source.queue(&ctx.lanes[queue_index], records, seq, fence_id, ch, false)
-        else {
+        let Some(ticket) = source.queue(lane_ref, records, seq, fence_id, ch, false) else {
             return NtStatus::NO_MEMORY.raw();
         };
-        mark_lane_active(&ctx.lane_mask_used, &ctx.active_lanes_mask, queue_index);
+        mark_lane_active(lane_mask_used, active_lanes_mask, queue_index);
         records.begin_issue(ticket, 0, scheduler_ticks());
         records.end_issue(ticket, true);
-        let _ = ctx.wddm_state.submit_command(ch, fence_id, true);
+        let _ = wddm_state.submit_command(ch, fence_id, true);
         retire_submissions(
             CompletionTarget {
-                interface: &ctx.dxgk_interface,
-                dpc: &ctx.dpc,
-                lane: &ctx.lanes[queue_index],
+                interface: unsafe { &*(&raw const (*ctx).dxgk_interface) },
+                dpc: unsafe { &*(&raw const (*ctx).dpc) },
+                lane: lane_ref,
                 index: queue_index,
-                emulator: ctx.emulator,
+                emulator: unsafe { (&raw const (*ctx).emulator).read() },
             },
             records,
             None,
-            &mut ctx.paging_batches.progress,
-            &ctx.paging_events,
+            unsafe { &mut *(&raw mut (*ctx).paging_batches.progress) },
+            unsafe { &*(&raw const (*ctx).paging_events) },
         );
     }
     NtStatus::SUCCESS.raw()
@@ -8013,14 +8082,14 @@ impl RecordSource {
 
 // Call after the final fallible resource check and before any PUT.
 // A retry after a partial publication must reuse the original claim.
-fn issue_record(
+unsafe fn issue_record(
     lock: &SpinLock,
-    records: &mut scheduler::Tracking,
+    records: *mut scheduler::Tracking,
     ticket: u32,
     channel: u32,
 ) -> bool {
     let _guard = unsafe { lock.lock_raise_to_dpc() };
-    records.begin_issue(ticket, channel, scheduler_ticks())
+    unsafe { (&mut *records).begin_issue(ticket, channel, scheduler_ticks()) }
 }
 
 #[cfg(test)]
@@ -8316,40 +8385,49 @@ fn retire_submissions(
 // or a transient lack of ring space leaves the slot with the consumer.
 // A failed channel lookup ends this dispatch, without completing the DMA.
 #[cfg(test)]
-unsafe fn service_deferred_submissions(ctx: &mut WddmAdapterContext) -> bool {
+unsafe fn service_deferred_submissions(ctx: *mut WddmAdapterContext) -> bool {
     unsafe { service_deferred_submissions_ex(ctx, true) }
 }
 
 #[inline(never)]
 unsafe fn service_deferred_submissions_ex(
-    ctx: &mut WddmAdapterContext,
+    ctx: *mut WddmAdapterContext,
     fences_advanced: bool,
 ) -> bool {
     let mut any_pending = false;
     let mut drained_any = false;
-    if ctx.d3d_q_head.load(Ordering::Acquire) != ctx.d3d_q_tail.load(Ordering::Acquire) {
+    let q_head = unsafe { &*(&raw const (*ctx).d3d_q_head) };
+    let q_tail = unsafe { &*(&raw const (*ctx).d3d_q_tail) };
+    let gsp_lock = unsafe { &*(&raw const (*ctx).gsp_lock) };
+    let state_lock = unsafe { &*(&raw const (*ctx).state_lock) };
+    let lane_mask_used = unsafe { &*(&raw const (*ctx).lane_mask_used) };
+    let active_lanes_mask = unsafe { &*(&raw const (*ctx).active_lanes_mask) };
+    let oc_shared = unsafe { &*(&raw const (*ctx).oc) };
+    if q_head.load(Ordering::Acquire) != q_tail.load(Ordering::Acquire) {
         drained_any = true;
         // 141932e63..e74 shares this guard with ResetEngine. Acquire
         // before reading the consumer, release before reporting DMA.
-        let Some(_dispatch) = (unsafe { ctx.dispatch_mutex.acquire() }) else {
-            ctx.gsp_lock.intr.need_poll(intr::WHY_DISPATCH);
+        let Some(_dispatch) = (unsafe { (&*(&raw const (*ctx).dispatch_mutex)).acquire() }) else {
+            gsp_lock.intr.need_poll(intr::WHY_DISPATCH);
             return true;
         };
         loop {
-            let head = ctx.d3d_q_head.load(Ordering::Acquire);
-            if head == ctx.d3d_q_tail.load(Ordering::Acquire) {
+            let head = q_head.load(Ordering::Acquire);
+            if head == q_tail.load(Ordering::Acquire) {
                 break;
             }
             any_pending = true;
-            let item = &ctx.d3d_q[scheduler::dispatch_slot(head)];
+            // SAFETY: this thread is the sole consumer of `d3d_q[head]`; the producer
+            // finished writing before advancing `d3d_q_tail` with Release ordering.
+            let item = unsafe { &*d3d_q_slot(ctx.cast_const(), head) };
             let Some(i) = gp_lane(item.node_ord, item.eng_ord) else {
-                ctx.d3d_q_head
-                    .store(head.wrapping_add(1), Ordering::Release);
+                q_head.store(head.wrapping_add(1), Ordering::Release);
                 continue;
             };
-            mark_lane_active(&ctx.lane_mask_used, &ctx.active_lanes_mask, i);
-            let lane = &ctx.lanes[i];
-            match scheduler::dispatch(!ctx.hw_exec.is_null(), true, false, item.kind) {
+            mark_lane_active(lane_mask_used, active_lanes_mask, i);
+            let lane = unsafe { &(&*(&raw const (*ctx).lanes))[i] };
+            let hw_ptr = unsafe { (&raw const (*ctx).hw_exec).read() };
+            match scheduler::dispatch(!hw_ptr.is_null(), true, false, item.kind) {
                 scheduler::Dispatch::Wait => break,
                 scheduler::Dispatch::Preempt => {
                     lane.preemption.activate(item.preempt_ticket);
@@ -8358,17 +8436,21 @@ unsafe fn service_deferred_submissions_ex(
                 scheduler::Dispatch::Submit => {
                     // Teardown waits for the poller epoch. Never wait on its
                     // GSP guard here, and pin the channel through publication.
-                    let Some(_owner) = GspLockGuard::try_acquire(&ctx.gsp_lock) else {
-                        ctx.gsp_lock.intr.guard_busy(intr::WHY_QUEUE_GUARD);
+                    let Some(_owner) = GspLockGuard::try_acquire(gsp_lock) else {
+                        gsp_lock.intr.guard_busy(intr::WHY_QUEUE_GUARD);
                         break;
                     };
-                    let hw = unsafe { &mut *ctx.hw_exec };
+                    let hw = unsafe { &mut *hw_ptr };
+                    let tracking_slot = unsafe {
+                        (&raw mut (*ctx).tracking)
+                            .cast::<scheduler::Tracking>()
+                            .add(i)
+                    };
                     let (withdrawn, paging_work, primary, failed) = {
-                        let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
-                        let Some(r) = ctx.tracking[i].record(item.ticket) else {
+                        let _guard = unsafe { state_lock.lock_raise_to_dpc() };
+                        let Some(r) = (unsafe { (&mut *tracking_slot).record(item.ticket) }) else {
                             dec_queued(lane);
-                            ctx.d3d_q_head
-                                .store(head.wrapping_add(1), Ordering::Release);
+                            q_head.store(head.wrapping_add(1), Ordering::Release);
                             continue;
                         };
                         (
@@ -8379,7 +8461,10 @@ unsafe fn service_deferred_submissions_ex(
                                 && r.context == item.ch
                                 && r.fence == item.fence_id
                                 && r.sequence == item.sequence,
-                            ctx.wddm_state.submission_failed(item.ch, item.submitter),
+                            unsafe {
+                                (&*(&raw const (*ctx).wddm_state))
+                                    .submission_failed(item.ch, item.submitter)
+                            },
                         )
                     };
                     let counts = &item.sub_counts[..item.sub_n as usize];
@@ -8389,8 +8474,8 @@ unsafe fn service_deferred_submissions_ex(
                     // Safety watchdog, stop load step 1: client work is refused. It takes
                     // the path of work whose channel is gone below: reported as faulted, in
                     // order, and its context takes no more. Paging work is never refused.
-                    let refused = need_channel && !withdrawn && !paging_work && ctx.oc.blocked();
-                    let quiet = refused && ctx.oc.count_refused() > 16;
+                    let refused = need_channel && !withdrawn && !paging_work && oc_shared.blocked();
+                    let quiet = refused && oc_shared.count_refused() > 16;
                     // A previous dispatch can mark a context after the DDI has returned.
                     // Its channel must remain visible for fences already issued.
                     let selected = if need_channel && !withdrawn && !failed && !refused {
@@ -8399,9 +8484,10 @@ unsafe fn service_deferred_submissions_ex(
                         None
                     };
                     let done = if !need_channel && !failed {
-                        issue_record(&ctx.state_lock, &mut ctx.tracking[i], item.ticket, 0)
+                        unsafe { issue_record(state_lock, tracking_slot, item.ticket, 0) }
                             .then_some(true)
                     } else if let Some(ch_idx) = selected {
+                        let mut bar0 = unsafe { MappedBar0::registers(&raw const (*ctx).bar0_map) };
                         if hw.channels[ch_idx].primary_bound() {
                             if !primary
                                 || item.legacy
@@ -8411,13 +8497,14 @@ unsafe fn service_deferred_submissions_ex(
                                 || item.eng_ord != 0
                                 || item.node_ord != nv_win_core::wddm_state::PAGING_NODE
                             {
-                                let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
-                                if let Some(record) = ctx.tracking[i].record(item.ticket) {
+                                let _guard = unsafe { state_lock.lock_raise_to_dpc() };
+                                if let Some(record) =
+                                    unsafe { (&mut *tracking_slot).record(item.ticket) }
+                                {
                                     record.reject_builder();
                                 }
                                 dec_queued(lane);
-                                ctx.d3d_q_head
-                                    .store(head.wrapping_add(1), Ordering::Release);
+                                q_head.store(head.wrapping_add(1), Ordering::Release);
                                 continue;
                             }
                             let ch = &mut hw.channels[ch_idx];
@@ -8431,9 +8518,9 @@ unsafe fn service_deferred_submissions_ex(
                             // Retain both the queue item and producer phase only
                             // on transient Pending; permanent builder errors must
                             // consume the slot without fabricating completion.
-                            match ch.issue_primary(&mut ctx.bar0_map, request, |write| {
-                                let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
-                                ctx.tracking[i].write_primary(
+                            match ch.issue_primary(&mut bar0, request, |write| {
+                                let _guard = unsafe { state_lock.lock_raise_to_dpc() };
+                                unsafe { &mut *tracking_slot }.write_primary(
                                     item.ticket,
                                     item.sequence,
                                     channel,
@@ -8446,13 +8533,14 @@ unsafe fn service_deferred_submissions_ex(
                                     scheduler::ring::RingError::Pending,
                                 )) => break,
                                 Err(_) => {
-                                    let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
-                                    if let Some(record) = ctx.tracking[i].record(item.ticket) {
+                                    let _guard = unsafe { state_lock.lock_raise_to_dpc() };
+                                    if let Some(record) =
+                                        unsafe { (&mut *tracking_slot).record(item.ticket) }
+                                    {
                                         record.reject_builder();
                                     }
                                     dec_queued(lane);
-                                    ctx.d3d_q_head
-                                        .store(head.wrapping_add(1), Ordering::Release);
+                                    q_head.store(head.wrapping_add(1), Ordering::Release);
                                     continue;
                                 }
                             }
@@ -8500,10 +8588,10 @@ unsafe fn service_deferred_submissions_ex(
                                 lazy_routes,
                             );
                             if need != 0 {
-                                let gsp = unsafe { ctx.gsp_session.as_mut() };
-                                let _ = unsafe {
-                                    hw.materialize_members(gsp, &mut ctx.bar0_map, ch_idx, need)
-                                };
+                                let gsp =
+                                    unsafe { (&raw const (*ctx).gsp_session).read().as_mut() };
+                                let _ =
+                                    unsafe { hw.materialize_members(gsp, &mut bar0, ch_idx, need) };
                             }
                             if hw.channels[ch_idx].lazy_dead(
                                 inline.len(),
@@ -8525,9 +8613,11 @@ unsafe fn service_deferred_submissions_ex(
                                     u64::from(need),
                                     u64::from(hw.channels[ch_idx].lazy_failed),
                                 );
-                                let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
-                                ctx.wddm_state.fail_context(item.ch);
-                                let records = &mut ctx.tracking[i];
+                                let _guard = unsafe { state_lock.lock_raise_to_dpc() };
+                                unsafe {
+                                    (&mut *(&raw mut (*ctx).wddm_state)).fail_context(item.ch)
+                                };
+                                let records = unsafe { &mut *tracking_slot };
                                 if !paging_work && records.fault(item.ticket, scheduler_ticks()) {
                                     if !records.end_issue(item.ticket, true) {
                                         break;
@@ -8536,8 +8626,7 @@ unsafe fn service_deferred_submissions_ex(
                                     record.check_channel(false, true);
                                 }
                                 dec_queued(lane);
-                                ctx.d3d_q_head
-                                    .store(head.wrapping_add(1), Ordering::Release);
+                                q_head.store(head.wrapping_add(1), Ordering::Release);
                                 continue;
                             }
                             let state = unsafe {
@@ -8565,13 +8654,14 @@ unsafe fn service_deferred_submissions_ex(
                                         inline.len() as u64,
                                         u64::from(routes.is_some()),
                                     );
-                                    let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
-                                    if let Some(record) = ctx.tracking[i].record(item.ticket) {
+                                    let _guard = unsafe { state_lock.lock_raise_to_dpc() };
+                                    if let Some(record) =
+                                        unsafe { (&mut *tracking_slot).record(item.ticket) }
+                                    {
                                         record.reject_builder();
                                     }
                                     dec_queued(lane);
-                                    ctx.d3d_q_head
-                                        .store(head.wrapping_add(1), Ordering::Release);
+                                    q_head.store(head.wrapping_add(1), Ordering::Release);
                                     continue;
                                 }
                                 crate::hw_exec::Readiness::Ready => {}
@@ -8581,21 +8671,17 @@ unsafe fn service_deferred_submissions_ex(
                                 .fetch_add(1, Ordering::Relaxed);
                             let channel = hw.channels[ch_idx].chan_handle;
                             if item.legacy {
-                                if !issue_record(
-                                    &ctx.state_lock,
-                                    &mut ctx.tracking[i],
-                                    item.ticket,
-                                    channel,
-                                ) {
+                                if !unsafe {
+                                    issue_record(state_lock, tracking_slot, item.ticket, channel)
+                                } {
                                     dec_queued(lane);
-                                    ctx.d3d_q_head
-                                        .store(head.wrapping_add(1), Ordering::Release);
+                                    q_head.store(head.wrapping_add(1), Ordering::Release);
                                     continue;
                                 }
-                                crate::hw_exec::flush_tlb_gb202(&mut ctx.bar0_map);
+                                crate::hw_exec::flush_tlb_gb202(&mut bar0);
                                 Some(unsafe {
                                     hw.submit_async(
-                                        &mut ctx.bar0_map,
+                                        &mut bar0,
                                         ch_idx,
                                         inline,
                                         item.fence_id,
@@ -8606,7 +8692,7 @@ unsafe fn service_deferred_submissions_ex(
                             } else {
                                 let Some(done) = (unsafe {
                                     hw.submit_d3d_async(
-                                        &mut ctx.bar0_map,
+                                        &mut bar0,
                                         ch_idx,
                                         item.gp_va,
                                         item.gp_count,
@@ -8622,21 +8708,22 @@ unsafe fn service_deferred_submissions_ex(
                                         item.eng_ord,
                                         || {
                                             issue_record(
-                                                &ctx.state_lock,
-                                                &mut ctx.tracking[i],
+                                                state_lock,
+                                                tracking_slot,
                                                 item.ticket,
                                                 channel,
                                             )
                                         },
                                     )
                                 }) else {
-                                    let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
-                                    if let Some(record) = ctx.tracking[i].record(item.ticket) {
+                                    let _guard = unsafe { state_lock.lock_raise_to_dpc() };
+                                    if let Some(record) =
+                                        unsafe { (&mut *tracking_slot).record(item.ticket) }
+                                    {
                                         record.reject_builder();
                                     }
                                     dec_queued(lane);
-                                    ctx.d3d_q_head
-                                        .store(head.wrapping_add(1), Ordering::Release);
+                                    q_head.store(head.wrapping_add(1), Ordering::Release);
                                     continue;
                                 };
                                 Some(done)
@@ -8671,19 +8758,21 @@ unsafe fn service_deferred_submissions_ex(
                         if withdrawn || paging_work {
                             None
                         } else {
-                            let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
+                            let _guard = unsafe { state_lock.lock_raise_to_dpc() };
                             // A failed submitter must not poison a healthy redirect target.
                             if !failed {
-                                ctx.wddm_state.fail_context(item.ch);
+                                unsafe {
+                                    (&mut *(&raw mut (*ctx).wddm_state)).fail_context(item.ch)
+                                };
                             }
-                            ctx.tracking[i]
+                            unsafe { &mut *tracking_slot }
                                 .fault(item.ticket, scheduler_ticks())
                                 .then_some(true)
                         }
                     };
                     {
-                        let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
-                        let records = &mut ctx.tracking[i];
+                        let _guard = unsafe { state_lock.lock_raise_to_dpc() };
+                        let records = unsafe { &mut *tracking_slot };
                         if let Some(finished) = done {
                             if !records.end_issue(item.ticket, finished) {
                                 break;
@@ -8704,18 +8793,17 @@ unsafe fn service_deferred_submissions_ex(
                     }
                 }
             }
-            ctx.d3d_q_head
-                .store(head.wrapping_add(1), Ordering::Release);
+            q_head.store(head.wrapping_add(1), Ordering::Release);
         }
     }
     // 140e405c0 uses the completed *record*. Neither an arbitrary
     // predecessor fence nor the latest accepted fence is an observation.
     let should_retire = fences_advanced || drained_any;
-    let use_mask = ctx.lane_mask_used.load(Ordering::Acquire);
-    let words = ctx.active_lanes_mask.len();
+    let use_mask = lane_mask_used.load(Ordering::Acquire);
+    let words = active_lanes_mask.len();
     for word_idx in 0..words {
         let mut rem = if use_mask {
-            ctx.active_lanes_mask[word_idx].load(Ordering::Acquire)
+            active_lanes_mask[word_idx].load(Ordering::Acquire)
         } else {
             u64::MAX
         };
@@ -8726,7 +8814,7 @@ unsafe fn service_deferred_submissions_ex(
             if index >= GP_LANES {
                 break;
             }
-            let lane = &ctx.lanes[index];
+            let lane = unsafe { &(&*(&raw const (*ctx).lanes))[index] };
             let mut lane_busy = false;
             if lane.submitted.load(Ordering::Acquire) != lane.completed.load(Ordering::Acquire)
                 || lane.tracked.load(Ordering::Acquire)
@@ -8734,22 +8822,22 @@ unsafe fn service_deferred_submissions_ex(
                 let is_paging_primary =
                     index == (nv_win_core::wddm_state::PAGING_NODE as usize) * 8;
                 if should_retire || is_paging_primary {
-                    if let Some(_owner) = GspLockGuard::try_acquire(&ctx.gsp_lock) {
-                        let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
-                        let hw = unsafe { ctx.hw_exec.as_ref() };
-                        let records = &mut ctx.tracking[index];
+                    if let Some(_owner) = GspLockGuard::try_acquire(gsp_lock) {
+                        let _guard = unsafe { state_lock.lock_raise_to_dpc() };
+                        let hw = unsafe { (&raw const (*ctx).hw_exec).read().as_ref() };
+                        let records = unsafe { &mut (&mut *(&raw mut (*ctx).tracking))[index] };
                         retire_submissions(
                             CompletionTarget {
-                                interface: &ctx.dxgk_interface,
-                                dpc: &ctx.dpc,
+                                interface: unsafe { &*(&raw const (*ctx).dxgk_interface) },
+                                dpc: unsafe { &*(&raw const (*ctx).dpc) },
                                 lane,
                                 index,
-                                emulator: ctx.emulator,
+                                emulator: unsafe { (&raw const (*ctx).emulator).read() },
                             },
                             records,
                             hw,
-                            &mut ctx.paging_batches.progress,
-                            &ctx.paging_events,
+                            unsafe { &mut *(&raw mut (*ctx).paging_batches.progress) },
+                            unsafe { &*(&raw const (*ctx).paging_events) },
                         );
                         let live = records.outstanding() != 0;
                         lane_busy |= live;
@@ -8757,10 +8845,10 @@ unsafe fn service_deferred_submissions_ex(
                         if live && is_paging_primary && !intr::paging_waits() {
                             // Its completion is read from the channel,
                             // not announced.
-                            ctx.gsp_lock.intr.need_poll(intr::WHY_PAGING);
+                            gsp_lock.intr.need_poll(intr::WHY_PAGING);
                         }
                     } else {
-                        ctx.gsp_lock.intr.guard_busy(intr::WHY_RETIRE_GUARD);
+                        gsp_lock.intr.guard_busy(intr::WHY_RETIRE_GUARD);
                         lane_busy = true;
                         any_pending = true;
                     }
@@ -8779,14 +8867,14 @@ unsafe fn service_deferred_submissions_ex(
             if use_mask && !lane_busy {
                 // Re-check under state_lock so clearing the bit cannot race with a
                 // concurrent submission or preemption setting it under state_lock.
-                let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
+                let _guard = unsafe { state_lock.lock_raise_to_dpc() };
                 if lane.queued.load(Ordering::Acquire) == 0
                     && lane.submitted.load(Ordering::Acquire)
                         == lane.completed.load(Ordering::Acquire)
                     && !lane.tracked.load(Ordering::Acquire)
                     && lane.preemption.ready(Observation::Synchronized).is_none()
                 {
-                    ctx.active_lanes_mask[word_idx].fetch_and(!(1u64 << bit), Ordering::AcqRel);
+                    active_lanes_mask[word_idx].fetch_and(!(1u64 << bit), Ordering::AcqRel);
                 }
             }
         }
@@ -8803,8 +8891,8 @@ fn mark_lane_active(lane_mask_used: &AtomicBool, active_lanes_mask: &[AtomicU64]
 }
 
 #[inline(never)]
-unsafe fn service_preemption(ctx: &WddmAdapterContext, index: usize) -> bool {
-    let lane = &ctx.lanes[index];
+unsafe fn service_preemption(ctx: *const WddmAdapterContext, index: usize) -> bool {
+    let lane = unsafe { &(&*(&raw const (*ctx).lanes))[index] };
     let Some(fence) = lane.preemption.ready(Observation::Synchronized) else {
         return false;
     };
@@ -8837,7 +8925,7 @@ unsafe extern "system" fn dxgk_ddi_preempt_command(
         // Suppressed at the outer DDI. No command, reset or callback.
         return NtStatus::SUCCESS.raw();
     }
-    let ctx = unsafe { &mut *miniport_device_context.cast::<WddmAdapterContext>() };
+    let ctx = miniport_device_context.cast::<WddmAdapterContext>();
     let arg = unsafe { &*args };
     let fence = arg.preemption_fence_id;
     let node_ord = arg.node_ordinal;
@@ -8854,9 +8942,11 @@ unsafe extern "system" fn dxgk_ddi_preempt_command(
         return NtStatus::SUCCESS.raw();
     };
     {
-        let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
-        let head = ctx.d3d_q_head.load(Ordering::Acquire);
-        let tail = ctx.d3d_q_tail.load(Ordering::Acquire);
+        let _guard = unsafe { (&*(&raw const (*ctx).state_lock)).lock_raise_to_dpc() };
+        let q_head = unsafe { &*(&raw const (*ctx).d3d_q_head) };
+        let q_tail = unsafe { &*(&raw const (*ctx).d3d_q_tail) };
+        let head = q_head.load(Ordering::Acquire);
+        let tail = q_tail.load(Ordering::Acquire);
         // 140e2d410..5ae. No auxiliary dispatch service is registered
         // on this adapter. Check storage before publishing any request.
         let admission = scheduler::preemption_admission(head, tail, None);
@@ -8866,22 +8956,24 @@ unsafe extern "system" fn dxgk_ddi_preempt_command(
         {
             return NtStatus::SUCCESS.raw();
         }
-        let _ = ctx.wddm_state.preempt_command(fence);
+        let _ = unsafe { (&mut *(&raw mut (*ctx).wddm_state)).preempt_command(fence) };
+        let lane = unsafe { &(&*(&raw const (*ctx).lanes))[index] };
+        let lane_mask_used = unsafe { &*(&raw const (*ctx).lane_mask_used) };
+        let active_lanes_mask = unsafe { &*(&raw const (*ctx).active_lanes_mask) };
         if admission == scheduler::Admission::Deferred {
-            let slot = &mut ctx.d3d_q[scheduler::dispatch_slot(tail)];
+            let slot = unsafe { &mut *d3d_q_slot_mut(ctx, tail) };
             slot.kind = scheduler::PREEMPT;
-            slot.preempt_ticket = ctx.lanes[index].preemption.defer(fence);
-            mark_lane_active(&ctx.lane_mask_used, &ctx.active_lanes_mask, index);
+            slot.preempt_ticket = lane.preemption.defer(fence);
+            mark_lane_active(lane_mask_used, active_lanes_mask, index);
             slot.fence_id = fence;
             slot.node_ord = node_ord;
             slot.eng_ord = eng_ord;
             slot.preempt_flags = arg.flags;
-            ctx.d3d_q_tail
-                .store(tail.wrapping_add(1), Ordering::Release);
+            q_tail.store(tail.wrapping_add(1), Ordering::Release);
             return NtStatus::SUCCESS.raw();
         }
-        ctx.lanes[index].preemption.request(fence);
-        mark_lane_active(&ctx.lane_mask_used, &ctx.active_lanes_mask, index);
+        lane.preemption.request(fence);
+        mark_lane_active(lane_mask_used, active_lanes_mask, index);
     }
     unsafe {
         service_preemption(ctx, index);
@@ -9696,8 +9788,8 @@ unsafe fn recover_hung_channels(
     gsp_session: *mut GspRuntimeSession,
     bar0_map: &mut MappedBar0,
     state_lock: &SpinLock,
-    tracking: &mut [scheduler::Tracking; GP_LANES],
-    paging_batches: &paging::Batches<256>,
+    tracking: *mut [scheduler::Tracking; GP_LANES],
+    paging_batches: *const paging::Batches<256>,
 ) -> bool {
     unsafe {
         recover_hung_channels_until(
@@ -9734,8 +9826,8 @@ unsafe fn recover_hung_channels_until(
     gsp_session: *mut GspRuntimeSession,
     bar0_map: &mut MappedBar0,
     state_lock: &SpinLock,
-    tracking: &mut [scheduler::Tracking; GP_LANES],
-    paging_batches: &paging::Batches<256>,
+    tracking: *mut [scheduler::Tracking; GP_LANES],
+    paging_batches: *const paging::Batches<256>,
     deadline_us: Option<u64>,
     keep_paging: bool,
 ) -> bool {
@@ -9773,8 +9865,9 @@ unsafe fn recover_hung_channels_until(
     // them first, as DestroyContext withdraws them before its release.
     let retained = {
         let _guard = unsafe { state_lock.lock_raise_to_dpc() };
-        discard_records(tracking, keep_paging);
-        retained_directories(paging_batches, &tracking[..])
+        let tracking_ref = unsafe { &mut *tracking };
+        discard_records(tracking_ref, keep_paging);
+        retained_directories(unsafe { &*paging_batches }, &tracking_ref[..])
     };
     let mut all_released = true;
     for (done, i) in (0..crate::hw_exec::MAX_HW_CHANNELS)
@@ -9853,8 +9946,8 @@ unsafe fn retry_stuck_channels(
     gsp_session: *mut GspRuntimeSession,
     bar0_map: &mut MappedBar0,
     state_lock: &SpinLock,
-    tracking: &[scheduler::Tracking; GP_LANES],
-    paging_batches: &paging::Batches<256>,
+    tracking: *const [scheduler::Tracking; GP_LANES],
+    paging_batches: *const paging::Batches<256>,
     bound_us: u64,
 ) {
     let (Some(hw), Some(gsp)) = (unsafe { hw_exec.as_mut() }, unsafe { gsp_session.as_mut() })
@@ -9866,7 +9959,7 @@ unsafe fn retry_stuck_channels(
     }
     let retained = {
         let _guard = unsafe { state_lock.lock_raise_to_dpc() };
-        retained_directories(paging_batches, &tracking[..])
+        retained_directories(unsafe { &*paging_batches }, unsafe { &(&*tracking)[..] })
     };
     let (found, released) =
         unsafe { hw.recover_stuck_within(Some(gsp), bar0_map, retained, bound_us) };
@@ -9893,14 +9986,17 @@ unsafe fn retry_stuck_channels(
 /// # Safety
 /// PASSIVE_LEVEL on the completion thread, holding no lock.
 #[inline(never)]
-unsafe fn stuck_retry_tick(ctx: &mut WddmAdapterContext, now_us: u64) {
-    let Some(hw) = (unsafe { ctx.hw_exec.as_ref() }) else {
+unsafe fn stuck_retry_tick(ctx: *mut WddmAdapterContext, now_us: u64) {
+    let hw_ptr = unsafe { (&raw const (*ctx).hw_exec).read() };
+    let Some(hw) = (unsafe { hw_ptr.as_ref() }) else {
         return;
     };
+    let gsp_ptr = unsafe { (&raw const (*ctx).gsp_session).read() };
     let at = hw.stuck_retry_at_us.load(Ordering::Acquire);
-    if at == 0 || ctx.gsp_session.is_null() {
+    if at == 0 || gsp_ptr.is_null() {
         return;
     }
+    let gsp_lock = unsafe { &*(&raw const (*ctx).gsp_lock) };
     let mut after_event = false;
     if now_us < at {
         if now_us < hw.stuck_peek_at_us.load(Ordering::Acquire) {
@@ -9910,13 +10006,14 @@ unsafe fn stuck_retry_tick(ctx: &mut WddmAdapterContext, now_us: u64) {
             now_us.saturating_add(crate::hw_exec::STUCK_PEEK_US),
             Ordering::Release,
         );
-        let Some(_owner) = GspLockGuard::try_acquire(&ctx.gsp_lock) else {
+        let Some(_owner) = GspLockGuard::try_acquire(gsp_lock) else {
             return;
         };
-        let Some(gsp) = (unsafe { ctx.gsp_session.as_mut() }) else {
+        let Some(gsp) = (unsafe { gsp_ptr.as_mut() }) else {
             return;
         };
-        gsp.drain_events_to_klog(&mut ctx.bar0_map);
+        let mut bar0 = unsafe { MappedBar0::registers(&raw const (*ctx).bar0_map) };
+        gsp.drain_events_to_klog(&mut bar0);
         if gsp.rc_events == hw.stuck_rc_mark.load(Ordering::Acquire) {
             return;
         }
@@ -9936,29 +10033,30 @@ unsafe fn stuck_retry_tick(ctx: &mut WddmAdapterContext, now_us: u64) {
         after_event = true;
     }
     // The order of the timeout reset: dispatch mutex, then the device guard.
-    let Some(_dispatch) = (unsafe { ctx.dispatch_mutex.acquire() }) else {
+    let Some(_dispatch) = (unsafe { (&*(&raw const (*ctx).dispatch_mutex)).acquire() }) else {
         return;
     };
-    let Some(_owner) = GspLockGuard::try_acquire(&ctx.gsp_lock) else {
+    let Some(_owner) = GspLockGuard::try_acquire(gsp_lock) else {
         // Work in flight: the next pass of the thread tries again.
         return;
     };
     let before = hw.stuck_channels();
+    let mut bar0 = unsafe { MappedBar0::registers(&raw const (*ctx).bar0_map) };
     unsafe {
         retry_stuck_channels(
-            ctx.hw_exec,
-            ctx.gsp_session,
-            &mut ctx.bar0_map,
-            &ctx.state_lock,
-            &ctx.tracking,
-            &ctx.paging_batches,
+            hw_ptr,
+            gsp_ptr,
+            &mut bar0,
+            &*(&raw const (*ctx).state_lock),
+            &raw const (*ctx).tracking,
+            &raw const (*ctx).paging_batches,
             crate::hw_exec::STUCK_TICK_BOUND_US,
         )
     };
-    let Some(hw) = (unsafe { ctx.hw_exec.as_ref() }) else {
+    let Some(hw) = (unsafe { hw_ptr.as_ref() }) else {
         return;
     };
-    if let Some(gsp) = unsafe { ctx.gsp_session.as_ref() } {
+    if let Some(gsp) = unsafe { gsp_ptr.as_ref() } {
         hw.stuck_rc_mark.store(gsp.rc_events, Ordering::Release);
     }
     let after = hw.stuck_channels();
@@ -10022,19 +10120,25 @@ unsafe fn reset_from_timeout(miniport_device_context: Pvoid) -> NtStatusRaw {
     if miniport_device_context.is_null() {
         return NtStatus::SUCCESS.raw();
     }
-    let ctx = unsafe { &mut *miniport_device_context.cast::<WddmAdapterContext>() };
-    if ctx.adapter.lifecycle == nv_win_core::gpu::AdapterLifecycle::Started {
-        ctx.rm_server.recovery.begin_adapter_reset();
+    let ctx = miniport_device_context.cast::<WddmAdapterContext>();
+    if unsafe { (&raw const (*ctx).adapter.lifecycle).read() }
+        == nv_win_core::gpu::AdapterLifecycle::Started
+    {
+        unsafe { (&*(&raw const (*ctx).rm_server.recovery)).begin_adapter_reset() };
     }
     // klog `RstTmoWhy`: which refusal ended the reset (1 dispatch mutex,
     // 3 hung channels not recovered, 4 live records). A busy GSP owner is
     // not a refusal: 140e67e7c waits for the adapter mutex without a
     // timeout, so RM work in flight finishes first and the reset follows.
-    let Some(_dispatch) = (unsafe { ctx.dispatch_mutex.acquire() }) else {
+    let Some(_dispatch) = (unsafe { (&*(&raw const (*ctx).dispatch_mutex)).acquire() }) else {
         klog::record(b"RstTmoWhy", 1, 0, 0, 0);
         return NtStatus::UNSUCCESSFUL.raw();
     };
-    let _owner = unsafe { GspLockGuard::acquire_passive(&ctx.gsp_lock) };
+    let _owner = unsafe { GspLockGuard::acquire_passive(&*(&raw const (*ctx).gsp_lock)) };
+    let hw_ptr = unsafe { (&raw const (*ctx).hw_exec).read() };
+    let gsp_ptr = unsafe { (&raw const (*ctx).gsp_session).read() };
+    let state_lock = unsafe { &*(&raw const (*ctx).state_lock) };
+    let mut bar0 = unsafe { MappedBar0::registers(&raw const (*ctx).bar0_map) };
     // A channel whose release did not finish (the stop of a really hung
     // engine gets no reply) is quarantined with its fences cleared, so the
     // pending test below cannot see it. Try its release again first; if the
@@ -10042,12 +10146,12 @@ unsafe fn reset_from_timeout(miniport_device_context: Pvoid) -> NtStatusRaw {
     // on. klog `TdrStuck` (quarantined before, released now).
     unsafe {
         retry_stuck_channels(
-            ctx.hw_exec,
-            ctx.gsp_session,
-            &mut ctx.bar0_map,
-            &ctx.state_lock,
-            &ctx.tracking,
-            &ctx.paging_batches,
+            hw_ptr,
+            gsp_ptr,
+            &mut bar0,
+            state_lock,
+            &raw const (*ctx).tracking,
+            &raw const (*ctx).paging_batches,
             crate::hw_exec::STUCK_PASS_BOUND_US,
         )
     };
@@ -10057,29 +10161,29 @@ unsafe fn reset_from_timeout(miniport_device_context: Pvoid) -> NtStatusRaw {
     // hung client channels down in GSP-RM: their contexts stay alive and
     // get a fresh channel on their next submission (ensure_channel_live).
     // A stuck paging channel, or no GSP session, still refuses.
-    if pending_channel_dma(unsafe { ctx.hw_exec.as_ref() }, None)
+    if pending_channel_dma(unsafe { hw_ptr.as_ref() }, None)
         && !unsafe {
             recover_hung_channels(
-                ctx.hw_exec,
-                ctx.gsp_session,
-                &mut ctx.bar0_map,
-                &ctx.state_lock,
-                &mut ctx.tracking,
-                &ctx.paging_batches,
+                hw_ptr,
+                gsp_ptr,
+                &mut bar0,
+                state_lock,
+                &raw mut (*ctx).tracking,
+                &raw const (*ctx).paging_batches,
             )
         }
     {
         klog::record(b"RstTmoWhy", 3, 0, 0, 0);
         return NtStatus::UNSUCCESSFUL.raw();
     }
-    let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
+    let _guard = unsafe { state_lock.lock_raise_to_dpc() };
     // Records of destroyed contexts stay outstanding until retired. Once
     // their channel is released they own no GPU-visible work; a channel
     // whose release failed keeps them live. Without this every TDR after the OS destroyed the
     // hung contexts (dxcap -forcetdr) ends in bugcheck 0x116.
-    let hw = unsafe { ctx.hw_exec.as_ref() };
-    if ctx
-        .tracking
+    let hw = unsafe { hw_ptr.as_ref() };
+    let tracking = unsafe { &mut *(&raw mut (*ctx).tracking) };
+    if tracking
         .iter()
         .any(|t| t.unresolved_live_dma(|context| context_channel_allocated(hw, context)))
     {
@@ -10088,9 +10192,11 @@ unsafe fn reset_from_timeout(miniport_device_context: Pvoid) -> NtStatusRaw {
     }
     // 14009fab0 consumes the entire deferred FIFO. No completion
     // interrupt and no advance to an unissued OS fence.
-    ctx.d3d_q_head
-        .store(ctx.d3d_q_tail.load(Ordering::Acquire), Ordering::Release);
-    for (lane, records) in ctx.lanes.iter().zip(ctx.tracking.iter_mut()) {
+    let q_head = unsafe { &*(&raw const (*ctx).d3d_q_head) };
+    let q_tail = unsafe { &*(&raw const (*ctx).d3d_q_tail) };
+    q_head.store(q_tail.load(Ordering::Acquire), Ordering::Release);
+    let lanes = unsafe { &*(&raw const (*ctx).lanes) };
+    for (lane, records) in lanes.iter().zip(tracking.iter_mut()) {
         records.discard();
         lane.queued.store(0, Ordering::Release);
         lane.tracked.store(false, Ordering::Release);
@@ -10098,7 +10204,8 @@ unsafe fn reset_from_timeout(miniport_device_context: Pvoid) -> NtStatusRaw {
             .store(records.cursors().issued_fence, Ordering::Release);
         lane.preemption.reset_engine();
     }
-    NtStatus::from_nv_status(ctx.wddm_state.reset_from_timeout()).raw()
+    NtStatus::from_nv_status(unsafe { (&mut *(&raw mut (*ctx).wddm_state)).reset_from_timeout() })
+        .raw()
 }
 
 unsafe extern "system" fn dxgk_ddi_restart_from_timeout(
@@ -10434,10 +10541,10 @@ unsafe extern "system" fn dxgk_ddi_reset_hw_engine(adapter: Pvoid, args: Pvoid) 
     if adapter.is_null() || args.is_null() {
         return NtStatus::INVALID_PARAMETER.raw();
     }
-    let ctx = unsafe { &mut *adapter.cast::<WddmAdapterContext>() };
+    let ctx = adapter.cast::<WddmAdapterContext>().cast_const();
     let node_ordinal = unsafe { *args.cast::<u32>() };
     let engine_ordinal = unsafe { *args.cast::<u32>().add(1) };
-    if let Err(st) = check_engine_reset(ctx, node_ordinal, engine_ordinal) {
+    if let Err(st) = unsafe { check_engine_reset(ctx, node_ordinal, engine_ordinal) } {
         return st.raw();
     }
     NtStatus::UNSUCCESSFUL.raw()

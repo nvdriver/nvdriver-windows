@@ -237,9 +237,10 @@ impl Runtime {
     /// unless a setting is away from its default and a period has passed.
     ///
     /// # Safety
-    /// PASSIVE_LEVEL on the completion thread of `ctx`, holding no lock.
+    /// PASSIVE_LEVEL on the completion thread of `ctx`, holding no lock. `ctx` must remain
+    /// valid for the duration of the call.
     #[inline]
-    pub(super) unsafe fn poll(&mut self, ctx: &mut WddmAdapterContext, now_us: u64) {
+    pub(super) unsafe fn poll(&mut self, ctx: *mut WddmAdapterContext, now_us: u64) {
         if now_us.saturating_sub(self.last_tick_us) < PERIOD_MS * 1000 {
             return;
         }
@@ -258,7 +259,7 @@ impl Runtime {
     #[inline(never)]
     pub(super) unsafe fn tick(
         &mut self,
-        ctx: &mut WddmAdapterContext,
+        ctx: *mut WddmAdapterContext,
         now_ms: u64,
         arming: &Arming,
     ) {
@@ -325,25 +326,30 @@ impl Runtime {
                 now_ms,
             );
         }
-        self.publish(&ctx.oc, arming, &sample);
+        // SAFETY: `oc` is atomic shared state living for the adapter's lifetime.
+        let oc_shared = unsafe { &*(&raw const (*ctx).oc) };
+        self.publish(oc_shared, arming, &sample);
     }
 
     /// # Safety
     /// As [`Self::poll`].
     #[inline(never)]
-    unsafe fn sample(&mut self, ctx: &mut WddmAdapterContext) -> ThermalSample {
-        if self.buf.is_null() || ctx.gsp_session.is_null() {
+    unsafe fn sample(&mut self, ctx: *mut WddmAdapterContext) -> ThermalSample {
+        // SAFETY: `gsp_session` is written only before the poller starts and after it is joined.
+        let gsp_ptr = unsafe { (&raw const (*ctx).gsp_session).read() };
+        if self.buf.is_null() || gsp_ptr.is_null() {
             return ThermalSample::default();
         }
-        let Some(_owner) = owner(&ctx.gsp_lock) else {
+        // SAFETY: `gsp_lock` is interior-mutable shared state living for the adapter's lifetime.
+        let Some(_owner) = owner(unsafe { &*(&raw const (*ctx).gsp_lock) }) else {
             return ThermalSample::default();
         };
         // SAFETY: the buffer is `BUFFER` bytes and only this thread uses it; the session and
         // the mapping live until this thread is joined; the GSP owner is held.
         unsafe {
             let buf = core::slice::from_raw_parts_mut(self.buf, ThermalSource::BUFFER);
-            let mut bar0 = MappedBar0::registers(&raw const ctx.bar0_map);
-            let gsp: &mut GspRuntimeSession = &mut *(&raw const ctx.gsp_session).read();
+            let mut bar0 = MappedBar0::registers(&raw const (*ctx).bar0_map);
+            let gsp: &mut GspRuntimeSession = &mut *gsp_ptr;
             let sample = gsp.poll_thermal(&mut bar0, buf);
             let (default_mw, set_seen, raised) = gsp.power_default();
             self.power_default_mw = default_mw.unwrap_or(0);
@@ -359,16 +365,18 @@ impl Runtime {
     #[inline(never)]
     unsafe fn perform(
         &mut self,
-        ctx: &mut WddmAdapterContext,
+        ctx: *mut WddmAdapterContext,
         action: Action,
         force: u32,
     ) -> StepResult {
+        // SAFETY: `oc` is atomic shared state living for the adapter's lifetime.
+        let oc_shared = unsafe { &*(&raw const (*ctx).oc) };
         match action {
             Action::None => StepResult::Done,
             Action::RestoreDefaults => unsafe { restore(ctx) },
             Action::BlockSubmissions => {
                 if force & FORCE_SKIP_STEP1_BLOCK == 0 {
-                    ctx.oc.blocked.store(1, Ordering::Release);
+                    oc_shared.blocked.store(1, Ordering::Release);
                 }
                 StepResult::Done
             }
@@ -376,7 +384,7 @@ impl Runtime {
                 // Ensure submissions are blocked before tearing down channels, including
                 // when step 1 deferred blocking under `FORCE_SKIP_STEP1_BLOCK` (even if
                 // `Trial\OcForce` changed between step 1 and step 2).
-                ctx.oc.blocked.store(1, Ordering::Release);
+                oc_shared.blocked.store(1, Ordering::Release);
                 let stopped = unsafe { stop_channels(ctx) };
                 if stopped == StepResult::Done && force & FORCE_STEP2_FAILS != 0 {
                     StepResult::Failed
@@ -389,11 +397,11 @@ impl Runtime {
             Action::AdapterReset | Action::BusReset => {
                 // Submissions are refused since step 2 at the latest; kept here so that these
                 // states never depend on an earlier step having run.
-                ctx.oc.blocked.store(1, Ordering::Release);
+                oc_shared.blocked.store(1, Ordering::Release);
                 StepResult::NotAvailable
             }
             Action::DeclareUnknown => {
-                ctx.oc.blocked.store(1, Ordering::Release);
+                oc_shared.blocked.store(1, Ordering::Release);
                 klog::record(
                     b"OcUnknown",
                     u64::from(self.watchdog.reason() as u8),
@@ -406,7 +414,7 @@ impl Runtime {
                 StepResult::Done
             }
             Action::Resume => {
-                ctx.oc.blocked.store(0, Ordering::Release);
+                oc_shared.blocked.store(0, Ordering::Release);
                 StepResult::Done
             }
         }
@@ -495,8 +503,10 @@ fn owner(lock: &super::GspLock) -> Option<GspLockGuard<'_>> {
 /// # Safety
 /// PASSIVE_LEVEL on the completion thread, holding no lock.
 #[inline(never)]
-unsafe fn restore(ctx: &mut WddmAdapterContext) -> StepResult {
-    if ctx.gsp_session.is_null() {
+unsafe fn restore(ctx: *mut WddmAdapterContext) -> StepResult {
+    // SAFETY: `gsp_session` is written only before the poller starts and after it is joined.
+    let gsp_ptr = unsafe { (&raw const (*ctx).gsp_session).read() };
+    if gsp_ptr.is_null() {
         // Nothing can have been set without the firmware, and nothing can be restored.
         klog::record(
             b"OcRestore",
@@ -507,13 +517,14 @@ unsafe fn restore(ctx: &mut WddmAdapterContext) -> StepResult {
         );
         return StepResult::Failed;
     }
-    let Some(_owner) = owner(&ctx.gsp_lock) else {
+    // SAFETY: `gsp_lock` is interior-mutable shared state living for the adapter's lifetime.
+    let Some(_owner) = owner(unsafe { &*(&raw const (*ctx).gsp_lock) }) else {
         return StepResult::Pending;
     };
     // SAFETY: as in `Runtime::sample`.
     let (outcome, result) = unsafe {
-        let mut bar0 = MappedBar0::registers(&raw const ctx.bar0_map);
-        let gsp: &mut GspRuntimeSession = &mut *(&raw const ctx.gsp_session).read();
+        let mut bar0 = MappedBar0::registers(&raw const (*ctx).bar0_map);
+        let gsp: &mut GspRuntimeSession = &mut *gsp_ptr;
         restore_defaults(|control| match control {
             Control::Clocks => gsp.restore_clocks_default(&mut bar0),
             Control::Voltage => restore_voltage(),
@@ -582,7 +593,7 @@ fn work_pending(hw: Option<&HwExecManager>) -> (bool, bool) {
 /// # Safety
 /// PASSIVE_LEVEL on the completion thread, holding no lock.
 #[inline(never)]
-unsafe fn stop_channels(ctx: &mut WddmAdapterContext) -> StepResult {
+unsafe fn stop_channels(ctx: *mut WddmAdapterContext) -> StepResult {
     let deadline_us = unsafe { KeQueryUnbiasedInterruptTime() / 10 } + STEP_BOUND_MS * 1000;
     unsafe { stop_channels_until(ctx, deadline_us) }
 }
@@ -592,22 +603,26 @@ unsafe fn stop_channels(ctx: &mut WddmAdapterContext) -> StepResult {
 /// # Safety
 /// As [`stop_channels`].
 #[inline(never)]
-unsafe fn stop_channels_until(ctx: &mut WddmAdapterContext, deadline_us: u64) -> StepResult {
+unsafe fn stop_channels_until(ctx: *mut WddmAdapterContext, deadline_us: u64) -> StepResult {
     let now_us = unsafe { KeQueryUnbiasedInterruptTime() / 10 };
     let left_ms = deadline_us.saturating_sub(now_us) / 1000;
     // The order of the timeout reset: dispatch mutex, then the GSP owner.
-    let Some(_dispatch) = (unsafe { ctx.dispatch_mutex.acquire_within(left_ms as u32) }) else {
+    let Some(_dispatch) =
+        (unsafe { (&*(&raw const (*ctx).dispatch_mutex)).acquire_within(left_ms as u32) })
+    else {
         return StepResult::Pending;
     };
-    let Some(_owner) = GspLockGuard::try_acquire(&ctx.gsp_lock) else {
+    let Some(_owner) = GspLockGuard::try_acquire(unsafe { &*(&raw const (*ctx).gsp_lock) }) else {
         return StepResult::Pending;
     };
+    let hw_ptr = unsafe { (&raw const (*ctx).hw_exec).read() };
+    let gsp_ptr = unsafe { (&raw const (*ctx).gsp_session).read() };
     // SAFETY: the channel table changes only under the GSP owner, which is held.
-    let (client, paging) = work_pending(unsafe { ctx.hw_exec.as_ref() });
+    let (client, paging) = work_pending(unsafe { hw_ptr.as_ref() });
     if !client {
         // A quarantined channel is one whose stop was never confirmed: it owns no
         // work as far as Windows is concerned, and may still run on the engine.
-        let unconfirmed = quarantined(unsafe { ctx.hw_exec.as_ref() });
+        let unconfirmed = quarantined(unsafe { hw_ptr.as_ref() });
         if unconfirmed != 0 {
             klog::record(b"OcStopCh", 5, unconfirmed as u64, 0, 0);
             return StepResult::Failed;
@@ -628,14 +643,15 @@ unsafe fn stop_channels_until(ctx: &mut WddmAdapterContext, deadline_us: u64) ->
     }
     // SAFETY: PASSIVE_LEVEL with the dispatch mutex and the GSP owner held, as the
     // routine requires; this thread is the completion scan, so no scan runs beside it.
+    let mut bar0 = unsafe { MappedBar0::registers(&raw const (*ctx).bar0_map) };
     let released = unsafe {
         recover_hung_channels_until(
-            ctx.hw_exec,
-            ctx.gsp_session,
-            &mut ctx.bar0_map,
-            &ctx.state_lock,
-            &mut ctx.tracking,
-            &ctx.paging_batches,
+            hw_ptr,
+            gsp_ptr,
+            &mut bar0,
+            &*(&raw const (*ctx).state_lock),
+            &raw mut (*ctx).tracking,
+            &raw const (*ctx).paging_batches,
             Some(deadline_us),
             // Client channels only: queued paging work keeps its records.
             true,
@@ -644,7 +660,7 @@ unsafe fn stop_channels_until(ctx: &mut WddmAdapterContext, deadline_us: u64) ->
     // The shared routine counts a quarantined channel as released, which is right for
     // the timeout reset (Windows must be able to go on) and wrong here: its stop got
     // no reply, so the load is not known to have stopped and the next step is due.
-    let unconfirmed = quarantined(unsafe { ctx.hw_exec.as_ref() });
+    let unconfirmed = quarantined(unsafe { hw_ptr.as_ref() });
     let (code, result) = stop_verdict(released, unconfirmed);
     klog::record(b"OcStopCh", code, unconfirmed as u64, 0, 0);
     result
