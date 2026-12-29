@@ -4,6 +4,9 @@
 //! `D3DKMTEscape`, `D3DKMTDestroyDevice`, `D3DKMTCloseAdapter`) and `\\.\NvAdminDevice`
 //! (`IOCTL 0x08DE0004` adapter enumeration + `IOCTL 0x08DE0008` RM escape) for queries and temporary client checks
 //! to verify `nv-win-abi` wire codecs byte-for-byte against live RTX 5090 silicon (`[O]`).
+//!
+//! Pass `--device 249d` to run the WDDM probe on a specific admitted NVIDIA PCI device.
+//! This mode skips `NvAdminDevice`, whose adapter enumeration is independent of WDDM.
 
 use core::ffi::c_void;
 use core::mem::size_of;
@@ -14,6 +17,10 @@ use nv_win_abi::wddm::{
     UMDRIVERPRIVATE_SIZE_621, UMDRIVERPRIVATE_VERSION_1_4,
 };
 use nv_win_abi::{RmFree, Wire};
+
+mod adapter_inventory;
+
+use adapter_inventory::{D3dkmtAdapterInfo, EnumAdapters3};
 
 type NtStatus = i32;
 type Handle = *mut c_void;
@@ -28,16 +35,6 @@ const OPEN_EXISTING: u32 = 3;
 const NV01_ROOT_CLIENT: u32 = 0x0000_0041;
 const NV01_DEVICE_0: u32 = 0x0000_0080;
 const NV20_SUBDEVICE_0: u32 = 0x0000_2080;
-
-#[repr(C)]
-#[derive(Clone, Copy, Default)]
-struct D3dkmtAdapterInfo {
-    h_adapter: u32,
-    luid_low: u32,
-    luid_high: i32,
-    num_of_sources: u32,
-    b_present_move_regions_preferred: u32,
-}
 
 #[repr(C)]
 struct D3dkmtEnumAdapters2 {
@@ -151,6 +148,58 @@ unsafe extern "system" {
     ) -> i32;
     fn CloseHandle(h_object: Handle) -> i32;
     fn GetLastError() -> u32;
+    fn GetModuleHandleA(module_name: *const u8) -> Handle;
+    fn GetProcAddress(module: Handle, name: *const u8) -> *const c_void;
+}
+
+/// `--list-adapters` lists PCI IDs and source counts with the SDK's `IncludeComputeOnly`
+/// filter, without opening a device or running the wire probe.
+fn list_adapters() -> Result<(), String> {
+    type EnumFn = unsafe extern "system" fn(*mut EnumAdapters3) -> NtStatus;
+    // gdi32 is already loaded via the probe's other D3DKMT imports.
+    let gdi = unsafe { GetModuleHandleA(c"gdi32.dll".as_ptr().cast()) };
+    if gdi.is_null() {
+        return Err("gdi32.dll is not loaded".into());
+    }
+    let entry = unsafe { GetProcAddress(gdi, c"D3DKMTEnumAdapters3".as_ptr().cast()) };
+    if entry.is_null() {
+        return Err("D3DKMTEnumAdapters3 is unavailable; cannot enumerate MCDM adapters".into());
+    }
+    // The exported entry uses the SDK's single-pointer system ABI.
+    let enumerate = unsafe { core::mem::transmute::<*const c_void, EnumFn>(entry) };
+    let adapters = adapter_inventory::enumerate(|request| unsafe { enumerate(request) })?;
+    let mut incomplete = false;
+    for adapter in adapters {
+        if adapter.h_adapter == 0 {
+            continue;
+        }
+        let mut ids = D3dkmtPhysicalAdapterDeviceIds::default();
+        let id_bytes = unsafe {
+            core::slice::from_raw_parts_mut(
+                (&mut ids as *mut D3dkmtPhysicalAdapterDeviceIds).cast::<u8>(),
+                size_of::<D3dkmtPhysicalAdapterDeviceIds>(),
+            )
+        };
+        let status = query_adapter_info_raw(adapter.h_adapter, 31, id_bytes);
+        if status == 0 {
+            println!(
+                "PCI {:04x}:{:04x} sources={}",
+                ids.vendor_id, ids.device_id, adapter.num_of_sources
+            );
+        } else {
+            eprintln!("KMTQAITYPE_PHYSICALADAPTERDEVICEIDS: 0x{:08x}", status as u32);
+            incomplete = true;
+        }
+        let close = D3dkmtCloseAdapter {
+            h_adapter: adapter.h_adapter,
+        };
+        unsafe { D3DKMTCloseAdapter(&close) };
+    }
+    if incomplete {
+        Err("Could not identify all enumerated adapters".into())
+    } else {
+        Ok(())
+    }
 }
 
 fn query_adapter_info_raw(h_adapter: u32, qtype: u32, buf: &mut [u8]) -> NtStatus {
@@ -343,6 +392,7 @@ fn probe_d3dkmt_rm_control_inline(
 }
 
 mod compare;
+mod target;
 
 fn open_admin() -> Handle {
     let path: Vec<u16> = "\\\\.\\NvAdminDevice\0".encode_utf16().collect();
@@ -748,7 +798,9 @@ fn probe_nv_admin_device() -> Option<u32> {
 }
 
 fn main() {
-    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--compare-gb202")) {
+    let mut args = std::env::args_os().skip(1);
+    let command = args.next();
+    if command.as_deref() == Some(std::ffi::OsStr::new("--compare-gb202")) {
         let rc = match compare::run() {
             Ok(n) => i32::from(n != 0),
             Err(e) => {
@@ -757,12 +809,37 @@ fn main() {
             }
         };
         std::process::exit(rc);
+    } else if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--list-adapters")) {
+        if let Err(error) = list_adapters() {
+            eprintln!("{error}");
+            std::process::exit(2);
+        }
+        return;
     }
 
-    println!("=== Wave 14 Live Read-Only Wire Probe v2 (Stock 621.01 RTX 5090) ===");
+    let requested = if let Some(flag) = command {
+        let id = args
+            .next()
+            .as_deref()
+            .and_then(std::ffi::OsStr::to_str)
+            .and_then(target::parse_device_id);
+        let (true, Some(id), None) = (flag == "--device", id, args.next()) else {
+            eprintln!("Usage: live-wire-probe [--device <hex PCI device ID>]");
+            std::process::exit(2);
+        };
+        if nv_win_core::hardware::admit_pci_device(0x10de, id).is_none() {
+            eprintln!("PCI device 10de:{id:04x} is not admitted by nvdriver");
+            std::process::exit(2);
+        }
+        Some(id)
+    } else {
+        None
+    };
 
-    // Probe NvAdminDevice first (also gives us live adapter_id)
-    let _admin_adapter_id = probe_nv_admin_device();
+    println!("=== Wave 14 Live Wire Probe ===");
+    if requested.is_none() {
+        let _admin_adapter_id = probe_nv_admin_device();
+    }
 
     let mut enum_req = D3dkmtEnumAdapters2 {
         num_adapters: 0,
@@ -772,14 +849,14 @@ fn main() {
     let st = unsafe { D3DKMTEnumAdapters2(&mut enum_req) };
     if st != 0 {
         eprintln!("D3DKMTEnumAdapters2(count) failed: 0x{:08x}", st as u32);
-        return;
+        std::process::exit(2);
     }
     let mut adapters = vec![D3dkmtAdapterInfo::default(); enum_req.num_adapters as usize];
     enum_req.p_adapters = adapters.as_mut_ptr();
     let st = unsafe { D3DKMTEnumAdapters2(&mut enum_req) };
     if st != 0 {
         eprintln!("D3DKMTEnumAdapters2(list) failed: 0x{:08x}", st as u32);
-        return;
+        std::process::exit(2);
     }
 
     let mut nv_adapter = None;
@@ -794,22 +871,28 @@ fn main() {
                 size_of::<D3dkmtPhysicalAdapterDeviceIds>(),
             )
         };
-        let _ = query_adapter_info_raw(a.h_adapter, 31, id_bytes);
-        if ids.vendor_id == 0x10DE {
+        if query_adapter_info_raw(a.h_adapter, 31, id_bytes) == 0
+            && target::matches_device(requested, ids.vendor_id, ids.device_id)
+        {
             nv_adapter = Some((a.h_adapter, ids.device_id));
             break;
         }
     }
 
     let Some((h_adapter, detected_dev_id)) = nv_adapter else {
-        eprintln!("No NVIDIA (0x10DE) WDDM adapter found");
-        return;
+        if let Some(id) = requested {
+            eprintln!("No WDDM adapter found for 10de:{id:04x}");
+        } else {
+            eprintln!("No NVIDIA (0x10DE) WDDM adapter found");
+        }
+        close_adapters(&adapters);
+        std::process::exit(2);
     };
     println!(
         "Matched NVIDIA WDDM adapter: h_adapter=0x{h_adapter:x}, device_id=0x{detected_dev_id:04x}"
     );
 
-    // Create a WDDM device handle on the RTX 5090 so D3DKMTEscape has a valid hDevice!
+    // Create a WDDM device handle on the selected adapter for D3DKMTEscape.
     let mut dev = D3dkmtCreateDevice {
         h_adapter: u64::from(h_adapter),
         flags: 0,
@@ -985,8 +1068,7 @@ fn main() {
     ubuf[0x08..0x0C].copy_from_slice(&(UMDRIVERPRIVATE_SIZE_621 as u32).to_le_bytes());
     ubuf[0x0C..0x10].copy_from_slice(&NVL_ESC_CLIENT_SIGNATURE.to_le_bytes());
     if query_adapter_info_raw(h_adapter, 0, &mut ubuf) == 0 {
-        println!("\n=== [5] UMDRIVERPRIVATE (0xCDF8) live 621.01 field scan ===");
-        // Search for known values: 0x0600 (Board ID), 0x2b85 (PCI dev), 62101 (driver ver)
+        println!("\n=== [5] UMDRIVERPRIVATE (0xCDF8) live field scan ===");
         for (label, needle) in [
             ("PCI_DEV_ID", detected_dev_id),
             ("PCI_VEN_DEV", (detected_dev_id << 16) | 0x10deu32),
@@ -995,6 +1077,9 @@ fn main() {
             ("ARCH_01B0", 0x0000_01b0u32),
             ("CHIP_01B2", 0x0000_01b2u32),
         ] {
+            if detected_dev_id != 0x2b85 && !label.starts_with("PCI_") {
+                continue;
+            }
             let mut hits = Vec::new();
             for off in (0..ubuf.len() & !3).step_by(4) {
                 if u32::from_le_bytes(ubuf[off..off + 4].try_into().unwrap()) == needle {
@@ -1011,7 +1096,11 @@ fn main() {
             let _ = D3DKMTDestroyDevice(&destroy);
         }
     }
-    for a in &adapters {
+    close_adapters(&adapters);
+}
+
+fn close_adapters(adapters: &[D3dkmtAdapterInfo]) {
+    for a in adapters {
         if a.h_adapter != 0 {
             let close = D3dkmtCloseAdapter {
                 h_adapter: a.h_adapter,

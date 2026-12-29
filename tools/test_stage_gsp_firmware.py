@@ -1,4 +1,4 @@
-﻿"""Synthetic offline tests for stage_gsp_firmware.py (R617 + R620/R621 & OEM DriverStore discovery)."""
+"""Synthetic offline tests for stage_gsp_firmware.py (R617 + R620/R621 & OEM DriverStore discovery)."""
 
 from __future__ import annotations
 

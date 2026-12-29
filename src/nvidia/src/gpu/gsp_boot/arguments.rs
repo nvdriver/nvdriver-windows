@@ -101,7 +101,7 @@ impl FmcPolicy {
             .ok_or(NvStatus(0x40))?
             .first_chunk_mut::<FMC_ARGS_R620_BYTES>()
             .ok_or(NvStatus::INVALID_ARGUMENT)?;
-        out.fill(0);
+        crate::le::idx::zero(out);
         put32(out, 0, FMC_ARGS_R620_MAGIC);
         out[4..6].copy_from_slice(&(FMC_ARGS_R620_BYTES as u16).to_le_bytes());
         put32(out, 0x20, self.flags_2760);
@@ -195,7 +195,7 @@ impl RmBoot {
         let out = page
             .first_chunk_mut::<RM_BYTES>()
             .ok_or(LayoutError::Truncated)?;
-        out.fill(0);
+        crate::le::idx::zero(out);
         put32(out, 0, 0x2050_5347);
         out[4..6].copy_from_slice(&(RM_BYTES as u16).to_le_bytes());
         put64(out, 0x18, queues.first_pte);

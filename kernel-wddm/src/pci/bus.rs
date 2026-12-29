@@ -198,7 +198,7 @@ impl Snapshot {
         self.field_4560 = 1;
         self.bus = 0;
         self.slot = 0;
-        self.config.fill(0);
+        nv_win_core::le::idx::zero(&mut self.config);
         if pdo.is_null() {
             return NtStatus::INVALID_PARAMETER.raw();
         }

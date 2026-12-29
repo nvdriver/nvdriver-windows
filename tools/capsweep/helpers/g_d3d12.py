@@ -107,11 +107,11 @@ with R.test("d3d12.options") as t:
              "ConservativeRasterizationTier", "MaxGPUVirtualAddressBitsPerResource", "StandardSwizzle64KBSupported",
              "CrossNodeSharingTier", "CrossAdapterRowMajorTextureSupported",
              "VPAndRTArrayIndexFromAnyShaderFeedingRasterizerSupportedWithoutGSEmulation", "ResourceHeapTier"]
-    t.ev.update(dict(zip(names, list(v))))
+    t.ev.update(dict(zip(names, list(v), strict=True)))
     if failed(r):
         t.fail("CheckFeatureSupport(D3D12_OPTIONS) hr=%s" % hx(r))
     else:
-        opts = dict(zip(names, list(v)))
+        opts = dict(zip(names, list(v), strict=True))
 
 
 def tier_test(cid, fid, nfields, names, pick, describe):
@@ -123,7 +123,7 @@ def tier_test(cid, fid, nfields, names, pick, describe):
         if failed(r):
             t.fail("CheckFeatureSupport(feature %d) hr=%s (runtime or driver does not report it)" % (fid, hx(r)))
             return
-        vals = dict(zip(names, list(v)))
+        vals = dict(zip(names, list(v), strict=True))
         t.ev.update(vals)
         val = vals[pick]
         t.ev["value"] = val

@@ -148,16 +148,25 @@ def audit_pe_image(img: Pe64Image, disasm: str | None = None) -> Dict[str, objec
     }
 
 
+OBJDUMP_TIMEOUT_SECONDS = 120
+
+
 def run_llvm_objdump(pe_path: Path) -> str:
     objdump = shutil.which("llvm-objdump")
     if not objdump:
         raise RuntimeError("llvm-objdump not found in PATH")
-    proc = subprocess.run(
-        [objdump, "-d", "--no-show-raw-insn", str(pe_path)],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+    try:
+        proc = subprocess.run(
+            [objdump, "-d", "--no-show-raw-insn", str(pe_path)],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=OBJDUMP_TIMEOUT_SECONDS,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise RuntimeError(
+            f"llvm-objdump timed out after {OBJDUMP_TIMEOUT_SECONDS}s"
+        ) from exc
     if proc.returncode != 0:
         raise RuntimeError(f"llvm-objdump failed ({proc.returncode}): {proc.stderr.strip()}")
     return proc.stdout

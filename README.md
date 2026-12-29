@@ -198,6 +198,8 @@ Every discrete NVIDIA GPU series this driver targets, ordered newest (Rubin) to 
 | **GeForce GTX 900 Series** (`980 Ti`-`950`, Desktop & Laptop) | Maxwell 2 (`GM200`-`GM206`) | <img src="assets/dial-25.svg" width="16" height="16" alt="25%" /> | <img src="assets/dial-25.svg" width="16" height="16" alt="25%" /> | <img src="assets/dial-25.svg" width="16" height="16" alt="25%" /> | <img src="assets/dial-25.svg" width="16" height="16" alt="25%" /> | *awaiting HW* |
 | **GeForce GTX 750 Ti / 750 / 745 & `800M`/`900M`** (`MX130`/`MX110`) | Maxwell 1 (`GM107`-`GM108`) | <img src="assets/dial-25.svg" width="16" height="16" alt="25%" /> | <img src="assets/dial-25.svg" width="16" height="16" alt="25%" /> | <img src="assets/dial-25.svg" width="16" height="16" alt="25%" /> | <img src="assets/dial-25.svg" width="16" height="16" alt="25%" /> | *awaiting HW* |
 
+A row names a GPU family, not every card in it. The installer binds only the PCI device IDs listed in [`packaging/inf/nvdriver_wddm.inf`](packaging/inf/nvdriver_wddm.inf); for the RTX 40 series that is the RTX 4090 (`10DE:2684`), RTX 4060 (`10DE:2882`) and RTX 4050 Laptop (`10DE:28A1`). A card whose ID is not in that file, such as the RTX 4070 Ti SUPER (`10DE:2705`), is not bound, and `install_driver.ps1` reports that instead of success. Binding the rest of the desktop RTX 40 lineup is tracked in [#96](https://github.com/nvdriver/nvdriver-windows/pull/96); Ada chips other than `AD102` have not been started on real hardware.
+
 Notes:
 - **Live Silicon Verification:** GeForce RTX 5090 (`GB202`, Blackwell 2) is the only die run on real hardware so far; what works on it is in [Measured Capabilities](#measured-capabilities-nvdriver_wddmsys-vs-stock-nvidia-62147). All other architectures (`GR100`, `GB100`–`GB207`, `GH100`, `AD102`–`AD107`, `GA100`–`GA107`, `TU102`–`TU117`, `GV100`, `GP100`–`GP108`, `GM107`–`GM206`) have offline HAL, Pre-GSP/GSP-RM firmware/wire-protocol support, and unit tests wired (`25%`) and are ready for community hardware testing.
 - **Older GPUs:** Pre-Maxwell GPUs (Kepler, Fermi, Tesla) are outside the driver scope.
@@ -226,7 +228,7 @@ Notes:
 flowchart TD
     UM["Windows User-Mode Clients<br/>(Desktop / DWM · Direct3D 11/12 · DirectML · Vulkan · OpenGL · CUDA / AI)"]
     UMD["User-Mode Driver Layer (UMD)<br/>(WDDM Graphics UMD · Vulkan ICD · OpenGL · CUDA / NVENC / NVDEC)"]
-    DXG["Windows Graphics Kernel<br/>(dxgkrnl.sys - WDDM 3.3)"]
+    DXG["Windows Graphics Kernel<br/>(dxgkrnl.sys)"]
     KMD["nvdriver_wddm.sys - Pure #![no_std] Rust<br/>(WDDM Miniport: PCIe/DMA/MSI-X, VidPn, VidMm/VidSch, NvAdminDevice)"]
     CORE["Pure #![no_std] Rust GPU Core (#![forbid(unsafe_code)])<br/>(HALs, MMU, FIFO/Runlists, GSP-RM & Pre-GSP, NVENC/NVDEC, Telemetry)"]
     HW["NVIDIA Discrete PCIe GPUs<br/>(Maxwell · Pascal · Volta · Turing · Ampere · Ada · Hopper · Blackwell · Rubin)"]
@@ -291,6 +293,16 @@ flowchart TD
 Interested in pure-Rust Windows WDDM kernel drivers, `#![no_std]` systems programming, 3D graphics/gaming bring-up, or testing on Maxwell–Blackwell hardware? Open an issue or PR!
 
 Built upon the pioneering open-source work of **[`nvdriver/nvdriver`](https://github.com/nvdriver/nvdriver)** (Eric Hartford and all `nvdriver` contributors).
+
+Everyone who has sent code is listed on the [contributors page](https://github.com/nvdriver/nvdriver-windows/graphs/contributors); each merged PR keeps its author on the commit.
+
+The maintainers' test card is an RTX 5090 in a VFIO guest. What this repository knows about other cards and about bare metal comes from contributors who ran it on their own hardware. Merged so far:
+
+- **[@AcidSecs](https://github.com/AcidSecs)** — bare-metal runs on an RTX PRO 4000 Blackwell (GB203) on an Intel host, which found that system-memory pages were mapped non-coherent ([#184](https://github.com/nvdriver/nvdriver-windows/pull/184)); a VFIO guest does not show that fault.
+- **[@jolbol1](https://github.com/jolbol1)** — the RTX 3070 Ti (GA104) report against stock 621.47 in a VFIO guest ([`reports/rtx3070ti-ga104-vfio-2026-12-22.md`](reports/rtx3070ti-ga104-vfio-2026-12-22.md), [#188](https://github.com/nvdriver/nvdriver-windows/pull/188)).
+- **[@VChernomorski](https://github.com/VChernomorski)**: bare-metal runs on an RTX 5090 in a USB4/Thunderbolt 5 eGPU enclosure, compared with stock on the same machine ([`reports/egpu-usb4-rtx5090-2026-12-14.md`](reports/egpu-usb4-rtx5090-2026-12-14.md), [#77](https://github.com/nvdriver/nvdriver-windows/pull/77)). They found that behind such an enclosure `pci.sys` leaves PCI memory decoding off when the I/O BAR gets no resource ([#61](https://github.com/nvdriver/nvdriver-windows/pull/61)), and that the timeout reset refused, with bugcheck 0x116, when nothing GPU-visible was left ([#124](https://github.com/nvdriver/nvdriver-windows/pull/124)).
+
+A report like these, with what was run and what was not, is as welcome as code.
 
 ## License
 

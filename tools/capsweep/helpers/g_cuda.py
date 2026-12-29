@@ -1,6 +1,6 @@
 # CUDA group: nvcuda.dll driver API, device info, context, hand-written PTX kernel through cuModuleLoadData.
-import ctypes as C, struct, sys
-from common import Results, hx
+import ctypes as C, sys
+from common import Results
 
 R = Results("cuda")
 vp, u32, i32, u64 = C.c_void_p, C.c_uint32, C.c_int32, C.c_uint64

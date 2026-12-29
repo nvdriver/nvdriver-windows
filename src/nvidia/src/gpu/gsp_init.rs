@@ -60,6 +60,55 @@ impl R620StaticConfig {
         info
     }
 
+    /// True when `branding_is_tesla` (bit 4 of `0x1000`) is set in the decoded static config.
+    pub fn is_tesla(&self) -> bool {
+        self.data[0x5cf] != 0
+    }
+
+    /// Builds the CPU-RM side of `NV2080_CTRL_CMD_FB_STATS_GET` (`0x2080_132f`) directly from
+    /// the decoded R620 FB region table and `fb_length`.
+    #[inline(never)]
+    pub fn fb_stats(
+        &self,
+        has_display: bool,
+        v3: bool,
+        access_map: u64,
+        extra_context: u64,
+        used: u64,
+    ) -> crate::gpu::fb_heap_gmc::FbStats {
+        use crate::gpu::fb_heap_gmc::{cpu_rm_reserved, FbStats, PmaRegions, ReservedRegions};
+
+        let count = (rd_u32(&self.data, 0x140) as usize).min(16);
+        let mut pma = PmaRegions::default();
+        let mut pma_ok = true;
+        let mut regions = ReservedRegions::default();
+        let mut i = 0usize;
+        while i < count {
+            let slot = i * 0x38;
+            let base = rd_u64(&self.data, slot + 0x148);
+            let limit = rd_u64(&self.data, slot + 0x150);
+            let reserved = rd_u64(&self.data, slot + 0x158);
+            let protected = self.data[slot + 0x166] != 0;
+            let tag = rd_u32(&self.data, slot + 0x17c);
+            if pma_ok && pma.add_region(base, limit, reserved, protected).is_none() {
+                pma = PmaRegions::default();
+                pma_ok = false;
+            }
+            regions.add(base, limit, reserved, tag);
+            i += 1;
+        }
+        let reserved = cpu_rm_reserved(has_display, v3);
+        FbStats {
+            fb_length: rd_u64(&self.data, 0x540),
+            limit: 0,
+            regions,
+            cut: pma.cpu_rm_cut(access_map, reserved, extra_context),
+            access_map,
+            extra_context,
+            used,
+        }
+    }
+
     /// Walk the complete words reported by the transport. The payload extent
     /// of each record is checked before invoking its first callback. Only
     /// successful completion permits the caller to publish the projection.

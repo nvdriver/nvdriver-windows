@@ -14,12 +14,12 @@ pub trait Maps: Single {
 }
 
 fn put64(b: &mut [u8], i: usize, value: u64) {
-    b[i..i + 8].copy_from_slice(&value.to_le_bytes());
+    crate::le::idx::put_u64(b, i, value);
 }
 
 pub(super) fn address(b: &[u8], i: usize, status: NvStatus) -> u64 {
     if status == NvStatus::OK {
-        u64::from_le_bytes(b[i..i + 8].try_into().unwrap())
+        crate::le::idx::u64(b, i)
     } else {
         0
     }

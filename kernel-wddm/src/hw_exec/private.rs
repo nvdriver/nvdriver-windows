@@ -271,14 +271,13 @@ impl HwVaSpace {
             super::KMD_CH_GR_VA_BASE + slot as u64 * super::KMD_CH_GR_STRIDE,
             super::KMD_CH_GR_STRIDE,
         );
-        if let Some((start, len)) = zcull {
-            if start >= KMD_ZCULL_VA_BASE
-                && start
-                    .checked_add(len)
-                    .is_some_and(|e| e <= KMD_ZCULL_VA_END)
-            {
-                self.clear_range(start, len);
-            }
+        if let Some((start, len)) = zcull
+            && start >= KMD_ZCULL_VA_BASE
+            && start
+                .checked_add(len)
+                .is_some_and(|e| e <= KMD_ZCULL_VA_END)
+        {
+            self.clear_range(start, len);
         }
         for aux in auxiliary {
             if let Some(i) = usize::from(aux).checked_sub(1) {
@@ -317,6 +316,106 @@ impl HwVaSpace {
         freed
     }
 
+    /// First free range of the graphics preemption window.
+    pub(super) fn gfxp_free(&self) -> Option<usize> {
+        (0..super::GFXP_VA_SLOTS).find(|&i| self.gfxp_used & (1 << i) == 0)
+    }
+
+    /// Map video memory `[pa, pa + len)` at range `slot` of the graphics
+    /// preemption window with the context encoding of `MAIN`. The window's
+    /// directory and the leaf tables of the range are created on first use
+    /// and stay with the address space. Nothing is published on failure
+    /// except empty tables.
+    #[inline(never)]
+    pub(super) unsafe fn map_gfxp(&mut self, slot: usize, pa: u64, len: u64) -> Option<()> {
+        use super::{encode_pde_v3, GFXP_SLOT_STRIDE, GFXP_SLOT_TABLES, GFXP_VA_SLOTS};
+        if slot >= GFXP_VA_SLOTS
+            || self.gfxp_used & (1 << slot) != 0
+            || len == 0
+            || len > GFXP_SLOT_STRIDE
+            || (pa | len) & (K4 - 1) != 0
+        {
+            return None;
+        }
+        let last = gr_vram_page_entry(pa.checked_add(len - K4)?)?;
+        let first = gr_vram_page_entry(pa)?;
+        if first.checked_add(len - K4)? != last {
+            return None;
+        }
+        if self.gfxp_pd0.is_none() {
+            let mut pd0 =
+                unsafe { DmaAllocation::alloc_coherent(K4 as usize, DEFAULT_DMA_MAX_PHYS)? };
+            super::fill_invalid_pdes_4k(&mut pd0, true);
+            let pde = encode_pde_v3(pd0.phys_addr(), Aperture::SystemCoherent, true).ok()?;
+            let pd1 = self.kmd_pd1_dma.as_mut()?;
+            fence(Ordering::SeqCst);
+            unsafe {
+                pd1.as_mut_ptr()
+                    .cast::<u64>()
+                    .add(super::KMD_GFXP_PD1_INDEX)
+                    .write_volatile(pde)
+            };
+            self.gfxp_pd0 = Some(pd0);
+        }
+        if self.gfxp_pts[slot].is_none() {
+            let tables = unsafe {
+                DmaAllocation::alloc_coherent(GFXP_SLOT_TABLES * K4 as usize, DEFAULT_DMA_MAX_PHYS)?
+            };
+            // Every pair is encoded before the first one is published.
+            let pair = |i: usize| {
+                encode_dual_pde0_v3(
+                    None,
+                    Some((
+                        tables.phys_addr() + i as u64 * K4,
+                        Aperture::SystemCoherent,
+                        true,
+                    )),
+                )
+                .ok()
+            };
+            for i in 0..GFXP_SLOT_TABLES {
+                pair(i)?;
+            }
+            let pd0 = self.gfxp_pd0.as_mut()?;
+            fence(Ordering::SeqCst);
+            for i in 0..GFXP_SLOT_TABLES {
+                let [lo, hi] = pair(i)?;
+                unsafe {
+                    let dst = pd0
+                        .as_mut_ptr()
+                        .cast::<u64>()
+                        .add(2 * (slot * GFXP_SLOT_TABLES + i));
+                    dst.write_volatile(lo);
+                    dst.add(1).write_volatile(hi);
+                }
+            }
+            self.gfxp_pts[slot] = Some(tables);
+        }
+        let tables = self.gfxp_pts[slot].as_mut()?;
+        let entries = tables.as_mut_ptr().cast::<u64>();
+        for n in 0..len / K4 {
+            unsafe { entries.add(n as usize).write_volatile(first + n * K4) };
+        }
+        fence(Ordering::SeqCst);
+        self.gfxp_used |= 1 << slot;
+        Some(())
+    }
+
+    /// Write every entry of range `slot` of the graphics preemption window
+    /// invalid and give the range back. The caller invalidates.
+    pub(super) fn unmap_gfxp(&mut self, slot: usize) {
+        if let Some(Some(tables)) = self.gfxp_pts.get_mut(slot) {
+            let entries = tables.as_mut_ptr().cast::<u64>();
+            for n in 0..tables.size() / 8 {
+                unsafe { entries.add(n).write_volatile(0) };
+            }
+            fence(Ordering::SeqCst);
+        }
+        if slot < super::GFXP_VA_SLOTS {
+            self.gfxp_used &= !(1 << slot);
+        }
+    }
+
     /// Caller holds the execution lock and keeps all DMA owners alive
     /// after successful publication. Validate every destination in the
     /// group before writing the first entry, including across tables.
@@ -350,7 +449,7 @@ impl HwVaSpace {
                 let slot = ((va - KMD_GR_VA_BASE) >> 21) as usize;
                 let idx = ((va >> 12) & 511) as usize;
                 // All tables and indices were checked under the same lock.
-                let page = self.kmd_gr_pts[slot].as_mut().unwrap();
+                let page = self.kmd_gr_pts[slot].as_mut()?;
                 let entry = span.first + (va - span.start);
                 unsafe {
                     page.as_mut_ptr()
@@ -369,6 +468,49 @@ impl HwVaSpace {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn video_memory_windows_follow_the_board() {
+        use super::super::{
+            own_window, KMD_BAR1_FB_BASE, KMD_BAR1_FB_END, KMD_GFXP_FB_BASE, KMD_GFXP_FB_END,
+            KMD_GR_FB_BASE, KMD_GR_FB_END, KMD_MAIN_FB_BASE, KMD_MAIN_FB_END, KMD_ZCULL_FB_BASE,
+            KMD_ZCULL_FB_END,
+        };
+        use nv_win_core::segments::division;
+        const MIB: u64 = 1 << 20;
+        let windows = [
+            (KMD_GR_FB_BASE, KMD_GR_FB_END),
+            (KMD_ZCULL_FB_BASE, KMD_ZCULL_FB_END),
+            (KMD_MAIN_FB_BASE, KMD_MAIN_FB_END),
+            (KMD_BAR1_FB_BASE, KMD_BAR1_FB_END),
+        ];
+        // GB202, 32 GiB: every address stays.
+        for (base, end) in windows
+            .into_iter()
+            .chain([(KMD_GFXP_FB_BASE, KMD_GFXP_FB_END)])
+        {
+            assert_eq!(own_window(base, end, 0x7_f5f0_0000), (base, end));
+        }
+        // 16 GiB and 24 GiB: whole windows, side by side, inside the part.
+        for fb in [16303 * MIB, 24467 * MIB] {
+            let part = division(fb);
+            let mut next = part.own;
+            for (base, end) in windows {
+                let window = own_window(base, end, fb);
+                assert_eq!(window, (next, next + (end - base)));
+                assert_eq!(window.0 & 0x3f_ffff, 0);
+                next = window.1;
+            }
+            assert_eq!(next, part.end);
+            // No room behind them: the preemption buffers must not reach
+            // into the memory of the firmware.
+            let (base, end) = own_window(KMD_GFXP_FB_BASE, KMD_GFXP_FB_END, fb);
+            assert!(base >= end);
+        }
+        // Nothing reported: no window at all.
+        let (base, end) = own_window(KMD_MAIN_FB_BASE, KMD_MAIN_FB_END, 0);
+        assert!(base >= end);
+    }
 
     #[test]
     fn private_spans_validate_both_endpoints_and_protection() {

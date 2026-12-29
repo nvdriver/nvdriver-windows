@@ -5,7 +5,7 @@ use nv_win_core::paging::{accounting::*, residency::Resident};
 fn current_and_statistics_follow_distinct_transitions() {
     for incoming in [Mode::Incoming, Mode::Fill] {
         for outgoing in [Mode::Outgoing, Mode::Discard] {
-            for bytes in [0, 1, u32::MAX] {
+            for bytes in [0, 1, 6 << 30] {
                 let mut a = Counters {
                     current: u64::MAX,
                     ..Default::default()
@@ -36,20 +36,14 @@ fn current_and_statistics_follow_distinct_transitions() {
                     assert_eq!(a, o);
                     assert_eq!(
                         a.current,
-                        u64::MAX.wrapping_add(u64::from(c.active) * u64::from(bytes))
+                        u64::MAX.wrapping_add(u64::from(c.active) * bytes)
                     );
                 }
                 assert!(!c.active);
                 let inc = u64::from(incoming == Mode::Incoming);
                 let out = u64::from(outgoing == Mode::Outgoing);
-                assert_eq!(
-                    (a.incoming_count, a.incoming_bytes),
-                    (inc, inc * u64::from(bytes))
-                );
-                assert_eq!(
-                    (a.outgoing_count, a.outgoing_bytes),
-                    (out, out * u64::from(bytes))
-                );
+                assert_eq!((a.incoming_count, a.incoming_bytes), (inc, inc * bytes));
+                assert_eq!((a.outgoing_count, a.outgoing_bytes), (out, out * bytes));
             }
         }
     }

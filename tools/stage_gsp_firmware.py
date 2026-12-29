@@ -224,7 +224,7 @@ def build_elf32_fmc(image: bytes, digest: bytes, pkey: bytes, sig: bytes) -> byt
 
     body = bytearray()
     sec_meta: List[Tuple[int, int, int]] = []  # (name_off, file_off, size)
-    for (name_off, (_, payload)) in zip(name_offsets, sections):
+    for (name_off, (_, payload)) in zip(name_offsets, sections, strict=True):
         while (ehdr_size + len(body)) % 16 != 0:
             body.append(0)
         file_off = ehdr_size + len(body)

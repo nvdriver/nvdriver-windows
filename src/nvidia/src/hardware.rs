@@ -6,6 +6,33 @@
 
 use crate::gpu::chip_arch::ArchFamily;
 
+#[rustfmt::skip]
+mod chips;
+#[rustfmt::skip]
+mod device_names;
+#[cfg(test)]
+#[rustfmt::skip]
+mod device_name_vectors;
+#[cfg(test)]
+mod device_name_tests;
+
+pub use chips::CHIPS;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ChipTuple {
+    pub architecture: u32,
+    pub implementation: u32,
+    pub soc: u32,
+}
+
+/// Raw `PMC_BOOT_0` (`0x0`), `PMC_BOOT_1` (`0x4`), and `PMC_BOOT_42` (`0xa00`) register values.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BootRegisters {
+    pub boot0: u32,
+    pub boot1: u32,
+    pub boot42: u32,
+}
+
 pub const NVIDIA_PCI_VENDOR_ID: u16 = 0x10de;
 pub const PCI_CLASS_DISPLAY: u8 = 0x03;
 
@@ -76,6 +103,14 @@ pub const PRODUCTS: &[Product] = &[
         ArchFamily::Maxwell1,
         Route::PreGsp,
     ),
+    Product {
+        device: 0x13bd,
+        subvendor: Some(0x10de),
+        subdevice: Some(0x1160),
+        name: "NVIDIA Tesla M10",
+        family: ArchFamily::Maxwell1,
+        route: Route::PreGsp,
+    },
     // --- Maxwell 2 (GM200 / GM204 / GM206) ---
     p(
         0x17c2,
@@ -234,8 +269,20 @@ pub const PRODUCTS: &[Product] = &[
         Route::BothGsp,
     ),
     p(
+        0x1e81,
+        "NVIDIA GeForce RTX 2080 SUPER",
+        ArchFamily::Turing,
+        Route::BothGsp,
+    ),
+    p(
         0x1e82,
         "NVIDIA GeForce RTX 2080",
+        ArchFamily::Turing,
+        Route::BothGsp,
+    ),
+    p(
+        0x1e84,
+        "NVIDIA GeForce RTX 2070 SUPER",
         ArchFamily::Turing,
         Route::BothGsp,
     ),
@@ -252,7 +299,31 @@ pub const PRODUCTS: &[Product] = &[
         Route::BothGsp,
     ),
     p(
+        0x1ec2,
+        "NVIDIA GeForce RTX 2070 SUPER",
+        ArchFamily::Turing,
+        Route::BothGsp,
+    ),
+    p(
+        0x1ec7,
+        "NVIDIA GeForce RTX 2070 SUPER",
+        ArchFamily::Turing,
+        Route::BothGsp,
+    ),
+    p(
         0x1f02,
+        "NVIDIA GeForce RTX 2070",
+        ArchFamily::Turing,
+        Route::BothGsp,
+    ),
+    p(
+        0x1f06,
+        "NVIDIA GeForce RTX 2060 SUPER",
+        ArchFamily::Turing,
+        Route::BothGsp,
+    ),
+    p(
+        0x1f07,
         "NVIDIA GeForce RTX 2070",
         ArchFamily::Turing,
         Route::BothGsp,
@@ -264,14 +335,44 @@ pub const PRODUCTS: &[Product] = &[
         Route::BothGsp,
     ),
     p(
+        0x1f42,
+        "NVIDIA GeForce RTX 2060 SUPER",
+        ArchFamily::Turing,
+        Route::BothGsp,
+    ),
+    p(
+        0x1f47,
+        "NVIDIA GeForce RTX 2060 SUPER",
+        ArchFamily::Turing,
+        Route::BothGsp,
+    ),
+    p(
         0x2182,
         "NVIDIA GeForce GTX 1660 Ti",
         ArchFamily::Turing,
         Route::BothGsp,
     ),
     p(
+        0x2184,
+        "NVIDIA GeForce GTX 1660",
+        ArchFamily::Turing,
+        Route::BothGsp,
+    ),
+    p(
         0x2187,
         "NVIDIA GeForce GTX 1650 SUPER",
+        ArchFamily::Turing,
+        Route::BothGsp,
+    ),
+    p(
+        0x21c4,
+        "NVIDIA GeForce GTX 1660 SUPER",
+        ArchFamily::Turing,
+        Route::BothGsp,
+    ),
+    p(
+        0x2191,
+        "NVIDIA GeForce GTX 1660 Ti",
         ArchFamily::Turing,
         Route::BothGsp,
     ),
@@ -325,8 +426,27 @@ pub const PRODUCTS: &[Product] = &[
         Route::BothGsp,
     ),
     p(
+        0x2207,
+        "NVIDIA GeForce RTX 3070 Ti",
+        ArchFamily::Ampere,
+        Route::BothGsp,
+    ),
+    p(
         0x2208,
         "NVIDIA GeForce RTX 3080 Ti",
+        ArchFamily::Ampere,
+        Route::BothGsp,
+    ),
+    // The 12 GB card (GA102). Stock 621.47 names it "NVIDIA GeForce RTX 3080" (read by Horizon82 on 1043:886b).
+    p(
+        0x220a,
+        "NVIDIA GeForce RTX 3080",
+        ArchFamily::Ampere,
+        Route::BothGsp,
+    ),
+    p(
+        0x2216,
+        "NVIDIA GeForce RTX 3080",
         ArchFamily::Ampere,
         Route::BothGsp,
     ),
@@ -338,6 +458,12 @@ pub const PRODUCTS: &[Product] = &[
     ),
     p(0x2235, "NVIDIA A40", ArchFamily::Ampere, Route::BothGsp),
     p(0x2236, "NVIDIA A10", ArchFamily::Ampere, Route::BothGsp),
+    p(
+        0x2414,
+        "NVIDIA GeForce RTX 3060 Ti",
+        ArchFamily::Ampere,
+        Route::BothGsp,
+    ),
     p(
         0x2482,
         "NVIDIA GeForce RTX 3070 Ti",
@@ -351,7 +477,97 @@ pub const PRODUCTS: &[Product] = &[
         Route::BothGsp,
     ),
     p(
+        0x2486,
+        "NVIDIA GeForce RTX 3060 Ti",
+        ArchFamily::Ampere,
+        Route::BothGsp,
+    ),
+    p(
+        0x2487,
+        "NVIDIA GeForce RTX 3060",
+        ArchFamily::Ampere,
+        Route::BothGsp,
+    ),
+    p(
+        0x2488,
+        "NVIDIA GeForce RTX 3070",
+        ArchFamily::Ampere,
+        Route::BothGsp,
+    ),
+    p(
+        0x2489,
+        "NVIDIA GeForce RTX 3060 Ti",
+        ArchFamily::Ampere,
+        Route::BothGsp,
+    ),
+    p(
+        0x249c,
+        "NVIDIA GeForce RTX 3080 Laptop GPU",
+        ArchFamily::Ampere,
+        Route::BothGsp,
+    ),
+    p(
+        0x249d,
+        "NVIDIA GeForce RTX 3070 Laptop GPU",
+        ArchFamily::Ampere,
+        Route::BothGsp,
+    ),
+    p(
+        0x24a0,
+        "NVIDIA GeForce RTX 3070 Ti Laptop GPU",
+        ArchFamily::Ampere,
+        Route::BothGsp,
+    ),
+    p(
+        0x24c7,
+        "NVIDIA GeForce RTX 3060",
+        ArchFamily::Ampere,
+        Route::BothGsp,
+    ),
+    p(
+        0x24c9,
+        "NVIDIA GeForce RTX 3060 Ti",
+        ArchFamily::Ampere,
+        Route::BothGsp,
+    ),
+    p(
+        0x24dd,
+        "NVIDIA GeForce RTX 3070 Laptop GPU",
+        ArchFamily::Ampere,
+        Route::BothGsp,
+    ),
+    p(
+        0x2503,
+        "NVIDIA GeForce RTX 3060",
+        ArchFamily::Ampere,
+        Route::BothGsp,
+    ),
+    p(
         0x2504,
+        "NVIDIA GeForce RTX 3060",
+        ArchFamily::Ampere,
+        Route::BothGsp,
+    ),
+    p(
+        0x2507,
+        "NVIDIA GeForce RTX 3050",
+        ArchFamily::Ampere,
+        Route::BothGsp,
+    ),
+    p(
+        0x2508,
+        "NVIDIA GeForce RTX 3050 OEM",
+        ArchFamily::Ampere,
+        Route::BothGsp,
+    ),
+    p(
+        0x2520,
+        "NVIDIA GeForce RTX 3060 Laptop GPU",
+        ArchFamily::Ampere,
+        Route::BothGsp,
+    ),
+    p(
+        0x2544,
         "NVIDIA GeForce RTX 3060",
         ArchFamily::Ampere,
         Route::BothGsp,
@@ -368,10 +584,34 @@ pub const PRODUCTS: &[Product] = &[
         ArchFamily::Ampere,
         Route::BothGsp,
     ),
+    p(
+        0x25a0,
+        "NVIDIA GeForce RTX 3050 Ti Laptop GPU",
+        ArchFamily::Ampere,
+        Route::BothGsp,
+    ),
+    p(
+        0x25a2,
+        "NVIDIA GeForce RTX 3050 Laptop GPU",
+        ArchFamily::Ampere,
+        Route::BothGsp,
+    ),
     // --- Ada Lovelace (AD102 / AD103 / AD104 / AD106 / AD107) ---
     p(
         0x2684,
         "NVIDIA GeForce RTX 4090",
+        ArchFamily::Ada,
+        Route::BothGsp,
+    ),
+    p(
+        0x2685,
+        "NVIDIA GeForce RTX 4090 D",
+        ArchFamily::Ada,
+        Route::BothGsp,
+    ),
+    p(
+        0x2689,
+        "NVIDIA GeForce RTX 4070 Ti SUPER",
         ArchFamily::Ada,
         Route::BothGsp,
     ),
@@ -402,8 +642,20 @@ pub const PRODUCTS: &[Product] = &[
         Route::BothGsp,
     ),
     p(
+        0x2705,
+        "NVIDIA GeForce RTX 4070 Ti SUPER",
+        ArchFamily::Ada,
+        Route::BothGsp,
+    ),
+    p(
         0x2782,
         "NVIDIA GeForce RTX 4070 Ti",
+        ArchFamily::Ada,
+        Route::BothGsp,
+    ),
+    p(
+        0x2783,
+        "NVIDIA GeForce RTX 4070 SUPER",
         ArchFamily::Ada,
         Route::BothGsp,
     ),
@@ -416,6 +668,12 @@ pub const PRODUCTS: &[Product] = &[
     p(0x27b8, "NVIDIA L4", ArchFamily::Ada, Route::BothGsp),
     p(
         0x2803,
+        "NVIDIA GeForce RTX 4060 Ti",
+        ArchFamily::Ada,
+        Route::BothGsp,
+    ),
+    p(
+        0x2805,
         "NVIDIA GeForce RTX 4060 Ti",
         ArchFamily::Ada,
         Route::BothGsp,
@@ -513,6 +771,13 @@ pub const PRODUCTS: &[Product] = &[
         ArchFamily::Blackwell2,
         Route::FirmwarePolicy,
     ),
+    // R620 GB205 RTX 5060 (`arch 0x1b, impl 0x0a`, ports nvdriver/nvdriver 0d12f7f1, #273).
+    p(
+        0x2f06,
+        "NVIDIA GeForce RTX 5060",
+        ArchFamily::Blackwell2,
+        Route::FirmwarePolicy,
+    ),
     p(
         0x2d04,
         "NVIDIA GeForce RTX 5060 Ti",
@@ -603,12 +868,6 @@ pub const CMP_UNLOCK_PRODUCTS: &[Product] = &[
         Route::BothGsp,
     ),
     p(
-        0x220a,
-        "NVIDIA CMP 70HX (GA104 Unlocked)",
-        ArchFamily::Ampere,
-        Route::BothGsp,
-    ),
-    p(
         0x220c,
         "NVIDIA CMP 70HX (GA104 Unlocked)",
         ArchFamily::Ampere,
@@ -658,6 +917,118 @@ pub fn pci_admitted(class: u8, subclass: u8, vendor: u16, device: u16) -> bool {
     admit_pci_device(vendor, device).is_some()
 }
 
+/// Exact `rm_get_device_name` PCI `(device, subvendor, subdevice)` product name lookup.
+/// Matches the pinned 580.178.04 table in `device_names::DEVICE_NAMES`, falling back to
+/// post-580 SKUs (`0x2f06` RTX 5060 and DGX Spark `0x2e12` with subsystem `10de:0000`).
+pub fn device_name(device: u16, subvendor: u16, subdevice: u16) -> &'static str {
+    let mut name = None;
+    for &(row_device, row_subvendor, row_subdevice, row_name) in &device_names::DEVICE_NAMES {
+        if row_device != device {
+            continue;
+        }
+        if row_subvendor == 0 && row_subdevice == 0 {
+            name = Some(row_name);
+        } else if row_subvendor == subvendor && row_subdevice == subdevice {
+            name = Some(row_name);
+            break;
+        }
+    }
+    if let Some(name) = name
+        .and_then(|index| device_names::NAMES.get(usize::from(index)))
+        .copied()
+    {
+        return name;
+    }
+    if device == 0x2f06 {
+        return "NVIDIA GeForce RTX 5060";
+    }
+    if device == 0x2e12 && subvendor == NVIDIA_PCI_VENDOR_ID && subdevice == 0 {
+        return "NVIDIA GB10";
+    }
+    "Unknown"
+}
+
+/// GSP-RM capability flags from `_nv031458rm`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FirmwareCapability {
+    pub supported: bool,
+    pub default_enabled: bool,
+}
+
+/// `_nv031458rm`; `vgpu_host` must be stable across repeated OS queries.
+pub const fn firmware_capability(
+    boot42: u32,
+    soc_display: bool,
+    vgpu_host: bool,
+) -> FirmwareCapability {
+    let arch = (boot42 >> 24) & 63;
+    let supported = soc_display || if vgpu_host { arch > 0x17 } else { arch > 0x15 };
+    FirmwareCapability {
+        supported,
+        default_enabled: supported && !soc_display && !(arch == 0x1b && (boot42 >> 20) & 15 == 0xb),
+    }
+}
+
+/// Looks up a PCI `(device, subvendor, subdevice)` product entry across `PRODUCTS` and `CMP_UNLOCK_PRODUCTS`.
+pub fn product(device: u16, subvendor: u16, subdevice: u16) -> Option<&'static Product> {
+    let mut generic = None;
+    for p in PRODUCTS.iter().chain(CMP_UNLOCK_PRODUCTS.iter()) {
+        if p.device != device {
+            continue;
+        }
+        if (p.subvendor.is_some() || p.subdevice.is_some())
+            && p.subvendor == Some(subvendor)
+            && p.subdevice == Some(subdevice)
+        {
+            return Some(p);
+        }
+        if p.subvendor.is_none() && p.subdevice.is_none() {
+            generic = Some(p);
+        }
+    }
+    generic
+}
+
+/// Resolves the stock NVIDIA product name for `(device, subvendor, subdevice)` using the full
+/// `device_names` table first (6,793 PCI + subsystem rows) and falling back to `product()` for
+/// SKUs (such as unlocked CMP boards or Tesla M10 subsystem entries) not in `device_names`.
+pub fn known_product_name(device: u16, subvendor: u16, subdevice: u16) -> Option<&'static str> {
+    let name = device_name(device, subvendor, subdevice);
+    if !crate::le::idx::eq(name.as_bytes(), b"Unknown") {
+        Some(name)
+    } else {
+        product(device, subvendor, subdevice).map(|p| p.name)
+    }
+}
+
+/// Extracts the SoC key from `PMC_BOOT_0` (matching the 580.178.04 `CHIPS` matcher).
+pub const fn soc_key(boot0: u32) -> u32 {
+    let a = (boot0 >> 8) & 255;
+    let mut b = (boot0 >> 4) & 15;
+    if a == 0x23 && b == 10 {
+        b = 4;
+    }
+    (a << 4) | b
+}
+
+/// Exact 113-tuple 580.178.04 factory chip dispatch gate.
+pub fn chip_dispatch(boot0: u32, boot42: u32, factory_slots: &[bool; 113]) -> Option<usize> {
+    CHIPS
+        .iter()
+        .enumerate()
+        .find(|(i, t)| {
+            factory_slots[*i]
+                && if t.soc == 0 {
+                    boot42 != 0
+                        && t.architecture == (boot42 >> 24) & 63
+                        && t.implementation == (boot42 >> 20) & 15
+                } else {
+                    t.soc == soc_key(boot0)
+                }
+        })
+        .map(|(i, _)| i)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -669,11 +1040,40 @@ mod tests {
         assert_eq!(rtx5090.family, ArchFamily::Blackwell2);
         assert_eq!(rtx5090.route, Route::FirmwarePolicy);
 
+        // GA102 with 12 GB, identity as read from a live card with stock 621.47 (10de:220a)
+        let ga102_12g = admit_pci_device(0x10de, 0x220a).expect("RTX 3080 12 GB must be admitted");
+        assert_eq!(ga102_12g.name, "NVIDIA GeForce RTX 3080");
+        assert_eq!(ga102_12g.family, ArchFamily::Ampere);
+        assert_eq!(ga102_12g.route, Route::BothGsp);
+
         // GA104, identity as read from a live card (reports/rtx3070ti-ga104-vfio-2026-12-22.md)
         let rtx3070ti = admit_pci_device(0x10de, 0x2482).expect("RTX 3070 Ti must be admitted");
         assert_eq!(rtx3070ti.name, "NVIDIA GeForce RTX 3070 Ti");
         assert_eq!(rtx3070ti.family, ArchFamily::Ampere);
         assert_eq!(rtx3070ti.route, Route::BothGsp);
+
+        // Ampere GA102/GA104/GA106 & Turing/Ada SKUs synced with nvdriver/nvdriver
+        for (dev, expected_name, expected_family) in [
+            (0x2208, "NVIDIA GeForce RTX 3080 Ti", ArchFamily::Ampere),
+            (0x2482, "NVIDIA GeForce RTX 3070 Ti", ArchFamily::Ampere),
+            (0x2486, "NVIDIA GeForce RTX 3060 Ti", ArchFamily::Ampere),
+            (
+                0x24dd,
+                "NVIDIA GeForce RTX 3070 Laptop GPU",
+                ArchFamily::Ampere,
+            ),
+            (0x2504, "NVIDIA GeForce RTX 3060", ArchFamily::Ampere),
+            (0x2507, "NVIDIA GeForce RTX 3050", ArchFamily::Ampere),
+            (0x2705, "NVIDIA GeForce RTX 4070 Ti SUPER", ArchFamily::Ada),
+            (0x2783, "NVIDIA GeForce RTX 4070 SUPER", ArchFamily::Ada),
+            (0x2d05, "NVIDIA GeForce RTX 5060", ArchFamily::Blackwell2),
+            (0x2f06, "NVIDIA GeForce RTX 5060", ArchFamily::Blackwell2),
+            (0x1f06, "NVIDIA GeForce RTX 2060 SUPER", ArchFamily::Turing),
+        ] {
+            let prod = admit_pci_device(0x10de, dev).expect("GPU must be admitted");
+            assert_eq!(prod.name, expected_name);
+            assert_eq!(prod.family, expected_family);
+        }
 
         // Full generation sweep: Maxwell 1 -> Rubin + CMP unlock
         for (dev, expected_family, expected_route) in [
@@ -690,6 +1090,7 @@ mod tests {
             (0x2187, ArchFamily::Turing, Route::BothGsp),
             (0x2b85, ArchFamily::Blackwell2, Route::FirmwarePolicy),
             (0x2f04, ArchFamily::Blackwell2, Route::FirmwarePolicy),
+            (0x2f06, ArchFamily::Blackwell2, Route::FirmwarePolicy),
             (0x3000, ArchFamily::Rubin, Route::GspOnly),
             (0x1db8, ArchFamily::Volta, Route::PreGsp), // CMP 100-210 unlocked
             (0x20b9, ArchFamily::Ampere, Route::BothGsp), // CMP 170HX unlocked

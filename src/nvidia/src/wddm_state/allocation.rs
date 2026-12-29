@@ -298,7 +298,7 @@ impl Metadata {
         let mut record = [0; 0x54];
         record.copy_from_slice(&p[Self::RECORD..Self::RECORD + 0x54]);
         if record[0x3c..0x44] == [0; 8] {
-            record[0x3c..0x44].fill(0xff);
+            crate::le::idx::fill(&mut record[0x3c..0x44], 0xff);
         }
         let mut layout = [0; 7];
         for i in 0..3 {
@@ -314,6 +314,20 @@ impl Metadata {
             layout,
             packing: [read(p, 0x11e), read(p, 0x122)],
             selectors: [p[0x6e], p[0x82]],
+        }
+    }
+
+    /// How the surface is in memory, for the copies of `DxgkDdiPresent`.
+    pub fn shape(&self, input: &AllocationInput) -> crate::present::Shape {
+        let w = &self.surface.words;
+        crate::present::Shape {
+            format: w[2],
+            width: w[4],
+            height: w[5],
+            samples: w[14],
+            tiled: self.packing[0] & (1 << 17) != 0,
+            pitch: input.pitch,
+            block: [self.layout[1], self.layout[2]],
         }
     }
 

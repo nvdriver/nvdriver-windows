@@ -1,6 +1,6 @@
 # OpenCL group: ICD loader, NVIDIA platform/device strings, tiny kernel.
-import ctypes as C, struct, sys
-from common import Results, hx
+import ctypes as C
+from common import Results
 
 R = Results("opencl")
 vp, u32, i32 = C.c_void_p, C.c_uint32, C.c_int32

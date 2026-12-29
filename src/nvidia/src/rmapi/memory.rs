@@ -13,16 +13,45 @@ pub mod objects;
 pub mod padding;
 pub mod public;
 pub mod system;
+pub mod table;
 pub mod windows;
+
+pub use table::{
+    alignment, alignment_for, attr2_gpu_cacheable, backing_is_empty, backing_shares_resource,
+    cpu_map_window, dma_map_read_only, empty_backing_kind_ok, first_fit, gtt_request, heap_fit,
+    heapsort_by_key, heapsort_large_by_key, hw_space_matches, last_fit, map_direct, map_flags,
+    map_flags_kernel, map_flags_returned_r620, map_flags_sent, map_protection, map_range,
+    os_desc_prepin, os_desc_prepin_ioctl, os_descriptor, page_size, page_size_for,
+    release_video_mapping, resolve_mapping_pte_attrs, resolve_mapping_pte_kind,
+    system as system_alloc, system_for_arch, system_for_geom, userd_map_bytes, validate, video,
+    video_sorted, video_sorted_for_arch, video_sorted_for_geom, virt_root_matches, virtual_memory,
+    virtual_memory_sorted, virtual_memory_sorted_for_arch, virtual_memory_sorted_for_geom,
+    virtual_prologue, virtual_reserves, Backing as MemBacking, DmaMapping, Extent, Heap, Mapping,
+    MappingContext, NoOs, Object, OsDescPin, OsDescriptor, OsMemory, OsToken, PageGeometry, Params,
+    ScatterSegment, ScrubGrant, Space, System, Table, Video, VideoRangeCursor, VideoRegion,
+    VideoShare, VirtRootStamp, ADDR_SPACE_FBMEM, ADDR_SPACE_REGMEM, ADDR_SPACE_SYSMEM,
+    ATTR2_PROTECTION_DEVICE_READ_ONLY, BAR1_MAPPABLE_SMALL_MAX, CAP_MINOR_MIG_CONFIG,
+    CAP_MINOR_MIG_MONITOR, CLASS_HOPPER_USERMODE, CLASS_LOCAL_PRIVILEGED, CLASS_OS_DESCRIPTOR,
+    CLASS_SUBDEVICE_MASTER, CLASS_SYSTEM, CLASS_TURING_USERMODE, CLASS_USERMODE,
+    CLASS_USER_SHARED_DATA, CLASS_VIDEO, CLASS_VIRTUAL, CMD_ADDR_SPACE_TYPE, CMD_MASTER_ERROR_INTR,
+    CMD_MEM_PAGE_SIZE, CMD_MEM_SURFACE_INFO, CMD_MEM_SURFACE_PHYS_ATTR, CMD_P2P_REGISTER_VIDMEM,
+    CMD_P2P_UNREGISTER_VIDMEM, COMPUTE_MMIO_BYTES, FLAG_ALIGNMENT_FORCE, FLAG_ALIGNMENT_HINT,
+    FLAG_EXTERNALLY_MANAGED, FLAG_FIXED, FLAG_GROWS_DOWN, FLAG_HOST_PAGE, FLAG_KERNEL_PRIVILEGED,
+    FLAG_LAZY, FLAG_MAP_NOT_REQUIRED, FLAG_MAXIMIZE, FLAG_PREFER_SYSMEM_PTES, FLAG_PROTECTED,
+    FLAG_REVERSE, FLAG_SPARSE, FLAG_TURBO_CIPHER, FLAG_USE_BEGIN_END, FLAG_VIRTUAL, FLAG_WPR1,
+    FLAG_WPR2, FRAME, KIND_SMSKED_MESSAGE_VOLTA, MAPPINGS, OBJECTS, OS_DESCRIPTOR_PARAMS,
+    PAGE_128K, PAGE_2M, PAGE_4K, PAGE_64K, PARAMS, PIN_HANDLES, SURFACE_PHYS_ATTR_PARAMS,
+};
+pub(crate) use table::{space_pdb_key, space_sid_key};
 
 pub type Packet = [u8; 184];
 
 pub(in crate::rmapi) fn word(b: &[u8], i: usize) -> u32 {
-    u32::from_le_bytes(b[i..i + 4].try_into().unwrap())
+    crate::le::idx::u32(b, i)
 }
 
 pub(in crate::rmapi) fn put(b: &mut [u8], i: usize, v: u32) {
-    b[i..i + 4].copy_from_slice(&v.to_le_bytes());
+    crate::le::idx::put_u32(b, i, v);
 }
 
 pub(in crate::rmapi) fn context(object: u64) -> [u8; 40] {
@@ -233,7 +262,7 @@ impl Resource {
                 owner,
                 tag,
                 handle: word(&b, 0x2c),
-                extent: u64::from_le_bytes(b[0x58..0x60].try_into().unwrap()),
+                extent: crate::le::idx::u64(&b, 0x58),
             }),
             Some(status) => Err(Failure::Provider(status)),
         }

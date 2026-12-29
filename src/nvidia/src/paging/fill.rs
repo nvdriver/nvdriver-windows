@@ -19,9 +19,10 @@ impl Format {
 #[derive(Clone, Copy, Debug)]
 pub struct Surface {
     pub format: Format,
-    /// V+D8 and V+E0 are DWORD reads even with QWORD backing.
-    pub extent: u32,
-    pub size: u32,
+    /// 621.01 reads V+D8 and V+E0 as DWORDs even with QWORD backing. Both are kept whole here: an allocation of 4 GiB
+    /// or more would be cleared and counted only in part, and one of exactly 4 GiB would not be cleared at all.
+    pub extent: u64,
+    pub size: u64,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -54,11 +55,7 @@ impl Request {
         }
         plan.account = surface.is_some() && self.offset == 0 && self.progress == 0;
         let (span, length, format) = match surface {
-            Some(s) => (
-                self.bytes.min(u64::from(s.size)),
-                self.bytes.min(u64::from(s.extent)),
-                s.format,
-            ),
+            Some(s) => (self.bytes.min(s.size), self.bytes.min(s.extent), s.format),
             None => (
                 self.bytes,
                 self.bytes,
@@ -210,7 +207,8 @@ pub(super) fn encode(
             n += 7;
         }
         if tail != 0 {
-            let base = dst.wrapping_add(u64::from(rows.wrapping_mul(stride)));
+            // 621.01 multiplies in 32 bits here. From two whole rows on (8 GiB), its last part lands inside the first ones.
+            let base = dst + (bytes - u64::from(tail));
             out[n..n + 5].copy_from_slice(&address(base));
             n += 5;
             out[n..n + 7].copy_from_slice(&[

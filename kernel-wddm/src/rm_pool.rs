@@ -69,6 +69,75 @@ pub(crate) fn initialize(server: &mut RmServer) {
     server.init_zeroed();
     server.host_bridge = crate::pci::bus::inventory::bridge();
     server.set_control_storage(control_storage);
+    server.set_time_source(system_time_unix_ns);
+    server.set_elapsed_source(interrupt_time_ns);
+}
+
+/// Time since boot in nanoseconds, for `GPU_UPTIME`. It does not move when the system
+/// clock is set. Any IRQL.
+fn interrupt_time_ns() -> u64 {
+    shared_interrupt_time().saturating_mul(100)
+}
+
+/// `KUSER_SHARED_DATA.InterruptTime` (`KSYSTEM_TIME` at +0x08), read as
+/// `KeQueryInterruptTime` does.
+#[cfg(not(test))]
+fn shared_interrupt_time() -> u64 {
+    const INTERRUPT_TIME: *const u32 = 0xFFFF_F780_0000_0008usize as *const u32;
+    loop {
+        // SAFETY: the page is always mapped and readable in kernel mode.
+        let (high1, low, high2) = unsafe {
+            (
+                core::ptr::read_volatile(INTERRUPT_TIME.add(1)),
+                core::ptr::read_volatile(INTERRUPT_TIME),
+                core::ptr::read_volatile(INTERRUPT_TIME.add(2)),
+            )
+        };
+        if high1 == high2 {
+            return (u64::from(high1) << 32) | u64::from(low);
+        }
+        core::hint::spin_loop();
+    }
+}
+
+/// Host tests have no shared system page.
+#[cfg(test)]
+fn shared_interrupt_time() -> u64 {
+    0
+}
+
+/// System time as nanoseconds since 1970, for `TIMER_GET_TIME` (stock answers it in host
+/// RM in this time base). Any IRQL: reads the shared system page, no call.
+fn system_time_unix_ns() -> u64 {
+    nv_win_core::rmapi::stock_local::unix_ns_from_system_time(shared_system_time())
+}
+
+/// `KUSER_SHARED_DATA.SystemTime` (`KSYSTEM_TIME` at +0x14 of the page mapped at
+/// `0xFFFFF780_00000000` in every x64 kernel address space). The two high words are
+/// compared so a read across an update is retried, as `KeQuerySystemTime` does.
+#[cfg(not(test))]
+fn shared_system_time() -> u64 {
+    const SYSTEM_TIME: *const u32 = 0xFFFF_F780_0000_0014usize as *const u32;
+    loop {
+        // SAFETY: the page is always mapped and readable in kernel mode.
+        let (high1, low, high2) = unsafe {
+            (
+                core::ptr::read_volatile(SYSTEM_TIME.add(1)),
+                core::ptr::read_volatile(SYSTEM_TIME),
+                core::ptr::read_volatile(SYSTEM_TIME.add(2)),
+            )
+        };
+        if high1 == high2 {
+            return (u64::from(high1) << 32) | u64::from(low);
+        }
+        core::hint::spin_loop();
+    }
+}
+
+/// Host tests have no shared system page: 2026-12-25 00:00:00 UTC.
+#[cfg(test)]
+fn shared_system_time() -> u64 {
+    116_444_736_000_000_000 + 1_798_156_800 * 10_000_000
 }
 
 /// 1400F5E1B and 141757420. Keep the device group alive independently

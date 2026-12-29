@@ -19,10 +19,11 @@
 //!
 //! Not as stock: stock clears one vector per write and calls the Dxgkrnl
 //! notification from the interrupt routine with a node and an engine (its
-//! hardware queues). This driver reports a fence per submission, so the
-//! interrupt wakes the completion thread, which reads the channel
-//! semaphores as before. Stall subtrees and leaves 2..15 stay disabled:
-//! nothing here services them.
+//! hardware queues). This driver does the same for the nodes in `hw_nodes`,
+//! which is empty until a node has hardware queues. For every other node it
+//! reports a fence per submission, so the interrupt wakes the completion
+//! thread, which reads the channel semaphores as before. Stall subtrees and
+//! leaves 2..15 stay disabled: nothing here services them.
 //!
 //! The switch (`MODE`) and the diagnostic counters belong to the driver:
 //! one registry value, one report. Everything an interrupt, a wake or a
@@ -48,6 +49,7 @@ use crate::nt::{
 };
 use core::cell::UnsafeCell;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use nv_win_core::gpu::intr_table::{VectorNodes, VECTORS};
 use nv_win_core::gpu::MmioAccess;
 
 const LEAF: u32 = 0x00b8_1000;
@@ -59,7 +61,7 @@ const TOP_EN_CLEAR: u32 = 0x00b8_1610;
 /// 14001bb20 (interrupt object slot +1F0h): the tree has 10h leaves on this chip.
 const LEAVES: u32 = 16;
 /// Stock's measured enable of leaf 0: non-stall vectors 0..15.
-const NONSTALL_VECTORS: u32 = 0x0000_ffff;
+const NONSTALL_VECTORS: u32 = (1 << VECTORS) - 1;
 const NONSTALL_SUBTREE: u32 = 1;
 
 /// `Trial\IntrCompletion` at device start. Bit 0: the completion thread
@@ -175,6 +177,7 @@ fn elapsed_100ns(from: u64, to: u64, hz: u64) -> u32 {
     to_100ns(to.saturating_sub(from), hz).min(u64::from(u32::MAX)) as u32
 }
 
+#[cfg_attr(test, allow(dead_code))]
 pub(crate) fn high_priority() -> bool {
     MODE.load(Ordering::Relaxed) & 9 == 9
 }
@@ -216,6 +219,20 @@ pub(crate) struct State {
     waited: AtomicU32,
     asked_dpc: AtomicU64,
     asked_submit: AtomicU64,
+    /// The completion thread is in, or about to enter, its idle wait
+    /// while completion is by polling.
+    idle: AtomicBool,
+    /// Submission routines that have returned. The completion thread
+    /// reads it before a pass and again after it raised `idle`, so work
+    /// issued directly (not through the queue) between its fence scan and
+    /// its wait is not slept through.
+    submits: AtomicU32,
+    /// The nodes behind each enabled vector, from GSP-RM's table. Written
+    /// at device start, before the enables.
+    vector_nodes: [AtomicU32; VECTORS],
+    /// Nodes with hardware queues: their completions are announced from
+    /// the interrupt routine.
+    hw_nodes: AtomicU32,
 }
 
 // SAFETY: atomics, and a dispatcher object whose users the kernel
@@ -223,6 +240,7 @@ pub(crate) struct State {
 unsafe impl Sync for State {}
 
 impl State {
+    #[cfg(test)]
     pub(crate) const fn new() -> Self {
         Self {
             live: AtomicBool::new(false),
@@ -237,6 +255,10 @@ impl State {
             waited: AtomicU32::new(0),
             asked_dpc: AtomicU64::new(0),
             asked_submit: AtomicU64::new(0),
+            idle: AtomicBool::new(false),
+            submits: AtomicU32::new(0),
+            vector_nodes: [const { AtomicU32::new(0) }; VECTORS],
+            hw_nodes: AtomicU32::new(0),
         }
     }
 
@@ -255,8 +277,53 @@ impl State {
         self.fired.store(0, Ordering::Relaxed);
         self.poll.store(false, Ordering::Relaxed);
         self.guard_wanted.store(false, Ordering::Relaxed);
+        // The table and the queues belong to one start of GSP-RM.
+        self.hw_nodes.store(0, Ordering::Release);
+        self.map_vectors(&[0; VECTORS]);
         self.armed.store(false, Ordering::SeqCst);
         self.closed.store(false, Ordering::SeqCst);
+    }
+
+    /// Device start, after `open` and before the completion thread exists.
+    pub(crate) fn map_vectors(&self, nodes: &VectorNodes) {
+        for (slot, &mask) in self.vector_nodes.iter().zip(nodes) {
+            slot.store(mask, Ordering::Release);
+        }
+    }
+
+    /// The nodes in `nodes` have hardware queues from here on, the others
+    /// have none. Refused as a whole when one of them has no enabled vector:
+    /// Dxgkrnl would wait for a notification that cannot come.
+    /// Before opting in, verify job completion actually raises the vector on
+    /// this GPU. The table alone cannot rule out a silent engine.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "no node has hardware queues yet (issue #153)")
+    )]
+    pub(crate) fn set_hw_nodes(&self, nodes: u32) -> bool {
+        let reachable = self
+            .vector_nodes
+            .iter()
+            .fold(0, |all, slot| all | slot.load(Ordering::Acquire));
+        if nodes & !reachable != 0 {
+            return false;
+        }
+        self.hw_nodes.store(nodes, Ordering::Release);
+        true
+    }
+
+    /// The nodes to announce for the pending vectors.
+    fn announced(&self, pending: u32) -> u32 {
+        let hw = self.hw_nodes.load(Ordering::Acquire);
+        if hw == 0 {
+            return 0;
+        }
+        self.vector_nodes
+            .iter()
+            .enumerate()
+            .filter(|&(vector, _)| pending & (1 << vector) != 0)
+            .fold(0, |all, (_, slot)| all | slot.load(Ordering::Acquire))
+            & hw
     }
 
     /// The completion thread is about to ask for the enables. Published
@@ -330,8 +397,11 @@ impl State {
     }
 
     /// The interrupt routine's part. DIRQL: registers and atomics only.
+    /// Runs `notify` once for each node with hardware queues behind a pending
+    /// vector: after the acknowledge, so that work which ends during the
+    /// notification raises the vector again, and before the re-arm, as stock.
     /// Returns whether a deferred call is wanted.
-    pub(crate) fn service(&self, bar: &mut impl MmioAccess) -> bool {
+    pub(crate) fn service(&self, bar: &mut impl MmioAccess, mut notify: impl FnMut(u32)) -> bool {
         if !self.live() {
             return false;
         }
@@ -344,6 +414,11 @@ impl State {
             bar.write32(LEAF, pending);
             count(C_ISR);
             self.fired.store(1, Ordering::Release);
+            let mut nodes = self.announced(pending);
+            while nodes != 0 {
+                notify(nodes.trailing_zeros());
+                nodes &= nodes - 1;
+            }
         } else {
             count(C_EMPTY);
         }
@@ -474,6 +549,58 @@ impl State {
         self.poll.swap(false, Ordering::AcqRel)
     }
 
+    /// The polling thread found nothing to do and is about to wait.
+    /// Published before it reads the queue once more, as a submission
+    /// publishes its queue entry before it reads this: one of the two
+    /// sees the other.
+    pub(crate) fn idle_enter(&self) {
+        self.idle.store(true, Ordering::SeqCst);
+    }
+
+    pub(crate) fn idle_leave(&self) {
+        self.idle.store(false, Ordering::SeqCst);
+    }
+
+    /// The count of returned submission routines, read before a pass.
+    pub(crate) fn submit_mark(&self) -> u32 {
+        self.submits.load(Ordering::SeqCst)
+    }
+
+    /// A submission routine returns: counted before `idle` is read, as the
+    /// thread raises `idle` before it reads the count, so one of the two
+    /// sees the other. Returns whether the thread has to be woken.
+    pub(crate) fn submit_returned(&self) -> bool {
+        self.submits.fetch_add(1, Ordering::SeqCst);
+        self.idle_waiting()
+    }
+
+    /// Whether the idle wait may start: `idle` is raised and no submission
+    /// routine returned since `mark` was read.
+    pub(crate) fn idle_may_wait(&self, mark: u32) -> bool {
+        self.submits.load(Ordering::SeqCst) == mark
+    }
+
+    /// Whether a returning submission routine has to end an idle wait.
+    pub(crate) fn idle_waiting(&self) -> bool {
+        self.idle.load(Ordering::SeqCst)
+    }
+
+    /// The idle wait of the polling thread: ends on a submission or after
+    /// `timeout_100ns`. Not counted with the interrupt mode's waits.
+    ///
+    /// # Safety
+    /// PASSIVE_LEVEL, after `open`.
+    pub(crate) unsafe fn idle_wait(&self, timeout_100ns: i64) -> bool {
+        let timeout = -timeout_100ns;
+        // The host fixture's wait models a mutex and takes no timeout.
+        if cfg!(test) || !self.wake_ready.load(Ordering::Acquire) {
+            unsafe { crate::nt::KeDelayExecutionThread(0, 0, &timeout) };
+            return false;
+        }
+        // Executive, KernelMode, not alertable.
+        unsafe { KeWaitForSingleObject(self.wake.get().cast(), 0, 0, 0, &timeout) == 0 }
+    }
+
     /// Waits for the interrupt or a new submission. Returns whether the
     /// event ended the wait.
     ///
@@ -513,11 +640,18 @@ fn settle_one(slot: &AtomicU64, base: usize, now: u64, hz: u64) {
 pub(crate) struct WakeAtExit(pub(crate) *const State);
 impl Drop for WakeAtExit {
     fn drop(&mut self) {
-        if on() && !self.0.is_null() {
-            // SAFETY: the state of the adapter whose DDI call is returning;
-            // Dxgkrnl keeps the adapter for the duration of the call.
-            let state = unsafe { &*self.0 };
+        let irq = on();
+        if self.0.is_null() || (!irq && !crate::hw_exec::wait_trial(crate::hw_exec::EXP_IDLE_WAKE))
+        {
+            return;
+        }
+        // SAFETY: the state of the adapter whose DDI call is returning;
+        // Dxgkrnl keeps the adapter for the duration of the call.
+        let state = unsafe { &*self.0 };
+        if irq {
             ask(&state.asked_submit);
+            state.wake();
+        } else if state.submit_returned() {
             state.wake();
         }
     }

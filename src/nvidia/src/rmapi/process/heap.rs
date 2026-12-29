@@ -73,10 +73,10 @@ impl<B: Backend> Single for Heap<'_, B> {
             .heap_request(None, b, self.adapter.heap_source())
     }
     fn free_packet(&mut self, b: &mut [u8; 16]) -> NvStatus {
-        let client = u32::from_le_bytes(b[..4].try_into().unwrap());
-        let handle = u32::from_le_bytes(b[8..12].try_into().unwrap());
+        let client = crate::le::idx::u32(b, 0);
+        let handle = crate::le::idx::u32(b, 8);
         let status = self.namespace.free(client, handle);
-        b[12..].copy_from_slice(&status.0.to_le_bytes());
+        crate::le::idx::put_u32(b, 12, status.0);
         status
     }
 }

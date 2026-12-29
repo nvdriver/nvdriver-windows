@@ -70,6 +70,9 @@ EXPORTS
     RtlGetVersion
     RtlInitAnsiString
     RtlInitUnicodeString
+    SeCaptureSubjectContext
+    SeReleaseSubjectContext
+    SeTokenIsAdmin
     ZwClose
     ZwCreateFile
     ZwEnumerateValueKey

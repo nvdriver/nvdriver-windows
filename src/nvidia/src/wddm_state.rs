@@ -127,6 +127,10 @@ pub enum GrRole {
     Graphics,
     Producer,
     Child,
+    /// A compute-only channel on its own subcontext of a graphics group:
+    /// the objects 621.47 14198e250 / 14198e4b0 give a type-2 queue channel
+    /// (copy on the second engine instance, compute; no 3D, 2D, inline).
+    ComputeQueue,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -174,7 +178,7 @@ impl GrObjects {
         let engine = match role {
             GrRole::Graphics => partners.primary,
             GrRole::Producer => 0,
-            GrRole::Child => partners.secondary,
+            GrRole::Child | GrRole::ComputeQueue => partners.secondary,
         };
         if engine != 0 {
             required(0xcab5, engine, &mut self.copy)?;
@@ -302,6 +306,155 @@ pub fn zcull_slot(base: u64, end: u64, spec: GrBufferSpec, index: usize) -> Opti
     }
     let start = base.checked_add(stride.checked_mul(index as u64)?)?;
     (start.checked_add(spec.size as u64)? <= end).then_some(start)
+}
+
+/// Firmware form of `2080_1211h` (`GR_CTXSW_PREEMPTION_BIND`): host RM of
+/// 621.47 forwards the same 70h bytes as this command (export record
+/// 140ee1bc0 -> 1403cfe80).
+pub const CTRL_INTERNAL_GR_CTXSW_PREEMPTION_BIND: u32 = 0x2080_0a09;
+pub const PREEMPTION_BIND_BYTES: usize = 0x70;
+/// Engine-context ids `0Bh..0Fh` of the static table: the five graphics
+/// preemption buffers of one context, in the order of the bind block.
+pub const GFXP_BUFFERS: usize = 5;
+const GR_ENGINE_ID_GFXP_FIRST: usize = 0x0b;
+
+/// Raw size and alignment of the five graphics preemption buffers.
+/// 621.47 141976020 keeps each pair as the firmware returns it (adapter
+/// `+39DCh..+3A00h`) and replaces an alignment of zero by 1000h
+/// (141979461..146f).
+pub fn gfxp_specs(properties: &[u8]) -> Option<[(u64, u64); GFXP_BUFFERS]> {
+    let mut out = [(0u64, 0u64); GFXP_BUFFERS];
+    for (i, slot) in out.iter_mut().enumerate() {
+        let offset = (GR_ENGINE_ID_GFXP_FIRST + i) * 8;
+        let pair = properties.get(offset..offset + 8)?;
+        let size = u64::from(u32::from_le_bytes(pair[..4].try_into().ok()?));
+        let alignment = u64::from(u32::from_le_bytes(pair[4..].try_into().ok()?));
+        let alignment = if alignment == 0 { 0x1000 } else { alignment };
+        if !alignment.is_power_of_two() {
+            return None;
+        }
+        *slot = (size, alignment);
+    }
+    Some(out)
+}
+
+/// 621.47 140e725c0, selector 1: the five addresses laid out from `base`
+/// (`cur = alignup(base, align0)`, then per buffer with a size
+/// `addr = alignup(cur, align)`, `cur = addr + size`; a buffer without a
+/// size has address zero), and the end of the last one.
+pub fn gfxp_layout(
+    base: u64,
+    specs: &[(u64, u64); GFXP_BUFFERS],
+) -> Option<([u64; GFXP_BUFFERS], u64)> {
+    let up = |v: u64, a: u64| -> Option<u64> {
+        let m = a.max(1).checked_sub(1)?;
+        Some(v.checked_add(m)? & !m)
+    };
+    let mut out = [0u64; GFXP_BUFFERS];
+    let mut cur = up(base, specs[0].1)?;
+    for (addr, &(size, alignment)) in out.iter_mut().zip(specs) {
+        if size != 0 {
+            *addr = up(cur, alignment)?;
+            cur = addr.checked_add(size)?;
+        }
+    }
+    Some((out, cur))
+}
+
+/// 621.47 140e725c0 (bind, selector 1) and 140e743b0 (unbind): `+0` = 2,
+/// `+4` the channel's client, `+8` the channel group, `+10h..+30h` the five
+/// addresses, `+58h` = 1. `None` is the unbind: every address zero and
+/// `+58h` = 0.
+pub fn gfxp_bind_params(
+    client: u32,
+    group: u32,
+    addresses: Option<&[u64; GFXP_BUFFERS]>,
+) -> [u8; PREEMPTION_BIND_BYTES] {
+    let mut out = [0u8; PREEMPTION_BIND_BYTES];
+    out[0x00..0x04].copy_from_slice(&2u32.to_le_bytes());
+    out[0x04..0x08].copy_from_slice(&client.to_le_bytes());
+    out[0x08..0x0c].copy_from_slice(&group.to_le_bytes());
+    if let Some(addresses) = addresses {
+        for (i, a) in addresses.iter().enumerate() {
+            out[0x10 + 8 * i..0x18 + 8 * i].copy_from_slice(&a.to_le_bytes());
+        }
+        out[0x58..0x5c].copy_from_slice(&1u32.to_le_bytes());
+    }
+    out
+}
+
+/// 621.47 140e74250(chan, b): the compute form, `+0` = 1, `+5Ch` = b + 1,
+/// everything else zero.
+pub fn compute_preemption_params(client: u32, group: u32, b: bool) -> [u8; PREEMPTION_BIND_BYTES] {
+    let mut out = [0u8; PREEMPTION_BIND_BYTES];
+    out[0x00..0x04].copy_from_slice(&1u32.to_le_bytes());
+    out[0x04..0x08].copy_from_slice(&client.to_le_bytes());
+    out[0x08..0x0c].copy_from_slice(&group.to_le_bytes());
+    out[0x5c..0x60].copy_from_slice(&(u32::from(b) + 1).to_le_bytes());
+    out
+}
+
+/// Which refusals end the release of a channel before its objects are
+/// freed, child first. The stop and, on the graphics engine, the eviction
+/// are always asked for.
+///
+/// A channel for which no enable was ever sent (its construction stopped at
+/// a refused allocation) has never been on a runlist, and the firmware may
+/// hold no context of it. A refusal of its stop or eviction that comes with
+/// a status therefore does not keep it: its objects are freed as those of a
+/// construction that fails before the channel exists are. For a channel
+/// that was enabled, a refused stop still ends the release.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ReleasePlan {
+    /// A refusal of the stop ends the release.
+    pub stop_required: bool,
+    /// The eviction of the graphics context is asked for.
+    pub evict: bool,
+    /// A refusal of the eviction ends the release.
+    pub evict_required: bool,
+}
+
+/// `enable_sent`: an enable was sent for the channel, whatever the reply.
+/// `graphics`: the channel is on the graphics engine.
+pub const fn release_plan(enable_sent: bool, graphics: bool) -> ReleasePlan {
+    ReleasePlan {
+        stop_required: enable_sent,
+        evict: graphics,
+        evict_required: enable_sent && graphics,
+    }
+}
+
+/// Whether the release goes on after a control whose reply is `reply`
+/// (`Ok` carries the status the firmware returned, `Err` a request without a
+/// reply). A request without a reply always ends it: what the firmware did
+/// is unknown. A returned refusal ends it only where `required`.
+pub const fn release_continues(reply: Result<u32, u32>, required: bool) -> bool {
+    match reply {
+        Ok(0) => true,
+        Ok(_) => !required,
+        Err(_) => false,
+    }
+}
+
+/// The channel layout bits of the experiment mask (`Trial\Exp`) that are on
+/// without any `Trial` key: 400h (the direct and the compute queue of an
+/// address space are channels of one group), 1000h (the sibling channels
+/// name a share) and 4000h (that share is one of their own with flags 1).
+/// Builds 2559 and 2561 measured this layout against the one before it.
+pub const EXP_DEFAULT_LAYOUT: u32 = 0x5400;
+/// Trial bit: the layout bits are taken as the mask gives them, so the bit
+/// alone turns the layout of 2552 back on (a group per channel) and the bit
+/// with layout bits selects exactly those.
+pub const EXP_OLD_LAYOUT: u32 = 0x10_0000;
+
+/// The experiment mask the driver acts on for the mask `raw` that was read
+/// from `Trial\Exp` or set by the trial request (zero when there is none).
+pub const fn effective_exp(raw: u32) -> u32 {
+    if raw & EXP_OLD_LAYOUT != 0 {
+        raw
+    } else {
+        raw | EXP_DEFAULT_LAYOUT
+    }
 }
 
 /// GB202 registered primary queue, fresh uncompressed class 3Eh allocation.
@@ -621,12 +774,12 @@ impl AllocationInput {
     ) -> Result<Self, nv_win_abi::NtStatus> {
         use nv_win_abi::NtStatus;
         let selectors = crate::segments::Selectors::decode(p).ok_or(NtStatus::INVALID_PARAMETER)?;
-        let word = |i: usize| u32::from_le_bytes(p[i..i + 4].try_into().unwrap());
-        let attrs = u64::from_le_bytes(p[0x10..0x18].try_into().unwrap());
+        let word = |i: usize| crate::le::idx::u32(p, i);
+        let attrs = crate::le::idx::u64(p, 0x10);
         let usage = word(0x20);
         let wide = attrs & (1 << 50) != 0;
         let x = word(0x112);
-        let y = u64::from_le_bytes(p[0x116..0x11e].try_into().unwrap());
+        let y = crate::le::idx::u64(p, 0x116);
         let standard_type = word(0x1e6);
         let layout = word(0x11e) & 0x20000 != 0;
         if (attrs & (1 << 46) != 0 && attrs & 6 == 0)
@@ -1006,7 +1159,10 @@ impl GpSync {
 }
 
 /// Maximum number of decoded inline entries retained by the current frontend.
-pub const INLINE_GP_CAPACITY: usize = 64;
+/// Matches the Win10/11 private-data bound (`0x354 + 8 * 383 < 0x1000`, stock
+/// admits `8 * total < private_size - 0x590`) and fits `PendingD3dSub.pre_gp`
+/// (`paging::DESCRIPTORS = 384`, issue #171).
+pub const INLINE_GP_CAPACITY: usize = 383;
 
 /// The 0x354 inline list has a declared element count (621.01
 /// 0x140e3cf3b..0x140e3cfc1). Consume that many source positions even
@@ -1102,11 +1258,9 @@ pub fn inline_gp_list(wire: &[u8]) -> InlineList {
 /// stack: which routes have entries, and where each group starts.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct InlineGroups {
-    /// Bit `i`: entry `i` of the decoded list is the first of its route.
-    starts: u64,
-    /// Bit `r`: route `r` has at least one entry.
-    used: u32,
-    total: u8,
+    /// Per-route entry count (`0` = primary channel, `1..32` = subcontext pairs).
+    counts: [u16; INLINE_ROUTES],
+    total: u16,
 }
 
 impl InlineGroups {
@@ -1118,28 +1272,16 @@ impl InlineGroups {
     /// Entries per route, in the order the decoded list holds them.
     /// Not inlined: the submit DDI has no stack to spare for a copy.
     #[inline(never)]
-    pub fn expand(&self, counts: &mut [u8; INLINE_ROUTES]) {
-        counts.fill(0);
-        let (mut used, mut starts) = (self.used, self.starts);
-        while used != 0 {
-            let route = used.trailing_zeros() as usize;
-            used &= used - 1;
-            let begin = starts.trailing_zeros();
-            starts &= starts.wrapping_sub(1);
-            let end = if starts == 0 {
-                u32::from(self.total)
-            } else {
-                starts.trailing_zeros()
-            };
-            counts[route] = end.saturating_sub(begin) as u8;
-        }
+    pub fn expand(&self, counts: &mut [u16; INLINE_ROUTES]) {
+        *counts = self.counts;
     }
 
     /// Entries for the context's own channel, and the most for one pair.
-    pub fn peaks(&self) -> (u8, u8) {
-        let mut counts = [0; INLINE_ROUTES];
-        self.expand(&mut counts);
-        (counts[0], counts[1..].iter().copied().max().unwrap_or(0))
+    pub fn peaks(&self) -> (u16, u16) {
+        (
+            self.counts[0],
+            self.counts[1..].iter().copied().max().unwrap_or(0),
+        )
     }
 }
 
@@ -1164,7 +1306,7 @@ pub fn decode_inline_routes(
     let pairs = word(0x178)? as usize;
     let mut groups = InlineGroups::default();
     let mut n = 0usize;
-    for route in 0..=pairs {
+    for (route, slot) in groups.counts[..=pairs].iter_mut().enumerate() {
         let (count, offset) = if route == 0 {
             (word(0x18)?, 0)
         } else {
@@ -1172,19 +1314,18 @@ pub fn decode_inline_routes(
         };
         let from = 0x354 + offset as usize;
         let bytes = wire.get(from..from + 8 * count as usize)?;
+        let mut route_n = 0u16;
         for entry in bytes.as_chunks::<8>().0 {
             let value = u64::from_le_bytes(*entry);
             if value != 0 {
                 *out.get_mut(n)? = value;
-                if groups.used & (1 << route) == 0 {
-                    groups.used |= 1 << route;
-                    groups.starts |= 1 << n;
-                }
+                route_n += 1;
                 n += 1;
             }
         }
+        *slot = route_n;
     }
-    groups.total = n as u8;
+    groups.total = n as u16;
     Some(groups)
 }
 
@@ -1501,6 +1642,14 @@ pub struct WddmContextEntry {
 }
 
 impl WddmContextEntry {
+    fn release(&mut self, system_context: &mut u32, failed_contexts: &mut u32) {
+        if self.system {
+            *system_context = 0;
+        }
+        *failed_contexts -= u32::from(self.failed);
+        *self = Self::empty();
+    }
+
     const fn empty() -> Self {
         Self {
             policy: context::Policy {
@@ -1906,6 +2055,10 @@ pub struct WddmState {
     pub watchdog: RcWatchdog,
     pub sync_timeline: SyncTimeline,
     devices: [WddmDeviceEntry; MAX_WDDM_DEVICES],
+    // Under the adapter state lock, avoid searching the whole table on every healthy submit.
+    failed_contexts: u32,
+    // Keep both slots when two submitters alternate, even if their handles share low bits.
+    submit_slots: [u16; 2],
     contexts: [WddmContextEntry; MAX_WDDM_CONTEXTS],
     processes: [VaSpace; MAX_WDDM_PROCESSES],
     hw_queues: [WddmHwQueueEntry; MAX_WDDM_HW_QUEUES],
@@ -1944,6 +2097,8 @@ impl WddmState {
             watchdog: RcWatchdog::new(),
             sync_timeline: SyncTimeline::new(),
             devices: [WddmDeviceEntry::empty(); MAX_WDDM_DEVICES],
+            failed_contexts: 0,
+            submit_slots: [0; 2],
             contexts: [WddmContextEntry::empty(); MAX_WDDM_CONTEXTS],
             processes: [VaSpace::empty(); MAX_WDDM_PROCESSES],
             hw_queues: [WddmHwQueueEntry::empty(); MAX_WDDM_HW_QUEUES],
@@ -2029,10 +2184,7 @@ impl WddmState {
         }
         for c in &mut self.contexts {
             if c.in_use && c.device_handle == device_handle {
-                if c.system {
-                    self.system_context = 0;
-                }
-                *c = WddmContextEntry::empty();
+                c.release(&mut self.system_context, &mut self.failed_contexts);
             }
         }
         NvStatus::OK
@@ -2098,6 +2250,8 @@ impl WddmState {
             .ok_or(NvStatus::INSUFFICIENT_RESOURCES)?;
         let handle = self.next_context_handle;
         self.next_context_handle = self.next_context_handle.wrapping_add(1);
+        // After wrap, a new earlier slot can shadow a still-live match.
+        self.submit_slots = [0; 2];
         *slot = WddmContextEntry {
             policy: context::Policy::default(),
             system: false,
@@ -2400,7 +2554,10 @@ impl WddmState {
             c.root_pa = 0;
             c.directory = None;
             c.private_pde = 0;
-            c.failed = true;
+            if !c.failed {
+                self.failed_contexts += 1;
+                c.failed = true;
+            }
         }
     }
 
@@ -2408,19 +2565,22 @@ impl WddmState {
     /// (140e6239a, and 140e656c3 for a hardware queue): a set bit ends the
     /// call with `STATUS_INVALID_PARAMETER` (140e6210a).
     pub fn context_failed(&self, context: u32) -> bool {
-        self.contexts
-            .iter()
-            .any(|c| c.in_use && c.handle == context && c.failed)
+        self.failed_contexts != 0
+            && self
+                .contexts
+                .iter()
+                .any(|c| c.in_use && c.handle == context && c.failed)
+    }
+
+    pub fn submission_failed(&self, target: u32, submitter: u32) -> bool {
+        self.context_failed(target) || (submitter != target && self.context_failed(submitter))
     }
 
     #[inline(never)]
     pub fn destroy_context(&mut self, context_handle: u32) -> NvStatus {
         for c in &mut self.contexts {
             if c.in_use && c.handle == context_handle {
-                if c.system {
-                    self.system_context = 0;
-                }
-                *c = WddmContextEntry::empty();
+                c.release(&mut self.system_context, &mut self.failed_contexts);
                 return NvStatus::OK;
             }
         }
@@ -2439,12 +2599,19 @@ impl WddmState {
         fence_id: u32,
         is_virtual: bool,
     ) -> NvStatus {
-        if let Some(ctx) = self
-            .contexts
-            .iter_mut()
-            .find(|c| c.in_use && c.handle == context_handle)
-        {
-            ctx.last_fence_id = fence_id;
+        let matches = |c: &WddmContextEntry| c.in_use && c.handle == context_handle;
+        let slot = self
+            .submit_slots
+            .into_iter()
+            .map(usize::from)
+            .find(|&i| matches(&self.contexts[i]))
+            .or_else(|| {
+                let i = self.contexts.iter().position(matches)?;
+                self.submit_slots = [i as u16, self.submit_slots[0]];
+                Some(i)
+            });
+        if let Some(i) = slot {
+            self.contexts[i].last_fence_id = fence_id;
         }
         if is_virtual {
             self.virtual_commands_submitted = self.virtual_commands_submitted.saturating_add(1);
@@ -3163,6 +3330,10 @@ mod tests {
         assert_eq!(check(GrRole::Graphics, 11, &graphics).1, None);
         assert_eq!(check(GrRole::Child, 11, &[(0xcab5, 11), compute]).1, None);
         assert_eq!(check(GrRole::Child, 0, &[compute]).1, None);
+        assert_eq!(
+            check(GrRole::ComputeQueue, 11, &[(0xcab5, 11), compute]).1,
+            None
+        );
         let only_compute = GrObjects {
             compute: 1,
             ..GrObjects::default()
@@ -3289,6 +3460,123 @@ mod tests {
         assert_eq!(unbound[0x08..0x10], [0; 8]);
         assert_eq!(unbound[0x10..0x14], 1u32.to_le_bytes());
         assert_eq!(CTRL_INTERNAL_GR_CTXSW_ZCULL_BIND, 0x2080_0a04);
+    }
+
+    #[test]
+    fn preemption_bind_blocks_follow_the_stock_layout() {
+        // The pairs the firmware reports on GB202 (build 2532 log).
+        let mut table = [0u8; 0xd0];
+        let pairs = [
+            (0x53_8000u32, 0x1000u32),
+            (0x4d_0000, 0x100),
+            (0x2_0000, 0x100),
+            (0x2d0_6080, 0x1000),
+            (0x8_2000, 0),
+        ];
+        for (i, (size, alignment)) in pairs.iter().enumerate() {
+            let at = (0x0b + i) * 8;
+            table[at..at + 4].copy_from_slice(&size.to_le_bytes());
+            table[at + 4..at + 8].copy_from_slice(&alignment.to_le_bytes());
+        }
+        let specs = gfxp_specs(&table).unwrap();
+        assert_eq!(specs[4], (0x8_2000, 0x1000));
+        let mut specs = specs;
+        specs[4].1 = 0x100;
+        let base = 0x00ff_c000_0000u64;
+        let (addresses, end) = gfxp_layout(base, &specs).unwrap();
+        assert_eq!(
+            addresses,
+            [
+                base,
+                base + 0x53_8000,
+                base + 0xa0_8000,
+                base + 0xa2_8000,
+                base + 0x372_e100
+            ]
+        );
+        assert_eq!(end, base + 0x37b_0100);
+        // A buffer without a size has no address and takes no room.
+        let mut sparse = specs;
+        sparse[1].0 = 0;
+        let (a, _) = gfxp_layout(base, &sparse).unwrap();
+        assert_eq!((a[1], a[2]), (0, base + 0x53_8000));
+        assert!(gfxp_layout(u64::MAX - 0x100, &specs).is_none());
+        assert!(gfxp_specs(&table[..0x7c]).is_none());
+
+        let bound = gfxp_bind_params(0xc1d0_0001, 0x7700_0002, Some(&addresses));
+        assert_eq!(bound[0x00..0x04], 2u32.to_le_bytes());
+        assert_eq!(bound[0x04..0x08], 0xc1d0_0001u32.to_le_bytes());
+        assert_eq!(bound[0x08..0x10], 0x7700_0002u64.to_le_bytes());
+        assert_eq!(bound[0x10..0x18], base.to_le_bytes());
+        assert_eq!(bound[0x30..0x38], (base + 0x372_e100).to_le_bytes());
+        assert_eq!(bound[0x38..0x58], [0; 0x20]);
+        assert_eq!(bound[0x58..0x5c], 1u32.to_le_bytes());
+        assert_eq!(bound[0x5c..0x70], [0; 0x14]);
+        let unbound = gfxp_bind_params(1, 2, None);
+        assert_eq!(unbound[0x00..0x04], 2u32.to_le_bytes());
+        assert_eq!(unbound[0x0c..0x70], [0; 0x64]);
+        for (b, mode) in [(false, 1u32), (true, 2)] {
+            let compute = compute_preemption_params(1, 2, b);
+            assert_eq!(compute[0x00..0x04], 1u32.to_le_bytes());
+            assert_eq!(compute[0x04..0x0c], [1, 0, 0, 0, 2, 0, 0, 0]);
+            assert_eq!(compute[0x0c..0x5c], [0; 0x50]);
+            assert_eq!(compute[0x5c..0x60], mode.to_le_bytes());
+            assert_eq!(compute[0x60..0x70], [0; 0x10]);
+        }
+        assert_eq!(CTRL_INTERNAL_GR_CTXSW_PREEMPTION_BIND, 0x2080_0a09);
+    }
+
+    #[test]
+    fn the_shared_group_is_on_without_a_mask_and_one_bit_turns_it_off() {
+        // No `Trial` key, or a mask of other bits: the layout is on.
+        assert_eq!(effective_exp(0), EXP_DEFAULT_LAYOUT);
+        assert_eq!(effective_exp(0x180), 0x180 | EXP_DEFAULT_LAYOUT);
+        assert_eq!(effective_exp(EXP_DEFAULT_LAYOUT), EXP_DEFAULT_LAYOUT);
+        // The trial bit alone: the layout of 2552, no layout bit set.
+        assert_eq!(effective_exp(EXP_OLD_LAYOUT) & EXP_DEFAULT_LAYOUT, 0);
+        // The trial bit with layout bits: exactly those.
+        assert_eq!(
+            effective_exp(EXP_OLD_LAYOUT | 0x400) & EXP_DEFAULT_LAYOUT,
+            0x400
+        );
+        // The bit is none of the layout bits and none of the bits in use.
+        assert_eq!(EXP_OLD_LAYOUT & (EXP_DEFAULT_LAYOUT | 0xf_ffff), 0);
+    }
+
+    #[test]
+    fn a_refusal_does_not_keep_a_channel_that_was_never_enabled() {
+        // Enabled graphics channel: a refused stop or eviction ends it.
+        let live = release_plan(true, true);
+        assert_eq!(
+            (live.stop_required, live.evict, live.evict_required),
+            (true, true, true)
+        );
+        // Enabled copy or paging channel: stop only.
+        let copy = release_plan(true, false);
+        assert_eq!(
+            (copy.stop_required, copy.evict, copy.evict_required),
+            (true, false, false)
+        );
+        // Construction stopped before the enable (refused sibling channel,
+        // refused engine object): both are asked, neither refusal keeps it.
+        let half = release_plan(false, true);
+        assert_eq!(
+            (half.stop_required, half.evict, half.evict_required),
+            (false, true, false)
+        );
+        let half_copy = release_plan(false, false);
+        assert_eq!((half_copy.stop_required, half_copy.evict), (false, false));
+
+        // Accepted: on. Refused with a status: on only where not required.
+        assert!(release_continues(Ok(0), true));
+        assert!(!release_continues(Ok(0x31), live.stop_required));
+        assert!(!release_continues(Ok(0x31), live.evict_required));
+        assert!(release_continues(Ok(0x31), half.stop_required));
+        assert!(release_continues(Ok(0x31), half.evict_required));
+        // No reply: what the firmware holds is unknown, the channel stays.
+        assert!(!release_continues(Err(0x65), half.stop_required));
+        assert!(!release_continues(Err(0x65), half.evict_required));
+        assert!(!release_continues(Err(0x65), live.evict_required));
     }
 
     #[test]
@@ -3539,6 +3827,64 @@ mod tests {
         assert_eq!(scheduler_node(0, 1), None);
         assert_eq!(scheduler_node(SCHEDULER_NODES, 0), None);
         assert_eq!(scheduler_node(u32::MAX, 0), None);
+    }
+
+    #[test]
+    fn submit_fence_follows_first_live_match_after_handle_wrap() {
+        let mut st = WddmState::new();
+        let a = st.create_device(0).unwrap();
+        let b = st.create_device(0).unwrap();
+        st.next_context_handle = u32::MAX;
+        let first = st.create_context(a, 0, 1).unwrap();
+        let zero = st.create_context(b, 0, 1).unwrap();
+        assert_eq!(zero, 0);
+        assert_eq!(st.submit_command(zero, 1, true), NvStatus::OK);
+        assert_eq!(st.submit_command(zero, 2, false), NvStatus::OK);
+        assert_eq!(st.submit_command(2, 3, true), NvStatus::OK);
+        assert_eq!(st.contexts[1].last_fence_id, 2);
+
+        assert_eq!(st.destroy_context(first), NvStatus::OK);
+        // Simulate another wrap into the hole before the previous match.
+        st.next_context_handle = zero;
+        assert_eq!(st.create_context(a, 0, 1), Ok(zero));
+        assert_eq!(st.submit_command(zero, 4, true), NvStatus::OK);
+        assert_eq!(st.contexts[0].last_fence_id, 4);
+        assert_eq!(st.contexts[1].last_fence_id, 2);
+        assert_eq!(st.destroy_device(a), NvStatus::OK);
+        assert_eq!(st.submit_command(zero, 5, false), NvStatus::OK);
+        assert_eq!(st.contexts[1].last_fence_id, 5);
+        assert_eq!(st.destroy_context(zero), NvStatus::OK);
+        assert_eq!(st.submit_command(zero, 6, true), NvStatus::OK);
+        assert_eq!(st.contexts[0].last_fence_id, 0);
+        assert_eq!(st.contexts[1].last_fence_id, 0);
+        assert_eq!(st.commands_submitted, 2);
+        assert_eq!(st.virtual_commands_submitted, 4);
+    }
+
+    #[test]
+    fn failed_contexts_follow_both_teardown_paths() {
+        let mut st = WddmState::new();
+        let a = st.create_device(0).unwrap();
+        let b = st.create_device(0).unwrap();
+        let x = st.create_context(a, 0, 1).unwrap();
+        let y = st.create_context(a, 0, 1).unwrap();
+        let z = st.create_context(b, 0, 1).unwrap();
+        st.fail_context(x);
+        st.fail_context(x);
+        st.fail_context(z);
+        st.fail_context(0);
+        assert_eq!(st.failed_contexts, 2);
+        assert!(st.context_failed(x));
+        assert!(!st.context_failed(y));
+        assert_eq!(st.destroy_device(a), NvStatus::OK);
+        assert_eq!(st.failed_contexts, 1);
+        assert!(!st.context_failed(x));
+        assert!(st.context_failed(z));
+        let reused = st.create_context(b, 0, 1).unwrap();
+        assert!(!st.context_failed(reused));
+        assert_eq!(st.destroy_context(z), NvStatus::OK);
+        assert_eq!(st.failed_contexts, 0);
+        assert!(!st.context_failed(z));
     }
 
     #[test]
@@ -3911,12 +4257,12 @@ mod tests {
 
     /// Private data with `primary` entries and one pair per element of
     /// `subs`; entry values are `0x100 * (route + 1) + index`.
-    fn routed_wire(primary: u32, subs: &[u32]) -> ([u8; 0x800], usize) {
-        let mut wire = [0u8; 0x800];
+    fn routed_wire(primary: u32, subs: &[u32]) -> ([u8; 0x1000], usize) {
+        let mut wire = [0u8; 0x1000];
         wire[0x18..0x1c].copy_from_slice(&primary.to_le_bytes());
         wire[0x178..0x17c].copy_from_slice(&(subs.len() as u32).to_le_bytes());
         let mut at = 0u32;
-        let put = |wire: &mut [u8; 0x800], route: u64, count: u32, at: &mut u32| {
+        let put = |wire: &mut [u8; 0x1000], route: u64, count: u32, at: &mut u32| {
             for i in 0..count {
                 let o = 0x354 + (*at + 8 * i) as usize;
                 wire[o..o + 8].copy_from_slice(&(0x100 * (route + 1) + u64::from(i)).to_le_bytes());
@@ -4006,16 +4352,27 @@ mod tests {
 
     #[test]
     fn inline_list_beyond_the_staging_space_is_not_truncated() {
-        // 31 pairs fill every route; the largest list this frontend stages.
-        let (wire, len) = routed_wire(2, &[2; 31]);
+        // 31 pairs fill every route: 11 + 31 * 12 = 383 hits INLINE_GP_CAPACITY.
+        let (wire, len) = routed_wire(11, &[12; 31]);
         let mut out = [0; INLINE_GP_CAPACITY];
-        let mut counts = [0; INLINE_ROUTES];
-        assert_eq!(inline_gp_list(&wire[..len]), InlineList::Routed(64));
+        let mut counts = [0u16; INLINE_ROUTES];
+        assert_eq!(inline_gp_list(&wire[..len]), InlineList::Routed(383));
         let groups = decode_inline_routes(&wire[..len], &mut out).unwrap();
-        assert_eq!(groups.total(), 64);
+        assert_eq!(groups.total(), 383);
         groups.expand(&mut counts);
-        assert_eq!(counts, [2; INLINE_ROUTES]);
-        assert_eq!(out[62..], [0x2000, 0x2001]);
+        assert_eq!(counts[0], 11);
+        assert_eq!(counts[1..], [12; 31]);
+        assert_eq!(out[381..], [0x200a, 0x200b]);
+        // Single subcontext exceeding u8::MAX (300 > 255) preserves exact u16 count.
+        let (wire, len) = routed_wire(1, &[300]);
+        assert_eq!(inline_gp_list(&wire[..len]), InlineList::Routed(301));
+        let groups = decode_inline_routes(&wire[..len], &mut out).unwrap();
+        groups.expand(&mut counts);
+        assert_eq!((groups.total(), groups.peaks()), (301, (1, 300)));
+        assert_eq!((counts[0], counts[1]), (1, 300));
+        // Previously rejected 65-entry list is now admitted.
+        let (wire, len) = routed_wire(3, &[2; 31]);
+        assert_eq!(inline_gp_list(&wire[..len]), InlineList::Routed(65));
         // Only subcontexts 4 and 30 have entries; the channel has none.
         let mut sparse = [0u32; 31];
         sparse[4] = 3;
@@ -4026,9 +4383,9 @@ mod tests {
         assert_eq!((groups.total(), groups.peaks()), (4, (0, 3)));
         assert_eq!((counts[5], counts[31]), (3, 1));
         assert_eq!(counts.iter().map(|&n| u32::from(n)).sum::<u32>(), 4);
-        // One entry more is reported, never cut down to the primary count.
-        let (wire, len) = routed_wire(3, &[2; 31]);
-        assert_eq!(inline_gp_list(&wire[..len]), InlineList::Oversize(65));
+        // One entry more than INLINE_GP_CAPACITY is reported, never cut down to primary.
+        let (wire, len) = routed_wire(12, &[12; 31]);
+        assert_eq!(inline_gp_list(&wire[..len]), InlineList::Oversize(384));
         assert_eq!(decode_inline_routes(&wire[..len], &mut out), None);
         // A plain list has no routes.
         let mut one = [0u8; 0x35c];
@@ -4057,7 +4414,7 @@ mod tests {
             entry.copy_from_slice(&(i as u64 + 1).to_le_bytes());
         }
         let mut out = [0; INLINE_GP_CAPACITY];
-        for count in [32, 33, 64] {
+        for count in [32, 33, 64, 65, 383] {
             assert_eq!(
                 decode_inline_gp(&src, Some(count), &mut out),
                 count as usize

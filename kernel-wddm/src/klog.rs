@@ -25,6 +25,12 @@ static mut KLOG: KlogBuf = KlogBuf {
     data: [0; KLOG_CAP],
 };
 
+/// Initializes the global kernel diagnostic log spinlock and clears the ring buffer.
+///
+/// # Safety
+///
+/// Must be called once during single-threaded driver initialization (`DriverEntry`)
+/// before any concurrent `klog` reads, writes, or flushes.
 pub unsafe fn init() {
     unsafe { KLOG_LOCK.init() };
     clear();
@@ -217,6 +223,12 @@ pub unsafe fn write_blob_to_file(path: &[u16], data: *const u8, len: usize) -> i
 }
 
 /// Flushes the current kernel log to `\SystemRoot\Temp\nvwin_klog.txt` (must be called at PASSIVE_LEVEL).
+///
+/// # Safety
+///
+/// Must be called after [`init`] at `PASSIVE_LEVEL` with special kernel APCs
+/// enabled (not inside a guarded/critical region) and no spinlocks held
+/// (`ZwCreateFile`/`ZwWriteFile` require synchronous kernel file I/O).
 #[inline(never)]
 pub unsafe fn flush_to_file() {
     const PATH_UTF16: [u16; 32] = ascii_utf16(b"\\SystemRoot\\Temp\\nvwin_klog.txt\0");
@@ -226,6 +238,11 @@ pub unsafe fn flush_to_file() {
 /// Flushes the current kernel log to `\SystemRoot\Temp\nvwin_klog_tdr.txt`
 /// (PASSIVE_LEVEL). The start of the next boot rewrites `nvwin_klog.txt`;
 /// this file keeps what the log held when a timeout was being handled.
+///
+/// # Safety
+///
+/// Must be called after [`init`] at `PASSIVE_LEVEL` with special kernel APCs
+/// enabled (not inside a guarded/critical region) and no spinlocks held.
 #[inline(never)]
 pub unsafe fn flush_to_tdr_file() {
     const PATH_UTF16: [u16; 36] = ascii_utf16(b"\\SystemRoot\\Temp\\nvwin_klog_tdr.txt\0");

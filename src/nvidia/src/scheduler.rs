@@ -2,16 +2,22 @@
 //! (node, physical engine). The ISR never waits for a DISPATCH_LEVEL lock.
 pub mod bind;
 pub mod capabilities;
+#[cfg(test)]
+mod context_properties;
 pub mod controller;
 pub mod copy;
 pub mod dependency;
 pub mod dpc;
+pub mod focus;
 pub mod geometry;
+#[cfg(test)]
+mod hw_log;
 pub mod indexed;
 pub mod indices;
 pub mod matrix;
 pub mod monitored_fence;
 pub mod prepare;
+pub mod priority_bands;
 pub mod publication;
 pub mod push;
 pub mod query;

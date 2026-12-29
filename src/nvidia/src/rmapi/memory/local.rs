@@ -40,7 +40,7 @@ pub struct Owner {
 }
 
 fn wide(p: &[u8], off: usize) -> u64 {
-    u64::from_le_bytes(p[off..off + 8].try_into().unwrap())
+    crate::le::idx::u64(p, off)
 }
 
 fn options(p: &[u8; 128], page: u64, mut geometry: Geometry) -> Result<Placement, NvStatus> {

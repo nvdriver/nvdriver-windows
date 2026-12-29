@@ -62,6 +62,95 @@ impl Drop for Fixture {
     }
 }
 
+impl GspRuntimeSession {
+    pub(crate) fn mock_subscription(&mut self) {
+        assert!(self.rusd_dma.is_none());
+        self.rusd_dma =
+            unsafe { DmaAllocation::alloc_coherent(GSP_PAGE as usize, DEFAULT_DMA_MAX_PHYS) };
+        self.ready = true;
+        self.rusd_polling = true;
+    }
+
+    pub(crate) fn mock_shared_readings(&mut self, temp_stamp: u64) {
+        let buf = unsafe { self.rusd_dma.as_mut().unwrap().as_bytes_mut() };
+        buf[0x48..0x50].copy_from_slice(&1u64.to_le_bytes());
+        buf[0x54..0x58].copy_from_slice(&180_000u32.to_le_bytes());
+        buf[0x5c..0x60].copy_from_slice(&405_000u32.to_le_bytes());
+        buf[0x64..0x68].copy_from_slice(&600_000u32.to_le_bytes());
+        buf[0x908..0x910].copy_from_slice(&temp_stamp.to_le_bytes());
+        buf[0x910..0x914].copy_from_slice(&(42u32 << 8).to_le_bytes());
+    }
+}
+
+#[test]
+fn shared_readings_require_the_whole_subscription_and_a_live_session() {
+    use nv_win_core::gpu::gsp_rpc::{RmControlHeader, RM_CONTROL_HEADER_BYTES};
+    for rejected in [None, Some(0), Some(1), Some(2)] {
+        let mut f = Fixture::new();
+        let count = rejected.unwrap_or(2) + 1;
+        for slot in 0..=count {
+            let cmd = if slot == 0 || slot == count {
+                0x2080_0afe
+            } else {
+                0x2080_0aff
+            };
+            let mut hdr = RmControlHeader::request(11, 22, cmd, 0, 0);
+            if rejected == Some(slot) {
+                hdr.status = NvStatus::NOT_SUPPORTED.0;
+            }
+            let mut body = [0; RM_CONTROL_HEADER_BYTES];
+            hdr.encode(&[], &mut body).unwrap();
+            let mut rpc = RpcHeader::request(func::GSP_RM_CONTROL, body.len() as u32, slot, 0);
+            rpc.rpc_result = 0;
+            pack_message_620(f.page(slot), NVDM_TYPE_RM_RPC, &rpc, &body, false, None).unwrap();
+        }
+        f.bar.write32(NV_PGSP_QUEUE_TAIL_0, count);
+        let s = unsafe { &mut *f.session };
+        s.ready = true;
+        s.static_info.internal_client = 11;
+        s.internal_subdevice = 22;
+        let result = unsafe { s.start_readings(&mut f.bar) };
+        assert_eq!(
+            result,
+            rejected.map_or(Ok(()), |_| Err(NvStatus::NOT_SUPPORTED))
+        );
+        assert_eq!(s.shared_temperature(), None);
+        let dma = s.rusd_dma.as_ref().unwrap().phys_addr();
+        s.mock_shared_readings(1);
+        let commands = unsafe { s.shm_dma.as_mut().unwrap().as_bytes_mut() };
+        for slot in 0..count {
+            let off =
+                s.queues.cmdq_entry(slot) as usize + MSG_ELEM_HDR_620_NO_ENC + RPC_HEADER_BYTES;
+            let expected = match slot {
+                0 => rusd::init_params(true, dma),
+                _ => rusd::set_data_poll_params(rusd::PollRequest {
+                    mask: if slot == 1 { 0 } else { 0x5f },
+                    interval_ms: 250,
+                }),
+            };
+            let p = off + RM_CONTROL_HEADER_BYTES;
+            assert_eq!(commands[p..p + 16], expected);
+        }
+        assert_eq!(s.shared_temperature(), rejected.is_none().then_some(420));
+        f.bar.write32(NV_PGSP_QUEUE_TAIL_0, count + 1);
+        s.stop_readings(&mut f.bar);
+        assert!(s.rusd_dma.is_some());
+        assert_eq!(s.shared_temperature(), None);
+        let off = s.queues.cmdq_entry(count) as usize + MSG_ELEM_HDR_620_NO_ENC + RPC_HEADER_BYTES;
+        let commands = unsafe { s.shm_dma.as_mut().unwrap().as_bytes_mut() };
+        let p = off + RM_CONTROL_HEADER_BYTES;
+        assert_eq!(
+            &commands[off + 8..off + 12],
+            &rusd::CMD_INIT_USER_SHARED_DATA.to_le_bytes()
+        );
+        assert_eq!(commands[p..p + 16], [0; 16]);
+        s.ready = false;
+        assert_eq!(s.shared_temperature(), None);
+        s.release_inactive();
+        assert!(s.rusd_dma.is_none());
+    }
+}
+
 #[test]
 fn stale_then_fresh_releases_both_dma_slots_in_one_call() {
     let mut f = Fixture::new();
@@ -213,7 +302,86 @@ fn generic_control_uses_transport_status_before_method_copyback() {
 }
 
 #[test]
+fn trial_reply_clock_is_opt_in_and_follows_the_published_request() {
+    use crate::host::QPC_READS;
+    use crate::hw_exec::EXP_GIVEN;
+    let mut f = Fixture::new();
+    let s = unsafe { &mut *f.session };
+    for (mask, spin) in [
+        (0, false),
+        (0x2000_0000, true),
+        (0x4000_0000, false),
+        (0x6000_0000, true),
+        (0x0800_0000, false),
+        (0x6800_0000, false),
+    ] {
+        EXP_GIVEN.set(Some(mask));
+        let before = QPC_READS.get();
+        s.push_rpc(Some(&mut f.bar), func::GSP_RM_CONTROL, &[1])
+            .unwrap();
+        assert_eq!(QPC_READS.get() != before, spin, "TX {mask:x}");
+        EXP_GIVEN.set(Some(mask ^ 0x2000_0000));
+        let before = QPC_READS.get();
+        assert!(matches!(s.recv_msg_620(&mut f.bar, 0), Ok(None)));
+        assert_eq!(QPC_READS.get(), before);
+        assert!(matches!(s.recv_msg_620(&mut f.bar, 3), Ok(None)));
+        assert_eq!(QPC_READS.get() != before, spin, "RX {mask:x}");
+    }
+    EXP_GIVEN.set(None);
+}
+
+#[test]
+fn polling_ends_at_the_request_budget_and_stays_asleep_across_slices() {
+    use crate::host::{set_ticks, trace_begin, trace_end, QPC_READS, QPC_STEP};
+    use crate::hw_exec::EXP_GIVEN;
+    let mut f = Fixture::new();
+    let s = unsafe { &mut *f.session };
+    EXP_GIVEN.set(Some(0x2000_0000));
+    set_ticks(0);
+    s.push_rpc(Some(&mut f.bar), func::GSP_RM_CONTROL, &[1])
+        .unwrap();
+    // At 10 MHz, start one microsecond before cutoff and advance 1 us per poll.
+    set_ticks((i64::from(REPLY_SPIN_US.load(Ordering::Relaxed)) - 1) * 10);
+    QPC_STEP.set(10);
+    let before = QPC_READS.get() as usize;
+    trace_begin();
+    assert!(matches!(s.recv_msg_620(&mut f.bar, 5), Ok(None)));
+    assert_eq!(trace_end(), [(9, before + 2, 0), (9, before + 3, 0)]);
+    trace_begin();
+    assert!(matches!(s.recv_msg_620(&mut f.bar, 3), Ok(None)));
+    assert_eq!(trace_end(), [(9, before + 5, 0), (9, before + 6, 0)]);
+    QPC_STEP.set(0);
+    set_ticks(0);
+    EXP_GIVEN.set(None);
+}
+
+#[test]
+fn expired_pause_leaves_the_late_reply_for_a_zero_wait_drain() {
+    crate::hw_exec::EXP_GIVEN.set(Some(0x2000_0000));
+    let mut f = Fixture::new();
+    f.inject(0, 0);
+    let s = unsafe { &mut *f.session };
+    crate::host::set_ticks(0);
+    assert_eq!(
+        s.push_rpc(Some(&mut f.bar), func::GSP_RM_CONTROL, &[1]),
+        Ok(0)
+    );
+    assert_eq!(
+        s.reply_spin_until_us,
+        u64::from(REPLY_SPIN_US.load(Ordering::Relaxed))
+    );
+    crate::host::reply_after_first_poll(1);
+    // The host clock advances 1 us per read: start, pre-pause, expiry.
+    assert!(matches!(s.recv_msg_620(&mut f.bar, 2), Ok(None)));
+    assert_eq!(f.bar.read32(NV_PGSP_QUEUE_TAIL_0), 1);
+    assert_eq!(f.bar.read32(NV_PGSP_MSGQ_TAIL_0), 0);
+    assert!(matches!(f.receive(), Ok(Some(Msg620::Rpc(_, 1)))));
+    assert!(matches!(f.receive(), Ok(None)));
+}
+
+#[test]
 fn failed_rpc_send_consumes_the_sequence_and_keeps_the_ring_cursor() {
+    crate::hw_exec::EXP_GIVEN.set(Some(0x2000_0000));
     let mut f = Fixture::new();
     let s = unsafe { &mut *f.session };
     for n in 0..s.queues.command_count {
@@ -223,12 +391,19 @@ fn failed_rpc_send_consumes_the_sequence_and_keeps_the_ring_cursor() {
         );
     }
     let head = f.bar.read32(NV_PGSP_QUEUE_HEAD_0);
+    let until = s.reply_spin_until_us;
+    let reads = crate::host::QPC_READS.get();
+    crate::host::set_ticks(100_000);
     s.rpc_seq = u32::MAX;
     assert_eq!(
         s.push_rpc(Some(&mut f.bar), func::GSP_RM_CONTROL, &[1]),
         Err(NvStatus(3))
     );
     assert_eq!(f.bar.read32(NV_PGSP_QUEUE_HEAD_0), head);
+    assert_eq!(s.reply_spin_until_us, until);
+    // Only the existing GspTxWait log timestamp.
+    assert_eq!(crate::host::QPC_READS.get(), reads + 1);
+    crate::host::set_ticks(0);
     assert_eq!(s.rpc_seq, 0);
 }
 
@@ -1355,7 +1530,9 @@ fn queue_pages(hw: &crate::hw_exec::HwExecManager) -> usize {
         .flatten()
         .map(|pt| {
             unsafe { pt.as_bytes() }
-                .chunks_exact(8)
+                .as_chunks::<8>()
+                .0
+                .iter()
                 .filter(|x| x[0] & 1 != 0)
                 .count()
         })
@@ -1370,7 +1547,7 @@ fn check_queue_words(hw: &crate::hw_exec::HwExecManager, flags: u64) {
     let leaf = hw.vaspaces[0].kmd_gr_pts[192].as_ref().unwrap();
     let bytes = unsafe { leaf.as_bytes() };
     assert_eq!(bytes.len(), 4096);
-    for (i, word) in bytes.chunks_exact(8).enumerate() {
+    for (i, &word) in bytes.as_chunks::<8>().0.iter().enumerate() {
         let run = match i {
             0..=6 => 0,
             7..=24 => 0x20000,
@@ -1381,11 +1558,7 @@ fn check_queue_words(hw: &crate::hw_exec::HwExecManager, flags: u64) {
         } else {
             0
         };
-        assert_eq!(
-            u64::from_le_bytes(word.try_into().unwrap()),
-            expected,
-            "primary leaf word {i}"
-        );
+        assert_eq!(u64::from_le_bytes(word), expected, "primary leaf word {i}");
     }
     assert_eq!(queue_pages(hw), 43);
 }
@@ -1409,7 +1582,13 @@ enum Construction {
 }
 impl Construction {
     fn ambiguous(self) -> bool {
-        !matches!(self, Self::Refused | Self::Free(_))
+        !matches!(self, Self::Refused | Self::OuterError | Self::Free(_))
+    }
+    /// The firmware answered the request with a status, in the reply's
+    /// own header or in the result word of its RPC header. Build 2561: the
+    /// firmware of the RTX 5090 reports a refused allocation in the latter.
+    fn refused(self) -> bool {
+        matches!(self, Self::Refused | Self::OuterError)
     }
 }
 
@@ -1458,7 +1637,7 @@ fn fail_copy_channel(
     };
     let count = if engine.is_some() { 2 * failed + 1 } else { 0 };
     let issued = match fault {
-        Construction::Refused => count,
+        Construction::Refused | Construction::OuterError => count,
         Construction::Free(index) => {
             assert!(index < failed);
             failed + 2 + index
@@ -1466,6 +1645,8 @@ fn fail_copy_channel(
         _ => failed + 1,
     };
     let received = issued - usize::from(fault == Construction::Lost);
+    // `received` may exceed `classes.len()` because rollback frees follow allocations.
+    #[allow(clippy::needless_range_loop)]
     for i in 0..received {
         let mut body = [0; RM_ALLOC_HEADER_BYTES];
         let (function, bytes) = if i <= failed {
@@ -1590,7 +1771,7 @@ fn fail_copy_channel(
         assert_eq!(before, hw.next_rm_handle);
     }
     assert_eq!(result, None);
-    if fault == Construction::Refused {
+    if fault.refused() {
         assert!(hw.channels.iter().all(|ch| !ch.in_use));
     } else {
         let ch = &hw.channels[0];
@@ -1637,6 +1818,8 @@ fn fail_copy_channel(
     assert_eq!(f.bar.read32(NV_PGSP_QUEUE_HEAD_0), issued as u32);
     assert_eq!(f.bar.read32(NV_PGSP_MSGQ_TAIL_0), received as u32);
     let mem = unsafe { s.shm_dma.as_ref().unwrap().as_bytes() };
+    // `issued` may exceed `classes.len()` because rollback frees follow allocations.
+    #[allow(clippy::needless_range_loop)]
     for i in 0..issued {
         let start = s.queues.cmdq_entry(i as u32) as usize;
         let (kind, rpc, bytes) =
@@ -1676,11 +1859,7 @@ fn ambiguous_allocations_preserve_every_pending_copy_owner() {
     let ids = [1, 9, 13, 14, 19, 22, 28, 29, 34, 38, 46, 51, 63];
     for (node, engine) in [(2, 14), (1, 13)] {
         for stage in 0..3 {
-            for fault in [
-                Construction::OuterError,
-                Construction::Invalid,
-                Construction::Lost,
-            ] {
+            for fault in [Construction::Invalid, Construction::Lost] {
                 fail_copy_channel(node, Some(engine), stage, &ids, fault);
             }
             for field in 0..4 {
@@ -1692,6 +1871,19 @@ fn ambiguous_allocations_preserve_every_pending_copy_owner() {
                     Construction::WrongOwner(field),
                 );
             }
+        }
+    }
+}
+
+// A reply whose RPC result word carries the status is the firmware's
+// answer to that allocation: nothing exists, and the construction is
+// unwound as after a status in the reply's own header.
+#[test]
+fn a_refusal_in_the_rpc_result_word_unwinds_like_any_refusal() {
+    let ids = [1, 9, 13, 14, 19, 22, 28, 29, 34, 38, 46, 51, 63];
+    for (node, engine) in [(2, 14), (1, 13)] {
+        for stage in 0..3 {
+            fail_copy_channel(node, Some(engine), stage, &ids, Construction::OuterError);
         }
     }
 }
@@ -2420,27 +2612,20 @@ std::thread_local! {
     // Give the manager a BAR1 and a framebuffer length, so `MAIN` takes
     // its video-memory slot instead of system pages.
     static MAIN_IN_VIDEO: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
+    // Build with the default layout (the context channel and its sibling
+    // channels on context shares) instead of the layout of 2552, which the
+    // fixtures below were written for and `EXP_OLD_LAYOUT` keeps.
+    static DEFAULT_LAYOUT: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
 }
 
-fn gr_construction(stop: usize, release: Option<usize>, pending: Option<usize>, refusal: bool) {
-    use crate::hw_exec::HwExecManager;
-    use nv_win_core::gpu::gsp_rpc::{unpack_message_620, RmAllocHeader, RmControlHeader};
-    use nv_win_core::rmapi::engines::EngineInventory;
-    let mut f = Fixture::new();
-    let manager = unsafe { HwExecManager::alloc_uninit() };
-    assert!(!manager.is_null());
-    let hw = unsafe { &mut *manager };
-    let g = hw.next_rm_handle;
-    let a = g + 1;
-    let b = g + 7;
-    let c = g + 9;
-    const PROMOTE: u32 = 0x2080_012b;
-    const TOKEN: u32 = 0xc36f_0108;
-    const ENABLE: u32 = 0xa06c_0101;
-    let packets = [
-        (0xa06c, g, 234),
+const PROMOTE: u32 = 0x2080_012b;
+const TOKEN: u32 = 0xc36f_0108;
+const ENABLE: u32 = 0xa06c_0101;
+const SHARE: u32 = 0x9067;
+
+fn graphics_channel(g: u32, a: u32) -> [(u32, u32, u32); 8] {
+    [
         (0xca6f, a, g),
-        (PROMOTE, 999, 0),
         (0xcab5, a + 1, a),
         (0xcd40, a + 2, a),
         (0x902d, a + 3, a),
@@ -2448,59 +2633,84 @@ fn gr_construction(stop: usize, release: Option<usize>, pending: Option<usize>, 
         (0xcec0, a + 5, a),
         (PROMOTE, 999, 0),
         (TOKEN, a, 0),
-        (0xca6f, b, g),
-        (0xcec0, b + 1, b),
-        (PROMOTE, 999, 0),
-        (TOKEN, b, 0),
-        (0xca6f, c, g),
-        (0xcec0, c + 1, c),
-        (PROMOTE, 999, 0),
-        (TOKEN, c, 0),
-        (ENABLE, g, 0),
-    ];
-    let cutoff = pending.unwrap_or_else(|| {
-        packets
-            .iter()
-            .enumerate()
-            .filter(|(_, p)| matches!(p.0, TOKEN | ENABLE))
-            .nth(stop)
-            .unwrap()
-            .0
-    });
-    let packets = &packets[..=cutoff];
-    let count = packets.len() as u32;
+    ]
+}
+
+fn graphics_group(g: u32, a: u32) -> std::vec::Vec<(u32, u32, u32)> {
+    let mut packets = std::vec![(0xa06c, g, 234), (SHARE, g + 1, g)];
+    packets.extend(graphics_channel(g, a));
+    // The primary channel also creates the group's context images.
+    packets.insert(3, (PROMOTE, 999, 0));
+    packets
+}
+
+const STATIC_GR: u32 = 0x2080_0a32;
+const GR_RESERVE: u64 = 30 << 30;
+
+fn gr_replies(
+    f: &mut Fixture,
+    g: u32,
+    packets: &[(u32, u32, u32)],
+    fail: Option<usize>,
+    refusal: bool,
+    global_sizes: &[[u32; 3]],
+) {
+    use nv_win_core::gpu::gsp_rpc::{RmAllocHeader, RmControlHeader};
+    let mut sizes = global_sizes.iter();
     for (i, &(op, object, parent)) in packets.iter().enumerate() {
-        let mut body = [0; 0x280];
+        let mut body = [0; 0x700];
         let (function, len) = if parent != 0 {
             let h = RmAllocHeader {
                 client: 123,
                 parent,
                 object,
                 class: op,
-                status: if refusal && pending == Some(i) {
-                    0x56
-                } else {
-                    0
-                },
+                status: if refusal && fail == Some(i) { 0x56 } else { 0 },
                 params_size: 0,
             };
-            (func::GSP_RM_ALLOC, h.encode(&[], &mut body).unwrap())
+            // An allocation without a known outcome: a reply one byte
+            // short of its header.
+            let short = usize::from(!refusal && fail == Some(i));
+            (
+                func::GSP_RM_ALLOC,
+                h.encode(&[], &mut body).unwrap() - short,
+            )
         } else {
-            let t = (0x4000_0000 | (object - g)).to_le_bytes();
+            let t;
+            let mut props;
             let p = match op {
+                STATIC_GR => {
+                    props = [0u8; 0x680];
+                    // Match gr_setup's MAIN after 64 subcontext headers and its PATCH.
+                    props[..4].copy_from_slice(&(0x201000u32 - 64 * 4096).to_le_bytes());
+                    props[0x80..0x84].copy_from_slice(&4096u32.to_le_bytes());
+                    for (pair, size) in props[0x88..]
+                        .as_chunks_mut::<8>()
+                        .0
+                        .iter_mut()
+                        .zip(sizes.next().unwrap())
+                    {
+                        pair[..4].copy_from_slice(&size.to_le_bytes());
+                    }
+                    props[0x8c..0x90].copy_from_slice(&65536u32.to_le_bytes());
+                    &props[..]
+                }
                 PROMOTE => &[0; 0x230][..],
-                TOKEN => &t[..],
+                TOKEN => {
+                    t = (0x4000_0000 | (object - g)).to_le_bytes();
+                    &t[..]
+                }
                 ENABLE => &[1, 0, 0][..],
                 _ => unreachable!(),
             };
             let mut h = RmControlHeader::request(123, object, op, p.len() as u32, 0);
-            if i + 1 == packets.len() {
+            if fail == Some(i) {
                 h.status = 0x56;
             }
             (func::GSP_RM_CONTROL, h.encode(p, &mut body).unwrap())
         };
         let mut rpc = RpcHeader::request(function, len as u32, i as u32, 0);
-        rpc.rpc_result = if !refusal && pending == Some(i) {
+        rpc.rpc_result = if !refusal && fail == Some(i) && parent == 0 {
             0x56
         } else {
             0
@@ -2515,8 +2725,10 @@ fn gr_construction(stop: usize, release: Option<usize>, pending: Option<usize>, 
         )
         .unwrap();
     }
-    f.bar.write32(NV_PGSP_QUEUE_TAIL_0, count);
-    let s = unsafe { &mut *f.session };
+}
+
+fn gr_setup(s: &mut GspRuntimeSession, hw: &mut crate::hw_exec::HwExecManager) {
+    use nv_win_core::rmapi::engines::EngineInventory;
     s.static_info.internal_client = 123;
     s.static_info.internal_device = 234;
     s.static_info.internal_subdevice = 999;
@@ -2537,6 +2749,87 @@ fn gr_construction(stop: usize, release: Option<usize>, pending: Option<usize>, 
     // gap before PATCH. Check every word, including that gap.
     hw.gr_global.main_size = 0x201000;
     hw.gr_global.patch_size = 4096;
+}
+
+fn gr_construction(stop: usize, release: Option<usize>, pending: Option<usize>, refusal: bool) {
+    gr_with_globals(stop, release, pending, refusal, None);
+}
+
+fn gr_with_globals(
+    stop: usize,
+    release: Option<usize>,
+    pending: Option<usize>,
+    refusal: bool,
+    global: Option<(u64, u64)>,
+) {
+    use crate::hw_exec::HwExecManager;
+    use nv_win_core::gpu::gsp_rpc::{unpack_message_620, RmAllocHeader, RmControlHeader};
+    let mut f = Fixture::new();
+    let manager = unsafe { HwExecManager::alloc_uninit() };
+    assert!(!manager.is_null());
+    let hw = unsafe { &mut *manager };
+    let g = hw.next_rm_handle;
+    let default_layout = DEFAULT_LAYOUT.get();
+    crate::hw_exec::EXP_GIVEN.set(Some(if default_layout {
+        0
+    } else {
+        crate::hw_exec::EXP_OLD_LAYOUT
+    }));
+    // The default layout adds a share before the context channel
+    // and another before the first sibling on the direct queue.
+    let node = if default_layout { 3 } else { 0 };
+    let shares = u32::from(default_layout);
+    let a = g + 1 + shares;
+    let b = g + 7 + 2 * shares;
+    let c = g + 9 + 2 * shares;
+    let mut packets = graphics_group(g, a);
+    packets.extend([
+        (SHARE, a + 6, g),
+        (0xca6f, b, g),
+        (0xcec0, b + 1, b),
+        (PROMOTE, 999, 0),
+        (TOKEN, b, 0),
+        (0xca6f, c, g),
+        (0xcec0, c + 1, c),
+        (PROMOTE, 999, 0),
+        (TOKEN, c, 0),
+        (ENABLE, g, 0),
+    ]);
+    if !default_layout {
+        packets.retain(|p| p.0 != SHARE);
+    }
+    let mut first_promotion = packets.iter().position(|p| p.0 == PROMOTE).unwrap() as u32;
+    if global.is_some() {
+        packets.insert(first_promotion as usize, (STATIC_GR, 999, 0));
+        first_promotion += 1;
+    }
+    let cutoff = pending.unwrap_or_else(|| {
+        packets
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| matches!(p.0, TOKEN | ENABLE))
+            .nth(stop)
+            .unwrap()
+            .0
+    });
+    let packets = &packets[..=cutoff];
+    let count = packets.len() as u32;
+    gr_replies(
+        &mut f,
+        g,
+        packets,
+        Some(cutoff),
+        pending.is_none() || refusal,
+        &[[4097, 0, 0]],
+    );
+    f.bar.write32(NV_PGSP_QUEUE_TAIL_0, count);
+    let s = unsafe { &mut *f.session };
+    gr_setup(s, hw);
+    if let Some((length, _)) = global {
+        hw.gr_global.queried = false;
+        s.static_info.fb_length = length;
+        hw.vaspaces[0].next_gr_va = crate::hw_exec::KMD_GR_VA_BASE;
+    }
     let video = MAIN_IN_VIDEO.get();
     if video {
         // Video memory behind a BAR0 window, with the instance block
@@ -2660,7 +2953,14 @@ fn gr_construction(stop: usize, release: Option<usize>, pending: Option<usize>, 
         hw.bar1_mutex = mutex;
         s.static_info.fb_length = 0x7_f000_0000;
     }
-    let result = unsafe { hw.ensure_channel_live(s, &mut f.bar, 11, 0, 0, 9) };
+    let result = unsafe { hw.ensure_channel_live(s, &mut f.bar, 11, node, 0, 9) };
+    if let Some((length, first)) = global {
+        let table = hw.vaspaces[0].kmd_gr_pts[0].as_ref().unwrap();
+        let words = unsafe { table.as_bytes() }.as_chunks::<8>().0;
+        for (i, expected) in [first, first + 4096, 0].into_iter().enumerate() {
+            assert_eq!(u64::from_le_bytes(words[i]), expected, "FB {length:#x}");
+        }
+    }
     for (table, index) in [(32, 0), (33, 512)] {
         let pt = hw.vaspaces[0].kmd_gr_pts[table].as_ref().unwrap();
         for (i, bytes) in unsafe { pt.as_bytes() }
@@ -2692,7 +2992,7 @@ fn gr_construction(stop: usize, release: Option<usize>, pending: Option<usize>, 
             }
             func::GSP_RM_CONTROL => {
                 let (h, params) = RmControlHeader::decode(p).unwrap();
-                if i == 2 {
+                if i == first_promotion {
                     // First entry of the initializing promotion: MAIN,
                     // not mapped, with its memory type.
                     let (pa, attr) = if video {
@@ -2749,7 +3049,7 @@ fn gr_construction(stop: usize, release: Option<usize>, pending: Option<usize>, 
             assert_eq!(sib.gpfifo_dma.is_some(), at >= index);
             assert!(!sib.ready);
         }
-        assert!(unsafe { hw.ensure_channel_live(s, &mut f.bar, 11, 0, 0, 9) }.is_none());
+        assert!(unsafe { hw.ensure_channel_live(s, &mut f.bar, 11, node, 0, 9) }.is_none());
         if refusal {
             let members = if at == 10 { 1 } else { 2 };
             assert_eq!(queue_pages(hw), 96 + 514 + 25 * members);
@@ -2786,17 +3086,212 @@ fn gr_construction(stop: usize, release: Option<usize>, pending: Option<usize>, 
         assert_eq!(sib.gp_put, 0);
     }
     assert_eq!(
-        unsafe { hw.ensure_channel_live(s, &mut f.bar, 11, 0, 0, 9) },
+        unsafe { hw.ensure_channel_live(s, &mut f.bar, 11, node, 0, 9) },
         None
     );
     assert_eq!(f.bar.read32(NV_PGSP_QUEUE_HEAD_0), sent);
     assert_eq!(f.bar.read32(NV_PGSP_MSGQ_TAIL_0), count);
-    if let Some(fail) = release {
-        gr_release(hw, &mut f, g, count, fail);
+    if let Some(case) = HUNG_RELEASE.get() {
+        hung_release(manager, &mut f, g, count, case);
+    } else if let Some(fail) = release {
+        let global_pages = if global.is_some() { 2 } else { 0 };
+        gr_release(hw, &mut f, g, count, fail, global_pages);
     }
     unsafe {
         core::ptr::drop_in_place(manager);
         ExFreePoolWithTag(manager.cast(), NVWIN_POOL_TAG);
+    }
+}
+
+#[test]
+fn global_gr_max_wire_size_rounds_without_wrap_and_rejects_dma_overflow() {
+    let mut props = [0; 0xd0];
+    props[0x88..0x8c].copy_from_slice(&u32::MAX.to_le_bytes());
+    let spec = nv_win_core::wddm_state::GrBufferSpec::global(&props, 0).unwrap();
+    assert_eq!(spec.size, 1usize << 32);
+    assert_eq!(spec.aligned_base(u64::MAX - 4095, spec.size), None);
+}
+
+#[test]
+fn global_gr_pages_fit_the_reported_framebuffer_or_use_coherent_dma() {
+    const END: u64 = GR_RESERVE + 8192;
+    // The host gives DMA physical address 0x1000, aligned up to 64 KiB.
+    for (length, first) in [
+        (0, 0x10695),
+        // A smaller board keeps them at its own top, not in system memory.
+        // 15736 MiB of 16 GiB, 30008 MiB of the last size below the reserve.
+        (16 << 30, 0x3_d780_0691),
+        (GR_RESERVE - 1, 0x7_5380_0691),
+        (END - 1, 0x10695),
+        (END, GR_RESERVE | 0x691),
+        (32 << 30, GR_RESERVE | 0x691),
+        (u64::MAX, GR_RESERVE | 0x691),
+    ] {
+        let before = crate::host::pool_balance();
+        gr_with_globals(3, Some(15), None, false, Some((length, first)));
+        assert_eq!(crate::host::pool_balance(), before);
+    }
+}
+
+#[test]
+fn global_gr_retry_discards_unpublished_pages_after_dma_failure() {
+    use crate::hw_exec::{HwExecManager, EXP_GIVEN, EXP_OLD_LAYOUT, KMD_GR_VA_BASE};
+    let before = crate::host::pool_balance();
+    let mut f = Fixture::new();
+    let manager = unsafe { HwExecManager::alloc_uninit() };
+    assert!(!manager.is_null());
+    let hw = unsafe { &mut *manager };
+    let g = hw.next_rm_handle;
+    let packets = [
+        (0xa06c, g, 234),
+        (0xca6f, g + 1, g),
+        (STATIC_GR, 999, 0),
+        (0xa06c, g + 2, 234),
+        (0xca6f, g + 3, g + 2),
+        (STATIC_GR, 999, 0),
+        (PROMOTE, 999, 0),
+    ];
+    // The second channel needs two pages for ID 3 and no longer requests IDs 4 or 5.
+    gr_replies(
+        &mut f,
+        g,
+        &packets,
+        Some(6),
+        true,
+        &[[4096; 3], [4097, 0, 0]],
+    );
+    let s = unsafe { &mut *f.session };
+    gr_setup(s, hw);
+    hw.gr_global.queried = false;
+    hw.vaspaces[0].next_gr_va = KMD_GR_VA_BASE;
+    s.static_info.fb_length = GR_RESERVE + 8191;
+    let old = EXP_GIVEN.replace(Some(EXP_OLD_LAYOUT));
+    f.bar.write32(NV_PGSP_QUEUE_TAIL_0, 3);
+    // Ten allocations for the private queue, then ID 4 succeeds and ID 5 fails.
+    crate::host::fail_allocation(12);
+    assert_eq!(
+        unsafe { hw.ensure_channel_live(s, &mut f.bar, 11, 0, 0, 9) },
+        None
+    );
+    crate::host::fail_allocation(0);
+    assert_eq!(f.bar.read32(NV_PGSP_QUEUE_HEAD_0), 3);
+    assert!(!hw.gr_global.queried);
+    assert_eq!(hw.gr_global.vram_pa[0], GR_RESERVE);
+    assert!(hw.gr_global.bufs[1].is_some() && hw.gr_global.bufs[2].is_none());
+    assert!(hw.vaspaces[0].global_gr_vas.iter().all(|&va| va == 0));
+
+    f.bar.write32(NV_PGSP_QUEUE_TAIL_0, packets.len() as u32);
+    assert_eq!(
+        unsafe { hw.ensure_channel_live(s, &mut f.bar, 12, 0, 0, 9) },
+        None
+    );
+    EXP_GIVEN.set(old);
+    assert_eq!(f.bar.read32(NV_PGSP_QUEUE_HEAD_0), packets.len() as u32);
+    assert!(hw.gr_global.queried);
+    assert_eq!(hw.gr_global.vram_pa[0], 0);
+    assert!(hw.gr_global.bufs[0].is_some() && hw.gr_global.bufs[1].is_none());
+    assert_eq!(hw.vaspaces[0].global_gr_vas[0], KMD_GR_VA_BASE);
+    let pt = hw.vaspaces[0].kmd_gr_pts[0].as_ref().unwrap();
+    let words = unsafe { pt.as_bytes() }.as_chunks::<8>().0;
+    assert_eq!(u64::from_le_bytes(words[0]), 0x10695);
+    assert_eq!(u64::from_le_bytes(words[1]), 0x11695);
+    unsafe {
+        core::ptr::drop_in_place(manager);
+        ExFreePoolWithTag(manager.cast(), NVWIN_POOL_TAG);
+    }
+    drop(f);
+    assert_eq!(crate::host::pool_balance(), before);
+}
+
+#[test]
+fn lazy_group_starts_only_after_both_tokens() {
+    use crate::hw_exec::{HwExecManager, Materialized, EXP_GIVEN};
+    use nv_win_core::fifo::NV_VIRTUAL_FUNCTION_DOORBELL_BAR0 as BELL;
+    #[derive(PartialEq)]
+    enum Case {
+        Success,
+        DenySecond,
+        StaleSession,
+        FailedGuest,
+    }
+    use Case::*;
+    for case in [Success, DenySecond, StaleSession, FailedGuest] {
+        let before = crate::host::pool_balance();
+        let mut f = Fixture::with_bar(0x1000000);
+        let manager = unsafe { HwExecManager::alloc_uninit() };
+        assert!(!manager.is_null());
+        let hw = unsafe { &mut *manager };
+        let g = hw.next_rm_handle;
+        let mut packets = graphics_group(g, g + 2);
+        packets.push((ENABLE, g, 0));
+        let primary = packets.len();
+        packets.push((SHARE, g + 8, g));
+        packets.extend(graphics_channel(g, g + 9));
+        packets.extend(graphics_channel(g, g + 15));
+        let second_token = packets.len() - 1;
+        // Even an unexpected schedule gets a reply, so an extra send is visible.
+        packets.push((ENABLE, g, 0));
+        gr_replies(
+            &mut f,
+            g,
+            &packets,
+            (case == DenySecond).then_some(second_token),
+            true,
+            &[],
+        );
+        let s = unsafe { &mut *f.session };
+        gr_setup(s, hw);
+        let old = EXP_GIVEN.replace(Some(0));
+        crate::host::script_reply_tail(Some(packets.len() as u32));
+        assert_eq!(
+            unsafe { hw.ensure_channel_live(s, &mut f.bar, 11, 3, 0, 6) },
+            Some(0)
+        );
+        assert_eq!(f.bar.read32(NV_PGSP_QUEUE_HEAD_0), primary as u32);
+        assert_eq!(hw.channels[0].lazy_pending, 6);
+        match case {
+            StaleSession => s.static_info.internal_subdevice += 1,
+            FailedGuest => {
+                hw.quarantined_member_for_test(1, 0);
+                hw.channels[1].lazy_failed = 2;
+            }
+            _ => {}
+        }
+        f.bar.write32(BELL, 0);
+        let result = unsafe { hw.materialize_members(Some(s), &mut f.bar, 0, 6) };
+        crate::host::script_reply_tail(None);
+        EXP_GIVEN.set(old);
+        let ch = &hw.channels[0];
+        assert_eq!(ch.lazy_pending, 0);
+        let sent = f.bar.read32(NV_PGSP_QUEUE_HEAD_0) as usize;
+        if matches!(case, StaleSession | FailedGuest) {
+            assert_eq!(sent, primary);
+            assert_eq!(ch.siblings[0].chan_handle, 0);
+        } else {
+            assert_ne!(ch.siblings[0].work_submit_token, 0);
+            assert_ne!(ch.siblings[1].chan_handle, 0);
+            assert_eq!(ch.siblings[1].work_submit_token == 0, case == DenySecond);
+            assert_eq!(sent, packets.len() - usize::from(case == DenySecond));
+        }
+        if case != Success {
+            assert_eq!(result, Materialized::Failed);
+            assert_eq!(ch.lazy_failed, 6);
+            assert_eq!(f.bar.read32(BELL), 0);
+        } else {
+            assert_eq!(result, Materialized::Ready);
+            assert_eq!(ch.lazy_failed, 0);
+            assert_eq!(f.bar.read32(BELL), ch.siblings[1].work_submit_token);
+        }
+        for sib in &ch.siblings[..2] {
+            assert_eq!(sib.ready, case == Success);
+            assert_eq!(sib.gp_put, u32::from(case == Success));
+        }
+        unsafe {
+            core::ptr::drop_in_place(manager);
+            ExFreePoolWithTag(manager.cast(), NVWIN_POOL_TAG);
+        }
+        drop(f);
+        assert_eq!(crate::host::pool_balance(), before);
     }
 }
 
@@ -2830,6 +3325,19 @@ fn gr_construction_orders_member_tokens() {
     for stop in 0..4 {
         gr_token_failure(stop, None);
     }
+}
+
+// The layout that is on without a `Trial` key (2562): the context channel
+// is on a share of its group, its sibling channels on a second one. The
+// requests are those of the old layout with the two shares added, each
+// before the first channel that names it.
+#[test]
+fn the_default_layout_asks_for_a_share_before_the_channels_that_name_it() {
+    DEFAULT_LAYOUT.set(true);
+    for stop in 0..4 {
+        gr_token_failure(stop, None);
+    }
+    DEFAULT_LAYOUT.set(false);
 }
 
 #[test]
@@ -2944,6 +3452,7 @@ fn gr_release(
     group: u32,
     first: u32,
     fail: usize,
+    global_pages: usize,
 ) {
     use nv_win_core::gpu::gsp_rpc::{unpack_message_620, FreePayload, RmControlHeader};
     let a = group + 1;
@@ -3029,7 +3538,7 @@ fn gr_release(
         // of queue pages and MAIN/PATCH stay until the invalidate is
         // reported complete.
         assert_eq!(before - crate::host::pool_balance(), 4 + 2 * 3);
-        assert_eq!(queue_pages(hw), 0);
+        assert_eq!(queue_pages(hw), global_pages);
         let held = crate::host::pool_balance();
         hw.settle_private(0, &mut f.bar);
         assert_eq!(crate::host::pool_balance(), held);
@@ -3039,8 +3548,630 @@ fn gr_release(
         hw.settle_private(0, &mut Settled);
         assert_eq!(held - crate::host::pool_balance(), 3 + 2 + 2 * 3 + 1);
         assert_eq!(hw.slot_reservations(0), (0, 0));
-        retire_private_directory(hw, f, 0);
+        retire_private_directory(hw, f, global_pages);
     }
+}
+
+std::thread_local! {
+    // Replace the scripted release of `gr_construction` by `hung_release`.
+    static HUNG_RELEASE: core::cell::Cell<Option<Hung>> = const { core::cell::Cell::new(None) };
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Hung {
+    /// Issue 277 as measured: `HwHung` logged, DestroyContext, the first
+    /// stop gets no reply, then the timeout reset finds a firmware that
+    /// answers again.
+    Logged,
+    /// The same without `HwHung`: the waiting stop gets no reply.
+    Unlogged,
+    /// The firmware answers and refuses every stop and the eviction of a
+    /// channel known hung: the objects are freed all the same.
+    RefusedStops,
+    /// The firmware answers the retry but refuses the channel free.
+    RefusedFree,
+    /// The idle holder of a group is ended after its last member, inside a
+    /// bounded pass: its release is cut short by the same bound.
+    HolderOutOfTime,
+    /// Two quarantined channels: the first asked about gets no reply, and
+    /// the pass goes on to the second.
+    SkippedSilent,
+    /// Three quarantined channels and a firmware that stays silent: the
+    /// next pass starts after the first silent one, so the third is asked.
+    RotatedScan,
+    /// The pass's time is used up in the middle of a release that the
+    /// firmware answers: nothing more is sent, and the next pass resumes.
+    OutOfTime,
+    /// The retry's channel free gets no reply, the firmware frees the
+    /// channel afterwards, and the repeated free finds no object.
+    DelayedFree,
+    /// The channel owns a group in which a channel of another context is
+    /// quarantined: the owner is its holder, quarantined with it by the
+    /// timeout path, and asked about only after the member is gone.
+    HeldGroup,
+    /// The last quarantined member is released and its holder, which was
+    /// not quarantined, gets no reply: one request in that call, no more.
+    SilentHolder,
+}
+
+/// The release script of the three-channel group: (function, payload).
+fn release_script(group: u32, immediate: u8) -> std::vec::Vec<(u32, std::vec::Vec<u8>)> {
+    use nv_win_core::gpu::gsp_rpc::{FreePayload, RmControlHeader};
+    let (a, b, c) = (group + 1, group + 7, group + 9);
+    let mut script = std::vec::Vec::new();
+    let mut buf = [0; 64];
+    for channel in [c, b, a] {
+        let n = RmControlHeader::request(123, channel, 0xa06f0112, 1, 0)
+            .encode(&[immediate], &mut buf)
+            .unwrap();
+        script.push((func::GSP_RM_CONTROL, buf[..n].to_vec()));
+    }
+    let eviction = [1u32, 123, 0, 123, a].map(u32::to_le_bytes);
+    let n = RmControlHeader::request(123, 999, 0x2080012c, 20, 0)
+        .encode(eviction.as_flattened(), &mut buf)
+        .unwrap();
+    script.push((func::GSP_RM_CONTROL, buf[..n].to_vec()));
+    for (parent, object) in [
+        (a, a + 5),
+        (a, a + 4),
+        (a, a + 2),
+        (a, a + 3),
+        (a, a + 1),
+        (group, a),
+        (c, c + 1),
+        (group, c),
+        (b, b + 1),
+        (group, b),
+        (234, group),
+    ] {
+        let n = FreePayload {
+            client: 123,
+            parent,
+            object,
+            status: 0,
+        }
+        .encode(&mut buf)
+        .unwrap();
+        script.push((func::FREE, buf[..n].to_vec()));
+    }
+    script
+}
+
+/// Checks that the commands from `first` on are exactly `expected`.
+fn sent_matches(f: &Fixture, first: u32, expected: &[(u32, std::vec::Vec<u8>)]) {
+    use nv_win_core::gpu::gsp_rpc::unpack_message_620;
+    let s = unsafe { &*f.session };
+    assert_eq!(
+        f.bar.read32(NV_PGSP_QUEUE_HEAD_0),
+        first + expected.len() as u32
+    );
+    let bytes = unsafe { s.shm_dma.as_ref().unwrap().as_bytes() };
+    for (i, (func, body)) in expected.iter().enumerate() {
+        let seq = first + i as u32;
+        let off = s.queues.cmdq_entry(seq) as usize;
+        let (_, rpc, payload) =
+            unpack_message_620(&bytes[off..off + MSG_PAGE_BYTES], false).unwrap();
+        assert_eq!((rpc.sequence, rpc.function), (seq, *func), "index {i}");
+        assert_eq!(payload, body, "index {i}");
+    }
+}
+
+fn hung_release(
+    manager: *mut crate::hw_exec::HwExecManager,
+    f: &mut Fixture,
+    group: u32,
+    first: u32,
+    case: Hung,
+) {
+    use crate::hw_exec::HwExecManager;
+    use core::sync::atomic::Ordering;
+    let hw = unsafe { &mut *manager };
+    let s = unsafe { &mut *f.session };
+    let before = crate::host::pool_balance();
+    let reply = |f: &mut Fixture, seq: u32, entry: &(u32, std::vec::Vec<u8>), result: u32| {
+        let mut rpc = RpcHeader::request(entry.0, entry.1.len() as u32, seq, 0);
+        rpc.rpc_result = result;
+        pack_message_620(f.page(seq), NVDM_TYPE_RM_RPC, &rpc, &entry.1, false, None).unwrap();
+    };
+    let forced = release_script(group, 1);
+    if case == Hung::SilentHolder {
+        hw.quarantined_member_for_test(9, 0);
+        unsafe { hw.destroy_channel(Some(s), &mut f.bar, u64::MAX, 11) };
+        assert!(hw.channels[0].orphan && !hw.channels[0].stuck);
+        // The member goes without a request (its objects are gone). The
+        // holder ends with it, and its first stop gets no reply: it is
+        // quarantined, and this call does not ask about it again.
+        let waiting = release_script(group, 0);
+        crate::host::script_reply_tail(Some(first));
+        assert_eq!(
+            unsafe { hw.recover_stuck(Some(s), &mut f.bar, u64::MAX) },
+            (1, 1)
+        );
+        sent_matches(f, first, &waiting[..1]);
+        assert_eq!(f.bar.read32(NV_PGSP_QUEUE_HEAD_0), first + 1);
+        assert!(!hw.channels[9].in_use);
+        assert!(hw.channels[0].in_use && hw.channels[0].stuck);
+        assert_eq!(hw.stuck_channels(), 1);
+        // The firmware comes back: the late reply is dropped by sequence
+        // and the next call releases the holder.
+        reply(f, first, &waiting[0], 0);
+        f.bar.write32(NV_PGSP_QUEUE_TAIL_0, first + 1);
+        let base = first + 1;
+        for (i, entry) in forced.iter().enumerate() {
+            reply(f, base + i as u32, entry, 0);
+        }
+        crate::host::script_reply_tail(Some(base + forced.len() as u32));
+        assert_eq!(
+            unsafe { hw.recover_stuck(Some(s), &mut f.bar, u64::MAX) },
+            (1, 1)
+        );
+        crate::host::script_reply_tail(None);
+        sent_matches(f, base, &forced);
+        assert!(!hw.channels[0].in_use && hw.stuck_channels() == 0);
+        return;
+    }
+    if case == Hung::HeldGroup {
+        // A channel of another context joined this group, and its release
+        // did not finish: quarantined, still a member in RM.
+        let guest = 9;
+        let g = &mut hw.channels[guest];
+        g.in_use = true;
+        g.stuck = true;
+        g.node_ordinal = 4;
+        g.tsg_handle = group;
+        g.guest_of = 1;
+        // DestroyContext of the owner: the holder of the group, nothing of
+        // it is stopped or freed (it was idle).
+        unsafe { hw.destroy_channel(Some(s), &mut f.bar, u64::MAX, 11) };
+        let ch = &hw.channels[0];
+        assert!(ch.in_use && ch.orphan && !ch.stuck && !ch.unfinished());
+        assert_eq!((hw.stuck_channels(), hw.has_guests(0)), (1, true));
+        // Timeout recovery comes for the group: the holder is quarantined
+        // with its member, and neither is live work.
+        unsafe { hw.destroy_slot(Some(s), &mut f.bar, u64::MAX, 0, true) };
+        let ch = &hw.channels[0];
+        assert!(ch.in_use && ch.orphan && ch.stuck && !ch.unfinished());
+        assert!(ch.userd_dma.is_some() && ch.tsg_handle == group);
+        assert_eq!(hw.stuck_channels(), 2);
+        // While the member is there the holder is not asked about: the
+        // group cannot be freed under it. The member's own retry is
+        // refused on the host here (it has no session identity).
+        assert_eq!(
+            unsafe { hw.recover_stuck(Some(s), &mut f.bar, u64::MAX) },
+            (2, 0)
+        );
+        assert!(!unsafe { HwExecManager::teardown_and_free(manager, Some(s), &mut f.bar) });
+        assert_eq!(f.bar.read32(NV_PGSP_QUEUE_HEAD_0), first);
+        assert_eq!(crate::host::pool_balance(), before);
+        // The member is released: the next pass releases the holder, with
+        // immediate stops, and the group with it.
+        hw.channels[guest].in_use = false;
+        hw.channels[guest].stuck = false;
+        hw.channels[guest].guest_of = 0;
+        for (i, entry) in forced.iter().enumerate() {
+            reply(f, first + i as u32, entry, 0);
+        }
+        crate::host::script_reply_tail(Some(first + forced.len() as u32));
+        assert_eq!(
+            unsafe { hw.recover_stuck(Some(s), &mut f.bar, u64::MAX) },
+            (1, 1)
+        );
+        crate::host::script_reply_tail(None);
+        sent_matches(f, first, &forced);
+        let ch = &hw.channels[0];
+        assert!(!ch.in_use && !ch.stuck && !ch.orphan && ch.userd_dma.is_none());
+        assert_eq!(hw.stuck_channels(), 0);
+        return;
+    }
+    if case == Hung::HolderOutOfTime {
+        // DestroyContext of the owner while a member of another context is
+        // in the group: the idle holder stays.
+        let guest = 9;
+        let g = &mut hw.channels[guest];
+        g.in_use = true;
+        g.stuck = true;
+        g.node_ordinal = 4;
+        g.tsg_handle = group;
+        g.guest_of = 1;
+        unsafe { hw.destroy_channel(Some(s), &mut f.bar, u64::MAX, 11) };
+        assert!(hw.channels[0].orphan && !hw.channels[0].stuck);
+        // The member is gone. The pass that released it ends the holder
+        // under the pass's bound, as `recover_stuck_within` sets it; the
+        // firmware would answer every request.
+        hw.channels[guest].in_use = false;
+        hw.channels[guest].stuck = false;
+        hw.channels[guest].guest_of = 0;
+        let waiting = release_script(group, 0);
+        for (i, entry) in waiting.iter().enumerate() {
+            reply(f, first + i as u32, entry, 0);
+        }
+        crate::host::script_reply_tail(Some(first + waiting.len() as u32));
+        let deadline = crate::hw_exec::now_us() + OUT_OF_TIME_US;
+        unsafe { hw.end_group_until(Some(s), &mut f.bar, u64::MAX, Some(0), 11, deadline) };
+        // Cut short between two requests: the holder is quarantined, not
+        // released without a bound.
+        let sent = (f.bar.read32(NV_PGSP_QUEUE_HEAD_0) - first) as usize;
+        assert!(sent < waiting.len(), "sent {sent}");
+        let ch = &hw.channels[0];
+        assert!(ch.in_use && ch.stuck && ch.userd_dma.is_some());
+        assert_eq!(hw.stuck_channels(), 1);
+        crate::host::script_reply_tail(None);
+        // What is left is for later passes; teardown keeps the tree.
+        assert!(!unsafe { HwExecManager::teardown_and_free(manager, None, &mut f.bar) });
+        return;
+    }
+    if case == Hung::RefusedStops {
+        // Known hung: the stops are immediate, and their status and the
+        // eviction's are not a gate (stock frees without any stop).
+        hw.channels[0].hung_logged.store(1, Ordering::Release);
+        for (i, entry) in forced.iter().enumerate() {
+            reply(f, first + i as u32, entry, if i < 4 { 0x56 } else { 0 });
+        }
+        crate::host::script_reply_tail(Some(first + forced.len() as u32));
+        unsafe { hw.destroy_channel(Some(s), &mut f.bar, u64::MAX, 11) };
+        crate::host::script_reply_tail(None);
+        sent_matches(f, first, &forced);
+        assert!(!hw.channels[0].in_use && hw.stuck_channels() == 0);
+        return;
+    }
+    // DestroyContext on the hung engine. The firmware does not answer the
+    // first stop (measured: 506 ms on the first member, 0xa06f0112).
+    let waiting = release_script(group, 0);
+    let stop = if case == Hung::Unlogged {
+        &waiting[0]
+    } else {
+        hw.channels[0].hung_logged.store(1, Ordering::Release);
+        &forced[0]
+    };
+    crate::host::script_reply_tail(Some(first));
+    unsafe { hw.destroy_channel(Some(s), &mut f.bar, u64::MAX, 11) };
+    // One request, one timeout: the other two stops are not sent.
+    sent_matches(f, first, core::slice::from_ref(stop));
+    let ch = &hw.channels[0];
+    assert!(ch.in_use && ch.stuck && !ch.ready);
+    assert_eq!((ch.context_handle, ch.stuck_context), (0, 11));
+    assert!(ch.userd_dma.is_some() && ch.tsg_handle == group);
+    assert_eq!(hw.stuck_channels(), 1);
+    assert!(hw.find_channel(11).is_none());
+    assert_eq!(crate::host::pool_balance(), before);
+    // The context is gone: a second destroy finds nothing and asks nothing.
+    unsafe { hw.destroy_channel(Some(s), &mut f.bar, u64::MAX, 11) };
+    assert_eq!(f.bar.read32(NV_PGSP_QUEUE_HEAD_0), first + 1);
+    if case == Hung::RotatedScan {
+        let fake = |hw: &mut HwExecManager, slot: usize| {
+            let other = group + 0x100 * slot as u32;
+            hw.quarantined_member_for_test(slot, 0);
+            hw.channels[slot].guest_of = 0;
+            hw.channels[slot].tsg_handle = other;
+            let mut buf = [0u8; 16];
+            let n = nv_win_core::gpu::gsp_rpc::FreePayload {
+                client: 123,
+                parent: 234,
+                object: other,
+                status: 0,
+            }
+            .encode(&mut buf)
+            .unwrap();
+            (func::FREE, buf[..n].to_vec())
+        };
+        let free9 = fake(hw, 9);
+        let free12 = fake(hw, 12);
+        // A silent firmware: slots 0 and 9 are asked, and the pass ends at
+        // the second request without a reply. Slot 12 is not reached.
+        assert_eq!(
+            unsafe { hw.recover_stuck(Some(s), &mut f.bar, u64::MAX) },
+            (3, 0)
+        );
+        sent_matches(f, first + 1, &[forced[0].clone(), free9.clone()]);
+        // Still silent: the pass starts after slot 0, so slot 12 has its
+        // turn and slot 0 waits.
+        assert_eq!(
+            unsafe { hw.recover_stuck(Some(s), &mut f.bar, u64::MAX) },
+            (3, 0)
+        );
+        sent_matches(f, first + 3, &[free9.clone(), free12.clone()]);
+        assert_eq!(hw.stuck_channels(), 3);
+        // The firmware comes back: the five late replies are dropped by
+        // sequence. The pass starts after slot 9: 12, then 0, then 9.
+        for (i, entry) in [stop, &forced[0], &free9, &free9, &free12]
+            .into_iter()
+            .enumerate()
+        {
+            reply(f, first + i as u32, entry, 0);
+        }
+        f.bar.write32(NV_PGSP_QUEUE_TAIL_0, first + 5);
+        let base = first + 5;
+        let mut all = std::vec![free12];
+        all.extend_from_slice(&forced);
+        all.push(free9);
+        for (i, entry) in all.iter().enumerate() {
+            reply(f, base + i as u32, entry, 0);
+        }
+        crate::host::script_reply_tail(Some(base + all.len() as u32));
+        assert_eq!(
+            unsafe { hw.recover_stuck(Some(s), &mut f.bar, u64::MAX) },
+            (3, 3)
+        );
+        crate::host::script_reply_tail(None);
+        sent_matches(f, base, &all);
+        assert_eq!(hw.stuck_channels(), 0);
+        return;
+    }
+    if case == Hung::OutOfTime {
+        // The firmware answers again: the late stop reply, then every
+        // request of the release in step.
+        reply(f, first, stop, 0);
+        f.bar.write32(NV_PGSP_QUEUE_TAIL_0, first + 1);
+        let base = first + 1;
+        for (i, entry) in forced.iter().enumerate() {
+            reply(f, base + i as u32, entry, 0);
+        }
+        crate::host::script_reply_tail(Some(base + forced.len() as u32));
+        // A pass with almost no time: it ends between two requests that
+        // would both have been answered.
+        assert_eq!(
+            unsafe { hw.recover_stuck_within(Some(s), &mut f.bar, u64::MAX, OUT_OF_TIME_US) },
+            (1, 0)
+        );
+        let sent = (f.bar.read32(NV_PGSP_QUEUE_HEAD_0) - base) as usize;
+        assert!(sent > 0 && sent < forced.len(), "sent {sent}");
+        sent_matches(f, base, &forced[..sent]);
+        assert!(hw.channels[0].in_use && hw.channels[0].stuck);
+        // The next passes resume where the last one ended: what was
+        // answered (stops, eviction, frees) is not sent again, so passes
+        // this short still reach the end, one after the other.
+        let mut passes = 1;
+        while hw.stuck_channels() != 0 {
+            let before = f.bar.read32(NV_PGSP_QUEUE_HEAD_0);
+            let r =
+                unsafe { hw.recover_stuck_within(Some(s), &mut f.bar, u64::MAX, OUT_OF_TIME_US) };
+            passes += 1;
+            assert!(passes < 30 && f.bar.read32(NV_PGSP_QUEUE_HEAD_0) > before);
+            assert_eq!(r.0, 1);
+        }
+        assert!(passes > 2, "passes {passes}");
+        crate::host::script_reply_tail(None);
+        sent_matches(f, base, &forced);
+        assert!(!hw.channels[0].in_use && hw.stuck_channels() == 0);
+        return;
+    }
+    if case == Hung::SkippedSilent {
+        // A second quarantined channel in a later slot, in a group of its
+        // own; all that is left of it in the firmware is that group.
+        let other = group + 0x100;
+        hw.quarantined_member_for_test(9, 0);
+        hw.channels[9].guest_of = 0;
+        hw.channels[9].tsg_handle = other;
+        let mut buf = [0u8; 16];
+        let n = nv_win_core::gpu::gsp_rpc::FreePayload {
+            client: 123,
+            parent: 234,
+            object: other,
+            status: 0,
+        }
+        .encode(&mut buf)
+        .unwrap();
+        let free = (func::FREE, buf[..n].to_vec());
+        // The firmware does not answer the stop for slot 0 within its wait
+        // (request first + 1). The free for slot 9 (first + 2) is answered,
+        // after the two stop replies that come late and are dropped by
+        // sequence. The pass does not end at the missing reply.
+        reply(f, first, stop, 0);
+        reply(f, first + 1, &forced[0], 0);
+        reply(f, first + 2, &free, 0);
+        crate::host::script_reply_jump(first + 3);
+        assert_eq!(
+            unsafe { hw.recover_stuck(Some(s), &mut f.bar, u64::MAX) },
+            (2, 1)
+        );
+        sent_matches(f, first + 1, &[forced[0].clone(), free]);
+        assert!(hw.channels[0].in_use && hw.channels[0].stuck);
+        assert!(!hw.channels[9].in_use);
+        assert_eq!(hw.stuck_channels(), 1);
+        // The firmware answers for slot 0 as well.
+        let base = first + 3;
+        for (i, entry) in forced.iter().enumerate() {
+            reply(f, base + i as u32, entry, 0);
+        }
+        crate::host::script_reply_tail(Some(base + forced.len() as u32));
+        assert_eq!(
+            unsafe { hw.recover_stuck(Some(s), &mut f.bar, u64::MAX) },
+            (1, 1)
+        );
+        crate::host::script_reply_tail(None);
+        sent_matches(f, base, &forced);
+        assert!(!hw.channels[0].in_use && hw.stuck_channels() == 0);
+        return;
+    }
+    // A retry against a firmware that is still silent costs one request
+    // and leaves the quarantine as it is. It is always immediate.
+    assert_eq!(
+        unsafe { hw.recover_stuck(Some(s), &mut f.bar, u64::MAX) },
+        (1, 0)
+    );
+    sent_matches(f, first + 1, &forced[..1]);
+    assert!(hw.channels[0].in_use && hw.channels[0].stuck);
+    assert_eq!(crate::host::pool_balance(), before);
+    // Teardown keeps the tree while a channel is quarantined.
+    assert!(!unsafe { HwExecManager::teardown_and_free(manager, Some(s), &mut f.bar) });
+    sent_matches(f, first + 2, &forced[..1]);
+    // The firmware comes back: the three late stop replies arrive first
+    // and are dropped by sequence, then every request is answered.
+    for i in 0..3 {
+        reply(f, first + i, stop, 0);
+    }
+    f.bar.write32(NV_PGSP_QUEUE_TAIL_0, first + 3);
+    let base = first + 3;
+    let fail = if case == Hung::RefusedFree {
+        9
+    } else {
+        usize::MAX
+    };
+    if case == Hung::DelayedFree {
+        // Nine requests answered, the channel free (index 9) is not.
+        for (i, entry) in forced.iter().take(9).enumerate() {
+            reply(f, base + i as u32, entry, 0);
+        }
+        crate::host::script_reply_tail(Some(base + 9));
+        assert_eq!(
+            unsafe { hw.recover_stuck(Some(s), &mut f.bar, u64::MAX) },
+            (1, 0)
+        );
+        sent_matches(f, base, &forced[..10]);
+        let ch = &hw.channels[0];
+        assert!(ch.in_use && ch.stuck && ch.userd_dma.is_some());
+        assert_eq!((ch.compute_handle, ch.chan_handle), (0, group + 1));
+        // The late success arrives and is dropped by sequence. The free is
+        // sent again and finds no object (0x57): the channel is gone, and
+        // the pass goes on to the other members and the group. The stops
+        // and the eviction were answered and are not sent again.
+        reply(f, base + 9, &forced[9], 0);
+        let next = base + 10;
+        let again = forced[9..].to_vec();
+        for (i, entry) in again.iter().enumerate() {
+            reply(f, next + i as u32, entry, if i == 0 { 0x57 } else { 0 });
+        }
+        crate::host::script_reply_tail(Some(next + again.len() as u32));
+        assert_eq!(
+            unsafe { hw.recover_stuck(Some(s), &mut f.bar, u64::MAX) },
+            (1, 1)
+        );
+        sent_matches(f, next, &again);
+        crate::host::script_reply_tail(None);
+        let ch = &hw.channels[0];
+        assert!(!ch.in_use && !ch.stuck && ch.userd_dma.is_none());
+        assert_eq!(hw.stuck_channels(), 0);
+        return;
+    }
+    let sent = forced.len().min(fail.saturating_add(1));
+    for (i, entry) in forced.iter().take(sent).enumerate() {
+        reply(f, base + i as u32, entry, if i == fail { 0x56 } else { 0 });
+    }
+    crate::host::script_reply_tail(Some(base + sent as u32));
+    let result = unsafe { hw.recover_stuck(Some(s), &mut f.bar, u64::MAX) };
+    sent_matches(f, base, &forced[..sent]);
+    if case == Hung::RefusedFree {
+        // Answered and refused: still quarantined, memory kept, and the
+        // children already freed are not freed twice on the next pass.
+        assert_eq!(result, (1, 0));
+        let ch = &hw.channels[0];
+        assert!(ch.in_use && ch.stuck && ch.userd_dma.is_some());
+        assert_eq!((ch.compute_handle, ch.chan_handle), (0, group + 1));
+        let next = base + sent as u32;
+        // The stops and the eviction were answered and are not repeated;
+        // the five children that are gone are skipped.
+        let again = forced[9..].to_vec();
+        for (i, entry) in again.iter().enumerate() {
+            reply(f, next + i as u32, entry, 0);
+        }
+        crate::host::script_reply_tail(Some(next + again.len() as u32));
+        assert_eq!(
+            unsafe { hw.recover_stuck(Some(s), &mut f.bar, u64::MAX) },
+            (1, 1)
+        );
+        sent_matches(f, next, &again);
+    } else {
+        assert_eq!(result, (1, 1));
+    }
+    crate::host::script_reply_tail(None);
+    let ch = &hw.channels[0];
+    assert!(!ch.in_use && !ch.stuck && ch.userd_dma.is_none());
+    assert_eq!((ch.stuck_context, hw.stuck_channels()), (0, 0));
+    assert!(before > crate::host::pool_balance());
+    assert!(hw.vaspaces[0].in_use);
+}
+
+#[test]
+fn a_stop_without_a_reply_quarantines_the_channel_and_a_later_pass_releases_it() {
+    let before = crate::host::pool_balance();
+    for case in [Hung::Logged, Hung::Unlogged] {
+        HUNG_RELEASE.set(Some(case));
+        gr_token_failure(3, None);
+        HUNG_RELEASE.set(None);
+        assert_eq!(crate::host::pool_balance(), before, "{case:?}");
+    }
+}
+
+#[test]
+fn a_channel_known_hung_is_freed_when_its_stops_are_refused() {
+    let before = crate::host::pool_balance();
+    HUNG_RELEASE.set(Some(Hung::RefusedStops));
+    gr_token_failure(3, None);
+    HUNG_RELEASE.set(None);
+    assert_eq!(crate::host::pool_balance(), before);
+}
+
+#[test]
+fn a_refused_free_keeps_the_quarantine_and_the_next_pass_resumes() {
+    let before = crate::host::pool_balance();
+    HUNG_RELEASE.set(Some(Hung::RefusedFree));
+    gr_token_failure(3, None);
+    HUNG_RELEASE.set(None);
+    assert_eq!(crate::host::pool_balance(), before);
+}
+
+#[test]
+fn a_free_answered_late_is_not_asked_for_forever() {
+    let before = crate::host::pool_balance();
+    HUNG_RELEASE.set(Some(Hung::DelayedFree));
+    gr_token_failure(3, None);
+    HUNG_RELEASE.set(None);
+    assert_eq!(crate::host::pool_balance(), before);
+}
+
+#[test]
+fn a_pass_skips_a_channel_that_gets_no_reply_and_asks_the_others() {
+    let before = crate::host::pool_balance();
+    HUNG_RELEASE.set(Some(Hung::SkippedSilent));
+    gr_token_failure(3, None);
+    HUNG_RELEASE.set(None);
+    assert_eq!(crate::host::pool_balance(), before);
+}
+
+#[test]
+fn a_silent_channel_does_not_keep_the_later_ones_from_their_turn() {
+    let before = crate::host::pool_balance();
+    HUNG_RELEASE.set(Some(Hung::RotatedScan));
+    gr_token_failure(3, None);
+    HUNG_RELEASE.set(None);
+    assert_eq!(crate::host::pool_balance(), before);
+}
+
+/// Microseconds of the host test clock, which moves with every reading.
+const OUT_OF_TIME_US: u64 = 30;
+
+#[test]
+fn a_pass_out_of_time_sends_nothing_more_and_the_next_one_resumes() {
+    let before = crate::host::pool_balance();
+    HUNG_RELEASE.set(Some(Hung::OutOfTime));
+    gr_token_failure(3, None);
+    HUNG_RELEASE.set(None);
+    assert_eq!(crate::host::pool_balance(), before);
+}
+
+#[test]
+fn a_quarantined_member_keeps_its_group_holder_until_it_is_released() {
+    let before = crate::host::pool_balance();
+    HUNG_RELEASE.set(Some(Hung::HeldGroup));
+    gr_token_failure(3, None);
+    HUNG_RELEASE.set(None);
+    assert_eq!(crate::host::pool_balance(), before);
+}
+
+#[test]
+fn a_holder_ended_inside_a_bounded_pass_is_cut_short_by_the_bound() {
+    HUNG_RELEASE.set(Some(Hung::HolderOutOfTime));
+    gr_token_failure(3, None);
+    HUNG_RELEASE.set(None);
+}
+
+#[test]
+fn a_holder_that_gets_no_reply_is_asked_once_in_a_recovery_call() {
+    let before = crate::host::pool_balance();
+    HUNG_RELEASE.set(Some(Hung::SilentHolder));
+    gr_token_failure(3, None);
+    HUNG_RELEASE.set(None);
+    assert_eq!(crate::host::pool_balance(), before);
 }
 
 #[test]
@@ -3220,7 +4351,6 @@ fn unresolved_directory_allocation_blocks_reuse_and_a_second_request() {
         mmu::Aperture,
     };
     for fault in [
-        Construction::OuterError,
         Construction::Invalid,
         Construction::WrongOwner(1),
         Construction::Lost,
@@ -3513,8 +4643,7 @@ fn adapter_slots_outnumber_and_do_not_select_the_slots_of_an_address_space() {
     va.kmd_pd0_dma = Some(private_pd0());
     // Another address space holds every table slot the old table had,
     // and with them all of its own slots.
-    for i in 0..MAX_VA_CHANNELS {
-        let ch = &mut hw.channels[i];
+    for (i, ch) in hw.channels[..MAX_VA_CHANNELS].iter_mut().enumerate() {
         ch.in_use = true;
         ch.vaspace_idx = 1;
         ch.va_slot = i;
@@ -3537,10 +4666,10 @@ fn adapter_slots_outnumber_and_do_not_select_the_slots_of_an_address_space() {
     // pages and the slot wait for an invalidate this BAR never completes.
     assert_eq!(queue_pages(hw), 96);
     // With every table slot taken nothing is sent, mapped or allocated.
-    for i in MAX_VA_CHANNELS..own {
-        hw.channels[i].in_use = true;
-        hw.channels[i].vaspace_idx = 2;
-        hw.channels[i].va_slot = i % MAX_VA_CHANNELS;
+    for (offset, ch) in hw.channels[MAX_VA_CHANNELS..own].iter_mut().enumerate() {
+        ch.in_use = true;
+        ch.vaspace_idx = 2;
+        ch.va_slot = (MAX_VA_CHANNELS + offset) % MAX_VA_CHANNELS;
     }
     let held = crate::host::pool_balance();
     let handle = hw.next_rm_handle;
@@ -3718,4 +4847,3539 @@ fn private_slot_returns_after_a_completed_invalidate() {
         ExFreePoolWithTag(manager.cast(), NVWIN_POOL_TAG);
     }
     assert_eq!(crate::host::pool_balance(), before);
+}
+
+#[test]
+fn a_spent_control_budget_sends_nothing() {
+    let mut f = Fixture::new();
+    let s = unsafe { &mut *f.session };
+    s.ready = true;
+    while now_us() < 2 {}
+    s.control_deadline_us = 1;
+    let mut arg = [0x5a; 16];
+    let status = s.forward_rm_control_obj_live(&mut f.bar, 11, 22, 0x2080_852b, &mut arg);
+    assert_eq!(status, Err(NvStatus::TIMEOUT));
+    assert_eq!(arg, [0x5a; 16]);
+    let start = s.queues.cmdq_entry(0) as usize;
+    let mem = unsafe { s.shm_dma.as_mut().unwrap().as_bytes_mut() };
+    assert!(mem[start..start + 0x80].iter().all(|&b| b == 0));
+}
+
+#[test]
+fn a_control_budget_ends_the_reply_wait_early() {
+    let mut f = Fixture::new();
+    let s = unsafe { &mut *f.session };
+    s.ready = true;
+    let start = now_us();
+    s.control_deadline_us = start + 20_000;
+    let mut arg = [0u8; 16];
+    // No reply is scripted: the wait ends at the budget, not at the 500 ms of a request.
+    let status = s.forward_rm_control_obj_live(&mut f.bar, 11, 22, 0x2080_852b, &mut arg);
+    assert_eq!(status, Err(NvStatus::TIMEOUT));
+    assert!(now_us() - start < 100_000, "{}", now_us() - start);
+}
+
+#[test]
+fn a_silent_firmware_costs_one_thermal_poll_its_budget_and_no_verdict_on_the_channels() {
+    let mut f = Fixture::new();
+    let s = unsafe { &mut *f.session };
+    s.ready = true;
+    s.static_info.internal_client = 11;
+    s.internal_subdevice = 22;
+    let mut buf = std::vec![0u8; ThermalSource::BUFFER];
+    for poll in 1..=3u8 {
+        let start = now_us();
+        let sample = unsafe { s.poll_thermal(&mut f.bar, &mut buf) };
+        let spent = now_us() - start;
+        assert!(sample.reading.gpu_mc.is_none());
+        assert_eq!(sample.source, 0);
+        // One budget for all requests of the poll, not 500 ms for each.
+        assert!(
+            spent < ThermalSource::POLL_BUDGET_US + 50_000,
+            "poll {poll}: {spent}"
+        );
+        assert_eq!(s.control_deadline_us, 0);
+        // A probe cut short by the budget decides nothing, three times at most.
+        assert_eq!(
+            matches!(s.thermal, ThermalSource::Unprobed),
+            poll < 3,
+            "poll {poll}"
+        );
+    }
+    assert!(matches!(s.thermal, ThermalSource::Single));
+    // The longest poll is kept for the state report, and forgotten with the session.
+    let longest = u64::from(s.thermal_poll_max_us());
+    assert!(
+        (ThermalSource::POLL_BUDGET_US / 2..ThermalSource::POLL_BUDGET_US + 50_000)
+            .contains(&longest),
+        "{longest}"
+    );
+    s.forget_session_facts();
+    assert_eq!(s.thermal_poll_max_us(), 0);
+}
+
+/// Measured on the RTX 5090: a back off restored 575 W over the user's 500 W, the card
+/// heated and the workload was stopped. A back off never raises a limit.
+#[test]
+fn a_power_limit_at_or_below_the_default_is_not_restored() {
+    use nv_win_core::gpu::oc_watchdog::Restored;
+    use nv_win_core::rmapi::set_gate;
+    let mut f = Fixture::new();
+    let s = unsafe { &mut *f.session };
+    s.ready = true;
+    s.static_info.internal_client = 11;
+    s.internal_subdevice = 22;
+    let mut table = std::vec![0u8; set_gate::POWER_POLICY_TABLE_SIZE];
+    for (at, mw) in [(0x8f4, 400_000u32), (0x8f8, 575_000), (0x8fc, 600_000)] {
+        table[at..at + 4].copy_from_slice(&mw.to_le_bytes());
+    }
+    s.power_range = set_gate::PowerRange::from_table(&table);
+    s.power_default_mw = set_gate::power_default_in_table(&table);
+    assert_eq!(s.power_default(), (Some(575_000), false, false));
+
+    let sent = |s: &mut GspRuntimeSession| {
+        let start = s.queues.cmdq_entry(0) as usize;
+        let mem = unsafe { s.shm_dma.as_mut().unwrap().as_bytes_mut() };
+        mem[start..start + 0x80].iter().any(|&b| b != 0)
+    };
+    // A set as the dispatchers make it: the range check, then the outcome of the forward.
+    let set = |s: &mut GspRuntimeSession, bar: &mut MappedBar0, mw, sent| {
+        let request = set_gate::power_limit_request(mw);
+        let vetted = s.vet_set_control(bar, set_gate::POWER_LIMIT_SET, &request);
+        s.note_set_result(set_gate::POWER_LIMIT_SET, &vetted.and(sent));
+        vetted
+    };
+    for mw in [500_000, 575_000] {
+        assert_eq!(set(s, &mut f.bar, mw, Ok(NvStatus::OK)), Ok(()));
+        assert_eq!(s.power_default(), (Some(575_000), true, false), "{mw}");
+        assert_eq!(
+            s.restore_power_default(&mut f.bar),
+            Restored::NothingToRestore
+        );
+        assert!(!sent(s), "{mw}: nothing goes to the firmware");
+    }
+    // A set the range check refuses (above the maximum) raises nothing either.
+    assert!(set(s, &mut f.bar, 650_000, Ok(NvStatus::OK)).is_err());
+    assert_eq!(s.power_default(), (Some(575_000), true, false));
+    // Raised and then lowered again: the firmware accepted 500 W, so nothing is owed.
+    assert_eq!(set(s, &mut f.bar, 600_000, Ok(NvStatus::OK)), Ok(()));
+    assert_eq!(s.power_default(), (Some(575_000), true, true));
+    assert_eq!(set(s, &mut f.bar, 500_000, Ok(NvStatus::OK)), Ok(()));
+    assert_eq!(s.power_default(), (Some(575_000), true, false));
+    assert_eq!(
+        s.restore_power_default(&mut f.bar),
+        Restored::NothingToRestore
+    );
+    assert!(!sent(s));
+    // A lowering the firmware did not accept leaves the raise in place.
+    assert_eq!(set(s, &mut f.bar, 600_000, Ok(NvStatus::OK)), Ok(()));
+    for refused in [Ok(NvStatus::INVALID_ARGUMENT), Err(NvStatus::TIMEOUT)] {
+        assert_eq!(set(s, &mut f.bar, 500_000, refused), Ok(()));
+        assert_eq!(s.power_default(), (Some(575_000), true, true));
+    }
+    // A raise that went unanswered may have taken effect.
+    s.power_raised = false;
+    assert_eq!(set(s, &mut f.bar, 600_000, Err(NvStatus::TIMEOUT)), Ok(()));
+    assert_eq!(s.power_default(), (Some(575_000), true, true));
+    // A set above the default is taken back; with a silent firmware the restore fails
+    // and stays owed.
+    s.control_deadline_us = now_us() + 20_000;
+    assert_eq!(s.restore_power_default(&mut f.bar), Restored::Failed);
+    s.control_deadline_us = 0;
+    assert!(sent(s));
+    assert_eq!(s.power_default(), (Some(575_000), true, true));
+}
+
+// The fatal state, the unanswered count, the ECC acknowledgement and the
+// shutdown unload, on the same fake ring.
+fn fake_now() -> u64 {
+    unsafe { crate::nt::KeQueryUnbiasedInterruptTime() }
+}
+
+fn sent_rpc(f: &mut Fixture, slot: u32) -> RpcHeader {
+    let s = unsafe { &mut *f.session };
+    let start = s.queues.cmdq_entry(slot) as usize + MSG_ELEM_HDR_620_NO_ENC;
+    let mem = unsafe { s.shm_dma.as_mut().unwrap().as_bytes_mut() };
+    RpcHeader::decode(&mem[start..start + RPC_HEADER_BYTES]).unwrap()
+}
+
+#[test]
+fn a_fatal_event_ends_the_wait_and_refuses_every_later_request() {
+    for id in [event::PMU_HALTED, event::FORCED_DRIVER_SHUTDOWN] {
+        let mut f = Fixture::new();
+        f.inject_legacy_event(0, id, 0);
+        f.bar.write32(NV_PGSP_QUEUE_TAIL_0, 1);
+        let s = unsafe { &mut *f.session };
+        s.ready = true;
+        let start = fake_now();
+        // The request is sent, the event arrives instead of the reply,
+        // and the wait is over long before its 500 ms.
+        assert_eq!(
+            s.forward_rm_free_live(&mut f.bar, 11, 22, 33),
+            Err(NvStatus::RESET_REQUIRED)
+        );
+        assert!(fake_now() - start < 1_000_000, "{id:#x}");
+        assert!(s.health.fatal());
+        assert_eq!(s.health.unanswered(), 0);
+        let (seq, head) = (s.rpc_seq, f.bar.read32(NV_PGSP_QUEUE_HEAD_0));
+        assert_eq!((seq, head), (1, 1));
+        // Nothing further is sent by any of the four request paths.
+        let mut arg = [0u8; 16];
+        assert_eq!(
+            s.forward_rm_free_live(&mut f.bar, 11, 22, 33),
+            Err(NvStatus::RESET_REQUIRED)
+        );
+        assert_eq!(
+            s.forward_rm_control_obj_live(&mut f.bar, 11, 22, METHOD, &mut arg),
+            Err(NvStatus::RESET_REQUIRED)
+        );
+        assert_eq!(
+            s.send_live_rpc(&mut f.bar, func::NOP, &mut arg, 1000),
+            Err(NvStatus::RESET_REQUIRED)
+        );
+        assert_eq!(
+            s.forward_rm_alloc_live(&mut f.bar, 11, 22, 33, 0x80, &mut arg),
+            AllocReceipt::Absent(NvStatus::RESET_REQUIRED)
+        );
+        assert_eq!((s.rpc_seq, f.bar.read32(NV_PGSP_QUEUE_HEAD_0)), (seq, head));
+        // A stop does not talk to it either. While the processor has not
+        // halted it is the same fatal firmware, and stays refused.
+        unsafe { s.stop_live(&mut f.bar) };
+        assert_eq!((s.rpc_seq, f.bar.read32(NV_PGSP_QUEUE_HEAD_0)), (seq, head));
+        assert!(!s.ready && s.health.fatal());
+        // Once it has halted, the stop ends the fatal state for the next
+        // start.
+        s.ready = true;
+        f.bar.write32(NV_PGSP_RISCV_CPUCTL, RISCV_CPUCTL_HALTED);
+        unsafe { s.stop_live(&mut f.bar) };
+        assert_eq!((s.rpc_seq, f.bar.read32(NV_PGSP_QUEUE_HEAD_0)), (seq, head));
+        assert!(!s.ready && !s.health.fatal());
+    }
+}
+
+#[test]
+fn the_third_unanswered_request_in_a_row_gives_gsp_rm_up() {
+    let mut f = Fixture::new();
+    let s = unsafe { &mut *f.session };
+    s.ready = true;
+    for n in 1..=2 {
+        assert_eq!(
+            s.forward_rm_free_live(&mut f.bar, 11, 22, 33),
+            Err(NvStatus::TIMEOUT)
+        );
+        assert_eq!((s.health.unanswered(), s.health.fatal()), (n, false));
+    }
+    // An answer starts the run again.
+    let mut reply = RpcHeader::request(func::FREE, 16, s.rpc_seq, 0);
+    reply.rpc_result = 0;
+    pack_message_620(f.page(0), NVDM_TYPE_RM_RPC, &reply, &[0; 16], false, None).unwrap();
+    f.bar.write32(NV_PGSP_QUEUE_TAIL_0, 1);
+    let s = unsafe { &mut *f.session };
+    assert_eq!(
+        s.forward_rm_free_live(&mut f.bar, 11, 22, 33),
+        Ok(NvStatus::OK)
+    );
+    assert_eq!(s.health.unanswered(), 0);
+    let mut arg = [0u8; 16];
+    assert_eq!(
+        s.forward_rm_control_obj_live(&mut f.bar, 11, 22, METHOD, &mut arg),
+        Err(NvStatus::TIMEOUT)
+    );
+    assert_eq!(
+        s.forward_rm_alloc_live(&mut f.bar, 11, 22, 33, 0x80, &mut arg),
+        AllocReceipt::Unresolved(NvStatus::TIMEOUT)
+    );
+    assert!(!s.health.fatal());
+    assert_eq!(
+        s.send_live_rpc(&mut f.bar, func::NOP, &mut arg, 1000),
+        Err(NvStatus::TIMEOUT)
+    );
+    assert!(s.health.fatal());
+    let seq = s.rpc_seq;
+    assert_eq!(
+        s.forward_rm_free_live(&mut f.bar, 11, 22, 33),
+        Err(NvStatus::RESET_REQUIRED)
+    );
+    assert_eq!(s.rpc_seq, seq);
+}
+
+#[test]
+fn an_ecc_fast_path_event_is_acknowledged_once_without_a_wait() {
+    crate::hw_exec::EXP_GIVEN.set(Some(0x2000_0000));
+    let mut f = Fixture::new();
+    // An unsolicited event cannot renew another request's polling budget.
+    let s = unsafe { &mut *f.session };
+    s.reply_spin = true;
+    s.reply_spin_until_us = 17;
+    let reads = crate::host::QPC_READS.get();
+    f.inject_legacy_event(0, event::ECC_POSSIBLE_ERR_FAST_PATH, 0);
+    f.bar.write32(NV_PGSP_QUEUE_TAIL_0, 1);
+    let start = fake_now();
+    assert!(matches!(
+        f.receive(),
+        Ok(Some(Msg620::Rpc(h, 0))) if h.function == event::ECC_POSSIBLE_ERR_FAST_PATH
+    ));
+    assert!(fake_now() - start < 10_000);
+    let ack = sent_rpc(&mut f, 0);
+    assert_eq!(
+        (ack.function, ack.length as usize, ack.sequence),
+        (func::ECC_NOTIFIER_WRITE_ACK, RPC_HEADER_BYTES, 0)
+    );
+    let s = unsafe { &mut *f.session };
+    assert_eq!((s.rpc_seq, f.bar.read32(NV_PGSP_QUEUE_HEAD_0)), (1, 1));
+    assert_eq!(s.reply_spin_until_us, 17);
+    assert!(s.reply_spin);
+    // Only the existing GspEccAck log timestamp.
+    assert_eq!(crate::host::QPC_READS.get(), reads + 1);
+    assert!(!s.health.fatal());
+    // No second acknowledgement without a second event.
+    assert!(matches!(f.receive(), Ok(None)));
+    let s = unsafe { &mut *f.session };
+    assert_eq!((s.rpc_seq, f.bar.read32(NV_PGSP_QUEUE_HEAD_0)), (1, 1));
+}
+
+#[test]
+fn no_ecc_acknowledgement_goes_to_a_fatal_firmware_or_a_gone_gpu() {
+    // The ECC event is queued behind the event that makes GSP-RM fatal.
+    let mut f = Fixture::new();
+    f.inject_legacy_event(0, event::PMU_HALTED, 0);
+    f.inject_legacy_event(1, event::ECC_POSSIBLE_ERR_FAST_PATH, 0);
+    f.bar.write32(NV_PGSP_QUEUE_TAIL_0, 2);
+    assert!(matches!(f.receive(), Ok(Some(Msg620::Rpc(h, _))) if h.function == event::PMU_HALTED));
+    assert!(matches!(
+        f.receive(),
+        Ok(Some(Msg620::Rpc(h, 0))) if h.function == event::ECC_POSSIBLE_ERR_FAST_PATH
+    ));
+    let s = unsafe { &mut *f.session };
+    assert!(s.health.fatal());
+    assert_eq!((s.rpc_seq, f.bar.read32(NV_PGSP_QUEUE_HEAD_0)), (0, 0));
+    assert_eq!(s.ecc_acks_owed, 0, "dropped, not kept for later");
+
+    // The same for a GPU that is gone.
+    let mut f = Fixture::new();
+    f.inject_legacy_event(0, event::ECC_POSSIBLE_ERR_FAST_PATH, 0);
+    f.bar.write32(NV_PGSP_QUEUE_TAIL_0, 1);
+    unsafe { GspRuntimeSession::mark_gone(f.session) };
+    assert!(matches!(f.receive(), Ok(Some(Msg620::Rpc(..)))));
+    let s = unsafe { &mut *f.session };
+    assert_eq!((s.rpc_seq, f.bar.read32(NV_PGSP_QUEUE_HEAD_0)), (0, 0));
+    assert_eq!(s.ecc_acks_owed, 0);
+}
+
+#[test]
+fn an_ecc_acknowledgement_never_waits_for_a_ring_slot() {
+    let mut f = Fixture::new();
+    // Fill the command ring: the firmware in this fixture reads nothing.
+    // The acknowledgement path itself is the nonblocking sender.
+    let s = unsafe { &mut *f.session };
+    s.ecc_acks_owed = u8::MAX;
+    let start = fake_now();
+    s.flush_ecc_acks(&mut f.bar);
+    assert!(
+        fake_now() - start < 100_000,
+        "filling the ring must not wait"
+    );
+    let owed = s.ecc_acks_owed;
+    assert!(owed > 0 && owed < u8::MAX, "the ring did not fill: {owed}");
+    let sent = u32::from(u8::MAX - owed);
+    assert_eq!(
+        s.rpc_seq, sent,
+        "a sequence number only for what was published"
+    );
+    let head = f.bar.read32(NV_PGSP_QUEUE_HEAD_0);
+
+    // An ECC event with the ring full: the zero-time receive returns the
+    // event at once, the acknowledgement stays owed and nothing is spent.
+    s.ecc_acks_owed = 0;
+    f.inject_legacy_event(0, event::ECC_POSSIBLE_ERR_FAST_PATH, 0);
+    f.bar.write32(NV_PGSP_QUEUE_TAIL_0, 1);
+    let start = fake_now();
+    assert!(matches!(
+        f.receive(),
+        Ok(Some(Msg620::Rpc(h, 0))) if h.function == event::ECC_POSSIBLE_ERR_FAST_PATH
+    ));
+    assert!(
+        fake_now() - start < 10_000,
+        "a full ring must not stall the receive"
+    );
+    let s = unsafe { &mut *f.session };
+    assert_eq!(s.ecc_acks_owed, 1);
+    assert_eq!(
+        (s.rpc_seq, f.bar.read32(NV_PGSP_QUEUE_HEAD_0)),
+        (sent, head)
+    );
+    // The next receive tries again, still without waiting, and still owes
+    // exactly one.
+    let start = fake_now();
+    assert!(matches!(f.receive(), Ok(None)));
+    assert!(fake_now() - start < 10_000);
+    let s = unsafe { &mut *f.session };
+    assert_eq!((s.ecc_acks_owed, s.rpc_seq), (1, sent));
+    // Once GSP-RM is fatal the debt is dropped instead of sent.
+    s.health.set_fatal();
+    let _ = f.receive();
+    let s = unsafe { &mut *f.session };
+    assert_eq!((s.ecc_acks_owed, s.rpc_seq), (0, sent));
+}
+
+#[test]
+fn a_gpu_that_is_gone_gets_no_request() {
+    let mut f = Fixture::new();
+    let s = unsafe { &mut *f.session };
+    s.ready = true;
+    unsafe { GspRuntimeSession::mark_gone(s) };
+    let mut arg = [0u8; 16];
+    assert_eq!(
+        s.forward_rm_free_live(&mut f.bar, 11, 22, 33),
+        Err(NvStatus::GPU_IS_LOST)
+    );
+    assert_eq!(
+        s.forward_rm_control_obj_live(&mut f.bar, 11, 22, METHOD, &mut arg),
+        Err(NvStatus::GPU_IS_LOST)
+    );
+    assert_eq!((s.rpc_seq, f.bar.read32(NV_PGSP_QUEUE_HEAD_0)), (0, 0));
+    unsafe { s.shutdown_unload(&mut f.bar) };
+    assert_eq!((s.rpc_seq, f.bar.read32(NV_PGSP_QUEUE_HEAD_0)), (0, 0));
+    assert!(!s.ready);
+}
+
+fn sent_unload(f: &mut Fixture, slot: u32) -> (u32, u64) {
+    let s = unsafe { &mut *f.session };
+    let start = s.queues.cmdq_entry(slot) as usize;
+    let mem = unsafe { s.shm_dma.as_mut().unwrap().as_bytes_mut() };
+    let (kind, body) = unpack_raw_620(&mem[start..start + MSG_PAGE_BYTES], false).unwrap();
+    assert_eq!(kind, NVDM_TYPE_GMCAPI);
+    let header = GmcApiHeader::decode(body).unwrap();
+    assert_eq!(header.size, 8);
+    let flags = u64::from_le_bytes(
+        body[GMCAPI_HEADER_BYTES..GMCAPI_HEADER_BYTES + 8]
+            .try_into()
+            .unwrap(),
+    );
+    (header.command_id(), flags)
+}
+
+#[test]
+fn shutdown_unload_sends_flags_8_and_waits_only_for_the_processor() {
+    // The processor reports suspended (mailbox 0 bit 31) or halted.
+    for (register, value) in [
+        (NV_PGSP_FALCON_MAILBOX0, 1u32 << 31),
+        (NV_PGSP_RISCV_CPUCTL, RISCV_CPUCTL_HALTED),
+    ] {
+        let mut f = Fixture::new();
+        let s = unsafe { &mut *f.session };
+        s.ready = true;
+        s.fsp_sent = true;
+        // The register changes only after the request: a bit that was
+        // set before it proves nothing about this unload.
+        let start = fake_now();
+        crate::host::script_register_after_send(register, value);
+        unsafe { s.shutdown_unload(&mut f.bar) };
+        assert!(fake_now() - start < 1_000_000);
+        assert_eq!(
+            sent_unload(&mut f, 0),
+            (gmcapi_cmd::GSP_UNLOAD, gmcapi_cmd::UNLOAD_SHUTDOWN)
+        );
+        let s = unsafe { &mut *f.session };
+        assert!(!s.ready && s.fsp_sent && s.shm_dma.is_some());
+        assert_eq!((s.rpc_seq, f.bar.read32(NV_PGSP_QUEUE_HEAD_0)), (1, 1));
+        // A later D0 or a second D3 sends nothing.
+        unsafe { s.shutdown_unload(&mut f.bar) };
+        assert_eq!(
+            s.forward_rm_free_live(&mut f.bar, 11, 22, 33),
+            Err(NvStatus::NOT_SUPPORTED)
+        );
+        assert_eq!((s.rpc_seq, f.bar.read32(NV_PGSP_QUEUE_HEAD_0)), (1, 1));
+    }
+}
+
+#[test]
+fn shutdown_unload_gives_up_after_its_bound_and_keeps_the_dma() {
+    let mut f = Fixture::new();
+    let s = unsafe { &mut *f.session };
+    s.ready = true;
+    s.fsp_sent = true;
+    let start = fake_now();
+    unsafe { s.shutdown_unload(&mut f.bar) };
+    let waited = (fake_now() - start) / 10;
+    assert!((3_000_000..3_200_000).contains(&waited), "{waited}");
+    assert!(!s.ready && s.shm_dma.is_some());
+    assert_eq!(sent_unload(&mut f, 0).1, 8);
+}
+
+// RECOVERY_ACTION and GSP_LOCKDOWN_NOTICE are kept by whichever receive
+// consumed them, and a restart of GSP-RM begins with none.
+#[test]
+fn recovery_and_lockdown_events_are_kept_until_the_next_start() {
+    let mut f = Fixture::new();
+    // The payload starts with the dwords 4 and 3: type 4 (bus reset)
+    // with a true flag, and a non-zero lockdown byte.
+    f.inject_legacy_event(0, event::RECOVERY_ACTION, 0);
+    f.inject_legacy_event(1, event::GSP_LOCKDOWN_NOTICE, 0);
+    f.inject_legacy_event(2, event::TRIGGER_BUGCHECK, 0);
+    f.bar.write32(NV_PGSP_QUEUE_TAIL_0, 3);
+    for id in [
+        event::RECOVERY_ACTION,
+        event::GSP_LOCKDOWN_NOTICE,
+        event::TRIGGER_BUGCHECK,
+    ] {
+        assert!(matches!(f.receive(), Ok(Some(Msg620::Rpc(h, _))) if h.function == id));
+    }
+    let s = unsafe { &mut *f.session };
+    assert!(s.recovery.bus_reset && s.lockdown);
+    assert_eq!(s.recovery.action(), 6);
+    // Neither is a fatal state: requests are still sent.
+    assert!(!s.health.fatal());
+    s.ready = true;
+    f.bar.write32(NV_PGSP_RISCV_CPUCTL, RISCV_CPUCTL_HALTED);
+    unsafe { s.stop_live(&mut f.bar) };
+    assert_eq!(s.recovery.action(), 0);
+    assert!(!s.lockdown);
+}
+
+impl Fixture {
+    fn inject_error_log(&mut self, slot: u32, text: &[u8]) {
+        let mut payload = std::vec![0u8; 272];
+        payload[0..4].copy_from_slice(&79u32.to_le_bytes());
+        payload[16..16 + text.len()].copy_from_slice(text);
+        let rpc = RpcHeader::request(event::OS_ERROR_LOG, payload.len() as u32, 38, 0);
+        pack_message_620(
+            self.page(slot),
+            NVDM_TYPE_RM_RPC,
+            &rpc,
+            &payload,
+            false,
+            None,
+        )
+        .unwrap();
+    }
+}
+
+fn klog_count(needle: &[u8]) -> usize {
+    let mut out = std::vec![0u8; 1 << 20];
+    let n = crate::klog::read_into(&mut out);
+    out[..n]
+        .windows(needle.len())
+        .filter(|w| *w == needle)
+        .count()
+}
+
+// The Xid text of an OS_ERROR_LOG is recorded by the receive that
+// consumed it: a reply wait (where it used to be lost) or the drain.
+#[test]
+fn error_log_text_is_recorded_once_from_a_reply_wait_and_from_the_drain() {
+    let mut f = Fixture::new();
+    f.inject_error_log(0, b"xid-in-reply-wait-7741");
+    // The wait ends on the fatal event behind it, with no reply.
+    f.inject_legacy_event(1, event::PMU_HALTED, 0);
+    f.bar.write32(NV_PGSP_QUEUE_TAIL_0, 2);
+    let s = unsafe { &mut *f.session };
+    s.ready = true;
+    assert_eq!(
+        s.forward_rm_free_live(&mut f.bar, 11, 22, 33),
+        Err(NvStatus::RESET_REQUIRED)
+    );
+    assert_eq!(klog_count(b"GspErr xid-in-reply-wait-7741"), 1);
+
+    let mut f = Fixture::new();
+    f.inject_error_log(0, b"xid-in-drain-7742");
+    f.bar.write32(NV_PGSP_QUEUE_TAIL_0, 1);
+    let s = unsafe { &mut *f.session };
+    s.ready = true;
+    s.drain_events_to_klog(&mut f.bar);
+    assert_eq!(klog_count(b"GspErr xid-in-drain-7742"), 1);
+}
+
+fn klog_text() -> std::string::String {
+    let mut out = std::vec![0u8; 1 << 20];
+    let n = crate::klog::read_into(&mut out);
+    std::string::String::from_utf8_lossy(&out[..n]).into_owned()
+}
+
+/// Issue 277: the fault notice is recorded with its payload and the fault
+/// registers, the message is delivered as before, and nothing is written to
+/// a fault register.
+///
+/// The log is one ring shared by every test of this binary, so records of
+/// other tests can push these four out between the receive and the read.
+/// The round is repeated until one read holds all four.
+#[test]
+fn the_fault_notice_is_recorded_and_changes_nothing() {
+    use nv_win_core::gpu::fault_notice::{Registers, GMC_MMU_FAULT_QUEUED};
+    let r = Registers::vf_window();
+    let seeds = [
+        (r.get, 0x7711_0001u32),
+        (r.put, 0x7711_0002),
+        (r.status, 0x7711_0003),
+        (r.info, 0x7711_0004),
+        (r.addr_lo, 0x7711_0005),
+        (r.addr_hi, 0x7711_0006),
+        (r.inst_lo, 0x7711_0007),
+        (r.inst_hi, 0x7711_0008),
+    ];
+    let mut payload = [0u8; 28];
+    for (i, word) in payload.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+        *word = (0x6600_0000u32 + i as u32).to_le_bytes();
+    }
+    let expected = [
+        "GspMmuQ a=0x0000001c b=0x66000000 c=0x66000001 d=0x66000002",
+        "GspMmuQ2 a=0x66000003 b=0x66000004 c=0x66000005 d=0x66000006",
+        "GspMmuR a=0x77110001 b=0x77110002 c=0x77110003 d=0x77110004",
+    ];
+    let mut seen = false;
+    for _ in 0..200 {
+        let mut f = Fixture::with_bar(0x00c0_0000);
+        for (reg, value) in seeds {
+            f.bar.write32(reg, value);
+        }
+        let hdr = GmcApiHeader::request(GMC_MMU_FAULT_QUEUED, payload.len() as u32, 0, 0);
+        pack_gmcapi_620(f.page(0), &hdr, &payload).unwrap();
+        f.bar.write32(NV_PGSP_QUEUE_TAIL_0, 1);
+        match f.receive() {
+            Ok(Some(Msg620::GmcApi(h, plen))) => {
+                assert_eq!(h.command_id(), GMC_MMU_FAULT_QUEUED);
+                assert_eq!(plen, payload.len());
+            }
+            _ => panic!("the notice was not delivered"),
+        }
+        let log = klog_text();
+        for (reg, value) in seeds {
+            assert_eq!(f.bar.read32(reg), value);
+        }
+        if expected.iter().all(|line| log.contains(line)) {
+            seen = true;
+            break;
+        }
+        std::thread::yield_now();
+    }
+    assert!(seen, "the three fault records never appeared together");
+    // The address and instance registers are a constant on the card: not logged.
+    assert!(!klog_text().contains("GspMmuA a=0x77110005"));
+}
+
+fn rpc_event(f: &mut Fixture, slot: u32, function: u32, words: &[u32]) {
+    let payload = words
+        .iter()
+        .flat_map(|w| w.to_le_bytes())
+        .collect::<std::vec::Vec<_>>();
+    let rpc = RpcHeader::request(function, payload.len() as u32, 41, 0);
+    pack_message_620(f.page(slot), NVDM_TYPE_RM_RPC, &rpc, &payload, false, None).unwrap();
+}
+
+/// Issue 277: the firmware's recovery event is recorded whole, so that a
+/// capture names the channel it blamed and the fault block it carried.
+#[test]
+fn the_recovery_event_is_recorded_whole() {
+    // 49 bytes more than a whole number of records: the last word is partial.
+    let words: std::vec::Vec<u32> = (0..13).map(|i| 0x5c00_0100 + i).collect();
+    let expected = [
+        "GspRc a=0x5c000100 b=0x5c000101 c=0x5c000104",
+        "GspRcA a=0x00000034 b=0x5c000100 c=0x5c000101 d=0x5c000102",
+        "GspRcW a=0x00000003 b=0x5c000103 c=0x5c000104 d=0x5c000105",
+        "GspRcW a=0x00000006 b=0x5c000106 c=0x5c000107 d=0x5c000108",
+        "GspRcW a=0x00000009 b=0x5c000109 c=0x5c00010a d=0x5c00010b",
+        "GspRcW a=0x0000000c b=0x5c00010c c=0x00000000 d=0x00000000",
+    ];
+    let mut seen = false;
+    for _ in 0..200 {
+        let mut f = Fixture::new();
+        rpc_event(&mut f, 0, event::RC_TRIGGERED, &words);
+        f.bar.write32(NV_PGSP_QUEUE_TAIL_0, 1);
+        assert!(matches!(f.receive(), Ok(Some(Msg620::Rpc(_, 52)))));
+        assert_eq!(unsafe { &*f.session }.rc_events, 1);
+        let log = klog_text();
+        if expected.iter().all(|line| log.contains(line)) {
+            seen = true;
+            break;
+        }
+        std::thread::yield_now();
+    }
+    assert!(seen, "the recovery records never appeared together");
+}
+
+/// Issue 277: an event without a decoder is recorded raw only after a fault
+/// notice, and the print stream never is.
+#[test]
+fn undecoded_events_are_recorded_only_after_a_fault_notice() {
+    use nv_win_core::gpu::fault_notice::GMC_MMU_FAULT_QUEUED;
+    const BEFORE: &str = "c=0x5e000001 d=0x5e000002";
+    const AFTER: &str = "GspEvRaw a=0x00001029 b=0x0000000c c=0x5e000011 d=0x5e000012";
+    const PRINT: &str = "c=0x5e000021 d=0x5e000022";
+    const GMC: &str = "GspGmcRaw a=0x00040002 b=0x00000004 c=0x5e000031";
+    let mut seen = false;
+    for _ in 0..200 {
+        let mut f = Fixture::with_bar(0x00c0_0000);
+        rpc_event(
+            &mut f,
+            0,
+            event::PMU_HALTED,
+            &[0x5e00_0001, 0x5e00_0002, 0x5e00_0003],
+        );
+        let hdr = GmcApiHeader::request(GMC_MMU_FAULT_QUEUED, 0, 0, 0);
+        pack_gmcapi_620(f.page(1), &hdr, &[]).unwrap();
+        rpc_event(
+            &mut f,
+            2,
+            event::PMU_HALTED,
+            &[0x5e00_0011, 0x5e00_0012, 0x5e00_0013],
+        );
+        rpc_event(
+            &mut f,
+            3,
+            event::UCODE_LIBOS_PRINT,
+            &[0x5e00_0021, 0x5e00_0022, 0x5e00_0023],
+        );
+        let hdr = GmcApiHeader::request(0x0004_0002, 4, 0, 0);
+        pack_gmcapi_620(f.page(4), &hdr, &0x5e00_0031u32.to_le_bytes()).unwrap();
+        f.bar.write32(NV_PGSP_QUEUE_TAIL_0, 5);
+        for _ in 0..5 {
+            assert!(matches!(f.receive(), Ok(Some(_))));
+        }
+        let log = klog_text();
+        assert!(!log.contains(BEFORE));
+        assert!(!log.contains(PRINT));
+        if log.contains(AFTER) && log.contains(GMC) {
+            seen = true;
+            break;
+        }
+        std::thread::yield_now();
+    }
+    assert!(seen, "the raw records never appeared together");
+}
+
+/// Any other GMCAPI event leaves no fault record.
+#[test]
+fn another_gmc_event_leaves_no_fault_record() {
+    let mut f = Fixture::new();
+    let hdr = GmcApiHeader::request(0x0004_0002, 4, 0, 0);
+    pack_gmcapi_620(f.page(0), &hdr, &0x5a5a_1234u32.to_le_bytes()).unwrap();
+    f.bar.write32(NV_PGSP_QUEUE_TAIL_0, 1);
+    assert!(matches!(f.receive(), Ok(Some(Msg620::GmcApi(_, 4)))));
+    assert!(!klog_text().contains("b=0x5a5a1234"));
+}
+
+/// `0x2080_01b2` (`GPU_GET_RECOVERY_ACTION`) answers from the live `GspRuntimeSession::recovery`
+/// flags derived from `RECOVERY_ACTION` events without sending an RPC to GSP-RM (#208).
+#[test]
+fn recovery_action_escape_reports_live_gsp_recovery_flags_without_rpc() {
+    use nv_win_abi::wddm::{
+        esc_id, NvlEscapeHeader, RmControlInlineHeader, NVL_ESC_CLIENT_SIGNATURE,
+        NVL_ESC_HEADER_BYTES, NVL_ESC_SIGNATURE, NVL_ESC_STATUS_SUCCESS, NVL_ESC_VERSION_1_2,
+    };
+    use nv_win_abi::Wire;
+
+    let mut f = Fixture::new();
+    let s = unsafe { &mut *f.session };
+    s.ready = true;
+    // `inject_legacy_event` payload starts with dwords (4, 3): type 4 (bus reset), true -> action 6.
+    f.inject_legacy_event(0, event::RECOVERY_ACTION, 0);
+    f.bar.write32(NV_PGSP_QUEUE_TAIL_0, 1);
+    assert!(matches!(f.receive(), Ok(Some(Msg620::Rpc(_, _)))));
+    let s = unsafe { &mut *f.session };
+    assert_eq!(s.recovery.action(), 6);
+
+    let mut rm = std::boxed::Box::new(RmServer::new());
+    let total = NVL_ESC_HEADER_BYTES + RmControlInlineHeader::SIZE + 4;
+    let mut buf = std::vec![0u8; total];
+    NvlEscapeHeader {
+        signature: NVL_ESC_SIGNATURE,
+        version: NVL_ESC_VERSION_1_2,
+        size: total as u32,
+        client_signature: NVL_ESC_CLIENT_SIGNATURE,
+        escape_id: esc_id::RM_CONTROL_INLINE,
+        reserved0: [0; 3],
+        context_id: 0,
+        reserved1: [0; 3],
+    }
+    .encode(&mut buf[..NVL_ESC_HEADER_BYTES])
+    .unwrap();
+    RmControlInlineHeader {
+        h_client: 0,
+        h_object: 0,
+        cmd: nv_win_core::rmapi::stock_local::GPU_RECOVERY_ACTION,
+        params_size: 4,
+        status: 0,
+    }
+    .encode(&mut buf[NVL_ESC_HEADER_BYTES..NVL_ESC_HEADER_BYTES + RmControlInlineHeader::SIZE])
+    .unwrap();
+    buf[total - 4..total].fill(0xa5);
+
+    let written = unsafe { s.dispatch_escape(&mut f.bar, &mut rm, None, &mut buf) }.unwrap();
+    assert_eq!(written, total);
+    assert_eq!(
+        u32::from_le_bytes(buf[0x2c..0x30].try_into().unwrap()),
+        NVL_ESC_STATUS_SUCCESS
+    );
+    let ch = RmControlInlineHeader::decode(
+        &buf[NVL_ESC_HEADER_BYTES..NVL_ESC_HEADER_BYTES + RmControlInlineHeader::SIZE],
+    )
+    .unwrap();
+    assert_eq!(ch.status, NvStatus::OK.0);
+    assert_eq!(
+        u32::from_le_bytes(buf[total - 4..total].try_into().unwrap()),
+        6
+    );
+    assert_eq!(
+        s.rpc_seq, 0,
+        "0x2080_01b2 must be answered locally with zero RPCs"
+    );
+}
+
+/// `0x2080_123d` (`GR_GET_SM_ISSUE_THROTTLE_CTRL`) queries GSP-RM's internal static list
+/// (`0x2080_0b05`) on the internal subdevice: `NOT_SUPPORTED` leaves the caller buffer untouched,
+/// a populated reply serves GR0's entries (ignoring GR1), and wrong sizes return `0x3a` without RPC.
+#[test]
+fn sm_issue_throttle_ctrl_queries_internal_static_list() {
+    use nv_win_core::gpu::gsp_rpc::RM_CONTROL_HEADER_BYTES;
+    use nv_win_core::rmapi::kernel_graphics as kgr;
+
+    let run = |reply_status: u32,
+               gr0: &[(u32, u32)],
+               params: &mut [u8]|
+     -> (Result<NvStatus, NvStatus>, u32) {
+        let mut f = Fixture::new();
+        let s = unsafe { &mut *f.session };
+        s.ready = true;
+        s.static_info.internal_client = 0xc1d0_0001;
+        s.internal_subdevice = 0x2080_0001;
+
+        let total = RM_CONTROL_HEADER_BYTES + kgr::INTERNAL_STATIC_SM_ISSUE_THROTTLE_BYTES;
+        let mut reply = std::vec![0u8; total];
+        for (i, v) in [
+            s.static_info.internal_client,
+            s.internal_subdevice,
+            kgr::CMD_INTERNAL_STATIC_GET_SM_ISSUE_THROTTLE_CTRL,
+            reply_status,
+            kgr::INTERNAL_STATIC_SM_ISSUE_THROTTLE_BYTES as u32,
+            0,
+            0,
+            0,
+            0,
+            0,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            reply[4 * i..4 * i + 4].copy_from_slice(&v.to_le_bytes());
+        }
+        let body = &mut reply[RM_CONTROL_HEADER_BYTES..];
+        body[0..4].copy_from_slice(&(gr0.len() as u32).to_le_bytes());
+        for (i, &(idx, data)) in gr0.iter().enumerate() {
+            body[4 + 8 * i..8 + 8 * i].copy_from_slice(&idx.to_le_bytes());
+            body[8 + 8 * i..12 + 8 * i].copy_from_slice(&data.to_le_bytes());
+        }
+        // Populate GR1 with non-zero data to confirm only GR0 is read.
+        body[kgr::SM_ISSUE_THROTTLE_LIST_BYTES..kgr::SM_ISSUE_THROTTLE_LIST_BYTES + 4]
+            .copy_from_slice(&1u32.to_le_bytes());
+
+        let mut h = RpcHeader::request(func::GSP_RM_CONTROL, total as u32, 0, 0);
+        h.rpc_result = 0;
+        let mut pages = std::vec![0u8; 20 * 4096];
+        let (_, count) =
+            pack_message_620(&mut pages, NVDM_TYPE_RM_RPC, &h, &reply, false, None).unwrap();
+        for slot in 0..count {
+            let o = slot as usize * 4096;
+            f.page(slot).copy_from_slice(&pages[o..o + 4096]);
+        }
+        f.bar.write32(NV_PGSP_QUEUE_TAIL_0, count);
+
+        let res =
+            s.forward_rm_control_live(&mut f.bar, kgr::CMD_GET_SM_ISSUE_THROTTLE_CTRL, params);
+        (res, s.rpc_seq)
+    };
+
+    // Wrong size returns INVALID_PARAM_STRUCT (0x3a) without sending any RPC.
+    let mut short = [0xa5u8; 16];
+    let (res, seq) = run(0, &[], &mut short);
+    assert_eq!((res, seq), (Ok(NvStatus(0x3a)), 0));
+    assert!(short.iter().all(|&b| b == 0xa5));
+
+    // GSP-RM answers NOT_SUPPORTED (e.g., GA102): NOT_SUPPORTED with caller buffer untouched.
+    let mut untouched = std::vec![0xa5u8; kgr::SM_ISSUE_THROTTLE_LIST_BYTES];
+    let (res, seq) = run(NvStatus::NOT_SUPPORTED.0, &[], &mut untouched);
+    assert_eq!((res, seq), (Ok(NvStatus::NOT_SUPPORTED), 1));
+    assert!(untouched.iter().all(|&b| b == 0xa5));
+
+    // GSP-RM returns a GR0 list: size 0 copies GR0 out and ignores GR1.
+    let mut out = std::vec![0u8; kgr::SM_ISSUE_THROTTLE_LIST_BYTES];
+    let (res, seq) = run(0, &[(5, 0x55), (6, 0x66)], &mut out);
+    assert_eq!((res, seq), (Ok(NvStatus::OK), 1));
+    let rd = |off: usize| u32::from_le_bytes(out[off..off + 4].try_into().unwrap());
+    assert_eq!(
+        [rd(0), rd(4), rd(8), rd(12), rd(16), rd(20)],
+        [2, 5, 0x55, 6, 0x66, 0]
+    );
+}
+
+/// `NV2080_CTRL_CMD_FB_STATS_GET` (`0x2080_132f`, 9,728 B) writes the global totals and CPU-RM
+/// entry from the decoded R620 static config, then fetches GSP-RM's entry via internal control
+/// `NV2080_CTRL_CMD_GSP_FB_STATS_GET` (`0x2080_132a`, 4,848 B).
+#[test]
+fn fb_stats_get_writes_cpu_entry_and_fetches_gsp_entry() {
+    use nv_win_core::gpu::fb_heap_gmc::{
+        CMD_FB_STATS_GET, CMD_GSP_FB_STATS_GET, FB_STATS_BYTES, FB_STATS_ENTRY_BYTES,
+        FB_STATS_GSP_ENTRY,
+    };
+    use nv_win_core::gpu::gsp_rpc::RM_CONTROL_HEADER_BYTES;
+
+    let encode_init = || -> std::vec::Vec<u8> {
+        fn push_imm(out: &mut std::vec::Vec<u8>, tag: u16, scope: u16, v: u32) {
+            let hdr = u64::from(tag) | (u64::from(scope) << 16) | (u64::from(v) << 32);
+            out.extend_from_slice(&hdr.to_le_bytes());
+        }
+        fn push_u64(out: &mut std::vec::Vec<u8>, tag: u16, scope: u16, v: u64) {
+            let hdr = u64::from(tag) | (u64::from(scope) << 16) | (2u64 << 28) | (1u64 << 32);
+            out.extend_from_slice(&hdr.to_le_bytes());
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        let mut out = std::vec::Vec::new();
+        // fb_length = 0x5_ff40_0000 (24 GiB - 12 MiB), 3 regions: usable + untagged + GSP carveout.
+        push_u64(&mut out, 0x1010, 0, 0x5_ff40_0000);
+        push_imm(&mut out, 0x10, 0, 3);
+        // Region 0: usable
+        push_u64(&mut out, 0x1011, 0, 0);
+        push_u64(&mut out, 0x1012, 0, 0x5_e6f0_0000 - 1);
+        push_u64(&mut out, 0x1013, 0, 0);
+        push_imm(&mut out, 0x13, 0, 0);
+        // Region 1: untagged reserved
+        push_u64(&mut out, 0x1011, 1, 0x5_e6f0_0000);
+        push_u64(&mut out, 0x1012, 1, 0x5_ed4a_0000 - 1);
+        push_u64(&mut out, 0x1013, 1, 0x65a_0000);
+        push_imm(&mut out, 0x13, 1, 0);
+        // Region 2: GSP carveout (tag 1)
+        push_u64(&mut out, 0x1011, 2, 0x5_ed4a_0000);
+        push_u64(&mut out, 0x1012, 2, 0x5_fa47_0000 - 1);
+        push_u64(&mut out, 0x1013, 2, 0x9f0_0000);
+        push_imm(&mut out, 0x13, 2, 1);
+        out
+    };
+
+    let run = |with_regions: bool,
+               reply_status: u32,
+               gsp_reserved_heap: u64,
+               params: &mut [u8]|
+     -> (Result<NvStatus, NvStatus>, u32, Option<[u32; 3]>) {
+        let mut f = Fixture::new();
+        let s = unsafe { &mut *f.session };
+        s.ready = true;
+        s.static_info.internal_client = 0xc1d0_0001;
+        s.internal_subdevice = 0x2080_0001;
+        if with_regions {
+            let tlv = encode_init();
+            s.config.decode(&tlv, |_| {}).unwrap();
+        }
+
+        let total = RM_CONTROL_HEADER_BYTES + FB_STATS_ENTRY_BYTES;
+        let mut reply = std::vec![0u8; total];
+        for (i, v) in [
+            s.static_info.internal_client,
+            s.internal_subdevice,
+            CMD_GSP_FB_STATS_GET,
+            reply_status,
+            FB_STATS_ENTRY_BYTES as u32,
+            0,
+            0,
+            0,
+            0,
+            0,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            reply[4 * i..4 * i + 4].copy_from_slice(&v.to_le_bytes());
+        }
+        let body = &mut reply[RM_CONTROL_HEADER_BYTES..];
+        body[0..8].copy_from_slice(&gsp_reserved_heap.to_le_bytes());
+        body[8..16].copy_from_slice(&(gsp_reserved_heap / 2).to_le_bytes());
+        body[16..24].copy_from_slice(&0x100_0000u64.to_le_bytes());
+
+        let mut h = RpcHeader::request(func::GSP_RM_CONTROL, total as u32, 0, 0);
+        h.rpc_result = 0;
+        let mut pages = std::vec![0u8; 8 * 4096];
+        let (_, count) =
+            pack_message_620(&mut pages, NVDM_TYPE_RM_RPC, &h, &reply, false, None).unwrap();
+        for slot in 0..count {
+            let o = slot as usize * 4096;
+            f.page(slot).copy_from_slice(&pages[o..o + 4096]);
+        }
+        f.bar.write32(NV_PGSP_QUEUE_TAIL_0, count);
+
+        let res = s.forward_rm_control_live(&mut f.bar, CMD_FB_STATS_GET, params);
+        // Inspect the (client, object, cmd) sent in the first CMDQ RPC element when an RPC was issued.
+        let sent = if s.rpc_seq > 0 {
+            let start =
+                s.queues.cmdq_entry(0) as usize + MSG_ELEM_HDR_620_NO_ENC + RPC_HEADER_BYTES;
+            let mem = unsafe { s.shm_dma.as_mut().unwrap().as_bytes_mut() };
+            let rd = |i: usize| {
+                u32::from_le_bytes(mem[start + i * 4..start + i * 4 + 4].try_into().unwrap())
+            };
+            Some([rd(0), rd(1), rd(2)])
+        } else {
+            None
+        };
+        (res, s.rpc_seq, sent)
+    };
+
+    // Wrong size returns INVALID_PARAM_STRUCT (0x3a) with zero RPCs.
+    let mut short = [0xa5u8; 64];
+    let (res, seq, sent) = run(true, 0, 0, &mut short);
+    assert_eq!((res, seq, sent), (Ok(NvStatus(0x3a)), 0, None));
+    assert!(short.iter().all(|&b| b == 0xa5));
+
+    // Missing regions returns GENERIC (0xffff) with zero RPCs and leaves buffer untouched.
+    let mut missing = std::vec![0xa5u8; FB_STATS_BYTES];
+    let (res, seq, sent) = run(false, 0, 0, &mut missing);
+    assert_eq!((res, seq, sent), (Ok(NvStatus(0xffff)), 0, None));
+    assert!(missing.iter().all(|&b| b == 0xa5));
+
+    // Decoded regions write CPU-RM stats and fetch GSP-RM's entry via CMD_GSP_FB_STATS_GET.
+    let mut out = std::vec![0x5au8; FB_STATS_BYTES];
+    let (res, seq, sent) = run(true, 0, 0x380_0000, &mut out);
+    assert_eq!(
+        (res, seq, sent),
+        (
+            Ok(NvStatus::OK),
+            1,
+            Some([0xc1d0_0001, 0x2080_0001, CMD_GSP_FB_STATS_GET]),
+        )
+    );
+    let rd64 = |off: usize| u64::from_le_bytes(out[off..off + 8].try_into().unwrap());
+    let expected_usable = 0x5_e6f0_0000 - 0x3_0000;
+    let base_heap = nv_win_core::gpu::fb_heap_gmc::reserved_heap(expected_usable, 0, 0);
+    let expected_heap = nv_win_core::gpu::fb_heap_gmc::reserved_heap(
+        expected_usable,
+        0,
+        nv_win_core::gpu::fb_heap_gmc::GB20X_CLIENT_CONTEXT_RESERVE,
+    );
+    assert_eq!(
+        expected_heap,
+        base_heap + nv_win_core::gpu::fb_heap_gmc::GB20X_CLIENT_CONTEXT_RESERVE
+    );
+    let expected_total = 25_757_220_864u64;
+    let expected_os = expected_total - (0x65a_0000 + 0xcfd_0000) - 0x3_0000 - expected_heap;
+    assert_eq!(rd64(0), expected_total);
+    assert_eq!(rd64(8), expected_os);
+    assert_eq!(rd64(16), 0x9f0_0000);
+    assert_eq!(rd64(24), 0x65a_0000);
+    assert_eq!(rd64(32), expected_heap);
+    assert_eq!(rd64(32 + 8), expected_heap);
+    assert_eq!(rd64(32 + 16), 0x3_0000); // CPU-RM reserved (display enabled)
+                                         // Owner 2 (`CONTEXT_BUFFER`) includes GB20X_CLIENT_CONTEXT_RESERVE (+50 MiB).
+    let mut base_out = std::vec![0u8; FB_STATS_BYTES];
+    let mut base_pma = nv_win_core::gpu::fb_heap_gmc::PmaRegions::default();
+    base_pma.add_region(0, 0x5_e6f0_0000 - 1, 0, false).unwrap();
+    assert!(nv_win_core::gpu::fb_heap_gmc::FbStats {
+        fb_length: 0x5_ff40_0000,
+        limit: 0,
+        regions: nv_win_core::gpu::fb_heap_gmc::ReservedRegions {
+            total: 0x65a_0000 + 0xcfd_0000,
+            gsp_carveout: 0x9f0_0000,
+            untagged: 0x65a_0000,
+        },
+        cut: base_pma.cpu_rm_cut(
+            0,
+            nv_win_core::gpu::fb_heap_gmc::cpu_rm_reserved(true, true),
+            0,
+        ),
+        access_map: 0,
+        extra_context: 0,
+        used: 0,
+    }
+    .write(&mut base_out));
+    let ctx_off = 32 + 24 + 24 + 16;
+    let base_ctx = u64::from_le_bytes(base_out[ctx_off..ctx_off + 8].try_into().unwrap());
+    assert_eq!(
+        rd64(ctx_off),
+        base_ctx + nv_win_core::gpu::fb_heap_gmc::GB20X_CLIENT_CONTEXT_RESERVE
+    );
+    assert_eq!(rd64(FB_STATS_GSP_ENTRY), 0x380_0000);
+    assert_eq!(rd64(FB_STATS_GSP_ENTRY + 8), 0x1c0_0000);
+    assert_eq!(rd64(FB_STATS_GSP_ENTRY + 16), 0x100_0000);
+}
+
+/// Issue #278: `GspRuntimeSession::dispatch_escape` must validate `(h_client, h_object)`
+/// ownership against `RmServer` before forwarding any control over the GSP ring.
+/// A second client naming the first client's device or subdevice receives `OBJECT_NOT_FOUND`
+/// (`0x57`) with zero RPCs, and an unknown client receives `INVALID_CLIENT` (`0x22`).
+#[test]
+fn dispatch_escape_enforces_client_handle_scoping_before_gsp() {
+    use nv_win_abi::wddm::{
+        esc_id, NvlEscapeHeader, RmAlloc21, RmControlInlineHeader, NVL_ESC_CLIENT_SIGNATURE,
+        NVL_ESC_HEADER_BYTES, NVL_ESC_SIGNATURE, NVL_ESC_STATUS_SUCCESS, NVL_ESC_VERSION_1_2,
+    };
+    use nv_win_abi::Wire;
+    use nv_win_core::rmapi::{rm_class, RmServer};
+
+    let mut f = Fixture::new();
+    let s = unsafe { &mut *f.session };
+    s.ready = true;
+    s.static_info.internal_client = 0xc1d0_0001;
+    s.internal_subdevice = 0x2080_0001;
+    let mut rm = std::boxed::Box::new(RmServer::new());
+
+    let alloc = |rm: &mut RmServer, h_root: u32, h_parent: u32, h_new: u32, class: u32| -> u32 {
+        let total = NVL_ESC_HEADER_BYTES + RmAlloc21::SIZE;
+        let mut buf = std::vec![0u8; total];
+        NvlEscapeHeader {
+            signature: NVL_ESC_SIGNATURE,
+            version: NVL_ESC_VERSION_1_2,
+            size: total as u32,
+            client_signature: NVL_ESC_CLIENT_SIGNATURE,
+            escape_id: esc_id::RM_ALLOC_NVOS21,
+            reserved0: [0; 3],
+            context_id: 0,
+            reserved1: [0; 3],
+        }
+        .encode(&mut buf[..NVL_ESC_HEADER_BYTES])
+        .unwrap();
+        RmAlloc21 {
+            h_root,
+            h_parent,
+            h_new,
+            class,
+            params: 0,
+            status: 0,
+            _pad: 0,
+        }
+        .encode(&mut buf[NVL_ESC_HEADER_BYTES..])
+        .unwrap();
+        rm.dispatch_nvl_escape(None, &mut buf).unwrap();
+        let out = RmAlloc21::decode(&buf[NVL_ESC_HEADER_BYTES..]).unwrap();
+        assert_eq!(out.status, NvStatus::OK.0);
+        out.h_new
+    };
+
+    let client_a = alloc(&mut rm, 0, 0, 0, rm_class::NV01_ROOT_CLIENT);
+    let dev_a = alloc(
+        &mut rm,
+        client_a,
+        client_a,
+        0x0080_0001,
+        rm_class::NV01_DEVICE_0,
+    );
+    let sub_a = alloc(
+        &mut rm,
+        client_a,
+        dev_a,
+        0x2080_0001,
+        rm_class::NV20_SUBDEVICE_0,
+    );
+    let client_b = alloc(&mut rm, 0, 0, 0, rm_class::NV01_ROOT_CLIENT);
+
+    let send_ctrl = |s: &mut GspRuntimeSession,
+                     bar: &mut crate::pci::MappedBar0,
+                     rm: &mut RmServer,
+                     h_client: u32,
+                     h_object: u32,
+                     cmd: u32|
+     -> u32 {
+        let total = NVL_ESC_HEADER_BYTES + RmControlInlineHeader::SIZE + 16;
+        let mut buf = std::vec![0u8; total];
+        NvlEscapeHeader {
+            signature: NVL_ESC_SIGNATURE,
+            version: NVL_ESC_VERSION_1_2,
+            size: total as u32,
+            client_signature: NVL_ESC_CLIENT_SIGNATURE,
+            escape_id: esc_id::RM_CONTROL_INLINE,
+            reserved0: [0; 3],
+            context_id: 0,
+            reserved1: [0; 3],
+        }
+        .encode(&mut buf[..NVL_ESC_HEADER_BYTES])
+        .unwrap();
+        RmControlInlineHeader {
+            h_client,
+            h_object,
+            cmd,
+            params_size: 16,
+            status: 0,
+        }
+        .encode(&mut buf[NVL_ESC_HEADER_BYTES..NVL_ESC_HEADER_BYTES + RmControlInlineHeader::SIZE])
+        .unwrap();
+        let written = unsafe { s.dispatch_escape(bar, rm, None, &mut buf) }.unwrap();
+        assert_eq!(written, total);
+        assert_eq!(
+            u32::from_le_bytes(buf[0x2c..0x30].try_into().unwrap()),
+            NVL_ESC_STATUS_SUCCESS
+        );
+        RmControlInlineHeader::decode(
+            &buf[NVL_ESC_HEADER_BYTES..NVL_ESC_HEADER_BYTES + RmControlInlineHeader::SIZE],
+        )
+        .unwrap()
+        .status
+    };
+
+    // Flat GSP-forwarded control (0x2080_0104) and host-walked gpu_info (0x2080_0102):
+    // client_b naming client_a's device or subdevice must be rejected with 0x57 and 0 RPCs.
+    assert_eq!(
+        send_ctrl(s, &mut f.bar, &mut rm, client_b, sub_a, 0x2080_0104),
+        NvStatus::OBJECT_NOT_FOUND.0
+    );
+    assert_eq!(
+        send_ctrl(s, &mut f.bar, &mut rm, client_b, dev_a, 0x0080_0201),
+        NvStatus::OBJECT_NOT_FOUND.0
+    );
+    assert_eq!(
+        send_ctrl(
+            s,
+            &mut f.bar,
+            &mut rm,
+            client_b,
+            sub_a,
+            nv_win_core::rmapi::gpu_info::CMD
+        ),
+        NvStatus::OBJECT_NOT_FOUND.0
+    );
+    // Unknown client handle must be rejected with 0x22 and 0 RPCs.
+    assert_eq!(
+        send_ctrl(s, &mut f.bar, &mut rm, 0xdead_beef, sub_a, 0x2080_0104),
+        NvStatus::INVALID_CLIENT.0
+    );
+    assert_eq!(
+        s.rpc_seq, 0,
+        "rejected client/object handles must never reach GSP-RM"
+    );
+}
+
+#[test]
+fn ce_get_caps_v2_translates_to_physical_caps_and_preserves_caller_engine() {
+    use nv_win_core::gpu::gsp_rpc::{unpack_message_620, RM_CONTROL_HEADER_BYTES};
+    use nv_win_core::rmapi::controls::{cmd, NV2080_CTRL_CE_GET_CAPS_V2_BYTES};
+
+    let run = |reply_status: u32,
+               reply_caps: [u8; 2],
+               params: &mut [u8]|
+     -> (Result<NvStatus, NvStatus>, u32, Option<(u32, u32)>) {
+        let mut f = Fixture::new();
+        let s = unsafe { &mut *f.session };
+        s.ready = true;
+        s.static_info.internal_client = 0xc1d0_0001;
+        s.internal_subdevice = 0x2080_0001;
+
+        let total = RM_CONTROL_HEADER_BYTES + NV2080_CTRL_CE_GET_CAPS_V2_BYTES;
+        let mut reply = std::vec![0u8; total];
+        for (i, v) in [
+            s.static_info.internal_client,
+            s.internal_subdevice,
+            cmd::NV2080_CTRL_CMD_CE_GET_PHYSICAL_CAPS,
+            reply_status,
+            NV2080_CTRL_CE_GET_CAPS_V2_BYTES as u32,
+            0,
+            0,
+            0,
+            0,
+            0,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            reply[4 * i..4 * i + 4].copy_from_slice(&v.to_le_bytes());
+        }
+        reply[RM_CONTROL_HEADER_BYTES + 4] = reply_caps[0];
+        reply[RM_CONTROL_HEADER_BYTES + 5] = reply_caps[1];
+
+        let mut h = RpcHeader::request(func::GSP_RM_CONTROL, total as u32, 0, 0);
+        h.rpc_result = 0;
+        let mut pages = std::vec![0u8; 4096];
+        let (_, count) =
+            pack_message_620(&mut pages, NVDM_TYPE_RM_RPC, &h, &reply, false, None).unwrap();
+        f.page(0).copy_from_slice(&pages);
+        f.bar.write32(NV_PGSP_QUEUE_TAIL_0, count);
+
+        let res =
+            s.forward_rm_control_live(&mut f.bar, cmd::NV2080_CTRL_CMD_CE_GET_CAPS_V2, params);
+        let sent = if s.rpc_seq > 0 {
+            let off = s.queues.cmdq_entry(0) as usize;
+            let mem = unsafe { s.shm_dma.as_ref().unwrap().as_bytes() };
+            let (_, _, rpc_body) =
+                unpack_message_620(&mem[off..off + MSG_PAGE_BYTES], false).unwrap();
+            let sent_cmd = u32::from_le_bytes(rpc_body[8..12].try_into().unwrap());
+            let sent_engine = u32::from_le_bytes(
+                rpc_body[RM_CONTROL_HEADER_BYTES..RM_CONTROL_HEADER_BYTES + 4]
+                    .try_into()
+                    .unwrap(),
+            );
+            Some((sent_cmd, sent_engine))
+        } else {
+            None
+        };
+        (res, s.rpc_seq, sent)
+    };
+
+    // Wrong length -> INVALID_PARAM_STRUCT (0x3a) with zero RPCs.
+    let mut short = [0xa5u8; 6];
+    assert_eq!(
+        run(0, [0xfe, 0x03], &mut short),
+        (Ok(NvStatus(0x3a)), 0, None)
+    );
+    assert!(short.iter().all(|&b| b == 0xa5));
+
+    // Non-copy engine -> NOT_SUPPORTED (0x56) with zero RPCs.
+    let mut bad_eng = [0u8; 8];
+    bad_eng[0..4].copy_from_slice(&0x01u32.to_le_bytes());
+    assert_eq!(
+        run(0, [0xfe, 0x03], &mut bad_eng),
+        (Ok(NvStatus::NOT_SUPPORTED), 0, None)
+    );
+
+    // COPY0 (0x09) translates to CE_GET_PHYSICAL_CAPS (0x2080_2a07) and copies capsTbl[0..2].
+    let mut copy0 = [0u8; 8];
+    copy0[0..4].copy_from_slice(&0x09u32.to_le_bytes());
+    assert_eq!(
+        run(0, [0xef, 0x03], &mut copy0),
+        (
+            Ok(NvStatus::OK),
+            1,
+            Some((cmd::NV2080_CTRL_CMD_CE_GET_PHYSICAL_CAPS, 0x09))
+        )
+    );
+    assert_eq!(u32::from_le_bytes(copy0[0..4].try_into().unwrap()), 0x09);
+    assert_eq!(&copy0[4..6], &[0xef, 0x03]);
+
+    // COMP_DECOMP_COPY10 (0x4a) normalizes to COPY10 (0x34) for GSP-RM while preserving caller's 0x4a.
+    let mut comp10 = [0xffu8; 8];
+    comp10[0..4].copy_from_slice(&0x4au32.to_le_bytes());
+    assert_eq!(
+        run(0, [0x2c, 0x0b], &mut comp10),
+        (
+            Ok(NvStatus::OK),
+            1,
+            Some((cmd::NV2080_CTRL_CMD_CE_GET_PHYSICAL_CAPS, 0x34))
+        )
+    );
+    assert_eq!(u32::from_le_bytes(comp10[0..4].try_into().unwrap()), 0x4a);
+    assert_eq!(&comp10[4..6], &[0x2c, 0x0b]);
+
+    // Stubbed CE refused by GSP-RM -> propagates NOT_SUPPORTED and leaves capsTbl zeroed.
+    let mut stub = [0xffu8; 8];
+    stub[0..4].copy_from_slice(&0x12u32.to_le_bytes());
+    assert_eq!(
+        run(NvStatus::NOT_SUPPORTED.0, [0xaa, 0xbb], &mut stub),
+        (
+            Ok(NvStatus::NOT_SUPPORTED),
+            1,
+            Some((cmd::NV2080_CTRL_CMD_CE_GET_PHYSICAL_CAPS, 0x12))
+        )
+    );
+    assert_eq!(&stub[4..6], &[0, 0]);
+}
+
+#[test]
+fn register_hotplug_event_live_allocates_enables_and_tracks_post_event() {
+    use nv_win_core::gpu::gsp_event::{
+        EVENT_ACTION_REPEAT, NV0005_ALLOC_PARAMETERS_BYTES, NV01_EVENT_KERNEL_CALLBACK_EX,
+        NV2080_CTRL_CMD_EVENT_SET_NOTIFICATION, NV2080_CTRL_EVENT_SET_NOTIFICATION_BYTES,
+        NV2080_NOTIFIERS_HOTPLUG, NV2080_NOTIFIERS_RC_ERROR,
+    };
+    use nv_win_core::gpu::gsp_rpc::{
+        event, unpack_message_620, RmAllocHeader, RM_ALLOC_HEADER_BYTES, RM_CONTROL_HEADER_BYTES,
+    };
+
+    let push_alloc_reply = |f: &mut Fixture,
+                            slot: u32,
+                            seq: u32,
+                            client: u32,
+                            parent: u32,
+                            object: u32,
+                            status: u32| {
+        let mut body = [0u8; RM_ALLOC_HEADER_BYTES + NV0005_ALLOC_PARAMETERS_BYTES];
+        let hdr = RmAllocHeader {
+            client,
+            parent,
+            object,
+            class: NV01_EVENT_KERNEL_CALLBACK_EX,
+            status,
+            params_size: NV0005_ALLOC_PARAMETERS_BYTES as u32,
+        };
+        hdr.encode(&[0u8; NV0005_ALLOC_PARAMETERS_BYTES], &mut body)
+            .unwrap();
+        let mut rpc = RpcHeader::request(func::GSP_RM_ALLOC, body.len() as u32, seq, 0);
+        rpc.rpc_result = 0;
+        let mut page = [0u8; MSG_PAGE_BYTES];
+        pack_message_620(&mut page, NVDM_TYPE_RM_RPC, &rpc, &body, false, None).unwrap();
+        f.page(slot).copy_from_slice(&page);
+    };
+
+    let push_notify_reply =
+        |f: &mut Fixture, slot: u32, seq: u32, client: u32, subdevice: u32, status: u32| {
+            let total = RM_CONTROL_HEADER_BYTES + NV2080_CTRL_EVENT_SET_NOTIFICATION_BYTES;
+            let mut body = std::vec![0u8; total];
+            for (i, v) in [
+                client,
+                subdevice,
+                NV2080_CTRL_CMD_EVENT_SET_NOTIFICATION,
+                status,
+                NV2080_CTRL_EVENT_SET_NOTIFICATION_BYTES as u32,
+                0,
+                0,
+                0,
+                0,
+                0,
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                body[4 * i..4 * i + 4].copy_from_slice(&v.to_le_bytes());
+            }
+            let mut rpc = RpcHeader::request(func::GSP_RM_CONTROL, total as u32, seq, 0);
+            rpc.rpc_result = 0;
+            let mut page = [0u8; MSG_PAGE_BYTES];
+            pack_message_620(&mut page, NVDM_TYPE_RM_RPC, &rpc, &body, false, None).unwrap();
+            f.page(slot).copy_from_slice(&page);
+        };
+
+    // 1. Happy path: allocates NV01_EVENT_KERNEL_CALLBACK_EX (0x007e) with 24-byte
+    //    NV0005_ALLOC_PARAMETERS (notifyIndex=1), enables ACTION_REPEAT (2) via 0x2080_0301,
+    //    is idempotent on repeat calls, and tracks incoming POST_EVENT hotplug notices.
+    {
+        let mut f = Fixture::new();
+        let s = unsafe { &mut *f.session };
+        s.ready = true;
+        s.static_info.internal_client = 0xc1d0_0001;
+        s.internal_subdevice = 0x2080_0001;
+
+        push_alloc_reply(
+            &mut f,
+            0,
+            0,
+            0xc1d0_0001,
+            0x2080_0001,
+            GspRuntimeSession::INTERNAL_HOTPLUG_EVENT_HANDLE,
+            0,
+        );
+        push_notify_reply(&mut f, 1, 1, 0xc1d0_0001, 0x2080_0001, 0);
+        f.bar.write32(NV_PGSP_QUEUE_TAIL_0, 2);
+
+        assert_eq!(s.register_hotplug_event_live(&mut f.bar), Ok(NvStatus::OK));
+        assert!(s.hotplug_registered);
+        assert_eq!(
+            s.hotplug_event_handle,
+            GspRuntimeSession::INTERNAL_HOTPLUG_EVENT_HANDLE
+        );
+        assert_eq!(s.rpc_seq, 2);
+
+        // Idempotent second call sends zero RPCs.
+        assert_eq!(s.register_hotplug_event_live(&mut f.bar), Ok(NvStatus::OK));
+        assert_eq!(s.rpc_seq, 2);
+
+        // Verify exact wire contents of both emitted RPCs.
+        let mem = unsafe { s.shm_dma.as_ref().unwrap().as_bytes() };
+        let off0 = s.queues.cmdq_entry(0) as usize;
+        let (_, rpc0, body0) =
+            unpack_message_620(&mem[off0..off0 + MSG_PAGE_BYTES], false).unwrap();
+        assert_eq!(rpc0.function, func::GSP_RM_ALLOC);
+        let (alloc_req, alloc_params) = RmAllocHeader::decode(body0).unwrap();
+        assert_eq!(alloc_req.client, 0xc1d0_0001);
+        assert_eq!(alloc_req.parent, 0x2080_0001);
+        assert_eq!(
+            alloc_req.object,
+            GspRuntimeSession::INTERNAL_HOTPLUG_EVENT_HANDLE
+        );
+        assert_eq!(alloc_req.class, NV01_EVENT_KERNEL_CALLBACK_EX);
+        assert_eq!(alloc_params.len(), NV0005_ALLOC_PARAMETERS_BYTES);
+        assert_eq!(
+            u32::from_le_bytes(alloc_params[0..4].try_into().unwrap()),
+            0xc1d0_0001
+        );
+        assert_eq!(
+            u32::from_le_bytes(alloc_params[4..8].try_into().unwrap()),
+            0
+        );
+        assert_eq!(
+            u32::from_le_bytes(alloc_params[8..12].try_into().unwrap()),
+            NV01_EVENT_KERNEL_CALLBACK_EX
+        );
+        assert_eq!(
+            u32::from_le_bytes(alloc_params[12..16].try_into().unwrap()),
+            NV2080_NOTIFIERS_HOTPLUG
+        );
+
+        let off1 = s.queues.cmdq_entry(1) as usize;
+        let (_, rpc1, body1) =
+            unpack_message_620(&mem[off1..off1 + MSG_PAGE_BYTES], false).unwrap();
+        assert_eq!(rpc1.function, func::GSP_RM_CONTROL);
+        assert_eq!(
+            u32::from_le_bytes(body1[8..12].try_into().unwrap()),
+            NV2080_CTRL_CMD_EVENT_SET_NOTIFICATION
+        );
+        let ctrl_params = &body1[RM_CONTROL_HEADER_BYTES..];
+        assert_eq!(ctrl_params.len(), NV2080_CTRL_EVENT_SET_NOTIFICATION_BYTES);
+        assert_eq!(
+            u32::from_le_bytes(ctrl_params[0..4].try_into().unwrap()),
+            NV2080_NOTIFIERS_HOTPLUG
+        );
+        assert_eq!(
+            u32::from_le_bytes(ctrl_params[4..8].try_into().unwrap()),
+            EVENT_ACTION_REPEAT
+        );
+
+        // Inject one hotplug POST_EVENT and one unrelated RC_ERROR POST_EVENT.
+        let mut post_hp = [0u8; 32];
+        post_hp[0..4].copy_from_slice(&0xc1d0_0001u32.to_le_bytes());
+        post_hp[4..8]
+            .copy_from_slice(&GspRuntimeSession::INTERNAL_HOTPLUG_EVENT_HANDLE.to_le_bytes());
+        post_hp[8..12].copy_from_slice(&NV2080_NOTIFIERS_HOTPLUG.to_le_bytes());
+        post_hp[12..16].copy_from_slice(&0x0000_0008u32.to_le_bytes());
+        let rpc_hp = RpcHeader::request(event::POST_EVENT, post_hp.len() as u32, 0, 0);
+        pack_message_620(f.page(2), NVDM_TYPE_RM_RPC, &rpc_hp, &post_hp, false, None).unwrap();
+
+        let mut post_rc = post_hp;
+        post_rc[8..12].copy_from_slice(&NV2080_NOTIFIERS_RC_ERROR.to_le_bytes());
+        post_rc[12..16].copy_from_slice(&0x0000_0099u32.to_le_bytes());
+        let rpc_rc = RpcHeader::request(event::POST_EVENT, post_rc.len() as u32, 0, 0);
+        pack_message_620(f.page(3), NVDM_TYPE_RM_RPC, &rpc_rc, &post_rc, false, None).unwrap();
+        f.bar.write32(NV_PGSP_QUEUE_TAIL_0, 4);
+
+        assert!(f.receive().unwrap().is_some());
+        assert_eq!(s.hotplug_events, 1);
+        assert_eq!(s.last_hotplug_data, 0x0000_0008);
+        assert!(f.receive().unwrap().is_some());
+        assert_eq!(
+            s.hotplug_events, 1,
+            "non-hotplug POST_EVENT must not increment hotplug_events"
+        );
+        assert_eq!(s.last_hotplug_data, 0x0000_0008);
+    }
+
+    // 2. Refused event alloc returns status directly and sends zero SET_NOTIFICATION RPCs.
+    {
+        let mut f = Fixture::new();
+        let s = unsafe { &mut *f.session };
+        s.ready = true;
+        s.static_info.internal_client = 0xc1d0_0001;
+        s.internal_subdevice = 0x2080_0001;
+
+        push_alloc_reply(
+            &mut f,
+            0,
+            0,
+            0xc1d0_0001,
+            0x2080_0001,
+            GspRuntimeSession::INTERNAL_HOTPLUG_EVENT_HANDLE,
+            0x51,
+        );
+        f.bar.write32(NV_PGSP_QUEUE_TAIL_0, 1);
+
+        assert_eq!(
+            s.register_hotplug_event_live(&mut f.bar),
+            Ok(NvStatus(0x51))
+        );
+        assert!(!s.hotplug_registered);
+        assert_eq!(s.hotplug_event_handle, 0);
+        assert_eq!(s.rpc_seq, 1);
+    }
+
+    // 3. Accepted alloc followed by refused SET_NOTIFICATION caches the event handle so a retry
+    //    only sends SET_NOTIFICATION without re-allocating 0x007e.
+    {
+        let mut f = Fixture::new();
+        let s = unsafe { &mut *f.session };
+        s.ready = true;
+        s.static_info.internal_client = 0xc1d0_0001;
+        s.internal_subdevice = 0x2080_0001;
+
+        push_alloc_reply(
+            &mut f,
+            0,
+            0,
+            0xc1d0_0001,
+            0x2080_0001,
+            GspRuntimeSession::INTERNAL_HOTPLUG_EVENT_HANDLE,
+            0,
+        );
+        push_notify_reply(
+            &mut f,
+            1,
+            1,
+            0xc1d0_0001,
+            0x2080_0001,
+            NvStatus::NOT_SUPPORTED.0,
+        );
+        push_notify_reply(&mut f, 2, 2, 0xc1d0_0001, 0x2080_0001, 0);
+        f.bar.write32(NV_PGSP_QUEUE_TAIL_0, 3);
+
+        assert_eq!(
+            s.register_hotplug_event_live(&mut f.bar),
+            Ok(NvStatus::NOT_SUPPORTED)
+        );
+        assert!(!s.hotplug_registered);
+        assert_eq!(
+            s.hotplug_event_handle,
+            GspRuntimeSession::INTERNAL_HOTPLUG_EVENT_HANDLE
+        );
+        assert_eq!(s.rpc_seq, 2);
+
+        assert_eq!(s.register_hotplug_event_live(&mut f.bar), Ok(NvStatus::OK));
+        assert!(s.hotplug_registered);
+        assert_eq!(s.rpc_seq, 3);
+    }
+
+    // 4. Unresolved event alloc (mismatched reply tuple -> AllocReceipt::Unresolved) blocks
+    //    subsequent retries (neither another alloc nor SET_NOTIFICATION is sent), and starting
+    //    a fresh firmware session (forget_session_facts) clears the unresolved guard.
+    {
+        let mut f = Fixture::new();
+        let s = unsafe { &mut *f.session };
+        s.ready = true;
+        s.static_info.internal_client = 0xc1d0_0001;
+        s.internal_subdevice = 0x2080_0001;
+
+        push_alloc_reply(
+            &mut f,
+            0,
+            0,
+            0xc1d0_0001,
+            0x2080_0001,
+            0xdead_007e, // mismatched object handle -> INVALID_DATA -> AllocReceipt::Unresolved
+            0,
+        );
+        f.bar.write32(NV_PGSP_QUEUE_TAIL_0, 1);
+
+        assert_eq!(
+            s.register_hotplug_event_live(&mut f.bar),
+            Err(NvStatus::INVALID_DATA)
+        );
+        assert!(!s.hotplug_registered);
+        assert_eq!(s.hotplug_event_handle, 0);
+        assert_eq!(s.rpc_seq, 1);
+
+        // Retrying on the same session must send neither another alloc nor SET_NOTIFICATION.
+        assert_eq!(
+            s.register_hotplug_event_live(&mut f.bar),
+            Err(NvStatus(0x40))
+        );
+        assert_eq!(
+            s.rpc_seq, 1,
+            "unresolved hotplug alloc must block both re-alloc and SET_NOTIFICATION"
+        );
+
+        // A fresh firmware session clears the guard and allows registration to succeed.
+        s.forget_session_facts();
+        push_alloc_reply(
+            &mut f,
+            1,
+            1,
+            0xc1d0_0001,
+            0x2080_0001,
+            GspRuntimeSession::INTERNAL_HOTPLUG_EVENT_HANDLE,
+            0,
+        );
+        push_notify_reply(&mut f, 2, 2, 0xc1d0_0001, 0x2080_0001, 0);
+        f.bar.write32(NV_PGSP_QUEUE_TAIL_0, 3);
+
+        assert_eq!(s.register_hotplug_event_live(&mut f.bar), Ok(NvStatus::OK));
+        assert!(s.hotplug_registered);
+        assert_eq!(
+            s.hotplug_event_handle,
+            GspRuntimeSession::INTERNAL_HOTPLUG_EVENT_HANDLE
+        );
+        assert_eq!(s.rpc_seq, 3);
+    }
+}
+
+#[test]
+fn disp_common_0073_lazy_alloc_reuse_refusal_and_unresolved_paths() {
+    use nv_win_core::gpu::gsp_rpc::{
+        unpack_message_620, RmAllocHeader, RM_ALLOC_HEADER_BYTES, RM_CONTROL_HEADER_BYTES,
+    };
+
+    let push_alloc_reply = |f: &mut Fixture,
+                            slot: u32,
+                            seq: u32,
+                            client: u32,
+                            parent: u32,
+                            object: u32,
+                            class: u32,
+                            status: u32| {
+        let mut body = [0u8; RM_ALLOC_HEADER_BYTES];
+        let hdr = RmAllocHeader {
+            client,
+            parent,
+            object,
+            class,
+            status,
+            params_size: 0,
+        };
+        hdr.encode(&[], &mut body).unwrap();
+        let mut rpc = RpcHeader::request(func::GSP_RM_ALLOC, body.len() as u32, seq, 0);
+        rpc.rpc_result = 0;
+        let mut page = [0u8; MSG_PAGE_BYTES];
+        pack_message_620(&mut page, NVDM_TYPE_RM_RPC, &rpc, &body, false, None).unwrap();
+        f.page(slot).copy_from_slice(&page);
+    };
+
+    let push_ctrl_reply = |f: &mut Fixture,
+                           slot: u32,
+                           seq: u32,
+                           client: u32,
+                           object: u32,
+                           cmd: u32,
+                           status: u32,
+                           params: &[u8]| {
+        let total = RM_CONTROL_HEADER_BYTES + params.len();
+        let mut body = std::vec![0u8; total];
+        for (i, v) in [
+            client,
+            object,
+            cmd,
+            status,
+            params.len() as u32,
+            0,
+            0,
+            0,
+            0,
+            0,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            body[4 * i..4 * i + 4].copy_from_slice(&v.to_le_bytes());
+        }
+        body[RM_CONTROL_HEADER_BYTES..].copy_from_slice(params);
+        let mut rpc = RpcHeader::request(func::GSP_RM_CONTROL, total as u32, seq, 0);
+        rpc.rpc_result = 0;
+        let mut page = [0u8; MSG_PAGE_BYTES];
+        pack_message_620(&mut page, NVDM_TYPE_RM_RPC, &rpc, &body, false, None).unwrap();
+        f.page(slot).copy_from_slice(&page);
+    };
+
+    // 1. First 0x0073_0102 lazily allocates NV04_DISPLAY_COMMON (0x0073) under
+    //    (internal_client, internal_device) with 0-byte params and forwards the control;
+    //    second 0x0073_0107 reuses the cached handle with zero extra ALLOC RPCs.
+    {
+        let mut f = Fixture::new();
+        let s = unsafe { &mut *f.session };
+        s.ready = true;
+        s.static_info.internal_client = 0xc1d0_0001;
+        s.static_info.internal_device = 0x0080_0001;
+        s.internal_subdevice = 0x2080_0001;
+
+        let mut heads_out = [0u8; 12];
+        heads_out[8..12].copy_from_slice(&4u32.to_le_bytes());
+        let mut supported_out = [0u8; 12];
+        supported_out[4..8].copy_from_slice(&0x0000_001fu32.to_le_bytes());
+
+        push_alloc_reply(
+            &mut f,
+            0,
+            0,
+            0xc1d0_0001,
+            0x0080_0001,
+            GspRuntimeSession::INTERNAL_DISP_COMMON_HANDLE,
+            GspRuntimeSession::INTERNAL_DISP_COMMON_CLASS,
+            0,
+        );
+        push_ctrl_reply(
+            &mut f,
+            1,
+            1,
+            0xc1d0_0001,
+            GspRuntimeSession::INTERNAL_DISP_COMMON_HANDLE,
+            0x0073_0102,
+            0,
+            &heads_out,
+        );
+        push_ctrl_reply(
+            &mut f,
+            2,
+            2,
+            0xc1d0_0001,
+            GspRuntimeSession::INTERNAL_DISP_COMMON_HANDLE,
+            0x0073_0107,
+            0,
+            &supported_out,
+        );
+        f.bar.write32(NV_PGSP_QUEUE_TAIL_0, 3);
+
+        let mut p1 = [0u8; 12];
+        assert_eq!(
+            s.forward_rm_control_live(&mut f.bar, 0x0073_0102, &mut p1),
+            Ok(NvStatus::OK)
+        );
+        assert_eq!(
+            s.internal_disp_common,
+            GspRuntimeSession::INTERNAL_DISP_COMMON_HANDLE
+        );
+        assert_eq!(u32::from_le_bytes(p1[8..12].try_into().unwrap()), 4);
+        assert_eq!(s.rpc_seq, 2);
+
+        let mut p2 = [0u8; 12];
+        assert_eq!(
+            s.forward_rm_control_live(&mut f.bar, 0x0073_0107, &mut p2),
+            Ok(NvStatus::OK)
+        );
+        assert_eq!(u32::from_le_bytes(p2[4..8].try_into().unwrap()), 0x1f);
+        assert_eq!(
+            s.rpc_seq, 3,
+            "second 0x0073 control must reuse cached internal_disp_common without re-allocating"
+        );
+
+        let mem = unsafe { s.shm_dma.as_ref().unwrap().as_bytes() };
+        let off0 = s.queues.cmdq_entry(0) as usize;
+        let (_, rpc0, body0) =
+            unpack_message_620(&mem[off0..off0 + MSG_PAGE_BYTES], false).unwrap();
+        assert_eq!(rpc0.function, func::GSP_RM_ALLOC);
+        let (alloc_req, alloc_params) = RmAllocHeader::decode(body0).unwrap();
+        assert_eq!(alloc_req.client, 0xc1d0_0001);
+        assert_eq!(alloc_req.parent, 0x0080_0001);
+        assert_eq!(
+            alloc_req.object,
+            GspRuntimeSession::INTERNAL_DISP_COMMON_HANDLE
+        );
+        assert_eq!(
+            alloc_req.class,
+            GspRuntimeSession::INTERNAL_DISP_COMMON_CLASS
+        );
+        assert!(alloc_params.is_empty());
+
+        let off1 = s.queues.cmdq_entry(1) as usize;
+        let (_, rpc1, body1) =
+            unpack_message_620(&mem[off1..off1 + MSG_PAGE_BYTES], false).unwrap();
+        assert_eq!(rpc1.function, func::GSP_RM_CONTROL);
+        assert_eq!(
+            u32::from_le_bytes(body1[4..8].try_into().unwrap()),
+            GspRuntimeSession::INTERNAL_DISP_COMMON_HANDLE
+        );
+        assert_eq!(
+            u32::from_le_bytes(body1[8..12].try_into().unwrap()),
+            0x0073_0102
+        );
+    }
+
+    // 2. GSP-RM refusal of NV04_DISPLAY_COMMON (e.g. displayless GPU) returns Ok(NOT_SUPPORTED)
+    //    without caching the handle or sending the control RPC.
+    {
+        let mut f = Fixture::new();
+        let s = unsafe { &mut *f.session };
+        s.ready = true;
+        s.static_info.internal_client = 0xc1d0_0001;
+        s.static_info.internal_device = 0x0080_0001;
+
+        push_alloc_reply(
+            &mut f,
+            0,
+            0,
+            0xc1d0_0001,
+            0x0080_0001,
+            GspRuntimeSession::INTERNAL_DISP_COMMON_HANDLE,
+            GspRuntimeSession::INTERNAL_DISP_COMMON_CLASS,
+            NvStatus::NOT_SUPPORTED.0,
+        );
+        f.bar.write32(NV_PGSP_QUEUE_TAIL_0, 1);
+
+        let mut p = [0u8; 12];
+        assert_eq!(
+            s.forward_rm_control_live(&mut f.bar, 0x0073_0102, &mut p),
+            Ok(NvStatus::NOT_SUPPORTED)
+        );
+        assert_eq!(s.internal_disp_common, 0);
+        assert_eq!(s.rpc_seq, 1);
+    }
+
+    // 3. Unresolved allocation (mismatched reply tuple -> INVALID_DATA) blocks subsequent
+    //    allocation attempts on the same firmware session with NV_ERR_INVALID_STATE (0x40).
+    {
+        let mut f = Fixture::new();
+        let s = unsafe { &mut *f.session };
+        s.ready = true;
+        s.static_info.internal_client = 0xc1d0_0001;
+        s.static_info.internal_device = 0x0080_0001;
+
+        push_alloc_reply(
+            &mut f,
+            0,
+            0,
+            0xc1d0_0001,
+            0x0080_0001,
+            0xdead_0073,
+            GspRuntimeSession::INTERNAL_DISP_COMMON_CLASS,
+            0,
+        );
+        f.bar.write32(NV_PGSP_QUEUE_TAIL_0, 1);
+
+        let mut p = [0u8; 12];
+        assert_eq!(
+            s.forward_rm_control_live(&mut f.bar, 0x0073_0102, &mut p),
+            Err(NvStatus::INVALID_DATA)
+        );
+        assert_eq!(s.internal_disp_common, 0);
+        assert_eq!(s.rpc_seq, 1);
+        assert_eq!(
+            s.forward_rm_control_live(&mut f.bar, 0x0073_0102, &mut p),
+            Err(NvStatus(0x40))
+        );
+        assert_eq!(
+            s.rpc_seq, 1,
+            "unresolved single-instance 0x0073 must not issue a second alloc"
+        );
+    }
+
+    // 4. Oversized control params or missing internal_device fail before issuing any RPC.
+    {
+        let mut f = Fixture::new();
+        let s = unsafe { &mut *f.session };
+        s.ready = true;
+        s.static_info.internal_client = 0xc1d0_0001;
+        s.static_info.internal_device = 0;
+
+        let mut p = [0u8; 12];
+        assert_eq!(
+            s.forward_rm_control_live(&mut f.bar, 0x0073_0101, &mut p),
+            Err(NvStatus::NOT_SUPPORTED)
+        );
+        s.static_info.internal_device = 0x0080_0001;
+        let mut huge = std::vec![0u8; s.wire_buf.len()];
+        assert_eq!(
+            s.forward_rm_control_live(&mut f.bar, 0x0073_0101, &mut huge),
+            Err(NvStatus::INVALID_ARGUMENT)
+        );
+        assert_eq!(s.rpc_seq, 0);
+    }
+}
+
+#[test]
+fn zbc_clear_9096_lazy_alloc_reuse_refusal_and_unresolved_paths() {
+    use nv_win_abi::wddm::{
+        esc_id, NvlEscapeHeader, RmControlInlineHeader, NVL_ESC_CLIENT_SIGNATURE,
+        NVL_ESC_HEADER_BYTES, NVL_ESC_SIGNATURE, NVL_ESC_STATUS_SUCCESS, NVL_ESC_VERSION_1_2,
+    };
+    use nv_win_abi::Wire;
+    use nv_win_core::gpu::gsp_rpc::{
+        unpack_message_620, RmAllocHeader, RM_ALLOC_HEADER_BYTES, RM_CONTROL_HEADER_BYTES,
+    };
+
+    let push_alloc_reply = |f: &mut Fixture,
+                            slot: u32,
+                            seq: u32,
+                            client: u32,
+                            parent: u32,
+                            object: u32,
+                            class: u32,
+                            status: u32| {
+        let mut body = [0u8; RM_ALLOC_HEADER_BYTES];
+        let hdr = RmAllocHeader {
+            client,
+            parent,
+            object,
+            class,
+            status,
+            params_size: 0,
+        };
+        hdr.encode(&[], &mut body).unwrap();
+        let mut rpc = RpcHeader::request(func::GSP_RM_ALLOC, body.len() as u32, seq, 0);
+        rpc.rpc_result = 0;
+        let mut page = [0u8; MSG_PAGE_BYTES];
+        pack_message_620(&mut page, NVDM_TYPE_RM_RPC, &rpc, &body, false, None).unwrap();
+        f.page(slot).copy_from_slice(&page);
+    };
+
+    let push_ctrl_reply = |f: &mut Fixture,
+                           slot: u32,
+                           seq: u32,
+                           client: u32,
+                           object: u32,
+                           cmd: u32,
+                           status: u32,
+                           params: &[u8]| {
+        let total = RM_CONTROL_HEADER_BYTES + params.len();
+        let mut body = std::vec![0u8; total];
+        for (i, v) in [
+            client,
+            object,
+            cmd,
+            status,
+            params.len() as u32,
+            0,
+            0,
+            0,
+            0,
+            0,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            body[4 * i..4 * i + 4].copy_from_slice(&v.to_le_bytes());
+        }
+        body[RM_CONTROL_HEADER_BYTES..].copy_from_slice(params);
+        let mut rpc = RpcHeader::request(func::GSP_RM_CONTROL, total as u32, seq, 0);
+        rpc.rpc_result = 0;
+        let mut page = [0u8; MSG_PAGE_BYTES];
+        pack_message_620(&mut page, NVDM_TYPE_RM_RPC, &rpc, &body, false, None).unwrap();
+        f.page(slot).copy_from_slice(&page);
+    };
+
+    // 1. First 0x9096_0106 lazily allocates GF100_ZBC_CLEAR (0x9096) under
+    //    (internal_client, internal_subdevice) with 0-byte params and forwards the control;
+    //    second 0x9096_0107 reuses the cached handle with zero extra ALLOC RPCs.
+    {
+        let mut f = Fixture::new();
+        let s = unsafe { &mut *f.session };
+        s.ready = true;
+        s.static_info.internal_client = 0xc1d0_0001;
+        s.static_info.internal_device = 0x0080_0001;
+        s.internal_subdevice = 0x2080_0001;
+
+        let mut size_out = [0u8; 12];
+        size_out[0..4].copy_from_slice(&1u32.to_le_bytes());
+        size_out[4..8].copy_from_slice(&30u32.to_le_bytes());
+        size_out[8..12].copy_from_slice(&1u32.to_le_bytes());
+        let mut entry_out = [0u8; 56];
+        entry_out[40..44].copy_from_slice(&1u32.to_le_bytes());
+        entry_out[44..48].copy_from_slice(&7u32.to_le_bytes());
+
+        push_alloc_reply(
+            &mut f,
+            0,
+            0,
+            0xc1d0_0001,
+            0x2080_0001,
+            GspRuntimeSession::INTERNAL_ZBC_CLEAR_HANDLE,
+            GspRuntimeSession::INTERNAL_ZBC_CLEAR_CLASS,
+            0,
+        );
+        push_ctrl_reply(
+            &mut f,
+            1,
+            1,
+            0xc1d0_0001,
+            GspRuntimeSession::INTERNAL_ZBC_CLEAR_HANDLE,
+            0x9096_0106,
+            0,
+            &size_out,
+        );
+        push_ctrl_reply(
+            &mut f,
+            2,
+            2,
+            0xc1d0_0001,
+            GspRuntimeSession::INTERNAL_ZBC_CLEAR_HANDLE,
+            0x9096_0107,
+            0,
+            &entry_out,
+        );
+        f.bar.write32(NV_PGSP_QUEUE_TAIL_0, 3);
+
+        let mut p1 = [0u8; 12];
+        p1[8..12].copy_from_slice(&1u32.to_le_bytes());
+        assert_eq!(
+            s.forward_rm_control_live(&mut f.bar, 0x9096_0106, &mut p1),
+            Ok(NvStatus::OK)
+        );
+        assert_eq!(
+            s.internal_zbc_clear,
+            GspRuntimeSession::INTERNAL_ZBC_CLEAR_HANDLE
+        );
+        assert_eq!(u32::from_le_bytes(p1[0..4].try_into().unwrap()), 1);
+        assert_eq!(u32::from_le_bytes(p1[4..8].try_into().unwrap()), 30);
+        assert_eq!(s.rpc_seq, 2);
+
+        let mut p2 = [0u8; 56];
+        assert_eq!(
+            s.forward_rm_control_live(&mut f.bar, 0x9096_0107, &mut p2),
+            Ok(NvStatus::OK)
+        );
+        assert_eq!(u32::from_le_bytes(p2[44..48].try_into().unwrap()), 7);
+        assert_eq!(
+            s.rpc_seq, 3,
+            "second 0x9096 control must reuse cached internal_zbc_clear without re-allocating"
+        );
+
+        let mem = unsafe { s.shm_dma.as_ref().unwrap().as_bytes() };
+        let off0 = s.queues.cmdq_entry(0) as usize;
+        let (_, rpc0, body0) =
+            unpack_message_620(&mem[off0..off0 + MSG_PAGE_BYTES], false).unwrap();
+        assert_eq!(rpc0.function, func::GSP_RM_ALLOC);
+        let (alloc_req, alloc_params) = RmAllocHeader::decode(body0).unwrap();
+        assert_eq!(alloc_req.client, 0xc1d0_0001);
+        assert_eq!(alloc_req.parent, 0x2080_0001);
+        assert_eq!(
+            alloc_req.object,
+            GspRuntimeSession::INTERNAL_ZBC_CLEAR_HANDLE
+        );
+        assert_eq!(alloc_req.class, GspRuntimeSession::INTERNAL_ZBC_CLEAR_CLASS);
+        assert!(alloc_params.is_empty());
+
+        let off1 = s.queues.cmdq_entry(1) as usize;
+        let (_, rpc1, body1) =
+            unpack_message_620(&mem[off1..off1 + MSG_PAGE_BYTES], false).unwrap();
+        assert_eq!(rpc1.function, func::GSP_RM_CONTROL);
+        assert_eq!(
+            u32::from_le_bytes(body1[4..8].try_into().unwrap()),
+            GspRuntimeSession::INTERNAL_ZBC_CLEAR_HANDLE
+        );
+        assert_eq!(
+            u32::from_le_bytes(body1[8..12].try_into().unwrap()),
+            0x9096_0106
+        );
+    }
+
+    // 2. GSP-RM refusal of GF100_ZBC_CLEAR returns Ok(NOT_SUPPORTED) without caching
+    //    the handle or sending the control RPC.
+    {
+        let mut f = Fixture::new();
+        let s = unsafe { &mut *f.session };
+        s.ready = true;
+        s.static_info.internal_client = 0xc1d0_0001;
+        s.internal_subdevice = 0x2080_0001;
+
+        push_alloc_reply(
+            &mut f,
+            0,
+            0,
+            0xc1d0_0001,
+            0x2080_0001,
+            GspRuntimeSession::INTERNAL_ZBC_CLEAR_HANDLE,
+            GspRuntimeSession::INTERNAL_ZBC_CLEAR_CLASS,
+            NvStatus::NOT_SUPPORTED.0,
+        );
+        f.bar.write32(NV_PGSP_QUEUE_TAIL_0, 1);
+
+        let mut p = [0u8; 12];
+        assert_eq!(
+            s.forward_rm_control_live(&mut f.bar, 0x9096_0106, &mut p),
+            Ok(NvStatus::NOT_SUPPORTED)
+        );
+        assert_eq!(s.internal_zbc_clear, 0);
+        assert_eq!(s.rpc_seq, 1);
+    }
+
+    // 3. Unresolved allocation (mismatched reply tuple -> INVALID_DATA) blocks subsequent
+    //    allocation attempts on the same firmware session with NV_ERR_INVALID_STATE (0x40).
+    {
+        let mut f = Fixture::new();
+        let s = unsafe { &mut *f.session };
+        s.ready = true;
+        s.static_info.internal_client = 0xc1d0_0001;
+        s.internal_subdevice = 0x2080_0001;
+
+        push_alloc_reply(
+            &mut f,
+            0,
+            0,
+            0xc1d0_0001,
+            0x2080_0001,
+            0xdead_9096,
+            GspRuntimeSession::INTERNAL_ZBC_CLEAR_CLASS,
+            0,
+        );
+        f.bar.write32(NV_PGSP_QUEUE_TAIL_0, 1);
+
+        let mut p = [0u8; 12];
+        assert_eq!(
+            s.forward_rm_control_live(&mut f.bar, 0x9096_0106, &mut p),
+            Err(NvStatus::INVALID_DATA)
+        );
+        assert_eq!(s.internal_zbc_clear, 0);
+        assert_eq!(s.rpc_seq, 1);
+        assert_eq!(
+            s.forward_rm_control_live(&mut f.bar, 0x9096_0106, &mut p),
+            Err(NvStatus(0x40))
+        );
+        assert_eq!(
+            s.rpc_seq, 1,
+            "unresolved 0x9096 fixed handle must not issue a second alloc"
+        );
+    }
+
+    // 4. Oversized control params or missing internal_subdevice fail before issuing any RPC.
+    {
+        let mut f = Fixture::new();
+        let s = unsafe { &mut *f.session };
+        s.ready = true;
+        s.static_info.internal_client = 0xc1d0_0001;
+        s.internal_subdevice = 0;
+
+        let mut p = [0u8; 12];
+        assert_eq!(
+            s.forward_rm_control_live(&mut f.bar, 0x9096_0106, &mut p),
+            Err(NvStatus::NOT_SUPPORTED)
+        );
+        s.internal_subdevice = 0x2080_0001;
+        let mut huge = std::vec![0u8; s.wire_buf.len()];
+        assert_eq!(
+            s.forward_rm_control_live(&mut f.bar, 0x9096_0106, &mut huge),
+            Err(NvStatus::INVALID_ARGUMENT)
+        );
+        assert_eq!(s.rpc_seq, 0);
+    }
+
+    // 5. End-to-end OpenGL RM_CONTROL_INLINE escape with kernel-issued handles
+    //    (0xff02_0010, 0xff1f_e002) and 0x9096_0106 (#297) forwards live to GSP-RM.
+    {
+        let mut f = Fixture::new();
+        let s = unsafe { &mut *f.session };
+        s.ready = true;
+        s.static_info.internal_client = 0xc1d0_0001;
+        s.static_info.internal_device = 0x0080_0001;
+        s.internal_subdevice = 0x2080_0001;
+
+        let mut size_out = [0u8; 12];
+        size_out[0..4].copy_from_slice(&1u32.to_le_bytes());
+        size_out[4..8].copy_from_slice(&2u32.to_le_bytes());
+        size_out[8..12].copy_from_slice(&2u32.to_le_bytes());
+
+        push_alloc_reply(
+            &mut f,
+            0,
+            0,
+            0xc1d0_0001,
+            0x2080_0001,
+            GspRuntimeSession::INTERNAL_ZBC_CLEAR_HANDLE,
+            GspRuntimeSession::INTERNAL_ZBC_CLEAR_CLASS,
+            0,
+        );
+        push_ctrl_reply(
+            &mut f,
+            1,
+            1,
+            0xc1d0_0001,
+            GspRuntimeSession::INTERNAL_ZBC_CLEAR_HANDLE,
+            0x9096_0106,
+            0,
+            &size_out,
+        );
+        f.bar.write32(NV_PGSP_QUEUE_TAIL_0, 2);
+
+        const ESC_LEN: usize = NVL_ESC_HEADER_BYTES + RmControlInlineHeader::SIZE + 12;
+        let mut esc = [0u8; ESC_LEN];
+        NvlEscapeHeader {
+            signature: NVL_ESC_SIGNATURE,
+            version: NVL_ESC_VERSION_1_2,
+            size: ESC_LEN as u32,
+            client_signature: NVL_ESC_CLIENT_SIGNATURE,
+            escape_id: esc_id::RM_CONTROL_INLINE,
+            reserved0: [0; 3],
+            context_id: 0,
+            reserved1: [0; 3],
+        }
+        .encode(&mut esc[..NVL_ESC_HEADER_BYTES])
+        .unwrap();
+        RmControlInlineHeader {
+            h_client: 0xff02_0010,
+            h_object: 0xff1f_e002,
+            cmd: 0x9096_0106,
+            params_size: 12,
+            status: 0x1234_5678,
+        }
+        .encode(&mut esc[NVL_ESC_HEADER_BYTES..NVL_ESC_HEADER_BYTES + RmControlInlineHeader::SIZE])
+        .unwrap();
+        esc[NVL_ESC_HEADER_BYTES + RmControlInlineHeader::SIZE + 8..ESC_LEN]
+            .copy_from_slice(&2u32.to_le_bytes());
+
+        let mut srv = std::boxed::Box::new(nv_win_core::rmapi::RmServer::new());
+        assert_eq!(
+            unsafe { s.dispatch_escape(&mut f.bar, &mut srv, None, &mut esc) },
+            Ok(ESC_LEN)
+        );
+        assert_eq!(
+            u32::from_le_bytes(esc[0x2c..0x30].try_into().unwrap()),
+            NVL_ESC_STATUS_SUCCESS
+        );
+        let reply_hdr = RmControlInlineHeader::decode(
+            &esc[NVL_ESC_HEADER_BYTES..NVL_ESC_HEADER_BYTES + RmControlInlineHeader::SIZE],
+        )
+        .unwrap();
+        assert_eq!(reply_hdr.status, NvStatus::OK.0);
+        let reply_params = &esc[NVL_ESC_HEADER_BYTES + RmControlInlineHeader::SIZE..ESC_LEN];
+        assert_eq!(
+            u32::from_le_bytes(reply_params[0..4].try_into().unwrap()),
+            1
+        );
+        assert_eq!(
+            u32::from_le_bytes(reply_params[4..8].try_into().unwrap()),
+            2
+        );
+        assert_eq!(
+            u32::from_le_bytes(reply_params[8..12].try_into().unwrap()),
+            2
+        );
+        assert_eq!(s.rpc_seq, 2);
+    }
+}
+
+#[test]
+fn nv40_i2c_402c_lazy_alloc_reuse_refusal_unresolved_and_finn_0105_paths() {
+    use nv_win_core::gpu::gsp_rpc::{
+        unpack_message_620, RmAllocHeader, RM_ALLOC_HEADER_BYTES, RM_CONTROL_HEADER_BYTES,
+    };
+    use nv_win_core::gpu::hwmon_12vhpwr as i2c;
+
+    let push_alloc_reply = |f: &mut Fixture,
+                            slot: u32,
+                            seq: u32,
+                            client: u32,
+                            parent: u32,
+                            object: u32,
+                            class: u32,
+                            status: u32| {
+        let mut body = [0u8; RM_ALLOC_HEADER_BYTES];
+        RmAllocHeader {
+            client,
+            parent,
+            object,
+            class,
+            status,
+            params_size: 0,
+        }
+        .encode(&[], &mut body)
+        .unwrap();
+        let mut rpc = RpcHeader::request(func::GSP_RM_ALLOC, body.len() as u32, seq, 0);
+        rpc.rpc_result = 0;
+        let mut page = [0u8; MSG_PAGE_BYTES];
+        pack_message_620(&mut page, NVDM_TYPE_RM_RPC, &rpc, &body, false, None).unwrap();
+        f.page(slot).copy_from_slice(&page);
+    };
+
+    let push_ctrl_reply = |f: &mut Fixture,
+                           slot: u32,
+                           seq: u32,
+                           client: u32,
+                           object: u32,
+                           cmd: u32,
+                           status: u32,
+                           flags: u32,
+                           params: &[u8]| {
+        let total = RM_CONTROL_HEADER_BYTES + params.len();
+        let mut body = std::vec![0u8; total];
+        for (i, v) in [
+            client,
+            object,
+            cmd,
+            status,
+            params.len() as u32,
+            flags,
+            0,
+            0,
+            0,
+            0,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            body[4 * i..4 * i + 4].copy_from_slice(&v.to_le_bytes());
+        }
+        body[RM_CONTROL_HEADER_BYTES..].copy_from_slice(params);
+        let mut rpc = RpcHeader::request(func::GSP_RM_CONTROL, total as u32, seq, 0);
+        rpc.rpc_result = 0;
+        let mut page = [0u8; MSG_PAGE_BYTES];
+        pack_message_620(&mut page, NVDM_TYPE_RM_RPC, &rpc, &body, false, None).unwrap();
+        f.page(slot).copy_from_slice(&page);
+    };
+
+    // 1. First 0x402c_0101 lazily allocates NV40_I2C (0x402c) under
+    //    (internal_client, internal_subdevice) with 0-byte params and returns stock RTX 5090
+    //    port info bytes; subsequent FINN-serialized 0x402c_0105 read reuses internal_i2c
+    //    with RM_CONTROL_FLAG_SERIALIZED (0x2), decodes 24-byte reply, and error 0x14 leaves
+    //    caller buffer untouched.
+    {
+        let mut f = Fixture::new();
+        let s = unsafe { &mut *f.session };
+        s.ready = true;
+        s.static_info.internal_client = 0xc1d0_0001;
+        s.static_info.internal_device = 0x0080_0001;
+        s.internal_subdevice = 0x2080_0001;
+
+        // Stock 621.47 RTX 5090 0x402c_0101 port info bytes (#268).
+        let stock_ports: [u8; 16] = [
+            0x01, 0x11, 0x01, 0x17, 0x17, 0x17, 0x17, 0x01, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x10,
+        ];
+        // Golden 88-byte FINN reply carrying 24 IT8915FN pin bytes.
+        let expected_24: [u8; 24] = [
+            0x2f, 0x44, 0x16, 0xa8, 0x2f, 0x3a, 0x17, 0x0c, 0x2f, 0x30, 0x17, 0x70, 0x2f, 0x26,
+            0x17, 0xd4, 0x2f, 0x1c, 0x18, 0x38, 0x2f, 0x12, 0x18, 0x9c,
+        ];
+        let mut finn_reply = [0u8; i2c::FINN_I2C_BUFFER_24_BYTES];
+        let reply_req = i2c::I2cBufferRwRequest {
+            port_id: 3,
+            flags: 0,
+            device_address: 0x56,
+            write: true, // write helper fills payload bytes into FINN reply bitstream
+            war_flags: 0,
+            register_address: 0x80,
+            message_length: 24,
+            message_ptr: 1,
+        };
+        assert_eq!(
+            i2c::encode_i2c_buffer_rw_finn(&reply_req, Some(&expected_24), &mut finn_reply),
+            Some(i2c::FINN_I2C_BUFFER_24_BYTES)
+        );
+
+        push_alloc_reply(
+            &mut f,
+            0,
+            0,
+            0xc1d0_0001,
+            0x2080_0001,
+            GspRuntimeSession::INTERNAL_I2C_HANDLE,
+            GspRuntimeSession::INTERNAL_I2C_CLASS,
+            0,
+        );
+        push_ctrl_reply(
+            &mut f,
+            1,
+            1,
+            0xc1d0_0001,
+            GspRuntimeSession::INTERNAL_I2C_HANDLE,
+            i2c::CMD_I2C_GET_PORT_INFO,
+            0,
+            0,
+            &stock_ports,
+        );
+        push_ctrl_reply(
+            &mut f,
+            2,
+            2,
+            0xc1d0_0001,
+            GspRuntimeSession::INTERNAL_I2C_HANDLE,
+            i2c::CMD_I2C_TRANSACTION,
+            0,
+            i2c::RM_CONTROL_FLAG_SERIALIZED,
+            &finn_reply,
+        );
+        // Fourth RPC: I2C error (0x14) with no payload echo-back (as measured on non-Astral 5090).
+        push_ctrl_reply(
+            &mut f,
+            3,
+            3,
+            0xc1d0_0001,
+            GspRuntimeSession::INTERNAL_I2C_HANDLE,
+            i2c::CMD_I2C_TRANSACTION,
+            0x14,
+            i2c::RM_CONTROL_FLAG_SERIALIZED,
+            &[],
+        );
+        f.bar.write32(NV_PGSP_QUEUE_TAIL_0, 4);
+
+        let mut p1 = [0u8; 16];
+        assert_eq!(
+            s.forward_rm_control_live(&mut f.bar, i2c::CMD_I2C_GET_PORT_INFO, &mut p1),
+            Ok(NvStatus::OK)
+        );
+        assert_eq!(p1, stock_ports);
+        assert_eq!(s.internal_i2c, GspRuntimeSession::INTERNAL_I2C_HANDLE);
+        assert_eq!(i2c::parse_i2c_usable_port_mask(&p1), 0b0111_1010);
+        assert_eq!(s.rpc_seq, 2);
+
+        // Pointer-bearing 0x402c_0105 / 0x402c_0102 must be refused on the flat path.
+        let mut flat_96 = [0u8; 96];
+        assert_eq!(
+            s.forward_rm_control_live(&mut f.bar, i2c::CMD_I2C_TRANSACTION, &mut flat_96),
+            Err(NvStatus::NOT_SUPPORTED)
+        );
+        assert_eq!(s.rpc_seq, 2);
+
+        // FINN-serialized 0x402c_0105 read reuses cached internal_i2c and decodes 24 bytes.
+        let read_req = i2c::I2cBufferRwRequest {
+            port_id: 3,
+            flags: 0,
+            device_address: 0x56,
+            write: false,
+            war_flags: 0,
+            register_address: 0x80,
+            message_length: 24,
+            message_ptr: 0x10000,
+        };
+        let mut msg = [0u8; 24];
+        assert_eq!(
+            s.forward_i2c_buffer_rw_live(&mut f.bar, &read_req, &mut msg),
+            Ok(NvStatus::OK)
+        );
+        assert_eq!(msg, expected_24);
+        assert_eq!(s.rpc_seq, 3);
+
+        // Verify cmdq entry 2 carried RM_CONTROL_FLAG_SERIALIZED (0x2) and 88-byte FINN payload.
+        let mem = unsafe { s.shm_dma.as_ref().unwrap().as_bytes() };
+        let off2 = s.queues.cmdq_entry(2) as usize;
+        let (_, rpc2, body2) =
+            unpack_message_620(&mem[off2..off2 + MSG_PAGE_BYTES], false).unwrap();
+        assert_eq!(rpc2.function, func::GSP_RM_CONTROL);
+        assert_eq!(
+            u32::from_le_bytes(body2[4..8].try_into().unwrap()),
+            GspRuntimeSession::INTERNAL_I2C_HANDLE
+        );
+        assert_eq!(
+            u32::from_le_bytes(body2[8..12].try_into().unwrap()),
+            i2c::CMD_I2C_TRANSACTION
+        );
+        assert_eq!(
+            u32::from_le_bytes(body2[16..20].try_into().unwrap()),
+            i2c::FINN_I2C_BUFFER_24_BYTES as u32
+        );
+        assert_eq!(
+            u32::from_le_bytes(body2[20..24].try_into().unwrap()),
+            i2c::RM_CONTROL_FLAG_SERIALIZED
+        );
+
+        // Status 0x14 (no I2C slave) leaves caller buffer untouched.
+        let mut sentinel = [0xa5u8; 24];
+        assert_eq!(
+            s.forward_i2c_buffer_rw_live(&mut f.bar, &read_req, &mut sentinel),
+            Ok(NvStatus(0x14))
+        );
+        assert_eq!(sentinel, [0xa5u8; 24]);
+        assert_eq!(s.rpc_seq, 4);
+    }
+
+    // 2. GSP-RM refusal of NV40_I2C returns Ok(NOT_SUPPORTED) without caching or sending control.
+    {
+        let mut f = Fixture::new();
+        let s = unsafe { &mut *f.session };
+        s.ready = true;
+        s.static_info.internal_client = 0xc1d0_0001;
+        s.internal_subdevice = 0x2080_0001;
+
+        push_alloc_reply(
+            &mut f,
+            0,
+            0,
+            0xc1d0_0001,
+            0x2080_0001,
+            GspRuntimeSession::INTERNAL_I2C_HANDLE,
+            GspRuntimeSession::INTERNAL_I2C_CLASS,
+            NvStatus::NOT_SUPPORTED.0,
+        );
+        f.bar.write32(NV_PGSP_QUEUE_TAIL_0, 1);
+
+        let mut p = [0u8; 16];
+        assert_eq!(
+            s.forward_rm_control_live(&mut f.bar, i2c::CMD_I2C_GET_PORT_INFO, &mut p),
+            Ok(NvStatus::NOT_SUPPORTED)
+        );
+        assert_eq!(s.internal_i2c, 0);
+        assert_eq!(s.rpc_seq, 1);
+    }
+
+    // 3. Unresolved NV40_I2C allocation blocks subsequent attempts with 0x40.
+    {
+        let mut f = Fixture::new();
+        let s = unsafe { &mut *f.session };
+        s.ready = true;
+        s.static_info.internal_client = 0xc1d0_0001;
+        s.internal_subdevice = 0x2080_0001;
+
+        push_alloc_reply(
+            &mut f,
+            0,
+            0,
+            0xc1d0_0001,
+            0x2080_0001,
+            0xdead_402c,
+            GspRuntimeSession::INTERNAL_I2C_CLASS,
+            0,
+        );
+        f.bar.write32(NV_PGSP_QUEUE_TAIL_0, 1);
+
+        let mut p = [0u8; 16];
+        assert_eq!(
+            s.forward_rm_control_live(&mut f.bar, i2c::CMD_I2C_GET_PORT_INFO, &mut p),
+            Err(NvStatus::INVALID_DATA)
+        );
+        assert_eq!(s.internal_i2c, 0);
+        assert_eq!(
+            s.forward_rm_control_live(&mut f.bar, i2c::CMD_I2C_GET_PORT_INFO, &mut p),
+            Err(NvStatus(0x40))
+        );
+        assert_eq!(s.rpc_seq, 1);
+    }
+}
+
+#[test]
+fn cuda_limit_control_translates_refcounts_and_disables_on_teardown() {
+    use nv_win_abi::wddm::{
+        esc_id, NvlEscapeHeader, RmAlloc21, RmControlInlineHeader, NVL_ESC_CLIENT_SIGNATURE,
+        NVL_ESC_HEADER_BYTES, NVL_ESC_SIGNATURE, NVL_ESC_VERSION_1_2,
+    };
+    use nv_win_abi::{RmFree, Wire};
+    use nv_win_core::gpu::cuda_limit::{
+        CMD_INTERNAL_PERF_CUDA_LIMIT_DISABLE, CMD_INTERNAL_PERF_CUDA_LIMIT_SET_CONTROL,
+        CMD_PERF_CUDA_LIMIT_SET_CONTROL, NV_ERR_INVALID_REQUEST, NV_ERR_INVALID_STATE,
+    };
+    use nv_win_core::gpu::gsp_rpc::{
+        func, pack_message_620, unpack_message_620, RmControlHeader, RpcHeader, MSG_PAGE_BYTES,
+        NVDM_TYPE_RM_RPC, RM_CONTROL_HEADER_BYTES,
+    };
+    use nv_win_core::rmapi::{rm_class, RmServer};
+
+    let make_hdr = |escape_id: u32, size: usize| NvlEscapeHeader {
+        signature: NVL_ESC_SIGNATURE,
+        version: NVL_ESC_VERSION_1_2,
+        size: size as u32,
+        client_signature: NVL_ESC_CLIENT_SIGNATURE,
+        escape_id,
+        reserved0: [0; 3],
+        context_id: 0,
+        reserved1: [0; 3],
+    };
+
+    let push_ctrl_reply =
+        |f: &mut Fixture, slot: u32, seq: u32, cmd: u32, status: u32, params: &[u8]| {
+            let total = RM_CONTROL_HEADER_BYTES + params.len();
+            let mut body = std::vec![0u8; total];
+            let hdr = RmControlHeader {
+                client: 0xc1d0_0001,
+                object: 0x0080_0001,
+                cmd,
+                status,
+                params_size: params.len() as u32,
+                flags: 0,
+                metadata: [0, 0],
+            };
+            hdr.encode(params, &mut body).unwrap();
+            let mut rpc = RpcHeader::request(func::GSP_RM_CONTROL, total as u32, seq, 0);
+            rpc.rpc_result = 0;
+            let mut page = [0u8; MSG_PAGE_BYTES];
+            pack_message_620(&mut page, NVDM_TYPE_RM_RPC, &rpc, &body, false, None).unwrap();
+            f.page(slot).copy_from_slice(&page);
+        };
+
+    let alloc_client_device = |rm: &mut RmServer, pid: u64, dev_handle: u32| -> u32 {
+        let mut h_client = 0u32;
+        rm.with_caller_priv(pid, false, |srv| {
+            let mut buf = [0u8; NVL_ESC_HEADER_BYTES + RmAlloc21::SIZE];
+            let hdr = make_hdr(esc_id::RM_ALLOC_NVOS21, buf.len());
+            hdr.encode(&mut buf[..NVL_ESC_HEADER_BYTES]).unwrap();
+            let alloc_root = RmAlloc21 {
+                h_root: 0,
+                h_parent: 0,
+                h_new: 0,
+                class: rm_class::NV01_ROOT_CLIENT,
+                params: 0,
+                status: 0,
+                _pad: 0,
+            };
+            alloc_root.encode(&mut buf[NVL_ESC_HEADER_BYTES..]).unwrap();
+            srv.dispatch_nvl_escape(None, &mut buf).unwrap();
+            let root_out = RmAlloc21::decode(&buf[NVL_ESC_HEADER_BYTES..]).unwrap();
+            assert_eq!(root_out.status, NvStatus::OK.0);
+            h_client = root_out.h_new;
+
+            let alloc_dev = RmAlloc21 {
+                h_root: h_client,
+                h_parent: h_client,
+                h_new: dev_handle,
+                class: rm_class::NV01_DEVICE_0,
+                params: 0,
+                status: 0,
+                _pad: 0,
+            };
+            alloc_dev.encode(&mut buf[NVL_ESC_HEADER_BYTES..]).unwrap();
+            srv.dispatch_nvl_escape(None, &mut buf).unwrap();
+            let dev_out = RmAlloc21::decode(&buf[NVL_ESC_HEADER_BYTES..]).unwrap();
+            assert_eq!(dev_out.status, NvStatus::OK.0);
+        });
+        h_client
+    };
+
+    // 1. Multi-caller per-device isolation + exited caller cleanup:
+    //    Caller A enables (0 -> 1 sends 0x0080_2009 [1], header-only NV_OK),
+    //    Caller B underflow returns NV_ERR_INVALID_REQUEST without affecting A,
+    //    Caller B enables locally (no duplicate RPC),
+    //    Caller A exits via release_process_client (keeps limit on for live B),
+    //    Caller B disables (last active caller -> sends 0x0080_2009 [0]).
+    {
+        let mut f = Fixture::new();
+        let s = unsafe { &mut *f.session };
+        s.ready = true;
+        s.static_info.internal_client = 0xc1d0_0001;
+        s.static_info.internal_device = 0x0080_0001;
+
+        let mut rm = RmServer::new();
+        let client_a = alloc_client_device(&mut rm, 1001, 0x0080_000a);
+        let client_b = alloc_client_device(&mut rm, 2002, 0x0080_000b);
+
+        // Caller-less forward_rm_control_live never forwards untranslated 0x0080_1909.
+        assert_eq!(
+            s.forward_rm_control_live(&mut f.bar, CMD_PERF_CUDA_LIMIT_SET_CONTROL, &mut [1]),
+            Err(NvStatus::NOT_SUPPORTED)
+        );
+        assert_eq!(s.rpc_seq, 0);
+
+        push_ctrl_reply(
+            &mut f,
+            0,
+            0,
+            CMD_INTERNAL_PERF_CUDA_LIMIT_SET_CONTROL,
+            0,
+            &[],
+        );
+        push_ctrl_reply(
+            &mut f,
+            1,
+            1,
+            CMD_INTERNAL_PERF_CUDA_LIMIT_SET_CONTROL,
+            0,
+            &[0],
+        );
+        f.bar.write32(NV_PGSP_QUEUE_TAIL_0, 2);
+
+        // Invalid length and underflow fail locally.
+        assert_eq!(
+            s.set_cuda_limit_for_caller(&mut f.bar, &mut rm, client_a, 0x0080_000a, &[]),
+            Ok(NvStatus::INVALID_ARGUMENT)
+        );
+        assert_eq!(
+            s.set_cuda_limit_for_caller(&mut f.bar, &mut rm, client_a, 0x0080_000a, &[0]),
+            Ok(NV_ERR_INVALID_REQUEST)
+        );
+        assert_eq!(s.rpc_seq, 0);
+
+        // Caller A enables (0 -> 1 sends 0x0080_2009 [1]) + nested enable (local).
+        assert_eq!(
+            s.set_cuda_limit_for_caller(&mut f.bar, &mut rm, client_a, 0x0080_000a, &[1]),
+            Ok(NvStatus::OK)
+        );
+        assert_eq!(s.rpc_seq, 1);
+        assert_eq!(
+            s.set_cuda_limit_for_caller(&mut f.bar, &mut rm, client_a, 0x0080_000a, &[1]),
+            Ok(NvStatus::OK)
+        );
+        assert_eq!(s.rpc_seq, 1);
+
+        // Caller B disabling before enabling returns NV_ERR_INVALID_REQUEST (isolated from A).
+        assert_eq!(
+            s.set_cuda_limit_for_caller(&mut f.bar, &mut rm, client_b, 0x0080_000b, &[0]),
+            Ok(NV_ERR_INVALID_REQUEST)
+        );
+
+        // Caller B enables while A is active -> local NV_OK (no redundant 0x0080_2009).
+        assert_eq!(
+            s.set_cuda_limit_for_caller(&mut f.bar, &mut rm, client_b, 0x0080_000b, &[1]),
+            Ok(NvStatus::OK)
+        );
+        assert_eq!(s.rpc_seq, 1);
+
+        // Caller A exits without disabling -> frees A's device, B stays active, no disable queued.
+        assert!(rm.release_process_client(1001));
+        assert!(!rm.has_pending_cuda_limit_disables());
+        assert!(rm.has_active_cuda_limit());
+
+        // Caller B disables -> last active caller, so 0x0080_2009 [0] is sent!
+        assert_eq!(
+            s.set_cuda_limit_for_caller(&mut f.bar, &mut rm, client_b, 0x0080_000b, &[0]),
+            Ok(NvStatus::OK)
+        );
+        assert_eq!(s.rpc_seq, 2);
+        assert!(!rm.has_active_cuda_limit());
+
+        let mem = unsafe { s.shm_dma.as_ref().unwrap().as_bytes() };
+        for (slot, want_val) in [(0u32, 1u8), (1u32, 0u8)] {
+            let off_q = s.queues.cmdq_entry(slot) as usize;
+            let (_, rpc, body) =
+                unpack_message_620(&mem[off_q..off_q + MSG_PAGE_BYTES], false).unwrap();
+            assert_eq!(rpc.function, func::GSP_RM_CONTROL);
+            let (req, req_params) = RmControlHeader::decode(body).unwrap();
+            assert_eq!(req.client, 0xc1d0_0001);
+            assert_eq!(req.object, 0x0080_0001);
+            assert_eq!(req.cmd, CMD_INTERNAL_PERF_CUDA_LIMIT_SET_CONTROL);
+            assert_eq!(req.params_size, 1);
+            assert_eq!(req_params, &[want_val]);
+        }
+    }
+
+    // 2. Exited solo caller queues 0x0080_2004, and failed/lost GPU rejects even nested
+    //    requests via refusal() before touching host refcount.
+    {
+        let mut f = Fixture::new();
+        let s = unsafe { &mut *f.session };
+        s.ready = true;
+        s.static_info.internal_client = 0xc1d0_0001;
+        s.static_info.internal_device = 0x0080_0001;
+
+        let mut rm = RmServer::new();
+        let client_a = alloc_client_device(&mut rm, 3003, 0x0080_000a);
+
+        push_ctrl_reply(
+            &mut f,
+            0,
+            0,
+            CMD_INTERNAL_PERF_CUDA_LIMIT_SET_CONTROL,
+            0,
+            &[],
+        );
+        push_ctrl_reply(
+            &mut f,
+            1,
+            1,
+            CMD_INTERNAL_PERF_CUDA_LIMIT_DISABLE,
+            NV_ERR_INVALID_STATE.0,
+            &[],
+        );
+        f.bar.write32(NV_PGSP_QUEUE_TAIL_0, 2);
+
+        assert_eq!(
+            s.set_cuda_limit_for_caller(&mut f.bar, &mut rm, client_a, 0x0080_000a, &[1]),
+            Ok(NvStatus::OK)
+        );
+        assert_eq!(s.rpc_seq, 1);
+
+        // Fatal GPU refusal must reject a nested [1] or [0] before local completion.
+        s.health.set_fatal();
+        assert_eq!(
+            s.set_cuda_limit_for_caller(&mut f.bar, &mut rm, client_a, 0x0080_000a, &[1]),
+            Err(NvStatus::RESET_REQUIRED)
+        );
+        assert_eq!(s.rpc_seq, 1);
+
+        // Restore healthy session and exit caller A -> queues 0x0080_2004 and drains cleanly.
+        s.health = nv_win_core::gpu::gsp_rpc::SessionHealth::new();
+        assert!(rm.release_process_client(3003));
+        assert!(rm.has_pending_cuda_limit_disables());
+        s.drain_cuda_limit_disables_live(&mut f.bar, &mut rm);
+        assert!(!rm.has_pending_cuda_limit_disables());
+        assert!(!rm.has_active_cuda_limit());
+        assert_eq!(s.rpc_seq, 2);
+
+        let mem = unsafe { s.shm_dma.as_ref().unwrap().as_bytes() };
+        let off1 = s.queues.cmdq_entry(1) as usize;
+        let (_, rpc1, body1) =
+            unpack_message_620(&mem[off1..off1 + MSG_PAGE_BYTES], false).unwrap();
+        assert_eq!(rpc1.function, func::GSP_RM_CONTROL);
+        let (req1, req1_params) = RmControlHeader::decode(body1).unwrap();
+        assert_eq!(req1.cmd, CMD_INTERNAL_PERF_CUDA_LIMIT_DISABLE);
+        assert_eq!(req1.params_size, 0);
+        assert!(req1_params.is_empty());
+    }
+
+    // 3. Explicit dispatch_escape(RM_CONTROL_INLINE 0x0080_1909) + dispatch_escape(RM_FREE)
+    //    synchronously drains 0x0080_2004, and truncated reply marks desynced.
+    {
+        let mut f = Fixture::new();
+        let s = unsafe { &mut *f.session };
+        s.ready = true;
+        s.static_info.internal_client = 0xc1d0_0001;
+        s.static_info.internal_device = 0x0080_0001;
+
+        let mut rm = RmServer::new();
+        let client_a = alloc_client_device(&mut rm, 4004, 0x0080_000a);
+
+        // Slot 0 (seq 0): truncated reply (< RM_CONTROL_HEADER_BYTES) -> INVALID_DATA + desynced.
+        {
+            let short = [0u8; 8];
+            let mut rpc = RpcHeader::request(func::GSP_RM_CONTROL, short.len() as u32, 0, 0);
+            rpc.rpc_result = 0;
+            let mut page = [0u8; MSG_PAGE_BYTES];
+            pack_message_620(&mut page, NVDM_TYPE_RM_RPC, &rpc, &short, false, None).unwrap();
+            f.page(0).copy_from_slice(&page);
+        }
+        // Slot 1 (seq 1): RM_FREE drains 0x0080_2004 -> NV_OK.
+        push_ctrl_reply(
+            &mut f,
+            1,
+            1,
+            CMD_INTERNAL_PERF_CUDA_LIMIT_DISABLE,
+            NvStatus::OK.0,
+            &[],
+        );
+        f.bar.write32(NV_PGSP_QUEUE_TAIL_0, 2);
+
+        let mut ctrl_buf = [0u8; NVL_ESC_HEADER_BYTES + RmControlInlineHeader::SIZE + 1];
+        let ctrl_hdr = make_hdr(esc_id::RM_CONTROL_INLINE, ctrl_buf.len());
+        ctrl_hdr
+            .encode(&mut ctrl_buf[..NVL_ESC_HEADER_BYTES])
+            .unwrap();
+        let ch = RmControlInlineHeader {
+            h_client: client_a,
+            h_object: 0x0080_000a,
+            cmd: CMD_PERF_CUDA_LIMIT_SET_CONTROL,
+            params_size: 1,
+            status: 0,
+        };
+        ch.encode(
+            &mut ctrl_buf[NVL_ESC_HEADER_BYTES..NVL_ESC_HEADER_BYTES + RmControlInlineHeader::SIZE],
+        )
+        .unwrap();
+        ctrl_buf[NVL_ESC_HEADER_BYTES + RmControlInlineHeader::SIZE] = 1;
+        unsafe { s.dispatch_escape(&mut f.bar, &mut rm, None, &mut ctrl_buf) }.unwrap();
+        let ch_out = RmControlInlineHeader::decode(
+            &ctrl_buf[NVL_ESC_HEADER_BYTES..NVL_ESC_HEADER_BYTES + RmControlInlineHeader::SIZE],
+        )
+        .unwrap();
+        assert_eq!(ch_out.status, NvStatus::INVALID_DATA.0);
+        assert!(rm.has_active_cuda_limit());
+
+        // Freeing the device via RM_FREE synchronously drains 0x0080_2004.
+        let mut free_buf = [0u8; NVL_ESC_HEADER_BYTES + RmFree::SIZE];
+        let free_hdr = make_hdr(esc_id::RM_FREE, free_buf.len());
+        free_hdr
+            .encode(&mut free_buf[..NVL_ESC_HEADER_BYTES])
+            .unwrap();
+        let rf = RmFree {
+            h_root: client_a,
+            h_parent: client_a,
+            h_object: 0x0080_000a,
+            status: 0,
+        };
+        rf.encode(&mut free_buf[NVL_ESC_HEADER_BYTES..]).unwrap();
+        unsafe { s.dispatch_escape(&mut f.bar, &mut rm, None, &mut free_buf) }.unwrap();
+        assert!(!rm.has_pending_cuda_limit_disables());
+        assert!(!rm.has_active_cuda_limit());
+        assert_eq!(s.rpc_seq, 2);
+    }
+
+    // 4. A desynced caller must never disable the shared firmware limit while another caller
+    //    holds it, and the split take -> send_cuda_limit_disable_rpc -> settle drain works
+    //    without borrowing RmServer across the RPC.
+    {
+        let mut f = Fixture::new();
+        let s = unsafe { &mut *f.session };
+        s.ready = true;
+        s.static_info.internal_client = 0xc1d0_0001;
+        s.static_info.internal_device = 0x0080_0001;
+
+        let mut rm = RmServer::new();
+        let client_a = alloc_client_device(&mut rm, 5001, 0x0080_000a);
+        let client_b = alloc_client_device(&mut rm, 5002, 0x0080_000b);
+
+        // Slot 0: A enable [1] succeeds.
+        push_ctrl_reply(
+            &mut f,
+            0,
+            0,
+            CMD_INTERNAL_PERF_CUDA_LIMIT_SET_CONTROL,
+            0,
+            &[],
+        );
+        // Slot 1: A disable [0] gets a truncated reply -> A becomes desynced with refcnt == 0.
+        let mut rpc_trunc = RpcHeader::request(func::GSP_RM_CONTROL, 16, 1, 0);
+        rpc_trunc.rpc_result = 0;
+        let mut page_trunc = [0u8; MSG_PAGE_BYTES];
+        pack_message_620(
+            &mut page_trunc,
+            NVDM_TYPE_RM_RPC,
+            &rpc_trunc,
+            &[0u8; 16],
+            false,
+            None,
+        )
+        .unwrap();
+        f.page(1).copy_from_slice(&page_trunc);
+        // Slot 2: B enable [1] succeeds.
+        push_ctrl_reply(
+            &mut f,
+            2,
+            2,
+            CMD_INTERNAL_PERF_CUDA_LIMIT_SET_CONTROL,
+            0,
+            &[],
+        );
+        // Slot 3: B exit -> split 0x0080_2004 drain succeeds.
+        push_ctrl_reply(&mut f, 3, 3, CMD_INTERNAL_PERF_CUDA_LIMIT_DISABLE, 0, &[]);
+        f.bar.write32(NV_PGSP_QUEUE_TAIL_0, 4);
+
+        assert_eq!(
+            s.set_cuda_limit_for_caller(&mut f.bar, &mut rm, client_a, 0x0080_000a, &[1]),
+            Ok(NvStatus::OK)
+        );
+        assert_eq!(
+            s.set_cuda_limit_for_caller(&mut f.bar, &mut rm, client_a, 0x0080_000a, &[0]),
+            Err(NvStatus::INVALID_DATA)
+        );
+        // B enables the limit -> confirmed active device count is now 1.
+        assert_eq!(
+            s.set_cuda_limit_for_caller(&mut f.bar, &mut rm, client_b, 0x0080_000b, &[1]),
+            Ok(NvStatus::OK)
+        );
+        assert_eq!(s.rpc_seq, 3);
+
+        // Desynced A sends another [0]: MUST complete locally without forwarding [0] to firmware,
+        // keeping B's firmware limit intact!
+        assert_eq!(
+            s.set_cuda_limit_for_caller(&mut f.bar, &mut rm, client_a, 0x0080_000a, &[0]),
+            Ok(NvStatus::OK)
+        );
+        assert_eq!(s.rpc_seq, 3);
+        assert!(rm.has_active_cuda_limit());
+
+        // Subsequent [0] from A now sees refcnt == 0 and returns INVALID_REQUEST locally.
+        assert_eq!(
+            s.set_cuda_limit_for_caller(&mut f.bar, &mut rm, client_a, 0x0080_000a, &[0]),
+            Ok(NV_ERR_INVALID_REQUEST)
+        );
+        assert_eq!(s.rpc_seq, 3);
+
+        // B exits -> queues 0x0080_2004; drain via the split take -> RPC -> settle protocol.
+        assert!(rm.release_process_client(5002));
+        assert!(rm.take_pending_cuda_limit_disable());
+        let rpc_res = s.send_cuda_limit_disable_rpc(&mut f.bar).unwrap();
+        rm.settle_pending_cuda_limit_disable(rpc_res);
+        assert!(!rm.has_pending_cuda_limit_disables());
+        assert!(!rm.has_active_cuda_limit());
+        assert_eq!(s.rpc_seq, 4);
+    }
+}
+
+#[test]
+fn clock_offsets_discover_apply_restore_and_preserve_underclock() {
+    use nv_win_core::gpu::gsp_clk_offset::{
+        CLK_DOMAIN_GPCCLK, CLK_DOMAIN_MCLK, CMD_CLK_DOMAINS_GET_CONTROL, CMD_CLK_DOMAINS_GET_INFO,
+        CMD_CLK_DOMAINS_SET_CONTROL, CONTROL_BYTES, GET_INFO_BYTES_R620,
+    };
+    use nv_win_core::gpu::gsp_rpc::{
+        func, pack_message_620, RmControlHeader, RpcHeader, NVDM_TYPE_RM_RPC,
+        RM_CONTROL_HEADER_BYTES,
+    };
+    use nv_win_core::gpu::oc_watchdog::Restored;
+
+    let mut f = Fixture::new();
+    let s = unsafe { &mut *f.session };
+    s.ready = true;
+    s.static_info.internal_client = 0xc1d0_0001;
+    s.internal_subdevice = 0x2080_0001;
+
+    let push_reply =
+        |f: &mut Fixture, slot: u32, seq: u32, cmd: u32, status: u32, payload: &[u8]| {
+            let mut body = std::vec![0u8; RM_CONTROL_HEADER_BYTES + payload.len()];
+            RmControlHeader {
+                client: 0xc1d0_0001,
+                object: 0x2080_0001,
+                cmd,
+                status,
+                params_size: payload.len() as u32,
+                flags: 0,
+                metadata: [0, 0],
+            }
+            .encode(payload, &mut body)
+            .unwrap();
+            let mut rpc = RpcHeader::request(func::GSP_RM_CONTROL, body.len() as u32, seq, 0);
+            rpc.rpc_result = 0;
+            let mut pages = std::vec![0u8; 4096 * 2];
+            let (_, count) =
+                pack_message_620(&mut pages, NVDM_TYPE_RM_RPC, &rpc, &body, false, None).unwrap();
+            for k in 0..count {
+                f.page(slot + k)
+                    .copy_from_slice(&pages[k as usize * 4096..(k as usize + 1) * 4096]);
+            }
+            slot + count
+        };
+
+    // Build R620 0x2080_9029 GET_INFO (908 B, 12-byte header with +0x08 = 1):
+    // GPCCLK at slot 0 ([-500, +300] MHz), MCLK at slot 4 ([-1000, +1500] MHz).
+    let mut info = [0u8; GET_INFO_BYTES_R620];
+    info[0..4].copy_from_slice(&0x11u32.to_le_bytes()); // objMask: slots 0 and 4
+    info[4..8].copy_from_slice(&0x11u32.to_le_bytes()); // prog_mask: slots 0 and 4
+    info[8..12].copy_from_slice(&1u32.to_le_bytes()); // R620 extra header u32
+    let put_info = |buf: &mut [u8], idx: usize, domain: u32, min_khz: i32, max_khz: i32| {
+        let off = 12 + idx * 28;
+        buf[off..off + 4].copy_from_slice(&0x03u32.to_le_bytes()); // 3X_PROG
+        buf[off + 4..off + 8].copy_from_slice(&domain.to_le_bytes());
+        buf[off + 16..off + 20].copy_from_slice(&(max_khz as u32).to_le_bytes());
+        buf[off + 20..off + 24].copy_from_slice(&(min_khz as u32).to_le_bytes());
+    };
+    put_info(&mut info, 0, CLK_DOMAIN_GPCCLK, -500_000, 300_000);
+    put_info(&mut info, 4, CLK_DOMAIN_MCLK, -1_000_000, 1_500_000);
+
+    let mut ctrl = [0u8; CONTROL_BYTES];
+    ctrl[0..4].copy_from_slice(&0x11u32.to_le_bytes());
+    ctrl[4..8].copy_from_slice(&0x11u32.to_le_bytes());
+
+    // After the initial apply (+150 MHz GPC, -200 MHz effective MCLK), firmware reports
+    // +150_000 kHz on slot 0 and -100_000 kHz on slot 4 in GET_CONTROL.
+    let mut ctrl_applied = ctrl;
+    let delta_off = |slot: usize| 8 + slot * 48 + 8;
+    ctrl_applied[delta_off(0)..delta_off(0) + 4].copy_from_slice(&150_000i32.to_le_bytes());
+    ctrl_applied[delta_off(4)..delta_off(4) + 4].copy_from_slice(&(-100_000i32).to_le_bytes());
+
+    let mut next_slot = 0u32;
+    // 1) Initial apply (+150 MHz GPC, -200 MHz effective MCLK): GET_INFO (seq 0), GET_CONTROL (seq 1), SET_CONTROL (seq 2).
+    next_slot = push_reply(&mut f, next_slot, 0, CMD_CLK_DOMAINS_GET_INFO, 0, &info);
+    next_slot = push_reply(&mut f, next_slot, 1, CMD_CLK_DOMAINS_GET_CONTROL, 0, &ctrl);
+    next_slot = push_reply(&mut f, next_slot, 2, CMD_CLK_DOMAINS_SET_CONTROL, 0, &ctrl);
+    // 2) Watchdog restore_clocks_default: cached GET_INFO reused, GET_CONTROL (seq 3) returns applied deltas, SET_CONTROL (seq 4).
+    next_slot = push_reply(
+        &mut f,
+        next_slot,
+        3,
+        CMD_CLK_DOMAINS_GET_CONTROL,
+        0,
+        &ctrl_applied,
+    );
+    next_slot = push_reply(&mut f, next_slot, 4, CMD_CLK_DOMAINS_SET_CONTROL, 0, &ctrl);
+    // 3) External 0x2080_d031 changing MCLK delta (seq 5).
+    next_slot = push_reply(&mut f, next_slot, 5, CMD_CLK_DOMAINS_SET_CONTROL, 0, &ctrl);
+    f.bar.write32(NV_PGSP_QUEUE_TAIL_0, next_slot);
+
+    let applied = s.apply_clock_offsets_live(&mut f.bar, 150, -200).unwrap();
+    assert_eq!(applied.gpc_khz, 150_000);
+    // MCLK effective MHz scales at 500 kHz/MHz (-200 MHz effective == -100_000 kHz real).
+    assert_eq!(applied.mclk_khz, -100_000);
+    assert_eq!(applied.patched_mask, 3);
+    assert_eq!(s.clock_override_state(), (150, -200, 0));
+    assert_eq!(s.rpc_seq, 3);
+    // Verify the outgoing 0x2080_9029 GET_INFO request (cmdq slot 0) used the R620 908-byte size.
+    let info_hdr_off = s.queues.cmdq_entry(0) as usize + MSG_ELEM_HDR_620_NO_ENC + RPC_HEADER_BYTES;
+    let mem0 = unsafe { s.shm_dma.as_ref().unwrap().as_bytes() };
+    let sent_info_cmd = u32::from_le_bytes(
+        mem0[info_hdr_off + 8..info_hdr_off + 12]
+            .try_into()
+            .unwrap(),
+    );
+    let sent_info_size = u32::from_le_bytes(
+        mem0[info_hdr_off + 16..info_hdr_off + 20]
+            .try_into()
+            .unwrap(),
+    );
+    assert_eq!(sent_info_cmd, CMD_CLK_DOMAINS_GET_INFO);
+    assert_eq!(sent_info_size, GET_INFO_BYTES_R620 as u32);
+
+    // Idempotent repeat sends zero RPCs.
+    let noop = s.apply_clock_offsets_live(&mut f.bar, 150, -200).unwrap();
+    assert_eq!(noop.patched_mask, 0);
+    assert_eq!(s.rpc_seq, 3);
+
+    // Watchdog back-off restores ONLY raised GPCCLK (+150 -> 0) and preserves negative MCLK (-200).
+    assert_eq!(s.restore_clocks_default(&mut f.bar), Restored::Done);
+    assert_eq!(s.clock_override_state(), (0, -200, 0));
+    assert_eq!(s.rpc_seq, 5);
+    // Verify the outgoing restore SET_CONTROL (cmdq slot 4) zeroed GPCCLK and kept MCLK = -100_000 kHz.
+    let restore_start = s.queues.cmdq_entry(4) as usize
+        + MSG_ELEM_HDR_620_NO_ENC
+        + RPC_HEADER_BYTES
+        + RM_CONTROL_HEADER_BYTES;
+    let mem = unsafe { s.shm_dma.as_ref().unwrap().as_bytes() };
+    let restore_ctrl = &mem[restore_start..restore_start + CONTROL_BYTES];
+    assert_eq!(
+        nv_win_core::gpu::gsp_clk_offset::read_control_domain_delta_khz(restore_ctrl, 0),
+        Some(0)
+    );
+    assert_eq!(
+        nv_win_core::gpu::gsp_clk_offset::read_control_domain_delta_khz(restore_ctrl, 4),
+        Some(-100_000)
+    );
+
+    // Second restore sees no raised or uncertain domain -> NothingToRestore with zero RPCs.
+    assert_eq!(
+        s.restore_clocks_default(&mut f.bar),
+        Restored::NothingToRestore
+    );
+    assert_eq!(s.rpc_seq, 5);
+
+    // External 0x2080_d031 writing +50_000 kHz on MCLK yields host MCLK ownership.
+    let mut ext = ctrl;
+    ext[8 + 4 * 48 + 8..8 + 4 * 48 + 12].copy_from_slice(&50_000i32.to_le_bytes());
+    assert_eq!(
+        s.forward_rm_control_live(&mut f.bar, CMD_CLK_DOMAINS_SET_CONTROL, &mut ext),
+        Ok(NvStatus::OK)
+    );
+    assert_eq!(s.clock_override_state(), (0, 0, 0));
+}
+
+#[test]
+fn full_cmdq_underclock_send_failure_does_not_mark_uncertain_or_clear_underclock() {
+    use nv_win_core::gpu::gsp_clk_offset::{
+        CLK_DOMAIN_GPCCLK, CLK_DOMAIN_MCLK, CMD_CLK_DOMAINS_GET_CONTROL, CMD_CLK_DOMAINS_GET_INFO,
+        CMD_CLK_DOMAINS_SET_CONTROL, CONTROL_BYTES, GET_INFO_BYTES_R620,
+    };
+    use nv_win_core::gpu::gsp_rpc::{
+        func, pack_message_620, RmControlHeader, RpcHeader, NVDM_TYPE_RM_RPC,
+        RM_CONTROL_HEADER_BYTES,
+    };
+    use nv_win_core::gpu::oc_watchdog::Restored;
+
+    let mut f = Fixture::new();
+    let s = unsafe { &mut *f.session };
+    s.ready = true;
+    s.static_info.internal_client = 0xc1d0_0001;
+    s.internal_subdevice = 0x2080_0001;
+
+    let push_reply =
+        |f: &mut Fixture, slot: u32, seq: u32, cmd: u32, status: u32, payload: &[u8]| {
+            let mut body = std::vec![0u8; RM_CONTROL_HEADER_BYTES + payload.len()];
+            RmControlHeader {
+                client: 0xc1d0_0001,
+                object: 0x2080_0001,
+                cmd,
+                status,
+                params_size: payload.len() as u32,
+                flags: 0,
+                metadata: [0, 0],
+            }
+            .encode(payload, &mut body)
+            .unwrap();
+            let mut rpc = RpcHeader::request(func::GSP_RM_CONTROL, body.len() as u32, seq, 0);
+            rpc.rpc_result = 0;
+            let mut pages = std::vec![0u8; 4096 * 2];
+            let (_, count) =
+                pack_message_620(&mut pages, NVDM_TYPE_RM_RPC, &rpc, &body, false, None).unwrap();
+            for k in 0..count {
+                f.page(slot + k)
+                    .copy_from_slice(&pages[k as usize * 4096..(k as usize + 1) * 4096]);
+            }
+            slot + count
+        };
+
+    let mut info = [0u8; GET_INFO_BYTES_R620];
+    info[0..4].copy_from_slice(&0x11u32.to_le_bytes());
+    info[4..8].copy_from_slice(&0x11u32.to_le_bytes());
+    info[8..12].copy_from_slice(&1u32.to_le_bytes());
+    for (idx, domain, min_khz, max_khz) in [
+        (0usize, CLK_DOMAIN_GPCCLK, -500_000i32, 300_000i32),
+        (4usize, CLK_DOMAIN_MCLK, -1_000_000i32, 1_500_000i32),
+    ] {
+        let off = 12 + idx * 28;
+        info[off..off + 4].copy_from_slice(&0x03u32.to_le_bytes());
+        info[off + 4..off + 8].copy_from_slice(&domain.to_le_bytes());
+        info[off + 16..off + 20].copy_from_slice(&(max_khz as u32).to_le_bytes());
+        info[off + 20..off + 24].copy_from_slice(&(min_khz as u32).to_le_bytes());
+    }
+    let mut ctrl = [0u8; CONTROL_BYTES];
+    ctrl[0..4].copy_from_slice(&0x11u32.to_le_bytes());
+    ctrl[4..8].copy_from_slice(&0x11u32.to_le_bytes());
+
+    let mut next_slot = 0u32;
+    next_slot = push_reply(&mut f, next_slot, 0, CMD_CLK_DOMAINS_GET_INFO, 0, &info);
+    next_slot = push_reply(&mut f, next_slot, 1, CMD_CLK_DOMAINS_GET_CONTROL, 0, &ctrl);
+    next_slot = push_reply(&mut f, next_slot, 2, CMD_CLK_DOMAINS_SET_CONTROL, 0, &ctrl);
+    f.bar.write32(NV_PGSP_QUEUE_TAIL_0, next_slot);
+
+    // Establish confirmed negative MCLK underclock (-200 MHz effective).
+    let applied = s.apply_clock_offsets_live(&mut f.bar, 0, -200).unwrap();
+    assert_eq!(applied.mclk_khz, -100_000);
+    assert_eq!(s.clock_override_state(), (0, -200, 0));
+
+    // Fill all remaining cmdq slots so the next SET_CONTROL (after GET_CONTROL) hits a full ring.
+    // Leave exactly 1 free slot for GET_CONTROL so SET_CONTROL fails inside push_wire_rpc!
+    let cap = s.queues.command_count;
+    let already_used = s.commands.cursor().position();
+    for i in already_used..cap - 1 {
+        let _ = s.push_rpc(Some(&mut f.bar), func::GSP_RM_CONTROL, &[i as u8]);
+    }
+    let get_ctrl_seq = s.rpc_seq;
+    next_slot = push_reply(
+        &mut f,
+        next_slot,
+        get_ctrl_seq,
+        CMD_CLK_DOMAINS_GET_CONTROL,
+        0,
+        &ctrl,
+    );
+    f.bar.write32(NV_PGSP_QUEUE_TAIL_0, next_slot);
+    // Make CMDQ_TAIL unreadable/bus-fault so the full-ring check fails immediately without waiting.
+    f.bar.write32(NV_PGSP_CMDQ_TAIL_0, 0xffffeeee);
+
+    let seq_before_fail = s.rpc_seq;
+    assert_eq!(
+        s.apply_clock_offsets_live(&mut f.bar, 0, -300),
+        Err(NvStatus(0xffff))
+    );
+    // rpc_seq advanced for GET_CONTROL (+1) and the failed SET_CONTROL (+1), yet SET_CONTROL
+    // never published; confirmed underclock must remain clean and untouched by thermal back-off.
+    assert_eq!(s.rpc_seq, seq_before_fail + 2);
+    assert_eq!(s.clock_override_state(), (0, -200, 0));
+    assert!(!s.clk_mem_tracker.uncertain);
+    assert_eq!(
+        s.restore_clocks_default(&mut f.bar),
+        Restored::NothingToRestore
+    );
+}
+
+#[test]
+fn gpc_clk_max_ceiling_applies_segmented_e0af_and_clears_with_206f() {
+    use nv_win_core::gpu::gsp_clk_offset::{
+        CMD_PERF_LIMITS_SET_STATUS_V2, CMD_PERF_LOCKED_CLOCKS_RESET,
+        PERF_LIMITS_SET_STATUS_V2_BYTES, PERF_LOCKED_CLOCKS_RESET_BYTES,
+    };
+    use nv_win_core::gpu::gsp_rpc::{
+        func, pack_message_620, RmControlHeader, RpcHeader, NVDM_TYPE_RM_RPC,
+        RM_CONTROL_HEADER_BYTES, RPC_HEADER_BYTES, RPC_MAX_LENGTH_620,
+    };
+    use nv_win_core::gpu::oc_watchdog::Restored;
+
+    let mut f = Fixture::new();
+    let s = unsafe { &mut *f.session };
+    s.ready = true;
+    s.static_info.internal_client = 0xc1d0_0001;
+    s.internal_subdevice = 0x2080_0001;
+
+    let push_segmented_reply = |f: &mut Fixture, mut slot: u32, seq: u32, cmd: u32, len: usize| {
+        let mut body = std::vec![0u8; RM_CONTROL_HEADER_BYTES + len];
+        let payload = std::vec![0u8; len];
+        RmControlHeader {
+            client: 0xc1d0_0001,
+            object: 0x2080_0001,
+            cmd,
+            status: 0,
+            params_size: len as u32,
+            flags: 0,
+            metadata: [0, 0],
+        }
+        .encode(&payload, &mut body)
+        .unwrap();
+        let max_chunk = RPC_MAX_LENGTH_620 - RPC_HEADER_BYTES;
+        let mut off = 0usize;
+        let mut cur_seq = seq;
+        while off < body.len() {
+            let take = (body.len() - off).min(max_chunk);
+            let op = if off == 0 {
+                func::GSP_RM_CONTROL
+            } else {
+                func::CONTINUATION_RECORD
+            };
+            let mut rpc = RpcHeader::request(op, take as u32, cur_seq, 0);
+            rpc.rpc_result = 0;
+            cur_seq = cur_seq.wrapping_add(1);
+            let mut pages = std::vec![0u8; 4096 * 16];
+            let (_, count) = pack_message_620(
+                &mut pages,
+                NVDM_TYPE_RM_RPC,
+                &rpc,
+                &body[off..off + take],
+                false,
+                None,
+            )
+            .unwrap();
+            for k in 0..count {
+                f.page(slot + k)
+                    .copy_from_slice(&pages[k as usize * 4096..(k as usize + 1) * 4096]);
+            }
+            slot += count;
+            off += take;
+        }
+        slot
+    };
+
+    let mut next_slot = 0u32;
+    // Seq 0..1: apply 2400 MHz ceiling (segmented 80,904 B reply across 2 RPC chunks).
+    next_slot = push_segmented_reply(
+        &mut f,
+        next_slot,
+        0,
+        CMD_PERF_LIMITS_SET_STATUS_V2,
+        PERF_LIMITS_SET_STATUS_V2_BYTES,
+    );
+    // Seq 2..3: clear ceiling to 0 via 0x2080_e0af (2 RPC chunks).
+    next_slot = push_segmented_reply(
+        &mut f,
+        next_slot,
+        2,
+        CMD_PERF_LIMITS_SET_STATUS_V2,
+        PERF_LIMITS_SET_STATUS_V2_BYTES,
+    );
+    // Seq 4: companion 0x2080_206f locked-clocks reset (12 B, 1 RPC chunk).
+    next_slot = push_segmented_reply(
+        &mut f,
+        next_slot,
+        4,
+        CMD_PERF_LOCKED_CLOCKS_RESET,
+        PERF_LOCKED_CLOCKS_RESET_BYTES,
+    );
+    // Seq 5..6: re-apply 2500 MHz ceiling.
+    next_slot = push_segmented_reply(
+        &mut f,
+        next_slot,
+        5,
+        CMD_PERF_LIMITS_SET_STATUS_V2,
+        PERF_LIMITS_SET_STATUS_V2_BYTES,
+    );
+    // Seq 7: external 0x2080_206f (client=2) clears host ceiling ownership.
+    next_slot = push_segmented_reply(
+        &mut f,
+        next_slot,
+        7,
+        CMD_PERF_LOCKED_CLOCKS_RESET,
+        PERF_LOCKED_CLOCKS_RESET_BYTES,
+    );
+    f.bar.write32(NV_PGSP_QUEUE_TAIL_0, next_slot);
+
+    assert_eq!(s.apply_gpc_clk_max_live(&mut f.bar, 2400), Ok(2_400_000));
+    assert_eq!(s.clock_override_state(), (0, 0, 2400));
+    assert_eq!(s.rpc_seq, 2);
+
+    // Thermal back-off must never raise/clear a lowered GPC ceiling.
+    assert_eq!(
+        s.restore_clocks_default(&mut f.bar),
+        Restored::NothingToRestore
+    );
+    assert_eq!(s.rpc_seq, 2);
+
+    // Explicit clear to 0 sends both 0x2080_e0af (DISABLED) and companion 0x2080_206f.
+    assert_eq!(s.apply_gpc_clk_max_live(&mut f.bar, 0), Ok(0));
+    assert_eq!(s.clock_override_state(), (0, 0, 0));
+    assert_eq!(s.rpc_seq, 5);
+
+    // Re-apply 2500 MHz, then an external 0x2080_206f (client = 2) yields host ceiling ownership.
+    assert_eq!(s.apply_gpc_clk_max_live(&mut f.bar, 2500), Ok(2_500_000));
+    assert_eq!(s.clock_override_state(), (0, 0, 2500));
+    let mut reset = [0u8; PERF_LOCKED_CLOCKS_RESET_BYTES];
+    reset[0..4].copy_from_slice(&2u32.to_le_bytes());
+    assert_eq!(
+        s.forward_rm_control_live(&mut f.bar, CMD_PERF_LOCKED_CLOCKS_RESET, &mut reset),
+        Ok(NvStatus::OK)
+    );
+    assert_eq!(s.clock_override_state(), (0, 0, 0));
+}
+
+#[test]
+fn gpc_clk_max_failed_companion_reset_remains_retryable() {
+    use nv_win_core::gpu::gsp_clk_offset::{
+        CMD_PERF_LIMITS_SET_STATUS_V2, CMD_PERF_LOCKED_CLOCKS_RESET,
+        PERF_LIMITS_SET_STATUS_V2_BYTES, PERF_LOCKED_CLOCKS_RESET_BYTES,
+    };
+    use nv_win_core::gpu::gsp_rpc::{
+        func, pack_message_620, RmControlHeader, RpcHeader, NVDM_TYPE_RM_RPC,
+        RM_CONTROL_HEADER_BYTES, RPC_HEADER_BYTES, RPC_MAX_LENGTH_620,
+    };
+
+    let mut f = Fixture::new();
+    let s = unsafe { &mut *f.session };
+    s.ready = true;
+    s.static_info.internal_client = 0xc1d0_0001;
+    s.internal_subdevice = 0x2080_0001;
+
+    let push_segmented_reply =
+        |f: &mut Fixture, mut slot: u32, seq: u32, cmd: u32, status: u32, len: usize| {
+            let mut body = std::vec![0u8; RM_CONTROL_HEADER_BYTES + len];
+            let payload = std::vec![0u8; len];
+            RmControlHeader {
+                client: 0xc1d0_0001,
+                object: 0x2080_0001,
+                cmd,
+                status,
+                params_size: len as u32,
+                flags: 0,
+                metadata: [0, 0],
+            }
+            .encode(&payload, &mut body)
+            .unwrap();
+            let max_chunk = RPC_MAX_LENGTH_620 - RPC_HEADER_BYTES;
+            let mut off = 0usize;
+            let mut cur_seq = seq;
+            while off < body.len() {
+                let take = (body.len() - off).min(max_chunk);
+                let op = if off == 0 {
+                    func::GSP_RM_CONTROL
+                } else {
+                    func::CONTINUATION_RECORD
+                };
+                let mut rpc = RpcHeader::request(op, take as u32, cur_seq, 0);
+                rpc.rpc_result = 0;
+                cur_seq = cur_seq.wrapping_add(1);
+                let mut pages = std::vec![0u8; 4096 * 16];
+                let (_, count) = pack_message_620(
+                    &mut pages,
+                    NVDM_TYPE_RM_RPC,
+                    &rpc,
+                    &body[off..off + take],
+                    false,
+                    None,
+                )
+                .unwrap();
+                for k in 0..count {
+                    f.page(slot + k)
+                        .copy_from_slice(&pages[k as usize * 4096..(k as usize + 1) * 4096]);
+                }
+                slot += count;
+                off += take;
+            }
+            slot
+        };
+
+    let mut next_slot = 0u32;
+    // Seq 0..1: apply 2400 MHz ceiling.
+    next_slot = push_segmented_reply(
+        &mut f,
+        next_slot,
+        0,
+        CMD_PERF_LIMITS_SET_STATUS_V2,
+        0,
+        PERF_LIMITS_SET_STATUS_V2_BYTES,
+    );
+    // Seq 2..3: clear ceiling to 0 via 0x2080_e0af succeeds.
+    next_slot = push_segmented_reply(
+        &mut f,
+        next_slot,
+        2,
+        CMD_PERF_LIMITS_SET_STATUS_V2,
+        0,
+        PERF_LIMITS_SET_STATUS_V2_BYTES,
+    );
+    // Seq 4: companion 0x2080_206f fails with NV_ERR_GENERIC (0x40).
+    next_slot = push_segmented_reply(
+        &mut f,
+        next_slot,
+        4,
+        CMD_PERF_LOCKED_CLOCKS_RESET,
+        0x40,
+        PERF_LOCKED_CLOCKS_RESET_BYTES,
+    );
+    // Seq 5..6 + 7: retry clear-to-0 succeeds on both 0x2080_e0af and companion 0x2080_206f.
+    next_slot = push_segmented_reply(
+        &mut f,
+        next_slot,
+        5,
+        CMD_PERF_LIMITS_SET_STATUS_V2,
+        0,
+        PERF_LIMITS_SET_STATUS_V2_BYTES,
+    );
+    next_slot = push_segmented_reply(
+        &mut f,
+        next_slot,
+        7,
+        CMD_PERF_LOCKED_CLOCKS_RESET,
+        0,
+        PERF_LOCKED_CLOCKS_RESET_BYTES,
+    );
+    f.bar.write32(NV_PGSP_QUEUE_TAIL_0, next_slot);
+
+    assert_eq!(s.apply_gpc_clk_max_live(&mut f.bar, 2400), Ok(2_400_000));
+    assert_eq!(s.apply_gpc_clk_max_live(&mut f.bar, 0), Err(NvStatus(0x40)));
+    assert!(s.gpc_max_uncertain);
+    assert_eq!(s.clock_override_state(), (0, 0, 2400));
+
+    // Advance CMDQ tail so the 63-slot ring has room for the retry 20-page 0x2080_e0af.
+    f.bar
+        .write32(NV_PGSP_CMDQ_TAIL_0, s.commands.cursor().position());
+    assert_eq!(s.apply_gpc_clk_max_live(&mut f.bar, 0), Ok(0));
+    assert!(!s.gpc_max_uncertain);
+    assert_eq!(s.clock_override_state(), (0, 0, 0));
+    assert_eq!(s.rpc_seq, 8);
+}
+
+/// #157: on GB202 the two words of the device identifier (`GPU_GET_INFO_V2` indices 0x23
+/// and 0x24) are read from the chip's register pair and nothing is sent to the firmware.
+/// Any other chip, and a pair that reads as a bus error, leaves both to the firmware.
+#[test]
+fn gpu_info_pdi_words_are_read_from_the_gb202_register_pair() {
+    use nv_win_core::rmapi::gpu_info::{PHYSICAL, SIZE};
+    let rd = |p: &[u8], at: usize| u32::from_le_bytes(p[at..at + 4].try_into().unwrap());
+    let list = |indices: &[u32]| {
+        let mut p = std::vec![0u8; SIZE];
+        p[..4].copy_from_slice(&(indices.len() as u32).to_le_bytes());
+        for (i, index) in indices.iter().enumerate() {
+            p[4 + i * 8..8 + i * 8].copy_from_slice(&index.to_le_bytes());
+        }
+        p
+    };
+    let mut f = Fixture::with_bar(0x82_1000);
+    let s = unsafe { &mut *f.session };
+
+    // MEASURED on the RTX 5090: boot word and the two register values stock returns.
+    f.bar.write32(0, 0x1b20_00a1);
+    f.bar.write32(0x82_0344, 0x876b_b717);
+    f.bar.write32(0x82_0348, 0x4396_bf1b);
+    let mut p = list(&[0x23, 0x24, 0x1c]);
+    assert_eq!(
+        s.gpu_info_host_pass(&mut f.bar, &mut p, 9),
+        Some(NvStatus::OK)
+    );
+    assert_eq!((rd(&p, 4), rd(&p, 8)), (0x23, 0x876b_b717));
+    assert_eq!((rd(&p, 12), rd(&p, 16)), (0x24, 0x4396_bf1b));
+    assert_eq!((rd(&p, 20), rd(&p, 24)), (0x1c, 9));
+    assert_eq!(s.rpc_seq, 0, "no request to the firmware");
+
+    // A pair that cannot be read is not an identifier: the firmware, as before.
+    f.bar.write32(0x82_0348, 0xbadf_1100);
+    let mut p = list(&[0x23, 0x24]);
+    assert_eq!(s.gpu_info_host_pass(&mut f.bar, &mut p, 9), None);
+    assert_eq!(rd(&p, 4), 0x23 | PHYSICAL);
+    assert_eq!(rd(&p, 12), 0x24 | PHYSICAL);
+
+    // Another chip (GB203) with the same register contents: unchanged behaviour.
+    f.bar.write32(0x82_0348, 0x4396_bf1b);
+    f.bar.write32(0, 0x1b30_00a1);
+    let mut p = list(&[0x23, 0x24]);
+    assert_eq!(s.gpu_info_host_pass(&mut f.bar, &mut p, 9), None);
+    assert_eq!(rd(&p, 4), 0x23 | PHYSICAL);
+    assert_eq!(rd(&p, 12), 0x24 | PHYSICAL);
+    assert_eq!(s.rpc_seq, 0);
 }

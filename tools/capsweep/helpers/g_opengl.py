@@ -1,5 +1,5 @@
 # OpenGL group: hidden window + WGL context, GL strings, core-profile context via WGL_ARB_create_context, FBO smoke.
-import ctypes, sys
+import ctypes
 from ctypes import wintypes as W
 from common import Results, hx
 
@@ -141,7 +141,7 @@ if hglrc:
         t.ev["pixel_rgba"] = list(px)
         t.ev["expected_rgba"] = [64, 128, 191, 255]
         t.ev["glGetError"] = hx(ogl.glGetError(), 16)
-        if any(abs(a - b) > 1 for a, b in zip(px, (64, 128, 191, 255))):
+        if any(abs(a - b) > 1 for a, b in zip(px, (64, 128, 191, 255), strict=True)):
             t.fail("readback %s differs from the clear colour" % list(px))
         else:
             t.ok("offscreen RGBA8 FBO clear + glReadPixels returned the clear colour")

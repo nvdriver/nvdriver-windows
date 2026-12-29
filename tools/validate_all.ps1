@@ -47,7 +47,17 @@ try {
             if ($LASTEXITCODE -ne 0) { return }
             python (Join-Path $RepoRoot "tools\test_compare_gpu_messages.py")
             if ($LASTEXITCODE -ne 0) { return }
+            python (Join-Path $RepoRoot "tools\test_decode_gsp_logs.py")
+            if ($LASTEXITCODE -ne 0) { return }
             python (Join-Path $RepoRoot "tools\test_stage_gsp_firmware.py")
+            if ($LASTEXITCODE -ne 0) { return }
+            python (Join-Path $RepoRoot "tools\capsweep\test_capsweep.py")
+            if ($LASTEXITCODE -ne 0) { return }
+            python (Join-Path $RepoRoot "tests\stage-pascal-firmware\test_stage_pascal_firmware.py")
+            if ($LASTEXITCODE -ne 0) { return }
+            python (Join-Path $RepoRoot "tests\attribution-policy\test_attribution.py")
+            if ($LASTEXITCODE -ne 0) { return }
+            powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $RepoRoot "tools\test_install_driver.ps1")
         }
     } else {
         Write-Output "=== [GATE] 1/6 .. 4/6 skipped (-SkipChecks) ==="
@@ -63,6 +73,10 @@ try {
         python (Join-Path $RepoRoot "tools\check_kernel_module.py") (Join-Path $RepoRoot "target\wddm\nvdriver_wddm.sys")
         if ($LASTEXITCODE -ne 0) { return }
         python (Join-Path $RepoRoot "tests\kernel-module-gate\test_pe_gate_cases.py") -v
+        if ($LASTEXITCODE -ne 0) { return }
+        python (Join-Path $RepoRoot "tests\kernel-module-gate\test_ntoskrnl_def.py") -v
+        if ($LASTEXITCODE -ne 0) { return }
+        python (Join-Path $RepoRoot "tests\kernel-module-gate\test_wddm_callbacks_gate.py") -v
     }
 
     if ($SkipChecks) {

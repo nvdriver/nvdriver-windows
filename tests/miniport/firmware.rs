@@ -409,6 +409,12 @@ unsafe extern "system" fn RtlInitUnicodeString(out: *mut UnicodeString, text: *c
 }
 
 #[unsafe(no_mangle)]
+unsafe extern "system" fn ZwFlushBuffersFile(_: Handle, _: *mut IoStatusBlock) -> i32 {
+    // The host fixture denies log writes, including the timeout log.
+    0xc0000022u32 as i32
+}
+
+#[unsafe(no_mangle)]
 unsafe extern "system" fn ZwWriteFile(
     _: Handle,
     _: Handle,

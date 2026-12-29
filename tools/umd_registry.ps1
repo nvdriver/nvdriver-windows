@@ -147,3 +147,190 @@ function Set-NvUmdRegistryValues {
     }
     return $values
 }
+
+# Pure decision helper for install_driver.ps1: classifies present display adapters bound to
+# service 'nvdriver_wddm' into Started, RebootRequired, NoBoundDevice, or Failed.
+# Code 14 (CM_PROB_NEED_RESTART) is treated as RebootRequired regardless of whether pnputil
+# returned 0 or 3010 so hot-switches and bootguard rollbacks do not false-fail.
+function Test-NvDriverInstallState {
+    [CmdletBinding()]
+    param(
+        [AllowEmptyCollection()][AllowNull()][object[]]$BoundDevices = @(),
+        [int]$PnpExit = 0
+    )
+
+    $bound = @($BoundDevices | Where-Object { $null -ne $_ })
+    if ($bound.Count -eq 0) {
+        return [pscustomobject]@{
+            Outcome        = 'NoBoundDevice'
+            BoundDevices   = @()
+            StartedDevices = @()
+            RebootDevices  = @()
+            FailedDevices  = @()
+        }
+    }
+
+    $started = @($bound | Where-Object { $_.Status -ieq 'OK' -and [int]$_.ProblemCode -eq 0 })
+    $reboot = @($bound | Where-Object { [int]$_.ProblemCode -eq 14 }) # CM_PROB_NEED_RESTART
+    $failed = @($bound | Where-Object {
+        -not ($_.Status -ieq 'OK' -and [int]$_.ProblemCode -eq 0) -and
+        ([int]$_.ProblemCode -ne 14)
+    })
+
+    $outcome = if ($failed.Count -gt 0) {
+        'Failed'
+    } elseif ($reboot.Count -gt 0 -or $PnpExit -eq 3010) {
+        'RebootRequired'
+    } else {
+        'Started'
+    }
+
+    return [pscustomobject]@{
+        Outcome        = $outcome
+        BoundDevices   = $bound
+        StartedDevices = $started
+        RebootDevices  = $reboot
+        FailedDevices  = $failed
+    }
+}
+
+# NVIDIA device ids (`VEN_10DE&DEV_xxxx`, upper case, once each) that an INF binds.
+function Get-NvInfDeviceIds {
+    [CmdletBinding()]
+    param([AllowEmptyString()][string]$InfText = '')
+
+    $ids = foreach ($m in [regex]::Matches($InfText, '(?i)PCI\\VEN_10DE&DEV_([0-9A-F]{4})')) {
+        'VEN_10DE&DEV_' + $m.Groups[1].Value.ToUpperInvariant()
+    }
+    return @($ids | Select-Object -Unique)
+}
+
+# The present device instance ids that belong to a device id the INF binds. Used by
+# install_driver.ps1 -AllowAbsentGpu to tell "no such GPU is connected" (an eGPU enclosure
+# that is switched off) from "a GPU is connected but did not bind or start".
+function Find-NvPresentInfDevices {
+    [CmdletBinding()]
+    param(
+        [AllowEmptyCollection()][AllowNull()][string[]]$PresentInstanceIds = @(),
+        [AllowEmptyCollection()][AllowNull()][string[]]$InfDeviceIds = @()
+    )
+
+    $wanted = @($InfDeviceIds | Where-Object { $_ } | ForEach-Object { $_.ToUpperInvariant() })
+    if ($wanted.Count -eq 0) { throw 'Cannot determine GPU presence: no NVIDIA device IDs in the INF.' }
+    if (-not $PresentInstanceIds) { throw 'Cannot determine GPU presence: device enumeration returned no IDs.' }
+    $found = foreach ($id in $PresentInstanceIds) {
+        if ([string]::IsNullOrWhiteSpace($id)) { throw 'Cannot determine GPU presence: missing device instance ID.' }
+        $m = [regex]::Match($id, '(?i)^PCI\\(VEN_10DE&DEV_[0-9A-F]{4})')
+        if ($m.Success -and $wanted -contains $m.Groups[1].Value.ToUpperInvariant()) { $id }
+    }
+    return @($found)
+}
+
+# A provider can return part of the inventory before it reports an error.
+function Test-NvInfGpuAbsent {
+    [CmdletBinding()]
+    param([string]$InfText)
+
+    $presentIds = if (Get-Command Get-PnpDevice -ErrorAction SilentlyContinue) {
+        Get-PnpDevice -PresentOnly -ErrorAction Stop | ForEach-Object { $_.InstanceId }
+    } else {
+        Get-CimInstance -ClassName Win32_PnPEntity -Filter 'Present=TRUE' -ErrorAction Stop | ForEach-Object { $_.PNPDeviceID }
+    }
+    $infIds = Get-NvInfDeviceIds -InfText $InfText
+    return @(Find-NvPresentInfDevices -PresentInstanceIds $presentIds -InfDeviceIds $infIds).Count -eq 0
+}
+
+# Polls $Probe up to $MaxAttempts times when pnputil has just returned so transient PnP start
+# states settle before failing install_driver.ps1 / switch_driver.ps1 / bootguard.ps1.
+# Returns immediately on the first attempt when Outcome is Started or RebootRequired.
+function Wait-NvDriverBindState {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)][scriptblock]$Probe,
+        [int]$PnpExit = 0,
+        [int]$MaxAttempts = 5,
+        [int]$DelaySeconds = 1,
+        [scriptblock]$SleepAction = { param([int]$s) Start-Sleep -Seconds $s }
+    )
+
+    if ($MaxAttempts -lt 1) { $MaxAttempts = 1 }
+    $last = $null
+    for ($attempt = 1; $attempt -le $MaxAttempts; $attempt++) {
+        $devices = @(& $Probe)
+        $last = Test-NvDriverInstallState -BoundDevices $devices -PnpExit $PnpExit
+        if ($last.Outcome -eq 'Started' -or $last.Outcome -eq 'RebootRequired') {
+            return $last
+        }
+        if ($attempt -lt $MaxAttempts -and $DelaySeconds -gt 0) {
+            & $SleepAction $DelaySeconds
+        }
+    }
+    return $last
+}
+
+# The published DriverStore name ("oem12.inf") pnputil printed for the package it just added.
+# The surrounding text is localized; the published name is not. Returns $null when absent.
+function Get-NvPublishedInfName {
+    [CmdletBinding()]
+    param([AllowNull()][AllowEmptyString()][string]$PnpUtilOutput)
+
+    if ([string]::IsNullOrEmpty($PnpUtilOutput)) { return $null }
+    $m = [regex]::Matches($PnpUtilOutput, '(?i)\boem\d+\.inf\b')
+    if ($m.Count -eq 0) { return $null }
+    return $m[$m.Count - 1].Value.ToLowerInvariant()
+}
+
+# The version field of an INF's "DriverVer = mm/dd/yyyy,a.b.c.d" line, or $null.
+function Get-NvInfDriverVersion {
+    [CmdletBinding()]
+    param([AllowNull()][AllowEmptyString()][string]$InfText)
+
+    if ([string]::IsNullOrEmpty($InfText)) { return $null }
+    $m = [regex]::Match($InfText, '(?im)^\s*DriverVer\s*=\s*[^,;\r\n]*,\s*([0-9]+(?:\.[0-9]+){1,3})')
+    if ($m.Success) { return $m.Groups[1].Value }
+    return $null
+}
+
+# Pure decision helper for install_driver.ps1: is each present adapter on service
+# 'nvdriver_wddm' bound to the package that was just installed, or still to an older one?
+# A device is compared by published INF name when both sides are known, else by driver
+# version, else it is Unknown. Devices carry InfName and DriverVersion (either may be empty).
+#   Matched     every bound device is on the new package
+#   Partial     some are and some are not, or one is on another package while another
+#               could not be compared (it may be on the new one)
+#   Mismatched  every bound device is known to be on another package
+#   Unknown     nothing could be compared
+function Test-NvDriverPackageBinding {
+    [CmdletBinding()]
+    param(
+        [AllowEmptyCollection()][AllowNull()][object[]]$BoundDevices = @(),
+        [AllowNull()][AllowEmptyString()][string]$PublishedInf,
+        [AllowNull()][AllowEmptyString()][string]$PackageVersion
+    )
+
+    $matched = @(); $other = @(); $unknown = @()
+    foreach ($dev in @($BoundDevices | Where-Object { $null -ne $_ })) {
+        $inf = "$($dev.InfName)".Trim()
+        $ver = "$($dev.DriverVersion)".Trim()
+        if ($PublishedInf -and $inf) {
+            if ($inf -ieq $PublishedInf) { $matched += $dev } else { $other += $dev }
+        } elseif ($PackageVersion -and $ver) {
+            if ($ver -eq $PackageVersion) { $matched += $dev } else { $other += $dev }
+        } else {
+            $unknown += $dev
+        }
+    }
+    $outcome = if ($other.Count -gt 0 -and $matched.Count -gt 0) { 'Partial' }
+        elseif ($other.Count -gt 0 -and $unknown.Count -eq 0) { 'Mismatched' }
+        elseif ($other.Count -gt 0) { 'Partial' }
+        elseif ($matched.Count -gt 0 -and $unknown.Count -eq 0) { 'Matched' }
+        elseif ($matched.Count -gt 0) { 'Partial' }
+        else { 'Unknown' }
+    return [pscustomobject]@{
+        Outcome        = $outcome
+        MatchedDevices = $matched
+        OtherDevices   = $other
+        UnknownDevices = $unknown
+    }
+}
+

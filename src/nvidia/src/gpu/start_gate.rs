@@ -132,6 +132,7 @@ pub fn log_pre_gsp_state(ops: &mut impl StartRefusalOps) {
 /// Human-readable family name for diagnostics.
 pub const fn family_name(family: ArchFamily) -> &'static str {
     match family {
+        ArchFamily::Kepler => "Kepler",
         ArchFamily::Maxwell1 | ArchFamily::Maxwell2 => "Maxwell",
         ArchFamily::Pascal => "Pascal",
         ArchFamily::Volta => "Volta",
@@ -185,7 +186,7 @@ pub const fn chip_codename(chip_id: u32) -> Option<&'static str> {
         0x1a2 => "GB102",
         0x1b2 => "GB202",
         0x1b3 => "GB203",
-        0x1b5 => "GB205",
+        0x1b5 | 0x1ba => "GB205",
         0x1b6 => "GB206",
         0x1b7 => "GB207",
         _ => return None,
@@ -619,5 +620,19 @@ mod tests {
             b"card: boot0=0x132000a1 post=0x00000002 posted=yes pmc=0x5c6cf1e1 \
 fb=0x000000ba vram=11264MiB strap=0x00400080 r10ebb0=0x40210f02"
         );
+    }
+
+    #[test]
+    fn gb205_post_580_tuple_maps_to_codename_and_blackwell2() {
+        assert_eq!(chip_codename(0x1b5), Some("GB205"));
+        assert_eq!(chip_codename(0x1ba), Some("GB205"));
+        let mut adapter = GpuAdapter::new_added();
+        let boot42 = (0x1b << 24) | (0x0a << 20);
+        let id = probe(&mut adapter, &Mmio { boot42 });
+        assert_eq!(id.boot_id.chip_id, 0x1ba);
+        assert_eq!(id.arch_family, ArchFamily::Blackwell2);
+        assert_eq!(id.chip_short_name(), "GB205");
+        let mut ops = Recorder::new();
+        assert_eq!(admit_or_refuse(&id, &mut ops), Ok(()));
     }
 }

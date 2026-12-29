@@ -14,7 +14,8 @@ pub enum HostFormat {
 impl HostFormat {
     pub const fn for_family(family: ArchFamily, segment_base: u64) -> Self {
         match family {
-            ArchFamily::Maxwell1
+            ArchFamily::Kepler
+            | ArchFamily::Maxwell1
             | ArchFamily::Maxwell2
             | ArchFamily::Pascal
             | ArchFamily::Volta => Self::MaxwellKernel,

@@ -4,6 +4,38 @@ use super::*;
 use core::ptr::{from_mut, null_mut};
 use std::boxed::Box;
 
+#[test]
+fn contextless_blt_and_color_fill_fail_before_dma_setup() {
+    let invalid_handle = 0xc000_0008u32 as i32;
+    let mut dma = [0xfeed_faceu32; 128];
+    for flags in [1u64, 2, 3, 0x41] {
+        for size in [512, 0] {
+            // DXGKARG_PRESENT through Flags (+0x6c), with a nonzero multipass offset.
+            let mut args = [0u64; 14];
+            args[0] = dma.as_mut_ptr() as u64;
+            args[1] = size;
+            args[6] = 4 << 32;
+            args[13] = flags << 32;
+            let before = args;
+            let status = unsafe { dxgk_ddi_present(null_mut(), args.as_mut_ptr().cast()) };
+            assert_eq!(status, invalid_handle, "flags={flags:#x}, size={size}");
+            assert_eq!(args, before);
+            assert_eq!(dma, [0xfeed_face; 128]);
+        }
+    }
+    assert_eq!(
+        unsafe { dxgk_ddi_present(null_mut(), null_mut()) },
+        invalid_handle
+    );
+    // A contextless flip still reaches the existing buffer-size check.
+    let mut flip = [0u64; 14];
+    flip[13] = 4 << 32;
+    assert_eq!(
+        unsafe { dxgk_ddi_present(null_mut(), flip.as_mut_ptr().cast()) },
+        0xc01e_0001u32 as i32
+    );
+}
+
 // Keep the large per-adapter tables out of the ordinary test stack. The
 // fixture has no physical device, hardware executor or GSP connection.
 fn with_adapter(f: impl FnOnce(&mut WddmAdapterContext) + Send) {
@@ -1999,6 +2031,15 @@ fn rejected_channel_releases_head_without_advancing_reported_fences() {
 // faulted (type 9, the form of stock's 140e28260), never as completed.
 #[test]
 fn context_without_a_channel_faults_accepted_work_and_refuses_the_next() {
+    check_accepted_work_fault(false);
+}
+
+#[test]
+fn failed_lazy_sibling_faults_both_accepted_fences_and_refuses_the_next() {
+    check_accepted_work_fault(true);
+}
+
+fn check_accepted_work_fault(lazy_sibling: bool) {
     with_adapter(|ctx| {
         let mut trace = InterruptTrace::default();
         set_trace(ctx, &mut trace);
@@ -2020,13 +2061,30 @@ fn context_without_a_channel_faults_accepted_work_and_refuses_the_next() {
             a.submission_fence_id = fence;
             unsafe { dxgk_ddi_submit_command_virtual(from_mut(ctx).cast(), &a) }
         };
-        // Accepted while the context is not marked: there is no channel,
-        // so the dispatch cannot run it.
+        // Both submissions are accepted before the context is marked.
         assert_eq!(submit(ctx, &mut c, 1), 0);
         assert_eq!(submit(ctx, &mut c, 2), 0);
         assert!(!ctx.wddm_state.context_failed(c.handle));
+        if lazy_sibling {
+            // Both records need the same pending member. No GSP session
+            // exists, so the first build fails and the second sees it.
+            let ch = unsafe { &mut (*ctx.hw_exec).channels[0] };
+            ch.in_use = true;
+            ch.ready = true;
+            ch.context_handle = c.handle;
+            ch.num_siblings = 2;
+            ch.lazy_pending = 6;
+            for item in &mut ctx.d3d_q[..2] {
+                item.sub_n = 2;
+                item.sub_counts[1] = 1;
+            }
+        }
         unsafe {
             service_deferred_submissions(ctx);
+        }
+        if lazy_sibling {
+            let ch = unsafe { &(*ctx.hw_exec).channels[0] };
+            assert_eq!((ch.lazy_pending, ch.lazy_failed), (4, 2));
         }
         assert_eq!(ctx.d3d_q_head.load(Ordering::Acquire), 2);
         assert_eq!(ctx.lanes[0].queued.load(Ordering::Acquire), 0);
@@ -2056,6 +2114,171 @@ fn context_without_a_channel_faults_accepted_work_and_refuses_the_next() {
         let handle = c.handle;
         let _ = ctx.wddm_state.destroy_context(handle);
         assert!(!ctx.wddm_state.context_failed(handle));
+        unsafe { ExFreePoolWithTag(ctx.hw_exec.cast(), NVWIN_POOL_TAG) };
+        ctx.hw_exec = null_mut();
+    });
+}
+
+// Safety watchdog, stop load step 1: while submissions are refused, queued
+// client work is reported as faulted in order and its context takes no
+// more; when they are accepted again the context stays marked and another
+// context is served as before.
+#[test]
+fn refused_submissions_fault_queued_client_work_and_mark_the_context() {
+    with_adapter(|ctx| {
+        let mut trace = InterruptTrace::default();
+        set_trace(ctx, &mut trace);
+        ctx.hw_exec = unsafe { HwExecManager::alloc_uninit() };
+        assert!(!ctx.hw_exec.is_null());
+        let device = ctx.wddm_state.create_device(0).unwrap();
+        let mut c = context(ctx);
+        c.handle = ctx.wddm_state.create_context(device, 0, 1).unwrap();
+        let mut private = [0u8; 0x40];
+        let mut submit = |ctx: &mut WddmAdapterContext, c: &mut WddmContextWrapper, fence| {
+            let mut a: DxgkArgSubmitCommandVirtual = unsafe { core::mem::zeroed() };
+            a.h_context = from_mut(c).cast();
+            a.dma_buffer_virtual_address = 0x400000;
+            a.dma_buffer_size = 84;
+            a.dma_buffer_private_data = private.as_mut_ptr().cast();
+            a.dma_buffer_private_data_size = private.len() as u32;
+            a.submission_fence_id = fence;
+            unsafe { dxgk_ddi_submit_command_virtual(from_mut(ctx).cast(), &a) }
+        };
+        let words = |ctx: &WddmAdapterContext| {
+            let mut out = [0u8; oc::STATE_WORDS * 4];
+            ctx.oc.report(&mut out).unwrap();
+            // Blocked and refused: words 14 and 15 of the report.
+            (
+                u32::from_le_bytes(out[56..60].try_into().unwrap()),
+                u32::from_le_bytes(out[60..64].try_into().unwrap()),
+            )
+        };
+        assert_eq!(words(ctx), (0, 0));
+        let mut rt = oc::Runtime::new();
+        // Step 1 as the watchdog takes it: a lost sensor, a restore that cannot be done.
+        let arming = oc::Arming {
+            armed: true,
+            limits: nv_win_core::gpu::oc_watchdog::Limits::DEFAULT,
+            force: oc::FORCE_SENSOR_LOST,
+        };
+        for t in 0..8 {
+            unsafe { rt.tick(ctx, 1000 + 100 * t, &arming) };
+            if ctx.oc.blocked() {
+                break;
+            }
+        }
+        assert!(ctx.oc.blocked());
+        // The submit call still accepts: the refusal is in order, at dispatch.
+        assert_eq!(submit(ctx, &mut c, 1), 0);
+        assert_eq!(submit(ctx, &mut c, 2), 0);
+        unsafe {
+            service_deferred_submissions(ctx);
+        }
+        assert_eq!(words(ctx), (1, 2));
+        assert_eq!(trace.packets, [[9, 1, 0, 0, 0, 0], [9, 2, 0, 0, 0, 0]]);
+        assert!(trace.packets.iter().all(|p| p[0] != 1));
+        assert_eq!(ctx.tracking[0].outstanding(), 0);
+        assert!(ctx.wddm_state.context_failed(c.handle));
+        assert_eq!(submit(ctx, &mut c, 3), NtStatus::INVALID_PARAMETER.raw());
+        // A restart of the device accepts work again; nothing is counted as refused then.
+        ctx.oc.reset();
+        let mut other = context(ctx);
+        other.handle = ctx.wddm_state.create_context(device, 0, 1).unwrap();
+        assert_eq!(submit(ctx, &mut other, 4), 0);
+        unsafe {
+            service_deferred_submissions(ctx);
+        }
+        assert_eq!(words(ctx), (0, 0));
+        unsafe { rt.release() };
+        unsafe { ExFreePoolWithTag(ctx.hw_exec.cast(), NVWIN_POOL_TAG) };
+        ctx.hw_exec = null_mut();
+    });
+}
+
+#[test]
+fn failed_context_cannot_keep_queued_work_waiting_for_ring_space() {
+    with_adapter(|ctx| {
+        let mut trace = InterruptTrace::default();
+        set_trace(ctx, &mut trace);
+        ctx.hw_exec = unsafe { HwExecManager::alloc_uninit() };
+        assert!(!ctx.hw_exec.is_null());
+        let device = ctx.wddm_state.create_device(0).unwrap();
+        let mut c = context(ctx);
+        c.handle = ctx.wddm_state.create_context(device, 0, 1).unwrap();
+        let ch = unsafe { &mut (*ctx.hw_exec).channels[0] };
+        ch.in_use = true;
+        ch.ready = true;
+        ch.context_handle = c.handle;
+        let mut arg: DxgkArgSubmitCommand = unsafe { core::mem::zeroed() };
+        arg.h_context = from_mut(&mut c).cast();
+        arg.dma_buffer_virtual_address = 0x400000;
+        arg.dma_buffer_size = 84;
+        arg.dma_buffer_submission_end_offset = 84;
+        arg.submission_fence_id = 1;
+        assert_eq!(
+            unsafe { dxgk_ddi_submit_command(from_mut(ctx).cast(), &arg) },
+            0
+        );
+        assert_eq!(ctx.d3d_q_tail.load(Ordering::Acquire), 1);
+        ctx.wddm_state.fail_context(c.handle);
+        unsafe { service_deferred_submissions(ctx) };
+        assert_eq!(ctx.d3d_q_head.load(Ordering::Acquire), 1);
+        assert_eq!(trace.packets, [[9, 1, 0, 0, 0, 0]]);
+        assert_eq!(ctx.tracking[0].outstanding(), 0);
+        // Legacy submit must return success even when it takes no work.
+        let sequences = ctx.gp_sequences;
+        arg.submission_fence_id = 2;
+        assert_eq!(
+            unsafe { dxgk_ddi_submit_command(from_mut(ctx).cast(), &arg) },
+            0
+        );
+        assert_eq!(ctx.gp_sequences, sequences);
+        assert_eq!(ctx.d3d_q_tail.load(Ordering::Acquire), 1);
+        assert_eq!(ctx.wddm_state.commands_submitted, 1);
+        assert_eq!(trace.packets.len(), 1);
+        unsafe { ExFreePoolWithTag(ctx.hw_exec.cast(), NVWIN_POOL_TAG) };
+        ctx.hw_exec = null_mut();
+    });
+}
+
+#[test]
+fn failed_submitter_faults_queued_redirect_without_marking_its_target() {
+    with_adapter(|ctx| {
+        let mut trace = InterruptTrace::default();
+        set_trace(ctx, &mut trace);
+        ctx.hw_exec = unsafe { HwExecManager::alloc_uninit() };
+        assert!(!ctx.hw_exec.is_null());
+        let device = ctx.wddm_state.create_device(0).unwrap();
+        let mut c = context(ctx);
+        c.handle = ctx.wddm_state.create_context(device, 0, 1).unwrap();
+        let target = ctx.wddm_state.create_context(device, 0, 1).unwrap();
+        let gp = GpContext {
+            name: 7,
+            ..Default::default()
+        };
+        assert!(ctx.wddm_state.bind_gp(target, gp));
+        let mut private = [0u8; 0x168];
+        private[..4].copy_from_slice(&nv_win_abi::wddm::NVL_ESC_SIGNATURE.to_le_bytes());
+        private[0xc] = 0x28;
+        private[0x18] = 1;
+        private[0x20..0x28].copy_from_slice(&0x400000u64.to_le_bytes());
+        private[0x28] = 0x20;
+        private[0x164..].copy_from_slice(&gp.name.to_le_bytes());
+        let mut arg: DxgkArgSubmitCommandVirtual = unsafe { core::mem::zeroed() };
+        arg.h_context = from_mut(&mut c).cast();
+        arg.dma_buffer_private_data = private.as_mut_ptr().cast();
+        arg.dma_buffer_private_data_size = private.len() as u32;
+        arg.submission_fence_id = 1;
+        let submit = |ctx: &mut WddmAdapterContext| unsafe {
+            dxgk_ddi_submit_command_virtual(from_mut(ctx).cast(), &arg)
+        };
+        assert_eq!(submit(ctx), 0);
+        assert_eq!(ctx.d3d_q[0].ch, target);
+        ctx.wddm_state.fail_context(c.handle);
+        assert_eq!(submit(ctx), NtStatus::INVALID_PARAMETER.raw());
+        unsafe { service_deferred_submissions(ctx) };
+        assert_eq!(trace.packets, [[9, 1, 0, 0, 0, 0]]);
+        assert!(!ctx.wddm_state.context_failed(target));
         unsafe { ExFreePoolWithTag(ctx.hw_exec.cast(), NVWIN_POOL_TAG) };
         ctx.hw_exec = null_mut();
     });
@@ -3180,7 +3403,7 @@ fn adapter_reset_never_releases_a_stuck_paging_channel_or_works_without_gsp() {
 }
 
 #[test]
-fn adapter_reset_refuses_when_a_hung_channel_is_not_released() {
+fn adapter_reset_quarantines_a_hung_channel_that_is_not_released() {
     with_adapter(|ctx| {
         ctx.adapter.lifecycle = nv_win_core::gpu::AdapterLifecycle::Started;
         ctx.access.bind();
@@ -3188,30 +3411,232 @@ fn adapter_reset_refuses_when_a_hung_channel_is_not_released() {
         assert!(!ctx.hw_exec.is_null());
         ctx.gsp_session = unsafe { GspRuntimeSession::alloc_uninit() };
         assert!(!ctx.gsp_session.is_null());
-        // A hung client channel whose GSP-RM release cannot succeed here:
-        // destroy_channel clears its fences but leaves it allocated.
+        // A hung client channel whose GSP-RM release cannot succeed here.
+        // The reset detaches its context and quarantines the slot instead
+        // of refusing: a refusal is bugcheck 0x116 (issue 277).
         let ch = unsafe { &mut (*ctx.hw_exec).channels[0] };
         ch.in_use = true;
         ch.context_handle = 0xc000_0002;
         ch.node_ordinal = 0;
         ch.submitted_fence.store(7, Ordering::Release);
         ch.notified_fence.store(6, Ordering::Release);
-        let result = unsafe { dxgk_ddi_reset_from_timeout(from_mut(ctx).cast()) };
-        let (allocated, pending) = {
-            let hw = unsafe { &*ctx.hw_exec };
+        let arg = from_mut(ctx).cast();
+        let result = unsafe { dxgk_ddi_reset_from_timeout(arg) };
+        let state = |hw: &HwExecManager| {
             (
                 hw.channels[0].in_use,
+                hw.channels[0].stuck,
+                hw.channels[0].context_handle,
+                hw.channels[0].stuck_context,
                 hw.channels[0].submitted_fence.load(Ordering::Acquire)
                     != hw.channels[0].notified_fence.load(Ordering::Acquire),
             )
         };
+        let first = state(unsafe { &*ctx.hw_exec });
+        // The measured order: DestroyContext already quarantined the
+        // channel, so the reset sees no pending work. It tries the release
+        // again, still cannot finish it, and succeeds all the same.
+        let again = unsafe { dxgk_ddi_reset_from_timeout(arg) };
+        let second = state(unsafe { &*ctx.hw_exec });
         unsafe { GspRuntimeSession::destroy(ctx.gsp_session) };
         ctx.gsp_session = null_mut();
         unsafe { ExFreePoolWithTag(ctx.hw_exec.cast(), NVWIN_POOL_TAG) };
         ctx.hw_exec = null_mut();
-        assert!(allocated && !pending);
-        assert_eq!(result, NtStatus::UNSUCCESSFUL.raw());
+        assert_eq!(first, (true, true, 0, 0xc000_0002, false));
+        assert_eq!(second, first);
+        assert_eq!((result, again), (0, 0));
     })
+}
+
+/// A quarantined channel is tried again from the completion thread: early
+/// after a recovery event of the firmware, otherwise on the fallback time,
+/// and no more than `STUCK_RETRIES` times per quarantine.
+#[test]
+fn the_completion_thread_retries_a_quarantined_channel_after_the_recovery_event() {
+    use crate::hw_exec::{
+        STUCK_PEEK_US, STUCK_RETRIES, STUCK_RETRY_AFTER_EVENT_US, STUCK_RETRY_FALLBACK_US,
+    };
+    with_adapter(|ctx| {
+        ctx.adapter.lifecycle = nv_win_core::gpu::AdapterLifecycle::Started;
+        ctx.access.bind();
+        ctx.hw_exec = unsafe { HwExecManager::alloc_uninit() };
+        assert!(!ctx.hw_exec.is_null());
+        ctx.gsp_session = unsafe { GspRuntimeSession::alloc_uninit() };
+        assert!(!ctx.gsp_session.is_null());
+        let hw = unsafe { &mut *ctx.hw_exec };
+        // Nothing quarantined: nothing scheduled, the tick does nothing.
+        unsafe { stuck_retry_tick(ctx, u64::MAX / 2) };
+        assert_eq!(hw.stuck_retry_at_us.load(Ordering::Acquire), 0);
+        let ch = &mut hw.channels[0];
+        ch.in_use = true;
+        ch.context_handle = 0xc000_0002;
+        ch.node_ordinal = 4;
+        let gsp = unsafe { &mut *ctx.gsp_session };
+        // The release cannot finish (no usable session): quarantine.
+        unsafe { hw.destroy_channel(Some(gsp), &mut ctx.bar0_map, 0, 0xc000_0002) };
+        assert_eq!(hw.stuck_channels(), 1);
+        let at = hw.stuck_retry_at_us.load(Ordering::Acquire);
+        let t0 = at - STUCK_RETRY_FALLBACK_US;
+        assert!(at != 0);
+        assert_eq!(hw.stuck_retry_left.load(Ordering::Acquire), STUCK_RETRIES);
+        // Before the time, with no recovery event: no try.
+        unsafe { stuck_retry_tick(ctx, t0 + 1) };
+        assert_eq!(hw.stuck_retry_at_us.load(Ordering::Acquire), at);
+        assert_eq!(hw.stuck_retry_left.load(Ordering::Acquire), STUCK_RETRIES);
+        // The event queue is not looked at again within the peek interval.
+        gsp.rc_events = gsp.rc_events.wrapping_add(1);
+        unsafe { stuck_retry_tick(ctx, t0 + 2) };
+        assert_eq!(hw.stuck_retry_at_us.load(Ordering::Acquire), at);
+        // The firmware's recovery event is seen: the try moves up.
+        let seen = t0 + 1 + STUCK_PEEK_US;
+        unsafe { stuck_retry_tick(ctx, seen) };
+        let early = hw.stuck_retry_at_us.load(Ordering::Acquire);
+        assert_eq!(early, seen + STUCK_RETRY_AFTER_EVENT_US);
+        assert_eq!(hw.stuck_retry_left.load(Ordering::Acquire), STUCK_RETRIES);
+        // A held device guard postpones the try to the next pass.
+        let held = GspLockGuard::acquire(unsafe { &*(&raw const ctx.gsp_lock) });
+        unsafe { stuck_retry_tick(ctx, early) };
+        assert_eq!(hw.stuck_retry_at_us.load(Ordering::Acquire), early);
+        drop(held);
+        // The try: still not released here, so the next one is scheduled.
+        unsafe { stuck_retry_tick(ctx, early) };
+        assert_eq!(hw.stuck_channels(), 1);
+        assert_eq!(
+            hw.stuck_retry_left.load(Ordering::Acquire),
+            STUCK_RETRIES - 1
+        );
+        let mut next = hw.stuck_retry_at_us.load(Ordering::Acquire);
+        assert_eq!(next, early + STUCK_RETRY_FALLBACK_US);
+        // The tries are bounded; after the last nothing is scheduled and
+        // the next timeout reset or device stop tries.
+        let mut tries = 1;
+        while next != 0 {
+            unsafe { stuck_retry_tick(ctx, next) };
+            tries += 1;
+            assert!(tries <= STUCK_RETRIES);
+            next = hw.stuck_retry_at_us.load(Ordering::Acquire);
+        }
+        assert_eq!(tries, STUCK_RETRIES);
+        assert_eq!(hw.stuck_retry_left.load(Ordering::Acquire), 0);
+        assert_eq!(hw.stuck_channels(), 1);
+        unsafe { stuck_retry_tick(ctx, u64::MAX / 2) };
+        assert_eq!(hw.stuck_retry_at_us.load(Ordering::Acquire), 0);
+        // A new quarantine gets its own tries; a release ends them.
+        let ch = &mut hw.channels[1];
+        ch.in_use = true;
+        ch.context_handle = 0xc000_0003;
+        ch.node_ordinal = 4;
+        unsafe { hw.destroy_channel(Some(gsp), &mut ctx.bar0_map, 0, 0xc000_0003) };
+        assert_eq!(hw.stuck_channels(), 2);
+        let at = hw.stuck_retry_at_us.load(Ordering::Acquire);
+        assert_eq!(hw.stuck_retry_left.load(Ordering::Acquire), STUCK_RETRIES);
+        hw.channels[0].in_use = false;
+        hw.channels[1].in_use = false;
+        unsafe { stuck_retry_tick(ctx, at) };
+        assert_eq!(hw.stuck_retry_at_us.load(Ordering::Acquire), 0);
+        assert_eq!(hw.stuck_retry_left.load(Ordering::Acquire), 0);
+        unsafe { GspRuntimeSession::destroy(ctx.gsp_session) };
+        ctx.gsp_session = null_mut();
+        unsafe { ExFreePoolWithTag(ctx.hw_exec.cast(), NVWIN_POOL_TAG) };
+        ctx.hw_exec = null_mut();
+    })
+}
+
+/// Issue 277 as measured on 2602, in the shared-group layout: the direct
+/// context is destroyed first and its channel stays as the holder of the
+/// group (`HwOrphan`); the compute node hangs; DestroyContext of the
+/// compute context cannot release its channel (the stop times out); then
+/// Windows resets from the timeout. The reset must succeed, and the member
+/// and its holder must both stay out of use.
+#[test]
+fn adapter_reset_succeeds_over_a_quarantined_member_of_a_shared_group() {
+    for holder_busy in [false, true] {
+        with_adapter(|ctx| {
+            ctx.adapter.lifecycle = nv_win_core::gpu::AdapterLifecycle::Started;
+            ctx.access.bind();
+            ctx.hw_exec = unsafe { HwExecManager::alloc_uninit() };
+            assert!(!ctx.hw_exec.is_null());
+            // A session that cannot release anything: every release fails,
+            // as it does when the stop of the hung channel times out.
+            ctx.gsp_session = unsafe { GspRuntimeSession::alloc_uninit() };
+            assert!(!ctx.gsp_session.is_null());
+            let hw = unsafe { &mut *ctx.hw_exec };
+            let (host, guest) = (2usize, 5usize);
+            for (slot, context, node, guest_of) in
+                [(host, 0x10u32, 3u32, 0u16), (guest, 0x20, 4, 3)]
+            {
+                let c = &mut hw.channels[slot];
+                c.in_use = true;
+                c.ready = true;
+                c.context_handle = context;
+                c.node_ordinal = node;
+                c.tsg_handle = 0x700;
+                c.chan_handle = 0x701 + slot as u32;
+                c.guest_of = guest_of;
+            }
+            if holder_busy {
+                hw.channels[host]
+                    .submitted_fence
+                    .store(9, Ordering::Release);
+                hw.channels[host].notified_fence.store(4, Ordering::Release);
+            }
+            let gsp = unsafe { &mut *ctx.gsp_session };
+            // DestroyContext direct: the holder is kept.
+            unsafe { hw.destroy_channel(Some(gsp), &mut ctx.bar0_map, 0, 0x10) };
+            assert!(hw.channels[host].in_use && hw.channels[host].orphan);
+            assert_eq!(hw.channels[host].holder_stuck, holder_busy);
+            // Node 4 hangs (`HwHung`), then DestroyContext compute: the
+            // release does not finish and the channel is quarantined. It
+            // is still a member, so the holder stays.
+            hw.channels[guest]
+                .submitted_fence
+                .store(7, Ordering::Release);
+            hw.channels[guest]
+                .notified_fence
+                .store(6, Ordering::Release);
+            hw.channels[guest].hung_logged.store(1, Ordering::Release);
+            unsafe { hw.destroy_channel(Some(gsp), &mut ctx.bar0_map, 0, 0x20) };
+            let g = &hw.channels[guest];
+            assert!(g.in_use && g.stuck && !g.unfinished());
+            assert_eq!(
+                (g.context_handle, g.stuck_context, g.guest_of),
+                (0, 0x20, 3)
+            );
+            assert!(hw.has_guests(host) && hw.channels[host].in_use);
+            // The timeout reset: no refusal (a refusal is bugcheck 0x116).
+            let arg = from_mut(ctx).cast();
+            let result = unsafe { dxgk_ddi_reset_from_timeout(arg) };
+            let again = unsafe { dxgk_ddi_reset_from_timeout(arg) };
+            let hw = unsafe { &mut *ctx.hw_exec };
+            let h = &hw.channels[host];
+            let state = (
+                h.in_use,
+                h.orphan,
+                // A holder with hung work of its own was taken by the reset
+                // and quarantined with its member; an idle one is left as
+                // the holder it was.
+                h.stuck,
+                h.holder_stuck,
+                h.unfinished(),
+                hw.channels[guest].in_use && hw.channels[guest].stuck,
+                hw.has_guests(host),
+                hw.channels[host].may_host(0),
+            );
+            for c in hw.channels.iter_mut() {
+                c.in_use = false;
+            }
+            unsafe { GspRuntimeSession::destroy(ctx.gsp_session) };
+            ctx.gsp_session = null_mut();
+            unsafe { ExFreePoolWithTag(ctx.hw_exec.cast(), NVWIN_POOL_TAG) };
+            ctx.hw_exec = null_mut();
+            assert_eq!((result, again), (0, 0), "holder_busy {holder_busy}");
+            assert_eq!(
+                state,
+                (true, true, holder_busy, false, false, true, true, false),
+                "holder_busy {holder_busy}"
+            );
+        })
+    }
 }
 
 #[test]
@@ -3236,14 +3661,20 @@ fn adapter_reset_releases_records_of_destroyed_contexts() {
         ch.in_use = true;
         ch.context_handle = 0x11;
         let kept = unsafe { dxgk_ddi_reset_from_timeout(arg) };
+        // DestroyContext could not release the channel and quarantined it
+        // (issue 277): the slot stays, but it has no context, so the
+        // withdrawn record is stale and the reset succeeds.
+        let ch = unsafe { &mut (*ctx.hw_exec).channels[0] };
+        ch.stuck = true;
+        ch.stuck_context = 0x11;
+        ch.context_handle = 0;
+        let quarantined = unsafe { dxgk_ddi_reset_from_timeout(arg) };
+        let slot = unsafe { (*ctx.hw_exec).channels[0].in_use };
         unsafe { ExFreePoolWithTag(ctx.hw_exec.cast(), NVWIN_POOL_TAG) };
         ctx.hw_exec = null_mut();
         assert_eq!(kept, NtStatus::UNSUCCESSFUL.raw());
-        // After DestroyContext released its channel, the record is stale.
-        assert_eq!(
-            unsafe { dxgk_ddi_reset_from_timeout(arg) },
-            NtStatus::SUCCESS.raw()
-        );
+        assert_eq!((quarantined, slot), (NtStatus::SUCCESS.raw(), true));
+        assert_eq!(ctx.tracking[0].outstanding(), 0);
     })
 }
 
@@ -3475,6 +3906,9 @@ fn publication_null_allocation_teardown() {
 #[derive(Default)]
 struct RangeProbe {
     requests: std::vec::Vec<Reservation>,
+    /// The processes that keep the driver's own addresses free, and the answer to that.
+    windows: std::vec::Vec<u64>,
+    window_status: i32,
     statuses: std::vec::Vec<i32>,
     nested_release: Option<(*mut WddmAdapterContext, Pvoid)>,
     released: Option<i32>,
@@ -3483,6 +3917,10 @@ struct RangeProbe {
 unsafe extern "system" fn reserve_probe(device: Handle, request: *mut Reservation) -> i32 {
     let probe = unsafe { &mut *device.cast::<RangeProbe>() };
     let r = unsafe { &mut *request };
+    if *r == Reservation::driver_window(r.process) {
+        probe.windows.push(r.process);
+        return probe.window_status;
+    }
     let status = probe
         .statuses
         .get(probe.requests.len())
@@ -3582,6 +4020,7 @@ fn publication_reservations_and_failures_preserve_the_ddi_contract() {
             (42, 0x120000000, 0x100000000, 0x400)
         );
         assert!(r.iter().all(|x| x.alignment == 0x20000000 && x.start == 0));
+        assert_eq!(probe.windows, [42]);
         let handle = ctx.wddm_state.process_owner(p as usize).unwrap();
         let ranges = ctx.wddm_state.process_ranges(handle).unwrap();
         assert_eq!(
@@ -3602,6 +4041,13 @@ fn publication_reservations_and_failures_preserve_the_ddi_contract() {
                 assert_eq!(probe.requests.len(), probe.statuses.len());
             }
         }
+        // Only a process that comes into being has that, and it can do without.
+        assert_eq!(probe.windows, [42]);
+        probe.statuses.clear();
+        probe.window_status = NtStatus::INVALID_PARAMETER.raw();
+        let p = create_owner(a, 43, 0).unwrap();
+        assert_eq!(probe.windows, [42, 43]);
+        assert_eq!(unsafe { dxgk_ddi_destroy_process(a, p) }, 0);
         ctx.reserve_range = None;
         assert_eq!(create_owner(a, 7, 0), Err(NtStatus::NO_MEMORY.raw()));
         let worker = create_owner(a, 7, 8).unwrap();
@@ -3919,10 +4365,10 @@ fn expect_events(acq: usize, release: usize, base: isize, surviving: usize) {
     HANDLES.with_borrow(|t| {
         assert!(!t.malformed);
         assert_eq!(t.events.len(), acq + release);
-        for i in 0..acq {
+        for (i, &event) in t.events[..acq].iter().enumerate() {
             // Array, current tracking node, and two records for
             // each previously successful opening.
-            assert_eq!(t.events[i], (0, i + 1, base + 2 + 2 * i as isize));
+            assert_eq!(event, (0, i + 1, base + 2 + 2 * i as isize));
         }
         for i in 0..release {
             // Scratch and any failed batch's published H are gone.
@@ -4900,7 +5346,7 @@ fn residency_case(run: impl FnOnce(&mut WddmAdapterContext, &mut DxgkArgBuildPag
         c.node_ordinal = 2;
         let mut private = private_allocation([2; 3]);
         private[0x112..0x116].copy_from_slice(&0x5000u32.to_le_bytes());
-        private[0xe6..0xee].copy_from_slice(&0x1234_5678_abcdef01u64.to_le_bytes());
+        private[0xe6..0xee].copy_from_slice(&0x1234_5678_abcd_ef01u64.to_le_bytes());
         let mut info = from_private(&mut private);
         unsafe { create_allocation_record(ctx, &mut info) }.unwrap();
         let mut arg: DxgkArgBuildPagingBuffer = unsafe { core::mem::zeroed() };
@@ -4971,7 +5417,7 @@ fn residency_registration_survives_eviction_in_reopened_descriptor() {
             (inactive.address, inactive.members, inactive.segment),
             ([0; 2], 0, 15)
         );
-        assert_eq!(before, 0x1234_5678_abcdef01);
+        assert_eq!(before, 0x1234_5678_abcd_ef01);
         assert_eq!((reg, release), (0, 0));
         assert_eq!((registered, evicted), (q.payload[2], q.payload[2]));
         assert_eq!((mid, q.multipass_offset), (10, 10));
@@ -5129,7 +5575,7 @@ fn paging_signals_cross_both_callbacks_with_zero_private_used() {
             writes,
             [[28, 1, 0x4000, 1], [28, 2, 0x4000, 2], [28, 3, 0x4000, 3]]
         );
-        for (i, words) in page.0[..21].chunks_exact(7).enumerate() {
+        for (i, &words) in page.0[..21].as_chunks::<7>().0.iter().enumerate() {
             assert_eq!(
                 words,
                 [
@@ -5528,6 +5974,157 @@ fn reported_vram_kb(ctx: &mut WddmAdapterContext) -> u32 {
     word(0x34) - word(0x38)
 }
 
+/// Sends an inline RM control through `DxgkDdiEscape` and returns (NTSTATUS, escape status,
+/// RM status).
+fn inline_control(ctx: &mut WddmAdapterContext, cmd: u32, params: &[u8]) -> (i32, u32, u32) {
+    let mut packet = [0u8; 0x60];
+    let total = 0x44 + params.len();
+    for (at, value) in [
+        (0, 0x4e56_4441u32),
+        (4, 0x0001_0002),
+        (8, total as u32),
+        (0xc, 0x4e56_2a2a),
+        (0x10, 0x0500_002b),
+        (0x14, 1),
+        (0x38, cmd),
+        (0x3c, params.len() as u32),
+        (0x40, 0xdead_beef),
+    ] {
+        packet[at..at + 4].copy_from_slice(&value.to_le_bytes());
+    }
+    packet[0x44..total].copy_from_slice(params);
+    let mut escape: DxgkArgEscape = unsafe { core::mem::zeroed() };
+    escape.private_driver_data = packet.as_mut_ptr().cast();
+    escape.private_driver_data_size = total as u32;
+    let nt = unsafe { dxgk_ddi_escape(from_mut(ctx).cast(), &escape) };
+    let word = |at: usize| u32::from_le_bytes(packet[at..at + 4].try_into().unwrap());
+    (nt, word(0x2c), word(0x40))
+}
+
+/// Issue #204: stock answers 0x1B to an unelevated power limit set (MEASURED).
+#[test]
+fn set_controls_are_refused_for_a_caller_without_administrator_rights() {
+    use crate::host::{CALLER_IS_ADMIN, SUBJECT_CAPTURES};
+    use core::sync::atomic::Ordering;
+    residency_case(|ctx, _| {
+        let mut limit = [0u8; 12];
+        limit[0] = 1;
+        limit[1] = 0xfe;
+        limit[4..8].copy_from_slice(&575_000u32.to_le_bytes());
+
+        CALLER_IS_ADMIN.store(false, Ordering::SeqCst);
+        let refused = inline_control(ctx, 0x2080_e61e, &limit);
+        let fan = inline_control(ctx, 0x2080_c531, &limit);
+        // A query of the same family group stays open to everyone.
+        let query = inline_control(ctx, 0x2080_a61d, &limit);
+        CALLER_IS_ADMIN.store(true, Ordering::SeqCst);
+        let admin = inline_control(ctx, 0x2080_e61e, &limit);
+
+        assert_eq!(refused, (0, 1, 0x1b));
+        assert_eq!(fan, (0, 1, 0x1b));
+        assert_ne!(query.2, 0x1b);
+        assert_ne!(admin.2, 0x1b);
+        assert_eq!(SUBJECT_CAPTURES.load(Ordering::SeqCst), 0);
+    });
+}
+
+/// An impersonating thread is judged by its client token, and only from the impersonation
+/// level up: an identification-level token of an administrator must not count.
+#[test]
+fn an_impersonating_caller_is_judged_by_its_client_token() {
+    use crate::host::{CALLER_IS_ADMIN, CLIENT_IS_ADMIN, CLIENT_LEVEL_PLUS_ONE, SUBJECT_CAPTURES};
+    use core::sync::atomic::Ordering;
+    residency_case(|_, _| {
+        let ask = |primary: bool, client: bool, level_plus_one: u32| {
+            CALLER_IS_ADMIN.store(primary, Ordering::SeqCst);
+            CLIENT_IS_ADMIN.store(client, Ordering::SeqCst);
+            CLIENT_LEVEL_PLUS_ONE.store(level_plus_one, Ordering::SeqCst);
+            let answer = crate::nt::caller_is_administrator();
+            CALLER_IS_ADMIN.store(true, Ordering::SeqCst);
+            CLIENT_IS_ADMIN.store(false, Ordering::SeqCst);
+            CLIENT_LEVEL_PLUS_ONE.store(0u32, Ordering::SeqCst);
+            answer
+        };
+        // No impersonation: the process token decides.
+        assert!(ask(true, false, 0));
+        assert!(!ask(false, true, 0));
+        // Impersonating an unelevated client from an elevated process: refused.
+        assert!(!ask(true, false, 3));
+        assert!(!ask(true, false, 4));
+        // Impersonating an administrator at impersonation or delegation level: allowed,
+        // whatever the process token is.
+        assert!(ask(false, true, 3));
+        assert!(ask(false, true, 4));
+        // An anonymous or identification-level administrator token does not count, and the
+        // process token is not used in its place.
+        assert!(!ask(true, true, 1));
+        assert!(!ask(true, true, 2));
+        assert!(!ask(false, true, 2));
+        assert_eq!(SUBJECT_CAPTURES.load(Ordering::SeqCst), 0);
+    });
+}
+
+/// A whole `IOCTL_NV_ADMIN_ESCAPE` buffer holding an RM control (`0x0500_0024`) or an inline
+/// RM control (`0x0500_002b`) for `cmd`.
+fn admin_control_buffer(eid: u32, cmd: u32) -> [u8; 0x70] {
+    let mut buf = [0u8; 0x70];
+    for (at, value) in [
+        (8, 0x64u32),
+        (0xc, 0x4e56_4441),
+        (0x10, 0x0001_0002),
+        (0x14, 0x64),
+        (0x18, 0x4e56_2a2a),
+        (0x1c, eid),
+        (0x38, 0xdead_beef),
+        (0x44, cmd),
+        (0x4c, 0xdead_beef),
+        (0x58, 0xdead_beef),
+    ] {
+        buf[at..at + 4].copy_from_slice(&value.to_le_bytes());
+    }
+    buf
+}
+
+/// Issue #204, MEASURED on the RTX 5090 with build 2598: an unelevated process could still
+/// send a set control through the admin device. The gate now covers that path.
+#[test]
+fn the_admin_device_refuses_set_controls_of_an_unelevated_caller() {
+    use crate::admin::refuse_unelevated_set;
+    use crate::host::{CALLER_IS_ADMIN, SUBJECT_CAPTURES};
+    use core::sync::atomic::Ordering;
+    residency_case(|_, _| {
+        let word = |buf: &[u8], at: usize| u32::from_le_bytes(buf[at..at + 4].try_into().unwrap());
+        CALLER_IS_ADMIN.store(false, Ordering::SeqCst);
+        // RM control: status word of the request at escape +0x4c.
+        let mut set = admin_control_buffer(0x0500_0024, 0x2080_e61e);
+        assert!(refuse_unelevated_set(&mut set));
+        assert_eq!((word(&set, 0x58), word(&set, 0x38)), (0x1b, 1));
+        // Inline RM control: status at escape +0x40.
+        let mut inline = admin_control_buffer(0x0500_002b, 0x2080_c531);
+        assert!(refuse_unelevated_set(&mut inline));
+        assert_eq!((word(&inline, 0x4c), word(&inline, 0x38)), (0x1b, 1));
+        // Queries stay open to everyone and the buffer is left alone.
+        for cmd in [0x2080_a61d, 0x2080_a618, 0x2080_852b, 0x0000_0101] {
+            let mut query = admin_control_buffer(0x0500_0024, cmd);
+            let before = query;
+            assert!(!refuse_unelevated_set(&mut query));
+            assert_eq!(query, before);
+        }
+        // Another escape whose bytes happen to name a set control is not a control.
+        let mut other = admin_control_buffer(0x0500_0003, 0x2080_e61e);
+        assert!(!refuse_unelevated_set(&mut other));
+        // A short buffer is left to the handlers.
+        assert!(!refuse_unelevated_set(&mut [0u8; 0x40]));
+        CALLER_IS_ADMIN.store(true, Ordering::SeqCst);
+        // An administrator's set goes on to the dispatch and its range check.
+        let mut admin = admin_control_buffer(0x0500_0024, 0x2080_e61e);
+        let before = admin;
+        assert!(!refuse_unelevated_set(&mut admin));
+        assert_eq!(admin, before);
+        assert_eq!(SUBJECT_CAPTURES.load(Ordering::SeqCst), 0);
+    });
+}
+
 #[test]
 fn virtual_transfer_moves_the_charge_and_the_reported_memory() {
     residency_case(|ctx, q| {
@@ -5838,6 +6435,86 @@ fn observed_command_cannot_borrow_another_channels_completion() {
         run_completion(ctx, 16);
         assert_eq!(trace.packets, [[1, 49, 2, 0, 0, 0]]);
         assert_eq!(ctx.tracking[16].outstanding(), 0);
+    });
+}
+
+#[test]
+fn channel_lookup_rechecks_collisions_quarantine_and_slot_reuse() {
+    let manager = unsafe { HwExecManager::alloc_uninit() };
+    assert!(!manager.is_null());
+    let hw = unsafe { &mut *manager };
+    for (i, context) in [(255, 7), (35, 0x107), (36, 0x100)] {
+        let ch = &mut hw.channels[i];
+        ch.in_use = true;
+        ch.ready = true;
+        ch.context_handle = context;
+        assert_eq!(hw.find_channel(context), Some(i));
+    }
+    assert_eq!(hw.find_channel(7), Some(255));
+    hw.channels[255].ready = false;
+    assert_eq!(hw.find_channel(7), None);
+    hw.channels[255].ready = true;
+    hw.channels[255].in_use = false;
+    assert_eq!(hw.find_channel(7), None);
+    hw.channels[255].in_use = true;
+    hw.channels[255].context_handle = 8;
+    assert_eq!(hw.find_channel(7), None);
+    assert_eq!(hw.find_channel(8), Some(255));
+    assert_eq!(hw.find_channel(0x107), Some(35));
+    for i in [36, 35] {
+        hw.channels[i].context_handle = 0;
+        assert_eq!(hw.find_channel(0), Some(i));
+    }
+    unsafe { ExFreePoolWithTag(manager.cast(), NVWIN_POOL_TAG) };
+}
+
+#[test]
+fn retirement_rechecks_each_record_and_refreshes_channels_between_passes() {
+    with_adapter(|ctx| {
+        ctx.hw_exec = unsafe { HwExecManager::alloc_uninit() };
+        assert!(!ctx.hw_exec.is_null());
+        let mut sem = 0u64;
+        for (slot, context, handle) in [(35, 7, 1), (36, 9, 2)] {
+            let ch = unsafe { &mut (*ctx.hw_exec).channels[slot] };
+            ch.in_use = true;
+            ch.ready = true;
+            ch.context_handle = context;
+            ch.chan_handle = handle;
+            ch.sem_cpu_va
+                .store(from_mut(&mut sem) as u64, Ordering::Release);
+            ch.notified_fence.store(0, Ordering::Release);
+        }
+        let records = &mut ctx.tracking[0];
+        for (i, (context, handle, fence)) in [
+            (7, 1, u32::MAX),
+            (7, 2, 0),
+            (8, 1, 0),
+            (8, 1, 0),
+            (9, 2, 0),
+            (7, 1, 0),
+            (9, 2, 1),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let t = accept_submission(&ctx.lanes[0], records, i as u32 + 1, fence, context, true);
+            assert!(records.begin_issue(t, handle, 10));
+            assert!(records.end_issue(t, false));
+        }
+        // No synchronization callback: examine the observations before publication.
+        run_completion(ctx, 0);
+        let finished = |ctx: &mut WddmAdapterContext| {
+            core::array::from_fn(|i| ctx.tracking[0].record(i as u32).unwrap().finished)
+        };
+        assert_eq!(
+            finished(ctx),
+            [true, false, false, false, true, true, false]
+        );
+        unsafe { (*ctx.hw_exec).channels[35].context_handle = 8 };
+        run_completion(ctx, 0);
+        assert_eq!(finished(ctx), [true, false, true, true, true, true, false]);
+        unsafe { ExFreePoolWithTag(ctx.hw_exec.cast(), NVWIN_POOL_TAG) };
+        ctx.hw_exec = null_mut();
     });
 }
 
@@ -6421,6 +7098,60 @@ fn calibration_uses_the_inclusive_bound_and_preserves_flags() {
     });
 }
 
+/// A failed FlushTlb is bugcheck 0x10E (0xB) in dxgmms2. The callback must pass
+/// with the capability bits StartDevice derives from the probed card, on every
+/// Blackwell2 chip with a product row. The first row is the RTX 5070 Ti that stopped.
+#[test]
+fn flush_tlb_accepts_the_probed_caps_of_every_blackwell2_chip() {
+    for (boot0, boot42, device) in [
+        (0x1b30_00a1u32, 0x1b3a_1000u32, 0x2c05u32), // GB203
+        (0x1b20_00a1, 0x1b2a_1000, 0x2b85),          // GB202
+        (0x1b50_00a1, 0x1b5a_1000, 0x2f04),          // GB205
+        (0x1b60_00a1, 0x1b6a_1000, 0x2d04),          // GB206
+    ] {
+        with_adapter(move |ctx| {
+            let mut owner = 0usize;
+            let token = from_mut(&mut owner) as usize;
+            let (mut c, _) = paging_owners(ctx, token);
+            let bar = nv_win_abi::wddm::PciResourceBar {
+                physical_address: 0x10000,
+                size: 0x10000,
+                ..Default::default()
+            };
+            let mut mmio = unsafe { MappedBar0::map(bar) }.unwrap();
+            mmio.write32(0, boot0);
+            mmio.write32(0xa00, boot42);
+            let mut pci = [0; 256];
+            pci[..4].copy_from_slice(&(device << 16 | 0x10de).to_le_bytes());
+            let identity = ctx
+                .adapter
+                .start_with_pci(
+                    bar,
+                    Default::default(),
+                    Default::default(),
+                    &mmio,
+                    Some(&pci),
+                )
+                .unwrap();
+            unsafe { mmio.unmap() };
+            assert_eq!(identity.boot_id.chip_id, boot42 >> 20);
+            ctx.preemption_caps = nv_win_core::rmapi::native_preemption_for_model(
+                identity,
+                ctx.preemption_settings,
+                ctx.model.adapter(),
+            );
+            let mut page = PagingBytes([0xcccccccc; 1024]);
+            let mut private = [0xa5; paging::PRIVATE_SIZE];
+            let mut q = build_args(&mut page, &mut private, &mut c, 12);
+            q.payload[2] = token as u64;
+            q.dma_size = 164;
+            assert_eq!(build_paging_callback(ctx, &mut q), 0, "{device:#x}");
+            // The target process PDB, invalidated on the paging channel.
+            assert_eq!(page.0[13..17], [0, 0, 0x34567aa0, 0x48000012]);
+        });
+    }
+}
+
 #[test]
 fn flush_tlb_falls_back_to_global_invalidate_and_handles_unbound_system_root() {
     with_adapter(|ctx| {
@@ -6773,6 +7504,32 @@ fn query_current_fence_absorbs_invalid_arguments_and_preserves_output() {
 }
 
 #[test]
+fn adapter_perf_data_uses_shared_memory_clock_even_if_temperature_fallback_cannot_allocate() {
+    with_adapter(|ctx| {
+        ctx.gsp_session = unsafe { GspRuntimeSession::alloc_uninit() };
+        let session = ctx.gsp_session;
+        let gsp = unsafe { session.as_mut().unwrap() };
+        gsp.mock_subscription();
+        gsp.mock_shared_readings(1);
+        crate::host::fail_next_allocation();
+        let data = unsafe { adapter_perf_data(ctx) };
+        assert_eq!((data.memory_khz, data.temp_deci_c), (405_000, 420));
+        // The first query must have left the allocation failure for the fallback.
+        unsafe { (*session).mock_shared_readings(0) };
+        let data = unsafe { adapter_perf_data(ctx) };
+        assert_eq!((data.memory_khz, data.temp_deci_c), (405_000, 0));
+        assert_eq!(unsafe { (*session).rpc_seq }, 0);
+        unsafe { (*session).mock_shared_readings(1) };
+        crate::host::set_irql(2);
+        let data = unsafe { adapter_perf_data(ctx) };
+        crate::host::set_irql(0);
+        assert_eq!(data, Default::default());
+        ctx.gsp_session = null_mut();
+        unsafe { GspRuntimeSession::destroy(session) };
+    });
+}
+
+#[test]
 fn perf_data_queries_require_exact_sizes_and_preserve_node_latency() {
     with_adapter(|ctx| {
         let adapter = from_mut(ctx).cast();
@@ -7089,6 +7846,7 @@ fn adapter_queries_reach_the_firmware_one_at_a_time() {
         // only, as Dxgkrnl passes it to concurrent callbacks.
         let adapter = from_mut(ctx) as usize;
         let ptr = adapter as *const WddmAdapterContext;
+        let health = unsafe { &raw mut (*session).health };
         let issued = || unsafe {
             (
                 (&raw const (*session).rpc_seq).read(),
@@ -7107,6 +7865,10 @@ fn adapter_queries_reach_the_firmware_one_at_a_time() {
             alone.1.wrapping_sub(before.1),
         );
         assert!(step.0 != 0 && step.1 != 0, "the control was not issued");
+        // That was one unanswered request. Three more in a row would mark
+        // this firmware fatal before the last reader sends, so the run
+        // starts again here; this test is about the lock, not that rule.
+        unsafe { health.write(nv_win_core::gpu::gsp_rpc::SessionHealth::new()) };
 
         let finished = AtomicU32::new(0);
         let guard = GspLockGuard::acquire(unsafe { &(*ptr).gsp_lock });
@@ -7190,5 +7952,2358 @@ fn set_power_state_distinguishes_adapter_child_and_zero_uid() {
             unsafe { dxgk_ddi_set_power_state(arg, 0x100, 1, 3) },
             nv_win_core::wddm_state::WddmState::STATUS_POWER_HIBERNATE_GATED as NtStatusRaw
         );
+    });
+}
+
+#[test]
+fn stopping_client_channels_keeps_the_paging_lanes_records() {
+    with_adapter(|ctx| {
+        let paging = gp_lane(nv_win_core::wddm_state::PAGING_NODE, 0).unwrap();
+        let client = (0..GP_LANES).find(|&l| !paging_lane(l)).unwrap();
+        assert!(paging_lane(paging) && paging_lane(paging + 7));
+        for lane in [paging, client] {
+            accept_submission(&ctx.lanes[lane], &mut ctx.tracking[lane], 1, 1, 7, true);
+            assert_eq!(ctx.tracking[lane].outstanding(), 1);
+        }
+        // The watchdog's stop: client lanes only.
+        discard_records(&mut ctx.tracking, true);
+        assert_eq!(ctx.tracking[paging].outstanding(), 1);
+        assert_eq!(ctx.tracking[client].outstanding(), 0);
+        // The timeout reset: every lane.
+        discard_records(&mut ctx.tracking, false);
+        assert_eq!(ctx.tracking[paging].outstanding(), 0);
+    });
+}
+
+/// A stop must be able to finish when GSP-RM is fatal or the GPU is gone: no request can
+/// release the channels then, on this attempt or a later one. A working GSP-RM that
+/// refuses a release still fails the stop, as before.
+#[test]
+fn a_stop_finishes_when_the_firmware_can_no_longer_release_channels() {
+    use crate::dxgk::{stop_teardown, StopTeardown};
+    assert_eq!(stop_teardown(true, false), StopTeardown::Freed);
+    assert_eq!(stop_teardown(true, true), StopTeardown::Freed);
+    assert_eq!(stop_teardown(false, false), StopTeardown::Held);
+    assert_eq!(stop_teardown(false, true), StopTeardown::Abandoned);
+}
+
+#[test]
+fn admin_gr_get_info_enforces_client_handle_scoping() {
+    use nv_win_abi::wddm::{
+        esc_id, NvlEscapeHeader, RmAlloc21, NVL_ESC_CLIENT_SIGNATURE, NVL_ESC_HEADER_BYTES,
+        NVL_ESC_SIGNATURE, NVL_ESC_VERSION_1_2,
+    };
+    use nv_win_abi::{NvStatus, Wire};
+    use nv_win_core::rmapi::{rm_class, RmServer};
+
+    let alloc = |rm: &mut RmServer, h_root: u32, h_parent: u32, h_new: u32, class: u32| -> u32 {
+        let total = NVL_ESC_HEADER_BYTES + RmAlloc21::SIZE;
+        let mut buf = std::vec![0u8; total];
+        NvlEscapeHeader {
+            signature: NVL_ESC_SIGNATURE,
+            version: NVL_ESC_VERSION_1_2,
+            size: total as u32,
+            client_signature: NVL_ESC_CLIENT_SIGNATURE,
+            escape_id: esc_id::RM_ALLOC_NVOS21,
+            reserved0: [0; 3],
+            context_id: 0,
+            reserved1: [0; 3],
+        }
+        .encode(&mut buf[..NVL_ESC_HEADER_BYTES])
+        .unwrap();
+        RmAlloc21 {
+            h_root,
+            h_parent,
+            h_new,
+            class,
+            params: 0,
+            status: 0,
+            _pad: 0,
+        }
+        .encode(&mut buf[NVL_ESC_HEADER_BYTES..])
+        .unwrap();
+        rm.dispatch_nvl_escape(None, &mut buf).unwrap();
+        let out = RmAlloc21::decode(&buf[NVL_ESC_HEADER_BYTES..]).unwrap();
+        assert_eq!(out.status, NvStatus::OK.0);
+        out.h_new
+    };
+
+    with_adapter(|ctx| {
+        let client_a = alloc(&mut ctx.rm_server, 0, 0, 0, rm_class::NV01_ROOT_CLIENT);
+        let dev_a = alloc(
+            &mut ctx.rm_server,
+            client_a,
+            client_a,
+            0x0080_0001,
+            rm_class::NV01_DEVICE_0,
+        );
+        let sub_a = alloc(
+            &mut ctx.rm_server,
+            client_a,
+            dev_a,
+            0x2080_0001,
+            rm_class::NV20_SUBDEVICE_0,
+        );
+        let client_b = alloc(&mut ctx.rm_server, 0, 0, 0, rm_class::NV01_ROOT_CLIENT);
+
+        let ctx_ptr = core::ptr::from_mut(ctx);
+        // Cross-client 0x2080_1201 must fail with OBJECT_NOT_FOUND (0x57) without touching user memory.
+        let (mut copied_in, mut copied_out) = (false, false);
+        let st = unsafe {
+            crate::admin::admin_gr_get_info(
+                ctx_ptr,
+                client_b,
+                sub_a,
+                1,
+                0x20000,
+                |_, _| {
+                    copied_in = true;
+                    true
+                },
+                |_, _| {
+                    copied_out = true;
+                    true
+                },
+            )
+        };
+        assert_eq!(st, NvStatus::OBJECT_NOT_FOUND);
+        assert!(!copied_in && !copied_out);
+
+        // Unknown client must fail with INVALID_CLIENT (0x22) without touching user memory.
+        let st = unsafe {
+            crate::admin::admin_gr_get_info(
+                ctx_ptr,
+                0xdead_beef,
+                sub_a,
+                1,
+                0x20000,
+                |_, _| {
+                    copied_in = true;
+                    true
+                },
+                |_, _| {
+                    copied_out = true;
+                    true
+                },
+            )
+        };
+        assert_eq!(st, NvStatus::INVALID_CLIENT);
+        assert!(!copied_in && !copied_out);
+
+        // Owning client succeeds and populates the GR entry.
+        let mut in_entry = [0u8; 8];
+        in_entry[0..4].copy_from_slice(&0x10u32.to_le_bytes()); // GR_INFO_INDEX_SHADERCORE_COUNT
+        let mut out_entry = [0u8; 8];
+        let st = unsafe {
+            crate::admin::admin_gr_get_info(
+                ctx_ptr,
+                client_a,
+                sub_a,
+                1,
+                0x20000,
+                |_, dst| {
+                    dst.copy_from_slice(&in_entry);
+                    true
+                },
+                |_, src| {
+                    out_entry.copy_from_slice(src);
+                    true
+                },
+            )
+        };
+        assert_eq!(st, NvStatus::OK);
+        assert_eq!(&out_entry[0..4], &0x10u32.to_le_bytes());
+    });
+}
+
+#[test]
+fn admin_gpu_get_engines_v1_copies_list_and_enforces_bounds_and_handles() {
+    use nv_win_abi::wddm::{
+        esc_id, NvlEscapeHeader, RmAlloc21, NVL_ESC_CLIENT_SIGNATURE, NVL_ESC_HEADER_BYTES,
+        NVL_ESC_SIGNATURE, NVL_ESC_VERSION_1_2,
+    };
+    use nv_win_abi::{NvStatus, Wire};
+    use nv_win_core::rmapi::engines::{SIZE, STUBBED_CE_CMD};
+    use nv_win_core::rmapi::{rm_class, RmServer};
+
+    let alloc = |rm: &mut RmServer, h_root: u32, h_parent: u32, h_new: u32, class: u32| -> u32 {
+        let total = NVL_ESC_HEADER_BYTES + RmAlloc21::SIZE;
+        let mut buf = std::vec![0u8; total];
+        NvlEscapeHeader {
+            signature: NVL_ESC_SIGNATURE,
+            version: NVL_ESC_VERSION_1_2,
+            size: total as u32,
+            client_signature: NVL_ESC_CLIENT_SIGNATURE,
+            escape_id: esc_id::RM_ALLOC_NVOS21,
+            reserved0: [0; 3],
+            context_id: 0,
+            reserved1: [0; 3],
+        }
+        .encode(&mut buf[..NVL_ESC_HEADER_BYTES])
+        .unwrap();
+        RmAlloc21 {
+            h_root,
+            h_parent,
+            h_new,
+            class,
+            params: 0,
+            status: 0,
+            _pad: 0,
+        }
+        .encode(&mut buf[NVL_ESC_HEADER_BYTES..])
+        .unwrap();
+        rm.dispatch_nvl_escape(None, &mut buf).unwrap();
+        let out = RmAlloc21::decode(&buf[NVL_ESC_HEADER_BYTES..]).unwrap();
+        assert_eq!(out.status, NvStatus::OK.0);
+        out.h_new
+    };
+
+    with_adapter(|ctx| {
+        let mut inv = [0u8; SIZE];
+        inv[0..4].copy_from_slice(&3u32.to_le_bytes());
+        inv[4..8].copy_from_slice(&1u32.to_le_bytes());
+        inv[8..12].copy_from_slice(&9u32.to_le_bytes());
+        inv[12..16].copy_from_slice(&27u32.to_le_bytes());
+        assert_eq!(
+            ctx.rm_server.engines.discover(|cmd, out| {
+                if cmd == STUBBED_CE_CMD {
+                    out.copy_from_slice(&0u32.to_le_bytes());
+                } else {
+                    out.copy_from_slice(&inv);
+                }
+                Ok(NvStatus::OK)
+            }),
+            NvStatus::OK
+        );
+
+        let client_a = alloc(&mut ctx.rm_server, 0, 0, 0, rm_class::NV01_ROOT_CLIENT);
+        let dev_a = alloc(
+            &mut ctx.rm_server,
+            client_a,
+            client_a,
+            0x0080_0001,
+            rm_class::NV01_DEVICE_0,
+        );
+        let sub_a = alloc(
+            &mut ctx.rm_server,
+            client_a,
+            dev_a,
+            0x2080_0001,
+            rm_class::NV20_SUBDEVICE_0,
+        );
+        let client_b = alloc(&mut ctx.rm_server, 0, 0, 0, rm_class::NV01_ROOT_CLIENT);
+        let ctx_ptr = core::ptr::from_mut(ctx);
+
+        // Cross-client query is rejected with OBJECT_NOT_FOUND (0x57) and zero copies.
+        let mut p = [0u8; 16];
+        p[0..4].copy_from_slice(&4u32.to_le_bytes());
+        p[8..16].copy_from_slice(&0x20000u64.to_le_bytes());
+        let mut copied = false;
+        assert_eq!(
+            unsafe {
+                crate::admin::admin_gpu_get_engines_v1(ctx_ptr, client_b, sub_a, &mut p, |_, _| {
+                    copied = true;
+                    true
+                })
+            },
+            NvStatus::OBJECT_NOT_FOUND
+        );
+        assert!(!copied);
+
+        // NULL engineList returns count = 3 with status OK and zero copies.
+        let mut count_only = [0u8; 16];
+        assert_eq!(
+            unsafe {
+                crate::admin::admin_gpu_get_engines_v1(
+                    ctx_ptr,
+                    client_a,
+                    sub_a,
+                    &mut count_only,
+                    |_, _| {
+                        copied = true;
+                        true
+                    },
+                )
+            },
+            NvStatus::OK
+        );
+        assert!(!copied);
+        assert_eq!(u32::from_le_bytes(count_only[0..4].try_into().unwrap()), 3);
+
+        // Non-NULL engineList with count = 2 < 3 returns BUFFER_TOO_SMALL (0x02) untouched.
+        let mut too_small = [0u8; 16];
+        too_small[0..4].copy_from_slice(&2u32.to_le_bytes());
+        too_small[8..16].copy_from_slice(&0x20000u64.to_le_bytes());
+        assert_eq!(
+            unsafe {
+                crate::admin::admin_gpu_get_engines_v1(
+                    ctx_ptr,
+                    client_a,
+                    sub_a,
+                    &mut too_small,
+                    |_, _| {
+                        copied = true;
+                        true
+                    },
+                )
+            },
+            NvStatus::BUFFER_TOO_SMALL
+        );
+        assert!(!copied);
+        assert_eq!(u32::from_le_bytes(too_small[0..4].try_into().unwrap()), 2);
+
+        // Non-NULL engineList with count = 4 >= 3 copies all 3 engine IDs and sets count = 3.
+        let mut full = [0u8; 16];
+        full[0..4].copy_from_slice(&4u32.to_le_bytes());
+        full[8..16].copy_from_slice(&0x20000u64.to_le_bytes());
+        let mut dst = [0u8; 12];
+        assert_eq!(
+            unsafe {
+                crate::admin::admin_gpu_get_engines_v1(
+                    ctx_ptr,
+                    client_a,
+                    sub_a,
+                    &mut full,
+                    |va, src| {
+                        assert_eq!(va, 0x20000);
+                        dst.copy_from_slice(src);
+                        true
+                    },
+                )
+            },
+            NvStatus::OK
+        );
+        assert_eq!(u32::from_le_bytes(full[0..4].try_into().unwrap()), 3);
+        assert_eq!(
+            [
+                u32::from_le_bytes(dst[0..4].try_into().unwrap()),
+                u32::from_le_bytes(dst[4..8].try_into().unwrap()),
+                u32::from_le_bytes(dst[8..12].try_into().unwrap()),
+            ],
+            [1, 9, 27]
+        );
+
+        // User-copy failure returns INVALID_ARGUMENT and leaves params untouched.
+        let mut copy_fail = [0u8; 16];
+        copy_fail[0..4].copy_from_slice(&4u32.to_le_bytes());
+        copy_fail[8..16].copy_from_slice(&0x20000u64.to_le_bytes());
+        let before = copy_fail;
+        assert_eq!(
+            unsafe {
+                crate::admin::admin_gpu_get_engines_v1(
+                    ctx_ptr,
+                    client_a,
+                    sub_a,
+                    &mut copy_fail,
+                    |_, _| false,
+                )
+            },
+            NvStatus::INVALID_ARGUMENT
+        );
+        assert_eq!(copy_fail, before);
+    });
+}
+
+#[test]
+fn admin_nvos54_gr_get_info_preserves_ioctl_header_and_encodes_status_at_payload_off() {
+    use nv_win_abi::wddm::{
+        esc_id, NvAdminIoctlHeader, NvlEscapeHeader, RmAlloc21, NVL_ESC_CLIENT_SIGNATURE,
+        NVL_ESC_HEADER_BYTES, NVL_ESC_SIGNATURE, NVL_ESC_VERSION_1_2,
+    };
+    use nv_win_abi::{NvStatus, RmControl, Wire};
+    use nv_win_core::rmapi::{rm_class, RmServer};
+
+    let alloc = |rm: &mut RmServer, h_root: u32, h_parent: u32, h_new: u32, class: u32| -> u32 {
+        let mut buf = [0u8; NVL_ESC_HEADER_BYTES + RmAlloc21::SIZE];
+        NvlEscapeHeader {
+            signature: NVL_ESC_SIGNATURE,
+            version: NVL_ESC_VERSION_1_2,
+            size: buf.len() as u32,
+            client_signature: NVL_ESC_CLIENT_SIGNATURE,
+            escape_id: esc_id::RM_ALLOC_NVOS21,
+            reserved0: [0; 3],
+            context_id: 0,
+            reserved1: [0; 3],
+        }
+        .encode(&mut buf[..NVL_ESC_HEADER_BYTES])
+        .unwrap();
+        RmAlloc21 {
+            h_root,
+            h_parent,
+            h_new,
+            class,
+            params: 0,
+            status: 0,
+            _pad: 0,
+        }
+        .encode(&mut buf[NVL_ESC_HEADER_BYTES..])
+        .unwrap();
+        rm.dispatch_nvl_escape(None, &mut buf).unwrap();
+        let out = RmAlloc21::decode(&buf[NVL_ESC_HEADER_BYTES..]).unwrap();
+        assert_eq!(out.status, NvStatus::OK.0);
+        out.h_new
+    };
+
+    with_adapter(|ctx| {
+        let client_a = alloc(&mut ctx.rm_server, 0, 0, 0, rm_class::NV01_ROOT_CLIENT);
+        let dev_a = alloc(
+            &mut ctx.rm_server,
+            client_a,
+            client_a,
+            0x0080_0001,
+            rm_class::NV01_DEVICE_0,
+        );
+        let sub_a = alloc(
+            &mut ctx.rm_server,
+            client_a,
+            dev_a,
+            0x2080_0001,
+            rm_class::NV20_SUBDEVICE_0,
+        );
+        let client_b = alloc(&mut ctx.rm_server, 0, 0, 0, rm_class::NV01_ROOT_CLIENT);
+        let ctx_ptr = core::ptr::from_mut(ctx);
+
+        const ESC_LEN: usize = NVL_ESC_HEADER_BYTES + RmControl::SIZE;
+        const TOTAL: usize = NvAdminIoctlHeader::SIZE + ESC_LEN;
+        const PAYLOAD_OFF: usize = NvAdminIoctlHeader::SIZE + NVL_ESC_HEADER_BYTES;
+
+        let build_buf = |h_client: u32, h_object: u32, params_ptr: u64| {
+            let mut buf = [0u8; TOTAL];
+            NvAdminIoctlHeader {
+                adapter_id: 0,
+                flags: 0,
+                escape_size: ESC_LEN as u32,
+            }
+            .encode(&mut buf[..NvAdminIoctlHeader::SIZE])
+            .unwrap();
+            NvlEscapeHeader {
+                signature: NVL_ESC_SIGNATURE,
+                version: NVL_ESC_VERSION_1_2,
+                size: ESC_LEN as u32,
+                client_signature: NVL_ESC_CLIENT_SIGNATURE,
+                escape_id: esc_id::RM_CONTROL,
+                reserved0: [0; 3],
+                context_id: 0,
+                reserved1: [0, 0, 0xdead_beef],
+            }
+            .encode(&mut buf[NvAdminIoctlHeader::SIZE..PAYLOAD_OFF])
+            .unwrap();
+            RmControl {
+                h_client,
+                h_object,
+                cmd: 0x2080_1201,
+                flags: 0,
+                params: params_ptr,
+                params_size: 16,
+                status: 0x1234_5678,
+            }
+            .encode(&mut buf[PAYLOAD_OFF..PAYLOAD_OFF + RmControl::SIZE])
+            .unwrap();
+            buf
+        };
+
+        let mut gr_entry = std::boxed::Box::new([0u8; 8]);
+        gr_entry[0..4].copy_from_slice(&0x14u32.to_le_bytes()); // SM count index
+        let mut p16 = std::boxed::Box::new([0u8; 16]);
+        p16[0..4].copy_from_slice(&1u32.to_le_bytes());
+        p16[8..16].copy_from_slice(&(gr_entry.as_mut_ptr() as u64).to_le_bytes());
+        assert!(
+            (p16.as_ptr() as u64) < 0x0000_7fff_ffff_0000
+                && (gr_entry.as_ptr() as u64) < 0x0000_7fff_ffff_0000
+        );
+
+        // Cross-client call must preserve NvAdminIoctlHeader/NvlEscapeHeader, return Ok(TOTAL),
+        // and encode OBJECT_NOT_FOUND (0x57) in RmControl.status at PAYLOAD_OFF.
+        let mut bad_buf = build_buf(client_b, sub_a, p16.as_mut_ptr() as u64);
+        let prefix_before = bad_buf;
+        assert_eq!(
+            unsafe { crate::admin::handle_admin_rm_control_nvos54(ctx_ptr, &mut bad_buf) },
+            Ok(TOTAL)
+        );
+        assert_eq!(
+            &bad_buf[..NvAdminIoctlHeader::SIZE + 0x2c],
+            &prefix_before[..NvAdminIoctlHeader::SIZE + 0x2c]
+        );
+        assert_eq!(
+            u32::from_le_bytes(
+                bad_buf[NvAdminIoctlHeader::SIZE + 0x2c..NvAdminIoctlHeader::SIZE + 0x30]
+                    .try_into()
+                    .unwrap()
+            ),
+            nv_win_abi::wddm::NVL_ESC_STATUS_SUCCESS
+        );
+        let decoded_bad =
+            RmControl::decode(&bad_buf[PAYLOAD_OFF..PAYLOAD_OFF + RmControl::SIZE]).unwrap();
+        assert_eq!(decoded_bad.status, NvStatus::OBJECT_NOT_FOUND.0);
+
+        // Owning client succeeds with NV_OK at PAYLOAD_OFF and keeps prefix intact.
+        let mut ok_buf = build_buf(client_a, sub_a, p16.as_mut_ptr() as u64);
+        let ok_prefix = ok_buf;
+        assert_eq!(
+            unsafe { crate::admin::handle_admin_rm_control_nvos54(ctx_ptr, &mut ok_buf) },
+            Ok(TOTAL)
+        );
+        assert_eq!(
+            &ok_buf[..NvAdminIoctlHeader::SIZE + 0x2c],
+            &ok_prefix[..NvAdminIoctlHeader::SIZE + 0x2c]
+        );
+        let decoded_ok =
+            RmControl::decode(&ok_buf[PAYLOAD_OFF..PAYLOAD_OFF + RmControl::SIZE]).unwrap();
+        assert_eq!(decoded_ok.status, NvStatus::OK.0);
+    });
+}
+
+#[test]
+fn perf_caps_keep_captured_memory_bandwidth_on_rtx_5090() {
+    use nv_win_abi::wddm::QueryAdapterInfoType;
+
+    with_adapter(|ctx| {
+        ctx.adapter.identity = None;
+        let mut out = [0u8; 0x1c];
+        let mut arg = DxgkArgQueryAdapterInfo {
+            r#type: QueryAdapterInfoType::AdapterPerfDataCaps as u32,
+            _pad0: 0,
+            input_data: core::ptr::null_mut(),
+            input_data_size: 0,
+            _pad1: 0,
+            output_data: out.as_mut_ptr().cast(),
+            output_data_size: out.len() as u32,
+            flags: 0,
+            h_kmd_process_handle: core::ptr::null_mut(),
+        };
+        for (pci, expected) in [
+            (0x2d05, 0),
+            (0x2b85, 1_792_000_000_000),
+            (0, 1_792_000_000_000),
+        ] {
+            ctx.adapter.pci_device_id = pci;
+            let status = unsafe {
+                dxgk_ddi_query_adapter_info(core::ptr::from_mut(ctx).cast(), &raw mut arg)
+            };
+            assert_eq!(status, 0);
+            assert_eq!(u64::from_le_bytes(out[..8].try_into().unwrap()), expected);
+        }
+    });
+}
+
+#[test]
+fn gpu_version_reports_live_prom_vbios_when_probed() {
+    use nv_win_abi::wddm::QueryAdapterInfoType;
+    use nv_win_core::gpu::prom_vbios::VbiosVersion;
+
+    with_adapter(|ctx| {
+        ctx.adapter.vbios_version = Some(VbiosVersion {
+            version: 0x9805_5f00,
+            oem_version: 0xc7,
+        });
+        let mut out = [0u8; 0x80];
+        let mut arg = DxgkArgQueryAdapterInfo {
+            r#type: QueryAdapterInfoType::GpuVersion as u32,
+            _pad0: 0,
+            input_data: core::ptr::null_mut(),
+            input_data_size: 0,
+            _pad1: 0,
+            output_data: out.as_mut_ptr().cast(),
+            output_data_size: out.len() as u32,
+            flags: 0,
+            h_kmd_process_handle: core::ptr::null_mut(),
+        };
+        let st =
+            unsafe { dxgk_ddi_query_adapter_info(core::ptr::from_mut(ctx).cast(), &raw mut arg) };
+        assert_eq!(st, 0);
+        let expected = b"98.05.5F.00.C7";
+        for (i, &b) in expected.iter().enumerate() {
+            assert_eq!(out[i * 2], b);
+            assert_eq!(out[i * 2 + 1], 0);
+        }
+        assert_eq!(out[expected.len() * 2], 0);
+        assert_eq!(out[expected.len() * 2 + 1], 0);
+    });
+}
+
+#[test]
+fn get_pid_info_reports_live_wddm_resident_allocations() {
+    use nv_win_abi::wddm::{
+        esc_id, NvlEscapeHeader, RmAlloc21, NVL_ESC_CLIENT_SIGNATURE, NVL_ESC_HEADER_BYTES,
+        NVL_ESC_SIGNATURE, NVL_ESC_VERSION_1_2,
+    };
+    use nv_win_abi::{NvStatus, Wire};
+    use nv_win_core::rmapi::{pid_info, rm_class};
+    use std::vec;
+
+    let alloc = |rm: &mut nv_win_core::rmapi::RmServer,
+                 h_root: u32,
+                 h_parent: u32,
+                 h_new: u32,
+                 class: u32|
+     -> u32 {
+        let mut buf = [0u8; NVL_ESC_HEADER_BYTES + RmAlloc21::SIZE];
+        NvlEscapeHeader {
+            signature: NVL_ESC_SIGNATURE,
+            version: NVL_ESC_VERSION_1_2,
+            size: buf.len() as u32,
+            client_signature: NVL_ESC_CLIENT_SIGNATURE,
+            escape_id: esc_id::RM_ALLOC_NVOS21,
+            reserved0: [0; 3],
+            context_id: 0,
+            reserved1: [0; 3],
+        }
+        .encode(&mut buf[..NVL_ESC_HEADER_BYTES])
+        .unwrap();
+        RmAlloc21 {
+            h_root,
+            h_parent,
+            h_new,
+            class,
+            params: 0,
+            status: 0,
+            _pad: 0,
+        }
+        .encode(&mut buf[NVL_ESC_HEADER_BYTES..])
+        .unwrap();
+        rm.dispatch_nvl_escape(None, &mut buf).unwrap();
+        let out = RmAlloc21::decode(&buf[NVL_ESC_HEADER_BYTES..]).unwrap();
+        assert_eq!(out.status, NvStatus::OK.0);
+        out.h_new
+    };
+
+    with_adapter(|ctx| {
+        ctx.access.bind();
+        let pid = crate::process_exit::current_process() as u32;
+        assert_ne!(pid, 0);
+
+        // Allocate an RM client + device + subdevice for the current process.
+        let (client, sub) = ctx.rm_server.with_caller(u64::from(pid), |srv| {
+            let c = alloc(srv, 0, 0, 0, rm_class::NV01_ROOT_CLIENT);
+            let d = alloc(srv, c, c, 0x0080_0001, rm_class::NV01_DEVICE_0);
+            let s = alloc(srv, c, d, 0x2080_0001, rm_class::NV20_SUBDEVICE_0);
+            (c, s)
+        });
+
+        // Verify GET_PIDS reports the live process ID.
+        {
+            let mut pids = vec![0u8; pid_info::GET_PIDS_PARAMS];
+            pids[0..4].copy_from_slice(&0u32.to_le_bytes());
+            pids[4..8].copy_from_slice(&rm_class::NV20_SUBDEVICE_0.to_le_bytes());
+            let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
+            assert_eq!(
+                ctx.rm_server.dispatch_control_params(
+                    ctx.adapter.identity,
+                    client,
+                    sub,
+                    pid_info::CMD_GET_PIDS,
+                    &mut pids,
+                ),
+                NvStatus::OK
+            );
+            assert_eq!(u32::from_le_bytes(pids[8..12].try_into().unwrap()), 1);
+            assert_eq!(u32::from_le_bytes(pids[12..16].try_into().unwrap()), pid);
+        }
+
+        // Register a live WDDM allocation owned by the current process.
+        let a = registered_surface(ctx, &mut private_allocation([1; 3]));
+        let alloc_bytes = unsafe { (*(a as *const allocation::Backing)).entry.size };
+        assert!(alloc_bytes > 0);
+
+        let query_private_vram = |ctx: &mut WddmAdapterContext| -> u64 {
+            let mut info = vec![0u8; pid_info::GET_PID_INFO_PARAMS];
+            info[0..4].copy_from_slice(&1u32.to_le_bytes());
+            info[8..12].copy_from_slice(&pid.to_le_bytes());
+            let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
+            let st = ctx.rm_server.dispatch_control_params(
+                ctx.adapter.identity,
+                client,
+                sub,
+                pid_info::CMD_GET_PID_INFO,
+                &mut info,
+            );
+            assert_eq!(st, NvStatus::OK);
+            assert_eq!(u32::from_le_bytes(info[16..20].try_into().unwrap()), 0);
+            u64::from_le_bytes(info[24..32].try_into().unwrap())
+        };
+
+        // Before residency transfer: not resident yet -> 0 bytes.
+        assert_eq!(query_private_vram(ctx), 0);
+
+        // Transfer incoming (resident in VRAM) -> GET_PID_INFO reports exact resident bytes.
+        let q: DxgkArgBuildPagingBuffer = unsafe { core::mem::zeroed() };
+        let tv_in = DxgkBuildPagingTransferVirtual {
+            h_allocation: a,
+            allocation_offset_in_bytes: 0,
+            transfer_size_in_bytes: alloc_bytes,
+            source_virtual_address: 0,
+            destination_virtual_address: 0,
+            source_page_table: 0,
+            transfer_direction: 1, // Incoming
+            flags: 0,
+            destination_page_table: 0,
+        };
+        unsafe { allocation::account_transfer(ctx, &q, &tv_in) };
+        assert_eq!(ctx.allocations.bytes.current, alloc_bytes);
+        assert_eq!(query_private_vram(ctx), alloc_bytes);
+
+        // Evict (Outgoing) -> GET_PID_INFO drops back to 0 bytes.
+        let tv_out = DxgkBuildPagingTransferVirtual {
+            transfer_direction: 0, // Outgoing
+            ..tv_in
+        };
+        unsafe { allocation::account_transfer(ctx, &q, &tv_out) };
+        assert_eq!(ctx.allocations.bytes.current, 0);
+        assert_eq!(query_private_vram(ctx), 0);
+
+        // Re-resident, open two allocations on a WDDM device, and retire both while the open
+        // handles still retain them: GET_PID_INFO must continue reporting both until destroy_device
+        // closes them in insertion order (exercising O(1) tail + head unlink on retired_resident).
+        let b = registered_surface(ctx, &mut private_allocation([1; 3]));
+        let dev = create_owner_device(from_mut(ctx).cast(), null_mut(), 0).unwrap();
+        let mut open_priv_a = [[0u8; 0x24a]; 1];
+        let mut open_item_a = open_items(&mut open_priv_a);
+        resolve_to(ctx, a, 0);
+        assert_eq!(try_open(dev, &mut open_item_a, 0, 0), 0);
+        let mut open_priv_b = [[0u8; 0x24a]; 1];
+        let mut open_item_b = open_items(&mut open_priv_b);
+        resolve_to(ctx, b, 0);
+        assert_eq!(try_open(dev, &mut open_item_b, 0, 0), 0);
+
+        let tv_in_b = DxgkBuildPagingTransferVirtual {
+            h_allocation: b,
+            ..tv_in
+        };
+        unsafe {
+            allocation::account_transfer(ctx, &q, &tv_in);
+            allocation::account_transfer(ctx, &q, &tv_in_b);
+        }
+        assert_eq!(query_private_vram(ctx), alloc_bytes * 2);
+
+        unsafe {
+            allocation::retire(ctx, a);
+            allocation::retire(ctx, b);
+        }
+        assert_eq!(ctx.allocations.count, 0);
+        assert_eq!(ctx.allocations.bytes.current, alloc_bytes * 2);
+        assert_eq!(query_private_vram(ctx), alloc_bytes * 2);
+
+        // Destroying the device closes both open handles and drops resident bytes to 0.
+        assert_eq!(unsafe { dxgk_ddi_destroy_device(dev) }, 0);
+        assert_eq!(ctx.allocations.bytes.current, 0);
+        assert_eq!(query_private_vram(ctx), 0);
+
+        unsafe { allocation::drain(ctx) };
+        assert_eq!(query_private_vram(ctx), 0);
+        assert_eq!((ctx.allocations.count, crate::host::pool_balance()), (0, 0));
+    });
+}
+
+#[test]
+fn admin_rm_control_forwards_flat_0073_and_blocks_pointer_0073() {
+    use crate::dma::{DmaAllocation, DEFAULT_DMA_MAX_PHYS};
+    use nv_win_abi::wddm::{
+        esc_id, NvAdminIoctlHeader, NvlEscapeHeader, PciResourceBar, RmAlloc21,
+        NVL_ESC_CLIENT_SIGNATURE, NVL_ESC_HEADER_BYTES, NVL_ESC_SIGNATURE, NVL_ESC_STATUS_SUCCESS,
+        NVL_ESC_VERSION_1_2,
+    };
+    use nv_win_abi::{NvStatus, RmControl, Wire};
+    use nv_win_core::gpu::gsp_rpc::{
+        func, pack_message_620, RmAllocHeader, RpcHeader, MSG_PAGE_BYTES, NVDM_TYPE_RM_RPC,
+        NV_PGSP_QUEUE_TAIL_0, RM_ALLOC_HEADER_BYTES, RM_CONTROL_HEADER_BYTES,
+    };
+    use nv_win_core::rmapi::{rm_class, RmServer};
+
+    let alloc = |rm: &mut RmServer, h_root: u32, h_parent: u32, h_new: u32, class: u32| -> u32 {
+        let mut buf = [0u8; NVL_ESC_HEADER_BYTES + RmAlloc21::SIZE];
+        NvlEscapeHeader {
+            signature: NVL_ESC_SIGNATURE,
+            version: NVL_ESC_VERSION_1_2,
+            size: buf.len() as u32,
+            client_signature: NVL_ESC_CLIENT_SIGNATURE,
+            escape_id: esc_id::RM_ALLOC_NVOS21,
+            reserved0: [0; 3],
+            context_id: 0,
+            reserved1: [0; 3],
+        }
+        .encode(&mut buf[..NVL_ESC_HEADER_BYTES])
+        .unwrap();
+        RmAlloc21 {
+            h_root,
+            h_parent,
+            h_new,
+            class,
+            params: 0,
+            status: 0,
+            _pad: 0,
+        }
+        .encode(&mut buf[NVL_ESC_HEADER_BYTES..])
+        .unwrap();
+        rm.dispatch_nvl_escape(None, &mut buf).unwrap();
+        let out = RmAlloc21::decode(&buf[NVL_ESC_HEADER_BYTES..]).unwrap();
+        assert_eq!(out.status, NvStatus::OK.0);
+        out.h_new
+    };
+
+    with_adapter(|ctx| {
+        ctx.bar0_map = unsafe {
+            MappedBar0::map(PciResourceBar {
+                bar_index: 0,
+                flags: 0,
+                physical_address: 0x1000,
+                size: 0x112000,
+            })
+        }
+        .unwrap();
+        ctx.gsp_session = unsafe { GspRuntimeSession::alloc_uninit() };
+        assert!(!ctx.gsp_session.is_null());
+        let gsp = unsafe { &mut *ctx.gsp_session };
+        gsp.shm_dma = unsafe {
+            DmaAllocation::alloc_coherent(gsp.queues.total_bytes() as usize, DEFAULT_DMA_MAX_PHYS)
+        };
+        assert!(gsp.shm_dma.is_some());
+        gsp.ready = true;
+        gsp.static_info.internal_client = 0xc1d0_0001;
+        gsp.static_info.internal_device = 0x0080_0001;
+        gsp.internal_subdevice = 0x2080_0001;
+
+        let client = alloc(&mut ctx.rm_server, 0, 0, 0, rm_class::NV01_ROOT_CLIENT);
+        let dev = alloc(
+            &mut ctx.rm_server,
+            client,
+            client,
+            0x0080_0001,
+            rm_class::NV01_DEVICE_0,
+        );
+        let disp = alloc(&mut ctx.rm_server, client, dev, 0x0073_0009, 0x0073);
+
+        // Pre-populate GSP replies for lazy NV04_DISPLAY_COMMON alloc (seq 0) and
+        // NV0073_CTRL_CMD_SYSTEM_GET_NUM_HEADS (0x0073_0102, seq 1).
+        {
+            let mut body = [0u8; RM_ALLOC_HEADER_BYTES];
+            RmAllocHeader {
+                client: 0xc1d0_0001,
+                parent: 0x0080_0001,
+                object: GspRuntimeSession::INTERNAL_DISP_COMMON_HANDLE,
+                class: GspRuntimeSession::INTERNAL_DISP_COMMON_CLASS,
+                status: 0,
+                params_size: 0,
+            }
+            .encode(&[], &mut body)
+            .unwrap();
+            let mut rpc = RpcHeader::request(func::GSP_RM_ALLOC, body.len() as u32, 0, 0);
+            rpc.rpc_result = 0;
+            let mut page = [0u8; MSG_PAGE_BYTES];
+            pack_message_620(&mut page, NVDM_TYPE_RM_RPC, &rpc, &body, false, None).unwrap();
+            let off = gsp.queues.msgq_entry(0) as usize;
+            let mem = unsafe { gsp.shm_dma.as_mut().unwrap().as_bytes_mut() };
+            mem[off..off + MSG_PAGE_BYTES].copy_from_slice(&page);
+        }
+        {
+            let total = RM_CONTROL_HEADER_BYTES + 12;
+            let mut body = std::vec![0u8; total];
+            for (i, v) in [
+                0xc1d0_0001u32,
+                GspRuntimeSession::INTERNAL_DISP_COMMON_HANDLE,
+                0x0073_0102,
+                0,
+                12,
+                0,
+                0,
+                0,
+                0,
+                0,
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                body[4 * i..4 * i + 4].copy_from_slice(&v.to_le_bytes());
+            }
+            body[RM_CONTROL_HEADER_BYTES + 8..RM_CONTROL_HEADER_BYTES + 12]
+                .copy_from_slice(&4u32.to_le_bytes());
+            let mut rpc = RpcHeader::request(func::GSP_RM_CONTROL, total as u32, 1, 0);
+            rpc.rpc_result = 0;
+            let mut page = [0u8; MSG_PAGE_BYTES];
+            pack_message_620(&mut page, NVDM_TYPE_RM_RPC, &rpc, &body, false, None).unwrap();
+            let off = gsp.queues.msgq_entry(1) as usize;
+            let mem = unsafe { gsp.shm_dma.as_mut().unwrap().as_bytes_mut() };
+            mem[off..off + MSG_PAGE_BYTES].copy_from_slice(&page);
+        }
+        ctx.bar0_map.write32(NV_PGSP_QUEUE_TAIL_0, 2);
+
+        const ESC_LEN: usize = NVL_ESC_HEADER_BYTES + RmControl::SIZE;
+        const PAYLOAD_OFF: usize = NvAdminIoctlHeader::SIZE + NVL_ESC_HEADER_BYTES;
+        const TOTAL: usize = NvAdminIoctlHeader::SIZE + ESC_LEN;
+        let build_buf = |cmd: u32, params_ptr: u64, params_size: u32| -> [u8; TOTAL] {
+            let mut buf = [0u8; TOTAL];
+            NvAdminIoctlHeader {
+                adapter_id: 0,
+                flags: 0,
+                escape_size: ESC_LEN as u32,
+            }
+            .encode(&mut buf[..NvAdminIoctlHeader::SIZE])
+            .unwrap();
+            NvlEscapeHeader {
+                signature: NVL_ESC_SIGNATURE,
+                version: NVL_ESC_VERSION_1_2,
+                size: ESC_LEN as u32,
+                client_signature: NVL_ESC_CLIENT_SIGNATURE,
+                escape_id: esc_id::RM_CONTROL,
+                reserved0: [0; 3],
+                context_id: 0,
+                reserved1: [0; 3],
+            }
+            .encode(&mut buf[NvAdminIoctlHeader::SIZE..PAYLOAD_OFF])
+            .unwrap();
+            RmControl {
+                h_client: client,
+                h_object: disp,
+                cmd,
+                flags: 0,
+                params: params_ptr,
+                params_size,
+                status: 0x1234_5678,
+            }
+            .encode(&mut buf[PAYLOAD_OFF..PAYLOAD_OFF + RmControl::SIZE])
+            .unwrap();
+            buf
+        };
+
+        let ctx_ptr = core::ptr::from_mut(ctx);
+        // Flat 0x0073_0102 routes through NvAdminDevice -> lazy NV04_DISPLAY_COMMON alloc -> GSP.
+        let mut heads = std::boxed::Box::new([0u8; 12]);
+        assert!((heads.as_ptr() as u64) < 0x0000_7fff_ffff_0000);
+        let mut ok_buf = build_buf(0x0073_0102, heads.as_mut_ptr() as u64, 12);
+        assert_eq!(
+            unsafe { crate::admin::handle_admin_rm_control_nvos54(ctx_ptr, &mut ok_buf) },
+            Ok(TOTAL)
+        );
+        assert_eq!(
+            u32::from_le_bytes(
+                ok_buf[NvAdminIoctlHeader::SIZE + 0x2c..NvAdminIoctlHeader::SIZE + 0x30]
+                    .try_into()
+                    .unwrap()
+            ),
+            NVL_ESC_STATUS_SUCCESS
+        );
+        let decoded_ok =
+            RmControl::decode(&ok_buf[PAYLOAD_OFF..PAYLOAD_OFF + RmControl::SIZE]).unwrap();
+        assert_eq!(decoded_ok.status, NvStatus::OK.0);
+        assert_eq!(u32::from_le_bytes(heads[8..12].try_into().unwrap()), 4);
+        assert_eq!(unsafe { (*ctx.gsp_session).rpc_seq }, 2);
+
+        // Pointer-bearing 0x0073_0120 must remain excluded by forwards_flat and send zero GSP RPCs.
+        let mut acpi = std::boxed::Box::new([0u8; 16]);
+        assert!((acpi.as_ptr() as u64) < 0x0000_7fff_ffff_0000);
+        let mut ptr_buf = build_buf(0x0073_0120, acpi.as_mut_ptr() as u64, 16);
+        assert_eq!(
+            unsafe { crate::admin::handle_admin_rm_control_nvos54(ctx_ptr, &mut ptr_buf) },
+            Ok(TOTAL)
+        );
+        let decoded_ptr =
+            RmControl::decode(&ptr_buf[PAYLOAD_OFF..PAYLOAD_OFF + RmControl::SIZE]).unwrap();
+        assert_eq!(decoded_ptr.status, NvStatus::NOT_SUPPORTED.0);
+        assert_eq!(unsafe { (*ctx.gsp_session).rpc_seq }, 2);
+
+        // Host-side 0x0080_1402 (HOST_GET_CAPS_V2) must stay local on both admin RM control
+        // and GspRuntimeSession::dispatch_escape (zero GSP RPCs forwarded).
+        let mut host_caps = std::boxed::Box::new([0u8; 32]);
+        assert!((host_caps.as_ptr() as u64) < 0x0000_7fff_ffff_0000);
+        let mut host_admin_buf = build_buf(0x0080_1402, host_caps.as_mut_ptr() as u64, 32);
+        RmControl {
+            h_client: client,
+            h_object: dev,
+            cmd: 0x0080_1402,
+            flags: 0,
+            params: host_caps.as_mut_ptr() as u64,
+            params_size: 32,
+            status: 0x1234_5678,
+        }
+        .encode(&mut host_admin_buf[PAYLOAD_OFF..PAYLOAD_OFF + RmControl::SIZE])
+        .unwrap();
+        assert_eq!(
+            unsafe { crate::admin::handle_admin_rm_control_nvos54(ctx_ptr, &mut host_admin_buf) },
+            Ok(TOTAL)
+        );
+        assert_eq!(unsafe { (*ctx.gsp_session).rpc_seq }, 2);
+
+        // Same host-side 0x0080_1402 through GspRuntimeSession::dispatch_escape (RM_CONTROL_INLINE).
+        const INLINE_LEN: usize =
+            NVL_ESC_HEADER_BYTES + nv_win_abi::wddm::RmControlInlineHeader::SIZE + 32;
+        let mut inline_esc = [0u8; INLINE_LEN];
+        NvlEscapeHeader {
+            signature: NVL_ESC_SIGNATURE,
+            version: NVL_ESC_VERSION_1_2,
+            size: INLINE_LEN as u32,
+            client_signature: NVL_ESC_CLIENT_SIGNATURE,
+            escape_id: esc_id::RM_CONTROL_INLINE,
+            reserved0: [0; 3],
+            context_id: 0,
+            reserved1: [0; 3],
+        }
+        .encode(&mut inline_esc[..NVL_ESC_HEADER_BYTES])
+        .unwrap();
+        nv_win_abi::wddm::RmControlInlineHeader {
+            h_client: client,
+            h_object: dev,
+            cmd: 0x0080_1402,
+            params_size: 32,
+            status: 0x1234_5678,
+        }
+        .encode(
+            &mut inline_esc[NVL_ESC_HEADER_BYTES
+                ..NVL_ESC_HEADER_BYTES + nv_win_abi::wddm::RmControlInlineHeader::SIZE],
+        )
+        .unwrap();
+        let mut bar0 = unsafe { MappedBar0::registers(&raw const ctx.bar0_map) };
+        assert_eq!(
+            unsafe {
+                (*ctx.gsp_session).dispatch_escape(
+                    &mut bar0,
+                    &mut ctx.rm_server,
+                    None,
+                    &mut inline_esc,
+                )
+            },
+            Ok(INLINE_LEN)
+        );
+        assert_eq!(unsafe { (*ctx.gsp_session).rpc_seq }, 2);
+
+        unsafe {
+            GspRuntimeSession::destroy(ctx.gsp_session);
+            ctx.gsp_session = core::ptr::null_mut();
+            ctx.bar0_map.unmap();
+        }
+    });
+}
+
+#[test]
+fn admin_rm_control_zbc_clear_9096_forwards_live() {
+    use crate::dma::{DmaAllocation, DEFAULT_DMA_MAX_PHYS};
+    use crate::pci::MappedBar0;
+    use nv_win_abi::wddm::{
+        esc_id, NvAdminIoctlHeader, NvlEscapeHeader, PciResourceBar, NVL_ESC_CLIENT_SIGNATURE,
+        NVL_ESC_HEADER_BYTES, NVL_ESC_SIGNATURE, NVL_ESC_STATUS_SUCCESS, NVL_ESC_VERSION_1_2,
+    };
+    use nv_win_abi::{NvStatus, RmControl, Wire};
+    use nv_win_core::gpu::gsp_rpc::{
+        func, pack_message_620, RmAllocHeader, RpcHeader, MSG_PAGE_BYTES, NVDM_TYPE_RM_RPC,
+        NV_PGSP_QUEUE_TAIL_0, RM_ALLOC_HEADER_BYTES, RM_CONTROL_HEADER_BYTES,
+    };
+
+    with_adapter(|ctx| {
+        ctx.bar0_map = unsafe {
+            MappedBar0::map(PciResourceBar {
+                bar_index: 0,
+                flags: 0,
+                physical_address: 0x1000,
+                size: 0x112000,
+            })
+        }
+        .unwrap();
+        let gsp_ptr = unsafe { GspRuntimeSession::alloc_uninit() };
+        assert!(!gsp_ptr.is_null());
+        let gsp = unsafe { &mut *gsp_ptr };
+        gsp.shm_dma = unsafe {
+            DmaAllocation::alloc_coherent(gsp.queues.total_bytes() as usize, DEFAULT_DMA_MAX_PHYS)
+        };
+        assert!(gsp.shm_dma.is_some());
+        gsp.ready = true;
+        gsp.static_info.internal_client = 0xc1d0_0001;
+        gsp.static_info.internal_device = 0x0080_0001;
+        gsp.internal_subdevice = 0x2080_0001;
+        ctx.gsp_session = gsp_ptr;
+
+        // Pre-populate GSP replies for lazy GF100_ZBC_CLEAR alloc (seq 0) and
+        // NV9096_CTRL_CMD_GET_ZBC_CLEAR_TABLE_SIZE (0x9096_0106, seq 1).
+        {
+            let mut body = [0u8; RM_ALLOC_HEADER_BYTES];
+            RmAllocHeader {
+                client: 0xc1d0_0001,
+                parent: 0x2080_0001,
+                object: GspRuntimeSession::INTERNAL_ZBC_CLEAR_HANDLE,
+                class: GspRuntimeSession::INTERNAL_ZBC_CLEAR_CLASS,
+                status: 0,
+                params_size: 0,
+            }
+            .encode(&[], &mut body)
+            .unwrap();
+            let mut rpc = RpcHeader::request(func::GSP_RM_ALLOC, body.len() as u32, 0, 0);
+            rpc.rpc_result = 0;
+            let mut page = [0u8; MSG_PAGE_BYTES];
+            pack_message_620(&mut page, NVDM_TYPE_RM_RPC, &rpc, &body, false, None).unwrap();
+            let off = gsp.queues.msgq_entry(0) as usize;
+            let mem = unsafe { gsp.shm_dma.as_mut().unwrap().as_bytes_mut() };
+            mem[off..off + MSG_PAGE_BYTES].copy_from_slice(&page);
+        }
+        {
+            let total = RM_CONTROL_HEADER_BYTES + 12;
+            let mut body = std::vec![0u8; total];
+            for (i, v) in [
+                0xc1d0_0001u32,
+                GspRuntimeSession::INTERNAL_ZBC_CLEAR_HANDLE,
+                0x9096_0106,
+                0,
+                12,
+                0,
+                0,
+                0,
+                0,
+                0,
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                body[4 * i..4 * i + 4].copy_from_slice(&v.to_le_bytes());
+            }
+            body[RM_CONTROL_HEADER_BYTES..RM_CONTROL_HEADER_BYTES + 4]
+                .copy_from_slice(&1u32.to_le_bytes());
+            body[RM_CONTROL_HEADER_BYTES + 4..RM_CONTROL_HEADER_BYTES + 8]
+                .copy_from_slice(&30u32.to_le_bytes());
+            body[RM_CONTROL_HEADER_BYTES + 8..RM_CONTROL_HEADER_BYTES + 12]
+                .copy_from_slice(&1u32.to_le_bytes());
+            let mut rpc = RpcHeader::request(func::GSP_RM_CONTROL, total as u32, 1, 0);
+            rpc.rpc_result = 0;
+            let mut page = [0u8; MSG_PAGE_BYTES];
+            pack_message_620(&mut page, NVDM_TYPE_RM_RPC, &rpc, &body, false, None).unwrap();
+            let off = gsp.queues.msgq_entry(1) as usize;
+            let mem = unsafe { gsp.shm_dma.as_mut().unwrap().as_bytes_mut() };
+            mem[off..off + MSG_PAGE_BYTES].copy_from_slice(&page);
+        }
+        ctx.bar0_map.write32(NV_PGSP_QUEUE_TAIL_0, 2);
+
+        const ESC_LEN: usize = NVL_ESC_HEADER_BYTES + RmControl::SIZE;
+        const PAYLOAD_OFF: usize = NvAdminIoctlHeader::SIZE + NVL_ESC_HEADER_BYTES;
+        const TOTAL: usize = NvAdminIoctlHeader::SIZE + ESC_LEN;
+        let mut zbc_size = std::boxed::Box::new([0u8; 12]);
+        zbc_size[8..12].copy_from_slice(&1u32.to_le_bytes());
+        assert!((zbc_size.as_ptr() as u64) < 0x0000_7fff_ffff_0000);
+
+        let mut buf = [0u8; TOTAL];
+        NvAdminIoctlHeader {
+            adapter_id: 0,
+            flags: 0,
+            escape_size: ESC_LEN as u32,
+        }
+        .encode(&mut buf[..NvAdminIoctlHeader::SIZE])
+        .unwrap();
+        NvlEscapeHeader {
+            signature: NVL_ESC_SIGNATURE,
+            version: NVL_ESC_VERSION_1_2,
+            size: ESC_LEN as u32,
+            client_signature: NVL_ESC_CLIENT_SIGNATURE,
+            escape_id: esc_id::RM_CONTROL,
+            reserved0: [0; 3],
+            context_id: 0,
+            reserved1: [0; 3],
+        }
+        .encode(&mut buf[NvAdminIoctlHeader::SIZE..PAYLOAD_OFF])
+        .unwrap();
+        RmControl {
+            h_client: 0xff02_0010,
+            h_object: 0xff1f_e002,
+            cmd: 0x9096_0106,
+            flags: 0,
+            params: zbc_size.as_mut_ptr() as u64,
+            params_size: 12,
+            status: 0x1234_5678,
+        }
+        .encode(&mut buf[PAYLOAD_OFF..PAYLOAD_OFF + RmControl::SIZE])
+        .unwrap();
+
+        let ctx_ptr = core::ptr::from_mut(ctx);
+        assert_eq!(
+            unsafe { crate::admin::handle_admin_rm_control_nvos54(ctx_ptr, &mut buf) },
+            Ok(TOTAL)
+        );
+        assert_eq!(
+            u32::from_le_bytes(
+                buf[NvAdminIoctlHeader::SIZE + 0x2c..NvAdminIoctlHeader::SIZE + 0x30]
+                    .try_into()
+                    .unwrap()
+            ),
+            NVL_ESC_STATUS_SUCCESS
+        );
+        let decoded = RmControl::decode(&buf[PAYLOAD_OFF..PAYLOAD_OFF + RmControl::SIZE]).unwrap();
+        assert_eq!(decoded.status, NvStatus::OK.0);
+        assert_eq!(u32::from_le_bytes(zbc_size[0..4].try_into().unwrap()), 1);
+        assert_eq!(u32::from_le_bytes(zbc_size[4..8].try_into().unwrap()), 30);
+        assert_eq!(unsafe { (*ctx.gsp_session).rpc_seq }, 2);
+
+        unsafe {
+            GspRuntimeSession::destroy(ctx.gsp_session);
+            ctx.gsp_session = core::ptr::null_mut();
+            ctx.bar0_map.unmap();
+        }
+    });
+}
+
+#[test]
+fn admin_rm_control_nv40_i2c_402c_port_info_and_finn_transaction() {
+    use crate::dma::{DmaAllocation, DEFAULT_DMA_MAX_PHYS};
+    use crate::pci::MappedBar0;
+    use nv_win_abi::wddm::{
+        esc_id, NvAdminIoctlHeader, NvlEscapeHeader, PciResourceBar, RmAlloc21,
+        NVL_ESC_CLIENT_SIGNATURE, NVL_ESC_HEADER_BYTES, NVL_ESC_SIGNATURE, NVL_ESC_STATUS_SUCCESS,
+        NVL_ESC_VERSION_1_2,
+    };
+    use nv_win_abi::{NvStatus, RmControl, Wire};
+    use nv_win_core::gpu::gsp_rpc::{
+        func, pack_message_620, RmAllocHeader, RpcHeader, MSG_PAGE_BYTES, NVDM_TYPE_RM_RPC,
+        NV_PGSP_QUEUE_TAIL_0, RM_ALLOC_HEADER_BYTES, RM_CONTROL_HEADER_BYTES,
+    };
+    use nv_win_core::gpu::hwmon_12vhpwr as i2c;
+    use nv_win_core::rmapi::rm_class;
+
+    let alloc = |rm: &mut nv_win_core::rmapi::RmServer,
+                 h_root: u32,
+                 h_parent: u32,
+                 h_new: u32,
+                 class: u32|
+     -> u32 {
+        let mut buf = [0u8; NVL_ESC_HEADER_BYTES + RmAlloc21::SIZE];
+        NvlEscapeHeader {
+            signature: NVL_ESC_SIGNATURE,
+            version: NVL_ESC_VERSION_1_2,
+            size: buf.len() as u32,
+            client_signature: NVL_ESC_CLIENT_SIGNATURE,
+            escape_id: esc_id::RM_ALLOC_NVOS21,
+            reserved0: [0; 3],
+            context_id: 0,
+            reserved1: [0; 3],
+        }
+        .encode(&mut buf[..NVL_ESC_HEADER_BYTES])
+        .unwrap();
+        RmAlloc21 {
+            h_root,
+            h_parent,
+            h_new,
+            class,
+            params: 0,
+            status: 0,
+            _pad: 0,
+        }
+        .encode(&mut buf[NVL_ESC_HEADER_BYTES..])
+        .unwrap();
+        rm.dispatch_nvl_escape(None, &mut buf).unwrap();
+        let out = RmAlloc21::decode(&buf[NVL_ESC_HEADER_BYTES..]).unwrap();
+        assert_eq!(out.status, NvStatus::OK.0);
+        out.h_new
+    };
+
+    with_adapter(|ctx| {
+        ctx.bar0_map = unsafe {
+            MappedBar0::map(PciResourceBar {
+                bar_index: 0,
+                flags: 0,
+                physical_address: 0x1000,
+                size: 0x112000,
+            })
+        }
+        .unwrap();
+        let gsp_ptr = unsafe { GspRuntimeSession::alloc_uninit() };
+        assert!(!gsp_ptr.is_null());
+        let gsp = unsafe { &mut *gsp_ptr };
+        gsp.shm_dma = unsafe {
+            DmaAllocation::alloc_coherent(gsp.queues.total_bytes() as usize, DEFAULT_DMA_MAX_PHYS)
+        };
+        assert!(gsp.shm_dma.is_some());
+        gsp.ready = true;
+        gsp.static_info.internal_client = 0xc1d0_0001;
+        gsp.static_info.internal_device = 0x0080_0001;
+        gsp.internal_subdevice = 0x2080_0001;
+        ctx.gsp_session = gsp_ptr;
+
+        let client = alloc(&mut ctx.rm_server, 0, 0, 0, rm_class::NV01_ROOT_CLIENT);
+        let dev = alloc(
+            &mut ctx.rm_server,
+            client,
+            client,
+            0x0080_0001,
+            rm_class::NV01_DEVICE_0,
+        );
+        let subdev = alloc(
+            &mut ctx.rm_server,
+            client,
+            dev,
+            0x2080_0001,
+            rm_class::NV20_SUBDEVICE_0,
+        );
+        let i2c_obj = alloc(&mut ctx.rm_server, client, subdev, 0x402c_0009, 0x402c);
+
+        let stock_ports: [u8; 16] = [
+            0x01, 0x11, 0x01, 0x17, 0x17, 0x17, 0x17, 0x01, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x10,
+        ];
+        let expected_24: [u8; 24] = [
+            0x2f, 0x44, 0x16, 0xa8, 0x2f, 0x3a, 0x17, 0x0c, 0x2f, 0x30, 0x17, 0x70, 0x2f, 0x26,
+            0x17, 0xd4, 0x2f, 0x1c, 0x18, 0x38, 0x2f, 0x12, 0x18, 0x9c,
+        ];
+        let mut finn_reply = [0u8; i2c::FINN_I2C_BUFFER_24_BYTES];
+        let reply_req = i2c::I2cBufferRwRequest {
+            port_id: 3,
+            flags: 0,
+            device_address: 0x56,
+            write: true,
+            war_flags: 0,
+            register_address: 0x80,
+            message_length: 24,
+            message_ptr: 1,
+        };
+        assert_eq!(
+            i2c::encode_i2c_buffer_rw_finn(&reply_req, Some(&expected_24), &mut finn_reply),
+            Some(i2c::FINN_I2C_BUFFER_24_BYTES)
+        );
+
+        let push_msg =
+            |gsp: &mut GspRuntimeSession, slot: u32, func_id: u32, seq: u32, body: &[u8]| {
+                let mut rpc = RpcHeader::request(func_id, body.len() as u32, seq, 0);
+                rpc.rpc_result = 0;
+                let mut page = [0u8; MSG_PAGE_BYTES];
+                pack_message_620(&mut page, NVDM_TYPE_RM_RPC, &rpc, body, false, None).unwrap();
+                let off = gsp.queues.msgq_entry(slot) as usize;
+                let mem = unsafe { gsp.shm_dma.as_mut().unwrap().as_bytes_mut() };
+                mem[off..off + MSG_PAGE_BYTES].copy_from_slice(&page);
+            };
+        let make_ctrl = |cmd: u32, status: u32, flags: u32, payload: &[u8]| -> std::vec::Vec<u8> {
+            let mut body = std::vec![0u8; RM_CONTROL_HEADER_BYTES + payload.len()];
+            for (i, v) in [
+                0xc1d0_0001u32,
+                GspRuntimeSession::INTERNAL_I2C_HANDLE,
+                cmd,
+                status,
+                payload.len() as u32,
+                flags,
+                0,
+                0,
+                0,
+                0,
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                body[4 * i..4 * i + 4].copy_from_slice(&v.to_le_bytes());
+            }
+            body[RM_CONTROL_HEADER_BYTES..].copy_from_slice(payload);
+            body
+        };
+
+        let mut alloc_body = [0u8; RM_ALLOC_HEADER_BYTES];
+        RmAllocHeader {
+            client: 0xc1d0_0001,
+            parent: 0x2080_0001,
+            object: GspRuntimeSession::INTERNAL_I2C_HANDLE,
+            class: GspRuntimeSession::INTERNAL_I2C_CLASS,
+            status: 0,
+            params_size: 0,
+        }
+        .encode(&[], &mut alloc_body)
+        .unwrap();
+        push_msg(gsp, 0, func::GSP_RM_ALLOC, 0, &alloc_body);
+        push_msg(
+            gsp,
+            1,
+            func::GSP_RM_CONTROL,
+            1,
+            &make_ctrl(i2c::CMD_I2C_GET_PORT_INFO, 0, 0, &stock_ports),
+        );
+        push_msg(
+            gsp,
+            2,
+            func::GSP_RM_CONTROL,
+            2,
+            &make_ctrl(
+                i2c::CMD_I2C_TRANSACTION,
+                0,
+                i2c::RM_CONTROL_FLAG_SERIALIZED,
+                &finn_reply,
+            ),
+        );
+        push_msg(
+            gsp,
+            3,
+            func::GSP_RM_CONTROL,
+            3,
+            &make_ctrl(
+                i2c::CMD_I2C_TRANSACTION,
+                0x14,
+                i2c::RM_CONTROL_FLAG_SERIALIZED,
+                &[],
+            ),
+        );
+        ctx.bar0_map.write32(NV_PGSP_QUEUE_TAIL_0, 4);
+
+        const ESC_LEN: usize = NVL_ESC_HEADER_BYTES + RmControl::SIZE;
+        const PAYLOAD_OFF: usize = NvAdminIoctlHeader::SIZE + NVL_ESC_HEADER_BYTES;
+        const TOTAL: usize = NvAdminIoctlHeader::SIZE + ESC_LEN;
+        let build_buf =
+            |h_client: u32, h_object: u32, cmd: u32, ptr: u64, size: u32| -> [u8; TOTAL] {
+                let mut buf = [0u8; TOTAL];
+                NvAdminIoctlHeader {
+                    adapter_id: 0,
+                    flags: 0,
+                    escape_size: ESC_LEN as u32,
+                }
+                .encode(&mut buf[..NvAdminIoctlHeader::SIZE])
+                .unwrap();
+                NvlEscapeHeader {
+                    signature: NVL_ESC_SIGNATURE,
+                    version: NVL_ESC_VERSION_1_2,
+                    size: ESC_LEN as u32,
+                    client_signature: NVL_ESC_CLIENT_SIGNATURE,
+                    escape_id: esc_id::RM_CONTROL,
+                    reserved0: [0; 3],
+                    context_id: 0,
+                    reserved1: [0; 3],
+                }
+                .encode(&mut buf[NvAdminIoctlHeader::SIZE..PAYLOAD_OFF])
+                .unwrap();
+                RmControl {
+                    h_client,
+                    h_object,
+                    cmd,
+                    flags: 0,
+                    params: ptr,
+                    params_size: size,
+                    status: 0x1234_5678,
+                }
+                .encode(&mut buf[PAYLOAD_OFF..PAYLOAD_OFF + RmControl::SIZE])
+                .unwrap();
+                buf
+            };
+
+        let ctx_ptr = core::ptr::from_mut(ctx);
+
+        // 1. Flat 0x402c_0101 returns RTX 5090 port info via lazy NV40_I2C alloc.
+        let mut ports_out = std::boxed::Box::new([0u8; 16]);
+        let mut port_buf = build_buf(
+            client,
+            i2c_obj,
+            i2c::CMD_I2C_GET_PORT_INFO,
+            ports_out.as_mut_ptr() as u64,
+            16,
+        );
+        assert_eq!(
+            unsafe { crate::admin::handle_admin_rm_control_nvos54(ctx_ptr, &mut port_buf) },
+            Ok(TOTAL)
+        );
+        assert_eq!(
+            u32::from_le_bytes(
+                port_buf[NvAdminIoctlHeader::SIZE + 0x2c..NvAdminIoctlHeader::SIZE + 0x30]
+                    .try_into()
+                    .unwrap()
+            ),
+            NVL_ESC_STATUS_SUCCESS
+        );
+        assert_eq!(
+            RmControl::decode(&port_buf[PAYLOAD_OFF..PAYLOAD_OFF + RmControl::SIZE])
+                .unwrap()
+                .status,
+            NvStatus::OK.0
+        );
+        assert_eq!(*ports_out, stock_ports);
+        assert_eq!(unsafe { (*ctx.gsp_session).rpc_seq }, 2);
+
+        // 2. Pointer-bearing 0x402c_0105 read marshals pMessage at PASSIVE_LEVEL via FINN.
+        let mut read_dst = std::boxed::Box::new([0u8; 24]);
+        let mut tx_params =
+            std::boxed::Box::new([0u8; i2c::NV402C_CTRL_I2C_TRANSACTION_PARAMS_BYTES]);
+        tx_params[0x00] = 3;
+        tx_params[0x08..0x0a].copy_from_slice(&0x0056u16.to_le_bytes());
+        tx_params[0x0c..0x10].copy_from_slice(&i2c::I2C_TRANS_TYPE_BUFFER_RW.to_le_bytes());
+        tx_params[0x10] = 0;
+        tx_params[0x18] = 0x80;
+        tx_params[0x1c..0x20].copy_from_slice(&24u32.to_le_bytes());
+        tx_params[0x20..0x28].copy_from_slice(&(read_dst.as_mut_ptr() as u64).to_le_bytes());
+        let mut tx_buf = build_buf(
+            client,
+            i2c_obj,
+            i2c::CMD_I2C_TRANSACTION,
+            tx_params.as_mut_ptr() as u64,
+            i2c::NV402C_CTRL_I2C_TRANSACTION_PARAMS_BYTES as u32,
+        );
+        assert_eq!(
+            unsafe { crate::admin::handle_admin_rm_control_nvos54(ctx_ptr, &mut tx_buf) },
+            Ok(TOTAL)
+        );
+        assert_eq!(
+            RmControl::decode(&tx_buf[PAYLOAD_OFF..PAYLOAD_OFF + RmControl::SIZE])
+                .unwrap()
+                .status,
+            NvStatus::OK.0
+        );
+        assert_eq!(*read_dst, expected_24);
+        assert_eq!(unsafe { (*ctx.gsp_session).rpc_seq }, 3);
+
+        // 3. On I2C error 0x14, user pMessage buffer stays untouched.
+        read_dst.fill(0x5a);
+        let mut err_buf = build_buf(
+            client,
+            i2c_obj,
+            i2c::CMD_I2C_TRANSACTION,
+            tx_params.as_mut_ptr() as u64,
+            i2c::NV402C_CTRL_I2C_TRANSACTION_PARAMS_BYTES as u32,
+        );
+        assert_eq!(
+            unsafe { crate::admin::handle_admin_rm_control_nvos54(ctx_ptr, &mut err_buf) },
+            Ok(TOTAL)
+        );
+        assert_eq!(
+            RmControl::decode(&err_buf[PAYLOAD_OFF..PAYLOAD_OFF + RmControl::SIZE])
+                .unwrap()
+                .status,
+            0x14
+        );
+        assert_eq!(*read_dst, [0x5au8; 24]);
+        assert_eq!(unsafe { (*ctx.gsp_session).rpc_seq }, 4);
+
+        // 4. Bogus handle fails with OBJECT_NOT_FOUND (0x57) before touching GSP-RM.
+        let mut bad_buf = build_buf(
+            client,
+            0xdead_beef,
+            i2c::CMD_I2C_TRANSACTION,
+            tx_params.as_mut_ptr() as u64,
+            i2c::NV402C_CTRL_I2C_TRANSACTION_PARAMS_BYTES as u32,
+        );
+        assert_eq!(
+            unsafe { crate::admin::handle_admin_rm_control_nvos54(ctx_ptr, &mut bad_buf) },
+            Ok(TOTAL)
+        );
+        assert_eq!(
+            RmControl::decode(&bad_buf[PAYLOAD_OFF..PAYLOAD_OFF + RmControl::SIZE])
+                .unwrap()
+                .status,
+            NvStatus::OBJECT_NOT_FOUND.0
+        );
+        assert_eq!(unsafe { (*ctx.gsp_session).rpc_seq }, 4);
+
+        // 5. DxgkDdiEscape inline (0x0500_002b) and out-of-line (0x0500_0024) paths.
+        {
+            use nv_win_abi::wddm::RmControlInlineHeader;
+            // Push one more OK reply for slot 4 (seq 4) and one for slot 5 (seq 5).
+            push_msg(
+                unsafe { &mut *ctx.gsp_session },
+                4,
+                func::GSP_RM_CONTROL,
+                4,
+                &make_ctrl(
+                    i2c::CMD_I2C_TRANSACTION,
+                    0,
+                    i2c::RM_CONTROL_FLAG_SERIALIZED,
+                    &finn_reply,
+                ),
+            );
+            push_msg(
+                unsafe { &mut *ctx.gsp_session },
+                5,
+                func::GSP_RM_CONTROL,
+                5,
+                &make_ctrl(
+                    i2c::CMD_I2C_TRANSACTION,
+                    0,
+                    i2c::RM_CONTROL_FLAG_SERIALIZED,
+                    &finn_reply,
+                ),
+            );
+            ctx.bar0_map.write32(NV_PGSP_QUEUE_TAIL_0, 6);
+
+            read_dst.fill(0);
+            const INLINE_LEN: usize = NVL_ESC_HEADER_BYTES
+                + RmControlInlineHeader::SIZE
+                + i2c::NV402C_CTRL_I2C_TRANSACTION_PARAMS_BYTES;
+            let mut inline_buf = [0u8; INLINE_LEN];
+            NvlEscapeHeader {
+                signature: NVL_ESC_SIGNATURE,
+                version: NVL_ESC_VERSION_1_2,
+                size: INLINE_LEN as u32,
+                client_signature: NVL_ESC_CLIENT_SIGNATURE,
+                escape_id: esc_id::RM_CONTROL_INLINE,
+                reserved0: [0; 3],
+                context_id: 0,
+                reserved1: [0; 3],
+            }
+            .encode(&mut inline_buf[..NVL_ESC_HEADER_BYTES])
+            .unwrap();
+            RmControlInlineHeader {
+                h_client: client,
+                h_object: i2c_obj,
+                cmd: i2c::CMD_I2C_TRANSACTION,
+                params_size: i2c::NV402C_CTRL_I2C_TRANSACTION_PARAMS_BYTES as u32,
+                status: 0x1234_5678,
+            }
+            .encode(
+                &mut inline_buf
+                    [NVL_ESC_HEADER_BYTES..NVL_ESC_HEADER_BYTES + RmControlInlineHeader::SIZE],
+            )
+            .unwrap();
+            inline_buf[NVL_ESC_HEADER_BYTES + RmControlInlineHeader::SIZE..]
+                .copy_from_slice(&*tx_params);
+            assert_eq!(
+                unsafe { super::dxgk_try_i2c_transaction(ctx_ptr, &mut inline_buf) },
+                Some(nv_win_abi::NtStatus::SUCCESS.raw())
+            );
+            assert_eq!(
+                RmControlInlineHeader::decode(
+                    &inline_buf
+                        [NVL_ESC_HEADER_BYTES..NVL_ESC_HEADER_BYTES + RmControlInlineHeader::SIZE]
+                )
+                .unwrap()
+                .status,
+                NvStatus::OK.0
+            );
+            assert_eq!(*read_dst, expected_24);
+
+            // Out-of-line 0x0500_0024 through dxgk_try_i2c_transaction.
+            read_dst.fill(0);
+            let mut ool_buf = [0u8; NVL_ESC_HEADER_BYTES + RmControl::SIZE];
+            NvlEscapeHeader {
+                signature: NVL_ESC_SIGNATURE,
+                version: NVL_ESC_VERSION_1_2,
+                size: ool_buf.len() as u32,
+                client_signature: NVL_ESC_CLIENT_SIGNATURE,
+                escape_id: esc_id::RM_CONTROL,
+                reserved0: [0; 3],
+                context_id: 0,
+                reserved1: [0; 3],
+            }
+            .encode(&mut ool_buf[..NVL_ESC_HEADER_BYTES])
+            .unwrap();
+            RmControl {
+                h_client: client,
+                h_object: i2c_obj,
+                cmd: i2c::CMD_I2C_TRANSACTION,
+                flags: 0,
+                params: tx_params.as_mut_ptr() as u64,
+                params_size: i2c::NV402C_CTRL_I2C_TRANSACTION_PARAMS_BYTES as u32,
+                status: 0x1234_5678,
+            }
+            .encode(&mut ool_buf[NVL_ESC_HEADER_BYTES..])
+            .unwrap();
+            assert_eq!(
+                unsafe { super::dxgk_try_i2c_transaction(ctx_ptr, &mut ool_buf) },
+                Some(nv_win_abi::NtStatus::SUCCESS.raw())
+            );
+            assert_eq!(
+                RmControl::decode(&ool_buf[NVL_ESC_HEADER_BYTES..])
+                    .unwrap()
+                    .status,
+                NvStatus::OK.0
+            );
+            assert_eq!(*read_dst, expected_24);
+
+            // Wrong parameter size returns NV_ERR_INVALID_PARAM_STRUCT (0x3a) without sending RPC.
+            let mut short_inline = [0u8; NVL_ESC_HEADER_BYTES + RmControlInlineHeader::SIZE + 8];
+            NvlEscapeHeader {
+                signature: NVL_ESC_SIGNATURE,
+                version: NVL_ESC_VERSION_1_2,
+                size: short_inline.len() as u32,
+                client_signature: NVL_ESC_CLIENT_SIGNATURE,
+                escape_id: esc_id::RM_CONTROL_INLINE,
+                reserved0: [0; 3],
+                context_id: 0,
+                reserved1: [0; 3],
+            }
+            .encode(&mut short_inline[..NVL_ESC_HEADER_BYTES])
+            .unwrap();
+            RmControlInlineHeader {
+                h_client: client,
+                h_object: i2c_obj,
+                cmd: i2c::CMD_I2C_TRANSACTION,
+                params_size: 8,
+                status: 0,
+            }
+            .encode(
+                &mut short_inline
+                    [NVL_ESC_HEADER_BYTES..NVL_ESC_HEADER_BYTES + RmControlInlineHeader::SIZE],
+            )
+            .unwrap();
+            assert_eq!(
+                unsafe { super::dxgk_try_i2c_transaction(ctx_ptr, &mut short_inline) },
+                Some(nv_win_abi::NtStatus::SUCCESS.raw())
+            );
+            assert_eq!(
+                RmControlInlineHeader::decode(
+                    &short_inline
+                        [NVL_ESC_HEADER_BYTES..NVL_ESC_HEADER_BYTES + RmControlInlineHeader::SIZE]
+                )
+                .unwrap()
+                .status,
+                0x3a
+            );
+            assert_eq!(unsafe { (*ctx.gsp_session).rpc_seq }, 6);
+        }
+
+        // 6. Write path (`bWrite = 1`): exercises `copy_in` outside spinlocks, verifies outgoing
+        //    FINN payload in `cmdq` carries exact caller bytes, and confirms neither `NV_OK` nor
+        //    `0x14` error copies bytes back to user space (`copy_out` never invoked).
+        {
+            use nv_win_core::gpu::gsp_rpc::unpack_message_620;
+            let write_bytes: [u8; 4] = [0xde, 0xad, 0xbe, 0xef];
+            let finn_len = i2c::finn_i2c_buffer_rw_size(write_bytes.len());
+            let mut finn_write_ok = std::vec![0u8; finn_len];
+            let expected_req = i2c::I2cBufferRwRequest {
+                port_id: 5,
+                flags: 0x10,
+                device_address: 0x56,
+                write: true,
+                war_flags: 1,
+                register_address: 0x42,
+                message_length: write_bytes.len() as u32,
+                message_ptr: 0x0000_0000_0020_0000,
+            };
+            assert_eq!(
+                i2c::encode_i2c_buffer_rw_finn(
+                    &expected_req,
+                    Some(&write_bytes),
+                    &mut finn_write_ok
+                ),
+                Some(finn_len)
+            );
+            push_msg(
+                unsafe { &mut *ctx.gsp_session },
+                6,
+                func::GSP_RM_CONTROL,
+                6,
+                &make_ctrl(
+                    i2c::CMD_I2C_TRANSACTION,
+                    0,
+                    i2c::RM_CONTROL_FLAG_SERIALIZED,
+                    &finn_write_ok,
+                ),
+            );
+            push_msg(
+                unsafe { &mut *ctx.gsp_session },
+                7,
+                func::GSP_RM_CONTROL,
+                7,
+                &make_ctrl(
+                    i2c::CMD_I2C_TRANSACTION,
+                    0x14,
+                    i2c::RM_CONTROL_FLAG_SERIALIZED,
+                    &[],
+                ),
+            );
+            ctx.bar0_map.write32(NV_PGSP_QUEUE_TAIL_0, 8);
+
+            let mut w_params = [0u8; i2c::NV402C_CTRL_I2C_TRANSACTION_PARAMS_BYTES];
+            w_params[0x00] = 5;
+            w_params[0x04..0x08].copy_from_slice(&0x10u32.to_le_bytes());
+            w_params[0x08..0x0a].copy_from_slice(&0x0056u16.to_le_bytes());
+            w_params[0x0c..0x10].copy_from_slice(&i2c::I2C_TRANS_TYPE_BUFFER_RW.to_le_bytes());
+            w_params[0x10] = 1; // bWrite = true
+            w_params[0x14..0x18].copy_from_slice(&1u32.to_le_bytes());
+            w_params[0x18] = 0x42;
+            w_params[0x1c..0x20].copy_from_slice(&(write_bytes.len() as u32).to_le_bytes());
+            w_params[0x20..0x28].copy_from_slice(&0x0000_0000_0020_0000u64.to_le_bytes());
+
+            // 6a. Successful write copies from user, sends exact FINN payload, never calls copy_out.
+            let mut copy_in_seen = false;
+            let mut copy_out_called = false;
+            let st_ok = unsafe {
+                crate::admin::admin_i2c_transaction_buffer_rw(
+                    ctx_ptr,
+                    client,
+                    i2c_obj,
+                    Some(&w_params),
+                    |va, dst| {
+                        assert_eq!(va, 0x0000_0000_0020_0000);
+                        dst.copy_from_slice(&write_bytes);
+                        copy_in_seen = true;
+                        true
+                    },
+                    |_, _| {
+                        copy_out_called = true;
+                        true
+                    },
+                )
+            };
+            assert_eq!(st_ok, NvStatus::OK);
+            assert!(copy_in_seen);
+            assert!(
+                !copy_out_called,
+                "I2C write success must not copy back to user"
+            );
+            assert_eq!(unsafe { (*ctx.gsp_session).rpc_seq }, 7);
+
+            // Inspect cmdq slot 6 to verify exact serialized FINN bytes transmitted to GSP-RM.
+            let gsp_ref = unsafe { &*ctx.gsp_session };
+            let mem = unsafe { gsp_ref.shm_dma.as_ref().unwrap().as_bytes() };
+            let off6 = gsp_ref.queues.cmdq_entry(6) as usize;
+            let (_, rpc6, body6) =
+                unpack_message_620(&mem[off6..off6 + MSG_PAGE_BYTES], false).unwrap();
+            assert_eq!(rpc6.function, func::GSP_RM_CONTROL);
+            assert_eq!(
+                u32::from_le_bytes(body6[20..24].try_into().unwrap()),
+                i2c::RM_CONTROL_FLAG_SERIALIZED
+            );
+            assert_eq!(
+                &body6[RM_CONTROL_HEADER_BYTES..RM_CONTROL_HEADER_BYTES + finn_len],
+                &finn_write_ok
+            );
+            let mut roundtrip = [0u8; 4];
+            assert_eq!(
+                i2c::decode_i2c_buffer_read_finn(
+                    &body6[RM_CONTROL_HEADER_BYTES..RM_CONTROL_HEADER_BYTES + finn_len],
+                    &mut roundtrip
+                ),
+                Some(4)
+            );
+            assert_eq!(roundtrip, write_bytes);
+
+            // 6b. Failed write (0x14) also never calls copy_out.
+            let mut err_copy_out_called = false;
+            let st_err = unsafe {
+                crate::admin::admin_i2c_transaction_buffer_rw(
+                    ctx_ptr,
+                    client,
+                    i2c_obj,
+                    Some(&w_params),
+                    |_, dst| {
+                        dst.copy_from_slice(&write_bytes);
+                        true
+                    },
+                    |_, _| {
+                        err_copy_out_called = true;
+                        true
+                    },
+                )
+            };
+            assert_eq!(st_err, NvStatus(0x14));
+            assert!(
+                !err_copy_out_called,
+                "I2C write failure must not copy back to user"
+            );
+            assert_eq!(unsafe { (*ctx.gsp_session).rpc_seq }, 8);
+
+            // 6c. User copy_in failure returns INVALID_ARGUMENT without sending any GSP RPC.
+            let st_bad_in = unsafe {
+                crate::admin::admin_i2c_transaction_buffer_rw(
+                    ctx_ptr,
+                    client,
+                    i2c_obj,
+                    Some(&w_params),
+                    |_, _| false,
+                    |_, _| true,
+                )
+            };
+            assert_eq!(st_bad_in, NvStatus::INVALID_ARGUMENT);
+            assert_eq!(unsafe { (*ctx.gsp_session).rpc_seq }, 8);
+        }
+
+        unsafe {
+            GspRuntimeSession::destroy(ctx.gsp_session);
+            ctx.gsp_session = core::ptr::null_mut();
+            ctx.bar0_map.unmap();
+        }
+    });
+}
+
+#[test]
+fn admin_caps_v1_translates_live_gsp_and_dxgk_escapes() {
+    use crate::dma::{DmaAllocation, DEFAULT_DMA_MAX_PHYS};
+    use crate::gsp_session::GspRuntimeSession;
+    use crate::pci::MappedBar0;
+    use nv_win_abi::wddm::{
+        esc_id, NvAdminIoctlHeader, NvlEscapeHeader, PciResourceBar, RmAlloc21,
+        RmControlInlineHeader, NVL_ESC_CLIENT_SIGNATURE, NVL_ESC_HEADER_BYTES, NVL_ESC_SIGNATURE,
+        NVL_ESC_STATUS_SUCCESS, NVL_ESC_VERSION_1_2,
+    };
+    use nv_win_abi::{NvStatus, RmControl, Wire};
+    use nv_win_core::gpu::gsp_rpc::{
+        func, pack_message_620, unpack_message_620, RmControlHeader, RpcHeader, MSG_PAGE_BYTES,
+        NVDM_TYPE_RM_RPC, NV_PGSP_QUEUE_TAIL_0, RM_CONTROL_HEADER_BYTES,
+    };
+    use nv_win_core::rmapi::caps_v1::{cmd as caps_cmd, INVALID_PARAM_STRUCT};
+    use nv_win_core::rmapi::{rm_class, RmServer};
+
+    let alloc = |rm: &mut RmServer, h_root: u32, h_parent: u32, h_new: u32, class: u32| -> u32 {
+        let mut buf = [0u8; NVL_ESC_HEADER_BYTES + RmAlloc21::SIZE];
+        NvlEscapeHeader {
+            signature: NVL_ESC_SIGNATURE,
+            version: NVL_ESC_VERSION_1_2,
+            size: buf.len() as u32,
+            client_signature: NVL_ESC_CLIENT_SIGNATURE,
+            escape_id: esc_id::RM_ALLOC_NVOS21,
+            reserved0: [0; 3],
+            context_id: 0,
+            reserved1: [0; 3],
+        }
+        .encode(&mut buf[..NVL_ESC_HEADER_BYTES])
+        .unwrap();
+        RmAlloc21 {
+            h_root,
+            h_parent,
+            h_new,
+            class,
+            params: 0,
+            status: 0,
+            _pad: 0,
+        }
+        .encode(&mut buf[NVL_ESC_HEADER_BYTES..])
+        .unwrap();
+        rm.dispatch_nvl_escape(None, &mut buf).unwrap();
+        let out = RmAlloc21::decode(&buf[NVL_ESC_HEADER_BYTES..]).unwrap();
+        assert_eq!(out.status, NvStatus::OK.0);
+        out.h_new
+    };
+
+    let push_reply = |gsp: &mut GspRuntimeSession,
+                      slot: u32,
+                      seq: u32,
+                      object: u32,
+                      cmd: u32,
+                      status: u32,
+                      params: &[u8]| {
+        let total = RM_CONTROL_HEADER_BYTES + params.len();
+        let mut body = std::vec![0u8; total];
+        RmControlHeader {
+            client: 0xc1d0_0001,
+            object,
+            cmd,
+            status,
+            params_size: params.len() as u32,
+            flags: 0,
+            metadata: [0, 0],
+        }
+        .encode(params, &mut body)
+        .unwrap();
+        let mut rpc = RpcHeader::request(func::GSP_RM_CONTROL, total as u32, seq, 0);
+        rpc.rpc_result = 0;
+        let mut page = [0u8; MSG_PAGE_BYTES];
+        pack_message_620(&mut page, NVDM_TYPE_RM_RPC, &rpc, &body, false, None).unwrap();
+        let off = gsp.queues.msgq_entry(slot) as usize;
+        let mem = unsafe { gsp.shm_dma.as_mut().unwrap().as_bytes_mut() };
+        mem[off..off + MSG_PAGE_BYTES].copy_from_slice(&page);
+    };
+
+    with_adapter(|ctx| {
+        ctx.bar0_map = unsafe {
+            MappedBar0::map(PciResourceBar {
+                bar_index: 0,
+                flags: 0,
+                physical_address: 0x1000,
+                size: 0x112000,
+            })
+        }
+        .unwrap();
+        ctx.gsp_session = unsafe { GspRuntimeSession::alloc_uninit() };
+        assert!(!ctx.gsp_session.is_null());
+        let gsp = unsafe { &mut *ctx.gsp_session };
+        gsp.shm_dma = unsafe {
+            DmaAllocation::alloc_coherent(gsp.queues.total_bytes() as usize, DEFAULT_DMA_MAX_PHYS)
+        };
+        assert!(gsp.shm_dma.is_some());
+        gsp.ready = true;
+        gsp.static_info.internal_client = 0xc1d0_0001;
+        gsp.static_info.internal_device = 0x0080_0001;
+        gsp.internal_subdevice = 0x2080_0001;
+
+        let client_a = alloc(&mut ctx.rm_server, 0, 0, 0, rm_class::NV01_ROOT_CLIENT);
+        let dev_a = alloc(
+            &mut ctx.rm_server,
+            client_a,
+            client_a,
+            0x0080_000a,
+            rm_class::NV01_DEVICE_0,
+        );
+        let sub_a = alloc(
+            &mut ctx.rm_server,
+            client_a,
+            dev_a,
+            0x2080_000a,
+            rm_class::NV20_SUBDEVICE_0,
+        );
+        let client_b = alloc(&mut ctx.rm_server, 0, 0, 0, rm_class::NV01_ROOT_CLIENT);
+
+        // Slot 0: 0x0080_1b02 (NVENC_GET_CAPS_V2, 12 B -> capsTbl[0..6])
+        let mut nvenc_v2 = [0u8; 12];
+        nvenc_v2[..6].copy_from_slice(&[0x11, 0x22, 0x33, 0x44, 0x55, 0x66]);
+        push_reply(
+            gsp,
+            0,
+            0,
+            0x0080_0001,
+            caps_cmd::NV0080_CTRL_CMD_NVENC_GET_CAPS_V2,
+            0,
+            &nvenc_v2,
+        );
+        // Slot 1: 0x0080_1c02 (NVDEC_GET_CAPS_V2, 12 B -> capsTbl[0..8], instanceId = 2)
+        let mut nvdec_v2 = [0u8; 12];
+        nvdec_v2[..8].copy_from_slice(&[0xa1, 0xa2, 0xa3, 0xa4, 0xa5, 0xa6, 0xa7, 0xa8]);
+        nvdec_v2[8..12].copy_from_slice(&2u32.to_le_bytes());
+        push_reply(
+            gsp,
+            1,
+            1,
+            0x0080_0001,
+            caps_cmd::NV0080_CTRL_CMD_NVDEC_GET_CAPS_V2,
+            0,
+            &nvdec_v2,
+        );
+        // Slot 2: 0x2080_2a07 (CE_GET_PHYSICAL_CAPS via CE_GET_CAPS_V2, 8 B -> capsTbl[4..6])
+        let mut ce_phys = [0u8; 8];
+        ce_phys[0..4].copy_from_slice(&0x10u32.to_le_bytes());
+        ce_phys[4..6].copy_from_slice(&[0x5a, 0xc3]);
+        push_reply(gsp, 2, 2, 0x2080_0001, 0x2080_2a07, 0, &ce_phys);
+        // Slot 3: NVENC_GET_CAPS_V2 again for handle_admin_rm_control_nvos54 end-to-end test.
+        push_reply(
+            gsp,
+            3,
+            3,
+            0x0080_0001,
+            caps_cmd::NV0080_CTRL_CMD_NVENC_GET_CAPS_V2,
+            0,
+            &nvenc_v2,
+        );
+        // Slot 4: NVENC_GET_CAPS_V2 for valid inline dxgk_ddi_escape (0x0500_002b).
+        push_reply(
+            gsp,
+            4,
+            4,
+            0x0080_0001,
+            caps_cmd::NV0080_CTRL_CMD_NVENC_GET_CAPS_V2,
+            0,
+            &nvenc_v2,
+        );
+        // Slot 5: CE_GET_PHYSICAL_CAPS for valid out-of-line dxgk_ddi_escape (0x0500_0024).
+        push_reply(gsp, 5, 5, 0x2080_0001, 0x2080_2a07, 0, &ce_phys);
+        ctx.bar0_map.write32(NV_PGSP_QUEUE_TAIL_0, 6);
+
+        let ctx_ptr = core::ptr::from_mut(ctx);
+
+        // 1. NVENC_GET_CAPS (0x0080_1b01) translates to 0x0080_1b02 and copies 6 bytes out.
+        let mut p16 = [0u8; 16];
+        p16[0..4].copy_from_slice(&6u32.to_le_bytes());
+        p16[8..16].copy_from_slice(&0x30000u64.to_le_bytes());
+        let mut out6 = [0u8; 6];
+        assert_eq!(
+            unsafe {
+                crate::admin::admin_caps_v1(
+                    ctx_ptr,
+                    client_a,
+                    dev_a,
+                    caps_cmd::NV0080_CTRL_CMD_NVENC_GET_CAPS,
+                    &p16,
+                    |va, src| {
+                        assert_eq!(va, 0x30000);
+                        out6.copy_from_slice(src);
+                        true
+                    },
+                )
+            },
+            Some(NvStatus::OK)
+        );
+        assert_eq!(out6, [0x11, 0x22, 0x33, 0x44, 0x55, 0x66]);
+
+        // 2. NVDEC_GET_CAPS (0x0080_1c01, 24 B) forwards instanceId = 2 and copies 8 bytes out.
+        let mut p24 = [0u8; 24];
+        p24[0..4].copy_from_slice(&8u32.to_le_bytes());
+        p24[8..16].copy_from_slice(&0x40000u64.to_le_bytes());
+        p24[16..20].copy_from_slice(&2u32.to_le_bytes());
+        let mut out8 = [0u8; 8];
+        assert_eq!(
+            unsafe {
+                crate::admin::admin_caps_v1(
+                    ctx_ptr,
+                    client_a,
+                    dev_a,
+                    caps_cmd::NV0080_CTRL_CMD_NVDEC_GET_CAPS,
+                    &p24,
+                    |va, src| {
+                        assert_eq!(va, 0x40000);
+                        out8.copy_from_slice(src);
+                        true
+                    },
+                )
+            },
+            Some(NvStatus::OK)
+        );
+        assert_eq!(out8, [0xa1, 0xa2, 0xa3, 0xa4, 0xa5, 0xa6, 0xa7, 0xa8]);
+        // Verify transmitted GSP-RM cmdq slot 1 carried instanceId = 2 at V2 offset +8.
+        {
+            let gsp_ref = unsafe { &*ctx.gsp_session };
+            let mem = unsafe { gsp_ref.shm_dma.as_ref().unwrap().as_bytes() };
+            let off1 = gsp_ref.queues.cmdq_entry(1) as usize;
+            let (_, _, body1) =
+                unpack_message_620(&mem[off1..off1 + MSG_PAGE_BYTES], false).unwrap();
+            let (hdr1, req1) = RmControlHeader::decode(body1).unwrap();
+            assert_eq!(hdr1.cmd, caps_cmd::NV0080_CTRL_CMD_NVDEC_GET_CAPS_V2);
+            assert_eq!(u32::from_le_bytes(req1[8..12].try_into().unwrap()), 2);
+        }
+
+        // 3. CE_GET_CAPS (0x2080_2a01, 16 B) translates -> 0x2080_2a03 -> 0x2080_2a07.
+        let mut ce16 = [0u8; 16];
+        ce16[0..4].copy_from_slice(&0x10u32.to_le_bytes());
+        ce16[4..8].copy_from_slice(&2u32.to_le_bytes());
+        ce16[8..16].copy_from_slice(&0x50000u64.to_le_bytes());
+        let mut out2 = [0u8; 2];
+        assert_eq!(
+            unsafe {
+                crate::admin::admin_caps_v1(
+                    ctx_ptr,
+                    client_a,
+                    sub_a,
+                    caps_cmd::NV2080_CTRL_CMD_CE_GET_CAPS,
+                    &ce16,
+                    |va, src| {
+                        assert_eq!(va, 0x50000);
+                        out2.copy_from_slice(src);
+                        true
+                    },
+                )
+            },
+            Some(NvStatus::OK)
+        );
+        assert_eq!(out2, [0x5a, 0xc3]);
+
+        // 4. Validation & ownership errors: wrong size, null ptr, cross-client handle.
+        assert_eq!(
+            unsafe {
+                crate::admin::admin_caps_v1(
+                    ctx_ptr,
+                    client_a,
+                    dev_a,
+                    caps_cmd::NV0080_CTRL_CMD_NVENC_GET_CAPS,
+                    &[0u8; 8],
+                    |_, _| true,
+                )
+            },
+            Some(INVALID_PARAM_STRUCT)
+        );
+        assert_eq!(
+            unsafe {
+                crate::admin::admin_caps_v1(
+                    ctx_ptr,
+                    client_b,
+                    dev_a,
+                    caps_cmd::NV0080_CTRL_CMD_NVENC_GET_CAPS,
+                    &p16,
+                    |_, _| true,
+                )
+            },
+            Some(NvStatus::OBJECT_NOT_FOUND)
+        );
+        // Inline escape with wrong psize returns INVALID_PARAM_STRUCT without hitting GSP.
+        let mut bad_inline = [0u8; NVL_ESC_HEADER_BYTES + RmControlInlineHeader::SIZE + 8];
+        NvlEscapeHeader {
+            signature: NVL_ESC_SIGNATURE,
+            version: NVL_ESC_VERSION_1_2,
+            size: bad_inline.len() as u32,
+            client_signature: NVL_ESC_CLIENT_SIGNATURE,
+            escape_id: esc_id::RM_CONTROL_INLINE,
+            reserved0: [0; 3],
+            context_id: 0,
+            reserved1: [0; 3],
+        }
+        .encode(&mut bad_inline[..NVL_ESC_HEADER_BYTES])
+        .unwrap();
+        RmControlInlineHeader {
+            h_client: client_a,
+            h_object: dev_a,
+            cmd: caps_cmd::NV0080_CTRL_CMD_NVENC_GET_CAPS,
+            params_size: 8,
+            status: 0,
+        }
+        .encode(
+            &mut bad_inline
+                [NVL_ESC_HEADER_BYTES..NVL_ESC_HEADER_BYTES + RmControlInlineHeader::SIZE],
+        )
+        .unwrap();
+        assert_eq!(
+            unsafe { super::dxgk_try_caps_v1(ctx_ptr, &mut bad_inline) },
+            Some(nv_win_abi::NtStatus::SUCCESS.raw())
+        );
+        let bad_out = RmControlInlineHeader::decode(
+            &bad_inline[NVL_ESC_HEADER_BYTES..NVL_ESC_HEADER_BYTES + RmControlInlineHeader::SIZE],
+        )
+        .unwrap();
+        assert_eq!(bad_out.status, INVALID_PARAM_STRUCT.0);
+
+        // 5. End-to-end NvAdminDevice NVOS54 (0x0500_0024) path copies capsTbl into user memory.
+        const ESC_LEN: usize = NVL_ESC_HEADER_BYTES + RmControl::SIZE;
+        const PAYLOAD_OFF: usize = NvAdminIoctlHeader::SIZE + NVL_ESC_HEADER_BYTES;
+        const TOTAL: usize = NvAdminIoctlHeader::SIZE + ESC_LEN;
+        let mut caps_dst = std::boxed::Box::new([0u8; 6]);
+        assert!((caps_dst.as_ptr() as u64) < 0x0000_7fff_ffff_0000);
+        let mut v1_box = std::boxed::Box::new([0u8; 16]);
+        v1_box[0..4].copy_from_slice(&6u32.to_le_bytes());
+        v1_box[8..16].copy_from_slice(&(caps_dst.as_mut_ptr() as u64).to_le_bytes());
+        let mut admin_buf = [0u8; TOTAL];
+        NvAdminIoctlHeader {
+            adapter_id: 0,
+            flags: 0,
+            escape_size: ESC_LEN as u32,
+        }
+        .encode(&mut admin_buf[..NvAdminIoctlHeader::SIZE])
+        .unwrap();
+        NvlEscapeHeader {
+            signature: NVL_ESC_SIGNATURE,
+            version: NVL_ESC_VERSION_1_2,
+            size: ESC_LEN as u32,
+            client_signature: NVL_ESC_CLIENT_SIGNATURE,
+            escape_id: esc_id::RM_CONTROL,
+            reserved0: [0; 3],
+            context_id: 0,
+            reserved1: [0; 3],
+        }
+        .encode(&mut admin_buf[NvAdminIoctlHeader::SIZE..PAYLOAD_OFF])
+        .unwrap();
+        RmControl {
+            h_client: client_a,
+            h_object: dev_a,
+            cmd: caps_cmd::NV0080_CTRL_CMD_NVENC_GET_CAPS,
+            flags: 0,
+            params: v1_box.as_mut_ptr() as u64,
+            params_size: 16,
+            status: 0x1234_5678,
+        }
+        .encode(&mut admin_buf[PAYLOAD_OFF..PAYLOAD_OFF + RmControl::SIZE])
+        .unwrap();
+        assert_eq!(
+            unsafe { crate::admin::handle_admin_rm_control_nvos54(ctx_ptr, &mut admin_buf) },
+            Ok(TOTAL)
+        );
+        assert_eq!(
+            u32::from_le_bytes(
+                admin_buf[NvAdminIoctlHeader::SIZE + 0x2c..NvAdminIoctlHeader::SIZE + 0x30]
+                    .try_into()
+                    .unwrap()
+            ),
+            NVL_ESC_STATUS_SUCCESS
+        );
+        let admin_out =
+            RmControl::decode(&admin_buf[PAYLOAD_OFF..PAYLOAD_OFF + RmControl::SIZE]).unwrap();
+        assert_eq!(admin_out.status, NvStatus::OK.0);
+        assert_eq!(*caps_dst, [0x11, 0x22, 0x33, 0x44, 0x55, 0x66]);
+        assert_eq!(unsafe { (*ctx.gsp_session).rpc_seq }, 4);
+
+        // 6. Valid inline WDDM escape (0x0500_002b) through dxgk_ddi_escape copies 6 bytes.
+        let mut inline_dst = std::boxed::Box::new([0u8; 6]);
+        assert!((inline_dst.as_ptr() as u64) < 0x0000_7fff_ffff_0000);
+        let mut inline_pkt = [0u8; NVL_ESC_HEADER_BYTES + RmControlInlineHeader::SIZE + 16];
+        NvlEscapeHeader {
+            signature: NVL_ESC_SIGNATURE,
+            version: NVL_ESC_VERSION_1_2,
+            size: inline_pkt.len() as u32,
+            client_signature: NVL_ESC_CLIENT_SIGNATURE,
+            escape_id: esc_id::RM_CONTROL_INLINE,
+            reserved0: [0; 3],
+            context_id: 0,
+            reserved1: [0; 3],
+        }
+        .encode(&mut inline_pkt[..NVL_ESC_HEADER_BYTES])
+        .unwrap();
+        RmControlInlineHeader {
+            h_client: client_a,
+            h_object: dev_a,
+            cmd: caps_cmd::NV0080_CTRL_CMD_NVENC_GET_CAPS,
+            params_size: 16,
+            status: 0xdead_beef,
+        }
+        .encode(
+            &mut inline_pkt
+                [NVL_ESC_HEADER_BYTES..NVL_ESC_HEADER_BYTES + RmControlInlineHeader::SIZE],
+        )
+        .unwrap();
+        inline_pkt[0x44..0x48].copy_from_slice(&6u32.to_le_bytes());
+        inline_pkt[0x4c..0x54].copy_from_slice(&(inline_dst.as_mut_ptr() as u64).to_le_bytes());
+        let mut esc_inline: DxgkArgEscape = unsafe { core::mem::zeroed() };
+        esc_inline.private_driver_data = inline_pkt.as_mut_ptr().cast();
+        esc_inline.private_driver_data_size = inline_pkt.len() as u32;
+        assert_eq!(
+            unsafe { dxgk_ddi_escape(ctx_ptr.cast(), &esc_inline) },
+            nv_win_abi::NtStatus::SUCCESS.raw()
+        );
+        let inline_out = RmControlInlineHeader::decode(
+            &inline_pkt[NVL_ESC_HEADER_BYTES..NVL_ESC_HEADER_BYTES + RmControlInlineHeader::SIZE],
+        )
+        .unwrap();
+        assert_eq!(inline_out.status, NvStatus::OK.0);
+        assert_eq!(*inline_dst, [0x11, 0x22, 0x33, 0x44, 0x55, 0x66]);
+        assert_eq!(unsafe { (*ctx.gsp_session).rpc_seq }, 5);
+
+        // 7. Valid out-of-line WDDM escape (0x0500_0024) through dxgk_ddi_escape copies CE caps.
+        let mut ool_dst = std::boxed::Box::new([0u8; 2]);
+        assert!((ool_dst.as_ptr() as u64) < 0x0000_7fff_ffff_0000);
+        let mut ool_params = std::boxed::Box::new([0u8; 16]);
+        ool_params[0..4].copy_from_slice(&0x10u32.to_le_bytes());
+        ool_params[4..8].copy_from_slice(&2u32.to_le_bytes());
+        ool_params[8..16].copy_from_slice(&(ool_dst.as_mut_ptr() as u64).to_le_bytes());
+        let mut ool_pkt = [0u8; NVL_ESC_HEADER_BYTES + RmControl::SIZE];
+        NvlEscapeHeader {
+            signature: NVL_ESC_SIGNATURE,
+            version: NVL_ESC_VERSION_1_2,
+            size: ool_pkt.len() as u32,
+            client_signature: NVL_ESC_CLIENT_SIGNATURE,
+            escape_id: esc_id::RM_CONTROL,
+            reserved0: [0; 3],
+            context_id: 0,
+            reserved1: [0; 3],
+        }
+        .encode(&mut ool_pkt[..NVL_ESC_HEADER_BYTES])
+        .unwrap();
+        RmControl {
+            h_client: client_a,
+            h_object: sub_a,
+            cmd: caps_cmd::NV2080_CTRL_CMD_CE_GET_CAPS,
+            flags: 0,
+            params: ool_params.as_mut_ptr() as u64,
+            params_size: 16,
+            status: 0xdead_beef,
+        }
+        .encode(&mut ool_pkt[NVL_ESC_HEADER_BYTES..])
+        .unwrap();
+        let mut esc_ool: DxgkArgEscape = unsafe { core::mem::zeroed() };
+        esc_ool.private_driver_data = ool_pkt.as_mut_ptr().cast();
+        esc_ool.private_driver_data_size = ool_pkt.len() as u32;
+        assert_eq!(
+            unsafe { dxgk_ddi_escape(ctx_ptr.cast(), &esc_ool) },
+            nv_win_abi::NtStatus::SUCCESS.raw()
+        );
+        let ool_out = RmControl::decode(&ool_pkt[NVL_ESC_HEADER_BYTES..]).unwrap();
+        assert_eq!(ool_out.status, NvStatus::OK.0);
+        assert_eq!(*ool_dst, [0x5a, 0xc3]);
+        assert_eq!(unsafe { (*ctx.gsp_session).rpc_seq }, 6);
+
+        // 8. A timeout that makes GSP-RM fatal (3rd unanswered request) must return TIMEOUT
+        //    rather than falling through to local RM (which would return OK with zero CE caps),
+        //    and subsequent calls return RESET_REQUIRED.
+        unsafe {
+            (*ctx.gsp_session).health.timed_out();
+            (*ctx.gsp_session).health.timed_out();
+        }
+        let mut copied_after_timeout = false;
+        assert_eq!(
+            unsafe {
+                crate::admin::admin_caps_v1(
+                    ctx_ptr,
+                    client_a,
+                    sub_a,
+                    caps_cmd::NV2080_CTRL_CMD_CE_GET_CAPS,
+                    &ce16,
+                    |_, _| {
+                        copied_after_timeout = true;
+                        true
+                    },
+                )
+            },
+            Some(NvStatus::TIMEOUT)
+        );
+        assert!(!copied_after_timeout);
+        assert!(unsafe { (*ctx.gsp_session).health.fatal() });
+        assert_eq!(
+            unsafe {
+                crate::admin::admin_caps_v1(
+                    ctx_ptr,
+                    client_a,
+                    dev_a,
+                    caps_cmd::NV0080_CTRL_CMD_NVENC_GET_CAPS,
+                    &p16,
+                    |_, _| true,
+                )
+            },
+            Some(NvStatus::RESET_REQUIRED)
+        );
+
+        unsafe {
+            GspRuntimeSession::destroy(ctx.gsp_session);
+            ctx.gsp_session = core::ptr::null_mut();
+            ctx.bar0_map.unmap();
+        }
     });
 }

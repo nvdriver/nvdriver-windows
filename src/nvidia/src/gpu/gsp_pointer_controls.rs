@@ -143,13 +143,59 @@ pub const POINTER_CONTROLS: [u32; 13] = [
     0x2080_1802, // NV2080_CTRL_CMD_BUS_GET_INFO
 ];
 
+/// Issue #205. The `0x2080` controls of the 621.47 Windows host-side conversion table
+/// (`nvlddmkm.sys`, 50 entries of `{u32 cmd, u32 0, u64 handler}` from `140ed5210`, READ)
+/// that are in neither list above: 22 sorted command IDs. Stock gives each a host handler
+/// that copies the caller's block in and builds a different, flat control from it
+/// (`0x2080E06B` becomes `0x2080E06C` in `140162e00`); none of them goes to the firmware
+/// in the form the caller sent.
+///
+/// A stock NVAPI client was captured sending five of them with user-mode addresses in the
+/// block (MEASURED: `0x2080900A`, `0x2080A016`, `0x2080A040`, `0x2080A067`, `0x2080A06A`).
+/// The element layouts behind those pointers have not been read, so this driver has no
+/// handler for them yet and they end in the local dispatcher (`NOT_SUPPORTED`).
+pub const WIN_HOST_CONVERTED_2080: [u32; 22] = [
+    0x2080_2002, // NV2080_CTRL_CMD_PERF_GET_LEVEL_INFO (deprecated v1 form)
+    0x2080_9002,
+    0x2080_900a,
+    0x2080_900d,
+    0x2080_a003,
+    0x2080_a016,
+    0x2080_a040,
+    0x2080_a041,
+    0x2080_a061,
+    0x2080_a062,
+    0x2080_a065,
+    0x2080_a067,
+    0x2080_a069,
+    0x2080_a06a, // P-states 2.0 query, pointer form
+    0x2080_a077,
+    0x2080_a083,
+    0x2080_a094,
+    0x2080_a0a1,
+    0x2080_a0a2,
+    0x2080_d003, // clock family, pointer form
+    0x2080_e06b, // P-states 2.0 set (clock offsets, per-P-state voltage), pointer form
+    0x2080_e078,
+];
+
+/// The class-0 entries of the same table: 20 sorted command IDs below `0x100`. They have
+/// no interface byte, so no flat firmware control exists under these numbers.
+pub const WIN_HOST_CONVERTED_LEGACY: [u32; 20] = [
+    0x02, 0x03, 0x05, 0x06, 0x0e, 0x0f, 0x10, 0x12, 0x13, 0x14, 0x1b, 0x3e, 0x3f, 0x40, 0x70, 0x71,
+    0x76, 0x81, 0x82, 0x83,
+];
+
 /// Returns true if `cmd` holds an `NvP64` user pointer or requires CPU-RM handling under `abi`.
 pub fn holds_user_pointer(abi: GspAbiVersion, cmd: u32) -> bool {
     let nvp64: &[u32] = match abi {
         GspAbiVersion::R620 => &NVP64_CONTROLS_620,
         GspAbiVersion::R580 => &NVP64_CONTROLS_580,
     };
-    nvp64.binary_search(&cmd).is_ok() || POINTER_CONTROLS.contains(&cmd)
+    nvp64.binary_search(&cmd).is_ok()
+        || POINTER_CONTROLS.contains(&cmd)
+        || WIN_HOST_CONVERTED_2080.binary_search(&cmd).is_ok()
+        || WIN_HOST_CONVERTED_LEGACY.binary_search(&cmd).is_ok()
 }
 
 /// Returns true if `cmd` may be forwarded flat to GSP-RM over `NV_RM_RPC_CONTROL`.
@@ -176,6 +222,25 @@ pub fn forwards_flat(abi: GspAbiVersion, cmd: u32) -> bool {
     {
         return false;
     }
+    // Host-RM process/VRAM queries (0x2080_018d / 0x2080_018e): GSP-RM has no host OS PID
+    // table and rejects both with NV_ERR_NOT_SUPPORTED on both R580 and R620 (#280).
+    if matches!(
+        cmd,
+        crate::rmapi::pid_info::CMD_GET_PIDS | crate::rmapi::pid_info::CMD_GET_PID_INFO
+    ) {
+        return false;
+    }
+    // Stock 621.47 answers these in host RM: the timer queries, and the test-only
+    // controls with status 0x7e (issues #216, #243). Measured on GB202.
+    if abi == GspAbiVersion::R620 && crate::rmapi::stock_local::keeps_local(cmd) {
+        return false;
+    }
+    // CPU-RM-only controls (no ROUTE_TO_PHYSICAL in stock): keep them on host RM across
+    // all Windows dispatch paths (`GspSession::dispatch_escape`, admin RM control, and
+    // `escape_forwards_flat`).
+    if crate::rmapi::server::gsp_forwarder_keeps_host_side(cmd) {
+        return false;
+    }
     !holds_user_pointer(abi, cmd)
 }
 
@@ -183,13 +248,33 @@ pub fn forwards_flat(abi: GspAbiVersion, cmd: u32) -> bool {
 /// flat to GSP-RM under `abi`.
 pub fn escape_forwards_flat(abi: GspAbiVersion, escape_id: u32, payload: &[u8]) -> bool {
     match escape_id {
-        esc_id::RM_CONTROL | esc_id::RM_CONTROL_INLINE if payload.len() >= 12 => {
+        esc_id::RM_CONTROL | esc_id::RM_CONTROL_INLINE | crate::rmapi::escape::RM_CONTROL
+            if payload.len() >= 12 =>
+        {
             let cmd = u32::from_le_bytes([payload[8], payload[9], payload[10], payload[11]]);
             forwards_flat(abi, cmd)
         }
         _ => true,
     }
 }
+
+/// Returns true if the GA10x GSP-RM router may forward `cmd` flat without a nested buffer.
+///
+/// The R620 `NVP64_CONTROLS_620` list is a superset of `NVP64_CONTROLS_580`, so checking R620
+/// covers both ABIs while also blocking the six deprecated v1 caps controls when no nested
+/// buffer was copied in.
+pub fn ga10x_route_forwards_flat(cmd: u32, nested_empty: bool) -> bool {
+    nested_empty
+        && !matches!(
+            cmd,
+            0x0080_1102 | 0x0080_1301 | 0x0080_1401 | 0x0080_1701 | 0x0080_1801 | 0x2080_2a01
+        )
+        && !holds_user_pointer(GspAbiVersion::R620, cmd)
+}
+
+#[cfg(test)]
+#[path = "gsp_pointer_controls_tests.rs"]
+mod upstream_tests;
 
 #[cfg(test)]
 mod tests {
@@ -213,5 +298,122 @@ mod tests {
         assert!(forwards_flat(GspAbiVersion::R620, 0x2080_0110));
         // ROUTE_TO_PHYSICAL flat exception:
         assert!(forwards_flat(GspAbiVersion::R620, 0x5080_0101));
+    }
+
+    #[test]
+    fn pointer_form_pstate_controls_are_never_forwarded() {
+        for abi in [GspAbiVersion::R620, GspAbiVersion::R580] {
+            for cmd in [0x2080_a06a, 0x2080_d003, 0x2080_e06b] {
+                assert!(holds_user_pointer(abi, cmd), "{cmd:#x}");
+                assert!(!forwards_flat(abi, cmd), "{cmd:#x}");
+            }
+            // The flat control stock builds from the pointer form stays forwardable.
+            assert!(forwards_flat(abi, 0x2080_e06c));
+        }
+    }
+
+    /// The 50 entries of the 621.47 host-side conversion table, in table order.
+    const STOCK_TABLE_621: [u32; 50] = [
+        0x02,
+        0x0e,
+        0x06,
+        0x03,
+        0x05,
+        0x10,
+        0x0f,
+        0x12,
+        0x13,
+        0x14,
+        0x1b,
+        0x3e,
+        0x70,
+        0x71,
+        0x40,
+        0x3f,
+        0x81,
+        0x82,
+        0x83,
+        0x76,
+        0x2080_9002,
+        0x2080_900a,
+        0x2080_a077,
+        0x2080_e078,
+        0x2080_900d,
+        0x2080_a067,
+        0x2080_a016,
+        0x2080_a062,
+        0x2080_a083,
+        0x2080_a041,
+        0x2080_a069,
+        0x2080_a040,
+        0x2080_a094,
+        0x2080_a061,
+        0x2080_a0a1,
+        0x2080_a0a2,
+        0x2080_a065,
+        0x2080_2002,
+        0x2080_a003,
+        0x2080_d003,
+        0x2080_e06b,
+        0x2080_a06a,
+        0x0000_0101,
+        0x2080_0802,
+        0x2080_1802,
+        0x0080_1c01,
+        0x2080_0101,
+        0x0073_136a,
+        0x0080_1b01,
+        0x2080_1301,
+    ];
+
+    #[test]
+    fn no_entry_of_the_stock_conversion_table_is_forwarded() {
+        assert!(WIN_HOST_CONVERTED_2080.windows(2).all(|w| w[0] < w[1]));
+        assert!(WIN_HOST_CONVERTED_LEGACY.windows(2).all(|w| w[0] < w[1]));
+        for abi in [GspAbiVersion::R620, GspAbiVersion::R580] {
+            for cmd in STOCK_TABLE_621 {
+                assert!(holds_user_pointer(abi, cmd), "{cmd:#x}");
+                assert!(!forwards_flat(abi, cmd), "{cmd:#x}");
+            }
+        }
+        // The table is covered exactly: 8 entries in the older list, 22 + 20 in the new ones.
+        let older = STOCK_TABLE_621
+            .iter()
+            .filter(|c| POINTER_CONTROLS.contains(c))
+            .count();
+        assert_eq!(older, 8);
+        assert_eq!(
+            older + WIN_HOST_CONVERTED_2080.len() + WIN_HOST_CONVERTED_LEGACY.len(),
+            50
+        );
+        for cmd in WIN_HOST_CONVERTED_2080
+            .iter()
+            .chain(&WIN_HOST_CONVERTED_LEGACY)
+        {
+            assert!(STOCK_TABLE_621.contains(cmd), "{cmd:#x}");
+        }
+    }
+
+    #[test]
+    fn escape_forms_of_a_converted_control_stay_local() {
+        for id in [esc_id::RM_CONTROL, esc_id::RM_CONTROL_INLINE] {
+            let mut payload = [0u8; 16];
+            payload[8..12].copy_from_slice(&0x2080_900a_u32.to_le_bytes());
+            assert!(!escape_forwards_flat(GspAbiVersion::R620, id, &payload));
+            // Flat neighbours of converted controls are untouched.
+            for flat in [
+                0x2080_9001_u32,
+                0x2080_a060,
+                0x2080_a06e,
+                0x2080_e06c,
+                0x2080_200b,
+            ] {
+                payload[8..12].copy_from_slice(&flat.to_le_bytes());
+                assert!(
+                    escape_forwards_flat(GspAbiVersion::R620, id, &payload),
+                    "{flat:#x}"
+                );
+            }
+        }
     }
 }

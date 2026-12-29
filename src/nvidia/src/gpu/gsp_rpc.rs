@@ -5,6 +5,7 @@
 //! Pure `#![no_std]`, `#![forbid(unsafe_code)]`, zero-allocation wire codecs for
 //! Turing–Blackwell (`GB202` RTX 5090)–Rubin.
 
+use crate::le::idx::{copy as copy_slice, zero as zero_slice};
 use nv_win_abi::NvStatus;
 
 #[path = "gsp_init.rs"]
@@ -34,6 +35,8 @@ pub const MSG_PAGE_BYTES: usize = 0x1000;
 pub const NV_PGSP_QUEUE_HEAD_0: u32 = 0x0011_0c00;
 pub const NV_PGSP_CMDQ_TAIL_0: u32 = 0x0011_0c04;
 pub const NV_PGSP_QUEUE_TAIL_0: u32 = 0x0011_0c80;
+/// Canonical alias for `NV_PGSP_MSGQ_HEAD(0)` (`0x110c80`).
+pub const NV_PGSP_MSGQ_HEAD_0: u32 = 0x0011_0c80;
 pub const NV_PGSP_MSGQ_TAIL_0: u32 = 0x0011_0c84;
 pub const GSP_QUEUE_COUNT: u32 = 8;
 
@@ -90,8 +93,23 @@ pub mod gmcapi_cmd {
     /// `0x0001_0004` (`621.01` `0x1401ba4eb`): 8-byte `u64` flags payload (`0` = full driver
     /// unload; bit 0 = suspend).
     pub const GSP_UNLOAD: u32 = 0x0001_0004;
+    /// Flags word of `GSP_UNLOAD` (621.47 1401baeb6..1401baf1f): a sleep
+    /// sends 3, a hibernate 7, a shutdown or restart 8.
+    pub const UNLOAD_PM_TRANSITION: u64 = 1;
+    pub const UNLOAD_MODE_2: u64 = 2;
+    pub const UNLOAD_HIBERNATE: u64 = 4;
+    pub const UNLOAD_SHUTDOWN: u64 = 8;
     pub const GSP_SUSPEND: u32 = 0x0001_0004;
     pub const GSP_RESUME_DONE: u32 = 0x0001_0005;
+    // Category 0x03: SCHED
+    pub const SCHED_CONTROL: u32 = 0x0003_0001;
+    pub const SCHED_RC_DONE: u32 = 0x0003_0002;
+    pub const SCHED_RC_RECOVER_RUNLIST: u32 = 0x0003_0003;
+    // Category 0x04: MEMORY_MGMT
+    pub const MMU_FAULT_QUEUED: u32 = 0x0004_0001;
+    // Category 0x05: GR (620+)
+    pub const GR_GET_GOLDEN_CTX_IMAGE_INFO: u32 = 0x0005_0001;
+    pub const GR_COPY_GOLDEN_CTX_IMAGE: u32 = 0x0005_0002;
 }
 
 #[inline]
@@ -235,7 +253,7 @@ impl RmControlHeader {
         {
             field.copy_from_slice(&value.to_le_bytes());
         }
-        out[RM_CONTROL_HEADER_BYTES..total].copy_from_slice(params);
+        copy_slice(&mut out[RM_CONTROL_HEADER_BYTES..total], params);
         Ok(total)
     }
 
@@ -283,8 +301,21 @@ impl RmControlHeader {
             let data = body[RM_CONTROL_HEADER_BYTES..]
                 .get(..out.len())
                 .ok_or(Error::BufferTooSmall)?;
-            out.copy_from_slice(data);
+            copy_slice(out, data);
         }
+        Ok(NvStatus(result.status))
+    }
+
+    /// Finishes an input-only flat RM control reply (such as `0x0080_2009` or `0x0080_2004`).
+    ///
+    /// Requires the full [`RM_CONTROL_HEADER_BYTES`]-byte [`RmControlHeader`] prefix so
+    /// truncated or headerless replies return `Err(Error::BufferTooSmall)`, while accepting
+    /// header-only `NV_OK` replies that do not echo back input parameters.
+    pub fn finish_input_only(transport: NvStatus, body: &[u8]) -> Result<NvStatus, Error> {
+        if transport.0 != 0 {
+            return Ok(transport);
+        }
+        let result = Self::read_prefix(body)?;
         Ok(NvStatus(result.status))
     }
 }
@@ -385,6 +416,8 @@ pub mod func {
     pub const GSP_INIT_POST_OBJGPU: u32 = 0x4a;
     pub const GSP_RM_CONTROL: u32 = 0x4c;
     pub const GSP_RM_ALLOC: u32 = 0x67;
+    /// Host to GSP-RM, empty payload, no reply (621.47 1402fe090).
+    pub const ECC_NOTIFIER_WRITE_ACK: u32 = 0xca;
     pub const NUM_FUNCTIONS_620: u32 = 233;
 }
 
@@ -398,12 +431,143 @@ pub mod event {
     pub const MMU_FAULT_QUEUED: u32 = 0x1005;
     pub const OS_ERROR_LOG: u32 = 0x1006;
     pub const UCODE_LIBOS_PRINT: u32 = 0x100c;
+    pub const GSP_LOCKDOWN_NOTICE: u32 = 0x101c;
     pub const GSP_POST_NOCAT_RECORD: u32 = 0x1020;
+    pub const FECS_ERROR: u32 = 0x1021;
+    pub const RECOVERY_ACTION: u32 = 0x1022;
+    pub const TRIGGER_BUGCHECK: u32 = 0x1023;
     pub const BIND_BAR2: u32 = 0x1024;
     pub const FORCED_DRIVER_SHUTDOWN: u32 = 0x1025;
     pub const GSP_LOAD_EXEC_GENERIC_BOOTLOADER: u32 = 0x1026;
     pub const GSP_LOAD_EXEC_HS_BINARY: u32 = 0x1027;
+    pub const PMU_HALTED: u32 = 0x1029;
+    pub const ECC_POSSIBLE_ERR_FAST_PATH: u32 = 0x102a;
+    pub const NVLINK_ABM_FABRIC_HEALTH_MASK_UPDATE: u32 = 0x102d;
     pub const NUM_EVENTS_620: u32 = 0x102e;
+}
+
+/// What the host does with an event besides logging it (621.47 dispatcher
+/// 1401b1e70).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EventAction {
+    None,
+    /// PMU_HALTED and FORCED_DRIVER_SHUTDOWN set the fatal byte.
+    Fatal,
+    /// ECC_POSSIBLE_ERR_FAST_PATH is answered with one
+    /// `func::ECC_NOTIFIER_WRITE_ACK`, sent without a reply wait.
+    AckEcc,
+}
+
+pub const fn event_action(function: u32) -> EventAction {
+    match function {
+        event::PMU_HALTED | event::FORCED_DRIVER_SHUTDOWN => EventAction::Fatal,
+        event::ECC_POSSIBLE_ERR_FAST_PATH => EventAction::AckEcc,
+        _ => EventAction::None,
+    }
+}
+
+/// Requests in a row that may go unanswered before GSP-RM is given up.
+/// Stock counts three since boot with its default timeout; the waits here
+/// are much shorter, so only an unbroken run counts.
+pub const UNANSWERED_LIMIT: u8 = 3;
+
+/// Whether requests may still be sent to this GSP-RM. A fatal state lasts
+/// until the firmware is started again.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub struct SessionHealth {
+    unanswered: u8,
+    fatal: bool,
+    /// The request being waited on goes to a channel known hung. GSP-RM
+    /// answers such a request only after its own recovery of the channel
+    /// (measured 1.2 to 1.7 s after the send on GB202, with every later
+    /// request answered), so its silence says nothing about GSP-RM.
+    silence_expected: bool,
+}
+
+impl SessionHealth {
+    pub const fn new() -> Self {
+        Self {
+            unanswered: 0,
+            fatal: false,
+            silence_expected: false,
+        }
+    }
+
+    /// Set around a request to a channel known hung, cleared after it. A
+    /// wait that expires meanwhile is not counted towards the fatal state.
+    pub fn expect_silence(&mut self, expected: bool) {
+        self.silence_expected = expected;
+    }
+
+    pub const fn silence_expected(&self) -> bool {
+        self.silence_expected
+    }
+
+    pub const fn fatal(&self) -> bool {
+        self.fatal
+    }
+
+    pub const fn unanswered(&self) -> u8 {
+        self.unanswered
+    }
+
+    pub fn set_fatal(&mut self) {
+        self.fatal = true;
+    }
+
+    /// A reply arrived for the request that was waited on.
+    pub fn answered(&mut self) {
+        self.unanswered = 0;
+    }
+
+    /// A wait ran to its deadline. True when this one made the state fatal.
+    pub fn timed_out(&mut self) -> bool {
+        if self.silence_expected {
+            return false;
+        }
+        self.unanswered = self.unanswered.saturating_add(1);
+        if self.unanswered >= UNANSWERED_LIMIT && !self.fatal {
+            self.fatal = true;
+            return true;
+        }
+        false
+    }
+
+    /// 621.47 1401ba91d refuses a send, and 1401ba3cc leaves a wait, with
+    /// this status once the fatal byte is set.
+    pub const fn gate(&self) -> Result<(), NvStatus> {
+        if self.fatal {
+            Err(NvStatus::RESET_REQUIRED)
+        } else {
+            Ok(())
+        }
+    }
+}
+
+/// What `DxgkDdiSetPowerState` does on the adapter beyond recording the
+/// state (621.47 141959184..141959226).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PowerStep {
+    /// D0, D1, D2, and D3 for sleep or hibernate: recorded only here.
+    Record,
+    /// D3 with a shutdown action: GSP-RM is unloaded.
+    ShutdownUnload,
+}
+
+/// `DEVICE_POWER_STATE` D3 and the three `POWER_ACTION` shutdown values
+/// (shutdown, shutdown-reset, shutdown-off), which stock treats alike.
+pub const POWER_DEVICE_D3: u32 = 4;
+pub const ADAPTER_HARDWARE_UID: u32 = 0xffff_ffff;
+
+pub const fn power_step(hardware_uid: u32, device_power_state: u32, action: u32) -> PowerStep {
+    if hardware_uid == ADAPTER_HARDWARE_UID
+        && device_power_state == POWER_DEVICE_D3
+        && matches!(action, 4..=6)
+    {
+        PowerStep::ShutdownUnload
+    } else {
+        PowerStep::Record
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -517,6 +681,19 @@ impl RpcHeader {
         }
     }
 
+    pub const fn continuation(payload_bytes: u32, sequence: u32) -> Self {
+        Self {
+            header_version: RPC_HEADER_VERSION,
+            signature: RPC_SIGNATURE,
+            length: payload_bytes.saturating_add(RPC_HEADER_BYTES as u32),
+            function: func::CONTINUATION_RECORD,
+            rpc_result: 0,
+            rpc_result_private: 0,
+            sequence,
+            cpu_rm_gfid: 0,
+        }
+    }
+
     pub fn encode(&self, out: &mut [u8]) -> Result<(), Error> {
         if out.len() < RPC_HEADER_BYTES {
             return Err(Error::BufferTooSmall);
@@ -536,18 +713,7 @@ impl RpcHeader {
         if bytes.len() < RPC_HEADER_BYTES {
             return Err(Error::BufferTooSmall);
         }
-        let rd =
-            |o: usize| u32::from_le_bytes([bytes[o], bytes[o + 1], bytes[o + 2], bytes[o + 3]]);
-        let hdr = Self {
-            header_version: rd(0),
-            signature: rd(4),
-            length: rd(8),
-            function: rd(12),
-            rpc_result: rd(16),
-            rpc_result_private: rd(20),
-            sequence: rd(24),
-            cpu_rm_gfid: rd(28),
-        };
+        let hdr = Self::read(bytes);
         if hdr.header_version != RPC_HEADER_VERSION {
             return Err(Error::BadVersion);
         }
@@ -558,6 +724,25 @@ impl RpcHeader {
             return Err(Error::BadLength);
         }
         Ok(hdr)
+    }
+
+    /// Reads the raw 32-byte RPC header without checking `header_version` or `signature`.
+    ///
+    /// Stock `GspMsgQueueReceiveStatus` (`_nv000342rm`) and `_kgspRpcDrainOneEvent` do not check
+    /// `header_version` or `signature` on received status elements. Panics if `bytes.len() < 32`.
+    pub fn read(bytes: &[u8]) -> Self {
+        let rd =
+            |o: usize| u32::from_le_bytes([bytes[o], bytes[o + 1], bytes[o + 2], bytes[o + 3]]);
+        Self {
+            header_version: rd(0),
+            signature: rd(4),
+            length: rd(8),
+            function: rd(12),
+            rpc_result: rd(16),
+            rpc_result_private: rd(20),
+            sequence: rd(24),
+            cpu_rm_gfid: rd(28),
+        }
     }
 
     pub const fn status(&self) -> NvStatus {
@@ -610,7 +795,7 @@ impl GmcApiHeader {
         out[0x04..0x08].copy_from_slice(&self.size.to_le_bytes());
         out[0x08..0x10].copy_from_slice(&self.sequence.to_le_bytes());
         out[0x10..0x14].copy_from_slice(&self.param.to_le_bytes());
-        out[0x14..GMCAPI_HEADER_BYTES].fill(0);
+        crate::le::idx::zero(&mut out[0x14..GMCAPI_HEADER_BYTES]);
         Ok(())
     }
 
@@ -645,6 +830,74 @@ pub fn message_checksum(bytes: &[u8]) -> u32 {
         acc ^= tail;
     }
     (acc as u32) ^ ((acc >> 32) as u32)
+}
+
+/// Packs an R580 `GSP_MSG_QUEUE_ELEMENT` (`0x30`-byte header + `0x20`-byte `RpcHeader` + payload)
+/// into `frame`, returning `(total_bytes, elem_count)`.
+///
+/// Exact layout (`+0x20` checksum, `+0x24` seqNum, `+0x28` elemCount) and 64-bit XOR-fold
+/// checksum match stock `GspMsgQueueSendCommand` (`_nv000343rm`).
+pub fn pack_message(
+    frame: &mut [u8],
+    seq_num: u32,
+    rpc: &RpcHeader,
+    payload: &[u8],
+) -> Result<(usize, u32), Error> {
+    let rpc_len = rpc.length as usize;
+    if !(RPC_HEADER_BYTES..=RPC_MAX_LENGTH).contains(&rpc_len) {
+        return Err(Error::BadLength);
+    }
+    let total = MSG_ELEM_HEADER_BYTES
+        .checked_add(RPC_HEADER_BYTES)
+        .and_then(|n| n.checked_add(payload.len()))
+        .ok_or(Error::BadLength)?;
+    if frame.len() < total || rpc_len != RPC_HEADER_BYTES + payload.len() {
+        return Err(Error::BufferTooSmall);
+    }
+    zero_slice(&mut frame[..MSG_ELEM_HEADER_BYTES]);
+    let elem_count = total.div_ceil(MSG_PAGE_BYTES) as u32;
+    frame[0x24..0x28].copy_from_slice(&seq_num.to_le_bytes());
+    frame[0x28..0x2c].copy_from_slice(&elem_count.to_le_bytes());
+    rpc.encode(&mut frame[MSG_ELEM_HEADER_BYTES..MSG_ELEM_HEADER_BYTES + RPC_HEADER_BYTES])?;
+    copy_slice(
+        &mut frame[MSG_ELEM_HEADER_BYTES + RPC_HEADER_BYTES..total],
+        payload,
+    );
+    let aligned_total = (total + 7) & !7;
+    if frame.len() >= aligned_total {
+        zero_slice(&mut frame[total..aligned_total]);
+    }
+    let csum = message_checksum(&frame[0..total]);
+    frame[0x20..0x24].copy_from_slice(&csum.to_le_bytes());
+    Ok((total, elem_count))
+}
+
+/// Verifies checksum and decodes an R580 `GSP_MSG_QUEUE_ELEMENT` frame into
+/// `(seq_num, RpcHeader, payload)`.
+pub fn unpack_message(frame: &[u8]) -> Result<(u32, RpcHeader, &[u8]), Error> {
+    if frame.len() < MSG_ELEM_HEADER_BYTES + RPC_HEADER_BYTES {
+        return Err(Error::BufferTooSmall);
+    }
+    let rpc = RpcHeader::decode(&frame[MSG_ELEM_HEADER_BYTES..])?;
+    let rpc_len = rpc.length as usize;
+    if !(RPC_HEADER_BYTES..=RPC_MAX_LENGTH).contains(&rpc_len) {
+        return Err(Error::BadLength);
+    }
+    let total = MSG_ELEM_HEADER_BYTES
+        .checked_add(rpc_len)
+        .ok_or(Error::BadLength)?;
+    if total > frame.len() {
+        return Err(Error::BadLength);
+    }
+    if message_checksum(&frame[0..total]) != 0 {
+        return Err(Error::BadChecksum);
+    }
+    let seq_num = u32::from_le_bytes([frame[0x24], frame[0x25], frame[0x26], frame[0x27]]);
+    Ok((
+        seq_num,
+        rpc,
+        &frame[MSG_ELEM_HEADER_BYTES + RPC_HEADER_BYTES..total],
+    ))
 }
 
 /// Packs an R620 MCTP+NVDM `GSP_MSG_QUEUE_ELEMENT` frame carrying a vGPU RPC.
@@ -683,7 +936,7 @@ pub fn pack_message_620(
     if frame.len() < total {
         return Err(Error::BufferTooSmall);
     }
-    frame[..hdr_bytes].fill(0);
+    crate::le::idx::zero(&mut frame[..hdr_bytes]);
     frame[0x00..0x04].copy_from_slice(&MCTP_MAGIC.to_le_bytes());
     frame[0x04..0x08].copy_from_slice(&(mctp_payload_size as u32).to_le_bytes());
     frame[0x08..0x0c].copy_from_slice(&mctp_create_transport_header(1, 1, 0, 0, 0).to_le_bytes());
@@ -697,7 +950,7 @@ pub fn pack_message_620(
         frame[0x10..0x14].copy_from_slice(&(rpc_len as u32).to_le_bytes());
     }
     rpc.encode(&mut frame[hdr_bytes..hdr_bytes + RPC_HEADER_BYTES])?;
-    frame[hdr_bytes + RPC_HEADER_BYTES..total].copy_from_slice(payload);
+    copy_slice(&mut frame[hdr_bytes + RPC_HEADER_BYTES..total], payload);
     Ok((total, elem_count))
 }
 
@@ -737,7 +990,7 @@ pub fn pack_gmcapi_620(
     if frame.len() < total {
         return Err(Error::BufferTooSmall);
     }
-    frame[..MSG_ELEM_HDR_620_NO_ENC].fill(0);
+    crate::le::idx::zero(&mut frame[..MSG_ELEM_HDR_620_NO_ENC]);
     frame[0x00..0x04].copy_from_slice(&MCTP_MAGIC.to_le_bytes());
     frame[0x04..0x08].copy_from_slice(&(total as u32).to_le_bytes());
     frame[0x08..0x0c].copy_from_slice(&mctp_create_transport_header(1, 1, 0, 0, 0).to_le_bytes());
@@ -855,16 +1108,8 @@ impl QueueRing {
     }
 }
 
-fn zero_slice(buf: &mut [u8]) {
-    for b in buf.iter_mut() {
-        *b = core::hint::black_box(0);
-    }
-}
-
-fn copy_slice(dst: &mut [u8], src: &[u8]) {
-    for (d, &s) in dst.iter_mut().zip(src.iter()) {
-        *d = core::hint::black_box(s);
-    }
+fn rd_u16(bytes: &[u8], off: usize) -> u16 {
+    u16::from_le_bytes([bytes[off], bytes[off + 1]])
 }
 
 fn rd_u32(bytes: &[u8], off: usize) -> u32 {
@@ -884,6 +1129,11 @@ fn rd_u64(bytes: &[u8], off: usize) -> u64 {
     ])
 }
 
+fn wr_u16(out: &mut [u8], off: usize, v: u16) {
+    let b = v.to_le_bytes();
+    out[off..off + 2].copy_from_slice(&b);
+}
+
 fn wr_u32(out: &mut [u8], off: usize, v: u32) {
     let b = v.to_le_bytes();
     out[off..off + 4].copy_from_slice(&b);
@@ -897,31 +1147,131 @@ fn wr_u64(out: &mut [u8], off: usize, v: u64) {
 /// Fixed payload byte size of `GSP_SET_SYSTEM_INFO` (`func::GSP_SET_SYSTEM_INFO = 0x48`, `_nv054780rm`).
 pub const GSP_SET_SYSTEM_INFO_BYTES: usize = 0x3a8;
 
+/// 9-byte PCI device identity block (`BUSINFO`, `fhbBusInfo` at `+0x8a` and `chipsetIDInfo` at `+0x94`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub struct PciBusInfo {
+    pub device_id: u16,
+    pub vendor_id: u16,
+    pub subdevice_id: u16,
+    pub subvendor_id: u16,
+    pub revision_id: u8,
+}
+
+impl PciBusInfo {
+    fn encode(&self, out: &mut [u8], off: usize) {
+        wr_u16(out, off, self.device_id);
+        wr_u16(out, off + 2, self.vendor_id);
+        wr_u16(out, off + 4, self.subdevice_id);
+        wr_u16(out, off + 6, self.subvendor_id);
+        out[off + 8] = self.revision_id;
+    }
+
+    fn decode(bytes: &[u8], off: usize) -> Self {
+        Self {
+            device_id: rd_u16(bytes, off),
+            vendor_id: rd_u16(bytes, off + 2),
+            subdevice_id: rd_u16(bytes, off + 4),
+            subvendor_id: rd_u16(bytes, off + 6),
+            revision_id: bytes[off + 8],
+        }
+    }
+}
+
 /// Exact wire layout of `GSP_SET_SYSTEM_INFO` (`0x3a8` bytes, matching `nvdriver/src/nvidia/src/gpu/ga10x_gsp.rs`
 /// `write_system_info` verified on real Turing/Ampere/Ada/Blackwell silicon).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub struct GspSystemInfo {
-    pub gpu_phys_addr: u64,             // +0x00 BAR0 physical address
-    pub gpu_phys_fb_addr: u64,          // +0x08 BAR1 physical address
-    pub gpu_phys_inst_addr: u64,        // +0x10 BAR2/BAR3 physical address
-    pub gpu_phys_io_addr: u64,          // +0x18 PCI I/O BAR (0 on Blackwell)
-    pub nv_domain_bus_device_func: u64, // +0x20 (domain << 32) | (bus << 8) | slot
-    pub max_user_va: u64,               // +0x48
-    pub pci_config_mirror_base: u32,    // +0x50 (0 on Blackwell; 0x88000 TU..AD; 0x92000 GH100)
-    pub pci_config_mirror_size: u32,    // +0x54 (0 on Blackwell; 0x1000 TU..GH100)
-    pub pci_vendor_device_id: u32,      // +0x58 (device << 16) | vendor
-    pub pci_sub_id: u32,                // +0x5c (subsys_dev << 16) | subsys_ven
-    pub pci_rev_id: u32,                // +0x60 revision
-    pub cl_pdb_properties: u64,         // +0x70 bit 0 = PCIe root port / sysmem access
-    pub behind_bridge: bool,            // +0x7c bGpuBehindBridge
-    pub flr_supported: bool,            // +0x7d bFlrSupported
-    pub bar0_64b: bool,                 // +0x7e b64bBar0Supported
-    pub is_passthru: bool,              // +0x34a bIsPassthru
-    pub link_cap: u32,                  // +0x384 PCI_EXP_LNKCAP
-    pub host_page_size: u64,            // +0x398 host PAGE_SIZE (0x1000)
+    pub gpu_phys_addr: u64,              // +0x00 BAR0 physical address
+    pub gpu_phys_fb_addr: u64,           // +0x08 BAR1 physical address
+    pub gpu_phys_inst_addr: u64,         // +0x10 BAR2/BAR3 physical address
+    pub gpu_phys_io_addr: u64,           // +0x18 PCI I/O BAR (0 on Blackwell)
+    pub nv_domain_bus_device_func: u64,  // +0x20 (domain << 32) | (bus << 8) | slot
+    pub notify_op_shared_surf_addr: u64, // +0x30 notifyOpSharedSurfacePhysAddr
+    pub console_mem_size: u64,           // +0x40 ReservedConsoleDispMemSize (0 under passthrough)
+    pub max_user_va: u64,                // +0x48
+    pub pci_config_mirror_base: u32,     // +0x50 (0 on Blackwell; 0x88000 TU..AD; 0x92000 GH100)
+    pub pci_config_mirror_size: u32,     // +0x54 (0 on Blackwell; 0x1000 TU..GH100)
+    pub pci_vendor_device_id: u32,       // +0x58 (device << 16) | vendor
+    pub pci_sub_id: u32,                 // +0x5c (subsys_dev << 16) | subsys_ven
+    pub pci_rev_id: u32,                 // +0x60 revision
+    pub oor_arch: u8,                    // +0x68 OOR_ARCH (0 = X86_64, 3 = AARCH64, 4 = NONE)
+    pub cl_pdb_properties: u64,          // +0x70 bit 0 = PCIe root port / sysmem access
+    pub chipset: u32,                    // +0x78 clFindFHBAndGetChipsetInfoIndex chipset ID
+    pub behind_bridge: bool,             // +0x7c bGpuBehindBridge
+    pub flr_supported: bool,             // +0x7d bFlrSupported
+    pub bar0_64b: bool,                  // +0x7e b64bBar0Supported
+    pub chipset_l1ss_enable: u32,        // +0x80 upstream L1SS control
+    pub upstream_l0s_unsupported: bool,  // +0x84 bUpstreamL0sUnsupported
+    pub upstream_l1_unsupported: bool,   // +0x85 bUpstreamL1Unsupported
+    pub upstream_address_valid: bool,    // +0x89 upstreamAddressValid
+    pub fhb_bus_info: PciBusInfo,        // +0x8a FHBBusInfo (9 bytes)
+    pub chipset_id_info: PciBusInfo,     // +0x94 chipsetIDInfo (9 bytes)
+    pub hypervisor_type: u32,            // +0x344 HYPERVISOR_TYPE (4 = OS_HYPERVISOR_UNKNOWN)
+    pub is_passthru: bool,               // +0x34a bIsPassthru
+    pub is_primary: bool,                // +0x380 bIsPrimary
+    pub link_cap: u32,                   // +0x384 PCI_EXP_LNKCAP
+    pub host_page_size: u64,             // +0x398 host PAGE_SIZE (0x1000)
 }
 
+/// Alias matching upstream `nvdriver`'s `GspSetSystemInfo`.
+pub type GspSetSystemInfo = GspSystemInfo;
+
 impl GspSystemInfo {
+    /// Populates R580 `clPdbProperties`, `chipset`, `chipsetL1ssEnable`, and `chipsetIDInfo`
+    /// matching stock 580.178.04 `clFindFHBAndGetChipsetInfoIndex` and `clSyncWithGsp`
+    /// (ported from `nvdriver/nvdriver` `1e84038f`, `#260`).
+    ///
+    /// Preserves the PCIe configuration access policy bit (`bit 0`). Upstream port L1 (`bit 13`)
+    /// and LTR (`bit 27`) capability bits are independent of OS ASPM state and chipset setup.
+    pub fn set_pcie_chipset(
+        &mut self,
+        upstream_l1: bool,
+        upstream_ltr: bool,
+        l1ss_control: u32,
+        mut bridge_subsystem: impl FnMut(u16, u16) -> Option<(u16, u16)>,
+    ) {
+        self.cl_pdb_properties =
+            1 | (u64::from(upstream_l1) << 13) | (u64::from(upstream_ltr) << 27);
+        self.chipset_l1ss_enable = l1ss_control;
+        let host = self.fhb_bus_info;
+        // The chipset copy of BUSINFO contains the four PCI IDs only.
+        self.chipset_id_info = PciBusInfo {
+            revision_id: 0,
+            ..host
+        };
+        self.chipset = 0;
+        if host.vendor_id != 0x1022 {
+            return;
+        }
+
+        // All AMD entries in the 580 chipset table, in exact table order (790e matches
+        // before 14d8 even if 14d8 has the lower BDF).
+        const ASPM_POR: u64 = 1 << 7;
+        const L1_DISABLED: u64 = 1 << 9;
+        const WAR_4802761: u64 = 1 << 10;
+        const WAR_AMD_5107271: u64 = 1 << 37;
+        for (device_id, chipset, flags) in [
+            (0x9601, 0x1041, ASPM_POR),                   // GX890
+            (0x9600, 0x1038, ASPM_POR | L1_DISABLED),     // RS780
+            (0x790e, 0x1042, ASPM_POR | WAR_AMD_5107271), // X370
+            (0x14d8, 0x106a, WAR_4802761),                // Raphael
+        ] {
+            if let Some((subvendor_id, subdevice_id)) = bridge_subsystem(host.vendor_id, device_id)
+            {
+                self.chipset_id_info = PciBusInfo {
+                    device_id,
+                    vendor_id: host.vendor_id,
+                    subdevice_id,
+                    subvendor_id,
+                    revision_id: 0,
+                };
+                self.chipset = chipset;
+                self.cl_pdb_properties |= flags;
+                break;
+            }
+        }
+    }
+
     pub fn encode(&self, out: &mut [u8]) -> Result<usize, Error> {
         if out.len() < GSP_SET_SYSTEM_INFO_BYTES {
             return Err(Error::BufferTooSmall);
@@ -932,12 +1282,15 @@ impl GspSystemInfo {
         wr_u64(out, 0x10, self.gpu_phys_inst_addr);
         wr_u64(out, 0x18, self.gpu_phys_io_addr);
         wr_u64(out, 0x20, self.nv_domain_bus_device_func);
+        wr_u64(out, 0x30, self.notify_op_shared_surf_addr);
+        wr_u64(out, 0x40, self.console_mem_size);
         wr_u64(out, 0x48, self.max_user_va);
         wr_u32(out, 0x50, self.pci_config_mirror_base);
         wr_u32(out, 0x54, self.pci_config_mirror_size);
         wr_u32(out, 0x58, self.pci_vendor_device_id);
         wr_u32(out, 0x5c, self.pci_sub_id);
         wr_u32(out, 0x60, self.pci_rev_id);
+        out[0x68] = self.oor_arch;
         wr_u64(
             out,
             0x70,
@@ -947,10 +1300,19 @@ impl GspSystemInfo {
                 1
             },
         );
+        wr_u32(out, 0x78, self.chipset);
         out[0x7c] = u8::from(self.behind_bridge);
         out[0x7d] = u8::from(self.flr_supported);
         out[0x7e] = u8::from(self.bar0_64b);
+        wr_u32(out, 0x80, self.chipset_l1ss_enable);
+        out[0x84] = u8::from(self.upstream_l0s_unsupported);
+        out[0x85] = u8::from(self.upstream_l1_unsupported);
+        out[0x89] = u8::from(self.upstream_address_valid);
+        self.fhb_bus_info.encode(out, 0x8a);
+        self.chipset_id_info.encode(out, 0x94);
+        wr_u32(out, 0x344, self.hypervisor_type);
         out[0x34a] = u8::from(self.is_passthru);
+        out[0x380] = u8::from(self.is_primary);
         wr_u32(out, 0x384, self.link_cap);
         wr_u64(
             out,
@@ -1070,21 +1432,105 @@ impl GspSystemInfo {
             gpu_phys_inst_addr: rd_u64(bytes, 0x10),
             gpu_phys_io_addr: rd_u64(bytes, 0x18),
             nv_domain_bus_device_func: rd_u64(bytes, 0x20),
+            notify_op_shared_surf_addr: rd_u64(bytes, 0x30),
+            console_mem_size: rd_u64(bytes, 0x40),
             max_user_va: rd_u64(bytes, 0x48),
             pci_config_mirror_base: rd_u32(bytes, 0x50),
             pci_config_mirror_size: rd_u32(bytes, 0x54),
             pci_vendor_device_id: rd_u32(bytes, 0x58),
             pci_sub_id: rd_u32(bytes, 0x5c),
             pci_rev_id: rd_u32(bytes, 0x60),
+            oor_arch: bytes[0x68],
             cl_pdb_properties: rd_u64(bytes, 0x70),
+            chipset: rd_u32(bytes, 0x78),
             behind_bridge: bytes[0x7c] != 0,
             flr_supported: bytes[0x7d] != 0,
             bar0_64b: bytes[0x7e] != 0,
+            chipset_l1ss_enable: rd_u32(bytes, 0x80),
+            upstream_l0s_unsupported: bytes[0x84] != 0,
+            upstream_l1_unsupported: bytes[0x85] != 0,
+            upstream_address_valid: bytes[0x89] != 0,
+            fhb_bus_info: PciBusInfo::decode(bytes, 0x8a),
+            chipset_id_info: PciBusInfo::decode(bytes, 0x94),
+            hypervisor_type: rd_u32(bytes, 0x344),
             is_passthru: bytes[0x34a] != 0,
+            is_primary: bytes[0x380] != 0,
             link_cap: rd_u32(bytes, 0x384),
             host_page_size: rd_u64(bytes, 0x398),
         })
     }
+
+    /// Computes and stores `console_mem_size` (`+0x40`) for the R580 `GSP_SET_SYSTEM_INFO` path
+    /// (ports `nvdriver/nvdriver` `5a51f93a`, issue `#238`):
+    ///
+    /// - Returns `0` when the display engine is fused off (`display_fused_off`) or the GPU is
+    ///   virtual (`is_virtual`, per [`is_virtual_device`]).
+    /// - Otherwise applies [`reserved_console_size_r580`], which omits the 256 KiB legacy VGA
+    ///   text reservation under passthrough (`passthru == true`) while keeping any firmware
+    ///   framebuffer console size (`fb_console > 0`) rounded up to 64 KiB.
+    pub fn set_r580_console_mem_size(
+        &mut self,
+        display_fused_off: bool,
+        is_virtual: bool,
+        fb_console: u64,
+        primary_vga: bool,
+        passthru: bool,
+    ) {
+        self.console_mem_size = if display_fused_off || is_virtual {
+            0
+        } else {
+            reserved_console_size_r580(fb_console, primary_vga, passthru)
+        };
+    }
+}
+
+/// Legacy VGA text console case of `RmSetConsolePreservationParams`: the boot VGA device without
+/// a firmware framebuffer console (`fb_console == 0`), whose VGA text memory sits at VRAM offset 0.
+pub const fn legacy_vga_console(fb_console: u64, primary_vga: bool) -> bool {
+    fb_console == 0 && primary_vga
+}
+
+/// `RmSetConsolePreservationParams`: `Ram.ReservedConsoleDispMemSize` sent to GSP-RM as
+/// `consoleMemSize` / `NVGMC_SI_CONSOLE_MEM_SIZE`.
+///
+/// `fb_console` is the size in bytes of a firmware framebuffer console mapped on this GPU (`0`
+/// when none). Without one, the boot VGA device (`primary_vga`) reserves 256 KiB (`0x4_0000`)
+/// for VGA text modes. Rounded up to 64 KiB (`NV_ALIGN_UP(size, 0x10000)`).
+pub const fn reserved_console_size(fb_console: u64, primary_vga: bool) -> u64 {
+    let size = if legacy_vga_console(fb_console, primary_vga) {
+        0x4_0000
+    } else {
+        fb_console
+    };
+    size.div_ceil(0x1_0000).saturating_mul(0x1_0000)
+}
+
+/// [`reserved_console_size`] as R580 CPU-RM computes it for `GspSystemInfo.consoleMemSize`
+/// (ports `nvdriver/nvdriver` `5a51f93a`, issue `#238`):
+///
+/// `RmDeterminePrimaryDevice` clears `primary_vga` under passthrough (`IS_PASSTHRU`), so a
+/// passed-through GPU receives no 256 KiB VGA text reservation while a firmware console mapped
+/// on the GPU (`fb_console > 0`) keeps its 64 KiB-aligned size.
+pub const fn reserved_console_size_r580(fb_console: u64, primary_vga: bool, passthru: bool) -> u64 {
+    reserved_console_size(fb_console, primary_vga && !passthru)
+}
+
+/// Returns `true` when the GPU is virtual (`GPU+0xe00`), matching `_nv031364rm` from
+/// `PMC_BOOT_1` (BAR0 `0x0000_0004`) bits `17:16`:
+///
+/// - `2` -> SR-IOV virtual function (`true`, does not invoke `read_8f020`)
+/// - `1` -> reads BAR0 `0x0008_f020` via `read_8f020` and checks `((val >> 12) & 3).wrapping_sub(1) > 2`
+///   (i.e. bits `13:12 == 0` -> `true`, `1..=3` -> `false`)
+/// - `0` or `3` -> physical GPU (`false`, does not invoke `read_8f020`)
+pub fn is_virtual_device<E>(
+    boot1: u32,
+    read_8f020: impl FnOnce() -> Result<u32, E>,
+) -> Result<bool, E> {
+    Ok(match (boot1 >> 16) & 3 {
+        2 => true,
+        1 => ((read_8f020()? >> 12) & 3).wrapping_sub(1) > 2,
+        _ => false,
+    })
 }
 
 /// Core `GspStaticConfigInfo` subset returned by `GET_GSP_STATIC_INFO` (`0x41`).
@@ -1338,6 +1784,38 @@ pub fn pack_unlock_registry(cfg: GspUnlockRegistryConfig, out: &mut [u8]) -> Res
     encode_packed_registry(&entries[..n], out)
 }
 
+/// Minimum payload byte size of `GSP_POST_NOCAT_RECORD` (`event::GSP_POST_NOCAT_RECORD = 0x1020`, `_nv013982rm`).
+pub const GSP_POST_NOCAT_RECORD_MIN_BYTES: usize = 0xb4;
+
+/// Decoded `GSP_POST_NOCAT_RECORD` (`event::GSP_POST_NOCAT_RECORD = 0x1020`, `_nv013982rm` `[A]`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GspPostNocatRecord {
+    pub timestamp: u64,  // +0x08 (RPC +0x28)
+    pub source: u8,      // +0x10 (RPC +0x30)
+    pub error_code: u32, // +0x14 (RPC +0x34)
+    pub pstate: u32,     // +0x5c (RPC +0x7c)
+    pub error_id: u64,   // +0x60 (RPC +0x80)
+    pub bugcheck: u32,   // +0xac (RPC +0xcc)
+    pub flags: u32,      // +0xb0 (RPC +0xd0)
+}
+
+impl GspPostNocatRecord {
+    pub fn decode(payload: &[u8]) -> Result<Self, Error> {
+        if payload.len() < GSP_POST_NOCAT_RECORD_MIN_BYTES {
+            return Err(Error::BufferTooSmall);
+        }
+        Ok(Self {
+            timestamp: rd_u64(payload, 0x08),
+            source: payload[0x10],
+            error_code: rd_u32(payload, 0x14),
+            pstate: rd_u32(payload, 0x5c),
+            error_id: rd_u64(payload, 0x60),
+            bugcheck: rd_u32(payload, 0xac),
+            flags: rd_u32(payload, 0xb0),
+        })
+    }
+}
+
 /// Multi-page `CONTINUATION_RECORD` (`0x47`) fragmentation iterator matching `_nv013893rm`.
 #[derive(Clone, Copy, Debug)]
 pub struct ContinuationSplitter<'a> {
@@ -1422,6 +1900,7 @@ pub struct ContinuationAssembler {
     primary_status: u32,
     last_status: u32,
     fragmented: bool,
+    has_gap: bool,
 }
 
 impl ContinuationAssembler {
@@ -1435,11 +1914,12 @@ impl ContinuationAssembler {
             primary_status: RPC_RESULT_SENTINEL,
             last_status: RPC_RESULT_SENTINEL,
             fragmented: false,
+            has_gap: false,
         }
     }
 
     pub const fn is_complete(&self) -> bool {
-        self.received_primary && self.received_bytes >= self.expected_payload_len
+        self.received_primary && !self.has_gap && self.received_bytes >= self.expected_payload_len
     }
 
     pub const fn received_bytes(&self) -> usize {
@@ -1467,9 +1947,11 @@ impl ContinuationAssembler {
     }
 
     pub fn push(&mut self, hdr: &RpcHeader, payload: &[u8], out: &mut [u8]) -> Result<bool, Error> {
+        let declared_span = hdr.length.saturating_sub(RPC_HEADER_BYTES as u32) as usize;
         if hdr.sequence != self.expected_seq {
             return Err(Error::BadLength);
         }
+        let had_gap = self.has_gap;
         if !self.received_primary {
             if hdr.function != self.expected_func {
                 return Err(Error::BadSignature);
@@ -1482,7 +1964,7 @@ impl ContinuationAssembler {
         let rem = self
             .expected_payload_len
             .saturating_sub(self.received_bytes);
-        let take = payload.len().min(rem);
+        let take = if had_gap { 0 } else { payload.len().min(rem) };
         if self.received_bytes + take > out.len() {
             return Err(Error::BufferTooSmall);
         }
@@ -1493,6 +1975,7 @@ impl ContinuationAssembler {
         self.last_status = hdr.rpc_result;
         self.fragmented |= hdr.function == func::CONTINUATION_RECORD;
         self.received_bytes += take;
+        self.has_gap = had_gap || payload.len() < declared_span;
         self.expected_seq = self.expected_seq.wrapping_add(1);
         Ok(self.is_complete())
     }
@@ -1501,6 +1984,122 @@ impl ContinuationAssembler {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn events_that_change_the_session() {
+        assert_eq!(event_action(event::PMU_HALTED), EventAction::Fatal);
+        assert_eq!(
+            event_action(event::FORCED_DRIVER_SHUTDOWN),
+            EventAction::Fatal
+        );
+        assert_eq!(
+            event_action(event::ECC_POSSIBLE_ERR_FAST_PATH),
+            EventAction::AckEcc
+        );
+        for id in [
+            event::POST_EVENT,
+            event::RC_TRIGGERED,
+            event::MMU_FAULT_QUEUED,
+            event::OS_ERROR_LOG,
+            event::GSP_LOCKDOWN_NOTICE,
+            event::GSP_POST_NOCAT_RECORD,
+            event::FECS_ERROR,
+            event::RECOVERY_ACTION,
+            event::TRIGGER_BUGCHECK,
+            event::BIND_BAR2,
+        ] {
+            assert_eq!(event_action(id), EventAction::None, "{id:#x}");
+        }
+        assert_eq!(
+            [
+                event::GSP_LOCKDOWN_NOTICE,
+                event::FECS_ERROR,
+                event::RECOVERY_ACTION,
+                event::TRIGGER_BUGCHECK,
+                event::PMU_HALTED,
+                event::ECC_POSSIBLE_ERR_FAST_PATH,
+            ],
+            [0x101c, 0x1021, 0x1022, 0x1023, 0x1029, 0x102a]
+        );
+        assert_eq!(func::ECC_NOTIFIER_WRITE_ACK, 0xca);
+    }
+
+    #[test]
+    fn silence_from_a_hung_channel_is_not_counted() {
+        let mut h = SessionHealth::new();
+        assert!(!h.timed_out());
+        h.expect_silence(true);
+        for _ in 0..5 {
+            assert!(!h.timed_out());
+        }
+        assert_eq!(h.unanswered(), 1);
+        assert!(!h.fatal());
+        h.expect_silence(false);
+        assert!(!h.timed_out());
+        assert!(h.timed_out());
+        assert!(h.fatal());
+        // A fatal state is not undone by expecting silence.
+        h.expect_silence(true);
+        assert!(h.gate().is_err());
+    }
+
+    #[test]
+    fn third_unanswered_request_in_a_row_is_fatal() {
+        let mut h = SessionHealth::new();
+        assert_eq!(h.gate(), Ok(()));
+        assert!(!h.timed_out());
+        assert!(!h.timed_out());
+        // An answer in between starts the run again.
+        h.answered();
+        assert!(!h.timed_out());
+        assert!(!h.timed_out());
+        assert_eq!(h.gate(), Ok(()));
+        assert!(h.timed_out());
+        assert_eq!(h.gate(), Err(NvStatus::RESET_REQUIRED));
+        assert_eq!(NvStatus::RESET_REQUIRED.0, 0x62);
+        // Reported once; an answer does not clear a fatal state.
+        assert!(!h.timed_out());
+        h.answered();
+        assert!(h.fatal());
+        assert_eq!(SessionHealth::new().gate(), Ok(()));
+    }
+
+    #[test]
+    fn a_fatal_event_refuses_without_any_timeout() {
+        let mut h = SessionHealth::new();
+        h.set_fatal();
+        assert_eq!(h.unanswered(), 0);
+        assert_eq!(h.gate(), Err(NvStatus::RESET_REQUIRED));
+    }
+
+    #[test]
+    fn only_d3_with_a_shutdown_action_on_the_adapter_unloads() {
+        let adapter = ADAPTER_HARDWARE_UID;
+        for action in 0..=7 {
+            let want = if (4..=6).contains(&action) {
+                PowerStep::ShutdownUnload
+            } else {
+                PowerStep::Record
+            };
+            assert_eq!(power_step(adapter, 4, action), want, "action {action}");
+            // A child device, and every state above D3, only records.
+            assert_eq!(power_step(0x100, 4, action), PowerStep::Record);
+            for state in 1..=3 {
+                assert_eq!(power_step(adapter, state, action), PowerStep::Record);
+            }
+        }
+        assert_eq!(gmcapi_cmd::UNLOAD_SHUTDOWN, 8);
+        assert_eq!(
+            gmcapi_cmd::UNLOAD_PM_TRANSITION | gmcapi_cmd::UNLOAD_MODE_2,
+            3
+        );
+        assert_eq!(
+            gmcapi_cmd::UNLOAD_PM_TRANSITION
+                | gmcapi_cmd::UNLOAD_MODE_2
+                | gmcapi_cmd::UNLOAD_HIBERNATE,
+            7
+        );
+    }
     #[test]
     fn recovery_event_is_bounded_by_both_declared_and_received_sizes() {
         let mut bytes = [0xa5; RPC_HEADER_BYTES + 64];
@@ -1715,5 +2314,241 @@ mod tests {
         let dec_rpc = RpcHeader::decode(raw).unwrap();
         assert_eq!(dec_rpc.length, (chunk.len() + RPC_HEADER_BYTES) as u32);
         assert_eq!(&raw[RPC_HEADER_BYTES..], &chunk);
+    }
+
+    #[test]
+    fn system_info_580_uses_amd_chipset_and_link_properties() {
+        // 580.178.04 _nv019449rm -> _nv000019rm -> _nv019483rm. The 790e
+        // LPC bridge takes precedence over a 14d8 host bridge (#260).
+        let mut s = GspSystemInfo {
+            console_mem_size: 0x0000_0001_0040_0000,
+            oor_arch: 3,
+            upstream_l0s_unsupported: true,
+            upstream_l1_unsupported: true,
+            upstream_address_valid: true,
+            fhb_bus_info: PciBusInfo {
+                device_id: 0x14d8,
+                vendor_id: 0x1022,
+                subdevice_id: 0x8809,
+                subvendor_id: 0x1043,
+                revision_id: 0x21,
+            },
+            hypervisor_type: 4,
+            host_page_size: 0x1000,
+            ..GspSystemInfo::default()
+        };
+        s.set_pcie_chipset(true, true, 0x2003_000a, |vendor, device| {
+            assert_eq!(vendor, 0x1022);
+            match device {
+                0x790e => Some((0x1043, 0x87c0)),
+                0x14d8 => Some((0x1043, 0x8809)),
+                _ => None,
+            }
+        });
+        let mut buf = [0u8; GSP_SET_SYSTEM_INFO_BYTES];
+        assert_eq!(s.encode(&mut buf).unwrap(), GSP_SET_SYSTEM_INFO_BYTES);
+        assert_eq!(rd_u32(&buf, 0x40), 0x0040_0000);
+        assert_eq!(rd_u32(&buf, 0x44), 0x0000_0001);
+        assert_eq!(buf[0x68], 3);
+        assert_eq!(rd_u64(&buf, 0x70), 0x0020_0800_2081);
+        assert_eq!(rd_u32(&buf, 0x78), 0x1042);
+        assert_eq!(buf[0x7c], 0);
+        assert_eq!(rd_u32(&buf, 0x80), 0x2003_000a);
+        assert_eq!(buf[0x84], 1);
+        assert_eq!(buf[0x85], 1);
+        assert_eq!(buf[0x89], 1);
+        assert_eq!(rd_u64(&buf, 0x8a), 0x1043_8809_1022_14d8);
+        assert_eq!(buf[0x92], 0x21);
+        assert_eq!(rd_u64(&buf, 0x94), 0x1043_87c0_1022_790e);
+        assert_eq!(buf[0x9c], 0);
+        assert_eq!(rd_u32(&buf, 0x344), 4);
+        assert_eq!(GspSystemInfo::decode(&buf).unwrap(), s);
+    }
+
+    #[test]
+    fn system_info_580_keeps_port_support_independent_of_chipset_setup() {
+        for (host, expected_class, expected_flags) in [
+            (0x9601, 0x1041, 0x81),
+            (0x9600, 0x1038, 0x281),
+            (0x14d8, 0x106a, 0x401),
+            (0x1480, 0, 1), // Unknown chipset falls back to the host IDs.
+        ] {
+            let mut s = GspSystemInfo::default();
+            s.fhb_bus_info.vendor_id = 0x1022;
+            s.fhb_bus_info.device_id = host;
+            for (l1, ltr, ports) in [
+                (false, false, 0),
+                (true, false, 0x2000),
+                (false, true, 0x0800_0000),
+                (true, true, 0x0800_2000),
+            ] {
+                s.set_pcie_chipset(l1, ltr, 0, |_, id| (id == host).then_some((0, 0)));
+                assert_eq!(s.chipset, expected_class);
+                assert_eq!(s.cl_pdb_properties, expected_flags | ports);
+                assert_eq!(s.chipset_id_info, s.fhb_bus_info);
+            }
+        }
+
+        // Hygon also has a 790e. Never apply the AMD setup by device ID alone.
+        let mut s = GspSystemInfo::default();
+        s.fhb_bus_info.vendor_id = 0x1d94;
+        s.fhb_bus_info.device_id = 0x790e;
+        s.set_pcie_chipset(false, false, 0, |_, _| unreachable!());
+        assert_eq!(s.cl_pdb_properties, 1);
+        assert_eq!(s.chipset, 0);
+    }
+
+    #[test]
+    fn r580_console_reservation_and_virtual_device_match_stock_rules() {
+        assert!(legacy_vga_console(0, true));
+        assert!(!legacy_vga_console(0, false));
+        assert!(!legacy_vga_console(0x30_0000, true));
+
+        // 64 KiB alignment and bare-metal vs passthrough behavior.
+        assert_eq!(reserved_console_size(0, false), 0);
+        assert_eq!(reserved_console_size(0, true), 0x4_0000);
+        assert_eq!(reserved_console_size(1, false), 0x1_0000);
+        assert_eq!(reserved_console_size(0x30_0001, true), 0x31_0000);
+
+        assert_eq!(reserved_console_size_r580(0, true, false), 0x4_0000);
+        assert_eq!(reserved_console_size_r580(0, false, false), 0);
+        assert_eq!(
+            reserved_console_size_r580(0x30_0000, true, false),
+            0x30_0000
+        );
+        // Under passthrough: no VGA text reservation, firmware console keeps its size.
+        assert_eq!(reserved_console_size_r580(0, true, true), 0);
+        assert_eq!(reserved_console_size_r580(0x30_0000, true, true), 0x30_0000);
+
+        // PMC_BOOT_1 virtual-device decoding (_nv031364rm).
+        assert_eq!(
+            is_virtual_device::<()>(0 << 16, || unreachable!()),
+            Ok(false)
+        );
+        assert_eq!(
+            is_virtual_device::<()>(3 << 16, || unreachable!()),
+            Ok(false)
+        );
+        assert_eq!(
+            is_virtual_device::<()>(2 << 16, || unreachable!()),
+            Ok(true)
+        );
+        assert_eq!(is_virtual_device::<()>(1 << 16, || Ok(0 << 12)), Ok(true));
+        for bits in 1u32..=3 {
+            assert_eq!(
+                is_virtual_device::<()>(1 << 16, || Ok(bits << 12)),
+                Ok(false)
+            );
+        }
+        assert_eq!(is_virtual_device(1 << 16, || Err(0x40u32)), Err(0x40));
+
+        // GspSystemInfo::set_r580_console_mem_size encodes +0x40 cleanly.
+        let mut s = GspSystemInfo::default();
+        s.set_r580_console_mem_size(false, false, 0, true, false);
+        assert_eq!(s.console_mem_size, 0x4_0000);
+        let mut wire = [0u8; GSP_SET_SYSTEM_INFO_BYTES];
+        s.encode(&mut wire).unwrap();
+        assert_eq!(rd_u64(&wire, 0x40), 0x4_0000);
+
+        // Passthrough clears VGA text reservation; virtual GPU or fused-off display clears all.
+        s.set_r580_console_mem_size(false, false, 0, true, true);
+        assert_eq!(s.console_mem_size, 0);
+        s.set_r580_console_mem_size(false, false, 0x30_0000, true, true);
+        assert_eq!(s.console_mem_size, 0x30_0000);
+        s.set_r580_console_mem_size(true, false, 0x30_0000, true, false);
+        assert_eq!(s.console_mem_size, 0);
+        s.set_r580_console_mem_size(false, true, 0x30_0000, true, false);
+        assert_eq!(s.console_mem_size, 0);
+    }
+
+    #[test]
+    fn r580_pack_and_unpack_message_roundtrip_and_checksum() {
+        let payload = [0x11u8, 0x22, 0x33, 0x44, 0x55];
+        let rpc = RpcHeader::request(func::GSP_RM_CONTROL, payload.len() as u32, 7, 0);
+        let mut frame = [0xa5u8; MSG_PAGE_BYTES];
+        let (total, elem_count) = pack_message(&mut frame, 42, &rpc, &payload).unwrap();
+        assert_eq!(
+            total,
+            MSG_ELEM_HEADER_BYTES + RPC_HEADER_BYTES + payload.len()
+        );
+        assert_eq!(elem_count, 1);
+        assert_eq!(message_checksum(&frame[..total]), 0);
+
+        let (seq, decoded, body) = unpack_message(&frame[..total]).unwrap();
+        assert_eq!(seq, 42);
+        assert_eq!(decoded, rpc);
+        assert_eq!(body, &payload);
+
+        // Corrupt a payload byte -> BadChecksum.
+        frame[MSG_ELEM_HEADER_BYTES + RPC_HEADER_BYTES] ^= 1;
+        assert_eq!(unpack_message(&frame[..total]), Err(Error::BadChecksum));
+        // Short buffer -> BufferTooSmall.
+        assert_eq!(unpack_message(&frame[..16]), Err(Error::BufferTooSmall));
+    }
+
+    #[test]
+    fn continuation_assembler_preserves_short_declared_span_gaps() {
+        // Primary frame declares 4 bytes but only delivers 2 -> later continuation must not shift.
+        let mut asm = ContinuationAssembler::new(0x1234, 7, 4);
+        let mut out = [0u8; 4];
+        let primary = RpcHeader::request(0x1234, 4, 7, 0);
+        assert!(!asm.push(&primary, b"AB", &mut out).unwrap());
+        let cont = RpcHeader::request(func::CONTINUATION_RECORD, 2, 8, 0);
+        assert!(!asm.push(&cont, b"CD", &mut out).unwrap());
+        assert!(!asm.is_complete());
+        assert_eq!(asm.received_bytes(), 2);
+        assert_eq!(&out[..2], b"AB");
+
+        // Short continuation keeps gap against later continuation.
+        let mut asm = ContinuationAssembler::new(0x1234, 20, 6);
+        let mut out = [0xee; 6];
+        let primary = RpcHeader::request(0x1234, 2, 20, 0);
+        assert!(!asm.push(&primary, b"AB", &mut out).unwrap());
+        let short_cont = RpcHeader::request(func::CONTINUATION_RECORD, 4, 21, 0);
+        assert!(!asm.push(&short_cont, b"CD", &mut out).unwrap());
+        let later_cont = RpcHeader::request(func::CONTINUATION_RECORD, 2, 22, 0);
+        assert!(!asm.push(&later_cont, b"EF", &mut out).unwrap());
+        assert!(!asm.is_complete());
+        assert_eq!(asm.received_bytes(), 4);
+        assert_eq!(&out, b"ABCD\xee\xee");
+
+        // Over-declared primary bytes remain incomplete even when out is already filled.
+        let mut asm = ContinuationAssembler::new(0x1234, 30, 4);
+        let mut out = [0u8; 4];
+        let primary = RpcHeader::request(0x1234, 6, 30, 0);
+        assert!(!asm.push(&primary, b"ABCD", &mut out).unwrap());
+        assert!(!asm.is_complete());
+        let cont = RpcHeader::request(func::CONTINUATION_RECORD, 2, 31, 0);
+        assert!(!asm.push(&cont, b"EF", &mut out).unwrap());
+        assert!(!asm.is_complete());
+        assert_eq!(asm.received_bytes(), 4);
+        assert_eq!(&out, b"ABCD");
+    }
+
+    #[test]
+    fn finish_input_only_accepts_header_only_and_rejects_truncated_prefix() {
+        // Transport-level error returns immediately without requiring a control header.
+        assert_eq!(
+            RmControlHeader::finish_input_only(NvStatus::TIMEOUT, &[]),
+            Ok(NvStatus::TIMEOUT)
+        );
+        // Headerless / truncated reply fails with Error::BufferTooSmall.
+        assert_eq!(
+            RmControlHeader::finish_input_only(NvStatus::OK, &[0u8; RM_CONTROL_HEADER_BYTES - 1]),
+            Err(Error::BufferTooSmall)
+        );
+        // Header-only NV_OK reply (0 echoed param bytes) succeeds.
+        let mut hdr_only = [0u8; RM_CONTROL_HEADER_BYTES];
+        hdr_only[8..12].copy_from_slice(&0x0080_2009u32.to_le_bytes());
+        assert_eq!(
+            RmControlHeader::finish_input_only(NvStatus::OK, &hdr_only),
+            Ok(NvStatus::OK)
+        );
+        // Non-zero RM status in header is returned verbatim.
+        hdr_only[12..16].copy_from_slice(&NvStatus::NOT_SUPPORTED.0.to_le_bytes());
+        assert_eq!(
+            RmControlHeader::finish_input_only(NvStatus::OK, &hdr_only),
+            Ok(NvStatus::NOT_SUPPORTED)
+        );
     }
 }

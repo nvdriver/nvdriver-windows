@@ -1,7 +1,7 @@
 # DirectML group: one small Conv+Relu+GlobalAveragePool+MatMul inference through onnxruntime-directml on the
 # NVIDIA adapter, compared with the CPU execution provider. The ONNX model is built by hand (no onnx package).
 import os, struct, sys
-from common import Results, hx, TOOLS, WORK, nvidia_adapter
+from common import Results, TOOLS, nvidia_adapter
 
 R = Results("directml")
 

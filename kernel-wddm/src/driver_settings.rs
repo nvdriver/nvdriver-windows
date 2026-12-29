@@ -165,7 +165,7 @@ unsafe fn query_value(key: Handle, name: &str) -> Option<Value> {
     Some(Value {
         kind: data.kind,
         len: data.len,
-        bytes: data.data[..4].try_into().unwrap(),
+        bytes: [data.data[0], data.data[1], data.data[2], data.data[3]],
     })
 }
 

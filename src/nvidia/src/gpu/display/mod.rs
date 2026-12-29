@@ -3,9 +3,15 @@
 //! scanline tracking, VSync/CRTC interrupts, DP-AUX, VRR/G-SYNC, and HDCP.
 
 pub mod dcb;
+#[path = "../display_channels.rs"]
+pub mod display_channels;
 pub mod dp_aux;
 pub mod hdcp;
+#[path = "../nvdisp_pushbuf.rs"]
+pub mod nvdisp_pushbuf;
+pub mod profile;
 pub mod vrr_gsync;
+pub use profile::*;
 
 use crate::gpu::MmioAccess;
 use dcb::{build_default_4k_edid, DcbDeviceType, DcbOutputEntry, MAX_DCB_OUTPUTS};
@@ -15,6 +21,8 @@ use vrr_gsync::VrrHeadState;
 
 /// Maximum simultaneous WDDM VidPn heads/sources (`NVDisplay` 4 heads).
 pub const MAX_DISPLAY_HEADS: usize = 4;
+/// `NV_PTOP` JTAG/display fuse register (`0x1373a0`, `_nv039060rm`).
+pub const REG_PDISP_FUSE_1373A0: u32 = 0x0013_73a0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DisplayMode {

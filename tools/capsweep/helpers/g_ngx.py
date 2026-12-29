@@ -5,8 +5,8 @@
 # GetCapabilityParameters and the NVSDK_NGX_Parameter vtable slot used for Get(const char*, int*) follow what public
 # open-source NGX loaders use. The group validates the ABI empirically (a bogus parameter name must fail while a
 # real one succeeds, and three typed getters must agree) and reports NOT TESTABLE HERE if that validation fails.
-import ctypes, glob, os, sys, time
-from common import Results, hx, guid, vcall, hr, failed, nvidia_adapter, WORK, c_void_p, c_uint, c_long, P
+import ctypes, glob, os, time
+from common import Results, hx, guid, vcall, hr, nvidia_adapter, WORK, c_void_p, c_uint, P
 
 R = Results("ngx")
 NGX_FAIL = {1: "FeatureNotSupported", 2: "PlatformError", 3: "FeatureAlreadyExists", 4: "FeatureNotFound",
@@ -208,7 +208,7 @@ if params:
     feature_test("ngx.dlss_ray_reconstruction", "SuperSamplingDenoising", "nvngx_dlssd.dll", "DLSS Ray Reconstruction")
 else:
     for cid in ("ngx.dlss_super_resolution", "ngx.dlss_frame_generation", "ngx.dlss_ray_reconstruction"):
-        R.add(cid, "FAIL" if ngx is not None else "FAIL", {}, "NGX did not initialise (see ngx.core_dll / ngx.d3d12_init)")
+        R.add(cid, "FAIL", {}, "NGX did not initialise (see ngx.core_dll / ngx.d3d12_init)")
 
 if ngx is not None and dev is not None:
     with R.test("ngx.shutdown") as t:

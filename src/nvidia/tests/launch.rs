@@ -219,6 +219,13 @@ fn no_grace_on_error_or_inactive_engine() {
             Read(FMC_ERROR, 22),
             Report(Observation::Scratch(22)),
         ],
+        vec![
+            Read(LO, 0),
+            Write(NV_PGSP_FALCON_OS, 0x9876),
+            Read(NV_PGSP_RISCV_CPUCTL, u32::MAX),
+            Read(FMC_ERROR, 23),
+            Report(Observation::Scratch(23)),
+        ],
     ] {
         let mut steps = pre.to_vec();
         steps.extend(last);

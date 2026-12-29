@@ -7,7 +7,7 @@
   <?endif?>
 
   <Product Id="*"
-           Name="nvdriver-windows (Pure-Rust NVIDIA WDDM 3.3 Driver)"
+           Name="nvdriver-windows (Pure-Rust NVIDIA WDDM Driver)"
            Language="1033"
            Version="$(var.ProductVersion)"
            Manufacturer="nvdriver-windows"
@@ -17,8 +17,8 @@
              Compressed="yes"
              InstallScope="perMachine"
              Platform="x64"
-             Description="nvdriver-windows Pure-Rust NVIDIA WDDM 3.3 Kernel Driver Installer"
-             Comments="Clean-room pure-Rust WDDM 3.3 driver (zero proprietary NVIDIA binaries)" />
+             Description="nvdriver-windows Pure-Rust NVIDIA WDDM Kernel Driver Installer"
+             Comments="Clean-room pure-Rust WDDM driver (zero proprietary NVIDIA binaries)" />
 
     <MajorUpgrade DowngradeErrorMessage="A newer version of [ProductName] is already installed." />
 
@@ -35,7 +35,7 @@
     <!-- Add/Remove Programs metadata -->
     <Property Id="ARPURLINFOABOUT" Value="https://github.com/nvdriver/nvdriver-windows" />
     <Property Id="ARPHELPLINK" Value="https://github.com/nvdriver/nvdriver-windows/issues" />
-    <Property Id="ARPCOMMENTS" Value="Pure-Rust clean-room NVIDIA WDDM 3.3 kernel-mode display driver." />
+    <Property Id="ARPCOMMENTS" Value="Pure-Rust clean-room NVIDIA WDDM kernel-mode display driver." />
 
     <!-- Standard consumer installer wizard UI -->
     <UIRef Id="WixUI_Minimal" />
@@ -71,7 +71,7 @@
       </Component>
     </ComponentGroup>
 
-    <Feature Id="ProductFeature" Title="nvdriver-windows WDDM 3.3 Driver" Level="1">
+    <Feature Id="ProductFeature" Title="nvdriver-windows WDDM Driver" Level="1">
       <ComponentGroupRef Id="DriverPackageComponents" />
     </Feature>
 

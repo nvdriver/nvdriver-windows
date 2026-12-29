@@ -38,6 +38,29 @@ pub struct Static {
     words: [u32; 3],
     owner_5486: bool,
     flag_616: bool,
+    /// Whole seconds since the adapter was started, for `GPU_UPTIME`. The caller sets it.
+    pub uptime_s: u32,
+    /// The two words of the per-device identifier (indices 0x23, 0x24), read by the
+    /// caller from the registers [`pdi_registers`] names. `None` on a chip whose
+    /// register pair is not known: both indices then go to the firmware as before.
+    pub pdi: Option<[u32; 2]>,
+}
+
+/// `NV_PMC_BOOT_0`. Bits 28:20 are the chip (architecture and implementation).
+pub const BOOT_0: u32 = 0;
+
+/// The registers host RM reads for indices 0x23 and 0x24 (low and high word of the
+/// identifier `nvidia-smi -q` prints as "GPU PDI"), by the value of [`BOOT_0`].
+///
+/// 621.47: cases `1404ad242` / `1404ad322` read one 32-bit register each (block offsets
+/// 0x344 / 0x348) and send nothing to the firmware. MEASURED on GB202 (chip 0x1b2,
+/// RTX 5090): `0x820344` / `0x820348` hold the two values stock returns; `0x21344` /
+/// `0x21348` are not readable there. The block base of other chips is not known (#157).
+pub const fn pdi_registers(boot0: u32) -> Option<[u32; 2]> {
+    match (boot0 >> 20) & 0x1ff {
+        0x1b2 => Some([0x0082_0344, 0x0082_0348]),
+        _ => None,
+    }
 }
 
 impl Static {
@@ -50,6 +73,8 @@ impl Static {
             ],
             owner_5486: config[CFG_OWNER_5486] != 0,
             flag_616: config[CFG_FLAG_616] != 0,
+            uptime_s: 0,
+            pdi: None,
         }
     }
 }
@@ -84,20 +109,28 @@ enum Case {
     Flag616,
     /// `1404adaa5` under V2 on a host that is not a guest.
     Internal,
+    /// `GPU_UPTIME` (0x1c). READ in the 620 source: host RM answers it as the seconds
+    /// since the GPU was initialised and never asks the firmware. Not read in the
+    /// 621.47 image and not in the stock capture (#235).
+    Uptime,
+    /// `1404ad242` (0x23), `1404ad322` (0x24): one register read each on a host that
+    /// knows the chip's register pair, else the firmware as before.
+    Pdi(usize),
     Underived,
 }
 
 const fn case(low: u32) -> Case {
     match low {
         0x00 | 0x03 | 0x07 | 0x1e | 0x30 | 0x3d | 0x48 => Case::Zero,
+        // `GPU_FLA_SYSMEM_CAPABILITY`. READ in the 620 source: host RM stores 0 (#235).
+        0x43 => Case::Zero,
+        0x1c => Case::Uptime,
         0x1f | 0x36 | 0x37 | 0x45 => Case::One,
         0x05 | 0x06 | 0x19 | 0x1d => Case::Unsupported,
         0x08..=0x11
         | 0x14..=0x17
         | 0x1a
         | 0x21
-        | 0x23
-        | 0x24
         | 0x26
         | 0x2e
         | 0x32
@@ -108,6 +141,8 @@ const fn case(low: u32) -> Case {
         0x01 => Case::Config(0),
         0x02 => Case::Config(1),
         0x1b => Case::Config(2),
+        0x23 => Case::Pdi(0),
+        0x24 => Case::Pdi(1),
         0x2a => Case::Internal,
         0x3b => Case::Owner5486,
         0x47 => Case::Flag616,
@@ -166,6 +201,7 @@ pub fn host_pass(
             Case::Unsupported => return Outcome::Done(NvStatus::NOT_SUPPORTED),
             Case::Config(word) if !selected => config.words[word],
             Case::One => 1,
+            Case::Uptime => config.uptime_s,
             Case::Owner5486 => u32::from(config.owner_5486),
             Case::Flag616 => u32::from(config.flag_616),
             Case::Internal => {
@@ -177,7 +213,10 @@ pub fn host_pass(
                 }
                 u32::from_le_bytes(word)
             }
-            Case::Firmware | Case::Config(_) => {
+            Case::Pdi(word) if !selected && config.pdi.is_some() => {
+                config.pdi.map_or(0, |pdi| pdi[word])
+            }
+            Case::Firmware | Case::Config(_) | Case::Pdi(_) => {
                 wr32(params, at, index | PHYSICAL);
                 physical = true;
                 0
@@ -219,6 +258,72 @@ mod tests {
 
     fn none(_: u32, _: &mut [u8; 4]) -> NvStatus {
         panic!("no internal control expected")
+    }
+
+    #[test]
+    fn uptime_and_fla_sysmem_are_answered_without_the_firmware() {
+        // `nvidia-smi -q` asks for GPU_UPTIME alone.
+        let mut cfg = config();
+        cfg.uptime_s = 7;
+        let mut p = list(&[0x1c]);
+        assert_eq!(host_pass(&mut p, cfg, none), Outcome::Done(NvStatus::OK));
+        assert_eq!(rd32(&p, 4), 0x1c);
+        assert_eq!(rd32(&p, 8), 7);
+        let mut p = list(&[0x43, 0x1c]);
+        assert_eq!(host_pass(&mut p, cfg, none), Outcome::Done(NvStatus::OK));
+        assert_eq!((rd32(&p, 4), rd32(&p, 8)), (0x43, 0));
+        assert_eq!((rd32(&p, 12), rd32(&p, 16)), (0x1c, 7));
+        // Beside a firmware entry only that entry is marked.
+        let mut p = list(&[0x1c, 0x23]);
+        assert_eq!(host_pass(&mut p, cfg, none), Outcome::Physical);
+        assert_eq!((rd32(&p, 4), rd32(&p, 8)), (0x1c, 7));
+        assert_eq!(rd32(&p, 12), 0x23 | PHYSICAL);
+    }
+
+    #[test]
+    fn pdi_words_come_from_the_registers_on_a_known_chip() {
+        // MEASURED on the RTX 5090: boot word, register pair and the two values.
+        assert_eq!(pdi_registers(0x1b20_00a1), Some([0x82_0344, 0x82_0348]));
+        let mut cfg = config();
+        cfg.pdi = Some([0x876b_b717, 0x4396_bf1b]);
+        cfg.uptime_s = 7;
+        // `nvidia-smi -q`: both words alone. Nothing goes to the firmware.
+        let mut p = list(&[0x23, 0x24]);
+        assert_eq!(host_pass(&mut p, cfg, none), Outcome::Done(NvStatus::OK));
+        assert_eq!((rd32(&p, 4), rd32(&p, 8)), (0x23, 0x876b_b717));
+        assert_eq!((rd32(&p, 12), rd32(&p, 16)), (0x24, 0x4396_bf1b));
+        // Bytes after the list are untouched.
+        assert!(p[20..].iter().all(|&b| b == 0xa5));
+        // One word alone, and in the other order.
+        let mut p = list(&[0x24]);
+        assert_eq!(host_pass(&mut p, cfg, none), Outcome::Done(NvStatus::OK));
+        assert_eq!((rd32(&p, 4), rd32(&p, 8)), (0x24, 0x4396_bf1b));
+        // Mixed with host entries and a firmware entry: only the firmware entry is marked.
+        let mut p = list(&[0x1c, 0x23, 0x08, 0x24, 0x1f]);
+        assert_eq!(host_pass(&mut p, cfg, none), Outcome::Physical);
+        assert_eq!((rd32(&p, 4), rd32(&p, 8)), (0x1c, 7));
+        assert_eq!((rd32(&p, 12), rd32(&p, 16)), (0x23, 0x876b_b717));
+        assert_eq!((rd32(&p, 20), rd32(&p, 24)), (0x08 | PHYSICAL, 0));
+        assert_eq!((rd32(&p, 28), rd32(&p, 32)), (0x24, 0x4396_bf1b));
+        assert_eq!((rd32(&p, 36), rd32(&p, 40)), (0x1f, 1));
+        // A selector field on the index is not derived for these cases: the firmware.
+        let mut p = list(&[0x0100_0023]);
+        assert_eq!(host_pass(&mut p, cfg, none), Outcome::Physical);
+        assert_eq!(rd32(&p, 4), 0x0100_0023 | PHYSICAL);
+    }
+
+    #[test]
+    fn pdi_words_go_to_the_firmware_on_any_other_chip() {
+        // GB203 (0x1b3), AD102 (0x192), TU104 (0x164), a bus-loss read and zero.
+        for boot0 in [0x1b30_00a1, 0x1920_00a1, 0x1640_00a1, u32::MAX, 0] {
+            assert_eq!(pdi_registers(boot0), None, "{boot0:#x}");
+        }
+        let cfg = config();
+        assert_eq!(cfg.pdi, None);
+        let mut p = list(&[0x23, 0x24]);
+        assert_eq!(host_pass(&mut p, cfg, none), Outcome::Physical);
+        assert_eq!((rd32(&p, 4), rd32(&p, 8)), (0x23 | PHYSICAL, 0));
+        assert_eq!((rd32(&p, 12), rd32(&p, 16)), (0x24 | PHYSICAL, 0));
     }
 
     #[test]

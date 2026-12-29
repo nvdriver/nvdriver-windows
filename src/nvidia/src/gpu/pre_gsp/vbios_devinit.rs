@@ -12,6 +12,98 @@ pub const PMU_IMAGE_TYPE_DEVINIT: u32 = 0x0b;
 /// Maximum DMA buffer size checked by `_nv000288rm` (`< 64 KiB`).
 pub const MAX_DEVINIT_DMA_BYTES: usize = 0x1_0000;
 
+/// Pascal chip families using the PMU Devinit cold-POST path (`GP102`–`GP108`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PascalDevinitChip {
+    Gp102,
+    Gp104,
+    Gp106,
+    Gp107,
+    Gp108,
+}
+
+impl PascalDevinitChip {
+    /// Map the supported Pascal `PMC_BOOT_0` architecture field, refusing bus faults.
+    pub const fn from_boot0(boot0: Option<u32>) -> Option<Self> {
+        let value = match boot0 {
+            Some(value) if value != u32::MAX && value >> 20 != 0xbad => value,
+            _ => return None,
+        };
+        match (value >> 20) & 0x1ff {
+            0x132 => Some(Self::Gp102),
+            0x134 => Some(Self::Gp104),
+            0x136 => Some(Self::Gp106),
+            0x137 => Some(Self::Gp107),
+            0x138 => Some(Self::Gp108),
+            _ => None,
+        }
+    }
+
+    /// Map a legacy [`LegacyChipId`](crate::gpu::chip_arch::LegacyChipId) that uses the Pascal PMU
+    /// Devinit cold-POST path (`GP102`–`GP108`).
+    pub const fn from_chip_id(chip: crate::gpu::chip_arch::LegacyChipId) -> Option<Self> {
+        use crate::gpu::chip_arch::LegacyChipId as ChipId;
+        match chip {
+            ChipId::Gp102 => Some(Self::Gp102),
+            ChipId::Gp104 => Some(Self::Gp104),
+            ChipId::Gp106 => Some(Self::Gp106),
+            ChipId::Gp107 => Some(Self::Gp107),
+            ChipId::Gp108 => Some(Self::Gp108),
+            _ => None,
+        }
+    }
+
+    pub const fn uses_gp107_sequence(self) -> bool {
+        matches!(self, Self::Gp107 | Self::Gp108)
+    }
+
+    /// Mapping from verified PCI device IDs to their expected Pascal `PMC_BOOT_0` architecture:
+    /// GTX 1080 Ti (`0x1b06`, GP102), GTX 1070 (`0x1b81`, GP104), Tesla P4 (`0x1bb3`, GP104),
+    /// and Quadro P400 (`0x1cb3`, GP107).
+    pub const fn verified_chip_for_device(device: u16) -> Option<Self> {
+        match device {
+            0x1b06 => Some(Self::Gp102),
+            0x1b81 | 0x1bb3 => Some(Self::Gp104),
+            0x1cb3 => Some(Self::Gp107),
+            _ => None,
+        }
+    }
+
+    pub const fn is_verified_device(device: u16) -> bool {
+        Self::verified_chip_for_device(device).is_some()
+    }
+
+    pub const fn matches_verified_device(self, device: u16) -> bool {
+        matches!(
+            Self::verified_chip_for_device(device),
+            Some(expected) if expected as u8 == self as u8
+        )
+    }
+}
+
+/// GeForce GTX 1080 device IDs (desktop `0x1b80`, mobile `0x1ba0`, Max-Q `0x1be0`).
+pub const GTX_1080_DEVICES: [u16; 3] = [0x1b80, 0x1ba0, 0x1be0];
+
+pub const fn is_gtx_1080(device: u16) -> bool {
+    device == GTX_1080_DEVICES[0] || device == GTX_1080_DEVICES[1] || device == GTX_1080_DEVICES[2]
+}
+
+/// Whether the Pascal PMU cold-POST path admits this device and live `PMC_BOOT_0` identity.
+pub const fn cold_post_admitted(
+    device: u16,
+    chip: PascalDevinitChip,
+    allow_unverified: bool,
+) -> bool {
+    if is_gtx_1080(device) {
+        return false;
+    }
+    if PascalDevinitChip::is_verified_device(device) {
+        chip.matches_verified_device(device)
+    } else {
+        allow_unverified
+    }
+}
+
 /// Parsed VBIOS PCI Expansion ROM / BIT summary.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct VbiosRomInfo {

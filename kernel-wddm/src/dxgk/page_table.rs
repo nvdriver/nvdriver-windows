@@ -158,9 +158,12 @@ pub(super) unsafe fn apply(
         if active
             && (end > 4096
                 || table & 7 != 0
-                || table
-                    .checked_add(end)
-                    .is_none_or(|end| end > segments::local_bytes(ctx.adapter.bar1.size)))
+                || table.checked_add(end).is_none_or(|end| {
+                    end > segments::local_bytes(segments::local_span(
+                        ctx.adapter.bar1.size,
+                        ctx.fb_bytes,
+                    ))
+                }))
         {
             return Err(NtStatus::INVALID_PARAMETER);
         }
@@ -266,8 +269,9 @@ pub(super) unsafe fn flush(
             .read()
     };
     // native_preemption_for_model derives these fields from the probed
-    // GB202 boot identity. Other capability combinations need their own
-    // verified producer. Never turn a missing channel into a BAR0 flush.
+    // architecture, so every Blackwell2 chip passes. Older architectures need
+    // their own verified producer. Never turn a missing channel into a BAR0
+    // flush. dxgmms2 bugchecks 0x10E (0xB) on any failure returned here.
     if !ctx.preemption_caps.architecture_1b0 || !ctx.preemption_caps.wide_signal {
         return Err(NtStatus::NOT_SUPPORTED.raw());
     }

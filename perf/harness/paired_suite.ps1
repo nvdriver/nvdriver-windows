@@ -16,14 +16,15 @@
 
     and writes <OutRoot>\<label>\ (default C:\Temp\bench): log.txt, meta.json (driver, hashes, display), the game
     reports, .3dmark-result files, events.json (display/driver/application errors during the
-    suite) and DONE. log.txt has the channel slot count before each run; a failed run also leaves
+    suite) and DONE. log.txt has the channel slot count before each run; a failed game also leaves
     <workload>_<tag>-fail-{klog,slots,processes,3dmark-log}.txt. Per workload: one warm-up run (discarded; the only run with screenshots),
-    then <reps> scored runs, 20 s apart.
+    then <reps> scored runs, 20 s apart. CUDA runs write JSON and a separate .err file.
 
     Workloads: cp   Cyberpunk 2077 built-in benchmark (report JSON + frames.csv)
                wk   Black Myth: Wukong Benchmark Tool (result screen captured as PNG)
                sn   3DMark Steel Nomad, DX12
                sbe  3DMark Solar Bay Extreme, Vulkan     sbedx  same test, DX12
+               fill CUDA integer fill (Gelem/s)         dtoh  CUDA pageable readback (GB/s)
 
     Preconditions it enforces: unlocked session, exactly one active display (the 1920x1080@60 MTT
     virtual display), no leftover benchmark processes. Steam must be running and the games set to
@@ -103,13 +104,24 @@ function Slots {
   "$n/$([BitConverter]::ToUInt32($b, 4)) " + (($per.GetEnumerator() | sort Value -Descending | % { "$($_.Key):$($_.Value)" }) -join ' ')
 }
 # ---- paired benchmark suite (runs in the interactive session; lib.ps1 is prepended) ----
-$cfg = gc $Config -raw | ConvertFrom-Json
-$label = $cfg.label; $workloads = @($cfg.workloads); $reps = [int]$cfg.reps
-if ($reps -lt 1) { throw 'reps must be at least 1' }
+$cfg = Get-Content -LiteralPath $Config -Raw -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop
+$label = $cfg.label; $workloads = @($cfg.workloads); $reps = $cfg.reps
+if ($label -isnot [string] -or $label -notmatch '^[A-Za-z0-9_-][A-Za-z0-9_.-]*\z' -or
+    $label.EndsWith('.') -or $label -match '^(CON|PRN|AUX|NUL|COM\d|LPT\d)(\.|\z)') { throw 'Invalid suite label' }
+if (($reps -isnot [int] -and $reps -isnot [long]) -or $reps -lt 1 -or $reps -gt [int]::MaxValue) { throw 'Invalid reps' }
+if (-not $workloads.Count -or @($workloads | Sort-Object -Unique).Count -ne $workloads.Count) { throw 'Missing or duplicate workload' }
+foreach ($w in $workloads) {
+  if ($w -isnot [string] -or $w -cnotmatch '^(cp|wk|sn|sbe|sbedx|fill|dtoh)\z') { throw 'Unknown workload' }
+}
 # "warmup": false skips the discarded warm-up run (quick checks only; published runs keep it).
-$warmup = -not ($cfg.PSObject.Properties.Name -contains 'warmup' -and $cfg.warmup -eq $false)
-$out = Join-Path $OutRoot $label; New-Item -ItemType Directory -Force $out | Out-Null
-function Log($m){ Add-Content "$out\log.txt" ("{0} {1}" -f (Get-Date -Format 'HH:mm:ss'), $m) }
+$warmup = $true
+if ($cfg.PSObject.Properties.Name -contains 'warmup') {
+  if ($cfg.warmup -isnot [bool]) { throw 'warmup must be a boolean' }
+  $warmup = $cfg.warmup
+}
+$out = Join-Path $OutRoot $label
+$out = (New-Item -ItemType Directory -Path $out -ErrorAction Stop).FullName
+function Log($m){ Add-Content -LiteralPath "$out\log.txt" ("{0} {1}" -f (Get-Date -Format 'HH:mm:ss'), $m) -ErrorAction Stop }
 function Fail($m){ Log "FAIL $m"; Set-Content "$out\DONE" "FAIL $m"; exit 1 }
 # What a failed workload leaves behind, saved before anything is cleaned up: kernel log, channel
 # slots, processes with their CPU times, the end of 3DMark's own log.
@@ -124,31 +136,42 @@ $cpSettings = "$env:LOCALAPPDATA\CD Projekt Red\Cyberpunk 2077\UserSettings.json
 $wkSettings = "$steam\Black Myth Wukong Benchmark Tool\b1\Saved\Config\Windows\GameUserSettings.ini"
 
 function Preflight {
-  Get-Process gamingservicestcui,XboxPcApp,CrashReporter,Cyberpunk2077,b1-Win64-Shipping,3DMark,javaw,SystemSettings -ea 0 | Stop-Process -Force -ea 0
+  if (Get-Process CrashReporter,Cyberpunk2077,b1-Win64-Shipping,3DMark -ea 0) { Fail 'Close existing benchmark processes first' }
   if (Get-Process LogonUI -ea 0) { Fail 'LogonUI running (locked)' }
   $scr = [System.Windows.Forms.Screen]::AllScreens
   if ($scr.Count -ne 1 -or $scr[0].Bounds.Width -ne 1920 -or $scr[0].Bounds.Height -ne 1080) { Fail "screens: $($scr | % { $_.DeviceName + $_.Bounds })" }
   $att = ([DD]::List() -split "`n") | ? { $_ -match 'attached=True' }
   if (@($att).Count -ne 1 -or $att -notmatch 'MTT1337' -or $att -notmatch '1920x1080@60') { Fail "display: $att" }
-  $gpu = Get-CimInstance Win32_VideoController | ? Name -match '5090'
+  $gpu = @(Get-CimInstance Win32_VideoController | ? Name -match '^NVIDIA GeForce RTX (5090|5070 Ti)( \(nvdriver-windows\))?$')
+  if ($gpu.Count -ne 1) { Fail 'expected one supported NVIDIA adapter' }
+  $gpu = $gpu[0]
+  $key = (Get-PnpDeviceProperty -InstanceId $gpu.PNPDeviceID -KeyName DEVPKEY_Device_Driver -ErrorAction Stop).Data
+  $umd = @((Get-ItemProperty -LiteralPath ("HKLM:\SYSTEM\CurrentControlSet\Control\Class\" + $key) -ErrorAction Stop).UserModeDriverName)
+  if (-not (Valid-Umd $umd)) { Fail 'Unexpected D3D user-mode drivers' }
   $meta = [ordered]@{
-    label = $label; reps = $reps; workloads = $workloads; started = (Get-Date -Format o); gpu = $gpu.Name; driver_version = $gpu.DriverVersion
+    label = $label; reps = $reps; workloads = $workloads; warmup = $warmup; started = (Get-Date -Format o); gpu = $gpu.Name; driver_version = $gpu.DriverVersion
     boot = (Get-CimInstance Win32_OperatingSystem).LastBootUpTime.ToString('o'); os = (Get-CimInstance Win32_OperatingSystem).Version
     display = "$att".Trim()
     kmd = (Get-CimInstance Win32_SystemDriver | ? { $_.Name -match '^(nvlddmkm|nvdriver_wddm)$' -and $_.State -eq 'Running' } | % { $p = $_.PathName -replace '^\\\?\?\\',''; "$($_.Name) $p sha256=$((Get-FileHash $p).Hash)" })
-    umd = ((Get-ItemProperty ("HKLM:\SYSTEM\CurrentControlSet\Control\Class\" + (Get-PnpDeviceProperty -InstanceId $gpu.PNPDeviceID -KeyName DEVPKEY_Device_Driver).Data)).UserModeDriverName | select -First 1)
+    umd = $umd[0]; umd_sha256 = (Get-FileHash -LiteralPath $umd[0] -ErrorAction Stop).Hash
+    cuda_sha256 = if ($workloads -contains 'fill' -or $workloads -contains 'dtoh') {
+      (Get-FileHash -LiteralPath "$env:SystemRoot\System32\nvcuda.dll" -ErrorAction Stop).Hash
+    }
     cp_settings_sha256 = (Get-FileHash $cpSettings).Hash; wk_settings_sha256 = (Get-FileHash $wkSettings).Hash
     hags = (Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\GraphicsDrivers' -ea 0).HwSchMode
     power_plan = (powercfg /getactivescheme)
     channel_slots = (Slots)
-    nvidia_smi = (cmd /c 'nvidia-smi --query-gpu=driver_version,memory.total,temperature.gpu,power.draw,clocks.gr,pstate --format=csv,noheader 2>&1' | select -First 1)
+    nvidia_smi = if (Test-Path -LiteralPath "$env:SystemRoot\System32\nvidia-smi.exe") {
+      $smi = Run-Bounded "$env:SystemRoot\System32\nvidia-smi.exe" '--query-gpu=driver_version,memory.total,temperature.gpu,power.draw,clocks.gr,pstate --format=csv,noheader' 10000
+      if ($smi.code -eq 0) { $smi.stdout.Trim() }
+    }
   }
-  $meta | ConvertTo-Json | Set-Content "$out\meta.json"
+  $meta | ConvertTo-Json | Set-Content "$out\meta.json" -Encoding UTF8 -ErrorAction Stop
   Log "PREFLIGHT ok driver=$($gpu.DriverVersion) $($gpu.Name)"
 }
 
 function Run-CP($tag) {
-  Get-Process CrashReporter,Cyberpunk2077,REDEngineErrorReporter -ea 0 | Stop-Process -Force
+  if (Get-Process CrashReporter,Cyberpunk2077,REDEngineErrorReporter -ea 0) { return $false }
   $wd = "$steam\Cyberpunk 2077\bin\x64"; $r = "$env:USERPROFILE\Documents\CD Projekt Red\Cyberpunk 2077\benchmarkResults"
   $before = @(ls $r -Directory -ea 0 | % Name); $t0 = Get-Date
   Start-Process "$wd\Cyberpunk2077.exe" -ArgumentList '-benchmark','--launcher-skip','-skipStartScreen' -WorkingDirectory $wd
@@ -156,9 +179,9 @@ function Run-CP($tag) {
   while (((Get-Date)-$t0).TotalSeconds -lt 240 -and -not $found) {
     Start-Sleep 3; $el = ((Get-Date)-$t0).TotalSeconds
     # The game must own the foreground (no taskbar over the borderless window) before the timed scene starts.
-    if (-not $focused -and $el -ge 15) { $focused = Focus 'Cyberpunk2077'; if ($focused) { MoveTo 1919 1079; Start-Sleep 1; Log "cp $tag $(Fg)" } }
+    if (-not $focused -and $el -ge 15) { $focused = Focus 'Cyberpunk2077'; if ($focused) { MoveTo 1919 1079; Start-Sleep 1; Log "cp $tag focused" } }
     if ($tag -eq 'warm' -and $shots.Count -and $el -ge $shots[0]) { MoveTo 1919 1079; Snap "$out\cp_shot_$($shots[0]).png"; $shots = @($shots | select -Skip 1) }
-    if (Get-Process CrashReporter -ea 0) { Log "cp $tag CRASH at $([int]$el)s"; Get-Process CrashReporter,Cyberpunk2077 -ea 0 | Stop-Process -Force; return $false }
+    if (Get-Process CrashReporter -ea 0) { Log "cp $tag CRASH at $([int]$el)s"; return $false }
     # The game exits right after writing its report, so "process gone" is only a failure if
     # the report is still missing when looked for after the exit was seen.
     $gone = -not (Get-Process Cyberpunk2077 -ea 0)
@@ -167,14 +190,16 @@ function Run-CP($tag) {
   }
   if (-not $found) { Log "cp $tag TIMEOUT"; Get-Process Cyberpunk2077 -ea 0 | Stop-Process -Force; return $false }
   Start-Sleep 3
-  Copy-Item "$($found.FullName)\summary.json" "$out\cp_$tag.json"; Copy-Item "$($found.FullName)\frames.csv" "$out\cp_$tag-frames.csv" -ea 0
+  Copy-Item "$($found.FullName)\summary.json" "$out\cp_$tag.json" -ErrorAction Stop
+  Copy-Item "$($found.FullName)\frames.csv" "$out\cp_$tag-frames.csv" -ErrorAction Stop
   $j = (gc "$out\cp_$tag.json" -raw | ConvertFrom-Json).Data
   Log ("cp $tag avg={0:F3} min={1:F3} max={2:F3} frames={3}" -f $j.averageFps,$j.minFps,$j.maxFps,$j.frameNumber)
   Get-Process Cyberpunk2077 -ea 0 | Stop-Process -Force; return $true
 }
 
 function Run-WK($tag) {
-  Get-Process b1-Win64-Shipping -ea 0 | Stop-Process -Force; Start-Sleep 2
+  if (Get-Process b1-Win64-Shipping -ea 0) { return $false }
+  Start-Sleep 2
   Start-Process 'steam://rungameid/3132990'
   $n = 0; while ($n -lt 90 -and -not (Get-Process b1-Win64-Shipping -ea 0 | ? { $_.MainWindowHandle -ne 0 })) { Start-Sleep 2; $n++ }
   if ($n -ge 90) { Log "wk $tag no window"; return $false }
@@ -218,29 +243,85 @@ function Run-3DM($test, $tag) {
     if ($el -gt 45 -and -not $new -and -not (Get-Process $pn -ea 0) -and $el -gt 200) { break }
   }
   if (-not $new) { Snap "$out\${test}_$tag-fail.png"; Log "$test $tag NO RESULT"; return $false }
-  Start-Sleep 4; Copy-Item $new.FullName "$out\${test}_$tag.3dmark-result"; Log "$test $tag $($new.Name)"
+  Start-Sleep 4; Copy-Item $new.FullName "$out\${test}_$tag.3dmark-result" -ErrorAction Stop; Log "$test $tag $($new.Name)"
   if ($tag -eq 'warm') { Start-Sleep 6; Snap "$out\${test}_resultpage.png" }
   return $true
 }
 
-Preflight
+function Valid-Umd($paths) {
+  return ($paths.Count -eq 4 -and $paths[0] -match '^[A-Z]:\\.+\\nvldumdx\.dll\z' -and
+          @($paths | Where-Object { $_ -ne $paths[0] }).Count -eq 0)
+}
+
+function Run-Bounded($exe, $arguments, $timeoutMs) {
+  $p = $null
+  try {
+    $info = New-Object System.Diagnostics.ProcessStartInfo
+    $info.FileName = $exe
+    $info.Arguments = $arguments
+    $info.UseShellExecute = $false
+    $info.RedirectStandardOutput = $true
+    $info.RedirectStandardError = $true
+    $p = [Diagnostics.Process]::Start($info)
+    $stdout = $p.StandardOutput.ReadToEndAsync()
+    $stderr = $p.StandardError.ReadToEndAsync()
+    if (-not $p.WaitForExit($timeoutMs)) { Log 'Process timeout'; $p.Kill(); throw 'Process timeout' }
+    if (-not $stdout.Wait(2000) -or -not $stderr.Wait(2000)) { throw 'Output timeout' }
+    return @{code=$p.ExitCode; stdout=$stdout.Result; stderr=$stderr.Result}
+  } finally { if ($p) { $p.Dispose() } }
+}
+
+function Run-Cuda($test, $tag) {
+  $base = Join-Path $out "${test}_$tag"
+  $helper = Join-Path $PSScriptRoot 'cuda_suite.py'
+  try {
+    $python = (Get-Command python.exe -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
+    $result = Run-Bounded $python "-I `"$helper`" $test $tag" 120000
+    [IO.File]::WriteAllText("$base.err", $result.stderr)
+    if ($result.code -ne 0 -or $result.stderr -or -not $result.stdout) { return $false }
+    $row = $result.stdout | ConvertFrom-Json -ErrorAction Stop
+    if ($row.test -cne $test -or $row.tag -cne $tag -or $row.ns.Count -ne 9) { return $false }
+    [IO.File]::WriteAllText("$base.json", $result.stdout)
+    return $true
+  } catch { Log "$test $tag runner error"; return $false }
+}
+
 $evStart = Get-Date
+Preflight
 # A timeout, crash or missing result is a stop signal: nothing is retried, the remaining
 # workloads are not started, and the suite reports FAIL so the cause is inspected first.
 $failed = $null
 foreach ($w in $workloads) {
-  $tags = @(if ($warmup) { 'warm' }) + (1..$reps | % { "r$_" })
-  foreach ($tag in $tags) {
+  for ($i = [int](-not $warmup); $i -le $reps; $i++) {
+    $tag = if ($i) { "r$i" } else { 'warm' }
     Log "$w $tag slots $(Slots)"
-    $ok = switch ($w) { 'cp' { Run-CP $tag } 'wk' { Run-WK $tag } 'sn' { Run-3DM 'sn' $tag } 'sbe' { Run-3DM 'sbe' $tag } 'sbedx' { Run-3DM 'sbedx' $tag } default { Log "unknown workload $w"; $false } }
-    if (-not $ok) { Diag "${w}_$tag-fail"; $failed = "$w $tag"; break }
+    $ok = switch ($w) {
+      'cp' { Run-CP $tag }
+      'wk' { Run-WK $tag }
+      'sn' { Run-3DM 'sn' $tag }
+      'sbe' { Run-3DM 'sbe' $tag }
+      'sbedx' { Run-3DM 'sbedx' $tag }
+      'fill' { Run-Cuda 'fill' $tag }
+      'dtoh' { Run-Cuda 'dtoh' $tag }
+      default { Log "unknown workload $w"; $false }
+    }
+    if ($ok -isnot [bool] -or -not $ok) {
+      if ($w -notin 'fill','dtoh') { Diag "${w}_$tag-fail" }
+      $failed = "$w $tag"; break
+    }
     Start-Sleep 20
   }
   if ($failed) { break }
 }
-Get-Process 3DMark,javaw,Cyberpunk2077,b1-Win64-Shipping -ea 0 | Stop-Process -Force
-$ev = Get-WinEvent -FilterHashtable @{LogName='System'; StartTime=$evStart} -ea 0 | ? { $_.Id -in 4101,4116,4117 -or ($_.ProviderName -match 'nvlddmkm|nvdriver|Display' -and $_.Level -le 3) }
-$app = Get-WinEvent -FilterHashtable @{LogName='Application'; StartTime=$evStart; Level=2} -ea 0 | ? { $_.Message -match 'dwm\.exe|Cyberpunk|b1-Win64|3DMark(SteelNomad|SolarBay)' }
-@{ system_display_events = @($ev | % { "$($_.TimeCreated.ToString('o')) $($_.Id) $($_.ProviderName)" }); app_errors = @($app | % { "$($_.TimeCreated.ToString('o')) $($_.Id) " + $_.Message.Substring(0,[math]::Min(160,$_.Message.Length)) }); logonui = @(Get-Process LogonUI -ea 0).Count; finished = (Get-Date -Format o) } | ConvertTo-Json | Set-Content "$out\events.json"
+if ($workloads -match '^s') { Get-Process 3DMark -ea 0 | Stop-Process -Force }
+function SuiteEvents($filter) {
+  try { Get-WinEvent -FilterHashtable $filter -ErrorAction Stop }
+  catch { if ($_.FullyQualifiedErrorId -notlike 'NoMatchingEventsFound*') { Fail 'Event log query failed' } }
+}
+$ev = @(SuiteEvents @{LogName='System'; StartTime=$evStart} | ? { $_.Id -in 4101,4116,4117 -or ($_.ProviderName -match 'nvlddmkm|nvdriver|Display' -and $_.Level -le 3) })
+$app = @(SuiteEvents @{LogName='Application'; StartTime=$evStart; Level=1,2} | ? { $_.Message -match 'dwm\.exe|Cyberpunk|b1-Win64|3DMark|python\.exe' })
+$locked = @(Get-Process LogonUI -ea 0).Count
+@{ system_display_events = @($ev | % { "$($_.TimeCreated.ToString('o')) $($_.Id) $($_.ProviderName)" }); app_errors = @($app | % { "$($_.TimeCreated.ToString('o')) $($_.Id) $($_.ProviderName)" }); logonui = $locked; finished = (Get-Date -Format o) } | ConvertTo-Json | Set-Content -LiteralPath "$out\events.json" -Encoding UTF8 -ErrorAction Stop
+if ($ev.Count -or $app.Count -or $locked) { Fail 'Unclean events or locked session' }
 if ($failed) { Log "SUITE FAILED at $failed"; Set-Content "$out\DONE" "FAIL $failed"; exit 1 }
 Log "SUITE DONE"; Set-Content "$out\DONE" 'OK'

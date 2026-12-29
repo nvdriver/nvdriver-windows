@@ -183,7 +183,9 @@ impl DeviceResources {
     /// 141936750 stops decoding after the sixth relevant descriptor.
     #[inline(never)]
     pub(crate) unsafe fn decode(&mut self) -> Result<(), NtStatus> {
-        self.ranges.fill(Range::default());
+        for range in &mut self.ranges {
+            *range = core::hint::black_box(Range::default());
+        }
         if self.list.is_null() {
             return Err(NtStatus::INSUFFICIENT_RESOURCES);
         }
@@ -223,7 +225,9 @@ impl DeviceResources {
             unsafe { ExFreePoolWithTag(self.path.buffer.cast(), TAG) };
             self.path = UnicodeString::empty();
         }
-        self.ranges.fill(Range::default());
+        for range in &mut self.ranges {
+            *range = core::hint::black_box(Range::default());
+        }
     }
 }
 

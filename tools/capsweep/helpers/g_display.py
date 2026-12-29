@@ -1,9 +1,8 @@
 # WDDM adapter queries (D3DKMTQueryAdapterInfo, read-only) and the display-side capability list.
 # Display features that need a physical sink on an NVIDIA head are listed as NOT TESTABLE HERE with the measured
 # reason (what is attached to the NVIDIA adapter); nothing is guessed.
-import ctypes, sys
-from common import (Results, hx, vcall, failed, release, dxgi_adapters, nvidia_adapter, adesc_dict,
-                    c_void_p, c_uint, c_long, c_uint64, P)
+import ctypes
+from common import (Results, hx, vcall, release, dxgi_adapters, nvidia_adapter, c_void_p, c_uint, c_long, c_uint64, P)
 
 R = Results("display")
 gdi = ctypes.windll.gdi32
@@ -114,7 +113,7 @@ with R.test("display.attached_outputs") as t:
         i += 1
     t.ev["desktop_display_devices"] = devs
     per = []
-    for idx, a, ad in dxgi_adapters():
+    for _idx, a, ad in dxgi_adapters():
         outs = []
         k = 0
         while True:

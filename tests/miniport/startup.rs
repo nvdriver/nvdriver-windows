@@ -533,3 +533,47 @@ fn startup_uses_the_advertised_paging_ordinal_for_all_its_members() {
         ));
     });
 }
+
+/// D3 for a shutdown, restart or power-off unloads GSP-RM; D3 for sleep or
+/// hibernate, and every other state, only records. The DDI succeeds either
+/// way, and StopDevice still completes afterwards.
+#[test]
+fn only_a_shutdown_d3_on_the_adapter_ends_the_session() {
+    const ADAPTER: u32 = 0xffff_ffff;
+    for action in 0..=7u32 {
+        with_adapter(|ctx| {
+            let device: *mut WddmAdapterContext = from_mut(ctx);
+            assert_eq!(begin(ctx), Ok(true));
+            assert!(!ctx.gsp_session.is_null());
+            let ready = |ctx: &WddmAdapterContext| unsafe { (*ctx.gsp_session).ready };
+            unsafe { (*ctx.gsp_session).ready = true };
+            // A child device, and D0..D2 on the adapter, change nothing.
+            assert_eq!(
+                unsafe { dxgk_ddi_set_power_state(device.cast(), 0x100, 4, action) },
+                0
+            );
+            for state in 1..=3 {
+                assert_eq!(
+                    unsafe { dxgk_ddi_set_power_state(device.cast(), ADAPTER, state, action) },
+                    0
+                );
+            }
+            assert!(ready(ctx), "action {action}");
+            assert_eq!(
+                unsafe { dxgk_ddi_set_power_state(device.cast(), ADAPTER, 4, action) },
+                0
+            );
+            assert_eq!(ready(ctx), !(4..=6).contains(&action), "action {action}");
+            // D0 afterwards uses no dead session and does not revive it.
+            assert_eq!(
+                unsafe { dxgk_ddi_set_power_state(device.cast(), ADAPTER, 1, 0) },
+                0
+            );
+            assert_eq!(ready(ctx), !(4..=6).contains(&action));
+            unsafe { (*ctx.gsp_session).ready = false };
+            assert_eq!(unsafe { dxgk_ddi_stop_device(device.cast()) }, 0);
+            assert_eq!(unsafe { stop_runtime(device) }, 0);
+            unsafe { GspRuntimeSession::destroy(ctx.gsp_session) };
+        });
+    }
+}

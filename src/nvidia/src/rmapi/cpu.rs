@@ -28,11 +28,7 @@ impl CpuInfo {
         if out.len() < 0x6c {
             return NvStatus::INVALID_ARGUMENT;
         }
-        for (slot, value) in out[..32].as_chunks_mut::<4>().0.iter_mut().zip(self.first) {
-            slot.copy_from_slice(&value.to_le_bytes());
-        }
-        out[32..0x54].copy_from_slice(&self.name);
-        out[0x54..0x58].copy_from_slice(&self.family.to_le_bytes());
+        self.write_private_prefix(&mut out[..0x58]);
         out[0x58..0x5c].copy_from_slice(&self.model.to_le_bytes());
         out[0x5c] = self.stepping;
         out[0x60..0x64].copy_from_slice(&self.leaf4_cores.to_le_bytes());
@@ -40,6 +36,21 @@ impl CpuInfo {
         out[0x64] = 0;
         out[0x68..0x6c].fill(0);
         NvStatus::OK
+    }
+
+    /// 621.47 `0x14195db60` (`parity.md` A04): writes the first `0x58` bytes of
+    /// `NV0000_CTRL_CMD_SYSTEM_GET_CPU_INFO` (`type` through `family`) into
+    /// `KMTQAITYPE_UMDRIVERPRIVATE +0x1573..+0x15cb`.
+    #[inline(never)]
+    pub fn write_private_prefix(&self, out: &mut [u8]) {
+        if out.len() < 0x58 {
+            return;
+        }
+        for (slot, value) in out[..32].as_chunks_mut::<4>().0.iter_mut().zip(self.first) {
+            slot.copy_from_slice(&value.to_le_bytes());
+        }
+        out[32..0x54].copy_from_slice(&self.name);
+        out[0x54..0x58].copy_from_slice(&self.family.to_le_bytes());
     }
 
     pub(super) fn adapter_words(&self) -> [u32; 2] {

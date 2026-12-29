@@ -28,6 +28,88 @@ pub(crate) fn check(bytes: &[u8], expected: usize) -> Result<(), WireError> {
     }
 }
 
+/// Panic-free little-endian wire byte helpers whose bulk zero/copy avoid LLVM `memset`/`memcpy`
+/// lowering in `#![no_std]` kernel builds (mirroring `nv_win_core::le::idx`).
+pub(crate) mod wire {
+    #[inline]
+    pub fn u16(bytes: &[u8], off: usize) -> u16 {
+        u16::from_le_bytes([bytes[off], bytes[off + 1]])
+    }
+
+    #[inline]
+    pub fn u32(bytes: &[u8], off: usize) -> u32 {
+        u32::from_le_bytes([bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]])
+    }
+
+    #[inline]
+    pub fn u64(bytes: &[u8], off: usize) -> u64 {
+        u64::from_le_bytes([
+            bytes[off],
+            bytes[off + 1],
+            bytes[off + 2],
+            bytes[off + 3],
+            bytes[off + 4],
+            bytes[off + 5],
+            bytes[off + 6],
+            bytes[off + 7],
+        ])
+    }
+
+    #[inline]
+    pub fn put_u16(bytes: &mut [u8], off: usize, v: u16) {
+        let b = v.to_le_bytes();
+        bytes[off] = b[0];
+        bytes[off + 1] = b[1];
+    }
+
+    #[inline]
+    pub fn put_u32(bytes: &mut [u8], off: usize, v: u32) {
+        let b = v.to_le_bytes();
+        bytes[off] = b[0];
+        bytes[off + 1] = b[1];
+        bytes[off + 2] = b[2];
+        bytes[off + 3] = b[3];
+    }
+
+    #[inline]
+    pub fn put_u64(bytes: &mut [u8], off: usize, v: u64) {
+        let b = v.to_le_bytes();
+        let mut i = 0;
+        while i < 8 {
+            bytes[off + i] = b[i];
+            i += 1;
+        }
+    }
+
+    /// Zero every byte of `dst` through `black_box` so kernel builds never lower to `memset`.
+    #[inline(never)]
+    pub fn zero(dst: &mut [u8]) {
+        let word = core::hint::black_box(0u64).to_ne_bytes();
+        let (words, tail) = dst.as_chunks_mut::<8>();
+        for chunk in words {
+            *chunk = word;
+        }
+        for byte in tail {
+            *byte = core::hint::black_box(0);
+        }
+    }
+
+    /// Copy `min(dst.len(), src.len())` bytes through `black_box` so kernel builds never lower to `memcpy`.
+    #[inline(never)]
+    pub fn copy(dst: &mut [u8], src: &[u8]) {
+        let n = dst.len().min(src.len());
+        let zero = core::hint::black_box(0u64);
+        let (dst_words, dst_tail) = dst[..n].as_chunks_mut::<8>();
+        let (src_words, src_tail) = src[..n].as_chunks::<8>();
+        for (d, s) in dst_words.iter_mut().zip(src_words) {
+            *d = (u64::from_ne_bytes(*s) ^ zero).to_ne_bytes();
+        }
+        for (d, s) in dst_tail.iter_mut().zip(src_tail) {
+            *d = *s ^ zero as u8;
+        }
+    }
+}
+
 /// NVIDIA RM status codes (aligned 1:1 with `nv-rs-abi::NvStatus`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(transparent)]
@@ -35,6 +117,9 @@ pub struct NvStatus(pub u32);
 
 impl NvStatus {
     pub const OK: Self = Self(0);
+    pub const BUFFER_TOO_SMALL: Self = Self(0x02);
+    // 621.47 1401ba10e: a wait on a GPU that is gone ends with this.
+    pub const GPU_IS_LOST: Self = Self(0x0f);
     pub const INSUFFICIENT_RESOURCES: Self = Self(0x1a);
     pub const INVALID_ARGUMENT: Self = Self(0x1f);
     pub const INVALID_CLASS: Self = Self(0x22);
@@ -46,6 +131,8 @@ impl NvStatus {
     // 14027bc87 returns this for a missing object, independently of class.
     pub const OBJECT_NOT_FOUND: Self = Self(0x57);
     pub const NOT_SUPPORTED: Self = Self(0x56);
+    // 621.47 1401ba3cc / 1401ba91d: GSP-RM is marked fatal.
+    pub const RESET_REQUIRED: Self = Self(0x62);
     pub const STATE_IN_USE: Self = Self(0x63);
     pub const TIMEOUT: Self = Self(0x65);
 }
@@ -60,9 +147,11 @@ impl NtStatus {
     pub const PENDING: Self = Self(0x0000_0103_u32 as i32);
     pub const UNSUCCESSFUL: Self = Self(0xC000_0001_u32 as i32);
     pub const NOT_IMPLEMENTED: Self = Self(0xC000_0002_u32 as i32);
+    pub const INVALID_HANDLE: Self = Self(0xC000_0008_u32 as i32);
     pub const INVALID_PARAMETER: Self = Self(0xC000_000D_u32 as i32);
     pub const NO_SUCH_DEVICE: Self = Self(0xC000_000E_u32 as i32);
     pub const INVALID_DEVICE_REQUEST: Self = Self(0xC000_0010_u32 as i32);
+    pub const ACCESS_DENIED: Self = Self(0xC000_0022_u32 as i32);
     pub const NO_MEMORY: Self = Self(0xC000_0017_u32 as i32);
     pub const ILLEGAL_INSTRUCTION: Self = Self(0xC000_001D_u32 as i32);
     pub const PRIVILEGED_INSTRUCTION: Self = Self(0xC000_0096_u32 as i32);
@@ -162,24 +251,24 @@ impl Wire for PciInfo {
     fn decode(bytes: &[u8]) -> Result<Self, WireError> {
         check(bytes, Self::SIZE)?;
         Ok(Self {
-            domain: u32::from_le_bytes(bytes[0..4].try_into().unwrap()),
+            domain: wire::u32(bytes, 0),
             bus: bytes[4],
             slot: bytes[5],
             function: bytes[6],
-            vendor_id: u16::from_le_bytes(bytes[8..10].try_into().unwrap()),
-            device_id: u16::from_le_bytes(bytes[10..12].try_into().unwrap()),
+            vendor_id: wire::u16(bytes, 8),
+            device_id: wire::u16(bytes, 10),
         })
     }
 
     fn encode(&self, bytes: &mut [u8]) -> Result<(), WireError> {
         check(bytes, Self::SIZE)?;
-        bytes.fill(0);
-        bytes[0..4].copy_from_slice(&self.domain.to_le_bytes());
+        wire::zero(bytes);
+        wire::put_u32(bytes, 0, self.domain);
         bytes[4] = self.bus;
         bytes[5] = self.slot;
         bytes[6] = self.function;
-        bytes[8..10].copy_from_slice(&self.vendor_id.to_le_bytes());
-        bytes[10..12].copy_from_slice(&self.device_id.to_le_bytes());
+        wire::put_u16(bytes, 8, self.vendor_id);
+        wire::put_u16(bytes, 10, self.device_id);
         Ok(())
     }
 }
@@ -203,26 +292,26 @@ impl Wire for RmControl {
     fn decode(bytes: &[u8]) -> Result<Self, WireError> {
         check(bytes, Self::SIZE)?;
         Ok(Self {
-            h_client: u32::from_le_bytes(bytes[0..4].try_into().unwrap()),
-            h_object: u32::from_le_bytes(bytes[4..8].try_into().unwrap()),
-            cmd: u32::from_le_bytes(bytes[8..12].try_into().unwrap()),
-            flags: u32::from_le_bytes(bytes[12..16].try_into().unwrap()),
-            params: u64::from_le_bytes(bytes[16..24].try_into().unwrap()),
-            params_size: u32::from_le_bytes(bytes[24..28].try_into().unwrap()),
-            status: u32::from_le_bytes(bytes[28..32].try_into().unwrap()),
+            h_client: wire::u32(bytes, 0),
+            h_object: wire::u32(bytes, 4),
+            cmd: wire::u32(bytes, 8),
+            flags: wire::u32(bytes, 12),
+            params: wire::u64(bytes, 16),
+            params_size: wire::u32(bytes, 24),
+            status: wire::u32(bytes, 28),
         })
     }
 
     fn encode(&self, bytes: &mut [u8]) -> Result<(), WireError> {
         check(bytes, Self::SIZE)?;
-        bytes.fill(0);
-        bytes[0..4].copy_from_slice(&self.h_client.to_le_bytes());
-        bytes[4..8].copy_from_slice(&self.h_object.to_le_bytes());
-        bytes[8..12].copy_from_slice(&self.cmd.to_le_bytes());
-        bytes[12..16].copy_from_slice(&self.flags.to_le_bytes());
-        bytes[16..24].copy_from_slice(&self.params.to_le_bytes());
-        bytes[24..28].copy_from_slice(&self.params_size.to_le_bytes());
-        bytes[28..32].copy_from_slice(&self.status.to_le_bytes());
+        wire::zero(bytes);
+        wire::put_u32(bytes, 0, self.h_client);
+        wire::put_u32(bytes, 4, self.h_object);
+        wire::put_u32(bytes, 8, self.cmd);
+        wire::put_u32(bytes, 12, self.flags);
+        wire::put_u64(bytes, 16, self.params);
+        wire::put_u32(bytes, 24, self.params_size);
+        wire::put_u32(bytes, 28, self.status);
         Ok(())
     }
 }
@@ -248,30 +337,30 @@ impl Wire for RmAlloc {
     fn decode(bytes: &[u8]) -> Result<Self, WireError> {
         check(bytes, Self::SIZE)?;
         Ok(Self {
-            h_root: u32::from_le_bytes(bytes[0..4].try_into().unwrap()),
-            h_parent: u32::from_le_bytes(bytes[4..8].try_into().unwrap()),
-            h_new: u32::from_le_bytes(bytes[8..12].try_into().unwrap()),
-            class: u32::from_le_bytes(bytes[12..16].try_into().unwrap()),
-            params: u64::from_le_bytes(bytes[16..24].try_into().unwrap()),
-            rights: u64::from_le_bytes(bytes[24..32].try_into().unwrap()),
-            params_size: u32::from_le_bytes(bytes[32..36].try_into().unwrap()),
-            flags: u32::from_le_bytes(bytes[36..40].try_into().unwrap()),
-            status: u32::from_le_bytes(bytes[40..44].try_into().unwrap()),
+            h_root: wire::u32(bytes, 0),
+            h_parent: wire::u32(bytes, 4),
+            h_new: wire::u32(bytes, 8),
+            class: wire::u32(bytes, 12),
+            params: wire::u64(bytes, 16),
+            rights: wire::u64(bytes, 24),
+            params_size: wire::u32(bytes, 32),
+            flags: wire::u32(bytes, 36),
+            status: wire::u32(bytes, 40),
         })
     }
 
     fn encode(&self, bytes: &mut [u8]) -> Result<(), WireError> {
         check(bytes, Self::SIZE)?;
-        bytes.fill(0);
-        bytes[0..4].copy_from_slice(&self.h_root.to_le_bytes());
-        bytes[4..8].copy_from_slice(&self.h_parent.to_le_bytes());
-        bytes[8..12].copy_from_slice(&self.h_new.to_le_bytes());
-        bytes[12..16].copy_from_slice(&self.class.to_le_bytes());
-        bytes[16..24].copy_from_slice(&self.params.to_le_bytes());
-        bytes[24..32].copy_from_slice(&self.rights.to_le_bytes());
-        bytes[32..36].copy_from_slice(&self.params_size.to_le_bytes());
-        bytes[36..40].copy_from_slice(&self.flags.to_le_bytes());
-        bytes[40..44].copy_from_slice(&self.status.to_le_bytes());
+        wire::zero(bytes);
+        wire::put_u32(bytes, 0, self.h_root);
+        wire::put_u32(bytes, 4, self.h_parent);
+        wire::put_u32(bytes, 8, self.h_new);
+        wire::put_u32(bytes, 12, self.class);
+        wire::put_u64(bytes, 16, self.params);
+        wire::put_u64(bytes, 24, self.rights);
+        wire::put_u32(bytes, 32, self.params_size);
+        wire::put_u32(bytes, 36, self.flags);
+        wire::put_u32(bytes, 40, self.status);
         Ok(())
     }
 }
@@ -292,20 +381,111 @@ impl Wire for RmFree {
     fn decode(bytes: &[u8]) -> Result<Self, WireError> {
         check(bytes, Self::SIZE)?;
         Ok(Self {
-            h_root: u32::from_le_bytes(bytes[0..4].try_into().unwrap()),
-            h_parent: u32::from_le_bytes(bytes[4..8].try_into().unwrap()),
-            h_object: u32::from_le_bytes(bytes[8..12].try_into().unwrap()),
-            status: u32::from_le_bytes(bytes[12..16].try_into().unwrap()),
+            h_root: wire::u32(bytes, 0),
+            h_parent: wire::u32(bytes, 4),
+            h_object: wire::u32(bytes, 8),
+            status: wire::u32(bytes, 12),
         })
     }
 
     fn encode(&self, bytes: &mut [u8]) -> Result<(), WireError> {
         check(bytes, Self::SIZE)?;
-        bytes.fill(0);
-        bytes[0..4].copy_from_slice(&self.h_root.to_le_bytes());
-        bytes[4..8].copy_from_slice(&self.h_parent.to_le_bytes());
-        bytes[8..12].copy_from_slice(&self.h_object.to_le_bytes());
-        bytes[12..16].copy_from_slice(&self.status.to_le_bytes());
+        wire::zero(bytes);
+        wire::put_u32(bytes, 0, self.h_root);
+        wire::put_u32(bytes, 4, self.h_parent);
+        wire::put_u32(bytes, 8, self.h_object);
+        wire::put_u32(bytes, 12, self.status);
+        Ok(())
+    }
+}
+
+/// RM API version check payload (72 bytes, layout-compatible with `nv-rs-abi::RmApiVersion`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(C)]
+pub struct RmApiVersion {
+    pub cmd: u32,
+    pub reply: u32,
+    pub version_string: [u8; 64],
+}
+
+impl Wire for RmApiVersion {
+    const SIZE: usize = 72;
+
+    fn decode(bytes: &[u8]) -> Result<Self, WireError> {
+        check(bytes, Self::SIZE)?;
+        let mut version_string = [0u8; 64];
+        wire::copy(&mut version_string, &bytes[8..72]);
+        Ok(Self {
+            cmd: wire::u32(bytes, 0),
+            reply: wire::u32(bytes, 4),
+            version_string,
+        })
+    }
+
+    fn encode(&self, bytes: &mut [u8]) -> Result<(), WireError> {
+        check(bytes, Self::SIZE)?;
+        wire::put_u32(bytes, 0, self.cmd);
+        wire::put_u32(bytes, 4, self.reply);
+        wire::copy(&mut bytes[8..72], &self.version_string);
+        Ok(())
+    }
+}
+
+/// Legacy RM ioctl request numbers matching `nv-rs-abi`.
+pub const RM_CONTROL_IOCTL: u32 = 0xc020_462a;
+pub const RM_ALLOC_IOCTL: u32 = 0xc030_462b;
+pub const RM_FREE_IOCTL: u32 = 0xc010_4629;
+
+/// Card inventory record (72 bytes, layout-compatible with `nv-rs-abi::CardInfo`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(C)]
+pub struct CardInfo {
+    pub valid: u8,
+    pub pci_info: PciInfo,
+    pub gpu_id: u32,
+    pub interrupt_line: u16,
+    pub reg_address: u64,
+    pub reg_size: u64,
+    pub fb_address: u64,
+    pub fb_size: u64,
+    pub minor_number: u32,
+    pub dev_name: [u8; 10],
+}
+
+impl Wire for CardInfo {
+    const SIZE: usize = 72;
+
+    fn decode(bytes: &[u8]) -> Result<Self, WireError> {
+        check(bytes, Self::SIZE)?;
+        let mut dev_name = [0u8; 10];
+        wire::copy(&mut dev_name, &bytes[60..70]);
+        Ok(Self {
+            valid: bytes[0],
+            pci_info: PciInfo::decode(&bytes[4..16])?,
+            gpu_id: wire::u32(bytes, 16),
+            interrupt_line: wire::u16(bytes, 20),
+            reg_address: wire::u64(bytes, 24),
+            reg_size: wire::u64(bytes, 32),
+            fb_address: wire::u64(bytes, 40),
+            fb_size: wire::u64(bytes, 48),
+            minor_number: wire::u32(bytes, 56),
+            dev_name,
+        })
+    }
+
+    fn encode(&self, bytes: &mut [u8]) -> Result<(), WireError> {
+        check(bytes, Self::SIZE)?;
+        wire::zero(bytes);
+        bytes[0] = self.valid;
+        self.pci_info.encode(&mut bytes[4..16])?;
+        wire::put_u32(bytes, 16, self.gpu_id);
+        wire::put_u16(bytes, 20, self.interrupt_line);
+        wire::put_u64(bytes, 24, self.reg_address);
+        wire::put_u64(bytes, 32, self.reg_size);
+        wire::put_u64(bytes, 40, self.fb_address);
+        wire::put_u64(bytes, 48, self.fb_size);
+        wire::put_u32(bytes, 56, self.minor_number);
+        wire::copy(&mut bytes[60..70], &self.dev_name);
         Ok(())
     }
 }
@@ -362,6 +542,25 @@ mod tests {
         assert_eq!(offset_of!(RmFree, h_parent), 4);
         assert_eq!(offset_of!(RmFree, h_object), 8);
         assert_eq!(offset_of!(RmFree, status), 12);
+
+        assert_eq!(size_of::<RmApiVersion>(), 72);
+        assert_eq!(align_of::<RmApiVersion>(), 4);
+        assert_eq!(offset_of!(RmApiVersion, cmd), 0);
+        assert_eq!(offset_of!(RmApiVersion, reply), 4);
+        assert_eq!(offset_of!(RmApiVersion, version_string), 8);
+
+        assert_eq!(size_of::<CardInfo>(), 72);
+        assert_eq!(align_of::<CardInfo>(), 8);
+        assert_eq!(offset_of!(CardInfo, valid), 0);
+        assert_eq!(offset_of!(CardInfo, pci_info), 4);
+        assert_eq!(offset_of!(CardInfo, gpu_id), 16);
+        assert_eq!(offset_of!(CardInfo, interrupt_line), 20);
+        assert_eq!(offset_of!(CardInfo, reg_address), 24);
+        assert_eq!(offset_of!(CardInfo, reg_size), 32);
+        assert_eq!(offset_of!(CardInfo, fb_address), 40);
+        assert_eq!(offset_of!(CardInfo, fb_size), 48);
+        assert_eq!(offset_of!(CardInfo, minor_number), 56);
+        assert_eq!(offset_of!(CardInfo, dev_name), 60);
     }
 
     #[test]
@@ -418,5 +617,17 @@ mod tests {
         let ctrl = RmControl::decode(&[0x5a; RmControl::SIZE]).unwrap();
         ctrl.encode(&mut cbuf).unwrap();
         assert_eq!(RmControl::decode(&cbuf).unwrap(), ctrl);
+
+        assert!(RmApiVersion::decode(&[0; RmApiVersion::SIZE - 1]).is_err());
+        let ver = RmApiVersion::decode(&[0xa5; RmApiVersion::SIZE]).unwrap();
+        let mut vbuf = [0u8; RmApiVersion::SIZE];
+        ver.encode(&mut vbuf).unwrap();
+        assert_eq!(RmApiVersion::decode(&vbuf).unwrap(), ver);
+
+        assert!(CardInfo::decode(&[0; CardInfo::SIZE - 1]).is_err());
+        let card = CardInfo::decode(&[0xa5; CardInfo::SIZE]).unwrap();
+        let mut kbuf = [0u8; CardInfo::SIZE];
+        card.encode(&mut kbuf).unwrap();
+        assert_eq!(CardInfo::decode(&kbuf).unwrap(), card);
     }
 }

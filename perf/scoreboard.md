@@ -83,6 +83,88 @@ Not paired: on nvdriver `20.0.16.2519` the 621.47 Vulkan ICD enumerates the RTX 
 
 [`harness/paired_suite.ps1`](harness/paired_suite.ps1) drives the four workloads in the interactive session and [`harness/summarize_suite.py`](harness/summarize_suite.py) computes the medians, lows and spreads from the game reports and `.3dmark-result` files. Machine-readable summaries of the passes above are in [`results/2026-12-22/`](results/2026-12-22/).
 
+### Six-workload gate (CUDA unmeasured)
+
+**Parity is 100%; the target is 120% of stock on every measure.** All 12
+measures are higher-is-better: average FPS for each game, Cyberpunk and both
+3DMark 1% lows, Wukong's 5th percentile, both 3DMark scores, and two CUDA
+rates. Min/max FPS are diagnostics. Vulkan `sbe` remains unpaired and outside
+this DX12 + CUDA scope. No result here establishes performance in other workloads.
+
+Keep the same VM, GPU, CUDA user-mode stack, Python and power settings for both
+drivers. All paired-suite preconditions and safety gates still apply. Close
+existing benchmarks first. Use a private, isolated desktop with a trusted PATH
+and 64-bit Windows PowerShell. The runner checks the four native D3D registry
+entries for a common `nvldumdx.dll` path and records SHA-256 for that file
+and the System32 `nvcuda.dll` loader for the paired comparison. Use the
+repository layout: `python.exe` (64-bit Python 3.9+ on PATH) runs
+[`cuda_suite.py`](harness/cuda_suite.py) beside the PowerShell harness. It reads
+only the literal `fill` PTX from [capsweep](../tools/capsweep/helpers/g_cuda.py)
+(PTX 7.0, sm_75). Use one supported adapter (RTX 5090 or 5070 Ti) and exactly
+one visible CUDA device. No toolkit or Python packages required. Use separate
+boots, fresh labels and the same workload order, e.g. these two configs:
+
+```json
+{"label":"stock-six","workloads":["cp","wk","sn","sbedx","fill","dtoh"],"reps":3,"warmup":true}
+```
+```json
+{"label":"nv-six","workloads":["cp","wk","sn","sbedx","fill","dtoh"],"reps":3,"warmup":true}
+```
+
+* `fill`: 32 consecutive launches writing `3*i+7` to 1,048,576 uint32s,
+  including host submission and final synchronization, in billion elements/s.
+  This measures a simple integer kernel and stores, not inference or peak FLOPS.
+* `dtoh`: one synchronous 4 MiB device-to-pageable-host copy in decimal GB/s.
+  Kernel preparation and synchronization finish before timing starts.
+
+Each process clears the buffers and checks every output byte against the CPU
+reference for each sample, outside timing. It discards one priming sample,
+then records nine host wall times in ns. `<test>_warm.json` is verified and
+excluded. `<test>_rN.json` contains timings, batch size, SHA-256 of the 16
+GPU UUID bytes and PTX/output hashes. The device digest is linkable across
+runs. Keep raw directories and summaries private: they also contain machine
+metadata, paths and potentially screenshots or diagnostic logs. The comparison
+omits the digest; choose non-identifying labels. Keep each `.err` file, including
+empty ones. A failed process, unexpected stderr or
+120 s timeout stops the suite. Never retry a hang before investigation.
+
+Copy each complete result directory, preserving its label, `log.txt` and `DONE`. Transcribe
+each scored Wukong screen in run order into `wk_manual.json` as described in
+`summarize_suite.py`. Check the screens, logs, driver binaries, CUDA stack,
+Python version and VM configuration manually; summaries cannot attest to them.
+Run on the analysis host from the repository root, stopping on any error:
+
+```sh
+python3 perf/harness/summarize_suite.py stock-six
+python3 perf/harness/summarize_suite.py nv-six
+python3 perf/harness/compare_suite.py stock-six/summary.json nv-six/summary.json
+```
+
+The summarizer never deletes or overwrites an existing `summary.json`. If inputs
+change, preserve the old summary separately before regenerating. For CUDA suites
+the comparator re-reads the raw capture, rejecting stale summaries, errors in the
+suite log and nonempty CUDA stderr. The summarizer also accepts quick checks or
+CUDA-only runs for inspection.
+The gate requires a warm-up, at least three scored runs per workload, clean
+events, matching recorded settings and device digest. Each CUDA rate uses the
+median of nine times. For each measure the report shows `100 × nvdriver median /
+stock median`. `meets_parity` and `meets_target` use the recorded values before
+display rounding (exact timing ratios for CUDA). Independently, `repeat` flags
+spread `(max − min) / median` **above 10%** on either driver, even above target.
+No averaging across measures or dropping outliers. This is a repeat rule, not
+a significance test.
+
+* **0**: all 12 measures meet 120% and none need a repeat.
+* **1**: below target, repeat required, or `legacy_four_games` (report only).
+* **2**: invalid or incomplete pair, including mismatched settings or failed runs.
+
+For example, `python3 perf/harness/compare_suite.py perf/results/2026-12-23/stock-C.json perf/results/2026-12-23/nvdriver-I.json`
+reports **3/10 at parity or better, 0/10 at target**, exit 1. These named
+archived summaries lack CUDA, raw completion markers and explicit warm-up
+evidence. Earlier exports lacking workload or repetition metadata are rejected.
+The offline integration tests use synthetic game and CUDA samples with archived
+metadata. They provide no new performance measurements.
+
 ## Earlier measurements
 
 The sections below predate the paired suite. They used other driver builds, the 621.01 user-mode driver, different settings or scenes, and are kept as a record only.

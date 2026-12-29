@@ -258,7 +258,8 @@ impl Launch<'_> {
             return Err(BOOT_FAILED);
         }
         io.write32(NV_PGSP_FALCON_OS, self.os_word);
-        if io.read32(NV_PGSP_RISCV_CPUCTL) & RISCV_CPUCTL_ACTIVE == 0 {
+        let cpuctl = io.read32(NV_PGSP_RISCV_CPUCTL);
+        if cpuctl == u32::MAX || (cpuctl & RISCV_CPUCTL_ACTIVE) == 0 {
             Self::scratch(io, services);
             return Err(BOOT_FAILED);
         }

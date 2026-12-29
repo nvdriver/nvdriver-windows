@@ -134,8 +134,8 @@ pub(super) fn reply(b: &mut [u8], code: i32) {
     b[0..4].copy_from_slice(&NVL_ESC_SIGNATURE.to_le_bytes());
     b[4..8].copy_from_slice(&NVL_ESC_VERSION_1_2.to_le_bytes());
     b[8..12].copy_from_slice(&reported.to_le_bytes());
-    b[0x18..0x20].fill(0);
-    b[0x24..0x2c].fill(0);
+    crate::le::idx::zero(&mut b[0x18..0x20]);
+    crate::le::idx::zero(&mut b[0x24..0x2c]);
     b[0x2c..0x30].copy_from_slice(&code.to_le_bytes());
 }
 
@@ -164,8 +164,8 @@ pub(super) fn prepare(
             // Keep the declared input length for handlers that re-enter
             // the dispatcher. The final length is handler-dependent.
             b[4..8].copy_from_slice(&NVL_ESC_VERSION_1_2.to_le_bytes());
-            b[0x18..0x20].fill(0);
-            b[0x24..0x30].fill(0);
+            crate::le::idx::zero(&mut b[0x18..0x20]);
+            crate::le::idx::zero(&mut b[0x24..0x30]);
             Ok((h, format))
         }
         Err(code) => {

@@ -38,19 +38,8 @@ pub const MAX_RECORDS: u32 = 4096;
 /// File name of the staged GP10x container below `\SystemRoot\System32\drivers\`.
 pub const DRIVER_STORE_PASCAL_FILENAME: &str = "pascal_gp10x.bin";
 
-/// Decoded size and storage flags of one record (`nv_rs_core::gpu::firmware_unpack::Header`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Header {
-    pub decoded_size: u32,
-    /// Bit 0 set: payload is raw DEFLATE; clear: stored as-is.
-    pub flags: u32,
-}
-
-impl Header {
-    pub fn is_deflated(self) -> bool {
-        self.flags & 1 != 0
-    }
-}
+/// Decoded size and storage flags of one record (`crate::gpu::firmware_unpack::Header`).
+pub use super::firmware_unpack::Header;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
@@ -621,15 +610,15 @@ impl Gp102Role {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     extern crate std;
     use super::*;
     use std::vec::Vec;
 
     /// Descriptor, bundle, tag, decoded size, flags and stored bytes.
-    type Row<'a> = (u32, u32, u32, u32, u32, &'a [u8]);
+    pub(crate) type Row<'a> = (u32, u32, u32, u32, u32, &'a [u8]);
 
-    fn build(records: &[Row<'_>]) -> Vec<u8> {
+    pub(crate) fn build(records: &[Row<'_>]) -> Vec<u8> {
         let table_end = PREFIX + RECORD * records.len();
         let mut bytes = Vec::new();
         bytes.extend_from_slice(&MAGIC);

@@ -45,12 +45,12 @@ pub fn initialize<M: Copy, T>(
     }
     let s = state.insert(State {
         selector: word(p, 0),
-        offset: u64::from_le_bytes(p[16..24].try_into().unwrap()),
+        offset: crate::le::idx::u64(p, 16),
         flags,
         flag_one: flags & 3 == 1,
         mode: 1 - ((flags >> 28) & 1),
         attribute: (flags >> 20) & 1,
-        limit: u64::from_le_bytes(p[24..32].try_into().unwrap()),
+        limit: crate::le::idx::u64(p, 24),
         mask: u64::MAX,
         ..State::default()
     });

@@ -11,6 +11,34 @@ pub use report::*;
 mod write;
 pub use write::*;
 
+/// Legacy BAR0 mirror of PCI function-0 configuration space (`NV_PBUS_PCI_NV_0`).
+pub const PCFG_BASE: u32 = 0x88000;
+
+/// Fallible 32-bit BAR0 register I/O boundary shared by hardware state machines.
+pub trait RegisterIo {
+    fn read32(&mut self, offset: u32) -> Result<u32, NvStatus>;
+    fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus>;
+    /// Makes a command-queue update visible to the device before the producer
+    /// head register is rung. Hosts backed by non-coherent DMA must override
+    /// this; register-only mocks use the no-op default.
+    fn publish_cmdq(&mut self, _ring: &[u8]) -> Result<(), NvStatus> {
+        Ok(())
+    }
+    /// Refreshes a message-queue ring from device-written DMA before it is
+    /// decoded. Hosts backed by non-coherent DMA must override this;
+    /// register-only mocks use the no-op default.
+    fn refresh_msgq(&mut self, _ring: &mut [u8]) -> Result<(), NvStatus> {
+        Ok(())
+    }
+    /// [`super::sm_errors::SmErrors::stamp`] for the SM errors of the context that is read next.
+    fn sm_error_stamp(&mut self) -> u64 {
+        0
+    }
+    /// Keeps the error of a shader processor (SM) for the context with this instance block. Called
+    /// before the registers are cleared; must not wait.
+    fn sm_error(&mut self, _instance: u64, _error: &super::sm_errors::SmError) {}
+}
+
 /// Sampling boundaries of 14012D2C0 for both checked reads and writes.
 pub trait Validation {
     /// Save the optional G+27D0 object's +120 byte before any callback.

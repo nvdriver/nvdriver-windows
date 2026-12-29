@@ -537,7 +537,8 @@ fn unmappable_node_zero_submission_does_not_block_paging_fifo() {
             present: true,
             contextless: false,
         }
-        .queue(&ctx.lanes[0], &mut ctx.tracking[0], 1, 1, 77, true);
+        .queue(&ctx.lanes[0], &mut ctx.tracking[0], 1, 1, 77, true)
+        .expect("lane 0 tracking has room for test submission");
         let slot0 = &mut ctx.d3d_q[0];
         *slot0 = unsafe { core::mem::zeroed() };
         slot0.kind = scheduler::SUBMIT;
@@ -910,14 +911,16 @@ fn replay(ctx: &mut WddmAdapterContext, line: &str, r: &mut Comparison) -> Optio
         }
         slot.pre_n = a.work.len() as u16;
         slot.kind = scheduler::SUBMIT;
-        slot.ticket = source.queue(
-            &ctx.lanes[index],
-            &mut ctx.tracking[index],
-            a.seq,
-            fence,
-            c.handle,
-            true,
-        );
+        slot.ticket = source
+            .queue(
+                &ctx.lanes[index],
+                &mut ctx.tracking[index],
+                a.seq,
+                fence,
+                c.handle,
+                true,
+            )
+            .expect("lane tracking has room for test submission");
         slot.sequence = a.seq;
         slot.lane = index as u8;
         slot.ch = c.handle;

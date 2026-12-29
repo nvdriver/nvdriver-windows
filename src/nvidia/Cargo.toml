@@ -8,5 +8,8 @@ rust-version.workspace = true
 [lints]
 workspace = true
 
+[features]
+note-ring = []
+
 [dependencies]
 nv-win-abi = { path = "../common/abi" }

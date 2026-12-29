@@ -123,6 +123,28 @@ impl State {
         if depth == 0 {
             return false;
         }
+        // When every pending record was rejected before issue (no channel),
+        // the fence worker selects nothing and the outcome would carry the
+        // previous `fence` as the last aborted fence. dxgkrnl rejects that
+        // value (bugcheck 0x119, subtype 0xA, invalid aborted fence). This
+        // must precede the fence-idle shortcut: rejected work never issues,
+        // so `fence == issued_fence` holds on a fresh or drained lane. Leave
+        // the records untouched and report the engine reset as unsupported,
+        // so the adapter-wide reset handles them.
+        if worker == Worker::Fence {
+            let first = self.processed.wrapping_add(1);
+            let pending = self.submitted.wrapping_sub(self.processed) as usize;
+            if pending != 0
+                && pending <= depth
+                && (0..pending).all(|delta| {
+                    let seq = first.wrapping_add(delta as u32);
+                    records[seq as usize % depth].flags & REJECTED != 0
+                })
+            {
+                out.status = UNSUPPORTED;
+                return false;
+            }
+        }
         if !self.idle(worker) {
             let first = self.processed.wrapping_add(1);
             let start = match worker {
@@ -298,6 +320,51 @@ mod tests {
             (0, 48, 0, 1, 0)
         );
         assert_eq!(r[1].flags, 0);
+    }
+    #[test]
+    fn rejected_only_work_refuses_even_when_the_fence_looks_idle() {
+        // Rejected submissions never call begin_issue, so issued_fence
+        // stays at fence and the fence-idle shortcut would report success
+        // with the previous fence as the last aborted one.
+        let (mut s, mut r, mut o) = fixture(0, 2);
+        for rec in &mut r[1..=2] {
+            rec.flags = REJECTED;
+            rec.issue_ticks = 0;
+        }
+        s.issued_fence = s.fence;
+        assert!(s.idle(Worker::Fence));
+        let before = s;
+        let reject = |_| panic!("no record dispatch expected");
+        assert!(!s.reset(Worker::Fence, Policy::default(), &mut r, &mut o, reject));
+        assert_eq!((o.status, s), (UNSUPPORTED, before));
+        // Nothing pending: the idle shortcut still succeeds.
+        let (mut idle, mut r2, mut o2) = fixture(0, 0);
+        idle.issued_fence = idle.fence;
+        assert!(idle.reset(Worker::Fence, Policy::default(), &mut r2, &mut o2, |_| {}));
+        assert_eq!((o2.status, o2.aborted), (0, idle.fence));
+    }
+    #[test]
+    fn fence_worker_refuses_when_every_pending_record_was_rejected() {
+        let (mut s, mut r, mut o) = fixture(0, 2);
+        for rec in &mut r[1..=2] {
+            rec.flags = REJECTED;
+            rec.issue_ticks = 0;
+        }
+        let before = s;
+        let snapshot = r;
+        let reject = |_| panic!("no record dispatch expected");
+        assert!(!s.reset(Worker::Fence, Policy::default(), &mut r, &mut o, reject));
+        assert_eq!((o.status, s), (UNSUPPORTED, before));
+        assert_eq!(o.dispatch_status(0, false), UNSUPPORTED);
+        assert!(r
+            .iter()
+            .zip(snapshot.iter())
+            .all(|(a, b)| a.flags == b.flags));
+        // One issued record among them keeps the existing behaviour.
+        r[2].flags = 0;
+        r[2].issue_ticks = 8;
+        assert!(s.reset(Worker::Fence, Policy::default(), &mut r, &mut o, |_| {}));
+        assert_eq!(o.status, 0);
     }
     #[test]
     fn preflight_must_finish_before_abort_mutations() {

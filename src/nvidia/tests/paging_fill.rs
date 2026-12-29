@@ -111,12 +111,12 @@ fn normalized_values_and_channel_order_across_every_byte() {
 }
 
 #[test]
-fn rows_wrap_the_relative_delta_and_zero_extent_keeps_the_headers() {
+fn the_last_part_follows_the_rows_and_zero_extent_keeps_the_headers() {
     let w = issue(16, 0, 0, 3 * STRIDE + 4096);
     assert_eq!(w.len(), 56);
     for pass in w.as_chunks::<28>().0 {
         assert_eq!(pass[13], 3);
-        assert_eq!(&pass[16..21], &[0x20048100, 2, 0xffffc000, 2, 0xffffc000]);
+        assert_eq!(&pass[16..21], &[0x20048100, 4, 0xffffc000, 4, 0xffffc000]);
         assert_eq!(pass[24], 256);
     }
     let w = issue(16, 0, 0, 0);
@@ -184,4 +184,71 @@ fn allocation_span_extent_and_virtual_origin_are_independent() {
         (p.account, p.progress, p.command.is_some()),
         (true, 0, false)
     );
+}
+
+/// The parts of memory that the launches of a fill with RAW32 write: address and length.
+fn written(w: &[u32]) -> Vec<(u64, u64)> {
+    let mut at = 0;
+    let mut parts = Vec::new();
+    let mut i = 0;
+    while i < w.len() {
+        let n = (w[i] >> 16 & 0x1fff) as usize;
+        match w[i] {
+            0x2004_8100 => at = u64::from(w[i + 3]) << 32 | u64::from(w[i + 4]),
+            0x2004_8104 => {
+                for row in 0..u64::from(w[i + 4]) {
+                    parts.push((at + row * u64::from(w[i + 2]), u64::from(w[i + 3]) * 4));
+                }
+            }
+            _ => {}
+        }
+        i += 1 + n;
+    }
+    parts
+}
+
+#[test]
+fn an_allocation_of_4_gib_or_more_is_cleared_to_its_end() {
+    const G: u64 = 1 << 30;
+    for size in [
+        4 * G - 4096,
+        4 * G,
+        4 * G + 4096,
+        6 * G,
+        8 * G,
+        12 * G,
+        24 * G,
+    ] {
+        let surface = Surface {
+            size,
+            extent: size,
+            format: Format::RAW32,
+        };
+        let request = Request {
+            offset: 0,
+            bytes: size,
+            dst: DST,
+            progress: 0,
+            pattern: 0,
+        };
+        let plan = request.ordinary(Some(surface), true);
+        let Some(Command::Fill { dst, bytes, .. }) = plan.command else {
+            panic!("no fill for {size:#x}");
+        };
+        assert_eq!((dst, bytes), (DST, size));
+        // Without a gap from the first byte to the last one.
+        let mut end = DST;
+        for (at, length) in written(&issue(4, 0, 0, bytes)) {
+            assert_eq!(at, end, "{size:#x}");
+            end += length;
+        }
+        assert_eq!(end, DST + size);
+        // All of it is behind the request, and it asks for nothing more.
+        let next = Request {
+            progress: plan.progress,
+            ..request
+        }
+        .ordinary(Some(surface), true);
+        assert!(next.command.is_none());
+    }
 }
