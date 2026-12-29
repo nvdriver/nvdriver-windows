@@ -237,6 +237,19 @@ fn objects(s: &mut RmServer, pid: u64, requested: u32) -> u32 {
     c
 }
 
+static ACTIVE_CTX_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+struct ActiveCtxGuard<'a> {
+    ctx: *mut WddmAdapterContext,
+    _lock: std::sync::MutexGuard<'a, ()>,
+}
+
+impl Drop for ActiveCtxGuard<'_> {
+    fn drop(&mut self) {
+        unsafe { crate::admin::clear_active_adapter_ctx(self.ctx) };
+    }
+}
+
 fn escape<T: Wire>(ctx: &mut WddmAdapterContext, id: u32, p: T) -> T {
     let mut b = [0; 0x60];
     let n = 0x30 + T::SIZE;
@@ -248,9 +261,15 @@ fn escape<T: Wire>(ctx: &mut WddmAdapterContext, id: u32, p: T) -> T {
     args.private_driver_data = b.as_mut_ptr().cast();
     args.private_driver_data_size = n as u32;
     let ptr = core::ptr::from_mut(ctx);
-    crate::admin::set_active_adapter_ctx(ptr);
-    let st = unsafe { dxgk_ddi_escape(ptr.cast(), &args) };
-    unsafe { crate::admin::clear_active_adapter_ctx(ptr) };
+    let st = {
+        let lock = ACTIVE_CTX_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        crate::admin::set_active_adapter_ctx(ptr);
+        let _active = ActiveCtxGuard {
+            ctx: ptr,
+            _lock: lock,
+        };
+        unsafe { dxgk_ddi_escape(ptr.cast(), &args) }
+    };
     assert_eq!((st, idx::u32(&b, 0x2c)), (0, NVL_ESC_STATUS_SUCCESS));
     T::decode(&b[0x30..n]).unwrap()
 }
