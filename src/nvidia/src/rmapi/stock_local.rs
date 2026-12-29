@@ -146,6 +146,7 @@ pub fn keeps_local(cmd: u32) -> bool {
         cmd,
         TIMER_SCHEDULE
             | TIMER_GET_TIME
+            | super::rusd::CMD_REQUEST_DATA_POLL
             | GPU_RECOVERY_ACTION
             | FABRIC_PROBE_INFO
             | NVLINK_LOCAL_DEVICE_INFO

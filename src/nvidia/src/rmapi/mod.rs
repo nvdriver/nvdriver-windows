@@ -222,6 +222,7 @@ impl RmClient {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct RmObjectEntry {
     in_use: bool,
+    readings: rusd::View,
     depth: u8,
     subdevice_index: u32,
     channel_cursor: channel::Cursor,
@@ -247,6 +248,7 @@ impl RmObjectEntry {
             engine: None,
             channel_child: None,
             in_use: false,
+            readings: rusd::View::None,
             h_client: 0,
             h_parent: 0,
             h_object: 0,
@@ -1992,6 +1994,9 @@ impl RmServer {
         if let Err(st) = self.check_control_handles(h_client, h_object) {
             return st;
         }
+        if cmd == rusd::CMD_REQUEST_DATA_POLL {
+            return self.readings_poll(h_client, h_object, params);
+        }
         // Host answers of stock 621.47 (see `stock_local`). Only the time queries read the clock.
         if identity.is_none_or(|id| id.gsp_abi == crate::gpu::gsp_rpc::GspAbiVersion::R620) {
             let (pci_domain, pci_bus, pci_device) = self.registration.pci_bdf();
@@ -2307,12 +2312,15 @@ impl RmServer {
                 }
                 let tel = KmdNvmlTelemetry {
                     temp_c: 38,
-                    power_mw: 42_000,
+                    // 42 W is the live 5090 capture. Other chip ids were not measured.
+                    power_mw: if chip_id == 0x1b2 { 42_000 } else { 0 },
                     fan_pct: 30,
-                    sm_clock_mhz: if chip_id == 0x1b2 { 2407 } else { 1530 },
-                    mem_clock_mhz: if chip_id == 0x1b2 { 14000 } else { 877 },
-                    power_limit_mw: if chip_id == 0x1b2 { 575_000 } else { 300_000 },
-                    pcie_gen: if chip_id == 0x1b2 { 5 } else { 3 },
+                    // 2407 MHz, 14000 MHz and 575 W are the live 5090 capture.
+                    // 1530 / 877 / 300 W on every other chip id were not measured.
+                    sm_clock_mhz: if chip_id == 0x1b2 { 2407 } else { 0 },
+                    mem_clock_mhz: if chip_id == 0x1b2 { 14000 } else { 0 },
+                    power_limit_mw: if chip_id == 0x1b2 { 575_000 } else { 0 },
+                    pcie_gen: controls::chip_specs(identity).pcie_gen,
                     pcie_width: 16,
                     vram_used_mb: (self.vram_used >> 20) as u32,
                     vram_total_mb: (self.vram_total >> 20) as u32,
@@ -9520,6 +9528,116 @@ pub(crate) mod tests {
         }
         assert!(!srv.probe_vbios_nvdec_caps(0x1180_00a2, 0x1341, 0x40_0000, &PanicMmio));
         assert!(!srv.probe_vbios_nvdec_caps(0x1b20_00a1, 0x2b85, 0x40_0000, &PanicMmio));
+    }
+
+    #[test]
+    fn nvml_telemetry_pcie_gen_follows_the_family_row() {
+        let mk = |arch_impl: u32, family: ArchFamily| {
+            let boot42 = (arch_impl << 20) | (0xa << 16) | (0x1 << 12);
+            ProbedIdentity {
+                boot0: 0,
+                boot42,
+                boot_id: BootId::decode(0, boot42),
+                arch_family: family,
+                gsp_abi: GspAbiVersion::R620,
+                gsp_firmware: None,
+                pci_device_id: 0,
+                pci_subsys_id: 0,
+            }
+        };
+        let cases: &[(ArchFamily, u32, u32)] = &[
+            (ArchFamily::Blackwell2, 0x1b2, 5),
+            (ArchFamily::Blackwell2, 0x1b3, 0),
+            (ArchFamily::Ada, 0x190, 4),
+            (ArchFamily::Ampere, 0x172, 4),
+            (ArchFamily::Hopper, 0x180, 5),
+            (ArchFamily::Blackwell1, 0x1a0, 5),
+            (ArchFamily::Rubin, 0x1c0, 6),
+            (ArchFamily::Volta, 0x140, 3),
+            (ArchFamily::Turing, 0x162, 3),
+            (ArchFamily::Pascal, 0x132, 3),
+            (ArchFamily::Maxwell2, 0x122, 3),
+        ];
+        let mut srv = RmServer::new();
+        for &(family, arch_impl, expect) in cases {
+            let id = mk(arch_impl, family);
+            let mut tel_pkt = [0u8; 0x78];
+            make_nvl_hdr(esc_id::KMD_NVML_GET_TELEMETRY, 0x78)
+                .encode(&mut tel_pkt[..0x30])
+                .unwrap();
+            srv.dispatch_nvl_escape(Some(id), &mut tel_pkt).unwrap();
+            let tel = KmdNvmlTelemetry::decode(&tel_pkt[0x30..0x78]).unwrap();
+            assert_eq!(tel.pcie_gen, expect, "{family:?} {arch_impl:#x}");
+            assert_eq!(
+                tel.pcie_gen,
+                controls::chip_specs(Some(id)).pcie_gen,
+                "{family:?} {arch_impl:#x} chip_specs"
+            );
+        }
+
+        let mut absent = [0u8; 0x78];
+        make_nvl_hdr(esc_id::KMD_NVML_GET_TELEMETRY, 0x78)
+            .encode(&mut absent[..0x30])
+            .unwrap();
+        srv.dispatch_nvl_escape(None, &mut absent).unwrap();
+        let tel = KmdNvmlTelemetry::decode(&absent[0x30..0x78]).unwrap();
+        assert_eq!(tel.pcie_gen, 5);
+    }
+
+    #[test]
+    fn nvml_telemetry_clocks_stay_on_the_captured_5090() {
+        let mk = |arch_impl: u32, family: ArchFamily| {
+            let boot42 = (arch_impl << 20) | (0xa << 16) | (0x1 << 12);
+            ProbedIdentity {
+                boot0: 0,
+                boot42,
+                boot_id: BootId::decode(0, boot42),
+                arch_family: family,
+                gsp_abi: GspAbiVersion::R620,
+                gsp_firmware: None,
+                pci_device_id: 0,
+                pci_subsys_id: 0,
+            }
+        };
+        let cases: &[(ArchFamily, u32, u32, u32, u32, u32)] = &[
+            (ArchFamily::Blackwell2, 0x1b2, 2407, 14000, 575_000, 42_000),
+            (ArchFamily::Blackwell2, 0x1b3, 0, 0, 0, 0),
+            (ArchFamily::Ada, 0x190, 0, 0, 0, 0),
+            (ArchFamily::Ampere, 0x172, 0, 0, 0, 0),
+            (ArchFamily::Hopper, 0x180, 0, 0, 0, 0),
+            (ArchFamily::Blackwell1, 0x1a0, 0, 0, 0, 0),
+            (ArchFamily::Rubin, 0x1c0, 0, 0, 0, 0),
+            (ArchFamily::Volta, 0x140, 0, 0, 0, 0),
+            (ArchFamily::Turing, 0x162, 0, 0, 0, 0),
+            (ArchFamily::Pascal, 0x132, 0, 0, 0, 0),
+            (ArchFamily::Maxwell2, 0x122, 0, 0, 0, 0),
+        ];
+        let mut srv = RmServer::new();
+        for &(family, arch_impl, sm, mem, limit, power) in cases {
+            let id = mk(arch_impl, family);
+            assert_eq!(id.boot_id.chip_id, arch_impl, "{family:?}");
+            let mut tel_pkt = [0u8; 0x78];
+            make_nvl_hdr(esc_id::KMD_NVML_GET_TELEMETRY, 0x78)
+                .encode(&mut tel_pkt[..0x30])
+                .unwrap();
+            srv.dispatch_nvl_escape(Some(id), &mut tel_pkt).unwrap();
+            let tel = KmdNvmlTelemetry::decode(&tel_pkt[0x30..0x78]).unwrap();
+            assert_eq!(tel.sm_clock_mhz, sm, "{family:?} sm");
+            assert_eq!(tel.mem_clock_mhz, mem, "{family:?} mem");
+            assert_eq!(tel.power_limit_mw, limit, "{family:?} limit");
+            assert_eq!(tel.power_mw, power, "{family:?} power");
+        }
+
+        let mut absent = [0u8; 0x78];
+        make_nvl_hdr(esc_id::KMD_NVML_GET_TELEMETRY, 0x78)
+            .encode(&mut absent[..0x30])
+            .unwrap();
+        srv.dispatch_nvl_escape(None, &mut absent).unwrap();
+        let tel = KmdNvmlTelemetry::decode(&absent[0x30..0x78]).unwrap();
+        assert_eq!(tel.sm_clock_mhz, 2407);
+        assert_eq!(tel.mem_clock_mhz, 14000);
+        assert_eq!(tel.power_limit_mw, 575_000);
+        assert_eq!(tel.power_mw, 42_000);
     }
 
     #[test]

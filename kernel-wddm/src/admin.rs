@@ -257,6 +257,13 @@ impl Drop for AdapterUse {
     }
 }
 
+/// KMT mappings need the same lifetime as the admin path once the spinlocks drop.
+pub(crate) fn complete_readings_escape(ctx: *mut WddmAdapterContext, buf: &mut [u8]) {
+    if let Some(adapter) = AdapterUse::enter().filter(|a| a.0 == ctx) {
+        unsafe { crate::dxgk::readings::complete(adapter.0, buf) };
+    }
+}
+
 /// Wait until no request of this control device uses an adapter context.
 /// Call after [`clear_active_adapter_ctx`], before unmapping BAR0 or
 /// freeing the context. The requests are bounded, so the wait ends.
@@ -782,6 +789,104 @@ pub(crate) unsafe fn admin_i2c_transaction_buffer_rw(
     status
 }
 
+/// Result of the GSP-RM stage of an administrator RM control, finished under `state_lock`.
+enum AdminOutcome {
+    /// Final status.
+    Done(NvStatus),
+    /// `0x2080_1823` forwarded: finish the bus info in the request's parameters.
+    BusInfo(NvStatus),
+    /// `0x2080_1823` forwarded through the V2 bounce buffer: finish the bus info there.
+    BusInfoV2(NvStatus),
+    /// `PERF_CUDA_LIMIT_SET_CONTROL`: needs `rm_server`, run under `state_lock`.
+    CudaLimit,
+    /// Not forwarded, or the firmware did not take it: the host RM server answers, after
+    /// recording this recovery action.
+    Local(u32),
+}
+
+/// The GSP-RM stage of `handle_admin_rm_control_nvos54`: runs under `gsp_lock` only, at
+/// PASSIVE_LEVEL, and touches no `rm_server` state.
+#[allow(clippy::too_many_arguments)]
+fn admin_control_gsp_stage(
+    gsp_ptr: *mut crate::gsp_session::GspRuntimeSession,
+    bar0: &mut crate::pci::MappedBar0,
+    identity: Option<nv_win_core::gpu::ProbedIdentity>,
+    req: &RmControl,
+    bus_v2_raw: *mut core::ffi::c_void,
+    bus_v2_len: usize,
+    clk_v2_raw: *mut core::ffi::c_void,
+    clk_v2_len: usize,
+    params_slice: &mut [u8],
+    uptime_s: u32,
+) -> AdminOutcome {
+    if !bus_v2_raw.is_null() && !gsp_ptr.is_null() {
+        let vslice =
+            unsafe { core::slice::from_raw_parts_mut(bus_v2_raw.cast::<u8>(), bus_v2_len) };
+        let gsp = unsafe { &mut *gsp_ptr };
+        let st = gsp
+            .forward_rm_control_live(bar0, 0x2080_1823, vslice)
+            .unwrap_or_else(|status| status);
+        return AdminOutcome::BusInfoV2(st);
+    }
+    if !clk_v2_raw.is_null() && !gsp_ptr.is_null() {
+        let vslice =
+            unsafe { core::slice::from_raw_parts_mut(clk_v2_raw.cast::<u8>(), clk_v2_len) };
+        let gsp = unsafe { &mut *gsp_ptr };
+        return AdminOutcome::Done(
+            gsp.forward_rm_control_live(bar0, 0x2080_1037, vslice)
+                .unwrap_or_else(|status| status),
+        );
+    }
+    // The shared forwarding predicate below also keeps the R620
+    // identity provider (2080014ah) on the same path as KMT escapes.
+    let keep_local_first = matches!(req.cmd, 0x2080_0406 | 0x0080_0289 | 0x2080_0142);
+    let can_gsp = !keep_local_first
+        && !gsp_ptr.is_null()
+        && matches!(req.cmd >> 16, 0x0073 | 0x0080 | 0x2080 | 0x402c | 0x9096)
+        && nv_win_core::gpu::gsp_pointer_controls::forwards_flat(
+            nv_win_core::gpu::gsp_rpc::GspAbiVersion::R620,
+            req.cmd,
+        )
+        && !nv_win_core::rmapi::stock_local::keeps_local_for(identity, req.cmd);
+    if !can_gsp {
+        let action = if gsp_ptr.is_null() {
+            0
+        } else {
+            unsafe { (*gsp_ptr).recovery.action() }
+        };
+        return AdminOutcome::Local(action);
+    }
+    let gsp = unsafe { &mut *gsp_ptr };
+    if !gsp.ready {
+        return AdminOutcome::Local(gsp.recovery.action());
+    }
+    // The list walk of host RM comes first, as on the KMT escape path.
+    if req.cmd == nv_win_core::rmapi::gpu_info::CMD
+        && let Some(st) = gsp.gpu_info_host_pass(bar0, params_slice, uptime_s)
+    {
+        return AdminOutcome::Done(st);
+    }
+    if req.cmd == nv_win_core::gpu::cuda_limit::CMD_PERF_CUDA_LIMIT_SET_CONTROL {
+        return AdminOutcome::CudaLimit;
+    }
+    nv_win_core::rmapi::stock_local::prepare_forward(req.cmd, params_slice);
+    // The host range check applies to administrators as well (#204).
+    let vetted = gsp.vet_set_control(bar0, req.cmd, params_slice);
+    let sent = vetted.and_then(|()| gsp.forward_rm_control_live(bar0, req.cmd, params_slice));
+    gsp.note_set_result(req.cmd, &sent);
+    match sent {
+        Err(st) if vetted.is_err() => AdminOutcome::Done(st),
+        Ok(st) if req.cmd == 0x2080_1823 => AdminOutcome::BusInfo(st),
+        Ok(st) => AdminOutcome::Done(st),
+        Err(st)
+            if matches!(req.cmd, 0x2080_1823 | 0x2080_1303) && st != NvStatus::NOT_SUPPORTED =>
+        {
+            AdminOutcome::Done(st)
+        }
+        Err(_) => AdminOutcome::Local(gsp.recovery.action()),
+    }
+}
+
 /// Marshals `NVOS54_PARAMETERS` (`RM_CONTROL = 0x05000024`) over `\\.\NvAdminDevice` at
 /// `PASSIVE_LEVEL`, safely copying user-mode `params` in/out via `MmCopyVirtualMemory` outside
 /// any spinlock so `nvml.dll` / `nvidia-smi` controls execute without IRQL or SEH hazards.
@@ -1027,55 +1132,57 @@ pub(crate) unsafe fn handle_admin_rm_control_nvos54(
         let identity = unsafe { (&raw const (*ctx_ptr).adapter.identity).read() };
         let _gsp_guard =
             crate::dxgk::GspLockGuard::acquire(unsafe { &*(&raw const (*ctx_ptr).gsp_lock) });
-        let _state_guard = unsafe { (&*(&raw const (*ctx_ptr).state_lock)).lock_raise_to_dpc() };
-        let gsp_ptr = unsafe { (&raw const (*ctx_ptr).gsp_session).read() };
-        let mut bar0 = unsafe { crate::pci::MappedBar0::registers(&raw const (*ctx_ptr).bar0_map) };
-        let rm_server = unsafe { &mut *(&raw mut (*ctx_ptr).rm_server) };
-        if let Err(st) = rm_server.check_control_handles(req.h_client, req.h_object) {
-            st
-        } else if !bus_v2_raw.is_null() && !gsp_ptr.is_null() {
-            let vslice =
-                unsafe { core::slice::from_raw_parts_mut(bus_v2_raw.cast::<u8>(), bus_v2_len) };
-            let gsp = unsafe { &mut *gsp_ptr };
-            let st = gsp
-                .forward_rm_control_live(&mut bar0, 0x2080_1823, vslice)
-                .unwrap_or_else(|status| status);
-            nv_win_core::rmapi::controls::finish_bus_info(st, rm_server.gpu_id(), vslice)
-        } else if !clk_v2_raw.is_null() && !gsp_ptr.is_null() {
-            let vslice =
-                unsafe { core::slice::from_raw_parts_mut(clk_v2_raw.cast::<u8>(), clk_v2_len) };
-            let gsp = unsafe { &mut *gsp_ptr };
-            gsp.forward_rm_control_live(&mut bar0, 0x2080_1037, vslice)
-                .unwrap_or_else(|status| status)
-        } else {
-            // The shared forwarding predicate below also keeps the R620
-            // identity provider (2080014ah) on the same path as KMT escapes.
-            let keep_local_first = matches!(req.cmd, 0x2080_0406 | 0x0080_0289 | 0x2080_0142);
-            let can_gsp = !keep_local_first
-                && !gsp_ptr.is_null()
-                && matches!(req.cmd >> 16, 0x0073 | 0x0080 | 0x2080 | 0x402c | 0x9096)
-                && nv_win_core::gpu::gsp_pointer_controls::forwards_flat(
-                    nv_win_core::gpu::gsp_rpc::GspAbiVersion::R620,
-                    req.cmd,
-                )
-                && !nv_win_core::rmapi::stock_local::keeps_local_for(identity, req.cmd);
-            if can_gsp {
-                let gsp = unsafe { &mut *gsp_ptr };
-                if gsp.ready {
-                    // The list walk of host RM comes first, as on the KMT escape path.
-                    let host_done = if req.cmd == nv_win_core::rmapi::gpu_info::CMD {
-                        let uptime_s = rm_server.uptime_seconds();
-                        gsp.gpu_info_host_pass(&mut bar0, params_slice, uptime_s)
-                    } else {
-                        None
-                    };
-                    if let Some(st) = host_done {
-                        st
-                    } else if req.cmd
-                        == nv_win_core::gpu::cuda_limit::CMD_PERF_CUDA_LIMIT_SET_CONTROL
-                    {
+        // The GSP-RM round trip runs under `gsp_lock` only, at PASSIVE_LEVEL, as the
+        // `0x2080_1037` escape does: at DISPATCH_LEVEL the reply wait cannot sleep and
+        // spins up to its 500 ms deadline while `state_lock` would block the DPC routine.
+        // `state_lock` is held briefly before (handles, GPU id, uptime) and after (the
+        // `rm_server` part of the answer).
+        let pre = {
+            let _state_guard =
+                unsafe { (&*(&raw const (*ctx_ptr).state_lock)).lock_raise_to_dpc() };
+            let rm_server = unsafe { &*(&raw const (*ctx_ptr).rm_server) };
+            rm_server
+                .check_control_handles(req.h_client, req.h_object)
+                .map(|()| (rm_server.gpu_id(), rm_server.uptime_seconds()))
+        };
+        match pre {
+            Err(st) => st,
+            Ok((gpu_id, uptime_s)) => {
+                let gsp_ptr = unsafe { (&raw const (*ctx_ptr).gsp_session).read() };
+                let mut bar0 =
+                    unsafe { crate::pci::MappedBar0::registers(&raw const (*ctx_ptr).bar0_map) };
+                let outcome = admin_control_gsp_stage(
+                    gsp_ptr,
+                    &mut bar0,
+                    identity,
+                    &req,
+                    bus_v2_raw,
+                    bus_v2_len,
+                    clk_v2_raw,
+                    clk_v2_len,
+                    params_slice,
+                    uptime_s,
+                );
+                let _state_guard =
+                    unsafe { (&*(&raw const (*ctx_ptr).state_lock)).lock_raise_to_dpc() };
+                let rm_server = unsafe { &mut *(&raw mut (*ctx_ptr).rm_server) };
+                match outcome {
+                    AdminOutcome::Done(st) => st,
+                    AdminOutcome::BusInfoV2(st) => {
+                        let vslice = unsafe {
+                            core::slice::from_raw_parts_mut(bus_v2_raw.cast::<u8>(), bus_v2_len)
+                        };
+                        nv_win_core::rmapi::controls::finish_bus_info(st, gpu_id, vslice)
+                    }
+                    AdminOutcome::BusInfo(st) => {
+                        nv_win_core::rmapi::controls::finish_bus_info(st, gpu_id, params_slice)
+                    }
+                    AdminOutcome::CudaLimit => {
+                        // Needs `rm_server` during its round trip: stays under `state_lock`,
+                        // as before.
                         // The count on the kernel-issued device belongs to the
                         // requesting process (#385), as on the escape path.
+                        let gsp = unsafe { &mut *gsp_ptr };
                         let caller = crate::process_exit::current_process();
                         let sent = rm_server.with_caller(caller, |server| {
                             gsp.set_cuda_limit_for_caller(
@@ -1089,71 +1196,25 @@ pub(crate) unsafe fn handle_admin_rm_control_nvos54(
                         match sent {
                             Ok(st) | Err(st) => st,
                         }
-                    } else {
-                        nv_win_core::rmapi::stock_local::prepare_forward(req.cmd, params_slice);
-                        // The host range check applies to administrators as well (#204).
-                        let vetted = gsp.vet_set_control(&mut bar0, req.cmd, params_slice);
-                        let sent = vetted.and_then(|()| {
-                            gsp.forward_rm_control_live(&mut bar0, req.cmd, params_slice)
-                        });
-                        gsp.note_set_result(req.cmd, &sent);
-                        match sent {
-                            Err(st) if vetted.is_err() => st,
-                            Ok(st) if req.cmd == 0x2080_1823 => {
-                                nv_win_core::rmapi::controls::finish_bus_info(
-                                    st,
-                                    rm_server.gpu_id(),
-                                    params_slice,
-                                )
-                            }
-                            Ok(st) => st,
-                            Err(st)
-                                if matches!(req.cmd, 0x2080_1823 | 0x2080_1303)
-                                    && st != NvStatus::NOT_SUPPORTED =>
-                            {
-                                st
-                            }
-                            Err(_) => {
-                                rm_server.set_recovery_action(gsp.recovery.action());
-                                rm_server.with_caller_priv(0, caller_admin, |server| {
-                                    server.dispatch_control_params(
-                                        identity,
-                                        req.h_client,
-                                        req.h_object,
-                                        req.cmd,
-                                        params_slice,
-                                    )
-                                })
-                            }
-                        }
                     }
-                } else {
-                    rm_server.set_recovery_action(gsp.recovery.action());
-                    rm_server.with_caller_priv(0, caller_admin, |server| {
-                        server.dispatch_control_params(
-                            identity,
-                            req.h_client,
-                            req.h_object,
-                            req.cmd,
-                            params_slice,
-                        )
-                    })
+                    AdminOutcome::Local(action) => {
+                        rm_server.set_recovery_action(action);
+                        let caller = if req.cmd == nv_win_core::rmapi::rusd::CMD_REQUEST_DATA_POLL {
+                            process_exit::current_process()
+                        } else {
+                            0
+                        };
+                        rm_server.with_caller_priv(caller, caller_admin, |server| {
+                            server.dispatch_control_params(
+                                identity,
+                                req.h_client,
+                                req.h_object,
+                                req.cmd,
+                                params_slice,
+                            )
+                        })
+                    }
                 }
-            } else {
-                rm_server.set_recovery_action(if gsp_ptr.is_null() {
-                    0
-                } else {
-                    unsafe { (*gsp_ptr).recovery.action() }
-                });
-                rm_server.with_caller_priv(0, caller_admin, |server| {
-                    server.dispatch_control_params(
-                        identity,
-                        req.h_client,
-                        req.h_object,
-                        req.cmd,
-                        params_slice,
-                    )
-                })
             }
         }
     } else {
@@ -1515,6 +1576,20 @@ unsafe fn handle_admin_device_control(irp: *mut Irp) -> NtStatusRaw {
             })
         }
     };
+
+    // NVML maps over NvAdminDevice even when it allocated the object via KMT.
+    if res.is_ok()
+        && ioctl == IOCTL_NV_ADMIN_ESCAPE
+        && mode == 1
+        && !ctx_ptr.is_null()
+        && crate::dxgk::readings::is_view_escape(esc_id)
+        && unsafe { crate::nt::IoGetRequestorProcess(irp) == crate::nt::IoGetCurrentProcess() }
+    {
+        let n = nv_win_core::le::idx::u32(buf, 8) as usize;
+        if let Some(escape) = buf[NvAdminIoctlHeader::SIZE..].get_mut(..n) {
+            unsafe { crate::dxgk::readings::complete(ctx_ptr, escape) };
+        }
+    }
 
     // For pointer-based root client allocation (`0x05000003`), write the allocated
     // `h_client` into `*pAllocParms` back at PASSIVE_LEVEL so `nvml.dll` / `nvcuda64.dll` receive it.
