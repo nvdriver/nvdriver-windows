@@ -380,7 +380,7 @@ pub(super) unsafe fn fill(
         let enabled = (*ctx).access.active_phase();
         if fv.h_allocation.is_null() {
             let plan = request.ordinary(None, enabled);
-            build_page_dma(&mut *ctx, q, plan.command, None)?;
+            build_page_dma(ctx, q, plan.command, None)?;
             q.multipass_offset = plan.progress;
             return Ok(());
         }
@@ -398,7 +398,7 @@ pub(super) unsafe fn fill(
         let charge =
             plan.account
                 .then_some((&mut (*a).charge, accounting::Mode::Fill, surface.size));
-        build_page_dma(&mut *ctx, q, plan.command, charge)?;
+        build_page_dma(ctx, q, plan.command, charge)?;
         q.multipass_offset = plan.progress;
         Ok(())
     }
