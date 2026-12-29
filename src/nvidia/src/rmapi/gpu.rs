@@ -14676,6 +14676,9 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                         .channels
                         .preempt(&mut *self.engine, client, handle, params)
                 }
+                (Kind::ChannelGroup, ctrl_ext8::CMD_TSG_0106) => {
+                    classes.channels.group_hw_id(client, handle, params)
+                }
                 (Kind::Channel, channel::CMD_CLASS_ENGINE_ID) => {
                     classes.channels.class_engine_id(client, handle, params)
                 }

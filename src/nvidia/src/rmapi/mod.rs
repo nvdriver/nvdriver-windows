@@ -3582,6 +3582,32 @@ impl EngineNode {
             self.id
         }
     }
+
+    // 621.47 140e4e280 selects limits by logical role. A copy alias
+    // does not inherit the queue limit of its physical source.
+    fn queue_kind(self) -> crate::scheduler::hw_queue_wire::NodeKind {
+        use crate::scheduler::hw_queue_wire::NodeKind;
+        match self.id {
+            1 => NodeKind::Graphics3d,
+            0xb..=0xd => NodeKind::QueueCopy,
+            _ => NodeKind::Other,
+        }
+    }
+
+    // 1419513b0, adapter capability 45 set. The caller clears the table.
+    fn write_private_row(self, row: &mut [u8; 0x28], flags: u32) {
+        row[..4].copy_from_slice(&self.id.to_le_bytes());
+        row[4] = u8::from(flags & 0x0181_0000 != 0);
+        row[8] = u8::from(flags & 0x0208_0000 != 0);
+        row[0x0c] = u8::from(flags & 0x80 != 0);
+        row[0x14] = if row[8] == 0 {
+            4
+        } else {
+            crate::scheduler::hw_queue_wire::max_in_flight(self.queue_kind()) as u8
+        };
+        row[0x18] = u8::from(flags & 0x4000 != 0);
+        row[0x1c] = u8::from(flags & 0x0200_0000 != 0);
+    }
 }
 
 // Descriptor +04 and +30 before the paging selector. The two ordinary
@@ -3797,9 +3823,18 @@ fn write_engine_attachments(area: &mut [u8], engines: &engines::EngineInventory)
     area[..4].copy_from_slice(&mask.to_le_bytes());
 }
 
-/// GB202 R620 with hardware queues off. QueryAdapterInfo(0) on 621.01
-/// uses role-based records including the cloned copy roles. Use engine IDs for
-/// lookup, as nvwgf2umx does at 0x18021b4a7. Clear unused rows as well.
+/// 140e71e10 -> 140e6fe20 -> 140e1db30, then 140e6fdd0. Only for a
+/// user ring on an admitted queue. Zero capacity cannot take a submit.
+pub fn queue_usable_entries(ordinal: u32, entries: u32) -> Option<u32> {
+    let node = NODES.get(ordinal as usize)?;
+    let limit = crate::scheduler::hw_queue_wire::max_in_flight(node.queue_kind());
+    let per_buffer = entries.checked_div(limit)?;
+    let usable = crate::wddm_state::context::channel_gpfifo_limit(node.flags, per_buffer);
+    (usable != 0).then_some(usable)
+}
+
+/// QueryAdapterInfo(0) uses role-based records including the cloned copy
+/// roles. Use engine IDs for lookup, as nvwgf2umx does at 0x18021b4a7.
 fn write_node_table(table: &mut [u8]) {
     table.fill(0);
     for (index, (node, row)) in NODES
@@ -3807,21 +3842,20 @@ fn write_node_table(table: &mut [u8]) {
         .zip(table.as_chunks_mut::<0x28>().0.iter_mut())
         .enumerate()
     {
-        row[..4].copy_from_slice(&node.id.to_le_bytes());
-        row[4] = 1;
-        // 0x1419443b7..c0, bit 7 in the source node flags.
-        row[0x0c] = u8::from(node.flags & 0x80 != 0);
-        // The software branch uses four levels on this adapter.
-        row[0x14] = 4;
-        // 0x1419443cd..f5, per-node bit 14 under adapter bit 45.
-        row[0x18] = u8::from(PAGING.flags(index as u32, node.flags) & 0x4000 != 0);
+        node.write_private_row(row, PAGING.flags(index as u32, node.flags));
     }
     table[0x4d8..0x4dc].copy_from_slice(&crate::wddm_state::SCHEDULER_NODES.to_le_bytes());
 }
 
 /// Packed WDK DXGK_NODEMETADATA. The caller has separated the adapter
 /// index. Invalid ordinals fail before any output write (0x141944236).
-pub fn fill_node_metadata(node_ordinal: u32, out: &mut [u8]) -> Result<(), NvStatus> {
+/// `hw_queues` is permission for this particular node. 621.47 1419511f0
+/// uses descriptor bits 19/25; the miniport also requires a mapped vector.
+pub fn fill_node_metadata(
+    node_ordinal: u32,
+    hw_queues: bool,
+    out: &mut [u8],
+) -> Result<(), NvStatus> {
     let node = NODES
         .get(node_ordinal as usize)
         .ok_or(NvStatus::INVALID_ARGUMENT)?;
@@ -3830,6 +3864,10 @@ pub fn fill_node_metadata(node_ordinal: u32, out: &mut [u8]) -> Result<(), NvSta
     data[..4].copy_from_slice(&node.kind.to_le_bytes());
     for (dst, &c) in data[4..0x44].iter_mut().step_by(2).zip(node.name) {
         *dst = c;
+    }
+    if hw_queues {
+        let flags = crate::scheduler::hw_queue_wire::node_flags(node.queue_kind(), true);
+        data[0x44..0x48].copy_from_slice(&flags.to_le_bytes());
     }
     data[0x48] = 1;
     Ok(())
@@ -6687,10 +6725,10 @@ pub(crate) mod tests {
         assert_eq!(&plain[0x30..0x34], &[0xa5; 4]);
 
         let mut node_raw = [0u8; 0x4a];
-        fill_node_metadata(0, &mut node_raw).unwrap();
+        fill_node_metadata(0, false, &mut node_raw).unwrap();
         assert_eq!(u32::from_le_bytes(node_raw[0..4].try_into().unwrap()), 1); // 3D
         assert_eq!(node_raw[0x48], 1); // GpuMmuSupported
-        fill_node_metadata(3, &mut node_raw).unwrap();
+        fill_node_metadata(3, false, &mut node_raw).unwrap();
         assert_eq!(u32::from_le_bytes(node_raw[0..4].try_into().unwrap()), 0); // OTHER
     }
 
@@ -7041,7 +7079,7 @@ pub(crate) mod tests {
                 assert_eq!(&private[pos..pos + 4], &value.to_le_bytes());
             }
             let mut actual = [0x55; 0x4b];
-            fill_node_metadata(i as u32, &mut actual).unwrap();
+            fill_node_metadata(i as u32, false, &mut actual).unwrap();
             let mut expected = [0; 0x4b];
             expected[..4].copy_from_slice(&kind.to_le_bytes());
             for (k, c) in name.encode_utf16().enumerate() {
@@ -7053,18 +7091,56 @@ pub(crate) mod tests {
         }
         let mut guard = [0x55; 0x4a];
         assert_eq!(
-            fill_node_metadata(9, &mut guard),
+            fill_node_metadata(9, false, &mut guard),
             Err(NvStatus::INVALID_ARGUMENT)
         );
         assert_eq!(
-            fill_node_metadata(u32::MAX, &mut guard),
+            fill_node_metadata(u32::MAX, false, &mut guard),
             Err(NvStatus::INVALID_ARGUMENT)
         );
         assert_eq!(
-            fill_node_metadata(0, &mut guard[..0x49]),
+            fill_node_metadata(0, false, &mut guard[..0x49]),
             Err(NvStatus::INVALID_ARGUMENT)
         );
         assert_eq!(guard, [0x55; 0x4a]);
+    }
+
+    #[test]
+    fn gb203_queue_limits_follow_the_logical_role() {
+        // 621.47 WDDMLAB: 0xc is ordinal 3 in the 15-node table.
+        // Its ordinal differs in the compact table and the software capture.
+        for (role, flags, depth, usable) in [
+            (1, 0x000c_0001u32, 12, 0x2aa),
+            (0xc, 0x0020_0001, 32, 0x100),
+        ] {
+            let ordinal = role_ordinal(role).unwrap();
+            let node = NODES[ordinal as usize];
+            let mut off = [0; 0x4a];
+            fill_node_metadata(ordinal, false, &mut off).unwrap();
+            let mut on = [0; 0x4a];
+            fill_node_metadata(ordinal, true, &mut on).unwrap();
+            off[0x44..0x48].copy_from_slice(&flags.to_le_bytes());
+            assert_eq!(on, off);
+            for (bits, bit25) in [(0, 0), (1 << 19, 0), (1 << 25, 1), (0x0208_0000, 1)] {
+                let mut row = [0; 0x28];
+                node.write_private_row(&mut row, node.flags | bits);
+                assert_eq!(row[8], u8::from(bits != 0));
+                assert_eq!(row[0x14], if bits == 0 { 4 } else { depth });
+                assert_eq!(row[0x1c], bit25);
+            }
+            assert_eq!(queue_usable_entries(ordinal, 0x2000), Some(usable));
+            assert_eq!(queue_usable_entries(ordinal, u32::from(depth) - 1), None);
+        }
+        let copy = role_ordinal(0xc).unwrap();
+        assert_eq!(queue_usable_entries(copy, 0x8000), Some(0x180));
+        for role in [0x17, 0x18, 0x1d, 0xe, 0xf, 0x10] {
+            let ordinal = role_ordinal(role).unwrap();
+            let mut out = [0; 0x4a];
+            fill_node_metadata(ordinal, true, &mut out).unwrap();
+            assert_eq!(out[0x44..0x48], [0; 4]);
+            assert_eq!(queue_usable_entries(ordinal, 0x2000), None);
+        }
+        assert_eq!(queue_usable_entries(u32::MAX, 0x2000), None);
     }
 
     #[test]

@@ -101,8 +101,13 @@ fn the_last_handle_ends_the_group() {
         // A new group at a freed handle is another group.
         world.group(0);
         let table = &world.node.classes.channels;
-        assert_ne!(table.group(client, TSG).unwrap().id, made.group_id);
+        let new = table.group(client, TSG).unwrap();
+        assert_ne!(new.id, made.group_id);
         assert_eq!(table.sm_errors((client, TSG)).count(), 0);
+        for (handle, id) in [(COPY2, made.group_id), (TSG, new.id)] {
+            let (rc, reply) = world.control(handle, 0xa06c_0106, &[0xff; 4]);
+            assert_eq!((rc, word(&reply, 0)), (0, id));
+        }
         assert_eq!((world.free(TSG), world.ended()), (0, 1));
         assert_eq!((world.free(COPY2), world.ended()), (0, 1));
         assert_eq!(world.count(), empty);

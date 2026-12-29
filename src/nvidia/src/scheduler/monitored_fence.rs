@@ -16,6 +16,7 @@ pub const MAX_DWORDS: usize = 11;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[repr(u32)]
 pub enum Mode {
+    Unset = 0,
     Graphics3D = 1,
     Compute = 2,
     Copy = 3,
@@ -70,6 +71,9 @@ pub fn encode(
     let vh = (value >> 32) as u32;
 
     let mut n = match (mode, wide64) {
+        // 621.47 140e44c50 emits no release for mode zero; the caller
+        // still checks the unchanged cursor for page padding.
+        (Mode::Unset, _) => 0,
         // Mode 1 (3D/Graphics): 140e1ef3c (32-bit) / 140e1eea1 (64-bit)
         (Mode::Graphics3D, false) => {
             out[0] = 0x2002_06c0;
@@ -253,6 +257,15 @@ mod tests {
             out[..7],
             [0x2004_8090, ah, al, vl, vh, 0x2001_80c0, 0x0800_004c]
         );
+    }
+
+    #[test]
+    fn unset_mode_can_only_write_the_page_padding() {
+        let mut out = [u32::MAX; MAX_DWORDS];
+        assert_eq!(encode(Mode::Unset, false, 1, 2, 0x104, &mut out), 0);
+        assert_eq!(out, [u32::MAX; MAX_DWORDS]);
+        assert_eq!(encode(Mode::Unset, true, 1, 2, 0x1000, &mut out), 2);
+        assert_eq!(&out[..3], &[0, 0, u32::MAX]);
     }
 
     #[test]

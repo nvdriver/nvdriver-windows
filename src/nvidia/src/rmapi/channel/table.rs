@@ -5440,6 +5440,18 @@ impl<A: RmAlloc> Table<A> {
         group_status(stopped, enabled)
     }
 
+    /// A06C0106 (621.47, 14054f4c0) returns the allocated hardware ID.
+    pub fn group_hw_id(&self, client: u32, handle: u32, params: &mut [u8]) -> NvStatus {
+        if params.len() < 4 {
+            return status::INVALID_PARAM_STRUCT;
+        }
+        let Some(group) = self.group(client, handle) else {
+            return status::INVALID_OBJECT;
+        };
+        put(params, 0, group.id);
+        status::OK
+    }
+
     /// [`with_channels_disabled`] for a whole group; the members that are still `enabled` stay. An
     /// enable that failed is kept as owed ([`Self::retry_owed_enables`]), so the caller of a stop
     /// needs its status only to report it.
@@ -7608,6 +7620,13 @@ mod unit_tests {
             table.preempt(&mut engine, 1, 2, &[0u8; 7]),
             status::INVALID_PARAM_STRUCT
         );
+        let mut output = [0xa5; 4];
+        assert_eq!(
+            table.group_hw_id(1, 2, &mut output[..3]),
+            status::INVALID_PARAM_STRUCT
+        );
+        assert_eq!(table.group_hw_id(1, 2, &mut output), status::INVALID_OBJECT);
+        assert_eq!(output, [0xa5; 4]);
         assert_eq!(
             table.class_engine_id(1, 2, &mut [0u8; 15]),
             status::INVALID_PARAM_STRUCT

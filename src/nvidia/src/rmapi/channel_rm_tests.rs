@@ -3514,7 +3514,7 @@ fn timeslice_and_preempt() {
         2
     );
     // The commands of the group without a body.
-    for cmd in [0xa06c_0102u32, 0xa06c_0104, 0xa06c_0106, 0xa06c_0107] {
+    for cmd in [0xa06c_0102u32, 0xa06c_0104, 0xa06c_0107] {
         let size = super::server::control_info(cmd).unwrap().param_size as usize;
         assert_eq!(
             world.control(TSG, cmd, &vec![0u8; size]).0,

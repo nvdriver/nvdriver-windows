@@ -35,6 +35,13 @@ it clears `0x590` bytes and writes these fields, among others:
 | `+0x228` | Dword at context `+0x6c` |
 | `+0x350`, `+0x358` | Results of virtual calls through slots `+0x110`, `+0x118` on the object stored at record `+0x148` |
 
+On that fresh-record path, `0x141917af0` also checks the dword at
+payload `+0xaf` (long private input `+0xbf`). When nonzero it sets
+bit `0x2000` at record `+0x388` and copies the next dword (private
+input `+0xc3`) to record `+0x3a8`. Both input fields are unaligned.
+`0x140e38be0` uses the latter record field as the put index. The
+short and absent inputs supply no such pair.
+
 At `0x141918538` the method calls `0x1419cc120` on the object at
 context `+0x50`, passing `&MultipassOffset` (`+0x34`) in R9. Dispatch
 inside that helper includes `0x1419d3230`, `0x1419c50b0` and `0x1419cad80`

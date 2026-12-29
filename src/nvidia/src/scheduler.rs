@@ -12,6 +12,8 @@ pub mod focus;
 pub mod geometry;
 #[cfg(test)]
 mod hw_log;
+pub mod hw_queue;
+pub mod hw_queue_wire;
 pub mod indexed;
 pub mod indices;
 pub mod matrix;

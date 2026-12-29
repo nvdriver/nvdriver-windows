@@ -229,22 +229,15 @@ fn adapter_indices_use_one_queued_lock_and_restore_irql() {
     }
 }
 
-/// A routed inline list (621.47 140e5ea49..140e5ecd9) writes to the
-/// channel of every subcontext it names. Each of them must have ring space
-/// and a retired completion record before any entry is published.
-#[test]
-fn routed_inline_list_waits_for_a_busy_sibling() {
-    use super::{HwExecManager, Readiness};
+fn with_routed_channels(test: impl FnOnce(&mut super::HwExecManager)) {
     use crate::dma::{DmaAllocation, DEFAULT_DMA_MAX_PHYS};
     use crate::nt;
     use core::sync::atomic::Ordering;
-    use nv_win_core::wddm_state::{gp_completion_offset, INLINE_ROUTES};
 
-    let m = unsafe { HwExecManager::alloc_uninit() };
+    let m = unsafe { super::HwExecManager::alloc_uninit() };
     assert!(!m.is_null());
     let hw = unsafe { &mut *m };
     let dma = |bytes| unsafe { DmaAllocation::alloc_coherent(bytes, DEFAULT_DMA_MAX_PHYS) };
-    let fence = 7u32;
     {
         let ch = &mut hw.channels[0];
         ch.ready = true;
@@ -272,6 +265,54 @@ fn routed_inline_list_waits_for_a_busy_sibling() {
             sib.sem_cpu_va.store(sem, Ordering::Release);
         }
     }
+    test(hw);
+    unsafe {
+        core::ptr::drop_in_place(m);
+        nt::ExFreePoolWithTag(m.cast(), nt::NVWIN_POOL_TAG);
+    }
+}
+
+#[test]
+fn routed_sibling_uses_the_submitting_adapters_interrupt_decision() {
+    use nv_win_core::wddm_state::{gp_completion_offset, INLINE_ROUTES};
+
+    for announce in [true, false] {
+        with_routed_channels(|hw| {
+            let mut bar = crate::pci::MappedBar0::unmapped();
+            let mut routes = [0; INLINE_ROUTES];
+            routes[1] = 1;
+            unsafe {
+                hw.submit_async_ex(&mut bar, 0, &[1], 7, 0, 0, Some(&routes), announce);
+            }
+            let sib = &hw.channels[0].siblings[0];
+            assert_eq!(sib.gp_put, 2);
+            let gp = sib.gpfifo_dma.as_ref().unwrap().as_ptr().cast::<u64>();
+            let pb = sib.fence_pb_dma.as_ref().unwrap().as_ptr();
+            let bytes = (unsafe { gp.add(1).read_volatile() } >> 42) * 4;
+            assert_eq!(bytes, if announce { 56 } else { 48 });
+            let tail = unsafe {
+                pb.add(gp_completion_offset(7) + 48)
+                    .cast::<u64>()
+                    .read_volatile()
+            };
+            assert_eq!(tail, if announce { 0x2001_0008 } else { 0 });
+        });
+    }
+}
+
+/// A routed inline list (621.47 140e5ea49..140e5ecd9) writes to the
+/// channel of every subcontext it names. Each of them must have ring space
+/// and a retired completion record before any entry is published.
+#[test]
+fn routed_inline_list_waits_for_a_busy_sibling() {
+    with_routed_channels(check_routed_readiness);
+}
+
+fn check_routed_readiness(hw: &mut super::HwExecManager) {
+    use super::{HwExecManager, Readiness};
+    use nv_win_core::wddm_state::{gp_completion_offset, INLINE_ROUTES};
+
+    let fence = 7u32;
     let check = |hw: &HwExecManager, routes: Option<&[u16; INLINE_ROUTES]>, entries: usize| unsafe {
         hw.group_readiness(0, fence, 0, entries, false, &[], routes)
     };
@@ -352,11 +393,6 @@ fn routed_inline_list_waits_for_a_busy_sibling() {
     assert_eq!(indexed(0x400 - 2), Readiness::Rejected);
     hw.channels[0].fence_pb_va = 0;
     assert_eq!(check(hw, None, 1), Readiness::Busy);
-
-    unsafe {
-        core::ptr::drop_in_place(m);
-        nt::ExFreePoolWithTag(m.cast(), nt::NVWIN_POOL_TAG);
-    }
 }
 
 /// A group lives as long as any channel in it. The direct context of a

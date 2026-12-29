@@ -291,25 +291,27 @@ impl State {
         }
     }
 
-    /// The nodes in `nodes` have hardware queues from here on, the others
-    /// have none. Refused as a whole when one of them has no enabled vector:
-    /// Dxgkrnl would wait for a notification that cannot come.
-    /// Before opting in, verify job completion actually raises the vector on
-    /// this GPU. The table alone cannot rule out a silent engine.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "no node has hardware queues yet (issue #153)")
-    )]
-    pub(crate) fn set_hw_nodes(&self, nodes: u32) -> bool {
+    /// The table is necessary but cannot prove the engine actually raises the vector.
+    pub(super) fn covers(&self, nodes: u32) -> bool {
         let reachable = self
             .vector_nodes
             .iter()
             .fold(0, |all, slot| all | slot.load(Ordering::Acquire));
-        if nodes & !reachable != 0 {
+        nodes & !reachable == 0
+    }
+
+    /// Publish only after Windows agrees. Missing even one vector would strand a fence.
+    pub(super) fn set_hw_nodes(&self, nodes: u32) -> bool {
+        if !self.covers(nodes) {
             return false;
         }
         self.hw_nodes.store(nodes, Ordering::Release);
         true
+    }
+
+    /// A live change to the polling trial cannot withdraw a promised interrupt.
+    pub(super) fn wants_interrupts(&self) -> bool {
+        on() || self.hw_nodes.load(Ordering::Acquire) != 0
     }
 
     /// The nodes to announce for the pending vectors.
@@ -503,7 +505,7 @@ impl State {
 
     /// A pass could not take the device guard.
     pub(crate) fn guard_busy(&self, why: usize) {
-        if on() {
+        if self.wants_interrupts() {
             count(C_WHY + why);
             self.guard_wanted.store(true, Ordering::SeqCst);
         } else {
@@ -539,7 +541,7 @@ impl State {
     /// A pass could not look at everything it had to (a lock was held, or
     /// work that no interrupt announces is outstanding): poll once more.
     pub(crate) fn need_poll(&self, why: usize) {
-        if on() {
+        if self.wants_interrupts() {
             count(C_WHY + why);
         }
         self.poll.store(true, Ordering::Release);
@@ -640,18 +642,18 @@ fn settle_one(slot: &AtomicU64, base: usize, now: u64, hz: u64) {
 pub(crate) struct WakeAtExit(pub(crate) *const State);
 impl Drop for WakeAtExit {
     fn drop(&mut self) {
-        let irq = on();
-        if self.0.is_null() || (!irq && !crate::hw_exec::wait_trial(crate::hw_exec::EXP_IDLE_WAKE))
-        {
+        if self.0.is_null() {
             return;
         }
         // SAFETY: the state of the adapter whose DDI call is returning;
         // Dxgkrnl keeps the adapter for the duration of the call.
         let state = unsafe { &*self.0 };
-        if irq {
+        if state.wants_interrupts() {
             ask(&state.asked_submit);
             state.wake();
-        } else if state.submit_returned() {
+        } else if crate::hw_exec::wait_trial(crate::hw_exec::EXP_IDLE_WAKE)
+            && state.submit_returned()
+        {
             state.wake();
         }
     }
