@@ -670,6 +670,11 @@ impl RmServer {
         )
     }
 
+    /// Clears any cached VBIOS Power Topology Table 2.0 without touching BAR0 PROM.
+    pub fn reset_vbios_pwr_topology(&mut self) {
+        self.vbios_pwr_topology.reset();
+    }
+
     /// Decodes VBIOS Voltage Policy Table 1.0 (`BIT 'P'` v2 slot `0x70`) from BAR0 PROM
     /// (`0x0030_0000`) during adapter start so `0x2080_b209` serves the decoded table.
     /// Fails closed and resets the cached table on read or format error.
