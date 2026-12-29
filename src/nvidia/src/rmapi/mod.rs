@@ -9538,7 +9538,9 @@ pub(crate) mod tests {
                 pci_subsys_id: 0,
             }
         };
-        let gb202 = mk(0x1b2, ArchFamily::Blackwell2, 0);
+        let gb202_default = mk(0x1b2, ArchFamily::Blackwell2, 0);
+        let gb202_5090 = mk(0x1b2, ArchFamily::Blackwell2, 0x2b85);
+        let gb202_5090d = mk(0x1b2, ArchFamily::Blackwell2, 0x2b87);
         let gb203 = mk(0x1b3, ArchFamily::Blackwell2, 0x2c02);
         let ga102 = mk(0x172, ArchFamily::Ampere, 0);
         let gv100 = mk(0x140, ArchFamily::Volta, 0);
@@ -9553,26 +9555,30 @@ pub(crate) mod tests {
         };
 
         let mut bars = [0u8; 200];
-        assert_eq!(
-            controls::dispatch_rm_control(
-                Some(gb202),
-                cmd::NV2080_CTRL_CMD_BUS_GET_PCI_BAR_INFO,
-                &mut bars
-            ),
-            NvStatus::OK
-        );
-        assert_eq!(u32::from_le_bytes(bars[0x0c..0x10].try_into().unwrap()), 64);
-        assert_eq!(
-            offsets(&bars),
-            (
-                0x0000_0000_8000_0000,
-                0x0000_3828_0000_0000,
-                0x0000_3830_0000_0000,
-                0x6000,
-            )
-        );
+        for id in [gb202_default, gb202_5090] {
+            bars.fill(0xff);
+            assert_eq!(
+                controls::dispatch_rm_control(
+                    Some(id),
+                    cmd::NV2080_CTRL_CMD_BUS_GET_PCI_BAR_INFO,
+                    &mut bars
+                ),
+                NvStatus::OK
+            );
+            assert_eq!(u32::from_le_bytes(bars[0x0c..0x10].try_into().unwrap()), 64);
+            assert_eq!(
+                offsets(&bars),
+                (
+                    0x0000_0000_8000_0000,
+                    0x0000_3828_0000_0000,
+                    0x0000_3830_0000_0000,
+                    0x6000,
+                )
+            );
+        }
 
         for (id, bar0_mb, bar1_mb) in [
+            (gb202_5090d, 64u32, 32 * 1024),
             (gb203, 64u32, 0),
             (ga102, 16u32, 24 * 1024),
             (gv100, 16u32, 32 * 1024),
