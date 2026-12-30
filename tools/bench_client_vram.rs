@@ -7,7 +7,10 @@ use super::std::sync::{Barrier, Mutex, OnceLock};
 use super::std::thread;
 use super::std::time::{Duration, Instant};
 use super::std::{println, vec::Vec};
-use super::{client_bytes, video_object, vram_request, Extent, Snapshot, Table, VideoRegion, MIB};
+use super::{
+    client_bytes, video_object, vram_request, ClientVramBytes, Extent, NoEngine, Snapshot, Table,
+    VideoRegion, MIB,
+};
 
 const HEAP_BYTES: u64 = 16 * 1024 * MIB;
 const CHURN_AT: u64 = HEAP_BYTES - 2 * MIB;
@@ -52,18 +55,46 @@ fn measure<T>(heap: &Mutex<Heap>, op: impl FnOnce(&mut Heap) -> T) -> (T, Timing
     )
 }
 
-fn query(heap: &Mutex<Heap>, card: usize) -> Timing {
-    let ((answer, expected), timing) = measure(heap, |heap| {
-        let answer = heap
-            .table
-            .video_heap_stats_with_base(card as u32 + 1, EXTENT);
-        (answer, heap.expected[usize::from(heap.writer_live[card])])
-    });
-    assert_eq!(
-        answer.unwrap(),
-        (expected.used, expected.largest, expected.largest_base)
-    );
-    timing
+#[derive(Clone, Copy)]
+enum QueryKind {
+    HeapStats,
+    ClientVramBytes,
+}
+
+fn query(heap: &Mutex<Heap>, card: usize, kind: QueryKind) -> Timing {
+    match kind {
+        QueryKind::HeapStats => {
+            let ((answer, expected), timing) = measure(heap, |heap| {
+                let answer = heap
+                    .table
+                    .video_heap_stats_with_base(card as u32 + 1, EXTENT);
+                (answer, heap.expected[usize::from(heap.writer_live[card])])
+            });
+            assert_eq!(
+                answer.unwrap(),
+                (expected.used, expected.largest, expected.largest_base)
+            );
+            timing
+        }
+        QueryKind::ClientVramBytes => {
+            let ((answer, expected), timing) = measure(heap, |heap| {
+                let answer =
+                    heap.table
+                        .client_vram_bytes(&NoEngine, card as u32 + 1, HEAP_BYTES, EXTENT);
+                (answer, heap.expected[usize::from(heap.writer_live[card])])
+            });
+            assert_eq!(
+                answer,
+                Some(ClientVramBytes {
+                    effective_total: expected.effective,
+                    heap_total: expected.heap,
+                    heap_free: expected.free,
+                    largest_free: expected.largest,
+                })
+            );
+            timing
+        }
+    }
 }
 
 fn churn(heap: &Mutex<Heap>, card: usize) -> Timing {
@@ -124,7 +155,14 @@ fn emit(
     }
 }
 
-fn check_churn(heap: &Mutex<Heap>, objects: u32, mode: &str, readers: usize, alternating: bool) {
+fn check_churn(
+    heap: &Mutex<Heap>,
+    objects: u32,
+    mode: &str,
+    readers: usize,
+    alternating: bool,
+    kind: QueryKind,
+) {
     let barrier = Barrier::new(2 + readers);
     let started = OnceLock::new();
     thread::scope(|scope| {
@@ -144,7 +182,7 @@ fn check_churn(heap: &Mutex<Heap>, objects: u32, mode: &str, readers: usize, alt
                             } else {
                                 0
                             };
-                            query(heap, card)
+                            query(heap, card, kind)
                         };
                         timings.push(timing);
                     }
@@ -191,22 +229,35 @@ fn benchmark_client_vram() {
             expected: [idle, busy],
         });
 
-        for (mode, alternate) in [("static_same", false), ("static_alternating", true)] {
-            query(&heap, 0);
-            query(&heap, usize::from(alternate));
-            let start = Instant::now();
-            let timings: Vec<_> = (0..STATIC_READS)
-                .map(|i| query(&heap, if alternate { i % 2 } else { 0 }))
-                .collect();
-            emit(2 * per_card, mode, "query", 0, start.elapsed(), &timings);
-        }
-        for (mode, readers, alternate) in [
-            ("churn_no_reader", 0, false),
-            ("churn_one_same", 1, false),
-            ("churn_one_alternating", 1, true),
-            ("churn_two_alternating", 2, true),
+        for (prefix, kind) in [
+            ("", QueryKind::HeapStats),
+            ("gaps_", QueryKind::ClientVramBytes),
         ] {
-            check_churn(&heap, 2 * per_card, mode, readers, alternate);
+            for (mode, alternate) in [("static_same", false), ("static_alternating", true)] {
+                query(&heap, 0, kind);
+                query(&heap, usize::from(alternate), kind);
+                let start = Instant::now();
+                let timings: Vec<_> = (0..STATIC_READS)
+                    .map(|i| query(&heap, if alternate { i % 2 } else { 0 }, kind))
+                    .collect();
+                let label = super::std::format!("{prefix}{mode}");
+                emit(2 * per_card, &label, "query", 0, start.elapsed(), &timings);
+            }
+            for (mode, readers, alternate) in [
+                ("churn_no_reader", 0, false),
+                ("churn_one_same", 1, false),
+                ("churn_one_alternating", 1, true),
+                ("churn_two_alternating", 2, true),
+            ] {
+                if matches!(kind, QueryKind::ClientVramBytes) {
+                    // Warm ClientGaps on both cards before churn_no_reader so incremental
+                    // gap tracking is active even without concurrent reader threads.
+                    query(&heap, 0, kind);
+                    query(&heap, 1, kind);
+                }
+                let label = super::std::format!("{prefix}{mode}");
+                check_churn(&heap, 2 * per_card, &label, readers, alternate, kind);
+            }
         }
     }
 }
