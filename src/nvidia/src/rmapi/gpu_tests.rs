@@ -17061,6 +17061,65 @@ fn gp100_power_policies_match_stock() {
     }
 }
 
+/// Tesla P100 PCIe 16 GB `0x2080a612`: stock 580.178.04 names ten channels, 0 to 7, 10 and 11
+/// (mask `0xcff`), with channel 0 selected [O] (SD-268). The per-channel words were not recorded,
+/// so only the validated header fields are emitted; GV100 and other GP100 boards keep GV100's
+/// three-channel reply.
+#[test]
+fn gp100_power_monitor_info_lists_stock_channels() {
+    use crate::rmapi::nvml_ctrl;
+    let mut p100 = Gp100Subdevice::new();
+    let mut info = std::vec![0xa5u8; 11680];
+    assert_eq!(p100.control(CMD_PMGR_PWR_MONITOR_GET_INFO, &mut info), 0);
+    assert_eq!(word(&info, 0x00), 1);
+    assert_eq!(word(&info, 0x08), 0xcff);
+    assert_eq!(word(&info, 0x0c), 1);
+    assert_eq!(info[0x10], 0); // channel 0 selection
+    assert_eq!(word(&info, 0x18), 0x64);
+    let nonzero: Vec<_> = (0..11680)
+        .step_by(4)
+        .map(|at| (at, word(&info, at)))
+        .filter(|&(_, value)| value != 0)
+        .collect();
+    assert_eq!(nonzero, [(0x00, 1), (0x08, 0xcff), (0x0c, 1), (0x18, 0x64)]);
+    assert!(info[0x11..0x18].iter().all(|&b| b == 0));
+
+    // Every channel named by a P100 power policy's type word is in the power-monitor mask.
+    let mut policies = std::vec![0u8; 8620];
+    assert_eq!(p100.control(CMD_PMGR_PWR_POLICY_GET_INFO, &mut policies), 0);
+    let mut policy_channels = 0u32;
+    for slot in 0..19 {
+        let at = 0x58 + slot * 0xe4;
+        if word(&policies, at) == 0x30 {
+            let channel = (word(&policies, at + 4) >> 8) & 0xff;
+            assert!(
+                channel < 32 && (0xcff & (1u32 << channel)) != 0,
+                "policy slot {slot} channel {channel}"
+            );
+            policy_channels |= 1u32 << channel;
+        }
+    }
+    assert_eq!(policy_channels, 0x9b); // channels 0, 1, 3, 4 and 7
+
+    // GV100 keeps the three-channel reply; the other GP100 boards were not recorded.
+    for (boot0, pci) in [(0x1400_00a1, 0x1db5_10de), (0x1300_00a1, 0x15f7_10de)] {
+        let mut other = Gp100Subdevice::with_chip(boot0, pci);
+        let mut reply = std::vec![0xa5u8; 11680];
+        assert_eq!(other.control(CMD_PMGR_PWR_MONITOR_GET_INFO, &mut reply), 0);
+        let mut expected = std::vec![0u8; 11680];
+        assert_eq!(nvml_ctrl::pmgr_pwr_monitor_info(&mut expected), status::OK);
+        assert_eq!(reply, expected);
+        assert_eq!(word(&reply, 0x08), 0x83);
+    }
+
+    let mut short = std::vec![0x5au8; 11679];
+    assert_eq!(
+        nvml_ctrl::pmgr_pwr_monitor_info_gp100(&mut short),
+        status::INVALID_PARAM_STRUCT
+    );
+    assert!(short.iter().all(|&b| b == 0x5a));
+}
+
 /// `0x2080a61a` on a Tesla P100 with a mask that was not observed: this is nvdriver's own answer, not stock's. No mask
 /// means the board policy, and with every policy of the table only the board policy has a limit.
 #[test]
@@ -22423,6 +22482,64 @@ fn gp100_thermal_tables_match_stock() {
         for (at, want) in channels(0) {
             assert_eq!(word(&params, at), want, "+{at:#x}");
         }
+    }
+}
+
+/// `0x20808546` on GP100: captured `NV_THERM` registers and the `0x204a0` SW offset drive
+/// events `0x0d` and `0x16`, with the Tesla P100 constants (82 C, 85 C) as fallback [O].
+#[test]
+fn gp100_thermal_event_temp_uses_captured_registers_and_falls_back() {
+    use crate::rmapi::nvml_ctrl::ThermalEventRegs;
+    let mut p100 = Gp100Subdevice::new();
+    let ask = |gpu: &mut Gp100Subdevice, event: u8, offset: u8| {
+        let mut p = std::vec![0u8; 24];
+        (p[0], p[8]) = (event, offset);
+        assert_eq!(gpu.control(CMD_THERMAL_EVENT_TEMP, &mut p), status::OK.0);
+        (word(&p, 4) >> 8, word(&p, 0x0c), word(&p, 0x10), p[0x14])
+    };
+    // Recorded P100 shutdown 0x5500 (85 C) and +20 C SW offset (0x1400); the slowdown
+    // word 0x0200_5300 (83 C, slow_idx 2 -> factor_a 0x80, flags 0) distinguishes live
+    // decoding from the 82 C fallback.
+    p100.facts().thermal_event_regs = ThermalEventRegs::read_with(|off| {
+        Some(match off {
+            0x2_0054 => 0x0000_5500,
+            0x2_04a0 => 0x0000_1400,
+            0x2_0718 => 0x0200_5300,
+            _ => 0,
+        })
+    });
+    assert_eq!(ask(&mut p100, 0x16, 0), (85, 1, 1, 0));
+    // params[8] = 1 adds the +20 C sensor offset: 85 + 20 = 105 C, flags 1.
+    assert_eq!(ask(&mut p100, 0x16, 1), (105, 1, 1, 1));
+    assert_eq!(ask(&mut p100, 0x0d, 0), (83, 0x80, 0x100, 0));
+    assert_eq!(ask(&mut p100, 0x0d, 1), (103, 0x80, 0x100, 1));
+    // Other events stay unsupported even with captured registers.
+    for event in [0x0au8, 0x0c, 0x15, 0xff] {
+        let mut p = std::vec![0xaau8; 24];
+        p[0] = event;
+        let before = p.clone();
+        assert_eq!(
+            p100.control(CMD_THERMAL_EVENT_TEMP, &mut p),
+            status::NOT_SUPPORTED.0,
+            "event {event:#x}"
+        );
+        assert_eq!(p, before, "event {event:#x}");
+    }
+    // No capture, unprogrammed words and PRI-fault words fall back to the GP100 constants.
+    let faulted = ThermalEventRegs::read_with(|off| {
+        Some(match off {
+            0x2_0054 => 0xbadf_5040,
+            0x2_04a0 => 0x0000_1400,
+            0x2_0718 => u32::MAX,
+            _ => 0,
+        })
+    });
+    let all_zero = ThermalEventRegs::read_with(|_| Some(0));
+    for regs in [None, faulted, all_zero] {
+        p100.facts().thermal_event_regs = regs;
+        assert_eq!(ask(&mut p100, 0x16, 0), (85, 1, 1, 0x7));
+        assert_eq!(ask(&mut p100, 0x0d, 0), (82, 0x80, 0x100, 0x7));
+        assert_eq!(ask(&mut p100, 0x16, 1), (85, 1, 1, 0x7));
     }
 }
 
@@ -45315,6 +45432,7 @@ fn pascal_c0e1_ecc_class_and_controls_match_stock_layouts() {
         partition_count: 3,
         subpartition_count: 2,
         ltc_slice_count: 2,
+        ecc_disabled_known: false,
     };
     let mut fs_sbe = [[0u64; 2]; 16];
     fs_sbe[2][0] = 9;
@@ -45626,6 +45744,7 @@ fn pascal_c0e1_ecc_class_and_controls_match_stock_layouts() {
         ltc_ecc_enabled: true,
         is_gp100: true,
         geometry_valid: true,
+        ecc_disabled_known: false,
     };
     let mut gp100_counts = [0xAAu8; 0x410];
     gp100_counts[0..4].copy_from_slice(&2u32.to_le_bytes());
@@ -46073,6 +46192,106 @@ fn pascal_c0e1_ecc_class_and_controls_match_stock_layouts() {
         alloc(&mut node, who, client, gv_sub, 0xc0e1, &[]).0,
         status::NOT_SUPPORTED.0
     );
+}
+
+#[test]
+fn c0e1_geometry_uses_raw_hardware_ecc_not_disable_ecc_override() {
+    use super::node::ATTACH_REGISTERS;
+    let (mut node, ..) = pre_gsp_caps_node(0x1340_00a1, 0x1bb3_10de);
+    let gpu_id = node.gpus.gpu_id_of_minor(0).unwrap();
+    let mut words = [0u32; ATTACH_REGISTERS.len()];
+    words[22] = 0x110; // disable_ecc=1 cleared bit 0 in the reported attach word
+    node.gpu_attach_registers_with_raw_ecc(0, &words, 0x111)
+        .unwrap();
+    {
+        let facts = node.gpus.facts(gpu_id).unwrap();
+        assert_eq!(facts.known_ecc_enabled(), Some(false));
+        assert_eq!(facts.ecc_raw_enabled, Some(true));
+        assert!(!facts.c0e1_ecc_geometry().ecc_disabled_known);
+    }
+    node.gpu_attach_registers_with_raw_ecc(0, &words, 0x110)
+        .unwrap();
+    {
+        let facts = node.gpus.facts(gpu_id).unwrap();
+        assert_eq!(facts.known_ecc_enabled(), Some(false));
+        assert_eq!(facts.ecc_raw_enabled, Some(false));
+        assert!(facts.c0e1_ecc_geometry().ecc_disabled_known);
+    }
+}
+
+#[test]
+fn pascal_c0e1_ecc_addresses_require_raw_hardware_ecc_off() {
+    let mut facts = GpuFacts::new(0x1340_00a1, 0x1bb3_10de, 0x11d8_10de, 0xa1);
+    facts.fb_geo = Some(FbGeometry {
+        bus_width: 256,
+        ram_type: 0x0c,
+        fbp_count: 4,
+        fbp_mask: 0x0f,
+        partition_mask: 0x0f,
+        l2_cache_bytes: 2 * 1024 * 1024,
+        ltc_count: 8,
+        lts_count: 16,
+        active_subp_mask: 0xff,
+    });
+    // `disable_ecc=1` reporting override: reported off, unmodified hardware read on.
+    facts.update_ecc_enabled(0);
+    facts.update_raw_ecc_enabled(1);
+    assert_eq!(facts.known_ecc_enabled(), Some(false));
+    let geo = facts.c0e1_ecc_geometry();
+    assert!(!geo.ecc_disabled_known);
+    let mask = facts.c0e1_active_subp_mask();
+    let counts = [[1u64; 2]; 16];
+    let zero = [[0u64; 2]; 16];
+    let mut addr = [0xa5u8; 76];
+    addr[0..8].fill(0);
+    assert_eq!(
+        crate::rmapi::nvml_ctrl::fb_c0e1_get_ecc_addresses(geo, mask, false, &zero, &mut addr),
+        status::NOT_SUPPORTED
+    );
+    assert_eq!(
+        crate::rmapi::nvml_ctrl::fb_c0e1_get_ecc_addresses(geo, mask, true, &counts, &mut addr),
+        status::NOT_SUPPORTED
+    );
+    let mut latest = [0xa5u8; 1544];
+    assert_eq!(
+        crate::rmapi::nvml_ctrl::fb_c0e1_get_latest_ecc_addresses(
+            geo,
+            mask,
+            false,
+            &counts,
+            &counts,
+            &mut latest,
+        ),
+        status::NOT_SUPPORTED
+    );
+    assert_eq!(&addr[8..], &[0xa5u8; 68]);
+    assert!(latest.iter().all(|&byte| byte == 0xa5));
+
+    // Verified raw hardware ECC off allows the empty replies without a live sample.
+    facts.update_raw_ecc_enabled(0);
+    let geo = facts.c0e1_ecc_geometry();
+    assert!(geo.ecc_disabled_known);
+    let mut addr = [0xa5u8; 76];
+    addr[0..8].fill(0);
+    assert_eq!(
+        crate::rmapi::nvml_ctrl::fb_c0e1_get_ecc_addresses(geo, mask, false, &counts, &mut addr),
+        status::OK
+    );
+    assert_eq!(&addr[8..12], &[0; 4]);
+    assert_eq!(&addr[12..76], &[0xa5u8; 64]);
+    let mut latest = [0xa5u8; 1544];
+    assert_eq!(
+        crate::rmapi::nvml_ctrl::fb_c0e1_get_latest_ecc_addresses(
+            geo,
+            mask,
+            false,
+            &counts,
+            &counts,
+            &mut latest,
+        ),
+        status::OK
+    );
+    assert!(latest.iter().all(|&byte| byte == 0));
 }
 
 #[test]

@@ -2107,6 +2107,12 @@ pub struct C0e1EccGeometry {
     pub ltc_ecc_enabled: bool,
     pub is_gp100: bool,
     pub geometry_valid: bool,
+    /// The unmodified hardware reading of the FBPA ECC-control register `0x9a050c` was valid
+    /// and says ECC is off (the `disable_ecc=1` reporting override does not set this). Stock
+    /// has no fault-address records in that state, so `0xc0e10103`/`0xc0e10104` and
+    /// `0xc0e10106` may return their empty replies without a live DRAM sample. Unknown stays
+    /// `false`, keeping the fail-closed path.
+    pub ecc_disabled_known: bool,
 }
 
 #[inline]
@@ -2188,8 +2194,8 @@ pub fn fb_c0e1_get_ecc_counts(
 /// 76 = 0x4c bytes. Validates `partition < partition_count && subpartition < subpartition_count`,
 /// else `NV_ERR_INVALID_ARGUMENT` (`0x1f`); returns empty `status::OK` (writing `addressCount = 0`
 /// at `params[8..12]` without overwriting `params[12..76]`, matching `_nv045111rm`/`_nv044836rm`)
-/// only when live ECC counts are valid and the mapped physical `(partition, subpartition)` count
-/// is known `0`, else `NV_ERR_NOT_SUPPORTED` (`0x56`).
+/// when the unmodified `0x9a050c` hardware read says ECC is off, or when live ECC counts are valid and
+/// the mapped physical `(partition, subpartition)` count is known `0`; else `NV_ERR_NOT_SUPPORTED` (`0x56`).
 #[inline(never)]
 pub fn fb_c0e1_get_ecc_addresses(
     geo: C0e1EccGeometry,
@@ -2212,6 +2218,10 @@ pub fn fb_c0e1_get_ecc_addresses(
     let phys = nth_active_phys_fbpa(active_subp_mask, partition as usize);
     if !is_subp_active(active_subp_mask, phys, subpartition as usize) {
         return status::INVALID_ARGUMENT;
+    }
+    if geo.ecc_disabled_known {
+        put(params, 0x08, 0);
+        return status::OK;
     }
     // stock divergence SD-148: fault-address entries are not tracked; fail closed when nonzero ECC errors exist.
     if !live_ecc_valid || per_subp_counts[phys][subpartition as usize] != 0 {
@@ -2269,8 +2279,9 @@ pub fn fb_c0e1_get_aggregate_ecc_counts(
 }
 
 /// 0xc0e10106 `_nv029283rm` -> `_nv044983rm` (`GET_LATEST_ECC_ADDRESSES`, 1544 = 0x608 B).
-/// Zeroes `[..1544]` and returns empty `status::OK` only when live ECC counts are valid and all
-/// active subpartitions have `0` SBE/DBE counts, else `NV_ERR_NOT_SUPPORTED` (`0x56`).
+/// Zeroes `[..1544]` and returns empty `status::OK` when the unmodified `0x9a050c` hardware read
+/// says ECC is off, or when live ECC counts are valid and all active subpartitions have `0`
+/// SBE/DBE counts; else `NV_ERR_NOT_SUPPORTED` (`0x56`).
 #[inline(never)]
 pub fn fb_c0e1_get_latest_ecc_addresses(
     geo: C0e1EccGeometry,
@@ -2283,7 +2294,10 @@ pub fn fb_c0e1_get_latest_ecc_addresses(
     if params.len() < 1544 {
         return status::INVALID_PARAM_STRUCT;
     }
-    if !geo.geometry_valid || !live_ecc_valid {
+    if !geo.geometry_valid {
+        return status::NOT_SUPPORTED;
+    }
+    if !geo.ecc_disabled_known && !live_ecc_valid {
         return status::NOT_SUPPORTED;
     }
     let parts = geo.partition_count.min(16) as usize;
@@ -2293,7 +2307,7 @@ pub fn fb_c0e1_get_latest_ecc_addresses(
         let phys = nth_active_phys_fbpa(active_subp_mask, p);
         let mut s = 0usize;
         while s < subps {
-            if is_subp_active(active_subp_mask, phys, s) {
+            if is_subp_active(active_subp_mask, phys, s) && !geo.ecc_disabled_known {
                 // stock divergence SD-148: latest fault-address entries are not tracked; fail closed on nonzero errors.
                 if per_subp_sbe[phys][s] != 0 || per_subp_dbe[phys][s] != 0 {
                     return status::NOT_SUPPORTED;
@@ -3303,6 +3317,44 @@ impl ThermalEventRegs {
 #[inline(never)]
 pub fn thermal_event_temp(params: &mut [u8]) -> NvStatus {
     thermal_event_temp_for_board(false, params)
+}
+
+/// NVIDIA's GPU Slowdown and GPU Shutdown temperatures on a Tesla P100 (GP100), as stock
+/// 580.178.04 reports them (`nvidia-smi` and control `0x20808546`): 82 C and 85 C.
+pub const GP100_THERMAL_SLOWDOWN_C: u32 = 82;
+pub const GP100_THERMAL_SHUTDOWN_C: u32 = 85;
+
+/// `0x20808546` on GP100 (`Tesla P100`): events `0x0d` and `0x16` decode the captured
+/// `NV_THERM` threshold registers and `0x204a0` SW offset like other pre-GP106 Pascal GPUs
+/// (`_nv016237rm`), including the requested offset conversion in byte `0x8`. When a register
+/// is unreadable or unprogrammed, the reply falls back to the board's stock thresholds,
+/// [`GP100_THERMAL_SLOWDOWN_C`] and [`GP100_THERMAL_SHUTDOWN_C`]; other events stay
+/// `NV_ERR_NOT_SUPPORTED`.
+#[inline(never)]
+pub fn thermal_event_temp_gp100(regs: Option<&ThermalEventRegs>, params: &mut [u8]) -> NvStatus {
+    if params.len() < 24 {
+        return status::INVALID_PARAM_STRUCT;
+    }
+    let (event_id, fallback) = match params[0] {
+        0x0d => (0x0d, (GP100_THERMAL_SLOWDOWN_C, 0x80, 0x100)),
+        0x16 => (0x16, (GP100_THERMAL_SHUTDOWN_C, 0x1, 0x1)),
+        _ => return status::NOT_SUPPORTED,
+    };
+    if let Some((temp_fxp, factor_a, factor_b, flags)) =
+        regs.and_then(|regs| regs.decode_event(event_id, params[8] != 0, true))
+    {
+        put(params, 0x04, temp_fxp);
+        put(params, 0x0c, factor_a);
+        put(params, 0x10, factor_b);
+        params[0x14] = flags;
+        return status::OK;
+    }
+    let (celsius, factor_a, factor_b) = fallback;
+    put(params, 0x04, celsius << 8);
+    put(params, 0x0c, factor_a);
+    put(params, 0x10, factor_b);
+    params[0x14] = 0x7;
+    status::OK
 }
 
 /// 0x20808546 (`_nv058647rm` -> `_nv016237rm`) using the board's live `NV_THERM_EVT_*` /
@@ -5968,6 +6020,21 @@ pub fn pmgr_pwr_monitor_info_with_topology(
     status::OK
 }
 
+/// Fallback of [`pmgr_pwr_monitor_info_for_gpu`] when no live decoded Power Topology Table 2.0 is
+/// available. A Tesla P100 PCIe 16 GB (`10de:15f8`) gets its recorded ten-channel reply; every other
+/// board, including a GV100 and unrecorded GP100 variants, keeps the GV100 reply.
+#[inline(never)]
+fn pmgr_pwr_monitor_info_fallback(
+    gpu: &crate::rmapi::gpu::GpuFacts,
+    params: &mut [u8],
+) -> NvStatus {
+    if crate::rmapi::gpu::is_gp100_recorded_board(gpu) {
+        pmgr_pwr_monitor_info_gp100(params)
+    } else {
+        pmgr_pwr_monitor_info(params)
+    }
+}
+
 /// 0x2080a612 for an attached GPU, reading its live decoded VBIOS Power Topology Table when present.
 #[inline(never)]
 pub fn pmgr_pwr_monitor_info_for_gpu(
@@ -5975,13 +6042,41 @@ pub fn pmgr_pwr_monitor_info_for_gpu(
     params: &mut [u8],
 ) -> NvStatus {
     match gpu.vbios_pwr_topology {
-        Some(handle) => handle.with_table(|t| pmgr_pwr_monitor_info_with_topology(t, params)),
-        None => pmgr_pwr_monitor_info(params),
+        Some(handle) => handle.with_table(|t| match t.filter(|t| t.masks[0] != 0) {
+            Some(t) => pmgr_pwr_monitor_info_with_topology(Some(t), params),
+            None => pmgr_pwr_monitor_info_fallback(gpu, params),
+        }),
+        None => pmgr_pwr_monitor_info_fallback(gpu, params),
     }
 }
 
-/// 0x2080a612 `_nv058589rm` (`NV2080_CTRL_CMD_PMGR_PWR_MONITOR_GET_INFO`, 11680 bytes): the channels of a GV100, also
-/// on a Tesla P100 (stock divergence SD-268).
+/// 0x2080a612 `_nv058589rm` (`NV2080_CTRL_CMD_PMGR_PWR_MONITOR_GET_INFO`, 11680 bytes) on a
+/// Tesla P100 PCIe 16 GB (`GP100`, `10de:15f8`): stock 580.178.04 names ten channels, 0 to 7, 10
+/// and 11 (mask `0xcff`), with channel 0 selected [O] (stock divergence SD-268). The matching
+/// power policies of [`gp100_pcie_pwr_policy_info`] name channels 3 and 4, which this mask holds.
+/// P100 per-channel calibration and relationship words were not recorded, so only the validated
+/// header fields are set and the remaining offsets stay zero.
+#[inline(never)]
+pub fn pmgr_pwr_monitor_info_gp100(params: &mut [u8]) -> NvStatus {
+    if params.len() < 11680 {
+        return status::INVALID_PARAM_STRUCT;
+    }
+    zero_slice(params);
+    const WORDS: [(usize, u32); 4] = [
+        (0x0000, 0x1),
+        (0x0008, 0xcff),
+        (0x000c, 0x1),
+        (0x0018, 0x64),
+    ];
+    apply_words(params, &WORDS);
+    // +0x10 holds the selected channel index in its low byte: 0 selects channel 0.
+    params[0x10] = 0;
+    status::OK
+}
+
+/// 0x2080a612 `_nv058589rm` (`NV2080_CTRL_CMD_PMGR_PWR_MONITOR_GET_INFO`, 11680 bytes): the
+/// channels of a GV100. A Tesla P100 PCIe 16 GB uses [`pmgr_pwr_monitor_info_gp100`]
+/// (stock divergence SD-268).
 #[inline(never)]
 pub fn pmgr_pwr_monitor_info(params: &mut [u8]) -> NvStatus {
     if params.len() < 11680 {
@@ -13556,6 +13651,64 @@ mod tests {
         assert_eq!(filled[0x14], 0x7);
         assert!(!fill_thermal_event_temp_reply(&mut filled, 0x15, 0));
 
+        // 0x2080_8546 on a Tesla P100 (GP100): fallback constants and captured registers
+        let mut gp100_ev = [0u8; 24];
+        gp100_ev[0] = 0x16;
+        assert_eq!(thermal_event_temp_gp100(None, &mut gp100_ev), status::OK);
+        assert_eq!(parse_thermal_event_temp_c(&gp100_ev), Some((0x16, 85)));
+        assert_eq!(get(&gp100_ev, 0x0c), 1);
+        assert_eq!(get(&gp100_ev, 0x10), 1);
+        assert_eq!(gp100_ev[0x14], 0x7);
+        let mut gp100_ev = [0u8; 24];
+        gp100_ev[0] = 0x0d;
+        assert_eq!(thermal_event_temp_gp100(None, &mut gp100_ev), status::OK);
+        assert_eq!(parse_thermal_event_temp_c(&gp100_ev), Some((0x0d, 82)));
+        assert_eq!(get(&gp100_ev, 0x0c), 0x80);
+        assert_eq!(get(&gp100_ev, 0x10), 0x100);
+        // Recorded P100 shutdown 0x5500 (85 C) and +20 C SW offset (0x1400); the slowdown
+        // word 0x0200_5300 (83 C, slow_idx 2 -> factor_a 0x80, flags 0) distinguishes live
+        // decoding from the 82 C fallback.
+        let gp100_regs = ThermalEventRegs {
+            shutdown_20054: 0x0000_5500,
+            offset_204a0: 0x0000_1400,
+            offset_206f8: 0,
+            evt_ext_overt_2070c: 0,
+            evt_thermal0_20714: 0,
+            evt_thermal1_20718: 0x0200_5300,
+        };
+        let mut gp100_ev = [0u8; 24];
+        gp100_ev[0] = 0x16;
+        gp100_ev[8] = 1;
+        assert_eq!(
+            thermal_event_temp_gp100(Some(&gp100_regs), &mut gp100_ev),
+            status::OK
+        );
+        assert_eq!(parse_thermal_event_temp_c(&gp100_ev), Some((0x16, 105)));
+        assert_eq!(gp100_ev[0x14], 1);
+        let mut gp100_ev = [0u8; 24];
+        gp100_ev[0] = 0x0d;
+        assert_eq!(
+            thermal_event_temp_gp100(Some(&gp100_regs), &mut gp100_ev),
+            status::OK
+        );
+        assert_eq!(parse_thermal_event_temp_c(&gp100_ev), Some((0x0d, 83)));
+        assert_eq!(get(&gp100_ev, 0x0c), 0x80);
+        assert_eq!(get(&gp100_ev, 0x10), 0x100);
+        assert_eq!(gp100_ev[0x14], 0);
+        gp100_ev[0] = 0x0a;
+        assert_eq!(
+            thermal_event_temp_gp100(Some(&gp100_regs), &mut gp100_ev),
+            status::NOT_SUPPORTED
+        );
+        assert_eq!(
+            thermal_event_temp_gp100(None, &mut gp100_ev),
+            status::NOT_SUPPORTED
+        );
+        assert_eq!(
+            thermal_event_temp_gp100(None, &mut [0u8; 23]),
+            status::INVALID_PARAM_STRUCT
+        );
+
         // 0x2080_a613 power monitor (10.05 W = 10050 mW)
         let mut pwr = [0u8; 64];
         put(&mut pwr, 0x008, 10_050);
@@ -19721,6 +19874,7 @@ mod tests {
             ltc_ecc_enabled: false,
             is_gp100: false,
             geometry_valid: true,
+            ecc_disabled_known: false,
         };
         let mut v41 = [[0u32; 8]; 16];
         v41[0][4] = 10; // logical 0, subp 0 SBE
@@ -19763,6 +19917,58 @@ mod tests {
     }
 
     #[test]
+    fn c0e1_ecc_addresses_accept_empty_reply_only_when_ecc_is_known_off() {
+        let disabled = C0e1EccGeometry {
+            partition_count: 1,
+            subpartition_count: 2,
+            ltc_slice_count: 2,
+            dram_ecc_enabled: false,
+            ltc_ecc_enabled: false,
+            is_gp100: false,
+            geometry_valid: true,
+            ecc_disabled_known: true,
+        };
+        let counts = [[1u64; 2]; 16];
+        let zero = [[0u64; 2]; 16];
+        let mut addr = [0xa5u8; 76];
+        put(&mut addr, 0, 0);
+        put(&mut addr, 4, 0);
+        assert_eq!(
+            fb_c0e1_get_ecc_addresses(disabled, 0, false, &counts, &mut addr),
+            status::OK
+        );
+        assert_eq!(get(&addr, 8), 0);
+        assert_eq!(&addr[12..76], &[0xa5u8; 64]);
+        let mut latest = [0xa5u8; 1544];
+        assert_eq!(
+            fb_c0e1_get_latest_ecc_addresses(disabled, 0, false, &counts, &counts, &mut latest),
+            status::OK
+        );
+        assert!(latest.iter().all(|&byte| byte == 0));
+
+        // Unknown ECC state keeps the fail-closed behavior even when the stored flag is false.
+        let unknown = C0e1EccGeometry {
+            ecc_disabled_known: false,
+            ..disabled
+        };
+        let mut addr = [0x5au8; 76];
+        put(&mut addr, 0, 0);
+        put(&mut addr, 4, 0);
+        assert_eq!(
+            fb_c0e1_get_ecc_addresses(unknown, 0, false, &zero, &mut addr),
+            status::NOT_SUPPORTED
+        );
+        assert_eq!(&addr[..8], &[0, 0, 0, 0, 0, 0, 0, 0]);
+        assert!(addr[8..].iter().all(|&byte| byte == 0x5a));
+        let mut latest = [0x5au8; 1544];
+        assert_eq!(
+            fb_c0e1_get_latest_ecc_addresses(unknown, 0, false, &zero, &zero, &mut latest),
+            status::NOT_SUPPORTED
+        );
+        assert!(latest.iter().all(|&byte| byte == 0x5a));
+    }
+
+    #[test]
     fn c0e1_latest_ecc_addresses_preserves_caller_buffer_on_not_supported() {
         let geo = C0e1EccGeometry {
             partition_count: 1,
@@ -19772,6 +19978,7 @@ mod tests {
             ltc_ecc_enabled: false,
             is_gp100: false,
             geometry_valid: true,
+            ecc_disabled_known: false,
         };
         let zero = [[0u64; 2]; 16];
         let mut sbe = [[0u64; 2]; 16];
@@ -19896,5 +20103,46 @@ mod tests {
         assert_eq!(call(&cp, &mut keep), status::NOT_SUPPORTED);
         assert_eq!(call(&tbl, &mut keep[..16]), status::INVALID_PARAM_STRUCT);
         assert!(keep.iter().all(|&b| b == 0x5a));
+    }
+
+    #[test]
+    fn pmgr_pwr_monitor_info_for_gpu_p100_fallback() {
+        let mut expected = std::vec![0u8; 11680];
+        assert_eq!(pmgr_pwr_monitor_info(&mut expected), status::OK);
+        let mut p100_expected = std::vec![0u8; 11680];
+        assert_eq!(pmgr_pwr_monitor_info_gp100(&mut p100_expected), status::OK);
+        assert_eq!(crate::le::u32(&p100_expected, 8), 0xcff);
+        assert_eq!(p100_expected[0x10], 0);
+
+        let refs = [
+            None,
+            Some(VbiosTableRef::Unavailable),
+            Some(VbiosTableRef::Static(&VbiosPowerTopology::EMPTY)),
+        ];
+        for (boot0, pci) in [
+            (0x1300_00a1, 0x15f8_10de),
+            (0x1300_00a1, 0x15f7_10de),
+            (0x1400_00a1, 0x1db5_10de),
+        ] {
+            let recorded_p100 = pci == 0x15f8_10de;
+            let mut facts = crate::rmapi::gpu::GpuFacts::new(boot0, pci, 0, 0xa1);
+            for tref in refs {
+                facts.vbios_pwr_topology = tref;
+                let mut out = std::vec![0x5au8; 11680];
+                assert_eq!(pmgr_pwr_monitor_info_for_gpu(&facts, &mut out), status::OK);
+                let want = if recorded_p100 {
+                    &p100_expected
+                } else {
+                    &expected
+                };
+                assert_eq!(&out, want);
+                let mut short = std::vec![0x5au8; 11679];
+                assert_eq!(
+                    pmgr_pwr_monitor_info_for_gpu(&facts, &mut short),
+                    status::INVALID_PARAM_STRUCT
+                );
+                assert!(short.iter().all(|&b| b == 0x5a));
+            }
+        }
     }
 }

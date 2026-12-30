@@ -7766,6 +7766,17 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         minor: u32,
         values: &[u32; ATTACH_REGISTERS.len()],
     ) -> Result<(), i32> {
+        self.gpu_attach_registers_with_raw_ecc(minor, values, values[22])
+    }
+
+    /// [`Self::gpu_attach_registers`] with the unmodified `0x9a050c` attach word for raw
+    /// hardware ECC provenance when `values[22]` carries the `disable_ecc=1` reporting override.
+    pub fn gpu_attach_registers_with_raw_ecc(
+        &mut self,
+        minor: u32,
+        values: &[u32; ATTACH_REGISTERS.len()],
+        raw_ecc_ctl: u32,
+    ) -> Result<(), i32> {
         let facts = self
             .gpus
             .gpu_id_of_minor(minor)
@@ -7828,6 +7839,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         let gpc_mask = crate::rmapi::gpu::GrFloorsweeping::read_gpc_mask(fs_words[0], fs_words[2]);
         facts.gpc_mask = gpc_mask.or(facts.gpc_mask);
         facts.update_ecc_enabled(values[22]);
+        facts.update_raw_ecc_enabled(raw_ecc_ctl);
         let mut active_nvlink_mask = 0u32;
         for (link, &val) in values[23..29].iter().enumerate() {
             if failed(val) {

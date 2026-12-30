@@ -3122,11 +3122,16 @@ pub struct GpuFacts {
     pub fb_geo: Option<FbGeometry>,
     /// L2 layout of each partition, read at activation (`0x20801328`).
     pub l2_layout: Option<super::l2_layout::L2Layout>,
-    /// Hardware FBPA/L2 ECC enabled state from `0x9a050c` bit 0 (`NV_PFB_FBPA_ECC_CONTROL`).
+    /// Hardware FBPA/L2 ECC enabled state from `0x9a050c` bit 0 (`NV_PFB_FBPA_ECC_CONTROL`),
+    /// as reported to RMAPI/NVML (the `disable_ecc=1` override clears this reported bit).
     pub ecc_enabled: bool,
     /// Whether `ecc_enabled` has received a valid non-PRI reading of `0x9a050c`
     /// (stock divergence SD-237).
     pub ecc_enabled_known: bool,
+    /// Unmodified hardware reading of `0x9a050c` bit 0 before any `disable_ecc=1` reporting
+    /// override; `None` while unknown. Only `Some(false)` lets the `0xc0e1` fault-address
+    /// controls skip live ECC count checks.
+    pub ecc_raw_enabled: Option<bool>,
     /// GV100: ECC on or off for all units, read at activation (`nvml_ctrl::read_gv100_ecc_units`);
     /// `None` when unknown, mixed or with `disable_ecc=1`. Only `ecc_units_enabled` uses it.
     pub gv100_ecc_units: Option<bool>,
@@ -3633,6 +3638,7 @@ impl GpuFacts {
             l2_layout: None,
             ecc_enabled: false,
             ecc_enabled_known: false,
+            ecc_raw_enabled: None,
             gv100_ecc_units: None,
             ecc_modes: None,
             active_nvlink_mask: 0,
@@ -4081,12 +4087,21 @@ impl GpuFacts {
             _ => None,
         }
     }
-    /// Updates `ecc_enabled` from `NV_PFB_FBPA_ECC_CONTROL` (`0x9a050c`, attach slot 22).
-    /// A PRI-fault word leaves the previously known state unchanged.
+    /// Updates the reported `ecc_enabled` from `NV_PFB_FBPA_ECC_CONTROL` (`0x9a050c`, attach slot
+    /// 22), which may carry the `disable_ecc=1` reporting override. A PRI-fault word leaves the
+    /// previously known state unchanged. The unmodified hardware reading is tracked separately
+    /// by [`Self::update_raw_ecc_enabled`].
     pub fn update_ecc_enabled(&mut self, ecc_ctl: u32) {
         if !crate::gpu::bar0_poll::is_pri_fault_word(ecc_ctl) {
             self.ecc_enabled = (ecc_ctl & 1) != 0;
             self.ecc_enabled_known = true;
+        }
+    }
+    /// Updates [`Self::ecc_raw_enabled`] from the unmodified hardware reading of `0x9a050c`.
+    /// A PRI-fault word leaves the previously known raw state unchanged.
+    pub fn update_raw_ecc_enabled(&mut self, raw_ecc_ctl: u32) {
+        if !crate::gpu::bar0_poll::is_pri_fault_word(raw_ecc_ctl) {
+            self.ecc_raw_enabled = Some((raw_ecc_ctl & 1) != 0);
         }
     }
     /// Returns `Some(ecc_enabled)` once `0x9a050c` has been read validly, or `None` while the
@@ -4388,6 +4403,7 @@ impl GpuFacts {
             ltc_ecc_enabled: is_gp100 && self.ecc_enabled,
             is_gp100,
             geometry_valid,
+            ecc_disabled_known: self.ecc_raw_enabled == Some(false),
         }
     }
     /// Active FBPA subpartition mask used to map logical `0xc0e1` partition indices onto
@@ -5139,7 +5155,7 @@ fn pex_counter_reader_established(kind: Kind, gpu: &GpuFacts) -> bool {
 /// only. Other GP100 boards (the 12 GB PCIe board 10de:15f7, the SXM2 module 10de:15f9) keep
 /// the merge-base doubled-domain answers (`uses_2x_clock_domains`) but none of the recorded
 /// overrides. The same board is the one where stock 580.178.04 enables no NVLink link [O].
-fn is_gp100_recorded_board(gpu: &GpuFacts) -> bool {
+pub(crate) fn is_gp100_recorded_board(gpu: &GpuFacts) -> bool {
     gpu.is_gp100() && gpu.pci_device_id >> 16 == 0x15f8
 }
 
@@ -18389,6 +18405,13 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                     .or_else(|| gpu.is_pascal().then_some(pascal));
                 crate::rmapi::nvml_ctrl::thermal_event_stats(events, params)
             }
+            // GP100's fallback thresholds are the Tesla P100's (slowdown 82 C, shutdown 85 C),
+            // not the GV100 fallback values; captured NV_THERM registers and the SW offset
+            // still drive the reply when present.
+            CMD_THERMAL_EVENT_TEMP if gpu.is_gp100() => {
+                let regs = gpu.thermal_event_regs.as_ref();
+                crate::rmapi::nvml_ctrl::thermal_event_temp_gp100(regs, params)
+            }
             CMD_THERMAL_EVENT_TEMP => {
                 crate::rmapi::nvml_ctrl::thermal_event_temp_for_gpu(gpu, params)
             }
@@ -18615,10 +18638,23 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             },
             CMD_PMGR_PWR_MONITOR_GET_INFO => match gpu.vbios_pwr_topology {
                 Some(_) => crate::rmapi::nvml_ctrl::pmgr_pwr_monitor_info_for_gpu(gpu, params),
-                None => crate::rmapi::nvml_ctrl::pmgr_pwr_monitor_info_with_topology(
-                    self.gpus.pwr_topology(entry.gpu_id),
-                    params,
-                ),
+                None => {
+                    let is_gp100 = is_gp100_recorded_board(gpu);
+                    match self
+                        .gpus
+                        .pwr_topology(entry.gpu_id)
+                        .filter(|t| t.masks[0] != 0)
+                    {
+                        Some(topo) => crate::rmapi::nvml_ctrl::pmgr_pwr_monitor_info_with_topology(
+                            Some(topo),
+                            params,
+                        ),
+                        None if is_gp100 => {
+                            crate::rmapi::nvml_ctrl::pmgr_pwr_monitor_info_gp100(params)
+                        }
+                        None => crate::rmapi::nvml_ctrl::pmgr_pwr_monitor_info(params),
+                    }
+                }
             },
             // Integrated energy from runtime worker power readings (stock divergence SD-3278).
             CMD_PMGR_PWR_MONITOR_GET_STATUS
