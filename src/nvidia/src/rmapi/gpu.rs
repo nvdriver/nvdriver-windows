@@ -4685,7 +4685,7 @@ impl GpuFacts {
     /// floorsweeping words.
     pub fn lacks_attach_register(&self, index: usize) -> bool {
         const ATTACH_FB: usize = 30;
-        use super::node::{ATTACH_NVENC, ATTACH_VGX_FUSE};
+        use super::node::{ATTACH_GV100_HOTSPOT, ATTACH_NVENC, ATTACH_VGX_FUSE};
         let display = !self.display_fuse_read();
         let ce = self.ce == CeState::Unknown;
         let floorsweeping = self.gr_fs.is_none();
@@ -4706,6 +4706,7 @@ impl GpuFacts {
                 (!self.vgx_fuse_read || unread) && self.has_attach_register(index)
             }
             ATTACH_NVENC..47 => self.nvenc_caps_words.is_none() && self.has_attach_register(index),
+            ATTACH_GV100_HOTSPOT => self.gv100_hotspot.is_none() && self.has_attach_register(index),
             _ => (display || ce || floorsweeping || unread) && self.has_attach_register(index),
         }
     }
@@ -4715,7 +4716,7 @@ impl GpuFacts {
     /// NVLink state from a chip without NVLink, or the geometry from the words of the other generation.
     pub fn attach_word_decides(&self, index: usize) -> bool {
         const ATTACH_FB: usize = 30;
-        use super::node::{ATTACH_NVENC, ATTACH_VGX_FUSE};
+        use super::node::{ATTACH_GV100_HOTSPOT, ATTACH_NVENC, ATTACH_VGX_FUSE};
         let arch = self.arch();
         let maxwell = matches!(arch[0], 0x110 | 0x120);
         match index {
@@ -4727,7 +4728,7 @@ impl GpuFacts {
                 7..=9 => !maxwell,
                 _ => true,
             },
-            ATTACH_NVENC..47 => false,
+            ATTACH_NVENC..47 | ATTACH_GV100_HOTSPOT => false,
             _ => self.has_attach_register(index),
         }
     }

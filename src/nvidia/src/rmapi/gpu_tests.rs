@@ -10728,20 +10728,23 @@ fn gv100_pcie_attach_reads_hotspot_provider_six_and_answers_channel_one() {
         Some(NV_THERM_TEMP1_SENSOR_TSENSE_BASE + 6 * 4)
     );
 
-    // First attach fails provider 6 read -> die (42 C) is populated, channel 1 omitted,
-    // and the node still requests ATTACH_GV100_HOTSPOT on the next open.
+    // First attach fails provider 6 with a PRI fault, and second returns an unready non-fault
+    // word (bits [30:29] == 0) -> die (42 C) is populated, channel 1 omitted, and the node keeps
+    // requesting ATTACH_GV100_HOTSPOT until a valid sample arrives.
     let mut values = [0u32; ATTACH_REGISTERS.len()];
     values[ATTACH_TEMPERATURE] = 42;
-    values[ATTACH_GV100_HOTSPOT] = 0xbadf_5040;
-    gpu.node.gpu_attach_registers(0, &values).unwrap();
-    assert_eq!(gpu.facts().temp_celsius, 42);
-    assert_eq!(gpu.facts().gv100_hotspot, None);
-    assert_eq!(
-        gpu.node.gpu_attach_register(0, ATTACH_GV100_HOTSPOT),
-        Some(0x2_0478)
-    );
+    for invalid_word in [0xbadf_5040, 0x0000_0000] {
+        values[ATTACH_GV100_HOTSPOT] = invalid_word;
+        gpu.node.gpu_attach_registers(0, &values).unwrap();
+        assert_eq!(gpu.facts().temp_celsius, 42);
+        assert_eq!(gpu.facts().gv100_hotspot, None);
+        assert_eq!(
+            gpu.node.gpu_attach_register(0, ATTACH_GV100_HOTSPOT),
+            Some(0x2_0478)
+        );
+    }
 
-    // Second attach succeeds provider 6 read (54.03125 C = 54 * 256 + 8 in SFXP24.8).
+    // Next attach succeeds provider 6 read (54.03125 C = 54 * 256 + 8 in SFXP24.8).
     let hotspot_raw = 0x4000_0000 | ((54 * 32 + 1) << 3);
     values[ATTACH_GV100_HOTSPOT] = hotspot_raw;
     gpu.node.gpu_attach_registers(0, &values).unwrap();
@@ -37581,6 +37584,7 @@ mod pr10_tests {
             ]));
             facts.ce = CeState::Loaded(CeMapping::from_present_mask(0x1ff, 0));
             (facts.vgx_fuse_read, facts.nvenc_caps_words) = (true, Some([0; 2]));
+            facts.gv100_hotspot = Some(crate::gpu::thermal_power::NvTemp(40 << 8));
         }
         // `gpu_needs_attach_registers` retries when `display_fuse` is None (minor 2) or cached
         // a PRI fault word (minor 4), while valid unfused (minor 0) and fused-off (minor 1) stay
