@@ -14977,6 +14977,44 @@ fn check_semsurf_busy_retry(monitored: bool) {
         assert_eq!(threshold(&mut os), 5);
         assert!(node.classes.remove_semsurf_waiter(client, rec.id, 0, 5, 0));
         session_end(&mut node, &mut os);
+
+        // A surface that a GPU teardown left without its entry does not keep its memory from a new one.
+        let left = surface(&mut node, &mut os, 0x105, 0x10e);
+        node.classes.remove_entry(client, 0x10e);
+        node.classes.semsurfs_orphaned = true;
+        let shared = surface(&mut node, &mut os, 0x105, 0x10f);
+        assert!(node.classes.find_semsurf(left.id).is_none());
+
+        // The callback of a client whose entry the teardown dropped outlives the last free of another client.
+        let waiter = super::gpu::SemSurfWaiter {
+            semsurf_id: shared.id,
+            gpu: shared.gpu,
+            client: client + 1,
+            handle: 0x10f,
+            index: 0,
+            wait_val: 50,
+            new_val: 0,
+            notify_handle: 0,
+            callback_fn: 1,
+            callback_arg: 0,
+            os_record: 0,
+            order: 0,
+            threshold_pending: false,
+        };
+        let registered = node
+            .classes
+            .register_semsurf_waiter(&shared, waiter, &mut os);
+        assert_eq!(registered, status::OK);
+        node.classes
+            .release_semsurf_ref(shared.id, &mut os, &mut engine);
+        assert!(node.classes.find_semsurf(shared.id).is_some());
+        assert!(node.classes.has_semsurf_waiters());
+        node.classes.remove_entry(client, 0x10f);
+        assert!(node
+            .classes
+            .remove_semsurf_waiter(client + 1, shared.id, 0, 50, 0));
+        node.classes.reap_semsurfs(&mut os, &mut engine);
+        assert!(node.classes.find_semsurf(shared.id).is_none());
         return;
     }
 
@@ -48033,6 +48071,177 @@ fn semsurf_split_read_and_atomic_cas_helpers() {
     chk(false, None, hi + 0x20, br, [0, 2, 0], None);
     chk(false, nm, hi + 0x30, br, [0, 2, 1], pr);
     chk(false, ia, hi + 0x40, is, [0, 2, 0], po);
+}
+
+#[derive(Default)]
+struct RollbackTestOs {
+    mem: std::collections::BTreeMap<(u64, u64), u64>,
+    err: std::collections::BTreeMap<u64, nv_win_abi::NvStatus>,
+    non_atomic: std::collections::BTreeSet<u64>,
+    cnt: [usize; 3], // [cas, wr, sched]
+}
+impl RollbackTestOs {
+    fn set(&mut self, p: u64, o: u64, v: u64) {
+        self.mem.insert((p, o), v);
+    }
+    fn get(&self, p: u64, o: u64) -> u64 {
+        self.mem.get(&(p, o)).copied().unwrap_or(0)
+    }
+}
+macro_rules! rb_os {
+    (stub $($f:ident($($a:ty),*) -> $r:ty = $e:expr;)*) => { $(fn $f(&mut self $(, _: $a)*) -> $r { $e })* };
+    (impl $($f:ident($($a:tt)*) -> $r:ty $b:block)*) => { $(fn $f($($a)*) -> $r $b)* };
+}
+impl super::memory::OsMemory for RollbackTestOs {
+    rb_os! { stub
+        alloc_pages(u32, u64, u64, bool, u32, i32) -> Result<u64, nv_win_abi::NvStatus> = Err(super::status::NOT_SUPPORTED); free_pages(u32, u64, u64, bool, u32) -> () = ();
+        kernel_map(u32, u64, u64) -> Result<(), nv_win_abi::NvStatus> = Err(super::status::NOT_SUPPORTED); kernel_unmap(u32, u64) -> () = ();
+        user_map(u64, u64, u32, u64, u32) -> Result<u64, nv_win_abi::NvStatus> = Err(super::status::NOT_SUPPORTED); user_unmap(u64, u64) -> () = ();
+        match_offset(u64, u64) -> Option<u64> = None; add_context(&super::memory::MappingContext) -> nv_win_abi::NvStatus = super::status::NOT_SUPPORTED;
+        lock_user_pages(u64, u64, bool) -> Result<u64, nv_win_abi::NvStatus> = Err(super::status::NOT_SUPPORTED); unlock_user_pages(u64, u64, bool) -> () = ();
+        lookup_user_io(u64, u64) -> nv_win_abi::NvStatus = super::status::NOT_SUPPORTED; reserve_page_tables(u32, u64, u64) -> nv_win_abi::NvStatus = super::status::NOT_SUPPORTED;
+        register_user_pages(u32, u64, u64, bool) -> Result<u64, nv_win_abi::NvStatus> = Err(super::status::NOT_SUPPORTED); unregister_user_pages(u32, u64, u64) -> () = ();
+        flush_gpu_cache(u32) -> Result<(), nv_win_abi::NvStatus> = Ok(()); map_video(u32, u64, u64, i32) -> Result<u64, nv_win_abi::NvStatus> = Err(super::status::NOT_SUPPORTED); unmap_video(u32, u64) -> () = ();
+    }
+    rb_os! { impl
+        schedule_semsurf_work(&mut self) -> () { self.cnt[2] += 1; }
+        kernel_read_u64_status(&mut self, _: u32, p: u64, o: u64) -> Result<u64, nv_win_abi::NvStatus> { self.err.get(&p).copied().map_or(Ok(self.get(p, o)), Err) }
+        kernel_write(&mut self, _: u32, p: u64, o: u64, s: &[u8]) -> nv_win_abi::NvStatus { self.cnt[1] += 1; if let Some(&st) = self.err.get(&p) { return st; } self.set(p, o, crate::le::idx::u64(s, 0)); super::status::OK }
+        kernel_cmpxchg_u64(&mut self, _: u32, p: u64, o: u64, e: u64, n: u64) -> Result<u64, nv_win_abi::NvStatus> { self.cnt[0] += 1; if let Some(&st) = self.err.get(&p) { return Err(st); } else if self.non_atomic.contains(&p) { return Err(super::status::NOT_SUPPORTED); } let c = self.get(p, o); if c == e { self.set(p, o, n); } Ok(c) }
+    }
+}
+
+#[test]
+fn split_rollback_drain_resumes_after_a_blocked_batch() {
+    use super::gpu::{SplitSlotFailureKind as FK, *};
+    let mut f: SplitSlotFailures = SplitSlotFailures::new();
+    let (g, mut os, mo) = (
+        InFlightSplitGuard::new(),
+        RollbackTestOs::default(),
+        SEMSURF_MAX_SUBMITTED_OFF,
+    );
+    let pages: [u64; MAX_SPLIT_ROLLBACK_SCAN_SLOTS + 1] = core::array::from_fn(|i| (i + 1) as u64);
+    let (first, last) = (pages[0], pages[MAX_SPLIT_ROLLBACK_SCAN_SLOTS]);
+    os.non_atomic.insert(last);
+    for p in pages {
+        os.set(p, mo, 3);
+        let rb = SplitMaxRollback {
+            orig_max: 2,
+            provisional_max: 3,
+            bounced: p == last,
+        };
+        f.insert(SplitSlotFailure {
+            max_gpu: 1,
+            max_pages: p,
+            slot_off: 0,
+            kind: FK::PendingRollback(rb),
+        })
+        .unwrap();
+    }
+    os.err.insert(first, super::status::BUSY_RETRY);
+    drain_pending_split_rollbacks(&mut f, &g, &mut os);
+    assert_eq!(os.cnt[..2], [MAX_SPLIT_ROLLBACK_SCAN_SLOTS, 0]);
+    assert!((os.get(first, mo), os.get(last, mo)) == (3, 3) && f.has_pending_rollback());
+    os.err.remove(&first);
+    drain_pending_split_rollbacks(&mut f, &g, &mut os);
+    assert!((os.get(first, mo), os.get(last, mo)) == (2, 2));
+    assert_eq!(os.cnt[..2], [MAX_SPLIT_ROLLBACK_SCAN_SLOTS + 1, 1]);
+    assert!(!f.has_pending_rollback() && f.is_empty());
+}
+
+#[test]
+fn semsurf_split_failure_table_reserve_recover_and_rollback() {
+    use super::gpu::{SplitSlotFailureKind as FK, *};
+    use super::status::{
+        BUSY_RETRY, INSUFFICIENT_RESOURCES, INVALID_ARGUMENT, INVALID_STATE, NO_MEMORY,
+    };
+    let mut f: SplitSlotFailures = SplitSlotFailures::new();
+    let (g, mut os) = (InFlightSplitGuard::new(), RollbackTestOs::default());
+    let (rb, mo) = (SplitMaxRollback::atomic(10, 20), SEMSURF_MAX_SUBMITTED_OFF);
+    let mk = |p, o, kind| SplitSlotFailure {
+        max_gpu: 1,
+        max_pages: p,
+        slot_off: o,
+        kind,
+    };
+    let find = |f: &SplitSlotFailures, p, o| find_split_failure(f.as_slice(), p, o);
+    let resv = |f: &mut SplitSlotFailures, os: &mut RollbackTestOs, p, o| {
+        try_reserve_split_failure(f, &g, os, 1, p, o)
+    };
+    let rec = |f: &mut SplitSlotFailures, os: &mut RollbackTestOs, p, o| {
+        recover_pending_split_rollback(f, &g, os, p, o)
+    };
+    let do_rb = |f: &mut SplitSlotFailures, os: &mut RollbackTestOs, slot| {
+        let _w = g.lock_writer();
+        let mut r = SplitFailureReservation::new(f, slot).unwrap();
+        rollback_split_max(os, &mut r, rb)
+    };
+    assert_eq!(find(&f, 1, 0), None);
+    let r0 = resv(&mut f, &mut os, 1, 0).unwrap();
+    assert!(find(&f, 1, 0) == Some(FK::Reserved) && find(&f, 1, 64).is_none());
+    assert!(resv(&mut f, &mut os, 1, 0) == Err(INVALID_STATE));
+    assert!(rec(&mut f, &mut os, 1, 0) == Ok(()));
+    os.set(1, mo, 20);
+    assert!(do_rb(&mut f, &mut os, r0) == Ok(()) && os.get(1, mo) == 10);
+    assert_eq!(find(&f, 1, 0), None);
+
+    let r1 = resv(&mut f, &mut os, 1, 0).unwrap();
+    os.set(1, mo, 20);
+    os.err.insert(1, NO_MEMORY);
+    assert!(do_rb(&mut f, &mut os, r1) == Err(NO_MEMORY));
+    assert!(SplitFailureReservation::new(&mut f, r1).is_none());
+    assert!(os.cnt[2] == 1 && find(&f, 1, 0) == Some(FK::PendingRollback(rb)));
+    assert_eq!(resv(&mut f, &mut os, 1, 0), Err(BUSY_RETRY));
+    let seq0 = g.seq_load();
+    assert!(rec(&mut f, &mut os, 1, 0) == Err(NO_MEMORY) && g.seq_load() == seq0);
+    os.err.remove(&1);
+    assert!(rec(&mut f, &mut os, 1, 0) == Ok(()) && os.get(1, mo) == 10);
+    assert!(g.seq_load() == seq0 + 2 && find(&f, 1, 0).is_none());
+
+    let idx_p = f.insert(mk(2, 0, FK::PendingRollback(rb))).unwrap();
+    os.set(2, mo, 15);
+    assert!(try_complete_pending_split_rollback(&mut f, idx_p, &g, &mut os) == Err(INVALID_STATE));
+    assert!(g.seq_load() == seq0 + 4 && find(&f, 2, 0) == Some(FK::Poisoned));
+    // Refuses Poisoned/vacant indices so dropping cannot clear permanent poison.
+    assert!(SplitFailureReservation::new(&mut f, idx_p).is_none());
+    assert!(SplitFailureReservation::new(&mut f, 999).is_none());
+    assert_eq!(find(&f, 2, 0), Some(FK::Poisoned));
+    assert_eq!(rec(&mut f, &mut os, 2, 0), Err(INVALID_STATE));
+
+    let r2 = resv(&mut f, &mut os, 3, 0).unwrap();
+    os.err.insert(3, INVALID_ARGUMENT);
+    {
+        let _w = g.lock_writer();
+        let mut r = SplitFailureReservation::new(&mut f, r2).unwrap();
+        assert_eq!(rollback_split_max(&mut os, &mut r, rb), Err(INVALID_STATE));
+        // Reusing an already-committed reservation fails closed without touching memory.
+        os.err.remove(&3);
+        let cnt0 = os.cnt;
+        assert_eq!(rollback_split_max(&mut os, &mut r, rb), Err(INVALID_STATE));
+        assert_eq!(os.cnt, cnt0);
+    }
+    assert!(os.cnt[2] == 1 && find(&f, 3, 0) == Some(FK::Poisoned));
+
+    for i in 0..MAX_SPLIT_FAILURES_PER_BACKING {
+        let k = if i == 0 {
+            FK::PendingRollback(rb)
+        } else {
+            FK::Poisoned
+        };
+        f.insert(mk(10, (i as u64) * 64, k)).unwrap();
+    }
+    os.set(10, mo, 20);
+    os.err.insert(10, NO_MEMORY);
+    assert_eq!(resv(&mut f, &mut os, 10, 999), Err(NO_MEMORY));
+    os.err.remove(&10);
+    let r_new = resv(&mut f, &mut os, 10, 999).unwrap();
+    assert!(find(&f, 10, 0).is_none() && find(&f, 10, 999) == Some(FK::Reserved));
+    assert_eq!(resv(&mut f, &mut os, 10, 1064), Err(INSUFFICIENT_RESOURCES));
+    remove_split_failures_for_backing(&mut f, 10);
+    assert!(find(&f, 10, 64).is_none() && find(&f, 10, 999) == Some(FK::Reserved));
+    assert_eq!(find(&f, 2, 0), Some(FK::Poisoned));
+    drop(SplitFailureReservation::new(&mut f, r_new).unwrap());
+    assert_eq!(find(&f, 10, 999), None);
 }
 
 #[test]

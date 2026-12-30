@@ -8782,6 +8782,12 @@ impl InFlightSplitGuard {
     pub fn seq_load(&self) -> u64 {
         self.words[0].load(core::sync::atomic::Ordering::Acquire)
     }
+    /// Advances the seqlock sequence by 2 (preserving parity) after clearing or poisoning a
+    /// `PendingRollback` entry so concurrent lockless readers re-check failure state.
+    #[inline]
+    pub fn advance_seq(&self) {
+        self.words[0].fetch_add(2, core::sync::atomic::Ordering::SeqCst);
+    }
     pub fn try_lock_writer(&self) -> Option<SplitWriterGuard<'_>> {
         use core::sync::atomic::Ordering::Acquire;
         (!self.writing.swap(true, Acquire)).then(|| SplitWriterGuard(self))
@@ -9060,6 +9066,321 @@ pub fn atomic_set_split_32(
     Err(status::BUSY_RETRY)
 }
 
+pub const MAX_SPLIT_FAILURES_PER_BACKING: usize = 8;
+
+/// Per-slot split-counter recovery/poison record keyed solely to the `maxSubmitted` backing
+/// (`max_pages`) and `slot_off` (`max_off = slot_off + SEMSURF_MAX_SUBMITTED_OFF`), so releasing
+/// only a payload backing cannot clear poison while `maxSubmitted` is retained.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SplitSlotFailure {
+    pub max_gpu: u32,
+    pub max_pages: memory::OsToken,
+    pub slot_off: u64,
+    pub kind: SplitSlotFailureKind,
+}
+
+/// Per-slot split-counter reservations, deferred `PendingRollback` records, and permanent
+/// `Poisoned` records, paired with the round-robin cursor for bounded rollback draining.
+pub struct SplitSlotFailures<A: RmAlloc = DefaultAlloc> {
+    slots: Slab<SplitSlotFailure, 0, A>,
+    cursor: usize,
+}
+impl<A: RmAlloc> Default for SplitSlotFailures<A> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+impl<A: RmAlloc> SplitSlotFailures<A> {
+    pub const fn new() -> Self {
+        Self {
+            slots: Slab::new(),
+            cursor: 0,
+        }
+    }
+    #[inline]
+    pub fn as_slice(&self) -> &[Option<SplitSlotFailure>] {
+        self.slots.as_slice()
+    }
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.slots.iter().flatten().next().is_none()
+    }
+    #[inline]
+    pub fn has_pending_rollback(&self) -> bool {
+        self.slots
+            .iter()
+            .flatten()
+            .any(|e| matches!(e.kind, SplitSlotFailureKind::PendingRollback(_)))
+    }
+    pub fn insert(&mut self, entry: SplitSlotFailure) -> Option<usize> {
+        self.slots.insert(entry)
+    }
+}
+
+/// RAII guard for a `Reserved` entry in [`SplitSlotFailures`]; clears the slot on drop unless
+/// committed to `PendingRollback` or `Poisoned`. When paired with [`SplitPublishGuard`], drop
+/// this reservation before dropping the publish guard so failure state is visible before the
+/// seqlock advances odd -> even.
+pub struct SplitFailureReservation<'a, A: RmAlloc = DefaultAlloc> {
+    failures: &'a mut SplitSlotFailures<A>,
+    slot: Option<usize>,
+}
+impl<'a, A: RmAlloc> SplitFailureReservation<'a, A> {
+    pub fn new(failures: &'a mut SplitSlotFailures<A>, slot: usize) -> Option<Self> {
+        let reserved = matches!(
+            failures.slots.get(slot),
+            Some(entry) if entry.kind == SplitSlotFailureKind::Reserved
+        );
+        reserved.then(|| Self {
+            failures,
+            slot: Some(slot),
+        })
+    }
+    fn entry_coords(&self) -> Option<(u32, memory::OsToken, u64)> {
+        let entry = self.failures.slots.get(self.slot?)?;
+        (entry.kind == SplitSlotFailureKind::Reserved).then_some((
+            entry.max_gpu,
+            entry.max_pages,
+            entry.slot_off,
+        ))
+    }
+    pub fn commit_pending_rollback(&mut self, rollback: SplitMaxRollback) {
+        self.commit_kind(SplitSlotFailureKind::PendingRollback(rollback));
+    }
+    pub fn commit_poison(&mut self) {
+        self.commit_kind(SplitSlotFailureKind::Poisoned);
+    }
+    fn commit_kind(&mut self, kind: SplitSlotFailureKind) {
+        debug_assert!(!matches!(kind, SplitSlotFailureKind::Reserved));
+        if let Some(idx) = self.slot.take()
+            && let Some(Some(entry)) = self.failures.slots.get_mut(idx)
+        {
+            entry.kind = kind;
+        }
+    }
+}
+impl<A: RmAlloc> Drop for SplitFailureReservation<'_, A> {
+    fn drop(&mut self) {
+        if let Some(idx) = self.slot.take() {
+            if let Some(slot) = self.failures.slots.get_mut(idx) {
+                *slot = None;
+            }
+        }
+    }
+}
+
+fn find_split_failure_index(
+    failures: &[Option<SplitSlotFailure>],
+    max_pages: memory::OsToken,
+    slot_off: u64,
+) -> Option<(usize, SplitSlotFailureKind)> {
+    failures.iter().enumerate().find_map(|(idx, slot)| {
+        let entry = (*slot)?;
+        (entry.max_pages == max_pages && entry.slot_off == slot_off).then_some((idx, entry.kind))
+    })
+}
+
+/// Looks up the failure state for `(max_pages, slot_off)` in a split-failure slice.
+pub fn find_split_failure(
+    failures: &[Option<SplitSlotFailure>],
+    max_pages: memory::OsToken,
+    slot_off: u64,
+) -> Option<SplitSlotFailureKind> {
+    find_split_failure_index(failures, max_pages, slot_off).map(|(_, kind)| kind)
+}
+
+/// Completes a `PendingRollback` entry at `idx`: clears on success, keeps `PendingRollback` on
+/// transient `BUSY_RETRY`/`NO_MEMORY`, or promotes to permanent `Poisoned` (`INVALID_STATE`).
+/// Advances `in_flight`'s seqlock sequence by 2 on clear or poison.
+#[inline(never)]
+pub fn try_complete_pending_split_rollback<A: RmAlloc>(
+    failures: &mut SplitSlotFailures<A>,
+    idx: usize,
+    in_flight: &InFlightSplitGuard,
+    os: &mut dyn OsMemory,
+) -> Result<(), NvStatus> {
+    let Some(SplitSlotFailure {
+        max_gpu,
+        max_pages,
+        slot_off,
+        kind: SplitSlotFailureKind::PendingRollback(rollback),
+    }) = failures.slots.get(idx)
+    else {
+        return Ok(());
+    };
+    let _writer = in_flight.lock_writer();
+    let max_off = slot_off + SEMSURF_MAX_SUBMITTED_OFF;
+    match rollback.restore(os, max_gpu, max_pages, max_off) {
+        Ok(()) => {
+            failures.slots[idx] = None;
+            in_flight.advance_seq();
+            Ok(())
+        }
+        Err(st) if is_transient_semsurf_status(st) => Err(st),
+        Err(_) => {
+            failures.slots[idx] = Some(SplitSlotFailure {
+                max_gpu,
+                max_pages,
+                slot_off,
+                kind: SplitSlotFailureKind::Poisoned,
+            });
+            in_flight.advance_seq();
+            Err(status::INVALID_STATE)
+        }
+    }
+}
+
+/// Reserves a `Reserved` tracking slot for `(max_pages, slot_off)` before a provisional
+/// `maxSubmitted` raise, actively reclaiming `PendingRollback` entries on the same backing if
+/// `MAX_SPLIT_FAILURES_PER_BACKING` is reached.
+#[inline(never)]
+pub fn try_reserve_split_failure<A: RmAlloc>(
+    failures: &mut SplitSlotFailures<A>,
+    in_flight: &InFlightSplitGuard,
+    os: &mut dyn OsMemory,
+    max_gpu: u32,
+    max_pages: memory::OsToken,
+    slot_off: u64,
+) -> Result<usize, NvStatus> {
+    let (mut backing_count, mut has_pending) = (0usize, false);
+    for entry in failures.slots.iter().flatten() {
+        if entry.max_pages != max_pages {
+            continue;
+        }
+        if entry.slot_off == slot_off {
+            return match entry.kind {
+                SplitSlotFailureKind::PendingRollback(_) => Err(status::BUSY_RETRY),
+                SplitSlotFailureKind::Poisoned | SplitSlotFailureKind::Reserved => {
+                    Err(status::INVALID_STATE)
+                }
+            };
+        }
+        backing_count += 1;
+        has_pending |= matches!(entry.kind, SplitSlotFailureKind::PendingRollback(_));
+    }
+    if backing_count >= MAX_SPLIT_FAILURES_PER_BACKING {
+        if !has_pending {
+            return Err(status::INSUFFICIENT_RESOURCES);
+        }
+        let (mut reclaimed, mut still_pending, mut transient) = (0usize, false, status::BUSY_RETRY);
+        for idx in 0..failures.slots.len() {
+            let Some(e) = failures.slots[idx] else {
+                continue;
+            };
+            if e.max_pages != max_pages
+                || !matches!(e.kind, SplitSlotFailureKind::PendingRollback(_))
+            {
+                continue;
+            }
+            match try_complete_pending_split_rollback(failures, idx, in_flight, os) {
+                Ok(()) => reclaimed += 1,
+                Err(st) if is_transient_semsurf_status(st) => {
+                    still_pending = true;
+                    transient = st;
+                }
+                Err(_) => {}
+            }
+        }
+        if backing_count - reclaimed >= MAX_SPLIT_FAILURES_PER_BACKING {
+            return Err(if still_pending {
+                transient
+            } else {
+                status::INSUFFICIENT_RESOURCES
+            });
+        }
+    }
+    failures
+        .slots
+        .insert(SplitSlotFailure {
+            max_gpu,
+            max_pages,
+            slot_off,
+            kind: SplitSlotFailureKind::Reserved,
+        })
+        .ok_or(status::NO_MEMORY)
+}
+
+/// Checks `(max_pages, slot_off)` for `Poisoned` or `PendingRollback`, retrying restoration via
+/// [`try_complete_pending_split_rollback`].
+#[inline(never)]
+pub fn recover_pending_split_rollback<A: RmAlloc>(
+    failures: &mut SplitSlotFailures<A>,
+    in_flight: &InFlightSplitGuard,
+    os: &mut dyn OsMemory,
+    max_pages: memory::OsToken,
+    slot_off: u64,
+) -> Result<(), NvStatus> {
+    match find_split_failure_index(failures.as_slice(), max_pages, slot_off) {
+        None | Some((_, SplitSlotFailureKind::Reserved)) => Ok(()),
+        Some((_, SplitSlotFailureKind::Poisoned)) => Err(status::INVALID_STATE),
+        Some((idx, SplitSlotFailureKind::PendingRollback(_))) => {
+            try_complete_pending_split_rollback(failures, idx, in_flight, os)
+        }
+    }
+}
+
+/// Rolls back a provisional `maxSubmitted` raise for `reservation`'s reserved slot after a failed
+/// split payload write. Transient failures commit `PendingRollback` and schedule deferred work;
+/// permanent failures commit `Poisoned` and return `INVALID_STATE`. Callers must hold
+/// `InFlightSplitGuard::lock_writer()`.
+#[inline(never)]
+pub fn rollback_split_max<A: RmAlloc>(
+    os: &mut dyn OsMemory,
+    reservation: &mut SplitFailureReservation<'_, A>,
+    rollback: SplitMaxRollback,
+) -> Result<(), NvStatus> {
+    let Some((max_gpu, max_pages, slot_off)) = reservation.entry_coords() else {
+        return Err(status::INVALID_STATE);
+    };
+    let max_off = slot_off + SEMSURF_MAX_SUBMITTED_OFF;
+    match rollback.restore(os, max_gpu, max_pages, max_off) {
+        Ok(()) => Ok(()),
+        Err(st) if is_transient_semsurf_status(st) => {
+            reservation.commit_pending_rollback(rollback);
+            os.schedule_semsurf_work();
+            Err(st)
+        }
+        Err(_) => {
+            reservation.commit_poison();
+            Err(status::INVALID_STATE)
+        }
+    }
+}
+
+/// Drains up to [`MAX_SPLIT_ROLLBACK_SCAN_SLOTS`] entries per pass using a round-robin resume
+/// cursor so a transiently blocked batch does not starve later slots.
+#[inline(never)]
+pub fn drain_pending_split_rollbacks<A: RmAlloc>(
+    failures: &mut SplitSlotFailures<A>,
+    in_flight: &InFlightSplitGuard,
+    os: &mut dyn OsMemory,
+) {
+    let slots = failures.slots.len();
+    if slots == 0 {
+        return;
+    }
+    for _ in 0..slots.min(MAX_SPLIT_ROLLBACK_SCAN_SLOTS) {
+        let idx = failures.cursor % slots;
+        failures.cursor = (idx + 1) % slots;
+        let _ = try_complete_pending_split_rollback(failures, idx, in_flight, os);
+    }
+}
+
+/// Clears non-`Reserved` split-failure entries keyed to `max_pages` on backing release.
+pub fn remove_split_failures_for_backing<A: RmAlloc>(
+    failures: &mut SplitSlotFailures<A>,
+    max_pages: memory::OsToken,
+) {
+    for slot in failures.slots.iter_mut() {
+        if let Some(entry) = *slot {
+            if entry.max_pages == max_pages && !matches!(entry.kind, SplitSlotFailureKind::Reserved)
+            {
+                *slot = None;
+            }
+        }
+    }
+}
+
 /// Whether the driver itself has the memory, or `others` ([`GpuClasses::memory_in_other_use`]).
 fn held_elsewhere<A: RmAlloc>(
     others: &super::slab::DynVec<(u32, u32), A>,
@@ -9217,6 +9538,8 @@ pub struct GpuClasses<const N: usize, A: RmAlloc = DefaultAlloc> {
     user_shared_data_polls_live: usize,
     cap_sessions: Slab<CapSession, 0, A>,
     semsurfs: Slab<SemSurfEntry, 0, A>,
+    /// A GPU teardown dropped entries of surfaces: [`Self::reap_semsurfs`] has to look for those nothing names any more.
+    pub(super) semsurfs_orphaned: bool,
     semsurf_waiters: Slab<SemSurfWaiter, 0, A>,
     next_semsurf_id: u32,
     /// Memory objects and their CPU mappings (`rmapi::memory`).
@@ -9383,6 +9706,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         user_shared_data_polls_live: 0,
         cap_sessions: Slab::new(),
         semsurfs: Slab::new(),
+        semsurfs_orphaned: false,
         semsurf_waiters: Slab::new(),
         next_semsurf_id: 1,
         memory: memory::Table::EMPTY,
@@ -9981,38 +10305,58 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
     }
 
     pub fn release_semsurf_ref(&mut self, id: u32, os: &mut dyn OsMemory, engine: &mut dyn Engine) {
-        if id == 0 {
+        let Some(s) = self.semsurfs.iter_mut().flatten().find(|s| s.id == id) else {
+            return;
+        };
+        s.refcount = s.refcount.saturating_sub(1);
+        if s.refcount == 0 {
+            self.drop_semsurf(id, os, engine);
+        }
+    }
+
+    /// Frees the surfaces that [`Self::remove_gpu_except`] left without an entry.
+    pub fn reap_semsurfs(&mut self, os: &mut dyn OsMemory, engine: &mut dyn Engine) {
+        if !self.semsurfs_orphaned {
             return;
         }
-        let mut drop_id = None;
-        for slot in self.semsurfs.iter_mut() {
-            if let Some(s) = slot {
-                if s.id == id {
-                    s.refcount = s.refcount.saturating_sub(1);
-                    if s.refcount == 0 {
-                        drop_id = Some(id);
-                        *slot = None;
-                    }
-                    break;
-                }
+        self.semsurfs_orphaned = false;
+        for idx in 0..self.semsurfs.len() {
+            let Some(surface) = &mut self.semsurfs[idx] else {
+                continue;
+            };
+            let id = surface.id;
+            let names = |e: &Entry| e.kind == Kind::SemaphoreSurface && e.instance == id;
+            // only entries hold references, and the teardown did not give back those of the ones it dropped
+            let left = self.entries.iter().flatten().filter(|e| names(e)).count();
+            if left > 0 {
+                surface.refcount = left as u32;
+            } else {
+                self.drop_semsurf(id, os, engine);
             }
         }
-        if let Some(id) = drop_id {
-            for wslot in self.semsurf_waiters.iter_mut() {
-                if wslot.is_some_and(|w| w.semsurf_id == id) {
-                    *wslot = None;
-                }
+    }
+
+    /// Frees a surface without references. One that a kernel callback still waits on, of a client whose entry a GPU
+    /// teardown dropped, stays for the poll and for the next [`Self::reap_semsurfs`].
+    fn drop_semsurf(&mut self, id: u32, os: &mut dyn OsMemory, engine: &mut dyn Engine) {
+        let calls = |w: &SemSurfWaiter| w.callback_fn != 0 && w.semsurf_id == id;
+        if self.semsurf_waiters.iter().flatten().any(calls) {
+            self.semsurfs_orphaned = true;
+            return;
+        }
+        for slot in self.semsurfs.iter_mut() {
+            if slot.is_some_and(|s| s.id == id) {
+                *slot = None;
             }
-            for pin_handle in [0x8000_0000 | id, 0x9000_0000 | id] {
-                if let Some(mem) = self.memory.remove(0, pin_handle) {
-                    self.release_backing_if_unreferenced(
-                        os,
-                        engine,
-                        mem.gpu,
-                        mem.size,
-                        mem.backing,
-                    );
-                }
+        }
+        for wslot in self.semsurf_waiters.iter_mut() {
+            if wslot.is_some_and(|w| w.semsurf_id == id) {
+                *wslot = None;
+            }
+        }
+        for pin_handle in [0x8000_0000 | id, 0x9000_0000 | id] {
+            if let Some(mem) = self.memory.remove(0, pin_handle) {
+                self.release_backing_if_unreferenced(os, engine, mem.gpu, mem.size, mem.backing);
             }
         }
     }
@@ -13404,6 +13748,8 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
                     while let Some(s_slot) = self.space_slot(c, h) {
                         let _ = self.clear_space_slot(s_slot);
                     }
+                    // no later free finds the entry; the surface must not go here, callbacks queued for it are to run
+                    self.semsurfs_orphaned |= entry.kind == Kind::SemaphoreSurface;
                 }
             }
         }
@@ -16086,6 +16432,8 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                     }
                 }
             }
+            // one that a GPU teardown left would hold its memory against the new one
+            self.classes.reap_semsurfs(self.os, self.engine);
             let id = self.classes.next_semsurf_id;
             let mut memory_id = id;
             if let memory::MemBacking::System { pages, .. } = sem_mem.backing {
