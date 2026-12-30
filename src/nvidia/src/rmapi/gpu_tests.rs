@@ -10730,8 +10730,9 @@ fn gv100_pcie_attach_reads_hotspot_provider_six_and_answers_channel_one() {
 
     // First attach fails provider 6 read -> die (42 C) is populated, channel 1 omitted,
     // and the node still requests ATTACH_GV100_HOTSPOT on the next open.
-    let mut values = [0xbadf_5040u32; ATTACH_REGISTERS.len()];
+    let mut values = [0u32; ATTACH_REGISTERS.len()];
     values[ATTACH_TEMPERATURE] = 42;
+    values[ATTACH_GV100_HOTSPOT] = 0xbadf_5040;
     gpu.node.gpu_attach_registers(0, &values).unwrap();
     assert_eq!(gpu.facts().temp_celsius, 42);
     assert_eq!(gpu.facts().gv100_hotspot, None);
