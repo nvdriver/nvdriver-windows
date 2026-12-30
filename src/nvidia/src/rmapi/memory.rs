@@ -18,11 +18,11 @@ pub mod windows;
 
 pub use table::{
     alignment, alignment_for, attr2_gpu_cacheable, backing_is_empty, backing_shares_resource,
-    cpu_map_window, dma_map_read_only, empty_backing_kind_ok, first_fit, gtt_request, heap_fit,
-    heapsort_by_key, heapsort_large_by_key, hw_space_matches, last_fit, map_direct, map_flags,
-    map_flags_kernel, map_flags_returned_r620, map_flags_sent, map_protection, map_range,
-    os_desc_prepin, os_desc_prepin_ioctl, os_descriptor, page_size, page_size_for,
-    release_video_mapping, resolve_mapping_pte_attrs, resolve_mapping_pte_kind,
+    cpu_map_window, display_readable, dma_map_read_only, empty_backing_kind_ok, first_fit,
+    gtt_request, heap_fit, heapsort_by_key, heapsort_large_by_key, hw_space_matches, last_fit,
+    map_direct, map_flags, map_flags_kernel, map_flags_returned_r620, map_flags_sent,
+    map_protection, map_range, os_desc_prepin, os_desc_prepin_ioctl, os_descriptor, page_size,
+    page_size_for, release_video_mapping, resolve_mapping_pte_attrs, resolve_mapping_pte_kind,
     system as system_alloc, system_for_arch, system_for_geom, userd_map_bytes, validate, video,
     video_sorted, video_sorted_for_arch, video_sorted_for_geom, virt_root_matches, virtual_memory,
     virtual_memory_sorted, virtual_memory_sorted_for_arch, virtual_memory_sorted_for_geom,

@@ -11036,6 +11036,95 @@ fn mmu_fault_of(world: &mut World, session: u32) -> [u32; 3] {
     [0x12c8, 0x12cc, 0x12d0].map(|at| word(&reply, at))
 }
 
+/// GRMGR floorsweeping query IDs use logical GPCs, and retain successful results when a
+/// separate query in the same batch fails. Exercise this through RM_CONTROL dispatch.
+#[test]
+fn grmgr_fs_info_reports_logical_topology_for_supported_queries() {
+    fn query(kind: u16, input: u32) -> [u8; 20] {
+        let mut q = [0; 20];
+        q[..2].copy_from_slice(&kind.to_le_bytes());
+        q[8..12].copy_from_slice(&input.to_le_bytes());
+        q[12..16].copy_from_slice(&0xfeed_beefu32.to_le_bytes());
+        q
+    }
+    fn run(world: &mut World, qs: &[[u8; 20]]) -> Vec<u8> {
+        let mut params = vec![0; 1928];
+        params[..2].copy_from_slice(&(qs.len() as u16).to_le_bytes());
+        for (i, q) in qs.iter().enumerate() {
+            params[8 + i * 20..8 + (i + 1) * 20].copy_from_slice(q);
+        }
+        let (status, reply) = world.control(SUBDEVICE, gpu::CMD_GRMGR_FS_INFO, &params);
+        assert_eq!(status, 0);
+        reply
+    }
+    fn expect(reply: &[u8], index: usize, status: u32, data_at: usize, data: u32) {
+        assert_eq!(word(reply, 12 + index * 20), status);
+        assert_eq!(word(reply, 8 + data_at + index * 20), data);
+    }
+
+    let mut world = World::new();
+    world.node.gpus.facts_mut(GPU).unwrap().gr_fs = Some(gpu::GrFloorsweeping {
+        gpc_mask: 1,
+        tpc_masks: [0x1f, 0, 0, 0, 0, 0, 0, 0],
+    });
+    let reply = run(
+        &mut world,
+        &[query(1, 0), query(2, 0), query(3, 0), query(6, 0)],
+    );
+    expect(&reply, 0, 0, 8, 1);
+    expect(&reply, 1, 0, 12, 0);
+    expect(&reply, 2, 0, 12, 0x1f);
+    expect(&reply, 3, 0, 8, 1);
+
+    world.node.gpus.facts_mut(GPU).unwrap().gr_fs = Some(gpu::GrFloorsweeping {
+        gpc_mask: 0x3f,
+        tpc_masks: [0x7f, 0x7f, 0x7f, 0x7f, 0x7f, 0x7e, 0, 0],
+    });
+    let reply = run(
+        &mut world,
+        &[query(1, 0), query(2, 5), query(3, 5), query(6, 0)],
+    );
+    expect(&reply, 0, 0, 8, 6);
+    expect(&reply, 1, 0, 12, 5);
+    expect(&reply, 2, 0, 12, 0x7e);
+    expect(&reply, 3, 0, 8, 1);
+
+    // Physical GPC 1 is fused; logical GPC 1 maps to physical GPC 2. TPC fuse
+    // words 0x3 (physical GPC 1) and 0x10 (physical GPC 2) produce masks 0x7c/0x6f.
+    world.node.gpus.facts_mut(GPU).unwrap().gr_fs = Some(gpu::GrFloorsweeping {
+        gpc_mask: 0x3d,
+        tpc_masks: [0x7f, 0x6f, 0x7f, 0x7f, 0x7e, 0x7f, 0, 0],
+    });
+    let reply = run(
+        &mut world,
+        &[
+            query(1, 0),
+            query(2, 1),
+            query(3, 1),
+            query(2, 4),
+            query(3, 4),
+            query(6, 0),
+        ],
+    );
+    expect(&reply, 0, 0, 8, 5);
+    expect(&reply, 1, 0, 12, 2);
+    expect(&reply, 2, 0, 12, 0x6f);
+    expect(&reply, 3, 0, 12, 5);
+    expect(&reply, 4, 0, 12, 0x7e);
+    expect(&reply, 5, 0, 8, 1);
+
+    // Good answers before and after a refused query stay as they are.
+    let reply = run(&mut world, &[query(1, 0), query(2, 5), query(3, 1)]);
+    expect(&reply, 0, 0, 8, 5);
+    expect(&reply, 1, 0x1f, 12, 0xfeed_beef);
+    expect(&reply, 2, 0, 12, 0x6f);
+
+    let reply = run(&mut world, &[query(2, 5), query(3, 5), query(2, 6)]);
+    expect(&reply, 0, 0x1f, 12, 0xfeed_beef);
+    expect(&reply, 1, 0x1f, 12, 0xfeed_beef);
+    expect(&reply, 2, 0x1f, 12, 0xfeed_beef);
+}
+
 const COMPUTE: u32 = 0x5c00_0050;
 const SESSION: u32 = 0x5c00_0060;
 

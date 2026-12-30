@@ -5427,6 +5427,9 @@ pub fn gpu_short_name_string_for_gpu(
 }
 
 /// 0x20803801 `NV2080_CTRL_CMD_GRMGR_GET_GR_FS_INFO` (`_nv057954rm` [D], 1928 bytes).
+///
+/// Answers `GPC_COUNT` (1), `CHIPLET_GPC_MAP` (2, logical to physical GPC), `TPC_MASK` (3, of a
+/// logical GPC) and `CHIPLET_SYSPIPE_MASK` (6, one GR engine without MIG). Other types are refused.
 pub fn grmgr_fs_info(fs: &GrFloorsweeping, params: &mut [u8]) -> NvStatus {
     let num_queries = u16::from_le_bytes([params[0], params[1]]) as usize;
     if num_queries > 0x60 {
@@ -5440,18 +5443,30 @@ pub fn grmgr_fs_info(fs: &GrFloorsweeping, params: &mut [u8]) -> NvStatus {
         let query_type = u16::from_le_bytes([params[base], params[base + 1]]);
         let query_status = match query_type {
             1 => {
-                put(params, base + 8, fs.gpc_mask);
+                put(params, base + 8, fs.gpc_mask.count_ones());
                 status::OK.0
             }
-            2 => {
-                let phys_id = get(params, base + 8);
-                if phys_id < 32 && fs.gpc_mask & (1u32 << phys_id) != 0 {
-                    let logical = (fs.gpc_mask & ((1u32 << phys_id) - 1)).count_ones();
-                    put(params, base + 12, logical);
-                    status::OK.0
+            2 | 3 => {
+                let logical = get(params, base + 8) as usize;
+                let physical = (0..32u32)
+                    .filter(|&gpc| fs.gpc_mask & (1 << gpc) != 0)
+                    .nth(logical);
+                let answer = if query_type == 2 {
+                    physical
                 } else {
-                    status::INVALID_ARGUMENT.0
+                    physical.and(fs.tpc_masks.get(logical).copied())
+                };
+                match answer {
+                    Some(value) => {
+                        put(params, base + 12, value);
+                        status::OK.0
+                    }
+                    None => status::INVALID_ARGUMENT.0,
                 }
+            }
+            6 => {
+                put(params, base + 8, 1);
+                status::OK.0
             }
             _ => status::INVALID_ARGUMENT.0,
         };
