@@ -4657,17 +4657,25 @@ impl GpuFacts {
     pub fn has_nvenc_strap_bits(&self) -> bool {
         self.has_nvenc_engine() && self.has_video_strap_bits()
     }
+    /// Whether this GPU is a qualified physical PCIe GV100 board (`0x1dba`, `0x1db4`) with
+    /// calibrated TSENSE provider 6 (`0x20478`) for channel-1 hotspot temperature.
+    pub fn has_gv100_hotspot_sensor(&self) -> bool {
+        self.is_gv100()
+            && self.is_physical()
+            && crate::rmapi::nvml_ctrl::is_qualified_pcie_gv100((self.pci_device_id >> 16) as u16)
+    }
     /// Whether this chip has attach register `index` (`node::ATTACH_REGISTERS`): Maxwell, Pascal and GV100 have the
-    /// branding registers, only GV100 the Titan fuse, pre-GSP NVENC chips the `0x21610` fuse, and Pascal/GV100 the
-    /// `0x22408` strap word.
+    /// branding registers, only GV100 the Titan fuse, pre-GSP NVENC chips the `0x21610` fuse, Pascal/GV100 the
+    /// `0x22408` strap word, and qualified physical PCIe GV100 boards the `0x20478` hotspot TSENSE provider 6.
     pub fn has_attach_register(&self, index: usize) -> bool {
-        use super::node::{ATTACH_NVENC, ATTACH_VGX_FUSE};
+        use super::node::{ATTACH_GV100_HOTSPOT, ATTACH_NVENC, ATTACH_VGX_FUSE};
         match index {
             0..ATTACH_VGX_FUSE => true,
             ATTACH_VGX_FUSE..=43 => self.is_gv100() || self.maxwell_pascal_chip().is_some(),
             44 => self.is_gv100(),
             ATTACH_NVENC => self.has_nvenc_engine(),
             46 => self.has_nvenc_strap_bits(),
+            ATTACH_GV100_HOTSPOT => self.has_gv100_hotspot_sensor(),
             _ => false,
         }
     }
@@ -4677,7 +4685,7 @@ impl GpuFacts {
     /// floorsweeping words.
     pub fn lacks_attach_register(&self, index: usize) -> bool {
         const ATTACH_FB: usize = 30;
-        use super::node::{ATTACH_NVENC, ATTACH_VGX_FUSE};
+        use super::node::{ATTACH_GV100_HOTSPOT, ATTACH_NVENC, ATTACH_VGX_FUSE};
         let display = !self.display_fuse_read();
         let ce = self.ce == CeState::Unknown;
         let floorsweeping = self.gr_fs.is_none();
@@ -4698,6 +4706,7 @@ impl GpuFacts {
                 (!self.vgx_fuse_read || unread) && self.has_attach_register(index)
             }
             ATTACH_NVENC..47 => self.nvenc_caps_words.is_none() && self.has_attach_register(index),
+            ATTACH_GV100_HOTSPOT => self.gv100_hotspot.is_none() && self.has_attach_register(index),
             _ => display || ce || floorsweeping || unread,
         }
     }
@@ -4707,7 +4716,7 @@ impl GpuFacts {
     /// NVLink state from a chip without NVLink, or the geometry from the words of the other generation.
     pub fn attach_word_decides(&self, index: usize) -> bool {
         const ATTACH_FB: usize = 30;
-        use super::node::{ATTACH_NVENC, ATTACH_VGX_FUSE};
+        use super::node::{ATTACH_GV100_HOTSPOT, ATTACH_NVENC, ATTACH_VGX_FUSE};
         let arch = self.arch();
         let maxwell = matches!(arch[0], 0x110 | 0x120);
         match index {
@@ -4719,7 +4728,7 @@ impl GpuFacts {
                 7..=9 => !maxwell,
                 _ => true,
             },
-            ATTACH_NVENC..47 => false,
+            ATTACH_NVENC..47 | ATTACH_GV100_HOTSPOT => false,
             _ => self.has_attach_register(index),
         }
     }

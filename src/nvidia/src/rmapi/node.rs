@@ -73,7 +73,7 @@ const MIRRORED_SUBDEVICE: (u32, u32) = (crate::rmapi::gpu::CLASS_SUBDEVICE, 0x4b
 /// NVENC capability words of GV100.
 /// The adapter reads them through [`ControlNode::gpu_attach_register`], which puts the
 /// chip's temperature sensor in place of `0x20400` ([`ATTACH_TEMPERATURE`]).
-pub const ATTACH_REGISTERS: [u32; 47] = [
+pub const ATTACH_REGISTERS: [u32; 48] = [
     class_db::REGISTERS[0],
     class_db::REGISTERS[1],
     kernel_ce::REGISTERS[0],
@@ -121,6 +121,7 @@ pub const ATTACH_REGISTERS: [u32; 47] = [
     0x2_1ed4, // Titan fuse of GV100 (`_nv031107rm`)
     0x2_1610, // fuse id 0xff000026 (`_nv046437rm`, NVENC capabilities on Maxwell/Pascal/GV100)
     0x2_2408, // NVENC strap bits (`_nv031120rm` Pascal / `_nv031121rm` GV100)
+    crate::gpu::thermal_power::NV_THERM_TEMP1_SENSOR_TSENSE_BASE + 6 * 4, // GV100 PCIe hotspot provider 6 (0x20478)
 ];
 
 /// The temperature sensor's index in [`ATTACH_REGISTERS`]. Each chip reads one register
@@ -133,6 +134,8 @@ pub const ATTACH_FB: usize = 30;
 /// Pascal/GV100 also read `0x22408`.
 pub const ATTACH_VGX_FUSE: usize = 41;
 pub const ATTACH_NVENC: usize = 45;
+/// Calibrated TSENSE provider 6 (`0x20478`) on qualified physical PCIe GV100 boards (`0x1dba`, `0x1db4`).
+pub const ATTACH_GV100_HOTSPOT: usize = 47;
 
 /// Whether a failed read of attach register `index` leaves the snapshot publishable with the
 /// word passed on as all ones. This applies to temperature and the branding registers; other
@@ -7874,6 +7877,14 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         }) {
             facts.temp_celsius = celsius;
         }
+        if facts.has_attach_register(ATTACH_GV100_HOTSPOT) {
+            let word = values[ATTACH_GV100_HOTSPOT];
+            if let Some(hotspot) =
+                crate::gpu::thermal_power::gv100_tsense(6, |_| (!failed(word)).then_some(word))
+            {
+                facts.gv100_hotspot = Some(hotspot);
+            }
+        }
         // ATTACH_REGISTERS[30..41] are FbGeometry::REGISTERS. The decoder puts a default or a fallback word in
         // place of some words, so a result replaces an earlier one only if it rests on each word of that one, and
         // on more or on a complete read.
@@ -7895,6 +7906,22 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         }
         facts.gpu_initialized = true;
         Ok(())
+    }
+
+    /// Samples calibrated TSENSE provider 6 (`0x20478`) for a qualified physical PCIe GV100 GPU
+    /// (`0x1dba`, `0x1db4`) and updates `facts.gv100_hotspot` for `0x2080853b` channel 1 replies.
+    pub fn refresh_gv100_hotspot(
+        &mut self,
+        gpu_id: u32,
+        read: impl FnOnce(u32) -> Option<u32>,
+    ) -> Option<crate::gpu::thermal_power::NvTemp> {
+        let facts = self.gpus.facts_mut(gpu_id)?;
+        if !facts.has_gv100_hotspot_sensor() {
+            return None;
+        }
+        let sample = crate::gpu::thermal_power::gv100_tsense(6, read);
+        facts.gv100_hotspot = sample;
+        sample
     }
 
     /// The BAR0 offset the adapter reads for attach register `index` of the GPU behind
