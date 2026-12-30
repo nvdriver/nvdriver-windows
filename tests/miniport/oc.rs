@@ -177,6 +177,7 @@ fn forced_step_two_failure_walks_steps_three_and_four_to_five() {
 fn test_hold_reaches_the_limits_only_with_the_test_bit() {
     use crate::hw_exec::{EXP_GIVEN, EXP_OC_WATCHDOG_TEST};
     use nv_win_core::gpu::oc_watchdog::{HOLD_MAX_MS, MIN_BACK_OFF_MS};
+    let _switches = crate::host::trial_switches();
     configure(Some(40), Some(45), None, Some(u32::MAX));
     EXP_GIVEN.set(Some(0));
     let arming = Arming::current();

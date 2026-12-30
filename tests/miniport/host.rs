@@ -29,6 +29,16 @@ unsafe extern "system" fn KeQueryPerformanceCounter(frequency: *mut i64) -> i64 
     TEST_TICKS.replace(TEST_TICKS.get().wrapping_add(QPC_STEP.get()))
 }
 
+#[unsafe(no_mangle)]
+extern "system" fn KeQueryActiveProcessorCountEx(_: u16) -> u32 {
+    1
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn DbgPrintEx(_: u32, _: u32, _: *const u8, _: ...) -> crate::nt::NtStatusRaw {
+    0
+}
+
 pub type Event = (u8, usize, Kirql);
 pub fn trace_event(op: u8, address: usize) {
     TRACE.with_borrow_mut(|t| {
@@ -54,6 +64,13 @@ pub(crate) fn lock_active_adapter_ctx() -> std::sync::MutexGuard<'static, ()> {
         .unwrap_or_else(|e| e.into_inner())
 }
 
+/// Held by a test that starts a device, which resets the process-wide trial switches, and by a
+/// test that sets them. A failure of one does not fail the other.
+pub fn trial_switches() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 std::thread_local! {
     static MAPPING: core::cell::Cell<(*mut u8, usize)> = const {core::cell::Cell::new((core::ptr::null_mut(),0))};
     static REPLIES: core::cell::Cell<Option<(u32, u64)>> = const {core::cell::Cell::new(None)};
@@ -66,6 +83,8 @@ std::thread_local! {
     pub(crate) static QPC_STEP: core::cell::Cell<i64> = const {core::cell::Cell::new(0)};
     pub(crate) static QPC_READS: core::cell::Cell<u64> = const {core::cell::Cell::new(0)};
     static TEST_IRQL: core::cell::Cell<Kirql> = const {core::cell::Cell::new(0)};
+    static REGISTERS: core::cell::Cell<&'static [(usize, u32)]> = const { core::cell::Cell::new(&[]) };
+    static REGISTER_WRITES: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
     static FAIL_AT: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
     static BALANCE: core::cell::Cell<isize> = const { core::cell::Cell::new(0) };
 }
@@ -209,9 +228,30 @@ unsafe extern "system" fn RtlCmDecodeMemIoResource(
 #[unsafe(no_mangle)]
 unsafe extern "system" fn MmMapIoSpace(_: u64, n: usize, _: u32) -> crate::nt::Pvoid {
     let p = unsafe { ExAllocatePool2(0, n, 0) };
+    if !p.is_null() {
+        for &(offset, value) in REGISTERS.get() {
+            assert!(offset + 4 <= n);
+            unsafe { p.byte_add(offset).cast::<u32>().write(value) };
+        }
+    }
     MAPPING.set((p.cast(), n));
     REPLIES.set(None);
     p
+}
+
+/// Later register mappings of this thread start with these `(offset, value)` words.
+pub fn script_registers(words: &'static [(usize, u32)]) {
+    REGISTERS.set(words)
+}
+
+/// Every BAR0 write of the driver (`pci.rs`), also one outside the mapping.
+pub fn count_register_write() {
+    REGISTER_WRITES.set(REGISTER_WRITES.get() + 1)
+}
+
+/// BAR0 writes of this thread so far.
+pub fn register_writes() -> usize {
+    REGISTER_WRITES.get()
 }
 
 pub fn script_reply_tail(last: Option<u32>) {

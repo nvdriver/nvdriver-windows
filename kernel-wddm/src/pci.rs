@@ -177,6 +177,8 @@ impl MmioAccess for RawBar0 {
     }
 
     fn write32(&mut self, offset: u32, value: u32) {
+        #[cfg(test)]
+        crate::host::count_register_write();
         if let Some(p) = self.at(offset) {
             // SAFETY: a mapped register word.
             unsafe { core::ptr::write_volatile(p, value) }
@@ -194,6 +196,8 @@ impl MmioAccess for MappedBar0 {
     }
 
     fn write32(&mut self, offset: u32, value: u32) {
+        #[cfg(test)]
+        crate::host::count_register_write();
         let off = offset as usize;
         if self.base.is_null() || off.checked_add(4).is_none_or(|end| end > self.size) {
             return;

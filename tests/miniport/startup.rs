@@ -1,5 +1,6 @@
 //! 621.01 14197D210, 1418B47F0 and 141934510. Stop and retry on the
-//! same physical-device context, before any privileged instruction.
+//! same physical-device context, before any privileged instruction. Only
+//! the GTX 1080 test runs the whole start, with a fixed CR4 value.
 use super::*;
 use crate::host::{fail_allocation, pool_balance};
 use core::ptr::null;
@@ -584,4 +585,89 @@ fn only_a_shutdown_d3_on_the_adapter_ends_the_session() {
             unsafe { GspRuntimeSession::destroy(ctx.gsp_session) };
         });
     }
+}
+
+/// GTX 1080 (GP104, PCI `10de:1b80`) through `dxgk_ddi_start_device`, twice: STATUS_NOT_SUPPORTED,
+/// no BAR0 write, everything unwound, no output set and the adapter not published. The reason and
+/// the read-only probe reach the kernel log. Register values are constructed, not recorded.
+#[test]
+fn gtx_1080_start_is_refused_without_bar0_writes_and_unwinds() {
+    const LOG: [&str; 5] = [
+        "StartUnsup a=0x00000134 b=0x00000002 c=0x00000001 d=0xc00000bb\n",
+        "StartUnsup Pascal GP104 (chip_id 0x134) not yet supported: \
+no pre-GSP StartDevice path; failing StartDevice\n",
+        "PreGspProbe card: boot0=0x134000a1 post=0x00000002 posted=yes",
+        "fb=0x00000208 vram=8192MiB",
+        "(read-only, no index writes)\n",
+    ];
+    struct Info {
+        list: [u32; 10],
+        path: [u16; 1],
+    }
+    unsafe extern "system" fn provide(handle: Handle, out: *mut DxgkDeviceInfo) -> i32 {
+        let info = unsafe { &mut *handle.cast::<Info>() };
+        let out = unsafe { &mut *out };
+        out.translated_resource_list = info.list.as_ptr().cast();
+        out.device_registry_path = UnicodeString {
+            length: 2,
+            maximum_length: 2,
+            buffer: info.path.as_mut_ptr(),
+        };
+        0
+    }
+    let _switches = crate::host::trial_switches();
+    let _active = crate::host::lock_active_adapter_ctx();
+    with_adapter(|ctx| {
+        crate::host::script_registers(&[
+            (0, 0x1340_00a1),
+            (0xa00, 0x134a_1000),
+            (0x2240c, 2),
+            (0x100ce0, 0x208),
+        ]);
+        let mut header = [0; 256];
+        header[..4].copy_from_slice(&0x1b80_10deu32.to_le_bytes());
+        header[4] = 7; // Command: I/O space, memory space, bus master
+        ctx.physical_device_object = crate::pci::bus::tests::device(header);
+        // One memory range: BAR0, 16 MiB as on the card.
+        let mut info = Info {
+            list: [1, 5, 0, 1, 1, 3, 0xf600_0000, 0, 0x100_0000, 0],
+            path: [65],
+        };
+        let (si, mut os) = params();
+        os.device_handle = from_mut(&mut info).cast();
+        os.dxgk_cb_get_device_information = Some(provide);
+        let (mut sources, mut children) = (77, 88);
+        let device = from_mut(ctx);
+        let initial = pool_balance();
+        let mut log = std::vec![0; 1 << 14];
+        let mut logged = false;
+        // More than two starts only if records of other tests pushed these lines out of the
+        // shared log before the read (see `the_fault_notice_is_recorded_and_changes_nothing`).
+        for round in 0..200 {
+            if round > 1 && logged {
+                break;
+            }
+            let status = unsafe {
+                dxgk_ddi_start_device(device.cast(), &si, &os, &mut sources, &mut children)
+            };
+            let n = crate::klog::read_into(&mut log);
+            let text = std::string::String::from_utf8_lossy(&log[..n]);
+            logged |= LOG.iter().all(|line| text.contains(line));
+            let published = crate::admin::active_adapter_ctx() == device;
+            if status >= 0 || published {
+                // Withdraw a wrongly started adapter before the test fails.
+                unsafe { dxgk_ddi_stop_device(device.cast()) };
+            }
+            assert_eq!(status, NtStatus::NOT_SUPPORTED.raw());
+            assert_eq!(crate::host::register_writes(), 0);
+            assert_eq!((sources, children, published), (77, 88, false));
+            let ctx = unsafe { &*device };
+            assert!(!ctx.access.bound() && !ctx.bar0_map.contains32(0));
+            // Only the session object stays, for the next start.
+            assert_eq!(pool_balance(), initial + 1);
+        }
+        assert!(logged, "the refusal lines never appeared together");
+        unsafe { GspRuntimeSession::destroy((*device).gsp_session) };
+        assert_eq!(pool_balance(), initial);
+    });
 }

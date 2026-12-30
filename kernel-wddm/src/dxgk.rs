@@ -2748,7 +2748,15 @@ unsafe fn start_runtime(
     let processors = unsafe { crate::nt::KeQueryActiveProcessorCountEx(u16::MAX) };
     let cr4: u64;
     // SAFETY: read only the current processor's OSFXSR state.
-    unsafe { core::arch::asm!("mov {}, cr4",out(reg) cr4,options(nomem,nostack,preserves_flags)) };
+    #[cfg(not(test))]
+    unsafe {
+        core::arch::asm!("mov {}, cr4",out(reg) cr4,options(nomem,nostack,preserves_flags))
+    };
+    // The tests run in user mode, where this read faults.
+    #[cfg(test)]
+    {
+        cr4 = 0x200;
+    }
     let cpu = cpu_sample::capture(processors, cr4 & 0x200 != 0, || {
         let mut frequency = 0i64;
         let ticks = unsafe { crate::nt::KeQueryPerformanceCounter(&mut frequency) };

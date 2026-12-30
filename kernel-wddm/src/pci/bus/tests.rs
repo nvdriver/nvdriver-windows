@@ -19,6 +19,14 @@ struct TestBus {
 std::thread_local! {
     static SURVEY:core::cell::Cell<*mut DeviceObject>=const{core::cell::Cell::new(null_mut())};
     static DEVICE:RefCell<TestBus>=RefCell::new(TestBus::default());
+    static HEADER:core::cell::Cell<Option<[u8; 256]>>=const{core::cell::Cell::new(None)};
+}
+
+/// A device whose configuration reads return `header`. Returns its PDO.
+pub(crate) fn device(header: [u8; 256]) -> *mut DeviceObject {
+    start(0, 0, 7, 256, 0, 0);
+    HEADER.set(Some(header));
+    pdo()
 }
 
 fn start(fault: u32, mode: u32, callbacks: u32, count: u32, bus: u32, address: u32) {
@@ -158,7 +166,8 @@ unsafe extern "system" fn read(c: Pvoid, space: u32, out: Pvoid, off: u32, n: u3
     DEVICE.with_borrow_mut(|d| {
         d.operations.push("read");
         for i in 0..n.min(d.count) {
-            unsafe { *out.cast::<u8>().add(i as usize) = i as u8 };
+            let byte = HEADER.get().map_or(i as u8, |h| h[(off + i) as usize]);
+            unsafe { *out.cast::<u8>().add(i as usize) = byte };
         }
         if !SURVEY.get().is_null() && n == 256 && d.count == 256 {
             unsafe {

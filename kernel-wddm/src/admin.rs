@@ -381,6 +381,11 @@ pub fn set_active_adapter_ctx(ctx: *mut WddmAdapterContext) {
     ACTIVE_ADAPTER_CTX.store(ctx, Ordering::SeqCst);
 }
 
+#[cfg(test)]
+pub(crate) fn active_adapter_ctx() -> *mut WddmAdapterContext {
+    ACTIVE_ADAPTER_CTX.load(Ordering::SeqCst)
+}
+
 /// Clears the active `WddmAdapterContext` if it matches `ctx` (called during `StopDevice`/`RemoveDevice`).
 /// Requests already counted keep using it until [`drain_adapter_users`] returns.
 ///
