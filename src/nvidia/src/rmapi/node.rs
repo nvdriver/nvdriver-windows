@@ -6274,7 +6274,8 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                     wait_val,
                     notify_handle,
                 ) {
-                    self.classes.update_semsurf_threshold(&rec, index, os);
+                    self.classes
+                        .refresh_semsurf_threshold_after_removal(&rec, index, os);
                     status::OK
                 } else {
                     status::OBJECT_NOT_FOUND

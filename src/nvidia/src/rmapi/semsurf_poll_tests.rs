@@ -19,7 +19,7 @@
 use super::*;
 use crate::rmapi::channel::NoEngine;
 use crate::rmapi::memory::{MappingContext, OsMemory, OsToken};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::vec::Vec;
 
 const MEMORIES: usize = 3;
@@ -42,11 +42,12 @@ struct Pages {
 
 impl Pages {
     fn load<const N: usize>(&self, pages: OsToken, offset: u64) -> Result<[u8; N], NvStatus> {
-        if self.busy_read[pages as usize] {
+        let idx = pages as usize - 1;
+        if self.busy_read[idx] {
             return Err(status::BUSY_RETRY);
         }
         let at = offset as usize;
-        Ok(self.bytes[pages as usize][at..at + N].try_into().unwrap())
+        Ok(self.bytes[idx][at..at + N].try_into().unwrap())
     }
 }
 
@@ -58,11 +59,12 @@ impl OsMemory for Pages {
         self.load(p, at).map(u32::from_le_bytes)
     }
     fn kernel_write(&mut self, _: u32, p: OsToken, at: u64, bytes: &[u8]) -> NvStatus {
-        if self.busy_write[p as usize] {
+        let idx = p as usize - 1;
+        if self.busy_write[idx] {
             return status::BUSY_RETRY;
         }
         let at = at as usize;
-        self.bytes[p as usize][at..at + bytes.len()].copy_from_slice(bytes);
+        self.bytes[idx][at..at + bytes.len()].copy_from_slice(bytes);
         status::OK
     }
 
@@ -205,6 +207,7 @@ struct Model {
     cells: [[Cell; SLOTS]; MEMORIES],
     busy_read: [bool; MEMORIES],
     busy_write: [bool; MEMORIES],
+    pending_thresholds: VecDeque<(usize, u64)>,
 }
 
 impl Model {
@@ -235,14 +238,48 @@ impl Model {
         }
     }
 
-    /// Sets the threshold to the lowest wait left. False if the memory was busy.
-    fn set_threshold(&mut self, s: Surface, index: u64) -> bool {
+    fn record_pending_threshold(&mut self, memory: usize, index: u64) {
+        let key = (memory, index);
+        if !self.pending_thresholds.contains(&key) {
+            self.pending_thresholds.push_back(key);
+        }
+    }
+
+    fn try_write_threshold(&mut self, s: Surface, index: u64) -> bool {
         let same = |w: &&Waiter| w.surface == s.id && w.index == index;
         let lowest = self.waiters.values().filter(same).map(|w| w.wait).min();
         if s.monitored && !self.busy_write[s.memory] {
             self.cells[s.memory][index as usize].threshold = lowest.unwrap_or(u64::MAX);
         }
         !s.monitored || !self.busy_write[s.memory]
+    }
+
+    /// Sets the threshold to the lowest wait left, queuing a deferred retry if the memory was busy.
+    fn set_threshold(&mut self, s: Surface, index: u64) -> bool {
+        let ok = self.try_write_threshold(s, index);
+        if !ok {
+            self.record_pending_threshold(s.memory, index);
+        }
+        ok
+    }
+
+    fn flush_pending_thresholds(&mut self) {
+        let count = self
+            .pending_thresholds
+            .len()
+            .min(MAX_UNBUFFERED_RESCAN_SLOTS);
+        for _ in 0..count {
+            let (memory, index) = self.pending_thresholds.pop_front().unwrap();
+            let retry = self
+                .surfaces
+                .iter()
+                .find(|s| s.memory == memory && s.monitored)
+                .copied()
+                .is_some_and(|s| !self.try_write_threshold(s, index));
+            if retry {
+                self.pending_thresholds.push_back((memory, index));
+            }
+        }
     }
 
     /// Retries the threshold of a waiter whose registration found the memory busy.
@@ -260,6 +297,9 @@ impl Model {
 
     /// Delivers in slot order what is ready among `only`, or among all waiters.
     fn poll(&mut self, gpu: Option<u32>, room: usize, only: Option<&BTreeSet<usize>>) -> Outcome {
+        if !self.pending_thresholds.is_empty() {
+            self.flush_pending_thresholds();
+        }
         let mut end = Outcome::default();
         let mut advanced_passes = 0;
         loop {
@@ -336,7 +376,7 @@ impl Model {
                 break;
             }
         }
-        end.debt |= self.waiters.values().any(|w| w.pending);
+        end.debt |= self.waiters.values().any(|w| w.pending) || !self.pending_thresholds.is_empty();
         end
     }
 }
@@ -448,6 +488,7 @@ impl World {
                 ],
                 busy_read: [false; MEMORIES],
                 busy_write: [false; MEMORIES],
+                pending_thresholds: VecDeque::new(),
             }
         };
         let mut world = Self {
@@ -496,7 +537,7 @@ impl World {
             gpu: 0,
             size: BYTES as u64,
             backing: memory::MemBacking::System {
-                pages: memory as OsToken,
+                pages: (memory + 1) as OsToken,
                 contiguous: true,
                 cache: 0,
                 gpu_cacheable: false,
@@ -594,7 +635,7 @@ impl World {
         if removed {
             let rec = self.classes.find_semsurf(s.id).unwrap();
             self.classes
-                .update_semsurf_threshold(&rec, index, &mut self.pages);
+                .refresh_semsurf_threshold_after_removal(&rec, index, &mut self.pages);
         }
         for model in [&mut self.scan, &mut self.indexed] {
             let same = |w: &Waiter| (w.surface, w.index, w.wait) == (s.id, index, wait);
@@ -740,10 +781,11 @@ impl World {
             if !self.step(Op::Poll(None, 32)) {
                 return false;
             }
-            if self.scan.waiters.len() == left {
+            if self.scan.waiters.len() == left && self.scan.pending_thresholds.is_empty() {
                 break;
             }
         }
+        assert!(!self.classes.has_pending_semsurf_thresholds());
         // whatever is left waits for a value that is not there yet
         self.scan.waiters.values().all(|w| {
             let s = self.scan.surface(w.surface).unwrap();

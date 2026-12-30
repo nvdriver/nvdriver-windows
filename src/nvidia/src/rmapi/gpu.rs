@@ -10732,11 +10732,14 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         index: u64,
         os: &mut dyn OsMemory,
     ) {
-        if let Some(target) = self.monitored_threshold_surface(rec)
-            && let Err((st, min_wait)) = self.update_semsurf_threshold_status(&target, index, os)
-            && semsurf_threshold_needs_retry(st, min_wait)
-        {
-            self.defer_semsurf_threshold(target.id, index, os);
+        if let Some(target) = self.monitored_threshold_surface(rec) {
+            if let Err((st, min_wait)) = self.update_semsurf_threshold_status(&target, index, os)
+                && semsurf_threshold_needs_retry(st, min_wait)
+            {
+                self.defer_semsurf_threshold(target.id, index, os);
+            }
+        } else if rec.monitored_fence {
+            self.update_semsurf_threshold(rec, index, os);
         }
     }
     fn defer_semsurf_threshold(&mut self, semsurf_id: u32, index: u64, os: &mut dyn OsMemory) {
@@ -10758,15 +10761,32 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         let Some(slot) = self.add_semsurf_waiter(waiter) else {
             return status::NO_MEMORY;
         };
-        let st = self.update_semsurf_threshold(rec, waiter.index, os);
-        if st == status::BUSY_RETRY {
-            self.semsurf_waiters[slot]
-                .as_mut()
-                .unwrap()
-                .threshold_pending = true;
-        } else if st != status::OK {
-            self.semsurf_waiters[slot] = None;
-            return st;
+        if let Some(target) = self.monitored_threshold_surface(rec) {
+            match self.update_semsurf_threshold_status(&target, waiter.index, os) {
+                Ok(()) => {}
+                Err((st, _)) if is_transient_semsurf_status(st) => {
+                    self.semsurf_waiters[slot]
+                        .as_mut()
+                        .unwrap()
+                        .threshold_pending = true;
+                    self.defer_semsurf_threshold(target.id, waiter.index, os);
+                }
+                Err((st, _)) => {
+                    self.semsurf_waiters[slot] = None;
+                    return st;
+                }
+            }
+        } else {
+            let st = self.update_semsurf_threshold(rec, waiter.index, os);
+            if st == status::BUSY_RETRY {
+                self.semsurf_waiters[slot]
+                    .as_mut()
+                    .unwrap()
+                    .threshold_pending = true;
+            } else if st != status::OK {
+                self.semsurf_waiters[slot] = None;
+                return st;
+            }
         }
         status::OK
     }
@@ -10894,7 +10914,12 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
                 at += 1;
             }
             if let Some(rec) = monitored.filter(|_| taken) {
-                self.set_semsurf_threshold(&rec, first.index, lowest, os);
+                let st = self.set_semsurf_threshold(&rec, first.index, lowest, os);
+                if semsurf_threshold_needs_retry(st, lowest)
+                    && let Some(target) = self.monitored_threshold_surface(&rec)
+                {
+                    self.defer_semsurf_threshold(target.id, first.index, os);
+                }
             }
         }
     }
@@ -10976,7 +11001,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
             }
             for &(id, index) in &dirty[..dirty_count] {
                 if let Some(rec) = self.find_semsurf(id) {
-                    self.update_semsurf_threshold(&rec, index, os);
+                    self.refresh_semsurf_threshold_after_removal(&rec, index, os);
                 }
             }
             if !more {
@@ -12041,6 +12066,9 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         os: &mut dyn OsMemory,
         out: &mut [FiredSemWaiter],
     ) -> (usize, bool) {
+        if self.has_pending_semsurf_thresholds() {
+            self.flush_pending_semsurf_thresholds(os);
+        }
         let mut emitted = 0usize;
         let mut any_wrote_new = false;
         let mut chain_passes = 0u32;
@@ -12123,7 +12151,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
             }
             for &(sid, idx) in &dirty_slots[..dirty_count] {
                 if let Some(rec) = self.find_semsurf(sid) {
-                    self.update_semsurf_threshold(&rec, idx, os);
+                    self.refresh_semsurf_threshold_after_removal(&rec, idx, os);
                 }
             }
             if emitted >= out.len() {

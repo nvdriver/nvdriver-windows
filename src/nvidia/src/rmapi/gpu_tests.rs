@@ -48500,6 +48500,7 @@ fn semsurf_split_read_and_atomic_cas_helpers() {
 struct RollbackTestOs {
     mem: std::collections::BTreeMap<(u64, u64), u64>,
     err: std::collections::BTreeMap<u64, nv_win_abi::NvStatus>,
+    write_err: std::collections::BTreeMap<u64, nv_win_abi::NvStatus>,
     non_atomic: std::collections::BTreeSet<u64>,
     cnt: [usize; 3], // [cas, wr, sched]
 }
@@ -48529,7 +48530,7 @@ impl super::memory::OsMemory for RollbackTestOs {
     rb_os! { impl
         schedule_semsurf_work(&mut self) -> () { self.cnt[2] += 1; }
         kernel_read_u64_status(&mut self, _: u32, p: u64, o: u64) -> Result<u64, nv_win_abi::NvStatus> { self.err.get(&p).copied().map_or(Ok(self.get(p, o)), Err) }
-        kernel_write(&mut self, _: u32, p: u64, o: u64, s: &[u8]) -> nv_win_abi::NvStatus { self.cnt[1] += 1; if let Some(&st) = self.err.get(&p) { return st; } self.set(p, o, crate::le::idx::u64(s, 0)); super::status::OK }
+        kernel_write(&mut self, _: u32, p: u64, o: u64, s: &[u8]) -> nv_win_abi::NvStatus { self.cnt[1] += 1; if let Some(&st) = self.err.get(&p).or_else(|| self.write_err.get(&p)) { return st; } self.set(p, o, crate::le::idx::u64(s, 0)); super::status::OK }
         kernel_cmpxchg_u64(&mut self, _: u32, p: u64, o: u64, e: u64, n: u64) -> Result<u64, nv_win_abi::NvStatus> { self.cnt[0] += 1; if let Some(&st) = self.err.get(&p) { return Err(st); } else if self.non_atomic.contains(&p) { return Err(super::status::NOT_SUPPORTED); } let c = self.get(p, o); if c == e { self.set(p, o, n); } Ok(c) }
     }
 }
@@ -48763,6 +48764,72 @@ fn semsurf_pending_threshold_defer_and_rescan_progress() {
             assert!(!g.has_pending_semsurf_thresholds());
         }
     }
+}
+
+#[test]
+fn semsurf_live_waiter_ops_defer_and_flush_thresholds_through_poll() {
+    use super::gpu::*;
+    use super::status::{BUSY_RETRY, OK};
+
+    let thresh_off = SEMSURF_MONITORED_FENCE_OFF;
+    let mut c = GpuClasses::<16>::new();
+    let mut os = RollbackTestOs::default();
+    let r = c.insert_test_monitored_semsurf(1, 10, 4);
+    let mk_waiter = |handle, wait_val| SemSurfWaiter {
+        semsurf_id: r.id,
+        gpu: 1,
+        client: 1,
+        handle,
+        index: 0,
+        wait_val,
+        new_val: 0,
+        notify_handle: 0,
+        callback_fn: 0xcafe_0000,
+        callback_arg: handle as u64,
+        os_record: 0,
+        order: 0,
+        threshold_pending: false,
+    };
+
+    // 1. Live register_semsurf_waiter hitting transient BUSY_RETRY defers and schedules work,
+    //    then normal poll_semsurf_waiters flushes the threshold without manual flush calls.
+    os.set(10, 0, 0);
+    os.set(10, thresh_off, u64::MAX);
+    os.write_err.insert(10, BUSY_RETRY);
+    assert_eq!(c.register_semsurf_waiter(&r, mk_waiter(1, 10), &mut os), OK);
+    assert!(c.has_pending_semsurf_thresholds() && c.has_pending_semsurf_threshold_entry(10, 0));
+    assert_eq!((os.get(10, thresh_off), os.cnt[2]), (u64::MAX, 1));
+    os.write_err.remove(&10);
+    let mut fired = [FiredSemWaiter::default(); 4];
+    assert_eq!(c.poll_semsurf_waiters(None, &mut os, &mut fired), 0);
+    assert!(!c.has_pending_semsurf_thresholds());
+    assert_eq!(os.get(10, thresh_off), 10);
+
+    // 2. Completion during poll_semsurf_waiters with write BUSY_RETRY defers the post-completion
+    //    threshold refresh, and a subsequent normal poll flushes the threshold to the remaining waiter.
+    assert_eq!(c.register_semsurf_waiter(&r, mk_waiter(2, 20), &mut os), OK);
+    assert_eq!(os.get(10, thresh_off), 10);
+    os.set(10, 0, 10);
+    os.write_err.insert(10, BUSY_RETRY);
+    assert_eq!(c.poll_semsurf_waiters(None, &mut os, &mut fired), 1);
+    assert_eq!(fired[0].callback_arg, 1);
+    assert!(c.has_pending_semsurf_thresholds() && c.has_pending_semsurf_threshold_entry(10, 0));
+    assert_eq!((os.get(10, thresh_off), os.cnt[2]), (10, 2));
+    os.write_err.remove(&10);
+    assert_eq!(c.poll_semsurf_waiters(None, &mut os, &mut fired), 0);
+    assert!(!c.has_pending_semsurf_thresholds());
+    assert_eq!(os.get(10, thresh_off), 20);
+
+    // 3. Removal via drop_semsurf_callback_waiters with write BUSY_RETRY defers the reset to
+    //    u64::MAX, and the next normal poll flushes it cleanly.
+    os.write_err.insert(10, BUSY_RETRY);
+    c.drop_semsurf_callback_waiters(1, 2, &mut os);
+    assert!(c.has_pending_semsurf_thresholds() && c.has_pending_semsurf_threshold_entry(10, 0));
+    assert_eq!((os.get(10, thresh_off), os.cnt[2]), (20, 3));
+    os.write_err.remove(&10);
+    assert_eq!(c.poll_semsurf_waiters(None, &mut os, &mut fired), 0);
+    assert!(!c.has_pending_semsurf_thresholds());
+    assert_eq!(os.get(10, thresh_off), u64::MAX);
 }
 
 #[test]
