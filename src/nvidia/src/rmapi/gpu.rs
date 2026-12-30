@@ -18080,6 +18080,12 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                     status::INVALID_PARAM_STRUCT
                 }
             }
+            ctrl_ext4::CMD_CLK_901D
+                if gpu.is_physical()
+                    && let Some(clocks) = gpu.tesla_clocks().filter(|c| c.clk_progs_read) =>
+            {
+                crate::rmapi::nvml_ctrl::clk_progs_info_tesla(clocks, params)
+            }
             ctrl_ext4::CMD_CLK_901F
                 if gpu.is_physical()
                     && let Some(clocks) = gpu.tesla_clocks().filter(|c| c.clk_progs_read) =>
@@ -18134,6 +18140,15 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 if let Some(clocks) = gpu.tesla_clocks().filter(|c| c.freq_ctrl_read) =>
             {
                 crate::rmapi::nvml_ctrl::clk_freq_controllers_info_tesla(
+                    clocks,
+                    gpu.tesla_gpc_mask(),
+                    params,
+                )
+            }
+            ctrl_ext4::CMD_CLK_90B2
+                if let Some(clocks) = gpu.tesla_clocks().filter(|c| c.nafll_read) =>
+            {
+                crate::rmapi::nvml_ctrl::clk_nafll_devices_control_tesla(
                     clocks,
                     gpu.tesla_gpc_mask(),
                     params,
