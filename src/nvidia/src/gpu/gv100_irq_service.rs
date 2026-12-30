@@ -493,7 +493,8 @@ fn read_required_snapshot_reg(
 }
 
 /// [`read_required_snapshot_reg`], which also notes in `unread` a tolerated failed read, all ones
-/// and a PRI fault word.
+/// and a PRI fault word, returning `0` so PRI fault words (`0xbad0_0000..=0xbadf_ffff`,
+/// `0xffff_ffff`) are never classified as hardware ECC or warp/global ESR faults.
 fn read_noting_snapshot_reg(
     io: &mut impl RegisterIo,
     reg: u32,
@@ -505,9 +506,11 @@ fn read_noting_snapshot_reg(
     } else {
         io.read32(reg).unwrap_or(u32::MAX)
     };
-    // All ones is one of these words.
-    *unread |= crate::gpu::bar0_poll::is_pri_fault_word(value);
-    Ok(if value == u32::MAX { 0 } else { value })
+    if crate::gpu::bar0_poll::is_pri_fault_word(value) {
+        *unread = true;
+        return Ok(0);
+    }
+    Ok(value)
 }
 
 /// Reads an optional fault-classification/diagnostic register. I/O errors and bus-error
@@ -6633,5 +6636,66 @@ mod tests {
         assert_eq!(svc2.quarantined_hub_fault, None);
         assert_eq!(sink2.faults.len(), 4);
         assert_eq!(sink2.faults[3], (f2, XID_MMU_FAULT));
+    }
+
+    #[test]
+    fn gv100_pri_fault_word_on_sm_regs_does_not_fabricate_xid48_or_xid13() {
+        struct CaptureSink {
+            seen: std::vec::Vec<(PgraphExceptionSummary, u32)>,
+        }
+        impl FatalFaultSink for CaptureSink {
+            fn can_accept(&mut self) -> bool {
+                true
+            }
+            fn record(&mut self, summary: PgraphExceptionSummary, xid_code: u32) {
+                self.seen.push((summary, xid_code));
+            }
+        }
+
+        let mut gpu = FakeGpu::new();
+        let gpc0_tpc0 = 0x0050_4000;
+        gpu.set(PGRAPH_INTR, PGRAPH_INTR_EXCEPTION);
+        gpu.set(PGRAPH_EXCEPTION, PGRAPH_EX_GPC);
+        gpu.set(PGRAPH_EXCEPTION1, 1 << 0);
+        gpu.set(FECS_CURRENT_CTX, 0x8000_0000 | 0x0044_2100);
+        gpu.set(gpc0_tpc0 + 0x508, 0x2);
+        gpu.set(gpc0_tpc0 + 0x358, 0xbadf_1300);
+        gpu.set(gpc0_tpc0 + 0x730, 0xbadf_1300);
+
+        let mut svc = StormGuardedServicer::new(PMC_BIT_PGRAPH);
+        let mut out = ServiceOutcome::default();
+        let mut sink = CaptureSink {
+            seen: std::vec::Vec::new(),
+        };
+        svc.thread_service_into_with_sink(&mut gpu, &mut out, &mut sink)
+            .unwrap();
+        assert_eq!(out.fatal_xid, 0);
+        assert_eq!(out.pgraph_warp_esr, 0);
+        assert_eq!(out.pgraph_exception_detail & 0xffff, 0);
+        assert!(sink.seen.is_empty());
+
+        // When TPC0 has MMU_NACK + unreadable icache_st (+0x64c), a PRI fault word on another
+        // read still marks the scan `unread` so the left-out ICACHE ECC bit is preserved.
+        let mut gpu2 = FakeGpu::new();
+        gpu2.set(PMC_BOOT_0, 0x1400_00a1); // GV100 (nack path enabled)
+        gpu2.set(PGRAPH_INTR, PGRAPH_INTR_EXCEPTION);
+        gpu2.set(PGRAPH_EXCEPTION, PGRAPH_EX_GPC);
+        gpu2.set(PGRAPH_EXCEPTION1, 1 << 0);
+        gpu2.set(FECS_CURRENT_CTX, 0x8000_0000 | 0x0044_2100);
+        gpu2.set(gpc0_tpc0 + 0x508, 0x2);
+        gpu2.set(gpc0_tpc0 + 0x64c, 0xbadf_1300);
+        gpu2.set(gpc0_tpc0 + 0x730, MMU_NACK);
+        gpu2.set(gpc0_tpc0 + 0x7b4, 0xbadf_1300); // forces unread = true without fabricating warp/LRF fault
+
+        let mut svc2 = StormGuardedServicer::new(PMC_BIT_PGRAPH);
+        let mut out2 = ServiceOutcome::default();
+        let mut sink2 = CaptureSink {
+            seen: std::vec::Vec::new(),
+        };
+        svc2.thread_service_into_with_sink(&mut gpu2, &mut out2, &mut sink2)
+            .unwrap();
+        assert_eq!(out2.fatal_xid, crate::gpu::rc_recovery::xid::DOUBLE_BIT_ECC);
+        assert_eq!(sink2.seen.len(), 1);
+        assert_eq!(sink2.seen[0].0.sm_ecc_uncorrected, SM_ECC_UNIT_ICACHE);
     }
 }
