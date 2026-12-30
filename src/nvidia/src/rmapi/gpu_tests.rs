@@ -12193,6 +12193,12 @@ fn gsp_rm_uses_gsp_rm_arch_detection() {
     }
 }
 
+/// A node made in a frame of its own: a test with several nodes does not fit on the stack of a test thread.
+#[inline(never)]
+fn boxed_node() -> Box<Node> {
+    Box::new(Node::new())
+}
+
 #[test]
 fn gsp_rm_desktop_classes_and_bar0_windows_allocate_cleanly() {
     use super::memory::MemBacking as Backing;
@@ -12201,7 +12207,7 @@ fn gsp_rm_desktop_classes_and_bar0_windows_allocate_cleanly() {
     //    Display (0x0073, 0xc670, 0xc67d, 0xc67e), DispSfUser (0xc671 -> BAR0 0x6f0000),
     //    SemaphoreSurface (0x00da), MemoryExport (0x00e0), Hopper usermode (0xc661 -> BAR0 0x010000).
     {
-        let mut node = Box::new(Node::new());
+        let mut node = boxed_node();
         node.gpus
             .add(gsp_gpu(0, 0x0100, 0x2204, 0x1720_00a1))
             .unwrap();
@@ -12279,7 +12285,7 @@ fn gsp_rm_desktop_classes_and_bar0_windows_allocate_cleanly() {
     // 2. Ada AD102 (boot0 = 0x1920_00a1): 3D (0xc997), Display (0x0073, 0xc770, 0xc77d, 0xc67e, 0xc67b, 0xc67a),
     //    DispSfUser (0xc771 -> BAR0 0x6f0000), DispCapabilities (0xc773 -> BAR0 0x640000).
     {
-        let mut node = Box::new(Node::new());
+        let mut node = boxed_node();
         node.gpus
             .add(gsp_gpu(0, 0x0200, 0x2684, 0x1920_00a1))
             .unwrap();
@@ -12337,7 +12343,7 @@ fn gsp_rm_desktop_classes_and_bar0_windows_allocate_cleanly() {
     //    DispSfUser (0xca71 -> BAR0 0x6f0000), DispCapabilities (0xca73 -> BAR0 0x640000),
     //    Blackwell usermode (0xc761 -> BAR0 0xbb0000), SemaphoreSurface (0x00da), MemoryExport (0x00e0).
     {
-        let mut node = Box::new(Node::new());
+        let mut node = boxed_node();
         node.gpus
             .add(gsp_gpu(0, 0x0300, 0x2b85, 0x1b20_00a1))
             .unwrap();
@@ -20701,8 +20707,8 @@ fn gp100_test_inforom() -> &'static crate::gpu::gp100_inforom::Gp100InfoRom {
 /// prints the board part number, serial number, InfoROM image version and "ECC Object 4.1"
 /// from the InfoROM, which sits in a flash file system on these cards [O]; master printed
 /// N/A, N/A, N/A and 5.0. Answered from `GpuFacts::gp100_inforom` when it was read. GV100 and the
-/// other Pascal boards run the same stock handlers: they answer like the P100 with a file system,
-/// and refuse all three queries without one.
+/// other Maxwell and Pascal boards run the same stock handlers: they answer like the P100 with a
+/// file system, and refuse all three queries without one.
 #[test]
 fn gp100_inforom_controls_come_from_the_flash_file_system_other_chips_unchanged() {
     let answers = |sub: &mut Gp100Subdevice| {
@@ -20794,13 +20800,13 @@ fn gp100_inforom_controls_come_from_the_flash_file_system_other_chips_unchanged(
         .map(|unchanged| (status::NOT_SUPPORTED.0, unchanged.to_vec()));
     assert_eq!(objects, refused);
 
-    // GM107 and every Pascal board answer from a file system that the `RI` record located, and as
-    // before without one. GM204 keeps its answers even with one in its facts.
+    // Every Maxwell and Pascal board answers from a file system that its `RI` record located, and
+    // as before without one.
     for (boot0, pci, answers_from_it) in [
         (0x1300_00a1, 0x15f7_10de, true),
         (0x1320_00a1, 0x1b06_10de, true),
         (0x1170_00a2, 0x13bd_10de, true), // GM107, Tesla M10
-        (0x1240_00a1, 0x13c2_10de, false),
+        (0x1240_00a1, 0x13c2_10de, true),
     ] {
         let before = answers(&mut Gp100Subdevice::with_chip(boot0, pci));
         assert_eq!(before.0, status::NOT_SUPPORTED.0, "{pci:#x}");
@@ -20812,6 +20818,111 @@ fn gp100_inforom_controls_come_from_the_flash_file_system_other_chips_unchanged(
             before
         };
         assert_eq!(answers(&mut other), expected, "{pci:#x}");
+    }
+
+    // Stock 580.178.04, executed offline, reports G001.0000.00.01 for the ASUS GTX 750 Ti.
+    let mut asus_ir = *gp100_test_inforom();
+    asus_ir.img[8..23].copy_from_slice(b"G001.0000.00.01");
+    let asus_ir: &'static _ = Box::leak(Box::new(asus_ir));
+    let mut maxwell = Gp100Subdevice::with_chip(0x1170_00a2, 0x1380_10de);
+    maxwell.facts().gp100_inforom = Some(asus_ir);
+    let mut version = std::vec![0xa5u8; 16];
+    assert_eq!(
+        maxwell.control(CMD_GPU_GET_INFOROM_IMAGE_VERSION, &mut version),
+        status::OK.0
+    );
+    assert_eq!(&version, b"G001.0000.00.01\0");
+}
+
+/// Quadro K2200 replies from stock 580.178.04 executed offline. The OBD payload is assembled from
+/// the words returned by 0x2080013f, independently of the VBIOS/JFFS reader.
+#[test]
+fn k2200_inforom_controls_match_stock_reply_words() {
+    use crate::gpu::gp100_inforom::{Gp100InfoRom, ObjectVersion};
+
+    let mut ir = Gp100InfoRom::EMPTY;
+    ir.found = true;
+    ir.obd[..8].copy_from_slice(b"OBD\x01\x01\x80\0\0");
+    const BOARD_WORDS: [(usize, u32); 14] = [
+        (0x00, 0x2015_0527),
+        (0x04, 0x4441_5551),
+        (0x08, 0x4b20_4f52),
+        (0x0c, 0x3030_3232),
+        (0x1c, 0x3232_3430),
+        (0x20, 0x3035_3132),
+        (0x24, 0x3438_3035),
+        (0x28, 0x0000_0032),
+        (0x2c, 0x3136_3153),
+        (0x30, 0x3331_302d),
+        (0x34, 0x3036_2d33),
+        (0x38, 0x0000_0030),
+        (0x58, 0x4300_0000),
+        (0x5c, 0x0000_5031),
+    ];
+    for (offset, value) in BOARD_WORDS {
+        ir.obd[8 + offset..12 + offset].copy_from_slice(&value.to_le_bytes());
+    }
+    ir.obd_valid = true;
+    ir.img[..8].copy_from_slice(b"IMG\x01\0\x40\0\0");
+    ir.img[8..23].copy_from_slice(b"2010.0500.00.03");
+    ir.img_valid = true;
+    ir.versions[..3].copy_from_slice(&[
+        ObjectVersion {
+            tag: *b"OBD",
+            version: 1,
+            subversion: 1,
+        },
+        ObjectVersion {
+            tag: *b"IMG",
+            version: 1,
+            subversion: 0,
+        },
+        ObjectVersion {
+            tag: *b"OEM",
+            version: 1,
+            subversion: 0,
+        },
+    ]);
+    ir.version_count = 3;
+    let ir: &'static _ = Box::leak(Box::new(ir));
+    let mut sub = Gp100Subdevice::with_chip(0x1170_00a2, 0x13ba_10de);
+    sub.facts().gp100_inforom = Some(ir);
+
+    let mut want_board = [0u8; 136];
+    for (offset, value) in BOARD_WORDS {
+        want_board[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+    }
+    let mut board = std::vec![0xa5; 136];
+    assert_eq!(
+        sub.control(CMD_GPU_GET_OEM_BOARD_INFO, &mut board),
+        status::OK.0
+    );
+    assert_eq!(board, want_board);
+
+    let mut image = std::vec![0xa5; 16];
+    assert_eq!(
+        sub.control(CMD_GPU_GET_INFOROM_IMAGE_VERSION, &mut image),
+        status::OK.0
+    );
+    assert_eq!(&image, b"2010.0500.00.03\0");
+
+    let mut repair = std::vec![0xa5; 2];
+    assert_eq!(
+        sub.control(CMD_ECC_GET_REPAIR_STATUS, &mut repair),
+        status::OK.0
+    );
+    assert_eq!(repair, [0, 0]);
+
+    for (tag, expected) in [
+        (*b"OBD", (status::OK.0, 1, 1)),
+        (*b"IMG", (status::OK.0, 1, 0)),
+        (*b"OEM", (status::OK.0, 1, 0)),
+        (*b"ECC", (0x57, 0xaa, 0xaa)),
+        (*b"PWR", (0x57, 0xaa, 0xaa)),
+    ] {
+        let mut params = std::vec![tag[0], tag[1], tag[2], 0xaa, 0xaa];
+        let rc = sub.control(CMD_GPU_GET_INFOROM_OBJECT_VERSION, &mut params);
+        assert_eq!((rc, params[3], params[4]), expected, "{tag:?}");
     }
 }
 
@@ -20834,15 +20945,12 @@ fn inforom_object_versions_need_an_inforom_on_maxwell_pascal_and_volta() {
             let mut sub = Gp100Subdevice::with_chip(boot0, pci);
             assert_eq!(ask(&mut sub, tag), (0x56, 0xaa, 0xaa), "{pci:#x} {tag:?}");
         }
-        // nvdriver reads no InfoROM file system on Maxwell (stock divergence SD-104).
-        if boot0 == 0x1170_00a2 {
-            continue;
-        }
         for (tag, reply) in [
             (b"OBD", (0, 1, 1)),
             (b"ECC", (0, 4, 1)),
             (b"EEN", (0, 1, 0)),
             (b"PBL", (0x57, 0xaa, 0xaa)),
+            (b"PWR", (0x57, 0xaa, 0xaa)),
         ] {
             let mut sub = Gp100Subdevice::with_chip(boot0, pci);
             sub.facts().gp100_inforom = Some(gp100_test_inforom());
@@ -45151,7 +45259,7 @@ fn fabric_probe_info_writes_only_the_state() {
 }
 
 /// `0x208f1105` on the diag object: stock's two answers (`_nv022589rm`, run offline: result 2 or 3, second word 0)
-/// where the InfoROM read decided on GM107, Pascal or GV100, and the fixed refusal everywhere else.
+/// where the InfoROM read decided on Maxwell, Pascal or GV100, and the fixed refusal everywhere else.
 #[test]
 fn inforom_checksum_validation_answers_only_what_the_read_decided() {
     let leak = |checksums_ok| {
@@ -45164,7 +45272,7 @@ fn inforom_checksum_validation_answers_only_what_the_read_decided() {
         (0x1340_00a1, 0x1bb3_10de, true),
         (0x1400_00a1, 0x1db5_10de, true),
         (0x1170_00a2, 0x13bd_10de, true),
-        (0x1240_00a1, 0x13c2_10de, false),
+        (0x1240_00a1, 0x13c2_10de, true),
         (0x1720_00a1, 0x2204_10de, false),
     ] {
         let mut sub = Gp100Subdevice::with_chip(boot0, pci);
@@ -47164,4 +47272,136 @@ fn vbios_volt_devices_control_0x2080b207_matches_stock() {
     let mut tmp = custom;
     assert!(!read_dev(true, |_| None, &mut tmp));
     assert_eq!(tmp, VbiosVoltDevices::EMPTY);
+}
+
+#[test]
+fn semsurf_split_read_and_atomic_cas_helpers() {
+    use super::gpu::{SplitReadResult as SR, SplitSlotFailureKind as FK, *};
+    use super::memory::{MappingContext, OsMemory, OsToken};
+    use super::status::*;
+    use crate::le::idx::{u32 as le_u32, u64 as le_u64};
+    use nv_win_abi::NvStatus;
+
+    type R<T> = Result<T, NvStatus>;
+    #[derive(Default)]
+    struct SplitOs {
+        mem: [u64; 3], // [0]=sem_lo(p1), [1]=max(p2), [2]=u64_slot(p3)
+        bounced: [bool; 3],
+        g_err: [Option<NvStatus>; 2],    // [0]=read_err, [1]=rb_wr_err
+        err: [[Option<NvStatus>; 3]; 2], // [0]=write_err, [1]=cas_err
+        cnt: [usize; 5],                 // [max_cas, max_wr, sched, tear, cas_fail]
+    }
+    impl SplitOs {
+        fn cas(&mut self, p: OsToken, exp: u64, new: u64, m: u64) -> R<u64> {
+            let i = (p - 1) as usize;
+            self.cnt[0] += usize::from(i == 1);
+            if let Some(e) = self.err[1][i].or(self.bounced[i].then_some(NOT_SUPPORTED)) {
+                return Err(e);
+            }
+            let cur = self.mem[i] & m;
+            if self.cnt[4] > 0 {
+                self.cnt[4] -= 1;
+                self.mem[i] = cur.wrapping_add(1) & m;
+                self.mem[1] = self.mem[1].wrapping_add(u64::from(i == 0) << 32);
+                return Ok(self.mem[i]);
+            }
+            if cur == exp {
+                self.mem[i] = new & m;
+            }
+            Ok(cur)
+        }
+    }
+    macro_rules! stub_os {
+        ($($f:ident($($a:ty),*) -> $r:ty = $e:expr;)*) => { $(fn $f(&mut self $(, _: $a)*) -> $r { $e })* };
+    }
+    macro_rules! os_fn {
+        ($($f:ident($($a:tt)*) -> $r:ty $b:block)*) => { $(fn $f($($a)*) -> $r $b)* };
+    }
+    impl OsMemory for SplitOs {
+        stub_os! {
+            alloc_pages(u32, u64, u64, bool, u32, i32) -> R<OsToken> = Err(NOT_SUPPORTED); free_pages(u32, OsToken, u64, bool, u32) -> () = ();
+            kernel_map(u32, OsToken, u64) -> R<()> = Err(NOT_SUPPORTED); kernel_unmap(u32, OsToken) -> () = (); user_map(OsToken, u64, u32, u64, u32) -> R<u64> = Err(NOT_SUPPORTED); user_unmap(OsToken, u64) -> () = ();
+            match_offset(OsToken, u64) -> Option<u64> = None; add_context(&MappingContext) -> NvStatus = NOT_SUPPORTED; lock_user_pages(u64, u64, bool) -> R<OsToken> = Err(NOT_SUPPORTED); unlock_user_pages(OsToken, u64, bool) -> () = ();
+            lookup_user_io(u64, u64) -> NvStatus = NOT_SUPPORTED; reserve_page_tables(u32, u64, u64) -> NvStatus = NOT_SUPPORTED; register_user_pages(u32, OsToken, u64, bool) -> R<OsToken> = Err(NOT_SUPPORTED); unregister_user_pages(u32, OsToken, u64) -> () = ();
+            flush_gpu_cache(u32) -> R<()> = Ok(()); map_video(u32, u64, u64, i32) -> R<u64> = Err(NOT_SUPPORTED); unmap_video(u32, u64) -> () = ();
+        }
+        os_fn! {
+            schedule_semsurf_work(&mut self) -> () { self.cnt[2] += 1; }
+            check_atomic_backing(&self, _: u32, p: OsToken, _: u64, _: u64) -> R<()> { if self.bounced[(p - 1) as usize] { Err(NOT_SUPPORTED) } else { Ok(()) } }
+            kernel_read_u64(&self, p: OsToken, _: u64) -> Option<u64> { self.g_err[0].is_none().then_some(self.mem[(p - 1) as usize]) }
+            kernel_read_u32_status(&mut self, _: u32, p: OsToken, _: u64) -> R<u32> { self.g_err[0].map_or(Ok(self.mem[(p - 1) as usize] as u32), Err) }
+            kernel_cmpxchg_u64(&mut self, _: u32, p: OsToken, _: u64, e: u64, n: u64) -> R<u64> { self.cas(p, e, n, u64::MAX) }
+            kernel_cmpxchg_u32(&mut self, _: u32, p: OsToken, _: u64, e: u32, n: u32) -> R<u32> { Ok(self.cas(p, e.into(), n.into(), !0u32 as u64)? as u32) }
+            kernel_read_u64_status(&mut self, _: u32, p: OsToken, _: u64) -> R<u64> { if let Some(e) = self.g_err[0] { return Err(e); } let i = (p - 1) as usize; let t = usize::from(i == 1 && self.cnt[3] > 0); self.cnt[3] -= t; Ok(self.mem[i] ^ (t as u64 & self.cnt[3] as u64)) }
+            kernel_write(&mut self, _: u32, p: OsToken, _: u64, src: &[u8]) -> NvStatus { let i = (p - 1) as usize; self.cnt[1] += usize::from(i == 1); if let Some(e) = self.g_err[1].filter(|_| i == 1 && self.cnt[1] == 2).or(self.err[0][i]) { return e; } self.mem[i] = if src.len() == 8 { le_u64(src, 0) } else { le_u32(src, 0).into() }; OK }
+        }
+    }
+    let mut s = SplitSlot::default();
+    (s.sem_pages, s.max_pages) = (1, 2);
+    let (g, no) = (InFlightSplitGuard::new(), |_, _| None);
+    let r = |o: &mut SplitOs| read_split_consistent(&g, no, o, s);
+    let rr = |o: &SplitOs| read_split_consistent_ref(&g, no, o, s);
+    let s64 = |o: &mut SplitOs, v| (atomic_set_u64(o, 0, 3, 0, v), o.mem[2]);
+    let s32 = |o: &mut SplitOs, fb: &mut Option<FK>, v| {
+        atomic_set_split_32(o, &g, no, |k| *fb = Some(k), s, v)
+    };
+    let mut os = SplitOs::default();
+    (os.mem, os.cnt[3]) = ([0x20, 5, 100], 2);
+    assert!(r(&mut os) == SR::Consistent(5, 0x20) && rr(&os) == SR::Consistent(5, 0x20));
+    os.cnt[3] = 200;
+    assert!(r(&mut os) == SR::Retry);
+    os.cnt[3] = 0;
+    for st in [BUSY_RETRY, NO_MEMORY, INVALID_ARGUMENT] {
+        os.g_err[0] = Some(st);
+        assert!(r(&mut os) == SR::Error(st) && rr(&os) == SR::Poisoned);
+    }
+    os.g_err[0] = None;
+    let mut w = g.lock_writer();
+    assert!(
+        g.try_lock_writer().is_none()
+            && g.try_lock_writer().is_none()
+            && r(&mut os) == SR::Consistent(5, 0x20)
+    );
+    let p = w.publish(s, 0x1234);
+    assert!(r(&mut os) == SR::InFlightPrior(0x1234));
+    drop(p);
+    drop(w);
+    let pr = FK::PendingRollback(SplitMaxRollback::atomic(1, 2));
+    assert!(read_split_consistent(&g, |_, _| Some(FK::Poisoned), &mut os, s) == SR::Poisoned);
+    assert!(read_split_consistent(&g, |_, _| Some(pr), &mut os, s) == SR::Retry);
+    let (mut os, mut fb, hi) = (SplitOs::default(), None, 0x1_0000_0000u64);
+    for (cf, b, ce, v, want) in [
+        (0, false, None, 200, (OK, 200)),
+        (3, false, None, 250, (OK, 250)),
+        (100, false, None, 300, (BUSY_RETRY, 314)),
+        (0, true, None, 400, (OK, 400)),
+        (0, false, Some(INVALID_ARGUMENT), 500, (INVALID_STATE, 400)),
+    ] {
+        (os.cnt[4], os.bounced[2], os.err[1][2]) = (cf, b, ce);
+        assert_eq!(s64(&mut os, v), want);
+    }
+    os = SplitOs::default();
+    os.mem = [0xffff_fffe, 0xffff_fffe, 0];
+    assert!(s32(&mut os, &mut fb, hi + 2) == Ok(hi + 2) && os.mem[..2] == [2, hi + 2]);
+    assert!(s32(&mut os, &mut fb, hi + 1) == Ok(hi + 1) && os.mem[..2] == [1, hi + 2]);
+    (os.mem, os.cnt[4]) = ([2, hi + 2, 0], 1);
+    assert!(s32(&mut os, &mut fb, hi + 1) == Ok(2 * hi + 1) && os.mem[..2] == [1, 2 * hi + 2]);
+    let mut rb = SplitMaxRollback::atomic(hi + 2, hi + 0x30);
+    rb.bounced = true;
+    let mut chk = |b0, ge, v, want, cnt, exp_fb: Option<FK>| {
+        os.mem[1] = hi + 2;
+        os.bounced = [b0, !b0, false];
+        os.err[0][0] = b0.then_some(BUSY_RETRY);
+        os.err[1][0] = (!b0).then_some(BUSY_RETRY);
+        (os.g_err[1], os.cnt, fb) = (ge, [0; 5], None);
+        assert!(s32(&mut os, &mut fb, v) == want && os.cnt[..3] == cnt && fb == exp_fb);
+        assert!(exp_fb.is_some() || os.mem[1] == hi + 2);
+    };
+    let (pr, po) = (Some(FK::PendingRollback(rb)), Some(FK::Poisoned));
+    let (nm, ia) = (Some(NO_MEMORY), Some(INVALID_ARGUMENT));
+    let (br, is) = (Err(BUSY_RETRY), Err(INVALID_STATE));
+    chk(true, None, hi + 0x10, br, [2, 0, 0], None);
+    chk(false, None, hi + 0x20, br, [0, 2, 0], None);
+    chk(false, nm, hi + 0x30, br, [0, 2, 1], pr);
+    chk(false, ia, hi + 0x40, is, [0, 2, 0], po);
 }
