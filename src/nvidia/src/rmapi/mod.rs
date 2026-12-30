@@ -392,6 +392,9 @@ pub struct RmServer {
     vbios_pwr_devices: nvml_ctrl::VbiosPwrDevices,
     vbios_pwr_topology: nvml_ctrl::VbiosPowerTopology,
     vbios_pwr_policy_table: nvml_ctrl::VbiosPwrPolicyTable,
+    vbios_fan_policies: nvml_ctrl::VbiosFanPolicies,
+    vbios_fan_tests: nvml_ctrl::VbiosFanTests,
+    vbios_fan_tests_ready: bool,
     vbios_nvdec_caps: Option<[u8; providers::nvdec_caps::TABLE_BYTES]>,
     clients: [RmClient; MAX_CLIENTS],
     objects: [RmObjectEntry; MAX_OBJECTS],
@@ -449,6 +452,9 @@ impl RmServer {
             vbios_pwr_devices: nvml_ctrl::VbiosPwrDevices::EMPTY,
             vbios_pwr_topology: nvml_ctrl::VbiosPowerTopology::EMPTY,
             vbios_pwr_policy_table: nvml_ctrl::VbiosPwrPolicyTable::EMPTY,
+            vbios_fan_policies: nvml_ctrl::VbiosFanPolicies::EMPTY,
+            vbios_fan_tests: nvml_ctrl::VbiosFanTests::EMPTY,
+            vbios_fan_tests_ready: false,
             vbios_nvdec_caps: None,
             clients: [RmClient::EMPTY; MAX_CLIENTS],
             objects: [RmObjectEntry::empty(); MAX_OBJECTS],
@@ -497,6 +503,9 @@ impl RmServer {
         self.vbios_pwr_devices.reset();
         self.vbios_pwr_topology.reset();
         self.vbios_pwr_policy_table.reset();
+        self.vbios_fan_policies.reset();
+        nvml_ctrl::reset_vbios_fan_tests(&mut self.vbios_fan_tests);
+        self.vbios_fan_tests_ready = false;
         self.vbios_nvdec_caps = None;
     }
 
@@ -707,6 +716,69 @@ impl RmServer {
         self.vbios_pwr_policy_table.reset();
     }
 
+    /// Decodes VBIOS Fan Policy Table 1.0 (`BIT 'P'` v2 `+0x5c`) from BAR0 PROM
+    /// (`0x0030_0000`) during adapter start so `0x2080_8532` serves the decoded table.
+    /// Fails closed and resets the cached table on read or format error.
+    #[inline(never)]
+    pub fn probe_vbios_fan_policies(
+        &mut self,
+        bar0_size: u64,
+        mmio: &impl crate::gpu::MmioAccess,
+    ) -> bool {
+        if bar0_size < crate::gpu::prom_vbios::PROM_MIN_BAR0_BYTES {
+            self.vbios_fan_policies.reset();
+            return false;
+        }
+        nvml_ctrl::try_read_prom_vbios_fan_policies_into(
+            |addr| {
+                let end = addr.checked_add(4)?;
+                let off = u32::try_from(addr).ok()?;
+                (end <= bar0_size).then(|| mmio.read32(off))
+            },
+            true,
+            &mut self.vbios_fan_policies,
+        )
+    }
+
+    /// Clears any cached VBIOS Fan Policy Table 1.0 without touching BAR0 PROM.
+    pub fn reset_vbios_fan_policies(&mut self) {
+        self.vbios_fan_policies.reset();
+    }
+
+    /// Decodes VBIOS Fan Test Table 1.0 (`BIT 'P'` v2 `+0x64`) from BAR0 PROM
+    /// (`0x0030_0000`) during adapter start so `0x2080_853e` serves the decoded table.
+    /// Fails closed and resets the cached table on read or format error.
+    #[inline(never)]
+    pub fn probe_vbios_fan_tests(
+        &mut self,
+        allow_multi_policy: bool,
+        bar0_size: u64,
+        mmio: &impl crate::gpu::MmioAccess,
+    ) -> bool {
+        if bar0_size < crate::gpu::prom_vbios::PROM_MIN_BAR0_BYTES {
+            self.reset_vbios_fan_tests();
+            return false;
+        }
+        let ok = nvml_ctrl::try_read_prom_vbios_fan_tests_into(
+            true,
+            allow_multi_policy,
+            |addr| {
+                let end = addr.checked_add(4)?;
+                let off = u32::try_from(addr).ok()?;
+                (end <= bar0_size).then(|| mmio.read32(off))
+            },
+            &mut self.vbios_fan_tests,
+        );
+        self.vbios_fan_tests_ready = ok;
+        ok
+    }
+
+    /// Clears any cached VBIOS Fan Test Table 1.0 without touching BAR0 PROM.
+    pub fn reset_vbios_fan_tests(&mut self) {
+        nvml_ctrl::reset_vbios_fan_tests(&mut self.vbios_fan_tests);
+        self.vbios_fan_tests_ready = false;
+    }
+
     /// Decodes VBIOS Voltage Policy Table 1.0 (`BIT 'P'` v2 slot `0x70`) from BAR0 PROM
     /// (`0x0030_0000`) during adapter start so `0x2080_b209` serves the decoded table.
     /// Fails closed and resets the cached table on read or format error.
@@ -795,6 +867,8 @@ impl RmServer {
         self.vbios_pwr_devices.reset();
         self.vbios_pwr_topology.reset();
         self.vbios_pwr_policy_table.reset();
+        self.vbios_fan_policies.reset();
+        self.reset_vbios_fan_tests();
         self.vbios_nvdec_caps = None;
         self.registration.remove();
     }
@@ -2109,11 +2183,31 @@ impl RmServer {
                 params,
             );
         }
+        if cmd == ctrl_ext2::CMD_VOLT_B2_B207 {
+            return nvml_ctrl::volt_devices_get_control(
+                (self.vbios_volt_devices.obj_mask != 0).then_some(&self.vbios_volt_devices),
+                params,
+            );
+        }
         if cmd == ctrl_ext2::CMD_VOLT_B2_B209 {
             return nvml_ctrl::volt_policies_get_info(
                 (self.vbios_volt_policies.obj_mask != 0).then_some(&self.vbios_volt_policies),
                 params,
             );
+        }
+        if cmd == ctrl_ext4::CMD_THERM_8532
+            && self.vbios_fan_policies.is_valid()
+            && !(params.len() != nvml_ctrl::LEN_FAN_POLICY_GET_INFO
+                && identity.is_some_and(|id| id.gsp_firmware.is_some()))
+        {
+            return nvml_ctrl::fan_policy_get_info(Some(&self.vbios_fan_policies), params);
+        }
+        if cmd == ctrl_ext4::CMD_THERM_853E
+            && self.vbios_fan_tests_ready
+            && !(params.len() != nvml_ctrl::LEN_FAN_TEST_GET_INFO
+                && identity.is_some_and(|id| id.gsp_firmware.is_some()))
+        {
+            return nvml_ctrl::fan_test_get_info(Some(&self.vbios_fan_tests), params);
         }
         if cmd == ctrl_ext4::CMD_PMGR_A610 {
             return nvml_ctrl::pmgr_pwr_devices_info(&self.vbios_pwr_devices, params);
@@ -9303,6 +9397,15 @@ pub(crate) mod tests {
         assert_eq!(crate::le::idx::u32(&out, 8), 0xff01_0303);
         assert_eq!(crate::le::idx::u32(&out, 24), 0x186a);
 
+        let mut ctrl = std::vec![0xaa; 0x188];
+        crate::le::idx::put_u32(&mut ctrl, 4, 0x1);
+        assert_eq!(
+            srv.dispatch_control_params(None, c, s, ctrl_ext2::CMD_VOLT_B2_B207, &mut ctrl),
+            NvStatus::OK
+        );
+        assert_eq!((ctrl[0], ctrl[8], ctrl[9]), (0xff, 0x03, 0x03));
+        assert_eq!(crate::le::idx::u32(&ctrl, 12), 0x80);
+
         srv.unregister_gpu();
         let mut after_stop = std::vec![0x55u8; 0x708];
         assert_eq!(
@@ -9310,6 +9413,13 @@ pub(crate) mod tests {
             NvStatus::NOT_SUPPORTED
         );
         assert!(after_stop.iter().all(|&b| b == 0x55));
+        let mut ctrl_after = std::vec![0x55u8; 0x188];
+        crate::le::idx::put_u32(&mut ctrl_after, 4, 0x1);
+        assert_eq!(
+            srv.dispatch_control_params(None, c, s, ctrl_ext2::CMD_VOLT_B2_B207, &mut ctrl_after),
+            NvStatus::NOT_SUPPORTED
+        );
+        assert_eq!(ctrl_after[0], 0x55);
     }
 
     #[test]
@@ -9568,6 +9678,88 @@ pub(crate) mod tests {
             NvStatus::NOT_SUPPORTED
         );
         assert!(after_stop.iter().all(|&b| b == 0x55));
+    }
+
+    #[test]
+    fn rm_server_probes_and_serves_vbios_fan_policies_and_tests() {
+        use crate::le::idx::{put_u16, put_u32};
+
+        struct PromMmio([u8; 0x1000]);
+        impl crate::gpu::MmioAccess for PromMmio {
+            fn read32(&self, offset: u32) -> u32 {
+                let Some(off) = offset.checked_sub(0x30_0000).map(|v| v as usize) else {
+                    return 0;
+                };
+                if off + 4 > self.0.len() {
+                    return 0;
+                }
+                crate::le::idx::u32(&self.0, off)
+            }
+            fn write32(&mut self, _offset: u32, _value: u32) {}
+        }
+
+        let mut rom = [0u8; 0x1000];
+        rom[0x80..0x8c].copy_from_slice(&[0xff, 0xb8, b'B', b'I', b'T', 0, 0, 1, 12, 6, 1, 0x56]);
+        rom[0x8c..0x92].copy_from_slice(&[b'P', 2, 0x68, 0, 0, 1]);
+        put_u32(&mut rom, 0x158, 0x200); // Fan Cooler Table
+        put_u32(&mut rom, 0x15c, 0x300); // Fan Policy Table 1.0
+        put_u32(&mut rom, 0x164, 0x400); // Fan Test Table 1.0
+                                         // Cooler Table v1: 1 active cooler (type 2, entry size 0x1c) with RPM limits.
+        rom[0x200..0x204].copy_from_slice(&[0x10, 4, 0x1c, 1]);
+        rom[0x204] = 2;
+        put_u32(&mut rom, 0x204 + 14, (5000 << 16) | 1000);
+        // Policy Table v1: 1 IIR_TJ_FIXED_DUAL_SLOPE_PWM policy (type 1, entry size 0x21).
+        rom[0x300..0x306].copy_from_slice(&[0x10, 6, 0x21, 1, 0, 0xff]);
+        rom[0x306] = 1; // type
+        rom[0x307] = 0; // raw flags
+        rom[0x308] = 0; // cooler index
+        put_u16(&mut rom, 0x309, 1000); // samplingPeriodms
+                                        // Test Table v1: 1 COOLER_SANITY test (type 1, entry size 5).
+        rom[0x400..0x404].copy_from_slice(&[0x10, 4, 5, 1]);
+        rom[0x404..0x409].copy_from_slice(&[1, 0, 15, 0xe8, 0x03]); // cooler=0, tol=15, ms=1000
+
+        let mmio = PromMmio(rom);
+        let mut srv = std::boxed::Box::new(RmServer::new());
+        let c = srv
+            .alloc_object(0, 0, 0, rm_class::NV01_ROOT_CLIENT)
+            .unwrap();
+        let d = srv
+            .alloc_object(c, c, 0x0080_0001, rm_class::NV01_DEVICE_0)
+            .unwrap();
+        let s = srv
+            .alloc_object(c, d, 0x2080_0001, rm_class::NV20_SUBDEVICE_0)
+            .unwrap();
+
+        assert!(srv.probe_vbios_fan_policies(0x40_0000, &mmio));
+        assert!(srv.probe_vbios_fan_tests(false, 0x40_0000, &mmio));
+
+        let mut pol = std::vec![0u8; nvml_ctrl::LEN_FAN_POLICY_GET_INFO];
+        assert_eq!(
+            srv.dispatch_control_params(None, c, s, ctrl_ext4::CMD_THERM_8532, &mut pol),
+            NvStatus::OK
+        );
+        assert_eq!(
+            (pol[0], pol[0x0c], pol[0x0d], pol[0x0e]),
+            (0xff, 1, 0, 0xff)
+        );
+        assert_eq!(crate::le::idx::u32(&pol, 4), 1);
+        assert_eq!(crate::le::idx::u16(&pol, 0x16), 1000);
+
+        let mut tst = std::vec![0u8; nvml_ctrl::LEN_FAN_TEST_GET_INFO];
+        assert_eq!(
+            srv.dispatch_control_params(None, c, s, ctrl_ext4::CMD_THERM_853E, &mut tst),
+            NvStatus::OK
+        );
+        assert_eq!(crate::le::idx::u32(&tst, 0), 1);
+        assert_eq!(&tst[4..10], &[1, 0, 0, 15, 0xe8, 0x03]);
+
+        srv.unregister_gpu();
+        let mut tst_after = std::vec![0x55u8; nvml_ctrl::LEN_FAN_TEST_GET_INFO];
+        assert_eq!(
+            srv.dispatch_control_params(None, c, s, ctrl_ext4::CMD_THERM_853E, &mut tst_after),
+            NvStatus::NOT_SUPPORTED
+        );
+        assert!(tst_after.iter().all(|&b| b == 0x55));
     }
 
     #[test]

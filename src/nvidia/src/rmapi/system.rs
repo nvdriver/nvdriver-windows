@@ -12,10 +12,12 @@ use crate::rmapi::client::{
 use crate::rmapi::clock_log::ClockLog;
 use crate::rmapi::gpu::{GpuFacts, SystemProps};
 use crate::rmapi::nvml_ctrl::{
-    try_read_prom_vbios_power_topology_into, try_read_prom_vbios_pwr_devices_into,
-    try_read_prom_vbios_pwr_policy_table_into, try_read_prom_vbios_volt_devices_into,
-    try_read_prom_vbios_volt_policies_into, VbiosPowerTopology, VbiosPwrDevices,
-    VbiosPwrPolicyTable, VbiosVoltDevices, VbiosVoltPolicies,
+    reset_vbios_fan_tests, try_read_prom_vbios_fan_policies_into,
+    try_read_prom_vbios_fan_tests_into, try_read_prom_vbios_power_topology_into,
+    try_read_prom_vbios_pwr_devices_into, try_read_prom_vbios_pwr_policy_table_into,
+    try_read_prom_vbios_volt_devices_into, try_read_prom_vbios_volt_policies_into,
+    VbiosFanPolicies, VbiosFanTests, VbiosPowerTopology, VbiosPwrDevices, VbiosPwrPolicyTable,
+    VbiosVoltDevices, VbiosVoltPolicies,
 };
 use crate::rmapi::power_log::PowerLog;
 use crate::rmapi::server::Caller;
@@ -111,6 +113,11 @@ pub struct GpuTable {
     pwr_topology: [VbiosPowerTopology; MAX_GPUS],
     /// Per-GPU VBIOS Power Policy Table 2.0 (`BIT 'P'` `+0x2c`) decoded during setup (`0x2080a618`).
     pwr_policy_tables: [VbiosPwrPolicyTable; MAX_GPUS],
+    /// Per-GPU VBIOS Fan Policy Table 1.0 (`BIT 'P'` v2 `+0x5c`) decoded during setup (`0x20808532`).
+    fan_policies: [VbiosFanPolicies; MAX_GPUS],
+    /// Per-GPU VBIOS Fan Test Table 1.0 (`BIT 'P'` v2 `+0x64`) decoded during setup (`0x2080853e`).
+    fan_tests: [VbiosFanTests; MAX_GPUS],
+    fan_tests_ready: [bool; MAX_GPUS],
     /// `NVreg_ImexChannelCount` where IMEX channels exist; 0 otherwise.
     pub imex_channels: u32,
     /// Configurable PCIe P2P override (`force_p2p`, default `0x11`; `0x211` opts into Atomics).
@@ -148,6 +155,9 @@ impl GpuTable {
         pwr_devices: [VbiosPwrDevices::EMPTY; MAX_GPUS],
         pwr_topology: [VbiosPowerTopology::EMPTY; MAX_GPUS],
         pwr_policy_tables: [const { VbiosPwrPolicyTable::EMPTY }; MAX_GPUS],
+        fan_policies: [VbiosFanPolicies::EMPTY; MAX_GPUS],
+        fan_tests: [VbiosFanTests::EMPTY; MAX_GPUS],
+        fan_tests_ready: [false; MAX_GPUS],
         imex_channels: 0,
         force_p2p: 0x11,
         props: SystemProps::new(),
@@ -193,6 +203,13 @@ impl GpuTable {
         for table in &mut self.pwr_policy_tables {
             table.reset();
         }
+        for policies in &mut self.fan_policies {
+            policies.reset();
+        }
+        for tests in &mut self.fan_tests {
+            reset_vbios_fan_tests(tests);
+        }
+        self.fan_tests_ready = [false; MAX_GPUS];
         self.imex_channels = 0;
         self.force_p2p = 0x11;
         self.props = SystemProps::new();
@@ -221,6 +238,9 @@ impl GpuTable {
             pwr_devices: [VbiosPwrDevices::EMPTY; MAX_GPUS],
             pwr_topology: [VbiosPowerTopology::EMPTY; MAX_GPUS],
             pwr_policy_tables: [const { VbiosPwrPolicyTable::EMPTY }; MAX_GPUS],
+            fan_policies: [VbiosFanPolicies::EMPTY; MAX_GPUS],
+            fan_tests: [VbiosFanTests::EMPTY; MAX_GPUS],
+            fan_tests_ready: [false; MAX_GPUS],
             imex_channels: 0,
             force_p2p: crate::rmapi::client::FORCE_P2P_DEFAULT,
             props: SystemProps::new(),
@@ -265,6 +285,9 @@ impl GpuTable {
         self.pwr_devices[slot].reset();
         self.pwr_topology[slot].reset();
         self.pwr_policy_tables[slot].reset();
+        self.fan_policies[slot].reset();
+        reset_vbios_fan_tests(&mut self.fan_tests[slot]);
+        self.fan_tests_ready[slot] = false;
         Ok(position)
     }
     /// The GPU at `index` in probe order.
@@ -301,6 +324,9 @@ impl GpuTable {
         self.pwr_devices[slot].reset();
         self.pwr_topology[slot].reset();
         self.pwr_policy_tables[slot].reset();
+        self.fan_policies[slot].reset();
+        reset_vbios_fan_tests(&mut self.fan_tests[slot]);
+        self.fan_tests_ready[slot] = false;
         let position = self
             .order
             .iter()
@@ -757,6 +783,52 @@ impl GpuTable {
         self.pwr_policy_tables[slot]
             .is_valid()
             .then_some(&self.pwr_policy_tables[slot])
+    }
+    /// Decodes VBIOS Fan Policy Table 1.0 (`BIT 'P'` v2 `+0x5c`) into the per-GPU slot
+    /// for `gpu_id`, failing closed and clearing the slot on any read or format error.
+    pub fn refresh_fan_policies(
+        &mut self,
+        gpu_id: u32,
+        pri: bool,
+        try_rd32: impl FnMut(u64) -> Option<u32>,
+    ) -> bool {
+        let Some(slot) = self.slot_of_gpu(gpu_id) else {
+            return false;
+        };
+        try_read_prom_vbios_fan_policies_into(try_rd32, pri, &mut self.fan_policies[slot])
+    }
+    /// The decoded VBIOS Fan Policy Table 1.0 of `gpu_id`, or `None` when none is loaded.
+    pub fn fan_policies(&self, gpu_id: u32) -> Option<&VbiosFanPolicies> {
+        let slot = self.slot_of_gpu(gpu_id)?;
+        self.fan_policies[slot]
+            .is_valid()
+            .then_some(&self.fan_policies[slot])
+    }
+    /// Decodes VBIOS Fan Test Table 1.0 (`BIT 'P'` v2 `+0x64`) into the per-GPU slot
+    /// for `gpu_id`, failing closed and clearing the slot on any read or format error.
+    pub fn refresh_fan_tests(
+        &mut self,
+        gpu_id: u32,
+        pri: bool,
+        allow_multi_policy: bool,
+        try_rd32: impl FnMut(u64) -> Option<u32>,
+    ) -> bool {
+        let Some(slot) = self.slot_of_gpu(gpu_id) else {
+            return false;
+        };
+        let ok = try_read_prom_vbios_fan_tests_into(
+            pri,
+            allow_multi_policy,
+            try_rd32,
+            &mut self.fan_tests[slot],
+        );
+        self.fan_tests_ready[slot] = ok;
+        ok
+    }
+    /// The decoded VBIOS Fan Test Table 1.0 of `gpu_id`, or `None` when none is loaded.
+    pub fn fan_tests(&self, gpu_id: u32) -> Option<&VbiosFanTests> {
+        let slot = self.slot_of_gpu(gpu_id)?;
+        self.fan_tests_ready[slot].then_some(&self.fan_tests[slot])
     }
     /// Decodes VBIOS Voltage Policy Table 1.0 (`BIT 'P'` v2 slot `0x70`) into the per-GPU slot
     /// for `gpu_id`, failing closed and clearing the slot on any read or format error.

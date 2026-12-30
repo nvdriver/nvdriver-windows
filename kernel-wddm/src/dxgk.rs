@@ -2978,9 +2978,15 @@ unsafe fn start_runtime(
             .probe_vbios_pwr_topology(ctx.adapter.bar0.size, &ctx.bar0_map);
         ctx.rm_server
             .probe_vbios_pwr_policy_table(ctx.adapter.bar0.size, &ctx.bar0_map);
+        ctx.rm_server
+            .probe_vbios_fan_policies(ctx.adapter.bar0.size, &ctx.bar0_map);
+        ctx.rm_server
+            .probe_vbios_fan_tests(false, ctx.adapter.bar0.size, &ctx.bar0_map);
     } else {
         ctx.rm_server.reset_vbios_pwr_topology();
         ctx.rm_server.reset_vbios_pwr_policy_table();
+        ctx.rm_server.reset_vbios_fan_policies();
+        ctx.rm_server.reset_vbios_fan_tests();
     }
     ctx.rm_server.probe_vbios_nvdec_caps(
         identity.boot0,

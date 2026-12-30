@@ -7664,6 +7664,44 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         self.gpus.refresh_pwr_policy_table(gpu_id, pri, rd32)
     }
 
+    /// Decodes VBIOS Fan Policy Table 1.0 (`BIT 'P'` v2 `+0x5c`) from PROM for `minor`
+    /// during GPU setup so `0x20808532` serves the board's table without manual field assignment.
+    /// Clears any stale reference on `GpuFacts` and fails closed on read/format error.
+    pub fn gpu_attach_fan_policies(
+        &mut self,
+        minor: u32,
+        pri: bool,
+        rd32: impl FnMut(u64) -> Option<u32>,
+    ) -> bool {
+        let Some(gpu_id) = self.gpus.gpu_id_of_minor(minor) else {
+            return false;
+        };
+        if let Some(facts) = self.gpus.facts_mut(gpu_id) {
+            facts.vbios_fan_policies = None;
+        }
+        self.gpus.refresh_fan_policies(gpu_id, pri, rd32)
+    }
+
+    /// Decodes VBIOS Fan Test Table 1.0 (`BIT 'P'` v2 `+0x64`) from PROM for `minor`
+    /// during GPU setup so `0x2080853e` serves the board's table without manual field assignment.
+    /// Clears any stale reference on `GpuFacts` and fails closed on read/format error.
+    pub fn gpu_attach_fan_tests(
+        &mut self,
+        minor: u32,
+        pri: bool,
+        allow_multi_policy: bool,
+        rd32: impl FnMut(u64) -> Option<u32>,
+    ) -> bool {
+        let Some(gpu_id) = self.gpus.gpu_id_of_minor(minor) else {
+            return false;
+        };
+        if let Some(facts) = self.gpus.facts_mut(gpu_id) {
+            facts.vbios_fan_tests = None;
+        }
+        self.gpus
+            .refresh_fan_tests(gpu_id, pri, allow_multi_policy, rd32)
+    }
+
     /// Decodes VBIOS Voltage Policy Table 1.0 (`BIT 'P'` v2 slot `0x70`) from PROM for `minor`
     /// during GPU setup so `0x2080b209` serves the table without manual field assignment.
     /// Clears any stale reference on `GpuFacts` and fails closed on read/format error.

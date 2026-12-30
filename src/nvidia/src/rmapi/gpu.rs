@@ -3307,6 +3307,12 @@ pub struct GpuFacts {
     /// active Fan Cooler (`type == 1 || type == 2`); `Some(false)` suppresses PWM polling on
     /// passive/headless cards so `0x2080852e`/`0x2080852f` report no cooler (`Fan Speed : N/A`).
     pub vbios_fan_cooler_built: Option<bool>,
+    /// VBIOS Fan Policy Table 1.0 (`BIT 'P'` `+0x5c`) decoded for `0x20808532`.
+    pub vbios_fan_policies:
+        Option<crate::rmapi::nvml_ctrl::VbiosTableRef<crate::rmapi::nvml_ctrl::VbiosFanPolicies>>,
+    /// Decoded VBIOS Fan Test Table 1.0 (`BIT 'P'` v2 slot `0x64`) for `0x2080853e`.
+    pub vbios_fan_tests:
+        Option<crate::rmapi::nvml_ctrl::VbiosTableRef<crate::rmapi::nvml_ctrl::VbiosFanTests>>,
     /// Primary active cooler PWM polarity from VBIOS DCB 4.1 GPIO (`true` = active-low).
     pub vbios_fan_pwm_inverted: bool,
     /// Live fan PWM duty, encoded as `UFXP16_16` in `0..=0x10000`, or `None` when inactive/headless.
@@ -3701,6 +3707,8 @@ impl GpuFacts {
             vbios_volt3x_built: None,
             volt_legacy_block: None,
             vbios_fan_cooler_built: None,
+            vbios_fan_policies: None,
+            vbios_fan_tests: None,
             vbios_fan_pwm_inverted: false,
             live_fan_pwm_fxp16: None,
             live_fan_cooler_identity: None,
@@ -17453,6 +17461,20 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                     status::NOT_SUPPORTED
                 }
             }
+            ctrl_ext4::CMD_THERM_8543
+                if let Some(clocks) = gpu.tesla_clocks().filter(|c| c.therm_monitors_read) =>
+            {
+                crate::rmapi::nvml_ctrl::therm_monitors_info_tesla(clocks, params)
+            }
+            ctrl_ext4::CMD_CLK_9025
+                if let Some(clocks) = gpu.tesla_clocks().filter(|c| c.freq_ctrl_read) =>
+            {
+                crate::rmapi::nvml_ctrl::clk_freq_controllers_info_tesla(
+                    clocks,
+                    gpu.tesla_gpc_mask(),
+                    params,
+                )
+            }
             CMD_PERF_GET_CLOCKS_THROTTLE_REASONS_COUNTERS => {
                 crate::rmapi::nvml_ctrl::perf_clocks_throttle_reasons_counters(
                     gpu.clock_reasons,
@@ -18606,6 +18628,27 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 gpu.live_fan_cooler_identity,
                 params,
             ),
+            // 0x20808532 `_nv057644rm`: NV2080_CTRL_CMD_FAN_POLICY_GET_INFO (336 B).
+            ctrl_ext4::CMD_THERM_8532 => match gpu.vbios_fan_policies {
+                Some(p) => {
+                    p.with_table(|t| crate::rmapi::nvml_ctrl::fan_policy_get_info(t, params))
+                }
+                None => crate::rmapi::nvml_ctrl::fan_policy_get_info(
+                    self.gpus.fan_policies(entry.gpu_id),
+                    params,
+                ),
+            },
+            // 0x2080853e `_nv057647rm`: NV2080_CTRL_CMD_FAN_TEST_GET_INFO (196 B).
+            ctrl_ext4::CMD_THERM_853E => match gpu.vbios_fan_tests {
+                Some(tests) => {
+                    tests.with_table(|t| crate::rmapi::nvml_ctrl::fan_test_get_info(t, params))
+                }
+                None => match self.gpus.fan_tests(entry.gpu_id) {
+                    Some(tests) => crate::rmapi::nvml_ctrl::fan_test_get_info(Some(tests), params),
+                    None => ctrl_ext4::dispatch(ctrl_ext4::CMD_THERM_853E, params)
+                        .unwrap_or(status::NOT_SUPPORTED),
+                },
+            },
             // The four forms of GR_GET_INFO, of the device and of the subdevice, have one table.
             CMD_GR_INFO
             | ctrl_ext6::CMD_GR_1228
@@ -19847,6 +19890,14 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                     h.with_table(|t| crate::rmapi::nvml_ctrl::volt_devices_get_info(t, params))
                 }
                 None => crate::rmapi::nvml_ctrl::volt_devices_get_info(
+                    self.gpus.volt_devices(entry.gpu_id),
+                    params,
+                ),
+            },
+            // `_nv058681rm` (`0x2080b207`, 392 B): VOLT 3.x Voltage Device Table 1.0 control.
+            ctrl_ext2::CMD_VOLT_B2_B207 => match gpu.vbios_volt_devices {
+                Some(_) => crate::rmapi::nvml_ctrl::volt_devices_get_control_for_gpu(gpu, params),
+                None => crate::rmapi::nvml_ctrl::volt_devices_get_control(
                     self.gpus.volt_devices(entry.gpu_id),
                     params,
                 ),
