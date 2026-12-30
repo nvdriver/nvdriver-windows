@@ -139,11 +139,19 @@ fn extended_write_boundary_and_protected_word_checks_exact_accesses() {
 
 #[test]
 fn extended_reads_word_three_words_and_tail_exact_accesses() {
-    for (offset, size, expected) in [
-        (0x00f8, 4, vec![b(), c(0x0200_00f8), Access::Read(0x11c4)]),
+    for (offset, size, reads, expected_bytes, expected) in [
+        (
+            0x00f8,
+            4,
+            vec![1, 0x0403_0201],
+            &[1u8, 2, 3, 4][..],
+            vec![b(), c(0x0200_00f8), Access::Read(0x11c4)],
+        ),
         (
             0x0100,
             12,
+            vec![1, 0x0403_0201, 0, 0x0807_0605, 0, 0x0c0b_0a09, 0],
+            &[1u8, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12][..],
             vec![
                 b(),
                 c(0x1200_0100),
@@ -158,6 +166,8 @@ fn extended_reads_word_three_words_and_tail_exact_accesses() {
         (
             0x0104,
             5,
+            vec![1, 0x0403_0201, 0, 0x0807_0605, 0],
+            &[1u8, 2, 3, 4, 5][..],
             vec![
                 b(),
                 c(0x1200_0104),
@@ -169,10 +179,10 @@ fn extended_reads_word_three_words_and_tail_exact_accesses() {
         ),
     ] {
         let mut io = Mock {
-            reads: vec![1, 2, 3, 4],
+            reads,
             ..Mock::default()
         };
-        let mut output = [0u8; 12];
+        let mut output = [0xa5u8; 12];
         assert_eq!(
             status(read(
                 &mut io,
@@ -182,16 +192,23 @@ fn extended_reads_word_three_words_and_tail_exact_accesses() {
             )),
             NvStatus::OK
         );
+        assert_eq!(&output[..size], expected_bytes);
+        assert!(output[size..].iter().all(|&byte| byte == 0xa5));
         assert_eq!(io.accesses, expected);
     }
 }
 
 #[test]
 fn plain_reads_word_three_words_and_tail_exact_accesses() {
-    for (size, expected) in [
-        (4, vec![c(0x0200_0020), Access::Read(0x11c4)]),
+    for (size, expected_bytes, expected) in [
+        (
+            4,
+            &[1u8, 2, 3, 4][..],
+            vec![c(0x0200_0020), Access::Read(0x11c4)],
+        ),
         (
             12,
+            &[1u8, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12][..],
             vec![
                 c(0x0200_0020),
                 Access::Read(0x11c4),
@@ -201,6 +218,7 @@ fn plain_reads_word_three_words_and_tail_exact_accesses() {
         ),
         (
             5,
+            &[1u8, 2, 3, 4, 5][..],
             vec![c(0x0200_0020), Access::Read(0x11c4), Access::Read(0x11c4)],
         ),
     ] {
@@ -208,11 +226,13 @@ fn plain_reads_word_three_words_and_tail_exact_accesses() {
             reads: vec![0x04030201, 0x08070605, 0x0c0b0a09],
             ..Mock::default()
         };
-        let mut output = [0u8; 12];
+        let mut output = [0xa5u8; 12];
         assert_eq!(
             status(read(&mut io, port(Mode::Plain), 0x20, &mut output[..size])),
             NvStatus::OK
         );
+        assert_eq!(&output[..size], expected_bytes);
+        assert!(output[size..].iter().all(|&byte| byte == 0xa5));
         assert_eq!(io.accesses, expected);
     }
 }
