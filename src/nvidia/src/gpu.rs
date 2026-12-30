@@ -619,6 +619,51 @@ mod tests {
     }
 
     #[test]
+    fn tu106_probe_admits_rtx2070_and_2060_with_turing_firmware() {
+        let bar0 = PciResourceBar {
+            bar_index: 0,
+            flags: 0,
+            physical_address: 0xf600_0000,
+            size: 0x0100_0000,
+        };
+        let bar1 = PciResourceBar::default();
+        let bar2 = PciResourceBar::default();
+
+        // Synthetic TU106 BOOT_ID from the pinned upstream Linux reference.
+        // Tests the offline adapter probe, not WDDM StartDevice or live silicon.
+        let mmio = MockMmio {
+            boot0: 0x1660_00a1,
+            boot42: 0x1660_00a1,
+        };
+        let mut header = [0u8; 256];
+        header[0..2].copy_from_slice(&hardware::NVIDIA_PCI_VENDOR_ID.to_le_bytes());
+        for device in [
+            0x1f02u16, 0x1f03, 0x1f06, 0x1f07, 0x1f08, 0x1f10, 0x1f11, 0x1f12, 0x1f14, 0x1f15,
+            0x1f42, 0x1f47, 0x1f50, 0x1f51, 0x1f54, 0x1f55,
+        ] {
+            header[2..4].copy_from_slice(&device.to_le_bytes());
+            let mut adapter = GpuAdapter::new_added();
+            let id = adapter
+                .start_with_pci(bar0, bar1, bar2, &mmio, Some(&header))
+                .unwrap();
+            assert_eq!(adapter.pci_device_id, device);
+            assert_eq!(id.boot_id.chip_id, 0x166);
+            assert_eq!(id.arch_family, ArchFamily::Turing);
+            assert_eq!(id.arch_family.mmu_format(), chip_arch::MmuFormat::Ver2);
+            assert_eq!(id.gsp_firmware, Some("gsp_tu10x.bin"));
+            assert_eq!(adapter.lifecycle, AdapterLifecycle::Started);
+        }
+
+        let mut adapter = GpuAdapter::new_added();
+        header[2..4].copy_from_slice(&0x1f04u16.to_le_bytes());
+        assert_eq!(
+            adapter.start_with_pci(bar0, bar1, bar2, &mmio, Some(&header)),
+            Err(NvStatus::NOT_SUPPORTED)
+        );
+        assert_eq!(adapter.lifecycle, AdapterLifecycle::Added);
+    }
+
+    #[test]
     fn lifecycle_probes_gb202_and_rejects_bus_drop() {
         let bar0 = PciResourceBar {
             bar_index: 0,

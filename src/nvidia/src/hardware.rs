@@ -317,6 +317,12 @@ pub const PRODUCTS: &[Product] = &[
         Route::BothGsp,
     ),
     p(
+        0x1f03,
+        "NVIDIA GeForce RTX 2060",
+        ArchFamily::Turing,
+        Route::BothGsp,
+    ),
+    p(
         0x1f06,
         "NVIDIA GeForce RTX 2060 SUPER",
         ArchFamily::Turing,
@@ -335,6 +341,36 @@ pub const PRODUCTS: &[Product] = &[
         Route::BothGsp,
     ),
     p(
+        0x1f10,
+        "NVIDIA GeForce RTX 2070",
+        ArchFamily::Turing,
+        Route::BothGsp,
+    ),
+    p(
+        0x1f11,
+        "NVIDIA GeForce RTX 2060",
+        ArchFamily::Turing,
+        Route::BothGsp,
+    ),
+    p(
+        0x1f12,
+        "NVIDIA GeForce RTX 2060",
+        ArchFamily::Turing,
+        Route::BothGsp,
+    ),
+    p(
+        0x1f14,
+        "NVIDIA GeForce RTX 2070",
+        ArchFamily::Turing,
+        Route::BothGsp,
+    ),
+    p(
+        0x1f15,
+        "NVIDIA GeForce RTX 2060",
+        ArchFamily::Turing,
+        Route::BothGsp,
+    ),
+    p(
         0x1f42,
         "NVIDIA GeForce RTX 2060 SUPER",
         ArchFamily::Turing,
@@ -343,6 +379,30 @@ pub const PRODUCTS: &[Product] = &[
     p(
         0x1f47,
         "NVIDIA GeForce RTX 2060 SUPER",
+        ArchFamily::Turing,
+        Route::BothGsp,
+    ),
+    p(
+        0x1f50,
+        "NVIDIA GeForce RTX 2070",
+        ArchFamily::Turing,
+        Route::BothGsp,
+    ),
+    p(
+        0x1f51,
+        "NVIDIA GeForce RTX 2060",
+        ArchFamily::Turing,
+        Route::BothGsp,
+    ),
+    p(
+        0x1f54,
+        "NVIDIA GeForce RTX 2070",
+        ArchFamily::Turing,
+        Route::BothGsp,
+    ),
+    p(
+        0x1f55,
+        "NVIDIA GeForce RTX 2060",
         ArchFamily::Turing,
         Route::BothGsp,
     ),
@@ -1032,6 +1092,48 @@ pub fn chip_dispatch(boot0: u32, boot42: u32, factory_slots: &[bool; 113]) -> Op
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tu106_geforce_admission_matches_inf() {
+        let inf = include_str!("../../../packaging/inf/nvdriver_wddm.inf");
+        for (device, name) in [
+            (0x1f02, "NVIDIA GeForce RTX 2070"),
+            (0x1f03, "NVIDIA GeForce RTX 2060"),
+            (0x1f06, "NVIDIA GeForce RTX 2060 SUPER"),
+            (0x1f07, "NVIDIA GeForce RTX 2070"),
+            (0x1f08, "NVIDIA GeForce RTX 2060"),
+            (0x1f10, "NVIDIA GeForce RTX 2070"),
+            (0x1f11, "NVIDIA GeForce RTX 2060"),
+            (0x1f12, "NVIDIA GeForce RTX 2060"),
+            (0x1f14, "NVIDIA GeForce RTX 2070"),
+            (0x1f15, "NVIDIA GeForce RTX 2060"),
+            (0x1f42, "NVIDIA GeForce RTX 2060 SUPER"),
+            (0x1f47, "NVIDIA GeForce RTX 2060 SUPER"),
+            (0x1f50, "NVIDIA GeForce RTX 2070"),
+            (0x1f51, "NVIDIA GeForce RTX 2060"),
+            (0x1f54, "NVIDIA GeForce RTX 2070"),
+            (0x1f55, "NVIDIA GeForce RTX 2060"),
+        ] {
+            let prod = admit_pci_device(NVIDIA_PCI_VENDOR_ID, device).unwrap();
+            assert_eq!(prod.name, name);
+            assert_eq!(prod.family, ArchFamily::Turing);
+            assert_eq!(prod.route, Route::BothGsp);
+            assert_eq!(PRODUCTS.iter().filter(|p| p.device == device).count(), 1);
+            let matches = inf
+                .lines()
+                .filter_map(|line| line.split_once(r"PCI\VEN_10DE&DEV_"))
+                .filter_map(|(_, suffix)| u16::from_str_radix(suffix.get(..4)?, 16).ok())
+                .filter(|id| *id == device)
+                .count();
+            assert_eq!(matches, 1, "INF must bind {device:04x} exactly once");
+            assert!(pci_admitted(0x03, 0x00, NVIDIA_PCI_VENDOR_ID, device));
+            assert!(pci_admitted(0x03, 0x02, NVIDIA_PCI_VENDOR_ID, device));
+            assert!(!pci_admitted(0x04, 0x00, NVIDIA_PCI_VENDOR_ID, device));
+            assert!(admit_pci_device(0x1002, device).is_none());
+        }
+        assert!(admit_pci_device(NVIDIA_PCI_VENDOR_ID, 0x1f04).is_none());
+        assert!(admit_pci_device(NVIDIA_PCI_VENDOR_ID, 0x1f2e).is_none());
+    }
 
     #[test]
     fn admits_rtx_5090_and_rejects_non_nvidia() {
