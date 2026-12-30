@@ -23012,6 +23012,11 @@ mod pr10_tests {
     #[derive(Default)]
     struct TestOs {
         gtt: bool,
+        gtt_limit: Option<u64>,
+        gtt_charges: Vec<(OsToken, u64)>,
+        gtt_attempts: u32,
+        fail_page_tables: bool,
+        page_table_reserves: Vec<(u64, u64)>,
         fail_dma_at: Option<u64>,
         needs_sync: bool,
         l2_stuck: bool,
@@ -23021,6 +23026,8 @@ mod pr10_tests {
         retained_shared: Vec<OsToken>,
         released_shared: Vec<OsToken>,
         user_maps: Vec<(OsToken, u32)>,
+        video_map_requests: Vec<(u64, u64, u64)>,
+        video_unmaps: Vec<u64>,
         user_unmaps: Vec<(OsToken, u64)>,
         fail_retain_shared: bool,
         fail_user_map: bool,
@@ -23031,6 +23038,12 @@ mod pr10_tests {
         cap_fds: Vec<(i32, u32)>,
         acquired_caps: Vec<(u32, i32, u64)>,
         released_caps: Vec<u64>,
+    }
+
+    impl TestOs {
+        fn gtt_used(&self) -> u64 {
+            self.gtt_charges.iter().map(|&(_, count)| count).sum()
+        }
     }
 
     impl OsMemory for TestOs {
@@ -23054,11 +23067,18 @@ mod pr10_tests {
             gpu: u32,
             count: u64,
         ) -> Result<OsToken, nv_win_abi::NvStatus> {
-            if !self.gtt {
+            self.gtt_attempts += 1;
+            if !self.gtt
+                || self
+                    .gtt_limit
+                    .is_some_and(|limit| count > limit.saturating_sub(self.gtt_used()))
+            {
                 return Err(status::NO_MEMORY);
             }
             assert_eq!(count, 32);
-            self.alloc_pages(gpu, count, 4096, false, 0, -1)
+            let pages = self.alloc_pages(gpu, count, 4096, false, 0, -1)?;
+            self.gtt_charges.push((pages, count));
+            Ok(pages)
         }
 
         fn alloc_pages(
@@ -23074,6 +23094,13 @@ mod pr10_tests {
             Ok(0x1000_0000 + self.next_token)
         }
         fn free_pages(&mut self, _: u32, pages: OsToken, _: u64, _: bool, _: u32) {
+            if let Some(index) = self
+                .gtt_charges
+                .iter()
+                .position(|&(token, _)| token == pages)
+            {
+                self.gtt_charges.remove(index);
+            }
             self.freed_pages.push(pages);
             if let Some(log) = &self.dma_cleanup_log {
                 log.borrow_mut().push(DmaCleanupEvent::Free(pages));
@@ -23140,8 +23167,13 @@ mod pr10_tests {
             Ok(lock)
         }
         fn unregister_user_pages(&mut self, _: u32, _: OsToken, _: u64) {}
-        fn reserve_page_tables(&mut self, _: u32, _: u64, _: u64) -> nv_win_abi::NvStatus {
-            status::OK
+        fn reserve_page_tables(&mut self, _: u32, base: u64, size: u64) -> nv_win_abi::NvStatus {
+            self.page_table_reserves.push((base, size));
+            if self.fail_page_tables {
+                status::INSUFFICIENT_RESOURCES
+            } else {
+                status::OK
+            }
         }
         fn flush_gpu_cache(&mut self, gpu: u32) -> Result<(), nv_win_abi::NvStatus> {
             if let Some(log) = &self.dma_cleanup_log {
@@ -23155,13 +23187,17 @@ mod pr10_tests {
         fn map_video(
             &mut self,
             _: u32,
-            _: u64,
-            _: u64,
+            offset: u64,
+            length: u64,
             _: i32,
         ) -> Result<u64, nv_win_abi::NvStatus> {
-            Ok(0x7f10_0000_0000)
+            let address = 0x7f10_0000_0000;
+            self.video_map_requests.push((offset, length, address));
+            Ok(address)
         }
-        fn unmap_video(&mut self, _: u32, _: u64) {}
+        fn unmap_video(&mut self, _: u32, address: u64) {
+            self.video_unmaps.push(address);
+        }
         fn retain_shared_pages(&mut self, pages: OsToken) -> nv_win_abi::NvStatus {
             if self.fail_retain_shared {
                 return status::INSUFFICIENT_RESOURCES;
@@ -28419,6 +28455,449 @@ mod pr10_tests {
             0
         );
         assert_eq!(os.freed_pages.iter().filter(|&&p| p == pages).count(), 1);
+    }
+
+    const REFUSAL_GPU: u32 = 0x1073;
+    const B_VIDEO: u32 = 0x4001;
+    const B_DMA: u32 = 0x7001;
+    const A_FIRST: u32 = 0x4101;
+    const A_FAILED: u32 = 0x4102;
+    const A_SPACE: u32 = 0x5001;
+    const A_SPACE_RECOVERED: u32 = 0x5002;
+    const B_NEW: u32 = 0x4201;
+
+    #[derive(Clone, Copy)]
+    struct RefusalClient {
+        who: Caller,
+        root: u32,
+        dev: u32,
+    }
+
+    struct RefusalRig {
+        node: Box<Node>,
+        os: TestOs,
+        eng: TestEngine,
+        clients: [RefusalClient; 2],
+        b_cpu_map: (u64, u64, u64),
+        b_dma: crate::rmapi::gpu::DmaMapRecord,
+        b_engine_map: (u32, u64, u64, u64, u8, bool, bool),
+        /// How many scrubs the fixture's own setup made.
+        scrubs: (usize, usize),
+    }
+
+    impl RefusalRig {
+        fn new(gtt_limit: Option<u64>) -> Self {
+            let mut node = Box::new(Node::new());
+            let mut g = ga106(0, REFUSAL_GPU);
+            g.facts.as_mut().unwrap().video = Some(VideoRegion {
+                base: 0x1000_0000,
+                last: 0x1001_ffff,
+            });
+            node.gpus.add(g).unwrap();
+            node.gpu_open(0).unwrap();
+            let mut os = TestOs {
+                gtt: gtt_limit.is_some(),
+                gtt_limit,
+                ..TestOs::default()
+            };
+            let mut eng = TestEngine::active();
+            let mut clients = [
+                RefusalClient {
+                    who: caller(111, false, 1),
+                    root: 0,
+                    dev: 0,
+                },
+                RefusalClient {
+                    who: caller(222, false, 1),
+                    root: 0,
+                    dev: 0,
+                },
+            ];
+            for client in &mut clients {
+                client.root = root(&mut node, &client.who);
+                let mut params = device_block(client.root);
+                params[48] = 0;
+                let st = alloc_with(
+                    &mut node,
+                    &mut os,
+                    &mut eng,
+                    client.who,
+                    client.root,
+                    client.root,
+                    0x8001,
+                    CLASS_DEVICE,
+                    &mut params,
+                );
+                assert_eq!(st, 0);
+                client.dev = 0x8001;
+            }
+
+            let b = clients[1];
+            assert_eq!(
+                alloc_with(
+                    &mut node,
+                    &mut os,
+                    &mut eng,
+                    b.who,
+                    b.root,
+                    b.dev,
+                    B_VIDEO,
+                    memory::CLASS_VIDEO,
+                    &mut local_request(0x1_0000),
+                ),
+                0
+            );
+            let mut cpu = [0u8; 0x38];
+            cpu[..4].copy_from_slice(&b.root.to_le_bytes());
+            cpu[4..8].copy_from_slice(&b.dev.to_le_bytes());
+            cpu[8..12].copy_from_slice(&B_VIDEO.to_le_bytes());
+            cpu[24..32].copy_from_slice(&0x1_0000u64.to_le_bytes());
+            assert_eq!(
+                run_escape(
+                    &mut node,
+                    &mut os,
+                    &mut eng,
+                    b.who,
+                    escape::RM_MAP_MEMORY,
+                    &mut cpu,
+                    &mut [],
+                ),
+                0
+            );
+            let mut dma_params = [0u8; 24];
+            dma_params[8..16].copy_from_slice(&0x10_0000u64.to_le_bytes());
+            assert_eq!(
+                alloc_with(
+                    &mut node,
+                    &mut os,
+                    &mut eng,
+                    b.who,
+                    b.root,
+                    b.dev,
+                    B_DMA,
+                    0x70,
+                    &mut dma_params,
+                ),
+                0
+            );
+            let mut dma = [0u8; 0x40];
+            dma[..8].copy_from_slice(&cpu[..8]);
+            dma[8..12].copy_from_slice(&B_DMA.to_le_bytes());
+            dma[12..16].copy_from_slice(&B_VIDEO.to_le_bytes());
+            dma[24..32].copy_from_slice(&0x1_0000u64.to_le_bytes());
+            assert_eq!(
+                run_escape(&mut node, &mut os, &mut eng, b.who, 0x57, &mut dma, &mut []),
+                0
+            );
+            let b_va = u64::from_le_bytes(dma[0x30..0x38].try_into().unwrap());
+            let b_dma = node
+                .classes
+                .find_dma_map(b.root, B_DMA, B_VIDEO, b_va)
+                .unwrap();
+            let b_cpu_map = os.video_map_requests[0];
+            let b_engine_map = eng.vram_maps[0];
+            let scrubs = (eng.scrub_kinds.len(), eng.async_scrubs.len());
+            Self {
+                node,
+                os,
+                eng,
+                clients,
+                b_cpu_map,
+                b_dma,
+                b_engine_map,
+                scrubs,
+            }
+        }
+
+        fn allocate(&mut self, client: usize, handle: u32, class: u32, params: &mut [u8]) -> u32 {
+            let client = self.clients[client];
+            alloc_with(
+                &mut self.node,
+                &mut self.os,
+                &mut self.eng,
+                client.who,
+                client.root,
+                client.dev,
+                handle,
+                class,
+                params,
+            )
+        }
+
+        fn free(&mut self, client: usize, handle: u32) -> u32 {
+            let client = self.clients[client];
+            let mut top = [0u8; 16];
+            top[..4].copy_from_slice(&client.root.to_le_bytes());
+            top[4..8].copy_from_slice(&client.dev.to_le_bytes());
+            top[8..12].copy_from_slice(&handle.to_le_bytes());
+            run_escape(
+                &mut self.node,
+                &mut self.os,
+                &mut self.eng,
+                client.who,
+                escape::RM_FREE,
+                &mut top,
+                &mut [],
+            )
+        }
+
+        fn b_object(&self) -> memory::Object {
+            self.node
+                .classes
+                .memory
+                .find(self.clients[1].root, B_VIDEO)
+                .unwrap()
+        }
+
+        fn check_b_live(&self, before: memory::Object) {
+            let b = self.clients[1];
+            let memory = &self.node.classes.memory;
+            assert_eq!(memory.find(b.root, B_VIDEO), Some(before));
+            let mapping = memory
+                .mappings
+                .iter()
+                .flatten()
+                .filter(|mapping| mapping.client == b.root && mapping.memory == B_VIDEO)
+                .collect::<std::vec::Vec<_>>();
+            assert_eq!(mapping.len(), 1);
+            assert_eq!(
+                (mapping[0].address, mapping[0].video),
+                (self.b_cpu_map.2, true)
+            );
+            assert_eq!(self.os.video_map_requests, [self.b_cpu_map]);
+            assert_eq!(
+                self.node
+                    .classes
+                    .find_dma_map(b.root, B_DMA, B_VIDEO, self.b_dma.va),
+                Some(self.b_dma)
+            );
+            assert_eq!(self.eng.vram_maps, [self.b_engine_map]);
+            assert!(self.os.video_unmaps.is_empty() && self.eng.unmaps.is_empty());
+            let Backing::Video { offset, bytes, .. } = before.backing else {
+                panic!("B's memory is video memory");
+            };
+            let later = self.eng.scrub_kinds[self.scrubs.0..]
+                .iter()
+                .map(|&(_, at, len, _)| (at, len))
+                .chain(
+                    self.eng.async_scrubs[self.scrubs.1..]
+                        .iter()
+                        .map(|&(_, at, len)| (at, len)),
+                );
+            for (at, len) in later {
+                assert!(
+                    at >= offset + bytes || at + len <= offset,
+                    "scrub over B's memory"
+                );
+            }
+        }
+
+        fn check_no_a_object(&self, handle: u32) {
+            let a = self.clients[0];
+            assert!(self.node.classes.memory.find(a.root, handle).is_none());
+            assert!(self.node.classes.find(a.root, handle).is_none());
+        }
+    }
+
+    fn local_request(size: u64) -> [u8; memory::PARAMS] {
+        let mut params = [0u8; memory::PARAMS];
+        params[..4].copy_from_slice(&1u32.to_le_bytes());
+        params[64..72].copy_from_slice(&size.to_le_bytes());
+        params
+    }
+
+    fn virtual_request(size: u64, offset: u64) -> [u8; memory::PARAMS] {
+        let mut params = local_request(size);
+        params[8..12].copy_from_slice(&(memory::FLAG_VIRTUAL | memory::FLAG_FIXED).to_le_bytes());
+        params[80..88].copy_from_slice(&offset.to_le_bytes());
+        params
+    }
+
+    #[test]
+    fn refused_vram_allocation_preserves_the_other_client() {
+        let mut rig = RefusalRig::new(None);
+        let before = rig.b_object();
+        let bytes_before = rig
+            .node
+            .classes
+            .memory
+            .video_allocated_bytes(REFUSAL_GPU)
+            .unwrap();
+        let mut params = local_request(0x2_0000);
+        let original = params;
+        assert_eq!(
+            rig.allocate(0, A_FAILED, memory::CLASS_VIDEO, &mut params),
+            status::NO_MEMORY.0
+        );
+        assert_eq!(params, original);
+        assert_eq!(
+            rig.node
+                .classes
+                .memory
+                .video_allocated_bytes(REFUSAL_GPU)
+                .unwrap(),
+            bytes_before
+        );
+        rig.check_b_live(before);
+        assert_eq!(
+            rig.allocate(1, B_NEW, memory::CLASS_VIDEO, &mut local_request(0x1_0000)),
+            status::OK.0
+        );
+        rig.check_no_a_object(A_FAILED);
+        assert_eq!(rig.os.gtt_used(), 0);
+        assert!(rig.os.freed_pages.is_empty());
+        assert_eq!(rig.os.gtt_attempts, 1);
+    }
+
+    #[test]
+    fn refused_gtt_budget_allocation_preserves_the_other_client() {
+        let mut rig = RefusalRig::new(Some(32));
+        assert_eq!(
+            rig.allocate(
+                0,
+                A_FIRST,
+                memory::CLASS_VIDEO,
+                &mut local_request(0x2_0000)
+            ),
+            status::OK.0
+        );
+        assert_eq!(rig.os.gtt_used(), 32);
+        let before = rig.b_object();
+        let freed_before = rig.os.freed_pages.len();
+        let mut params = local_request(0x2_0000);
+        let original = params;
+        assert_eq!(
+            rig.allocate(0, A_FAILED, memory::CLASS_VIDEO, &mut params),
+            status::NO_MEMORY.0
+        );
+        assert_eq!(params, original);
+        assert_eq!(rig.os.gtt_used(), 32);
+        assert_eq!(rig.os.freed_pages.len(), freed_before);
+        rig.check_b_live(before);
+        assert_eq!(
+            rig.allocate(1, B_NEW, memory::CLASS_VIDEO, &mut local_request(0x1_0000)),
+            status::OK.0
+        );
+        rig.check_no_a_object(A_FAILED);
+        assert_eq!(rig.os.gtt_attempts, 2);
+    }
+
+    #[test]
+    fn refused_page_table_reservation_preserves_the_other_client() {
+        let mut rig = RefusalRig::new(None);
+        let before = rig.b_object();
+        let a = rig.clients[0];
+        assert!(rig.node.classes.memory.find(a.root, 0).is_none());
+        assert_eq!(
+            rig.allocate(
+                0,
+                A_SPACE,
+                crate::rmapi::vaspace::CLASS_VASPACE,
+                &mut [0; 56]
+            ),
+            status::OK.0
+        );
+        rig.os.fail_page_tables = true;
+        let mut params = virtual_request(0x2_0000, 0x2_0000_0000);
+        params[108..112].copy_from_slice(&A_SPACE.to_le_bytes());
+        let original = params;
+        assert_eq!(
+            rig.allocate(0, A_FAILED, memory::CLASS_VIRTUAL, &mut params),
+            status::INSUFFICIENT_RESOURCES.0
+        );
+        assert_eq!(params, original);
+        assert_eq!(rig.os.page_table_reserves, [(0x2_0000_0000, 0x2_0000)]);
+        rig.os.fail_page_tables = false;
+        rig.check_b_live(before);
+        assert_eq!(
+            rig.allocate(
+                1,
+                B_NEW,
+                memory::CLASS_VIRTUAL,
+                &mut virtual_request(0x2_0000, 0x2_0100_0000),
+            ),
+            status::OK.0
+        );
+        rig.check_no_a_object(A_FAILED);
+        assert_eq!(rig.os.gtt_used(), 0);
+        assert!(rig.os.freed_pages.is_empty());
+        // As stock (`gvaspaceAlloc_IMPL`): the page tables are released, the block of addresses stays with A.
+        let orphan = rig.node.classes.memory.find(a.root, 0).unwrap();
+        assert_eq!(orphan.size, 0x2_0000);
+        assert!(matches!(
+            orphan.backing,
+            Backing::Virtual {
+                space: A_SPACE,
+                range: Some(memory::Extent {
+                    base: 0x2_0000_0000,
+                    last: 0x2_0001_ffff,
+                }),
+                ..
+            }
+        ));
+        assert_eq!(rig.free(0, A_SPACE), status::OK.0);
+        assert!(rig.node.classes.memory.find(a.root, 0).is_none());
+        rig.check_b_live(before);
+        assert_eq!(
+            rig.allocate(
+                0,
+                A_SPACE_RECOVERED,
+                crate::rmapi::vaspace::CLASS_VASPACE,
+                &mut [0; 56],
+            ),
+            status::OK.0
+        );
+        let mut recovered = virtual_request(0x2_0000, 0x2_0000_0000);
+        recovered[108..112].copy_from_slice(&A_SPACE_RECOVERED.to_le_bytes());
+        assert_eq!(
+            rig.allocate(0, A_FAILED, memory::CLASS_VIRTUAL, &mut recovered),
+            status::OK.0
+        );
+        assert_eq!(rig.os.gtt_attempts, 0);
+    }
+
+    #[test]
+    fn gtt_budget_starvation_is_refused_and_recovers_after_free() {
+        let mut rig = RefusalRig::new(Some(32));
+        assert_eq!(
+            rig.allocate(
+                0,
+                A_FIRST,
+                memory::CLASS_VIDEO,
+                &mut local_request(0x2_0000)
+            ),
+            status::OK.0
+        );
+        let before = rig.b_object();
+        let freed_before = rig.os.freed_pages.len();
+        let mut params = local_request(0x2_0000);
+        let original = params;
+        assert_eq!(
+            rig.allocate(1, B_NEW, memory::CLASS_VIDEO, &mut params),
+            status::NO_MEMORY.0
+        );
+        assert_eq!(params, original);
+        assert_eq!(rig.os.gtt_used(), 32);
+        assert_eq!(rig.os.freed_pages.len(), freed_before);
+        rig.check_b_live(before);
+        let b = rig.clients[1];
+        assert!(rig.node.classes.memory.find(b.root, B_NEW).is_none());
+        assert!(rig.node.classes.find(b.root, B_NEW).is_none());
+
+        assert_eq!(rig.free(0, A_FIRST), status::OK.0);
+        assert_eq!(rig.os.gtt_used(), 0);
+        assert_eq!(rig.os.freed_pages.len(), freed_before + 1);
+        rig.check_b_live(before);
+        assert_eq!(
+            rig.allocate(1, B_NEW, memory::CLASS_VIDEO, &mut params),
+            status::OK.0
+        );
+        assert_eq!(rig.os.gtt_used(), 32);
+        assert!(matches!(
+            rig.node.classes.memory.find(b.root, B_NEW).unwrap().backing,
+            Backing::System { spilled: true, .. }
+        ));
+        assert_eq!(rig.os.gtt_attempts, 3);
     }
 
     #[test]
