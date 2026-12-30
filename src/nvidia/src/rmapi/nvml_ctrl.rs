@@ -6827,6 +6827,31 @@ pub fn pmgr_pwr_policy_idx_tgp_limit_arb_output_get(
     }
 }
 
+/// `0x2080a62b` backed by a decoded VBIOS Power Policy Table 2.0 (`VbiosPwrPolicyTable`),
+/// resolving `policyIdx = params[0]` through the exact same `policy_idxs` / `masks[0]`
+/// lookup used by `0x2080a618` and `0x2080a61c`.
+#[inline(never)]
+pub fn pmgr_pwr_policy_idx_tgp_limit_arb_output_get_with_vbios(
+    table: &VbiosPwrPolicyTable,
+    params: &mut [u8],
+) -> NvStatus {
+    if params.len() < 8 {
+        return status::INVALID_PARAM_STRUCT;
+    }
+    if !table.is_valid() {
+        return status::NOT_SUPPORTED;
+    }
+    let idx = params[0];
+    if idx > PWR_POLICY_IDX_MAX {
+        return status::NOT_SUPPORTED;
+    }
+    let slot = usize::from(table.policy_idxs[usize::from(idx)]);
+    if slot >= 32 || (table.masks[0] >> slot) & 1 == 0 {
+        return status::NOT_SUPPORTED;
+    }
+    status::OK
+}
+
 /// Architecture-aware `0x2080a61f` (`NV2080_CTRL_CMD_PMGR_PWR_POLICY_IDX_LIMIT_ARB_OUTPUT_GET`).
 #[inline(never)]
 pub fn pmgr_pwr_policy_limit_get_for_limits(

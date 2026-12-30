@@ -47843,4 +47843,23 @@ fn pmgr_pwr_policy_tgp_limit_arb_a629_a62b_matches_stock_across_boards() {
         assert_eq!(handler(&mut wide), exp_wide);
         assert_eq!(wide, orig);
     }
+
+    // When a decoded VBIOS Power Policy Table 2.0 is attached (e.g. M10 with only index 1),
+    // 0x2080a62b must resolve policyIdx against that table rather than the static GV100 map.
+    let mut vbios_tbl = super::nvml_ctrl::VbiosPwrPolicyTable::EMPTY;
+    vbios_tbl.read = true;
+    vbios_tbl.version = 0x20;
+    vbios_tbl.masks[0] = 1 << 2;
+    vbios_tbl.policy_idxs[1] = 2; // only index 1 -> slot 2 exists; index 4 is 0xff
+    let leaked_tbl: &'static super::nvml_ctrl::VbiosPwrPolicyTable =
+        std::boxed::Box::leak(std::boxed::Box::new(vbios_tbl));
+    let mut vbios_sub = Gp100Subdevice::with_chip(0x1170_00a2, 0x13bd_10de);
+    vbios_sub.facts().vbios_pwr_policy_table = Some(leaked_tbl);
+    for (idx, exp) in [(1u8, status::OK), (4u8, status::NOT_SUPPORTED)] {
+        let mut buf = std::vec![0x5au8; 8];
+        buf[0] = idx;
+        let orig = buf.clone();
+        assert_eq!(vbios_sub.control(A62B, &mut buf), exp.0);
+        assert_eq!(buf, orig);
+    }
 }

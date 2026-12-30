@@ -18049,11 +18049,21 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                     params,
                 )
             }
+            CMD_PMGR_PWR_POLICY_IDX_TGP_LIMIT_ARB_OUTPUT_GET if is_gp100_recorded_board(gpu) => {
+                crate::rmapi::nvml_ctrl::pmgr_pwr_policy_idx_tgp_limit_arb_output_get(true, params)
+            }
             CMD_PMGR_PWR_POLICY_IDX_TGP_LIMIT_ARB_OUTPUT_GET => {
-                crate::rmapi::nvml_ctrl::pmgr_pwr_policy_idx_tgp_limit_arb_output_get(
-                    is_gp100_recorded_board(gpu),
-                    params,
-                )
+                let explicit = gpu.vbios_pwr_policy_table.filter(|t| t.is_valid());
+                match explicit.or_else(|| self.gpus.pwr_policy_table(entry.gpu_id)) {
+                    Some(table) => {
+                        crate::rmapi::nvml_ctrl::pmgr_pwr_policy_idx_tgp_limit_arb_output_get_with_vbios(
+                            table, params,
+                        )
+                    }
+                    None => crate::rmapi::nvml_ctrl::pmgr_pwr_policy_idx_tgp_limit_arb_output_get(
+                        false, params,
+                    ),
+                }
             }
             // On GSP-RM GPUs stock sends 0x2080e61e to GSP-RM (flags 0x44) and never applies or
             // stores the limit in the kernel. When the route is not taken here, refuse it rather
