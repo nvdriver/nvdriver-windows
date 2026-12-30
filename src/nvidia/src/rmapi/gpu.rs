@@ -285,6 +285,7 @@ pub const CMD_GPU_GET_PART_NUMBER: u32 = 0x2080_01a4;
 pub const CMD_FB_GET_OFFLINED_PAGES: u32 = 0x2080_1322;
 pub const CMD_NVLINK_GET_PLATFORM_INFO: u32 = 0x2080_3083;
 pub const CMD_THERMAL_POLICY_GET_INFO: u32 = 0x2080_852a;
+pub const CMD_THERMAL_POLICY_GET_STATUS: u32 = 0x2080_852b;
 pub const CMD_THERMAL_POLICY_GET_CONTROL: u32 = 0x2080_852c;
 pub const CMD_THERMAL_DEVICE_GET_INFO: u32 = 0x2080_8536;
 pub const CMD_THERMAL_CHANNEL_GET_INFO: u32 = 0x2080_853a;
@@ -306,6 +307,8 @@ pub const CMD_PMGR_PWR_POLICY_GET_CONTROL: u32 = 0x2080_a61a;
 pub const CMD_PMGR_PWR_POLICY_IDX_INFO_GET: u32 = ctrl_ext4::CMD_PMGR_A61C;
 pub const CMD_PMGR_PWR_POLICY_IDX_LIMIT_ARB_INPUT_GET_CLIENT: u32 = 0x2080_a61d;
 pub const CMD_PMGR_PWR_POLICY_IDX_LIMIT_ARB_INPUT_GET: u32 = 0x2080_a61f;
+pub const CMD_PMGR_PWR_POLICY_IDX_TGP_LIMIT_ARB_INPUT_GET: u32 = ctrl_ext4::CMD_PMGR_A629;
+pub const CMD_PMGR_PWR_POLICY_IDX_TGP_LIMIT_ARB_OUTPUT_GET: u32 = ctrl_ext4::CMD_PMGR_A62B;
 pub const CMD_PMGR_PWR_POLICY_IDX_LIMIT_ARB_INPUT_SET: u32 = 0x2080_e61e;
 pub const CMD_PERF_LIMITS_SET_STATUS_V2: u32 = ctrl_ext4::CMD_PERF_E0_E0AF;
 pub const CMD_ECC_GET_AGGREGATE_ERROR_COUNTS: u32 = 0x2080_b400;
@@ -484,6 +487,7 @@ pub const IMPLEMENTED: [u32; 2075] = [
     CMD_FB_GET_OFFLINED_PAGES,
     CMD_NVLINK_GET_PLATFORM_INFO,
     CMD_THERMAL_POLICY_GET_INFO,
+    CMD_THERMAL_POLICY_GET_STATUS,
     CMD_THERMAL_POLICY_GET_CONTROL,
     CMD_THERMAL_DEVICE_GET_INFO,
     CMD_THERMAL_CHANNEL_GET_INFO,
@@ -953,7 +957,6 @@ pub const IMPLEMENTED: [u32; 2075] = [
     ctrl_ext4::CMD_SMC_4201,
     ctrl_ext4::CMD_THERM_8501,
     ctrl_ext4::CMD_THERM_8513,
-    ctrl_ext4::CMD_THERM_852B,
     ctrl_ext4::CMD_THERM_852E,
     ctrl_ext4::CMD_THERM_8530,
     ctrl_ext4::CMD_THERM_8532,
@@ -17709,6 +17712,9 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             CMD_THERMAL_POLICY_GET_INFO => {
                 crate::rmapi::nvml_ctrl::thermal_policy_info_for_gpu(gpu, params)
             }
+            CMD_THERMAL_POLICY_GET_STATUS => {
+                crate::rmapi::nvml_ctrl::thermal_policy_status_for_gpu(gpu, params)
+            }
             CMD_THERMAL_POLICY_GET_CONTROL => {
                 crate::rmapi::nvml_ctrl::thermal_policy_control_for_gpu(gpu, params)
             }
@@ -17844,6 +17850,19 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                     status::NOT_SUPPORTED
                 }
             }
+            ctrl_ext4::CMD_CLK_90A2
+                if gpu.is_physical()
+                    && let Some(clocks) = gpu
+                        .tesla_clocks()
+                        .filter(|c| c.adc_count > 0 && c.nafll_read) =>
+            {
+                crate::rmapi::nvml_ctrl::clk_adc_devices_control_tesla(
+                    clocks,
+                    gpu.tesla_gpc_mask(),
+                    |reg| self.engine.read_bar0(entry.gpu_id, reg),
+                    params,
+                )
+            }
             ctrl_ext4::CMD_CLK_90B0 if gpu.has_tesla_clocks() => {
                 if let Some(clocks) = gpu.tesla_clocks().filter(|c| c.nafll_read) {
                     crate::rmapi::nvml_ctrl::clk_nafll_devices_info_tesla(
@@ -17956,6 +17975,8 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             | CMD_PMGR_PWR_POLICY_IDX_INFO_GET
             | CMD_PMGR_PWR_POLICY_IDX_LIMIT_ARB_INPUT_GET_CLIENT
             | CMD_PMGR_PWR_POLICY_IDX_LIMIT_ARB_INPUT_GET
+            | CMD_PMGR_PWR_POLICY_IDX_TGP_LIMIT_ARB_INPUT_GET
+            | CMD_PMGR_PWR_POLICY_IDX_TGP_LIMIT_ARB_OUTPUT_GET
             | CMD_PMGR_PWR_POLICY_IDX_LIMIT_ARB_INPUT_SET
                 if gpu.vbios_no_pwr_limit =>
             {
@@ -18019,6 +18040,18 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 crate::rmapi::nvml_ctrl::pmgr_pwr_policy_limit_get_for_limits(
                     limits,
                     gpu.power_limit_mw,
+                    params,
+                )
+            }
+            CMD_PMGR_PWR_POLICY_IDX_TGP_LIMIT_ARB_INPUT_GET => {
+                crate::rmapi::nvml_ctrl::pmgr_pwr_policy_idx_tgp_limit_arb_input_get(
+                    is_gp100_recorded_board(gpu),
+                    params,
+                )
+            }
+            CMD_PMGR_PWR_POLICY_IDX_TGP_LIMIT_ARB_OUTPUT_GET => {
+                crate::rmapi::nvml_ctrl::pmgr_pwr_policy_idx_tgp_limit_arb_output_get(
+                    is_gp100_recorded_board(gpu),
                     params,
                 )
             }
@@ -18714,13 +18747,15 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 status::OK
             }
             // 0x20801315 `_nv057665rm` [A]: NV2080_CTRL_CMD_FB_GET_GPU_CACHE_INFO (16 bytes).
+            // powerState ENABLED, writeMode, bypassMode DISABLED, rcmState FULL. The write mode is WRITETHROUGH (0)
+            // on each GPU that is not a Tegra one; NVIDIA's public source has WRITEBACK (1) for Tegra (GV11B).
             CMD_FB_GET_GPU_CACHE_INFO => {
                 if params.len() < 16 {
                     return NvStatus(0x3a);
                 }
                 put(params, 0, 0);
-                put(params, 4, 1); // L2 cache enabled
-                put(params, 8, 0); // L2 bypass disabled
+                put(params, 4, u32::from(gpu.is_gv11b()));
+                put(params, 8, 0);
                 put(params, 12, 0);
                 status::OK
             }
