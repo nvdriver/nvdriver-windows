@@ -51,6 +51,8 @@ pub mod cache;
 mod channel_oracle_tests;
 #[cfg(test)]
 mod channel_rm_tests;
+#[cfg(test)]
+mod client_vram_tests;
 pub mod clock_log;
 pub mod control_access;
 pub mod control_lookup;
