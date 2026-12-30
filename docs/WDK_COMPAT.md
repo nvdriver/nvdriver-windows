@@ -11,7 +11,7 @@ Read this document before adding Windows OS-version checks, WDDM DDI version gat
 | Target Platform | Architecture | WDDM Baseline | Status |
 |---|---|---|---|
 | **Windows 11 (23H2 / 24H2+)** | `x86_64` (`x86_64-pc-windows-msvc`) | WDDM 3.1 / 3.2 | Primary target (Phase 1–4) |
-| **Windows 10 (22H2)** | `x86_64` (`x86_64-pc-windows-msvc`) | WDDM 2.7 | Planned compatibility target |
+| **Windows 10 (22H2)** | `x86_64` (`x86_64-pc-windows-msvc`) | WDDM 2.7 | Planned compatibility target. INF floor is build 19041 |
 | **Windows 11 ARM64** | `aarch64` (`aarch64-pc-windows-msvc`) | WDDM 3.1+ | Future PCIe ARM64 target |
 
 ---
@@ -46,6 +46,7 @@ Read this document before adding Windows OS-version checks, WDDM DDI version gat
 | Symbol / DDI | Minimum OS / WDDM | Fallback / Guard | Site |
 |---|---|---|---|
 | [IoOpenDriverRegistryKey](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-ioopendriverregistrykey) | Windows 10 version 1803 | Both target baselines export it. Stock 621.01 reads Parameters on builds above 17048. Legacy service-key fallback is suppressed on NT major ≥ 10 and build ≥ 25850. | DriverEntry, [settings](../kernel-wddm/src/driver_settings.rs) |
+| [ExAllocatePool2](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-exallocatepool2) | Windows 10 version 2004 (build 19041) | No fallback, so the INF installs from build 19041 (`NTamd64.10.0...19041`). Stock 621.47 installs from 17134 (its `nv_dispi.inf`). | Every pool allocation |
 | [RtlGetVersion](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-rtlgetversion), [ZwOpenKey](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-zwopenkey), [ZwQueryValueKey](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-zwqueryvaluekey) | Windows 2000 | Read-only at PASSIVE_LEVEL. The version test selects the stock registry path. Invalid or absent VPR settings retain the image default. | DriverEntry |
 | [KeInitializeMutex](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-keinitializemutex), [KeWaitForSingleObject](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-kewaitforsingleobject), [KeReleaseMutex](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-kereleasemutex) | Windows 2000 | Nonpaged KMUTEX initialized in AddDevice. The poller and reset DDIs take it at PASSIVE_LEVEL before the node spinlock. No wait in submission, interrupt or DPC paths. | [sync](../kernel-wddm/src/sync.rs) |
 | DxgkCbAcquireHandleData and DxgkCbReleaseHandleData | Version 5010h in the reference interface | Require the complete x64 pair through byte 12Fh and both callbacks. VidMm Open uses the typed release cookie at PASSIVE_LEVEL, outside all allocation and adapter locks. | [allocations](../kernel-wddm/src/dxgk/allocation.rs) |

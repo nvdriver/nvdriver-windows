@@ -3,7 +3,7 @@
 ## Target OS & WDDM Levels
 
 - **Primary test target:** Windows 11 24H2/25H2+ x64 (Build `26100` / `26300`), WDDM 3.2 (`FeatureScore = CF`).
-- **Minimum supported target:** Windows 10 x64 (WDDM 2.7+), AMD64 (`x86_64-pc-windows-msvc`).
+- **Minimum supported target:** Windows 10 x64 version 2004 or later (build 19041+, WDDM 2.7+), AMD64 (`x86_64-pc-windows-msvc`).
 
 ## Pure-Rust `.sys` Build Without C/C++
 

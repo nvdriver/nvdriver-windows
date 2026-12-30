@@ -21,10 +21,11 @@ DefaultDestDir = 13
 nvdriver_wddm.sys = 1
 
 [Manufacturer]
-; Windows 10 RS5 (1809 / 17763) and Windows 11 x64 (matches 621.47 OS build >= 17069 floor)
-%ProviderName% = NvDriverModels,NTamd64.10.0...17763
+; Windows 10 version 2004 (build 19041) or later and Windows 11 x64. Older builds do not export
+; ExAllocatePool2, which the image imports, so the driver cannot load there.
+%ProviderName% = NvDriverModels,NTamd64.10.0...19041
 
-[NvDriverModels.NTamd64.10.0...17763]
+[NvDriverModels.NTamd64.10.0...19041]
 ; Blackwell 2 (GB202 / GB203 -- primary RTX 5090 test target)
 %NV_RTX5090_DESC%   = NvDriver_WDDM_Install, PCI\VEN_10DE&DEV_2B85
 %NV_RTX5090D_DESC%  = NvDriver_WDDM_Install, PCI\VEN_10DE&DEV_2B87
