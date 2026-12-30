@@ -1,3 +1,5 @@
+extern crate std;
+
 use crate::rmapi::abi::{self, Abi};
 use crate::rmapi::server::control_info_in;
 
@@ -383,14 +385,23 @@ fn gsp_side_info_v2_layouts_follow_the_table() {
     }
 }
 
+/// Allocates a `GpuTable` in its own frame so tests holding multiple tables stay within
+/// the Windows default test-thread stack.
+#[inline(never)]
+fn boxed_gpu_table() -> std::boxed::Box<crate::rmapi::system::GpuTable> {
+    let mut table = std::boxed::Box::new(crate::rmapi::system::GpuTable::EMPTY);
+    table.init_in_place();
+    table
+}
+
 #[test]
 fn gpu_id_info_of_a_lone_gsp_gpu() {
     // stock 615 on the RTX 4090: gpuFlags 9 (IN_USE | BOOT_MASTER) and sliStatus 0x41 once a client holds a device
     use crate::rmapi::client::{self, SystemView};
     use crate::rmapi::gpu::GpuFacts;
-    use crate::rmapi::system::{Gpu, GpuTable};
+    use crate::rmapi::system::Gpu;
     use nv_win_abi::{CardInfo, PciInfo};
-    let mut table = GpuTable::new();
+    let mut table = boxed_gpu_table();
     let mut facts = GpuFacts::new(0x1920_00a1, 0x2684_10de, 0, 0xa1);
     facts.primary_device = true;
     let card = CardInfo {
@@ -430,7 +441,7 @@ fn gpu_id_info_of_a_lone_gsp_gpu() {
     let mut block = [0u8; 32];
     block[0..4].copy_from_slice(&0xd00u32.to_le_bytes());
     assert_eq!(
-        client::id_info_v2(&table, &mut block),
+        client::id_info_v2(&*table, &mut block),
         crate::rmapi::status::OK
     );
     assert_eq!(u32::from_le_bytes(block[4..8].try_into().unwrap()), 9);
@@ -476,7 +487,7 @@ fn gpu_id_info_mobile_flag_of_a_gsp_gpu() {
         flags(&v2)
     };
     let build = |mobile: bool| {
-        let mut table = GpuTable::new();
+        let mut table = boxed_gpu_table();
         let mut facts = GpuFacts::new(0x1920_00a1, 0x28a0_10de, 0, 0xa1);
         facts.mobile = mobile;
         table
