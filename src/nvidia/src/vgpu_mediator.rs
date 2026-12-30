@@ -964,6 +964,10 @@ pub struct VgpuSessionStats {
 /// entry's retry or refusal touches another. An entry goes when its own acknowledgment completes, when the guest
 /// acknowledges a newer one, or when a newer request is admitted, each of which shows the guest moved on from it.
 /// A request whose reply the queue cannot keep is refused before anything is written, so no owed reply is replaced.
+///
+/// Staged delivery (`1280-B1`, upstream `nvdriver#5034`): this PR intentionally introduces and unit-tests the
+/// queue and frame-validation primitives without altering `VgpuSession::service_message_doorbell` yet; wiring
+/// `RpcReplies` into the live doorbell path is deferred to the follow-up `1280-B2` sync (upstream `nvdriver#5073`).
 #[cfg_attr(not(test), allow(dead_code))]
 #[derive(Clone, Copy)]
 struct RpcReplies {
