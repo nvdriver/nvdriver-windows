@@ -14,10 +14,10 @@ use crate::rmapi::gpu::{GpuFacts, SystemProps};
 use crate::rmapi::nvml_ctrl::{
     reset_vbios_fan_tests, try_read_prom_vbios_fan_policies_into,
     try_read_prom_vbios_fan_tests_into, try_read_prom_vbios_power_topology_into,
-    try_read_prom_vbios_pwr_devices_into, try_read_prom_vbios_pwr_policy_table_into,
-    try_read_prom_vbios_volt_devices_into, try_read_prom_vbios_volt_policies_into,
-    VbiosFanPolicies, VbiosFanTests, VbiosPowerTopology, VbiosPwrDevices, VbiosPwrPolicyTable,
-    VbiosVoltDevices, VbiosVoltPolicies,
+    try_read_prom_vbios_pwr_devices_into, try_read_prom_vbios_pwr_equations_into,
+    try_read_prom_vbios_pwr_policy_table_into, try_read_prom_vbios_volt_devices_into,
+    try_read_prom_vbios_volt_policies_into, VbiosFanPolicies, VbiosFanTests, VbiosPowerTopology,
+    VbiosPwrDevices, VbiosPwrEquations, VbiosPwrPolicyTable, VbiosVoltDevices, VbiosVoltPolicies,
 };
 use crate::rmapi::power_log::PowerLog;
 use crate::rmapi::server::Caller;
@@ -109,6 +109,8 @@ pub struct GpuTable {
     volt_policies: [VbiosVoltPolicies; MAX_GPUS],
     /// Per-GPU VBIOS Power Sensors Table 2.0 (`BIT 'P'` slot `0x28`) decoded during setup (`0x2080a610`).
     pwr_devices: [VbiosPwrDevices; MAX_GPUS],
+    /// Per-GPU VBIOS Power Equation Table 1.0/2.0 (`BIT 'P'` v2 `+0x40`) decoded during setup (`0x2080a616`).
+    pwr_equations: [VbiosPwrEquations; MAX_GPUS],
     /// Per-GPU VBIOS Power Topology Table 2.0 (`BIT 'P'` v2 slot `0x3c`) decoded during setup (`0x2080a612`).
     pwr_topology: [VbiosPowerTopology; MAX_GPUS],
     /// Per-GPU VBIOS Power Policy Table 2.0 (`BIT 'P'` `+0x2c`) decoded during setup (`0x2080a618`).
@@ -153,6 +155,7 @@ impl GpuTable {
         volt_devices: [VbiosVoltDevices::EMPTY; MAX_GPUS],
         volt_policies: [VbiosVoltPolicies::EMPTY; MAX_GPUS],
         pwr_devices: [VbiosPwrDevices::EMPTY; MAX_GPUS],
+        pwr_equations: [VbiosPwrEquations::EMPTY; MAX_GPUS],
         pwr_topology: [VbiosPowerTopology::EMPTY; MAX_GPUS],
         pwr_policy_tables: [const { VbiosPwrPolicyTable::EMPTY }; MAX_GPUS],
         fan_policies: [VbiosFanPolicies::EMPTY; MAX_GPUS],
@@ -197,6 +200,9 @@ impl GpuTable {
         for devices in &mut self.pwr_devices {
             devices.reset();
         }
+        for eqs in &mut self.pwr_equations {
+            eqs.reset();
+        }
         for topo in &mut self.pwr_topology {
             topo.reset();
         }
@@ -236,6 +242,7 @@ impl GpuTable {
             volt_devices: [VbiosVoltDevices::EMPTY; MAX_GPUS],
             volt_policies: [VbiosVoltPolicies::EMPTY; MAX_GPUS],
             pwr_devices: [VbiosPwrDevices::EMPTY; MAX_GPUS],
+            pwr_equations: [VbiosPwrEquations::EMPTY; MAX_GPUS],
             pwr_topology: [VbiosPowerTopology::EMPTY; MAX_GPUS],
             pwr_policy_tables: [const { VbiosPwrPolicyTable::EMPTY }; MAX_GPUS],
             fan_policies: [VbiosFanPolicies::EMPTY; MAX_GPUS],
@@ -283,6 +290,7 @@ impl GpuTable {
         self.volt_devices[slot].reset();
         self.volt_policies[slot].reset();
         self.pwr_devices[slot].reset();
+        self.pwr_equations[slot].reset();
         self.pwr_topology[slot].reset();
         self.pwr_policy_tables[slot].reset();
         self.fan_policies[slot].reset();
@@ -322,6 +330,7 @@ impl GpuTable {
         self.volt_devices[slot].reset();
         self.volt_policies[slot].reset();
         self.pwr_devices[slot].reset();
+        self.pwr_equations[slot].reset();
         self.pwr_topology[slot].reset();
         self.pwr_policy_tables[slot].reset();
         self.fan_policies[slot].reset();
@@ -743,6 +752,26 @@ impl GpuTable {
         self.pwr_devices[slot]
             .is_valid()
             .then_some(&self.pwr_devices[slot])
+    }
+    /// Decodes VBIOS Power Equation Table 1.0/2.0 (`BIT 'P'` v2 `+0x40`) into the per-GPU slot
+    /// for `gpu_id`, failing closed and clearing the slot on any read or format error.
+    pub fn refresh_pwr_equations(
+        &mut self,
+        gpu_id: u32,
+        pri: bool,
+        try_rd32: impl FnMut(u64) -> Option<u32>,
+    ) -> bool {
+        let Some(slot) = self.slot_of_gpu(gpu_id) else {
+            return false;
+        };
+        try_read_prom_vbios_pwr_equations_into(try_rd32, pri, &mut self.pwr_equations[slot])
+    }
+    /// The decoded VBIOS Power Equation Table 1.0/2.0 of `gpu_id`, or `None` when none is loaded.
+    pub fn pwr_equations(&self, gpu_id: u32) -> Option<&VbiosPwrEquations> {
+        let slot = self.slot_of_gpu(gpu_id)?;
+        self.pwr_equations[slot]
+            .is_valid()
+            .then_some(&self.pwr_equations[slot])
     }
     /// Decodes VBIOS Power Topology Table 2.0 (`BIT 'P'` v2 slot `0x3c`) into the per-GPU slot
     /// for `gpu_id`, failing closed and clearing the slot on any read or format error.

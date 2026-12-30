@@ -3287,6 +3287,8 @@ pub struct GpuFacts {
     pub vbios_ina3221: Option<crate::rmapi::nvml_ctrl::VbiosIna3221>,
     /// VBIOS Power Sensors Table 2.0 (`BIT 'P'` `+0x28`) decoded for `0x2080a610`.
     pub vbios_pwr_devices: Option<&'static crate::rmapi::nvml_ctrl::VbiosPwrDevices>,
+    /// VBIOS Power Equation Table 1.0/2.0 (`BIT 'P'` `+0x40`) decoded for `0x2080a616`.
+    pub vbios_pwr_equations: Option<&'static crate::rmapi::nvml_ctrl::VbiosPwrEquations>,
     pub live_gpu_util_pct: u32,
     pub live_mem_util_pct: u32,
     /// Encoder and decoder utilisation of the GV100 idle counters.
@@ -3302,6 +3304,9 @@ pub struct GpuFacts {
     /// VBIOS ([`crate::rmapi::nvml_ctrl::read_prom_vbios_volt3x_built`]); `None` when not
     /// read or not modelled. Decides the `0x20802605` reply.
     pub vbios_volt3x_built: Option<bool>,
+    /// Active VOLT 3.x Voltage Rail Table 1.0 mask (`BIT 'P'` v2 slot `0x68`,
+    /// [`crate::rmapi::nvml_ctrl::try_read_prom_vbios_volt_rail_mask`]) for `0x2080b213`.
+    pub vbios_volt_rail_mask: Option<u32>,
     /// The `0x20802605` reply of the legacy volt load
     /// ([`crate::rmapi::nvml_ctrl::read_prom_volt_legacy_block`]), read only when
     /// `vbios_volt3x_built` is `Some(false)`.
@@ -3695,6 +3700,7 @@ impl GpuFacts {
             vbios_no_pwr_limit: false,
             vbios_ina3221: None,
             vbios_pwr_devices: None,
+            vbios_pwr_equations: None,
             live_gpu_util_pct: 0,
             live_mem_util_pct: 0,
             live_video_util: Default::default(),
@@ -3708,6 +3714,7 @@ impl GpuFacts {
             vbios_volt_pwm: None,
             vbios_gm107_gpc_volt: None,
             vbios_volt3x_built: None,
+            vbios_volt_rail_mask: None,
             volt_legacy_block: None,
             vbios_fan_cooler_built: None,
             vbios_fan_policies: None,
@@ -18039,6 +18046,14 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             CMD_PERF_GET_PERF_DECREASE_INFO_A014 => {
                 crate::rmapi::nvml_ctrl::perf_get_perf_decrease_info_a014(params)
             }
+            // GM107: without these two NVML prints no "Clocks Event Reasons" (`maxwell_limits`).
+            ctrl_ext4::CMD_CLK_9014 if matches!(gpu.arch(), [0x110, 7, _]) => {
+                crate::rmapi::maxwell_limits::clock_of_domain(params)
+            }
+            ctrl_ext4::CMD_PERF_A079 if crate::rmapi::maxwell_limits::rated_khz(gpu).is_some() => {
+                let rated = crate::rmapi::maxwell_limits::rated_khz(gpu).unwrap_or_default();
+                crate::rmapi::maxwell_limits::limits_status(rated, params)
+            }
             // GP100 (recorded board): NVIDIA's answer (`gp100_clock_domains::PSTATES_A060_WORDS`).
             CMD_PERF_GET_PSTATES20_BOOST if is_gp100_recorded_board(gpu) => {
                 if crate::gpu::gp100_clock_domains::pstates_a060(params) {
@@ -18186,6 +18201,14 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                     None => status::NOT_SUPPORTED,
                 }
             }
+            ctrl_ext4::CMD_PMGR_A616 => match gpu.vbios_pwr_equations {
+                Some(eqs) => crate::rmapi::nvml_ctrl::pmgr_pwr_equations_info(eqs, params),
+                None => match self.gpus.pwr_equations(entry.gpu_id) {
+                    Some(eqs) => crate::rmapi::nvml_ctrl::pmgr_pwr_equations_info(eqs, params),
+                    None => ctrl_ext4::dispatch(ctrl_ext4::CMD_PMGR_A616, params)
+                        .unwrap_or(status::NOT_SUPPORTED),
+                },
+            },
             CMD_PMGR_PWR_MONITOR_GET_INFO => match gpu.vbios_pwr_topology {
                 Some(_) => crate::rmapi::nvml_ctrl::pmgr_pwr_monitor_info_for_gpu(gpu, params),
                 None => crate::rmapi::nvml_ctrl::pmgr_pwr_monitor_info_with_topology(
@@ -20585,6 +20608,10 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                     params,
                 ),
             },
+            // `_nv058691rm` (`0x2080b213`, 1036 B): VOLT 3.x Voltage Rail Table 1.0 control.
+            ctrl_ext2::CMD_VOLT_B2_B213 => {
+                crate::rmapi::nvml_ctrl::volt_rails_get_control_for_gpu(gpu, params)
+            }
             // `_nv017863rm` and `_nv017864rm`: is a virtual head active, and is there one. Only a vGPU makes a head
             // active, and nvdriver runs none.
             ctrl_ext8::CMD_SUBBIN_0110 if gpu.has_virtual_heads() && params.len() == 1 => {

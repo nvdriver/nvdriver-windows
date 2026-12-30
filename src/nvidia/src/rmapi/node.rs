@@ -7720,6 +7720,43 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         self.gpus.refresh_volt_policies(gpu_id, pri, rd32)
     }
 
+    /// Decodes the active VOLT 3.x Voltage Rail Table 1.0 mask (`BIT 'P'` v2 slot `0x68`)
+    /// from PROM for `minor` during GPU setup so `0x2080b213` serves the board's rails.
+    /// Clears any stale mask and fails closed on read/format error.
+    pub fn gpu_attach_volt_rail_mask(
+        &mut self,
+        minor: u32,
+        pri: bool,
+        rd32: impl FnMut(u64) -> Option<u32>,
+    ) -> bool {
+        let Some(gpu_id) = self.gpus.gpu_id_of_minor(minor) else {
+            return false;
+        };
+        let mask = crate::rmapi::nvml_ctrl::try_read_prom_vbios_volt_rail_mask(pri, rd32);
+        if let Some(facts) = self.gpus.facts_mut(gpu_id) {
+            facts.vbios_volt_rail_mask = mask;
+        }
+        mask.is_some()
+    }
+
+    /// Decodes VBIOS Power Equation Table 1.0/2.0 (`BIT 'P'` `+0x40`) from PROM for `minor`
+    /// during GPU setup so `0x2080a616` serves the board's equations without manual field assignment.
+    /// Clears any stale reference on `GpuFacts` and fails closed on read/format error.
+    pub fn gpu_attach_pwr_equations(
+        &mut self,
+        minor: u32,
+        pri: bool,
+        rd32: impl FnMut(u64) -> Option<u32>,
+    ) -> bool {
+        let Some(gpu_id) = self.gpus.gpu_id_of_minor(minor) else {
+            return false;
+        };
+        if let Some(facts) = self.gpus.facts_mut(gpu_id) {
+            facts.vbios_pwr_equations = None;
+        }
+        self.gpus.refresh_pwr_equations(gpu_id, pri, rd32)
+    }
+
     /// The values the adapter read from [`ATTACH_REGISTERS`], in that order.
     pub fn gpu_attach_registers(
         &mut self,

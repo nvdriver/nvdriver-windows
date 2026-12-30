@@ -3010,6 +3010,8 @@ unsafe fn start_runtime(
         ctx.rm_server
             .probe_vbios_volt_policies(ctx.adapter.bar0.size, &prom_mmio);
         ctx.rm_server
+            .probe_vbios_volt_rail_mask(ctx.adapter.bar0.size, &prom_mmio);
+        ctx.rm_server
             .probe_vbios_pwr_devices(ctx.adapter.bar0.size, &prom_mmio);
         if matches!(
             identity.arch_family,
@@ -3020,6 +3022,8 @@ unsafe fn start_runtime(
             ctx.rm_server
                 .probe_vbios_pwr_topology(ctx.adapter.bar0.size, &prom_mmio);
             ctx.rm_server
+                .probe_vbios_pwr_equations(ctx.adapter.bar0.size, &prom_mmio);
+            ctx.rm_server
                 .probe_vbios_pwr_policy_table(ctx.adapter.bar0.size, &prom_mmio);
             ctx.rm_server
                 .probe_vbios_fan_policies(ctx.adapter.bar0.size, &prom_mmio);
@@ -3027,6 +3031,7 @@ unsafe fn start_runtime(
                 .probe_vbios_fan_tests(false, ctx.adapter.bar0.size, &prom_mmio);
         } else {
             ctx.rm_server.reset_vbios_pwr_topology();
+            ctx.rm_server.reset_vbios_pwr_equations();
             ctx.rm_server.reset_vbios_pwr_policy_table();
             ctx.rm_server.reset_vbios_fan_policies();
             ctx.rm_server.reset_vbios_fan_tests();
