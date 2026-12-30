@@ -266,6 +266,11 @@ pub const fn is_tgsp_anchor(wpr_read: u32, wpr_write: u32) -> bool {
 }
 
 /// Read-only diagnostic snapshot of Ada `AD10x` TPC floorsweeping and `RECONFIG` state.
+///
+/// `valid == true` indicates that the top-level Ada die ID, `RECONFIG_PLM`, and
+/// `STATUS_OPT_GPC` registers were read cleanly. Per-GPC register read failures or PRI faults
+/// do not invalidate the top-level probe, but leave the failing GPC excluded from writes and
+/// record its bit in `unreadable_gpc_mask` so callers can detect incomplete counts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AdaTpcProbe {
     pub valid: bool,
@@ -278,6 +283,10 @@ pub struct AdaTpcProbe {
     pub physical_tpcs: u16,
     pub active_tpcs: u16,
     pub target_gpc_mask: u16,
+    /// Bitmask of enabled GPCs skipped because one or more per-GPC registers failed to read or
+    /// returned a PRI fault (`0xbad.....` / `u32::MAX`). Non-zero means `active_tpcs` /
+    /// `candidate_tpcs` may be incomplete; those GPCs are strictly excluded from writes.
+    pub unreadable_gpc_mask: u16,
     pub plm: u32,
     pub status_opt_gpc: u32,
     pub orig_ovr: [u8; ADA_MAX_GPCS],
@@ -297,6 +306,7 @@ impl AdaTpcProbe {
             physical_tpcs: 0,
             active_tpcs: 0,
             target_gpc_mask: 0,
+            unreadable_gpc_mask: 0,
             plm: 0,
             status_opt_gpc: 0,
             orig_ovr: [0; ADA_MAX_GPCS],
@@ -307,8 +317,10 @@ impl AdaTpcProbe {
 
 /// Strictly read-only probe of Ada Lovelace (`AD102`–`AD107`) `RECONF`-cut TPC state.
 ///
-/// Performs zero register writes and is safe to call on every boot. On non-Ada GPUs
-/// or PRI/bus read failures, returns `AdaTpcProbe { valid: false, .. }`.
+/// Performs zero register writes and is safe to call on every boot. On non-Ada GPUs or
+/// top-level PRI/bus read failures (`PMC_BOOT_42`, `RECONFIG_PLM`, `STATUS_OPT_GPC`), returns
+/// `AdaTpcProbe { valid: false, .. }`. Per-GPC read failures leave `valid: true` for the
+/// readable GPCs while recording every skipped GPC in `unreadable_gpc_mask`.
 pub fn probe_ada_tpc_reconfig<R: RegisterIo>(regs: &mut R) -> AdaTpcProbe {
     let mut out = AdaTpcProbe::empty();
     let Ok(boot42) = regs.read32(PMC_BOOT_42) else {
@@ -356,10 +368,12 @@ pub fn probe_ada_tpc_reconfig<R: RegisterIo>(regs: &mut R) -> AdaTpcProbe {
         let phys_mask = (1u32 << width) - 1;
 
         let Ok(status) = regs.read32(status_opt_tpc_gpc_reg(g)) else {
+            out.unreadable_gpc_mask |= 1u16 << g;
             g += 1;
             continue;
         };
         if is_bad_read(status) {
+            out.unreadable_gpc_mask |= 1u16 << g;
             g += 1;
             continue;
         }
@@ -374,6 +388,7 @@ pub fn probe_ada_tpc_reconfig<R: RegisterIo>(regs: &mut R) -> AdaTpcProbe {
             regs.read32(ctrl_opt_tpc_gpc_reg(g)),
             regs.read32(gpc_ovr_reg(g)),
         ) else {
+            out.unreadable_gpc_mask |= 1u16 << g;
             g += 1;
             continue;
         };
@@ -384,6 +399,7 @@ pub fn probe_ada_tpc_reconfig<R: RegisterIo>(regs: &mut R) -> AdaTpcProbe {
             || is_bad_read(ctrl)
             || is_bad_read(ovr)
         {
+            out.unreadable_gpc_mask |= 1u16 << g;
             g += 1;
             continue;
         }
@@ -663,6 +679,10 @@ impl AdaTpcOvrHandoff {
 
     /// Probes Ada `RECONF` state and, if eligible and `RECONFIG_PLM` is open, executes
     /// **Phase 1 (pre-booter arm)** before GSP-RM launches.
+    ///
+    /// If a previous attempt left unverified overrides pending cleanup (`needs_restore_on_unload`),
+    /// attempts to restore the saved stock `GPC_OVR` values first; if restoration still fails,
+    /// preserves the pending cleanup state intact and returns `AdaTpcArmResult::BusError`.
     pub fn arm<R: RegisterIo>(
         &mut self,
         regs: &mut R,
@@ -670,6 +690,9 @@ impl AdaTpcOvrHandoff {
         drop_delay_ms: u16,
         restore_delay_ms: u16,
     ) -> AdaTpcArmResult {
+        if self.needs_restore_on_unload() && !self.try_restore_orig(regs, self.gpc_count as usize) {
+            return AdaTpcArmResult::BusError;
+        }
         self.clear();
         let probe = probe_ada_tpc_reconfig(regs);
         if !probe.valid {
@@ -681,6 +704,9 @@ impl AdaTpcOvrHandoff {
             return AdaTpcArmResult::BusError;
         }
         if probe.candidate_tpcs == 0 {
+            if probe.unreadable_gpc_mask != 0 {
+                return AdaTpcArmResult::BusError;
+            }
             if probe.already_overridden_tpcs > 0 {
                 return AdaTpcArmResult::AlreadyUnlocked {
                     die_id: probe.die_id,
@@ -1342,5 +1368,75 @@ mod tests {
         assert_eq!(regs2.ovr[1], 0);
         assert_eq!(regs2.ovr[2], 0);
         assert!(!handoff2.needs_restore_on_unload());
+    }
+
+    #[test]
+    fn arm_retry_after_failed_rollback_preserves_pending_cleanup() {
+        let ms = |m: u64| m * 1_000_000;
+        let mut regs = MockAdaRegs::new(DIE_AD107, 0xffff_ffff);
+        regs.reconf[0] = 1 << 1;
+        let mut handoff = AdaTpcOvrHandoff::inactive();
+        assert!(matches!(
+            handoff.arm(&mut regs, ms(0), 335, 1),
+            AdaTpcArmResult::Armed { .. }
+        ));
+        regs.ignore_ovr_writes = true;
+        assert!(matches!(
+            handoff.step(&mut regs, TGSP_TIMEOUT_NS),
+            Some(AdaTpcHandoffEvent::RolledBack {
+                reason: AdaTpcRollbackReason::TgspTimeout,
+                ..
+            })
+        ));
+        assert!(handoff.needs_restore_on_unload());
+        assert_eq!(regs.ovr[0], 1 << 1);
+
+        // Retrying arm() while rollback writes still fail must refuse with BusError and keep
+        // pending cleanup intact rather than clearing orig_ovr or reporting AlreadyUnlocked.
+        assert_eq!(
+            handoff.arm(&mut regs, ms(1000), 335, 1),
+            AdaTpcArmResult::BusError
+        );
+        assert!(handoff.needs_restore_on_unload());
+        assert_eq!(regs.ovr[0], 1 << 1);
+
+        // Once writes recover, retrying arm() restores stock orig_ovr first and arms cleanly.
+        regs.ignore_ovr_writes = false;
+        assert!(matches!(
+            handoff.arm(&mut regs, ms(2000), 335, 1),
+            AdaTpcArmResult::Armed {
+                candidate_tpcs: 1,
+                ..
+            }
+        ));
+        assert!(handoff.needs_restore_on_unload());
+        assert!(handoff.restore_stock_after_halt(&mut regs));
+        assert_eq!(regs.ovr[0], 0);
+        assert!(!handoff.needs_restore_on_unload());
+    }
+
+    #[test]
+    fn per_gpc_read_fault_marks_unreadable_mask_and_refuses_arm() {
+        let ms = |m: u64| m * 1_000_000;
+        let mut regs = MockAdaRegs::new(DIE_AD107, 0xffff_ffff);
+        // Only GPC 1 holds a RECONF candidate, and its STATUS register returns a PRI fault.
+        regs.reconf[1] = 1 << 0;
+        regs.raw_override = Some((status_opt_tpc_gpc_reg(1), 0xbadf_1100));
+
+        let probe = probe_ada_tpc_reconfig(&mut regs);
+        assert!(probe.valid);
+        assert_eq!(probe.unreadable_gpc_mask, 1u16 << 1);
+        assert_eq!(probe.candidate_tpcs, 0);
+        assert_eq!(probe.target_gpc_mask, 0);
+
+        // arm() must report BusError rather than misleadingly returning NoCandidates, and must not
+        // write any GPC_OVR register.
+        let mut handoff = AdaTpcOvrHandoff::inactive();
+        assert_eq!(
+            handoff.arm(&mut regs, ms(0), 335, 1),
+            AdaTpcArmResult::BusError
+        );
+        assert_eq!(regs.ovr[1], 0);
+        assert!(!handoff.needs_restore_on_unload());
     }
 }
