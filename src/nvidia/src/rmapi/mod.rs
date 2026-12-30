@@ -391,6 +391,7 @@ pub struct RmServer {
     vbios_volt_policies: nvml_ctrl::VbiosVoltPolicies,
     vbios_pwr_devices: nvml_ctrl::VbiosPwrDevices,
     vbios_pwr_topology: nvml_ctrl::VbiosPowerTopology,
+    vbios_pwr_policy_table: nvml_ctrl::VbiosPwrPolicyTable,
     vbios_nvdec_caps: Option<[u8; providers::nvdec_caps::TABLE_BYTES]>,
     clients: [RmClient; MAX_CLIENTS],
     objects: [RmObjectEntry; MAX_OBJECTS],
@@ -447,6 +448,7 @@ impl RmServer {
             vbios_volt_policies: nvml_ctrl::VbiosVoltPolicies::EMPTY,
             vbios_pwr_devices: nvml_ctrl::VbiosPwrDevices::EMPTY,
             vbios_pwr_topology: nvml_ctrl::VbiosPowerTopology::EMPTY,
+            vbios_pwr_policy_table: nvml_ctrl::VbiosPwrPolicyTable::EMPTY,
             vbios_nvdec_caps: None,
             clients: [RmClient::EMPTY; MAX_CLIENTS],
             objects: [RmObjectEntry::empty(); MAX_OBJECTS],
@@ -494,6 +496,7 @@ impl RmServer {
         self.vbios_volt_policies.reset();
         self.vbios_pwr_devices.reset();
         self.vbios_pwr_topology.reset();
+        self.vbios_pwr_policy_table.reset();
         self.vbios_nvdec_caps = None;
     }
 
@@ -675,6 +678,35 @@ impl RmServer {
         self.vbios_pwr_topology.reset();
     }
 
+    /// Decodes VBIOS Power Policy Table 2.0 (`BIT 'P'` `+0x2c`) from BAR0 PROM
+    /// (`0x0030_0000`) during adapter start so `0x2080_a618` serves the decoded board table.
+    /// Fails closed and resets the cached table on read or format error.
+    #[inline(never)]
+    pub fn probe_vbios_pwr_policy_table(
+        &mut self,
+        bar0_size: u64,
+        mmio: &impl crate::gpu::MmioAccess,
+    ) -> bool {
+        if bar0_size < crate::gpu::prom_vbios::PROM_MIN_BAR0_BYTES {
+            self.vbios_pwr_policy_table.reset();
+            return false;
+        }
+        nvml_ctrl::try_read_prom_vbios_pwr_policy_table_into(
+            |addr| {
+                let end = addr.checked_add(4)?;
+                let off = u32::try_from(addr).ok()?;
+                (end <= bar0_size).then(|| mmio.read32(off))
+            },
+            true,
+            &mut self.vbios_pwr_policy_table,
+        )
+    }
+
+    /// Clears any cached VBIOS Power Policy Table 2.0 without touching BAR0 PROM.
+    pub fn reset_vbios_pwr_policy_table(&mut self) {
+        self.vbios_pwr_policy_table.reset();
+    }
+
     /// Decodes VBIOS Voltage Policy Table 1.0 (`BIT 'P'` v2 slot `0x70`) from BAR0 PROM
     /// (`0x0030_0000`) during adapter start so `0x2080_b209` serves the decoded table.
     /// Fails closed and resets the cached table on read or format error.
@@ -762,6 +794,7 @@ impl RmServer {
         self.vbios_volt_policies.reset();
         self.vbios_pwr_devices.reset();
         self.vbios_pwr_topology.reset();
+        self.vbios_pwr_policy_table.reset();
         self.vbios_nvdec_caps = None;
         self.registration.remove();
     }
@@ -2091,6 +2124,16 @@ impl RmServer {
         {
             return nvml_ctrl::pmgr_pwr_monitor_info_with_topology(
                 Some(&self.vbios_pwr_topology),
+                params,
+            );
+        }
+        if cmd == gpu::CMD_PMGR_PWR_POLICY_GET_INFO
+            && self.vbios_pwr_policy_table.is_valid()
+            && !(params.len() != nvml_ctrl::LEN_PMGR_PWR_POLICY_GET_INFO
+                && identity.is_some_and(|id| id.gsp_firmware.is_some()))
+        {
+            return nvml_ctrl::pmgr_pwr_policy_info_with_vbios(
+                &self.vbios_pwr_policy_table,
                 params,
             );
         }
@@ -9418,6 +9461,84 @@ pub(crate) mod tests {
                 c,
                 s,
                 gpu::CMD_PMGR_PWR_MONITOR_GET_INFO,
+                &mut after_stop
+            ),
+            NvStatus::NOT_SUPPORTED
+        );
+        assert!(after_stop.iter().all(|&b| b == 0x55));
+    }
+
+    #[test]
+    fn rm_server_probes_and_serves_vbios_pwr_policy_table_0x2080a618() {
+        struct PromMmio([u8; 0x1000]);
+        impl crate::gpu::MmioAccess for PromMmio {
+            fn read32(&self, offset: u32) -> u32 {
+                let Some(off) = offset.checked_sub(0x30_0000).map(|o| o as usize) else {
+                    return 0;
+                };
+                if off + 4 > self.0.len() {
+                    return 0;
+                }
+                crate::le::idx::u32(&self.0, off)
+            }
+            fn write32(&mut self, _offset: u32, _value: u32) {}
+        }
+
+        let mut rom = [0u8; 0x1000];
+        rom[0x100..0x10c].copy_from_slice(&[0xff, 0xb8, b'B', b'I', b'T', 0, 0, 1, 12, 6, 1, 0]);
+        rom[0x10b] = 0u8.wrapping_sub(rom[0x100..0x10b].iter().copied().fold(0, u8::wrapping_add));
+        rom[0x10c..0x112].copy_from_slice(&[b'P', 2, 0x9c, 0, 0, 2]);
+        rom[0x22c..0x230].copy_from_slice(&0x0400u32.to_le_bytes());
+        // Minimal valid Power Policy Table 2.0: header (31 B), 1 TOTAL_GPU entry (41 B), 0 rels.
+        rom[0x400..0x40f]
+            .copy_from_slice(&[0x20, 31, 41, 1, 0, 0, 0, 4, 0, 0, 0xff, 0, 0, 0xff, 0xff]);
+        let e = 0x400 + 31;
+        rom[e] = 0x01; // class 1 (TOTAL_GPU)
+        rom[e + 1] = 2; // chIdx
+        for (k, w) in [26_500u32, 53_000, 53_000, 1, 0x1770]
+            .into_iter()
+            .enumerate()
+        {
+            crate::le::idx::put_u32(&mut rom, e + 2 + 4 * k, w);
+        }
+
+        let mmio = PromMmio(rom);
+        let mut srv = std::boxed::Box::new(RmServer::new());
+        let c = srv
+            .alloc_object(0, 0, 0, rm_class::NV01_ROOT_CLIENT)
+            .unwrap();
+        let d = srv
+            .alloc_object(c, c, 0x0080_0001, rm_class::NV01_DEVICE_0)
+            .unwrap();
+        let s = srv
+            .alloc_object(c, d, 0x2080_0001, rm_class::NV20_SUBDEVICE_0)
+            .unwrap();
+
+        let mut out = std::vec![0xa5u8; nvml_ctrl::LEN_PMGR_PWR_POLICY_GET_INFO];
+        assert_eq!(
+            srv.dispatch_control_params(None, c, s, gpu::CMD_PMGR_PWR_POLICY_GET_INFO, &mut out),
+            NvStatus::NOT_SUPPORTED
+        );
+        assert!(out.iter().all(|&b| b == 0xa5));
+
+        assert!(srv.probe_vbios_pwr_policy_table(0x40_0000, &mmio));
+        assert_eq!(
+            srv.dispatch_control_params(None, c, s, gpu::CMD_PMGR_PWR_POLICY_GET_INFO, &mut out),
+            NvStatus::OK
+        );
+        assert_eq!(crate::le::idx::u32(&out, 0x0000), 0x120);
+        assert_eq!(crate::le::idx::u32(&out, 0x0004), 0x1);
+        assert_eq!(crate::le::idx::u32(&out, 0x0060), 26_500);
+        assert_eq!(crate::le::idx::u32(&out, 0x0064), 53_000);
+
+        srv.unregister_gpu();
+        let mut after_stop = std::vec![0x55u8; nvml_ctrl::LEN_PMGR_PWR_POLICY_GET_INFO];
+        assert_eq!(
+            srv.dispatch_control_params(
+                None,
+                c,
+                s,
+                gpu::CMD_PMGR_PWR_POLICY_GET_INFO,
                 &mut after_stop
             ),
             NvStatus::NOT_SUPPORTED

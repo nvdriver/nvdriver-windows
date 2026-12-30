@@ -303,6 +303,7 @@ pub const CMD_PMGR_PWR_MONITOR_GET_INFO: u32 = 0x2080_a612;
 pub const CMD_PMGR_PWR_MONITOR_GET_STATUS: u32 = 0x2080_a613;
 pub const CMD_PMGR_PWR_POLICY_GET_INFO: u32 = 0x2080_a618;
 pub const CMD_PMGR_PWR_POLICY_GET_CONTROL: u32 = 0x2080_a61a;
+pub const CMD_PMGR_PWR_POLICY_IDX_INFO_GET: u32 = ctrl_ext4::CMD_PMGR_A61C;
 pub const CMD_PMGR_PWR_POLICY_IDX_LIMIT_ARB_INPUT_GET_CLIENT: u32 = 0x2080_a61d;
 pub const CMD_PMGR_PWR_POLICY_IDX_LIMIT_ARB_INPUT_GET: u32 = 0x2080_a61f;
 pub const CMD_PMGR_PWR_POLICY_IDX_LIMIT_ARB_INPUT_SET: u32 = 0x2080_e61e;
@@ -3199,6 +3200,9 @@ pub struct GpuFacts {
     /// unsupported so GV100 keeps its prior reply.
     pub vbios_pwr_topology:
         Option<crate::rmapi::nvml_ctrl::VbiosTableRef<crate::rmapi::nvml_ctrl::VbiosPowerTopology>>,
+    /// Decoded VBIOS Power Policy Table 2.0 (`BIT 'P'` `+0x2c`) for `0x2080a618`;
+    /// `None` keeps the board-limits reply.
+    pub vbios_pwr_policy_table: Option<&'static crate::rmapi::nvml_ctrl::VbiosPwrPolicyTable>,
     /// Decoded VBIOS Voltage Policy Table 1.0 (`BIT 'P'` v2 slot `0x70`) for `0x2080b209`;
     /// `None` keeps `NOT_SUPPORTED`.
     pub vbios_volt_policies:
@@ -3645,6 +3649,7 @@ impl GpuFacts {
             vbios_thermal_channel: None,
             vbios_volt_devices: None,
             vbios_pwr_topology: None,
+            vbios_pwr_policy_table: None,
             vbios_volt_policies: None,
             gp100_pdi: None,
             vbios_chip_sku: [0; 4],
@@ -4204,8 +4209,28 @@ impl GpuFacts {
         }
     }
 
+    /// Activation: decodes VBIOS Power Policy Table 2.0 (`BIT 'P'` `+0x2c`) into `slot`
+    /// and publishes it on success, or clears `self.vbios_pwr_policy_table` when absent or invalid.
+    #[inline(never)]
+    pub fn refresh_pwr_policy_table(
+        &mut self,
+        pri: bool,
+        try_rd32: impl FnMut(u64) -> Option<u32>,
+        slot: &'static mut crate::rmapi::nvml_ctrl::VbiosPwrPolicyTable,
+    ) -> bool {
+        self.vbios_pwr_policy_table = None;
+        if crate::rmapi::nvml_ctrl::try_read_prom_vbios_pwr_policy_table_into(try_rd32, pri, slot)
+            && slot.is_valid()
+        {
+            self.vbios_pwr_policy_table = Some(slot);
+            true
+        } else {
+            false
+        }
+    }
+
     /// Whether this board answers `0x20809001`, `0x20809004`, `0x20809019`, `0x20809064`,
-    /// `0x2080a026`, `0x2080a060` and `0x2080a0a4`/`a6`/`a7`/`a8` in stock's 2x domains. NVML
+    /// `0x2080a026`, `0x2080a060` and `0x2080a0a4`/`a6`/`a7`/`a8`/`a9` in stock's 2x domains. NVML
     /// joins these by domain and row position, so all of them ask this one question. `0x2080a026`
     /// answers from `vbios_clocks`, so that record must agree with the virtual P-states of the
     /// others. `0x20809019` holds the GPC mask, so that must have been read. `0x2080a097` follows
@@ -5114,6 +5139,7 @@ fn tesla_clock_table(gpu: &GpuFacts, cmd: u32, params: &mut [u8]) -> Option<NvSt
         CMD_PERF_VPSTATES_GET_CONTROL => nvml::perf_vpstates_control_tesla(clocks, params),
         CMD_PERF_PSTATES_GET_INFO => nvml::perf_pstates_info_tesla(clocks, params),
         CMD_PERF_PSTATES_GET_STATUS => nvml::perf_pstates_status_tesla(clocks, params),
+        ctrl_ext4::CMD_PERF_A0A9 => nvml::perf_pstates_control_tesla(clocks, params),
         CMD_PERF_GET_PSTATES20_BOOST => nvml::perf_pstates20_boost_tesla(params),
         _ => return None,
     })
@@ -17257,6 +17283,7 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             | CMD_PERF_VPSTATES_GET_CONTROL
             | CMD_PERF_PSTATES_GET_INFO
             | CMD_PERF_PSTATES_GET_STATUS
+            | ctrl_ext4::CMD_PERF_A0A9
             | CMD_PERF_GET_PSTATES20_BOOST
                 if gpu.tesla_clocks().is_some() =>
             {
@@ -17303,6 +17330,12 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 } else {
                     status::INVALID_PARAM_STRUCT
                 }
+            }
+            ctrl_ext4::CMD_CLK_901F
+                if gpu.is_physical()
+                    && let Some(clocks) = gpu.tesla_clocks().filter(|c| c.clk_progs_read) =>
+            {
+                crate::rmapi::nvml_ctrl::clk_progs_control_tesla(clocks, params)
             }
             ctrl_ext4::CMD_CLK_90A0 if gpu.is_physical() && gpu.has_tesla_clocks() => {
                 if let Some(clocks) = gpu
@@ -17414,6 +17447,7 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             }
             CMD_PMGR_PWR_POLICY_GET_INFO
             | CMD_PMGR_PWR_POLICY_GET_CONTROL
+            | CMD_PMGR_PWR_POLICY_IDX_INFO_GET
             | CMD_PMGR_PWR_POLICY_IDX_LIMIT_ARB_INPUT_GET_CLIENT
             | CMD_PMGR_PWR_POLICY_IDX_LIMIT_ARB_INPUT_GET
             | CMD_PMGR_PWR_POLICY_IDX_LIMIT_ARB_INPUT_SET
@@ -17425,8 +17459,25 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 crate::rmapi::nvml_ctrl::gp100_pcie_pwr_policy_info(gpu.pwr_limits(), params)
             }
             CMD_PMGR_PWR_POLICY_GET_INFO => {
+                let explicit = gpu.vbios_pwr_policy_table.filter(|t| t.is_valid());
                 let limits = gpu.pwr_limits();
-                crate::rmapi::nvml_ctrl::pmgr_pwr_policy_info_for_limits(limits, params)
+                match explicit.or_else(|| self.gpus.pwr_policy_table(entry.gpu_id)) {
+                    Some(table) => {
+                        crate::rmapi::nvml_ctrl::pmgr_pwr_policy_info_with_vbios(table, params)
+                    }
+                    None => {
+                        crate::rmapi::nvml_ctrl::pmgr_pwr_policy_info_for_limits(limits, params)
+                    }
+                }
+            }
+            CMD_PMGR_PWR_POLICY_IDX_INFO_GET if is_gp100_recorded_board(gpu) => {
+                crate::rmapi::nvml_ctrl::gp100_pcie_pwr_policy_idx_info(gpu.pwr_limits(), params)
+            }
+            CMD_PMGR_PWR_POLICY_IDX_INFO_GET => {
+                crate::rmapi::nvml_ctrl::pmgr_pwr_policy_idx_info_for_limits(
+                    gpu.pwr_limits(),
+                    params,
+                )
             }
             CMD_PMGR_PWR_POLICY_GET_CONTROL if is_gp100_recorded_board(gpu) => {
                 crate::rmapi::nvml_ctrl::gp100_pcie_pwr_policy_control(

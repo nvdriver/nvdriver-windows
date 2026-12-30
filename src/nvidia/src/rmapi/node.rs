@@ -7680,6 +7680,24 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         self.gpus.refresh_pwr_topology(gpu_id, pri, rd32)
     }
 
+    /// Decodes VBIOS Power Policy Table 2.0 (`BIT 'P'` `+0x2c`) from PROM for `minor`
+    /// during GPU setup so `0x2080a618` serves the board's table without manual field assignment.
+    /// Clears any stale reference on `GpuFacts` and fails closed on read/format error.
+    pub fn gpu_attach_pwr_policy_table(
+        &mut self,
+        minor: u32,
+        pri: bool,
+        rd32: impl FnMut(u64) -> Option<u32>,
+    ) -> bool {
+        let Some(gpu_id) = self.gpus.gpu_id_of_minor(minor) else {
+            return false;
+        };
+        if let Some(facts) = self.gpus.facts_mut(gpu_id) {
+            facts.vbios_pwr_policy_table = None;
+        }
+        self.gpus.refresh_pwr_policy_table(gpu_id, pri, rd32)
+    }
+
     /// Decodes VBIOS Voltage Policy Table 1.0 (`BIT 'P'` v2 slot `0x70`) from PROM for `minor`
     /// during GPU setup so `0x2080b209` serves the table without manual field assignment.
     /// Clears any stale reference on `GpuFacts` and fails closed on read/format error.
