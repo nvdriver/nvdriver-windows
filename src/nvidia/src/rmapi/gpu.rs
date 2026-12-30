@@ -10411,32 +10411,52 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         }
     }
 
-    fn monitored_semsurf_backing(&self, rec: &SemSurfEntry) -> Option<(u64, memory::Object)> {
-        let mem = rec
-            .monitored_fence
-            .then(|| self.memory.find(0, rec.sem_pin))??;
+    fn monitored_semsurf_backing_in(
+        memory: &memory::Table<A>,
+        rec: &SemSurfEntry,
+    ) -> Option<(u64, memory::Object)> {
+        let mem = rec.monitored_fence.then(|| memory.find(0, rec.sem_pin))??;
         match mem.backing {
             Backing::System { pages, .. } if pages != 0 => Some((pages, mem)),
             _ => None,
         }
     }
-    fn find_monitored_semsurf_for_pages(&self, pages: u64) -> Option<SemSurfEntry> {
-        self.semsurfs
+    fn monitored_semsurf_backing(&self, rec: &SemSurfEntry) -> Option<(u64, memory::Object)> {
+        Self::monitored_semsurf_backing_in(&self.memory, rec)
+    }
+    fn find_monitored_semsurf_for_pages_in(
+        semsurfs: &Slab<SemSurfEntry, 0, A>,
+        memory: &memory::Table<A>,
+        pages: u64,
+    ) -> Option<SemSurfEntry> {
+        semsurfs
             .iter()
             .flatten()
             .filter_map(|s| {
-                self.monitored_semsurf_backing(s)
+                Self::monitored_semsurf_backing_in(memory, s)
                     .filter(|&(p, _)| p == pages)
                     .map(|(_, mem)| (*s, mem.size))
             })
             .max_by_key(|&(_, size)| size)
             .map(|(s, _)| s)
     }
-    fn monitored_threshold_surface(&self, surface: &SemSurfEntry) -> Option<SemSurfEntry> {
-        match self.memory.find(0, surface.sem_pin)?.backing {
-            Backing::System { pages, .. } => self.find_monitored_semsurf_for_pages(pages),
+    fn find_monitored_semsurf_for_pages(&self, pages: u64) -> Option<SemSurfEntry> {
+        Self::find_monitored_semsurf_for_pages_in(&self.semsurfs, &self.memory, pages)
+    }
+    fn monitored_threshold_surface_in(
+        semsurfs: &Slab<SemSurfEntry, 0, A>,
+        memory: &memory::Table<A>,
+        surface: &SemSurfEntry,
+    ) -> Option<SemSurfEntry> {
+        match memory.find(0, surface.sem_pin)?.backing {
+            Backing::System { pages, .. } => {
+                Self::find_monitored_semsurf_for_pages_in(semsurfs, memory, pages)
+            }
             _ => None,
         }
+    }
+    fn monitored_threshold_surface(&self, surface: &SemSurfEntry) -> Option<SemSurfEntry> {
+        Self::monitored_threshold_surface_in(&self.semsurfs, &self.memory, surface)
     }
     pub fn has_pending_semsurf_thresholds(&self) -> bool {
         self.semsurf_rescan.is_some() || !self.pending_semsurf_thresholds.is_empty()
@@ -10461,6 +10481,16 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         pages: u64,
         slots: u64,
     ) -> SemSurfEntry {
+        self.insert_test_semsurf_with_monitored(id, pages, slots, true)
+    }
+    #[cfg(test)]
+    pub(super) fn insert_test_semsurf_with_monitored(
+        &mut self,
+        id: u32,
+        pages: u64,
+        slots: u64,
+        monitored_fence: bool,
+    ) -> SemSurfEntry {
         let sem_pin = 0x8000_0000 | id;
         let backing = Backing::System {
             pages,
@@ -10484,7 +10514,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         });
         let rec = SemSurfEntry {
             id,
-            memory_id: id,
+            memory_id: pages as u32,
             refcount: 1,
             export_refs: 0,
             gpu: 1,
@@ -10492,7 +10522,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
             max_pin: 0,
             same_as_sem: true,
             is_64bit: true,
-            monitored_fence: true,
+            monitored_fence,
         };
         self.semsurfs.insert(rec).unwrap();
         rec
@@ -10902,7 +10932,13 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
                     // done: the normal poll must not do it again if the value is lowered
                     w.new_val = 0;
                 }
-                let thresholds = rec.filter(|rec| rec.monitored_fence);
+                let thresholds = rec.and_then(|rec| {
+                    if rec.monitored_fence {
+                        Some(rec)
+                    } else {
+                        Self::monitored_threshold_surface_in(&self.semsurfs, &self.memory, &rec)
+                    }
+                });
                 monitored = monitored.or(thresholds);
                 if ended && !busy && w.callback_fn != 0 && room() {
                     self.semsurf_waiters[at] = None;
@@ -10974,15 +11010,27 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
             let mut dirty = [(0u32, 0u64); 16];
             let mut dirty_count = 0usize;
             let mut more = false;
-            // the surface of the last waiter, and whether it has thresholds
+            // the surface of the last waiter, and whether it or a shared-backing surface has thresholds
             let mut surface = (0u32, false);
             for wslot in self.semsurf_waiters.iter_mut() {
                 let Some(w) = wslot.filter(gone) else {
                     continue;
                 };
                 if w.semsurf_id != surface.0 {
-                    let mut surfaces = self.semsurfs.iter().flatten();
-                    let monitored = surfaces.any(|s| s.id == w.semsurf_id && s.monitored_fence);
+                    let monitored = self
+                        .semsurfs
+                        .iter()
+                        .flatten()
+                        .find(|s| s.id == w.semsurf_id)
+                        .is_some_and(|s| {
+                            s.monitored_fence
+                                || Self::monitored_threshold_surface_in(
+                                    &self.semsurfs,
+                                    &self.memory,
+                                    s,
+                                )
+                                .is_some()
+                        });
                     surface = (w.semsurf_id, monitored);
                 }
                 let key = (w.semsurf_id, w.index);
@@ -11012,6 +11060,11 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
 
     pub fn has_semsurf_waiters(&self) -> bool {
         self.semsurf_waiters.iter().any(Option::is_some)
+    }
+
+    /// Whether any semaphore-surface waiters or deferred threshold retries remain to be polled.
+    pub fn has_semsurf_work(&self) -> bool {
+        self.has_semsurf_waiters() || self.has_pending_semsurf_thresholds()
     }
 
     pub fn has_client_semsurf_handle(&self, client: u32, semsurf_id: u32) -> bool {
@@ -12101,21 +12154,31 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
                     continue;
                 };
                 if cur < w.wait_val {
-                    if w.threshold_pending
-                        && Self::lower_semsurf_threshold_in(
+                    if w.threshold_pending {
+                        let thresh_rec = if rec.monitored_fence {
+                            rec
+                        } else {
+                            Self::monitored_threshold_surface_in(&self.semsurfs, &self.memory, &rec)
+                                .unwrap_or(rec)
+                        };
+                        if Self::lower_semsurf_threshold_in(
                             &self.memory,
-                            &rec,
+                            &thresh_rec,
                             w.index,
                             w.wait_val,
                             os,
                         ) == status::OK
-                    {
-                        slot.as_mut().unwrap().threshold_pending = false;
+                        {
+                            slot.as_mut().unwrap().threshold_pending = false;
+                        }
                     }
                     continue;
                 }
                 let key = (rec.id, w.index);
-                let need_dirty = rec.monitored_fence && !dirty_slots[..dirty_count].contains(&key);
+                let has_threshold = rec.monitored_fence
+                    || Self::monitored_threshold_surface_in(&self.semsurfs, &self.memory, &rec)
+                        .is_some();
+                let need_dirty = has_threshold && !dirty_slots[..dirty_count].contains(&key);
                 if need_dirty && dirty_count == dirty_slots.len() {
                     dirty_overflow = true;
                     break;

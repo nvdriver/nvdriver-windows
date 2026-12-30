@@ -6145,6 +6145,9 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         if entry.kind != Kind::SemaphoreSurface {
             return status::INVALID_OBJECT_HANDLE;
         }
+        if self.classes.has_pending_semsurf_thresholds() {
+            self.classes.flush_pending_semsurf_thresholds(os);
+        }
         let Some(rec) = self.classes.find_semsurf(entry.instance) else {
             return status::OBJECT_NOT_FOUND;
         };
