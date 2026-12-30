@@ -69,13 +69,6 @@ mod oracle_tests;
 use crate::gpu::chip_arch::ArchFamily;
 use crate::gpu::MmioAccess;
 
-pub(crate) fn copy_slice<T: Copy>(dst: &mut [T], src: &[T]) {
-    assert_eq!(dst.len(), src.len());
-    for (slot, &value) in dst.iter_mut().zip(src) {
-        *slot = value;
-    }
-}
-
 /// Element-wise fill matching `slice::fill`'s contract without lowering to `memset`.
 pub(crate) fn fill_slice<T: Copy>(dst: &mut [T], value: T) {
     for slot in dst {
