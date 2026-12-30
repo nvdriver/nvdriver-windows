@@ -4919,18 +4919,8 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
                 first_err = Err(err);
             }
         }
-        for map in self.maps.iter_mut() {
-            *map = core::hint::black_box(NO_MAP);
-        }
-        self.map_count = 0;
         for word in self.enabled_peers.iter_mut() {
             *word = core::hint::black_box(0);
-        }
-        for slot in self.range_groups.iter_mut() {
-            *slot = core::hint::black_box(0);
-        }
-        for flag in self.range_group_prevent_migration.iter_mut() {
-            *flag = core::hint::black_box(false);
         }
         for active in self.tools_queue_active.iter_mut() {
             *active = core::hint::black_box(false);
