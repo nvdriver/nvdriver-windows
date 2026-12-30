@@ -35,7 +35,7 @@ pub const CE_INTR_ENABLE: u32 = 0x10_440c;
 pub const CE_INTR_STATUS: u32 = 0x10_4410;
 pub const CE_STRIDE: u32 = 0x80;
 pub const NONSTALL_BIT: u32 = 2;
-pub const MAX_LCE: usize = 9;
+pub use crate::gpu::intr_routing::MAX_LCE;
 /// GP102 exposes CE0..CE3 (2 shared GRCEs + 2 async CEs, matching `kernel_ce::default_for_arch`).
 pub const GP102_CE_PRESENT: u32 = 0x0f;
 
@@ -86,191 +86,13 @@ pub mod note {
     pub const EN_STALL_AFTER: u32 = 0x4c47_03df;
 }
 
-pub mod flags {
-    pub const TRIPPED: u32 = 1;
-    pub const STALL_PARKED: u32 = 2;
-    pub const POST_DEFERRED: u32 = 4;
-    pub const STALL_LOCK_BUSY: u32 = 8;
-    pub const STALL_STORM: u32 = 16;
-}
+pub use crate::gpu::intr_routing::{flags, pack_seen, rate_tick, PtopError, Routing};
 
 pub trait Bar0 {
     fn rd(&mut self, offset: u32) -> u32;
     fn wr(&mut self, offset: u32, value: u32);
     fn failed(&self) -> bool {
         false
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Routing {
-    pub gr_bit: u32,
-    /// Sparse array indexed directly by hardware LCE instance ID (`0..MAX_LCE`); absent or
-    /// masked-out instances hold `u32::MAX` so index `i` always addresses `CE_INTR_STATUS + CE_STRIDE * i`.
-    pub ce_bit: [u32; MAX_LCE],
-}
-
-/// Error returned by [`Routing::from_ptop`] when `NV_PTOP_DEVICE_INFO` discovery fails,
-/// distinguishing probe/parse failures from a well-formed empty table (`Ok(Routing::NONE)`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum PtopError {
-    /// A BAR0 read failed (`Bar0::failed()`) or returned a PRI fault word (`0xbadf*` / `u32::MAX`).
-    Bar0Failed,
-    /// A descriptor chain remained open at the end of the 64-entry PTOP table.
-    IncompleteChain,
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-struct PtopChain {
-    enumeration: Option<u32>,
-    device_type: Option<u32>,
-    data: Option<u32>,
-}
-
-impl PtopChain {
-    const EMPTY: Self = Self {
-        enumeration: None,
-        device_type: None,
-        data: None,
-    };
-
-    const fn is_empty(&self) -> bool {
-        self.enumeration.is_none() && self.device_type.is_none() && self.data.is_none()
-    }
-}
-
-/// Splits the 64 `NV_PTOP_DEVICE_INFO` words into descriptor chains (stock 580.178.04
-/// `_nv027812rm` / `_nv028098rm` / `_nv028142rm`, ported from `nvdriver/nvdriver`
-/// `mmu::engine_discovery::Chains`). A chain ends at the first non-empty word with bit 31 clear;
-/// reaching table end mid-chain yields `Err(PtopError::IncompleteChain)`.
-struct PtopChains<'a> {
-    words: &'a [u32; 64],
-    index: usize,
-    chain: PtopChain,
-}
-
-impl<'a> PtopChains<'a> {
-    const fn new(words: &'a [u32; 64]) -> Self {
-        Self {
-            words,
-            index: 0,
-            chain: PtopChain::EMPTY,
-        }
-    }
-}
-
-impl Iterator for PtopChains<'_> {
-    type Item = Result<PtopChain, PtopError>;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        while self.index < 64 {
-            let raw = self.words[self.index];
-            self.index += 1;
-            match raw & 3 {
-                0 => continue,
-                1 => self.chain.data = Some(raw),
-                2 => self.chain.enumeration = Some(raw),
-                3 => self.chain.device_type = Some((raw >> 2) & 0x1fff_ffff),
-                _ => unreachable!(),
-            }
-            if raw & 0x8000_0000 == 0 {
-                return Some(Ok(core::mem::replace(&mut self.chain, PtopChain::EMPTY)));
-            }
-        }
-        if self.chain.is_empty() {
-            None
-        } else {
-            self.chain = PtopChain::EMPTY;
-            Some(Err(PtopError::IncompleteChain))
-        }
-    }
-}
-
-impl Routing {
-    pub const NONE: Self = Self {
-        gr_bit: u32::MAX,
-        ce_bit: [u32::MAX; MAX_LCE],
-    };
-
-    /// Decodes GR and present LCE PMC interrupt bits from `NV_PTOP_DEVICE_INFO` (`0x22700`).
-    ///
-    /// Returns `Ok(Routing::NONE)` only when all 64 words read cleanly and form valid chains with
-    /// no matching GR or present LCE entries; returns `Err(PtopError::Bar0Failed)` on any BAR0
-    /// transport/PRI fault and `Err(PtopError::IncompleteChain)` on a truncated chain so callers
-    /// never mistake a failed probe for an unowned empty routing table.
-    pub fn from_ptop(io: &mut impl Bar0, ce_present: u32) -> Result<Self, PtopError> {
-        let mut failed = false;
-        let words: [u32; 64] = core::array::from_fn(|i| {
-            if failed {
-                return 0;
-            }
-            match rd_checked(io, PTOP_DEVICE_INFO + (i as u32) * 4) {
-                Some(d) => d,
-                None => {
-                    failed = true;
-                    0
-                }
-            }
-        });
-        if failed {
-            return Err(PtopError::Bar0Failed);
-        }
-        let mut r = Self::NONE;
-        for chain in PtopChains::new(&words) {
-            let Ok(chain) = chain else {
-                return Err(PtopError::IncompleteChain);
-            };
-            let Some(enum_word) = chain.enumeration else {
-                continue;
-            };
-            if enum_word & 8 == 0 {
-                continue;
-            }
-            let intr = (enum_word >> 15) & 0x1f;
-            // NV_PTOP_DEVICE_INFO_DATA_TYPE (bit 30 == 0) carries INST_ID in bits 29:26.
-            let Some(data_word) = chain.data else {
-                continue;
-            };
-            if data_word & 0x4000_0000 != 0 {
-                continue;
-            }
-            let inst = (data_word >> 26) & 0xf;
-            match chain.device_type {
-                Some(0) if inst == 0 => r.gr_bit = intr,
-                Some(0x13) if (inst as usize) < MAX_LCE && ce_present & (1 << inst) != 0 => {
-                    r.ce_bit[inst as usize] = intr;
-                }
-                _ => {}
-            }
-        }
-        Ok(r)
-    }
-
-    /// Returns the PMC interrupt bitmask for the subset of engines selected by `slots`.
-    pub fn bits_for_slots(&self, slots: u32) -> u32 {
-        let mut m = if slots & (1 << SLOT_GR0) != 0 {
-            self.gr_stall_mask()
-        } else {
-            0
-        };
-        for (i, &b) in self.ce_bit.iter().enumerate() {
-            if b < 32 && slots & (1 << slot_of_lce(i)) != 0 {
-                m |= 1 << b;
-            }
-        }
-        m
-    }
-
-    pub fn nonstall_mask(&self) -> u32 {
-        self.bits_for_slots(u32::MAX)
-    }
-
-    pub fn gr_stall_mask(&self) -> u32 {
-        if self.gr_bit < 32 {
-            1 << self.gr_bit
-        } else {
-            0
-        }
     }
 }
 
@@ -521,22 +343,7 @@ pub fn top_irq(
     }
 }
 
-/// Advances a fixed-window (`[start, start + window_ns)`) storm counter matching `ga10x_events`
-/// and returns `(window_start, count, tripped)`.
-///
-/// Resets the window to `(now, 1)` when `count == 0`, `now < start`, or `now - start >= window_ns`
-/// (an event arriving at or after `start + window_ns` starts a fresh fixed bucket rather than
-/// tracking a rolling sub-window). Trips whenever `count > limit` inside the active window
-/// (including on the first event if `limit == 0`).
-pub fn rate_tick(start: u64, count: u32, now: u64, window_ns: u64, limit: u32) -> (u64, u32, bool) {
-    if count == 0 || now < start || now - start >= window_ns {
-        return (now, 1, 1 > limit);
-    }
-    let tripped = count >= limit;
-    let count = count.saturating_add(1);
-    (start, count, tripped)
-}
-
+/// One interrupt counted against the storm window ([`STORM_LIMIT`] per [`STORM_WINDOW_NS`]).
 pub fn storm_tick(start: u64, count: u32, now: u64) -> (u64, u32, bool) {
     rate_tick(start, count, now, STORM_WINDOW_NS, STORM_LIMIT)
 }
@@ -552,10 +359,6 @@ pub fn pack_source_enables(gr: u32, ce: [u32; 4]) -> u32 {
         | (ce[1] & 0x3f) << 12
         | (ce[2] & 0x3f) << 18
         | (ce[3] & 0x3f) << 24
-}
-
-pub fn pack_seen(slots: u32, registered: u32) -> u32 {
-    (slots & 0xffff) | registered.min(0xffff) << 16
 }
 
 /// Clears the PMC enable bits owned by this driver.

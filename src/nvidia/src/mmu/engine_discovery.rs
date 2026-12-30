@@ -222,15 +222,8 @@ impl Iterator for Chains<'_> {
         while self.index < 64 {
             let raw = self.words[self.index];
             self.index += 1;
-            match raw & 3 {
-                0 => continue,
-                1 => self.chain.data = Some(raw),
-                2 => self.chain.enumeration = Some(raw),
-                3 => self.chain.device_type = Some((raw >> 2) & 0x1fffffff),
-                _ => unreachable!(),
-            }
-            if raw & 0x80000000 == 0 {
-                return Some(Ok(core::mem::replace(&mut self.chain, Chain::EMPTY)));
+            if let Some(chain) = self.chain.push(raw) {
+                return Some(Ok(chain));
             }
         }
         if self.chain.empty() {
@@ -242,13 +235,27 @@ impl Iterator for Chains<'_> {
     }
 }
 impl Chain {
-    const EMPTY: Self = Self {
+    pub(crate) const EMPTY: Self = Self {
         enumeration: None,
         device_type: None,
         data: None,
     };
-    fn empty(&self) -> bool {
+    pub(crate) fn empty(&self) -> bool {
         self.enumeration.is_none() && self.device_type.is_none() && self.data.is_none()
+    }
+    pub(crate) fn push(&mut self, raw: u32) -> Option<Self> {
+        match raw & 3 {
+            0 => return None,
+            1 => self.data = Some(raw),
+            2 => self.enumeration = Some(raw),
+            3 => self.device_type = Some((raw >> 2) & 0x1fffffff),
+            _ => unreachable!(),
+        }
+        if raw & 0x80000000 == 0 {
+            Some(core::mem::replace(self, Self::EMPTY))
+        } else {
+            None
+        }
     }
 }
 pub struct Engines<'a> {

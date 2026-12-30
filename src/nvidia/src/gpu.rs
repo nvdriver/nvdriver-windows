@@ -189,6 +189,7 @@ pub mod inforom_spi;
 pub mod instances;
 pub mod interrupts;
 pub mod intr_init;
+pub mod intr_routing;
 pub mod intr_table;
 pub mod inventory;
 pub mod kchan;
