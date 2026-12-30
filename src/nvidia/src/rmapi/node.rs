@@ -6750,7 +6750,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             classes.rusd.remove_object(c, h);
         }
         if exp.entry.kind == Kind::SemaphoreSurface && exp.entry.instance != 0 {
-            classes.release_semsurf_ref(exp.entry.instance, os, engine);
+            classes.release_semsurf_export_ref(exp.entry.instance, os, engine);
         }
         if let Some(ref mem) = exp.mem {
             classes.unpin_and_release_backing(os, engine, mem.gpu, mem.size, mem.backing);
@@ -6812,7 +6812,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             }
         };
         let semsurf_pinned = if entry.kind == Kind::SemaphoreSurface && entry.instance != 0 {
-            if !self.classes.try_inc_semsurf_ref(entry.instance) {
+            if !self.classes.try_inc_semsurf_export_ref(entry.instance) {
                 if let Some((c, h)) = rusd_ref {
                     self.classes.rusd.remove_object(c, h);
                 }
@@ -6832,7 +6832,8 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 Ok(id) => id,
                 Err(st) => {
                     if semsurf_pinned {
-                        self.classes.release_semsurf_ref(entry.instance, os, engine);
+                        self.classes
+                            .release_semsurf_export_ref(entry.instance, os, engine);
                     }
                     if let Some((c, h)) = rusd_ref {
                         self.classes.rusd.remove_object(c, h);
@@ -12240,6 +12241,16 @@ mod version_negotiation_tests {
             status::OK
         );
         assert_eq!(node.classes.find_semsurf(sem_id).unwrap().refcount, 2);
+        assert_eq!(node.classes.find_semsurf(sem_id).unwrap().export_refs, 1);
+
+        // Reaping after an unrelated GPU teardown must preserve both handle and export refs.
+        node.classes.semsurfs_orphaned = true;
+        node.classes.reap_semsurfs(&mut os, &mut NoEngine);
+        let after_reap_both = node.classes.find_semsurf(sem_id).unwrap();
+        assert_eq!(
+            (after_reap_both.refcount, after_reap_both.export_refs),
+            (2, 1)
+        );
 
         // Free source handle BEFORE import: export ref keeps the surface alive (refcount == 1).
         let mut free_top = [0u8; 16];
@@ -12265,6 +12276,18 @@ mod version_negotiation_tests {
         );
         assert_eq!(word(&free_top, 12), status::OK.0);
         assert_eq!(node.classes.find_semsurf(sem_id).unwrap().refcount, 1);
+
+        // Reaping an export-only surface (0 handle entries, 1 open export) must keep it alive.
+        node.classes.semsurfs_orphaned = true;
+        node.classes.reap_semsurfs(&mut os, &mut NoEngine);
+        let after_reap_export_only = node.classes.find_semsurf(sem_id).unwrap();
+        assert_eq!(
+            (
+                after_reap_export_only.refcount,
+                after_reap_export_only.export_refs
+            ),
+            (1, 1)
+        );
 
         // Import into client B: refcount rises to 2 and SET_VALUE succeeds on the imported handle.
         let mut dst_handle = 0x00da_0602u32;

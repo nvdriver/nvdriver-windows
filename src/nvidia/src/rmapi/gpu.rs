@@ -8522,6 +8522,8 @@ pub struct SemSurfEntry {
     /// The same in all surfaces over one semaphore memory: the id of the first of them.
     memory_id: u32,
     pub refcount: u32,
+    /// References held by open export-fd slots (which do not own handle entries in `entries`).
+    pub export_refs: u32,
     pub gpu: u32,
     pub sem_pin: u32,
     pub max_pin: u32,
@@ -9754,6 +9756,19 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
             false
         }
     }
+    /// Increments both total and export reference counts of semaphore surface `id` for an open export slot.
+    pub fn try_inc_semsurf_export_ref(&mut self, id: u32) -> bool {
+        if id == 0 {
+            return false;
+        }
+        if let Some(s) = self.semsurfs.iter_mut().flatten().find(|s| s.id == id) {
+            s.refcount = s.refcount.saturating_add(1);
+            s.export_refs = s.export_refs.saturating_add(1);
+            true
+        } else {
+            false
+        }
+    }
     /// Called under RM serialization. A timed-out copy is never published.
     #[inline(never)]
     pub fn retire_eviction(
@@ -10314,6 +10329,24 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         }
     }
 
+    /// Releases one export-slot reference on semaphore surface `id` and drops the surface if no
+    /// handle or export references remain.
+    pub fn release_semsurf_export_ref(
+        &mut self,
+        id: u32,
+        os: &mut dyn OsMemory,
+        engine: &mut dyn Engine,
+    ) {
+        let Some(s) = self.semsurfs.iter_mut().flatten().find(|s| s.id == id) else {
+            return;
+        };
+        s.export_refs = s.export_refs.saturating_sub(1);
+        s.refcount = s.refcount.saturating_sub(1);
+        if s.refcount == 0 {
+            self.drop_semsurf(id, os, engine);
+        }
+    }
+
     /// Frees the surfaces that [`Self::remove_gpu_except`] left without an entry.
     pub fn reap_semsurfs(&mut self, os: &mut dyn OsMemory, engine: &mut dyn Engine) {
         if !self.semsurfs_orphaned {
@@ -10326,10 +10359,17 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
             };
             let id = surface.id;
             let names = |e: &Entry| e.kind == Kind::SemaphoreSurface && e.instance == id;
-            // only entries hold references, and the teardown did not give back those of the ones it dropped
-            let left = self.entries.iter().flatten().filter(|e| names(e)).count();
+            // Handle entries and open export-fd slots both hold references; GPU teardown drops only
+            // handle entries without releasing their reference counts.
+            let left = self
+                .entries
+                .iter()
+                .flatten()
+                .filter(|e| names(e))
+                .count()
+                .saturating_add(surface.export_refs as usize);
             if left > 0 {
-                surface.refcount = left as u32;
+                surface.refcount = left.min(u32::MAX as usize) as u32;
             } else {
                 self.drop_semsurf(id, os, engine);
             }
@@ -16477,6 +16517,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                 id,
                 memory_id,
                 refcount: 1,
+                export_refs: 0,
                 gpu: gpu_id,
                 sem_pin: sem_pin_h,
                 max_pin: max_pin_h,
