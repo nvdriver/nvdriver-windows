@@ -3042,6 +3042,8 @@ unsafe fn start_runtime(
             ctx.adapter.bar0.size,
             &prom_mmio,
         );
+        ctx.rm_server
+            .probe_gm107_rated_khz(identity.boot_id, ctx.adapter.bar0.size, &prom_mmio);
     }
 
     // The live session implementation supports Blackwell2. A terminal
