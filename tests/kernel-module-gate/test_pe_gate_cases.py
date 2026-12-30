@@ -6,9 +6,12 @@ Mirrors `nvdriver/tests/kernel-module-gate/test_gate_cases.py`.
 
 from __future__ import annotations
 
+import contextlib
+import io
 import sys
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tools"))
@@ -23,6 +26,7 @@ from _pe64_reader import (
     PE32_PLUS_MAGIC,
     Pe64Image,
 )
+import check_kernel_module
 from check_kernel_module import audit_pe_image
 
 
@@ -63,6 +67,17 @@ class PeKernelGateTests(unittest.TestCase):
         self.assertTrue(report["passed"], report["errors"])
         self.assertEqual(report["largest_stack"], 0x48)
         self.assertEqual(report["simd_instructions"], 0)
+
+    def test_main_fails_on_an_import_the_inf_floor_does_not_cover(self):
+        for name, code in (("ExAllocatePool2", 0), ("ExAllocatePool3", 1)):
+            img = make_clean_image(imports={"ntoskrnl.exe": [name]})
+            with (
+                self.subTest(name),
+                mock.patch.object(check_kernel_module, "parse_pe64", return_value=img),
+                mock.patch.object(check_kernel_module, "run_llvm_objdump", return_value=CLEAN_DISASM),
+                contextlib.redirect_stdout(io.StringIO()),
+            ):
+                self.assertEqual(check_kernel_module.main(["check_kernel_module.py", "x.sys"]), code)
 
     def test_rejects_non_native_subsystem(self):
         report = audit_pe_image(make_clean_image(subsystem=3), CLEAN_DISASM)

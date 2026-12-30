@@ -26,6 +26,7 @@
 `kernel-wddm/build.rs` checks for WDK kernel libraries in `C:\Program Files (x86)\Windows Kits\10\Lib\<ver>\km\x64\`:
 - **When WDK is installed:** links against WDK `ntoskrnl.lib`, `hal.lib` (and optionally `displib.lib` when enabled via feature `wdk-displib`).
 - **When only Windows SDK + LLVM/MSVC are installed (current bootstrap host):** automatically generates clean import libraries (`ntoskrnl.lib`, `hal.lib`) from `kernel-wddm/defs/*.def` using `llvm-dlltool` (or MSVC `lib.exe`) into `OUT_DIR`.
+- **Every name in `defs/*.def` needs a row in `defs/import-floor.csv`.** `min_build` is the lowest Windows build whose export table was checked for that name, or the minimum on its Microsoft Learn page. Never copy it from another row: the PE gate compares it with the INF's OS floor and cannot tell a guess from a checked value.
 
 ## Test-Signing & VM Bring-Up
 

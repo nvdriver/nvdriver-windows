@@ -13,6 +13,7 @@ Mirrors `nvdriver/tools/check_kernel_module.py` for Windows WDDM `.sys` images:
 
 from __future__ import annotations
 
+import csv
 import json
 import re
 import shutil
@@ -33,6 +34,75 @@ from _pe64_reader import (
 )
 
 MAX_STACK_BYTES = 1024
+
+ROOT = Path(__file__).resolve().parents[1]
+IMPORT_FLOOR = ROOT / "kernel-wddm" / "defs" / "import-floor.csv"
+INF = ROOT / "packaging" / "inf" / "nvdriver_wddm.inf"
+
+_INF_TARGET_RE = re.compile(r"ntamd64\.10\.0\.\.\.(\d+)")
+
+
+def load_import_floor(path: Path = IMPORT_FLOOR) -> Dict[Tuple[str, str], int]:
+    """(DLL name in lower case, symbol) -> lowest Windows build whose export table was checked."""
+    with path.open(encoding="utf-8", newline="") as stream:
+        rows = list(csv.DictReader(stream))
+    floor = {(row["dll"].lower(), row["symbol"]): int(row["min_build"]) for row in rows}
+    if len(floor) != len(rows):
+        raise ValueError(f"{path}: duplicate dll,symbol row")
+    return floor
+
+
+def inf_min_build(path: Path = INF) -> int:
+    """Lowest Windows build the INF installs on, read from its [Manufacturer] entries.
+
+    Fails closed: every target must be `NTamd64.10.0...<build>`, and the Models sections of an
+    entry must be exactly the listed ones. Windows can fall back to a less specific section, so
+    any other INF could install on builds this gate does not see.
+    """
+    lines = [line.split(";", 1)[0].strip() for line in path.read_text(encoding="utf-8").splitlines()]
+    sections = {line.split("]")[0].lower() for line in lines if line.startswith("[")}
+    section, builds = "", []
+    for line in lines:
+        if line.startswith("["):
+            section = line.split("]")[0].lower()
+        elif line and section == "[manufacturer":
+            models, *targets = [part.strip().lower() for part in line.partition("=")[2].split(",")]
+            matches = [_INF_TARGET_RE.fullmatch(target) for target in targets]
+            present = {name for name in sections if name.split(".")[0] == f"[{models}"}
+            if not targets or not all(matches) or present != {f"[{models}.{t}" for t in targets}:
+                raise ValueError(f"{path}: cannot tell which Windows builds this entry installs on: {line}")
+            builds += [int(match[1]) for match in matches]
+    if not builds:
+        raise ValueError(f"{path}: no [Manufacturer] entry")
+    return min(builds)
+
+
+def audit_import_floor(
+    imports: Dict[str, List[str]], floor: Dict[Tuple[str, str], int], target_build: int
+) -> List[str]:
+    """Every import must be exported by the oldest Windows build the INF installs on.
+
+    Fails closed on a missing or empty import list. Known gap: `parse_pe64` leaves out an entry
+    whose name it cannot map to a file offset, so such an entry is not reported here.
+    """
+    errors: List[str] = []
+    if not any(dll.lower() == "ntoskrnl.exe" and funcs for dll, funcs in imports.items()):
+        errors.append("no ntoskrnl.exe imports were read from the image")
+    for dll, funcs in imports.items():
+        if not funcs:
+            errors.append(f"import table of {dll} is empty or unreadable")
+        for name in funcs:
+            build = floor.get((dll.lower(), name))
+            if name.startswith("ordinal#"):
+                errors.append(f"import by ordinal {dll}!{name} cannot be checked against a Windows build")
+            elif build is None:
+                errors.append(f"import {dll}!{name} has no row in kernel-wddm/defs/import-floor.csv")
+            elif build > target_build:
+                errors.append(
+                    f"import {dll}!{name} needs Windows build {build}, but the INF installs from build {target_build}"
+                )
+    return errors
+
 
 ALLOWED_KERNEL_DLLS = {
     "ntoskrnl.exe",
@@ -99,7 +169,12 @@ def audit_disassembly(disasm: str) -> Tuple[List[str], int, List[str]]:
     return errors, largest_stack, simd_hits
 
 
-def audit_pe_image(img: Pe64Image, disasm: str | None = None) -> Dict[str, object]:
+def audit_pe_image(
+    img: Pe64Image,
+    disasm: str | None = None,
+    import_floor: Dict[Tuple[str, str], int] | None = None,
+    target_build: int | None = None,
+) -> Dict[str, object]:
     errors: List[str] = []
 
     if img.machine != IMAGE_FILE_MACHINE_AMD64:
@@ -126,6 +201,9 @@ def audit_pe_image(img: Pe64Image, disasm: str | None = None) -> Dict[str, objec
     if forbidden_dlls:
         errors.append(f"forbidden non-kernel PE import DLL(s): {', '.join(sorted(forbidden_dlls))}")
 
+    if import_floor is not None and target_build is not None:
+        errors.extend(audit_import_floor(img.imports, import_floor, target_build))
+
     largest_stack = 0
     simd_count = 0
     if disasm is not None:
@@ -141,6 +219,7 @@ def audit_pe_image(img: Pe64Image, disasm: str | None = None) -> Dict[str, objec
         "entry_rva": f"0x{img.entry_rva:x}",
         "dll_characteristics": f"0x{img.dll_characteristics:04x}",
         "import_dlls": {k: len(v) for k, v in img.imports.items()},
+        "inf_min_build": target_build,
         "largest_stack": largest_stack,
         "simd_instructions": simd_count,
         "passed": len(errors) == 0,
@@ -179,7 +258,7 @@ def main(argv: List[str]) -> int:
     pe_path = Path(argv[1])
     img = parse_pe64(pe_path)
     disasm = run_llvm_objdump(pe_path)
-    report = audit_pe_image(img, disasm)
+    report = audit_pe_image(img, disasm, load_import_floor(), inf_min_build())
     print(json.dumps(report, indent=2))
     return 0 if report["passed"] else 1
 
