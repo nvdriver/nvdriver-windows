@@ -107,7 +107,7 @@ pub const PRODUCTS: &[Product] = &[
         device: 0x13bd,
         subvendor: Some(0x10de),
         subdevice: Some(0x1160),
-        name: "NVIDIA Tesla M10",
+        name: "Tesla M10",
         family: ArchFamily::Maxwell1,
         route: Route::PreGsp,
     },

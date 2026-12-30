@@ -6987,6 +6987,62 @@ fn nvml_complete_parity_controls() {
     }
 }
 
+/// Stock 580.196.07 on two Tesla M10: GPUs 39:00.0 to 3c:00.0 report board id 0x3700 and GPUs
+/// 88:00.0 to 8b:00.0 report 0x8600, the upstream port of the PEX 8747 of each board.
+#[test]
+fn board_id_is_the_switch_of_a_multi_gpu_board() {
+    let port = |vendor, device, id| PciePort { vendor, device, id };
+    let plx = |id| port(0x10b5, 0x8747, id);
+    for (gpu, down) in [
+        (0x3900, 0x3808),
+        (0x3a00, 0x3809),
+        (0x3b00, 0x3810),
+        (0x3c00, 0x3811),
+    ] {
+        assert_eq!(board_id(gpu, true, [plx(down), plx(0x3700)]), 0x3700);
+    }
+    assert_eq!(board_id(0x8900, true, [plx(0x8709), plx(0x8600)]), 0x8600);
+    // A board with one GPU keeps its GPU id, also behind the same switch.
+    assert_eq!(board_id(0x3900, false, [plx(0x3808), plx(0x3700)]), 0x3900);
+    // Both ports must belong to a supported switch: root port, no port, other bridge.
+    let root = port(0x8086, 0x2030, 0x3600);
+    assert_eq!(board_id(0x3900, true, [plx(0x3808), root]), 0x3900);
+    assert_eq!(board_id(0x3900, true, [root, PciePort::default()]), 0x3900);
+    assert_eq!(board_id(0x3900, true, [PciePort::default(); 2]), 0x3900);
+}
+
+#[test]
+fn supported_switches_are_those_of_stock() {
+    let up = |vendor, device| {
+        let port = PciePort {
+            vendor,
+            device,
+            id: 0x0200,
+        };
+        board_id(0x0400, true, [port, port]) == 0x0200
+    };
+    for (vendor, device) in [
+        (0x10de, 0x05b0),
+        (0x10de, 0x05bf),
+        (0x10de, 0x01b3),
+        (0x10b5, 0x8747),
+        (0x10b5, 0x9797),
+        (0x11f8, 0x8536),
+        (0x11f8, 0x4000),
+        (0x15b3, 0x1976),
+    ] {
+        assert!(up(vendor, device), "{vendor:x}:{device:x}");
+    }
+    for (vendor, device) in [
+        (0x10de, 0x05c0),
+        (0x10b5, 0x8696),
+        (0x11f8, 0x8636),
+        (0x15b3, 0x1977),
+    ] {
+        assert!(!up(vendor, device), "{vendor:x}:{device:x}");
+    }
+}
+
 /// Stock 580.178.04 on the Quadro RTX 6000 (`10de:1e30`) answers `GPU_GET_INFOROM_OBJECT_VERSION`
 /// (`0x2080014b`): OBD 1.1, ECC 5.0, EEN 1.0 and PBL 3.0 with status OK, PWR/CFG with status
 /// `0x57` OBJECT_NOT_FOUND [T]. The generic table already matches; pin the captured answers.
@@ -20738,11 +20794,12 @@ fn gp100_inforom_controls_come_from_the_flash_file_system_other_chips_unchanged(
         .map(|unchanged| (status::NOT_SUPPORTED.0, unchanged.to_vec()));
     assert_eq!(objects, refused);
 
-    // Every Pascal board answers from a file system that its `RI` record located, and as before
-    // without one. Maxwell keeps its answers even with one in its facts.
+    // GM107 and every Pascal board answer from a file system that the `RI` record located, and as
+    // before without one. GM204 keeps its answers even with one in its facts.
     for (boot0, pci, answers_from_it) in [
         (0x1300_00a1, 0x15f7_10de, true),
         (0x1320_00a1, 0x1b06_10de, true),
+        (0x1170_00a2, 0x13bd_10de, true), // GM107, Tesla M10
         (0x1240_00a1, 0x13c2_10de, false),
     ] {
         let before = answers(&mut Gp100Subdevice::with_chip(boot0, pci));
@@ -22053,7 +22110,7 @@ fn gm107_throttle_reason_words_come_from_the_board() {
 }
 
 /// `0x20800102` index `0x11` (TESLA_GRID_VWS_CAPABILITY) is 0 on GeForce products and 1 on
-/// Tesla products, which is what makes unmodified `libnvidia-ml` report the board's Product
+/// Tesla products other than the Tesla M10 (stock 580.196.07: 0 there), which is what makes unmodified `libnvidia-ml` report the board's Product
 /// Brand instead of branding every GPU as Tesla.
 #[test]
 fn gpu_info_v2_tesla_capability_follows_product_brand() {
@@ -22062,11 +22119,8 @@ fn gpu_info_v2_tesla_capability_follows_product_brand() {
     let m10 = GpuFacts::new(0x1380_00a1, 0x13bd_10de, 0x1160_10de, 0xa1);
     assert!(!p106.is_tesla_brand());
     assert!(v100.is_tesla_brand());
-    assert!(
-        m10.is_tesla_brand(),
-        "NVIDIA Tesla M10 has the vendor prefix"
-    );
-    for (facts, expected) in [(p106, 0u32), (v100, 1u32), (m10, 1u32)] {
+    assert!(!m10.is_tesla_brand());
+    for (facts, expected) in [(p106, 0u32), (v100, 1u32), (m10, 0u32)] {
         let mut query = [0u8; 564];
         query[..4].copy_from_slice(&1u32.to_le_bytes());
         query[4..8].copy_from_slice(&0x11u32.to_le_bytes());
@@ -37847,7 +37901,7 @@ fn gm107_graphics_caps_match_stock() {
 /// `0x20810111` and `0x20810110`, which NVML asks for "Display Attached" and "Display Active". The answers are the ones of
 /// stock 580.178.04: its board list and both controls, run offline for a GV100, a GM107 and a GP102.
 #[test]
-fn a_tesla_v100_has_a_virtual_head_in_place_of_a_display() {
+fn a_tesla_v100_and_a_tesla_m10_have_a_virtual_head_in_place_of_a_display() {
     let ask = |boot0, id: u32, subsystem: u32, fuse| {
         let (mut node, mut call, owner, _, subdevice) = pre_gsp_caps_node(boot0, id << 16 | 0x10de);
         let facts = node.gpus.facts_mut(v100(0).card.gpu_id).unwrap();
@@ -37893,6 +37947,9 @@ fn a_tesla_v100_has_a_virtual_head_in_place_of_a_display() {
         let answer = ask(GV100, id, subsystem, fused_off);
         assert_eq!(answer, ([0, 0], 1, 0), "{id:#x}");
     }
+    // stock 580.196.07 on 8 dies of two Tesla M10
+    const GM107: u32 = 0x1170_00a2;
+    assert_eq!(ask(GM107, 0x13bd, 0x1160, fused_off), ([0, 0], 1, 0));
     let refused = ([0x56, 0x56], 0xa5a5_a5a5, 0xa5);
     // a fuse that was not read, or whose read failed, does not show that the display is off
     for fuse in [
@@ -37907,6 +37964,7 @@ fn a_tesla_v100_has_a_virtual_head_in_place_of_a_display() {
         }),
     ] {
         assert_eq!(ask(GV100, 0x1db5, 0x1249, fuse), refused, "{fuse:x?}");
+        assert_eq!(ask(GM107, 0x13bd, 0x1160, fuse), refused, "{fuse:x?}");
     }
     for (boot0, id, subsystem, fuse) in [
         (GV100, 0x1db0, 0, fused_off),
@@ -37917,7 +37975,9 @@ fn a_tesla_v100_has_a_virtual_head_in_place_of_a_display() {
         (GV100, 0x1dba, 0, present),
         // stock asks for the display engine before the list
         (GV100, 0x1db5, 0x1249, present),
-        (0x1170_00a2, 0x1380, 0, present),
+        (GM107, 0x13bd, 0x1160, present),
+        (GM107, 0x13bd, 0, fused_off),
+        (GM107, 0x1380, 0, present),
         (0x1320_00a1, 0x1b38, 0x11d9, fused_off),
     ] {
         assert_eq!(ask(boot0, id, subsystem, fuse), refused, "{id:#x}");
@@ -38010,7 +38070,8 @@ fn device_class_list_v1_uses_the_embedded_copy_limit() {
 }
 
 /// Stock's PreInit deletes class 0xa083 unless the board has virtual heads. The GTX 750 Ti and Tesla P40 (greg-a-atkinson,
-/// #2573) rows are from recordings of stock 580.178.04 on the cards, the V100 and TITAN V rows from stock run offline.
+/// #2573) rows are from recordings of stock 580.178.04 on the cards, the Tesla M10 row from stock 580.196.07 on 8 dies, the V100
+/// and TITAN V rows from stock run offline.
 #[test]
 fn class_a083_is_listed_only_for_a_board_with_virtual_heads() {
     const ABSENT: DisplayFuse = DisplayFuse { jtag: 0, fuse: 1 };
@@ -38020,8 +38081,10 @@ fn class_a083_is_listed_only_for_a_board_with_virtual_heads() {
         (0x1320_00a1, 0x1b38, 0x11d9, ABSENT, false), // Tesla P40
         (0x1400_00a1, 0x1db5, 0x1249, ABSENT, true),  // Tesla V100
         (0x1400_00a1, 0x1d81, 0, PRESENT, false),     // TITAN V
-        (0x1170_00a2, 0x13bd, 0x1160, PRESENT, true), // Tesla M10: not settled, unchanged
+        (0x1170_00a2, 0x13bd, 0x1160, ABSENT, true),  // Tesla M10
         (0x1660_00a1, 0x2182, 0, PRESENT, true),      // GTX 1660 Ti: GSP-RM, unchanged
+        // a Tesla M10 whose display fuse is clear
+        (0x1170_00a2, 0x13bd, 0x1160, PRESENT, false),
     ] {
         let (mut node, call, owner, device, _) = pre_gsp_caps_node(boot0, id << 16 | 0x10de);
         let facts = node.gpus.facts_mut(v100(0).card.gpu_id).unwrap();
@@ -38091,6 +38154,32 @@ fn pre_gsp_caps_node(boot0: u32, pci_id: u32) -> (Box<Node>, Call, u32, u32, u32
         control_node: true,
     };
     (node, call, owner, device, subdevice)
+}
+
+/// `0x90e70113`, the last BBX flush: stock 580.196.07 answers `NOT_SUPPORTED` on a Tesla M10 [O].
+#[test]
+fn tesla_m10_has_no_bbx_flush_info() {
+    for (boot0, id, subsystem, want) in [
+        (0x1170_00a2, 0x13bd, 0x1160, status::NOT_SUPPORTED), // Tesla M10
+        (0x1170_00a2, 0x1380, 0, status::NOT_READY),          // GTX 750 Ti: unchanged
+        (0x1400_00a1, 0x1db5, 0x1249, status::NOT_READY),     // Tesla V100: unchanged
+    ] {
+        let (mut node, call, owner, _, subdevice) = pre_gsp_caps_node(boot0, id << 16 | 0x10de);
+        let facts = node.gpus.facts_mut(v100(0).card.gpu_id).unwrap();
+        facts.pci_subsystem_id = subsystem << 16 | 0x10de;
+        let (rc, inforom) = alloc(&mut node, &call.caller, subdevice, 0x90e7, &[]);
+        assert_eq!(rc, 0, "{id:#x}");
+        let got = capability_control(
+            &mut node,
+            &mut super::channel::NoEngine,
+            &call,
+            [owner, inforom],
+            CMD_INFOROM_BBX_GET_FLUSH_INFO,
+            &mut [0; 16],
+            &mut [],
+        );
+        assert_eq!(got, want.0, "{id:#x}");
+    }
 }
 
 /// Native NV0080 control, independent of WDDM's V1-to-V2 translator.
@@ -44352,7 +44441,7 @@ fn fabric_probe_info_writes_only_the_state() {
 }
 
 /// `0x208f1105` on the diag object: stock's two answers (`_nv022589rm`, run offline: result 2 or 3, second word 0)
-/// where the InfoROM read decided on Pascal or GV100, and the fixed refusal everywhere else.
+/// where the InfoROM read decided on GM107, Pascal or GV100, and the fixed refusal everywhere else.
 #[test]
 fn inforom_checksum_validation_answers_only_what_the_read_decided() {
     let leak = |checksums_ok| {
@@ -44360,11 +44449,12 @@ fn inforom_checksum_validation_answers_only_what_the_read_decided() {
         ir.checksums_ok = checksums_ok;
         &*Box::leak(Box::new(ir))
     };
-    // A Tesla P4, a V100, a GM107 and a GA102.
+    // A Tesla P4, a V100, a Tesla M10 (GM107; stock answers 2 there), a GM204 and a GA102.
     for (boot0, pci, read) in [
         (0x1340_00a1, 0x1bb3_10de, true),
         (0x1400_00a1, 0x1db5_10de, true),
-        (0x1170_00a2, 0x1380_10de, false),
+        (0x1170_00a2, 0x13bd_10de, true),
+        (0x1240_00a1, 0x13c2_10de, false),
         (0x1720_00a1, 0x2204_10de, false),
     ] {
         let mut sub = Gp100Subdevice::with_chip(boot0, pci);
@@ -45503,4 +45593,305 @@ fn vbios_volt_policies_match_stock_tesla_p4_0x2080b209() {
     }
     let mut empty = Gp100Subdevice::with_chip(0x1340_00a1, 0x1bb3_10de);
     assert_eq!(empty.control(CMD, &mut out), status::NOT_SUPPORTED.0);
+}
+
+#[test]
+fn therm_8545_slowdown_factor_domain_map_and_bar0_decode() {
+    use crate::le::idx::put_u32;
+    use crate::rmapi::ctrl_ext4::CMD_THERM_8545 as CMD;
+    use crate::rmapi::nvml_ctrl::therm_slowdown_factor_with_regs as eval;
+    use nv_win_abi::NvStatus;
+
+    let call = |sub: &mut Gp100Subdevice, dom: u32| -> (u32, u32, u32) {
+        let mut p = std::vec![0u8; 12];
+        put_u32(&mut p, 0, dom);
+        (sub.control(CMD, &mut p), word(&p, 4), word(&p, 8))
+    };
+    let (mut p4, mut gv100) = (
+        Gp100Subdevice::with_chip(0x1340_00a1, 0x1bb3_10de),
+        Gp100Subdevice::with_chip(0x1400_00a1, 0x1db5_10de),
+    );
+    let cases = [
+        (
+            &mut p4,
+            [0, 0x1000, 0x8000, 0x2000],
+            [1, 4, 0x10, 0x4000, !0],
+        ),
+        (
+            &mut gv100,
+            [0, 1, 4, 0x2000],
+            [0x1000, 0x8000, 0x10, 0x4000, !0],
+        ),
+    ];
+    for (sub, ok_doms, skip_doms) in cases {
+        for dom in ok_doms {
+            assert_eq!(call(sub, dom), (0, 0x100, 0x100));
+        }
+        for dom in skip_doms {
+            assert_eq!(call(sub, dom), (0, 1, 1));
+        }
+    }
+    let mut ga102 = Gp100Subdevice::with_chip(0x1720_00a1, 0x2206_10de);
+    assert_eq!(call(&mut ga102, 0x1000), (0, 0x100, 0x100)); // GSP-RM keeps ctrl_ext4 fallback
+    assert_eq!(
+        eval(0x130, None, &mut [0u8; 8]),
+        status::INVALID_PARAM_STRUCT
+    );
+    for arch in [0x150, 0x160] {
+        assert_eq!(eval(arch, None, &mut [0u8; 12]), status::NOT_SUPPORTED);
+    }
+
+    // SW slowdown (0x20180 + 4*clk_idx) & HW override (0x20160 bit 7) + _nv059081rm rounding.
+    let run = |arch: u32, dom: u32, regs: &[(u64, u32)]| -> (NvStatus, u32, u32) {
+        let mut p = [0u8; 12];
+        put_u32(&mut p, 0, dom);
+        put_u32(&mut p, 4, 0xcafe_babe);
+        put_u32(&mut p, 8, 0xdead_beef);
+        let mut rd = |off: u64| regs.iter().find(|&&(a, _)| a == off).map(|&(_, v)| v);
+        (eval(arch, Some(&mut rd), &mut p), word(&p, 4), word(&p, 8))
+    };
+    let ev_regs = |c, sw, p, u, ov, r, f| {
+        [
+            (0x2_0128, c),
+            (0x2_0180, sw),
+            (0x2_0780, p),
+            (0x2_0798, u),
+            (0x2_0160, ov),
+            (r, f),
+        ]
+    };
+    let hw_ov = ev_regs(0, 2, 4, 4, 0x86, 0x2_0700, 0);
+    let hi_f = [
+        (0x2_0128, 4),
+        (0x2_0780, 33),
+        (0x2_0798, 33),
+        (0x2_0160, 0),
+        (0x2_0714, 6 << 24),
+        (0x2_0700, 2 << 24),
+    ];
+    type Regs<'a> = &'a [(u64, u32)];
+    let sw_hw: &[(u32, Regs<'_>, u32)] = &[
+        (0x1000, &[(0x2_0128, 1), (0x2_0180, 2)], 0x80),
+        (0x8000, &[(0x2_0128, 1), (0x2_0184, 1)], 0xab),
+        (0x2000, &[(0x2_0128, 5), (0x2_018c, 63)], 0x100),
+        (0x1000, &hw_ov[..5], 0x40),
+        (0x1000, &hi_f, 0x40),
+    ];
+    for &(dom, regs, exp) in sw_hw {
+        assert_eq!(run(0x130, dom, regs), (status::OK, exp, 0x100));
+    }
+    let bad = (status::INVALID_INDEX, 0xcafe_babe, 0xdead_beef);
+    let bit28 = ev_regs(4, 0, 1 << 28, 1 << 28, 0, 0x2_0770, 6 << 24);
+    assert_eq!(run(0x130, 0x1000, &bit28), bad);
+    assert_eq!(run(0x140, 0x1, &bit28), (status::OK, 0x40, 0x100));
+    for m in [1u32 << 15, 1u32 << 29] {
+        let regs = [(0x2_0128, 4), (0x2_0780, m), (0x2_0798, m), (0x2_0160, 0)];
+        for (arch, dom) in [(0x130, 0x1000), (0x140, 0x1)] {
+            assert_eq!(run(arch, dom, &regs), bad);
+        }
+    }
+    // GM10x ignores bit 9 (pPmu+0x99f) and decodes >>8; GM20x keeps bit 9 (_nv059330rm).
+    let gm = ev_regs(4, 0, 1 << 9, 1 << 9, 0, 0x2_0724, 6 << 8);
+    assert_eq!(run(0x110, 0x1000, &gm), (status::OK, 0x100, 0x100));
+    assert_eq!(run(0x120, 0x1000, &gm), (status::OK, 0x40, 0x100));
+    // Initial or mid-sequence PRI fault (missing reg or nonzero-payload marker) falls back to 0.
+    let ev = ev_regs(0, 6, 1, 1, 0, 0x2_0700, 0);
+    for regs in [
+        &[(0x2_0128, 0xbadf_1200)][..],
+        &[(0x2_0128, 1)],
+        &[(0x2_0128, 1), (0x2_0180, 0xbadf_1245)],
+        &ev[..2],
+        &ev[..3],
+        &ev[..4],
+        &ev[..5],
+        &ev_regs(0, 0, 0xbadf_1201, 1, 0, 0x2_0700, 6 << 24),
+        &ev_regs(0, 0, 1, 1, 0, 0x2_0700, 0xbadf_1245),
+    ] {
+        assert_eq!(run(0x130, 0x1000, regs), (status::OK, 0x100, 0x100));
+    }
+    // Live Bound::control BAR0 wiring: physical GP104 reads NV_THERM; virtual GP104 skips BAR0.
+    let mut eng = super::channel_rm_tests::RecordingEngine::default();
+    eng.bar0 = [(0x2_0128, 1), (0x2_0180, 6)].into();
+    let ctx = Call {
+        caller: p4.who,
+        escape: escape::RM_CONTROL,
+        control_node: true,
+    };
+    for (is_virt, exp, reads) in [
+        (false, 0x40, &[0x2_0128u32, 0x2_0180][..]),
+        (true, 0x100, &[][..]),
+    ] {
+        p4.facts().props.is_virtual = is_virt;
+        eng.bar0_reads.clear();
+        let mut buf = [0u8; 12];
+        put_u32(&mut buf, 0, 0x1000);
+        let st = capability_control(
+            &mut p4.node,
+            &mut eng,
+            &ctx,
+            [p4.client, p4.subdevice],
+            CMD,
+            &mut buf,
+            &mut [],
+        );
+        assert_eq!((st, word(&buf, 4), word(&buf, 8)), (0, exp, 0x100));
+        assert_eq!(eng.bar0_reads, reads);
+    }
+}
+
+#[test]
+fn thermal_hwfs_event_settings_0x20808540_matches_stock() {
+    use super::ctrl_ext2::CMD_THERM_8540;
+    use super::gpu::CMD_THERMAL_EVENT_TEMP;
+    use super::maxwell_therm::MaxwellThermalLimits;
+    use super::nvml_ctrl::{self, ThermalEventRegs, VbiosTableRef, VbiosThermalPolicy};
+
+    // 1. Tesla P4 (GP104): uncaptured regs -> NOT_SUPPORTED (buffer untouched); live regs decode
+    //    0x0a/0x0c/0x0d/0x16 with SW offset (params[8]) and preserve all padding bytes.
+    let mut p4 = Gp100Subdevice::with_chip(0x1340_00a1, 0x1bb3_10de);
+    let mut buf = std::vec![0xaau8; 24];
+    let expect_ns = |dev: &mut Gp100Subdevice, ev: u8, off: u8, st: u8| {
+        let mut b = std::vec![0xaau8; 24];
+        (b[0], b[8], b[0x14]) = (ev, off, st);
+        let before = b.clone();
+        assert_eq!(dev.control(CMD_THERM_8540, &mut b), status::NOT_SUPPORTED.0);
+        assert_eq!(b, before, "ev={ev:#x} off={off} st={st}");
+    };
+    for (ev, off) in [(0x00, 0), (0xaa, 0xaa), (0x0d, 0), (0x16, 1)] {
+        expect_ns(&mut p4, ev, off, 0xaa);
+    }
+    let p4_regs = ThermalEventRegs {
+        shutdown_20054: 0x0000_5e00, // 94 C dedicated shutdown
+        offset_204a0: 0x0000_0b00,   // +11 C TSENSE SW offset
+        offset_206f8: 0,
+        evt_ext_overt_2070c: 0x0e10_6900, // 105 C raw, flags=1, factor_a=0x20
+        evt_thermal0_20714: 0x0e10_6800,  // 104 C raw, flags=1, factor_a=0x20
+        evt_thermal1_20718: 0x0210_6600,  // 102 C raw, flags=1, factor_a=0x80
+    };
+    p4.node
+        .gpus
+        .facts_mut(p4.gpu_id)
+        .unwrap()
+        .thermal_event_regs = Some(p4_regs);
+    for (ev, off, exp_t, exp_a, exp_b, exp_f) in [
+        (0x0au8, 0u8, 94u32 << 8, 0x20u32, 0x100u32, 0u8),
+        (0x0c, 0, 93 << 8, 0x20, 0x100, 0),
+        (0x0d, 0, 91 << 8, 0x80, 0x100, 0),
+        (0x0d, 1, 102 << 8, 0x80, 0x100, 1),
+        (0x16, 0, 94 << 8, 1, 1, 0),
+        (0x16, 1, 105 << 8, 1, 1, 1),
+    ] {
+        buf.fill(0xaa);
+        (buf[0], buf[8]) = (ev, off);
+        assert_eq!(p4.control(CMD_THERM_8540, &mut buf), status::OK.0);
+        assert_eq!(
+            (word(&buf, 4), word(&buf, 0x0c), word(&buf, 0x10), buf[0x14]),
+            (exp_t, exp_a, exp_b, exp_f),
+            "P4 0x20808540 ev={ev:#x} off={off}"
+        );
+        let mut pad = buf[1..4].iter().chain(&buf[9..12]).chain(&buf[21..24]);
+        assert!(pad.all(|&b| b == 0xaa) && (buf[0], buf[8]) == (ev, off));
+    }
+    // Unsupported events (including 0x15, which is R610-only on 0x20808546) stay NOT_SUPPORTED.
+    for ev in [0x00u8, 0x12, 0x13, 0x15, 0xaa] {
+        expect_ns(&mut p4, ev, 0xaa, 0xaa);
+    }
+    // Unprogrammed / PRI-faulted slots and unreadable 0x204a0 return NOT_SUPPORTED (no fallback).
+    p4.node
+        .gpus
+        .facts_mut(p4.gpu_id)
+        .unwrap()
+        .thermal_event_regs = Some(ThermalEventRegs {
+        shutdown_20054: 0x0000_5e00,
+        offset_204a0: 0xbadf_5040,
+        offset_206f8: 0,
+        evt_ext_overt_2070c: 0,
+        evt_thermal0_20714: u32::MAX,
+        evt_thermal1_20718: 0x0210_6600,
+    });
+    for (ev, off) in [(0x0au8, 0u8), (0x0c, 0), (0x0d, 0), (0x16, 1)] {
+        expect_ns(&mut p4, ev, off, 0xaa);
+    }
+    // Events not needing 0x204a0 still succeed even when 0x204a0 faulted.
+    buf.fill(0xaa);
+    (buf[0], buf[8]) = (0x0d, 1);
+    assert_eq!(p4.control(CMD_THERM_8540, &mut buf), status::OK.0);
+    assert_eq!((word(&buf, 4), buf[0x14]), (102 << 8, 1));
+    let mut short = std::vec![0x77u8; 23];
+    assert_eq!(
+        p4.control(CMD_THERM_8540, &mut short),
+        status::INVALID_ARGUMENT.0
+    );
+    let p4_facts = *p4.facts();
+    assert_eq!(
+        nvml_ctrl::thermal_event_settings_for_gpu(&p4_facts, &mut short),
+        status::INVALID_PARAM_STRUCT
+    );
+    assert!(short.iter().all(|&b| b == 0x77));
+
+    // 2. GV100: 0x20808540 skips `_nv058647rm`'s OBJTHERM+0x7320 hotspot (4,6) <-> avg (5,7) shift.
+    static GV_POLICY: VbiosThermalPolicy = VbiosThermalPolicy {
+        hotspot_offset_fxp: 0xf40,
+        ..VbiosThermalPolicy::EMPTY
+    };
+    let mut v100 = Gp100Subdevice::with_chip(0x1400_00a1, 0x1db4_10de);
+    for (t1_reg, off, want_8540, want_8546) in [
+        (0x0260_6680u32, 0u8, (0x6680u32, 6u8), (0x5740u32, 7u8)),
+        (0x0270_5740, 1, (0x5740, 7), (0x6680, 6)),
+        (0x0240_6600, 0, (0x6600, 4), (0x56c0, 5)),
+        (0x0250_5700, 1, (0x5700, 5), (0x6640, 4)),
+    ] {
+        let f = v100.node.gpus.facts_mut(v100.gpu_id).unwrap();
+        f.vbios_thermal_policy = Some(VbiosTableRef::Static(&GV_POLICY));
+        f.thermal_event_regs = Some(ThermalEventRegs {
+            shutdown_20054: 0x0864_6900,
+            offset_204a0: 0x1600,
+            offset_206f8: 0,
+            evt_ext_overt_2070c: 0x0e60_6900,
+            evt_thermal0_20714: 0x0e60_6800,
+            evt_thermal1_20718: t1_reg,
+        });
+        for (cmd, want) in [
+            (CMD_THERM_8540, want_8540),
+            (CMD_THERMAL_EVENT_TEMP, want_8546),
+        ] {
+            buf.fill(0);
+            (buf[0], buf[8]) = (0x0d, off);
+            assert_eq!(v100.control(cmd, &mut buf), status::OK.0);
+            assert_eq!((word(&buf, 4), buf[0x14]), want, "cmd={cmd:#x} off={off}");
+        }
+    }
+
+    // 3. Maxwell (GM107, SD-147) and GSP-RM Ampere (GA102) architecture boundaries.
+    let mut gm = Gp100Subdevice::with_chip(0x1170_00a2, 0x1380_10de);
+    expect_ns(&mut gm, 6, 0, 0);
+    const MAXWELL_WORDS: [u32; 6] = [0x1e65, 0xf7, 0x0e63, 0x0260, 0x5d, 0x58];
+    gm.node
+        .gpus
+        .facts_mut(gm.gpu_id)
+        .unwrap()
+        .maxwell_thermal_limits = MaxwellThermalLimits::read(0x110, |off| match off {
+        0x2_0798 => Some(0x7c),
+        0x2_070c..=0x2_0720 => Some(MAXWELL_WORDS[(off as usize - 0x2_070c) / 4]),
+        _ => None,
+    });
+    buf.fill(0xaa);
+    (buf[0], buf[8], buf[0x14]) = (6, 0, 0);
+    assert_eq!(gm.control(CMD_THERM_8540, &mut buf), status::OK.0);
+    assert_eq!(
+        (word(&buf, 4), word(&buf, 0x0c), word(&buf, 0x10)),
+        (0x60 << 8, 0x80, 0x100)
+    );
+    let mut pad = buf[1..4].iter().chain(&buf[9..12]).chain(&buf[21..24]);
+    assert!(pad.all(|&b| b == 0xaa));
+    for (ev, off, st) in [(0x0du8, 0u8, 0u8), (6, 1, 0), (6, 0, 1)] {
+        expect_ns(&mut gm, ev, off, st);
+    }
+    let mut ga = Gp100Subdevice::with_chip(0x1720_00a1, 0x2204_10de);
+    ga.node
+        .gpus
+        .facts_mut(ga.gpu_id)
+        .unwrap()
+        .thermal_event_regs = Some(p4_regs);
+    expect_ns(&mut ga, 0x0d, 0, 0xaa);
 }
