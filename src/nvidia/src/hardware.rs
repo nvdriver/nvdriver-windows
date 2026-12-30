@@ -206,11 +206,37 @@ pub const PRODUCTS: &[Product] = &[
         Route::PreGsp,
     ),
     p(
+        0x1c81,
+        "NVIDIA GeForce GTX 1050",
+        ArchFamily::Pascal,
+        Route::PreGsp,
+    ),
+    p(
         0x1c82,
         "NVIDIA GeForce GTX 1050 Ti",
         ArchFamily::Pascal,
         Route::PreGsp,
     ),
+    p(
+        0x1c83,
+        "NVIDIA GeForce GTX 1050",
+        ArchFamily::Pascal,
+        Route::PreGsp,
+    ),
+    p(
+        0x1c8c,
+        "NVIDIA GeForce GTX 1050 Ti",
+        ArchFamily::Pascal,
+        Route::PreGsp,
+    ),
+    p(
+        0x1c8d,
+        "NVIDIA GeForce GTX 1050",
+        ArchFamily::Pascal,
+        Route::PreGsp,
+    ),
+    p(0x1cb3, "Quadro P400", ArchFamily::Pascal, Route::PreGsp),
+    p(0x1cb6, "Quadro P620", ArchFamily::Pascal, Route::PreGsp),
     p(
         0x1d01,
         "NVIDIA GeForce GT 1030",
@@ -1115,5 +1141,73 @@ mod tests {
             pci_config_header_ids(&cfg),
             (0x10de, 0x2c05, 0x1462, 0x5310)
         );
+    }
+
+    #[test]
+    fn gp107_mobile_and_workstation_skus_admit_and_probe() {
+        use crate::gpu::{GpuAdapter, MmioAccess};
+        use nv_win_abi::wddm::PciResourceBar;
+
+        for (dev, expected_name) in [
+            (0x1c81, "NVIDIA GeForce GTX 1050"),
+            (0x1c83, "NVIDIA GeForce GTX 1050"),
+            (0x1c8c, "NVIDIA GeForce GTX 1050 Ti"),
+            (0x1c8d, "NVIDIA GeForce GTX 1050"),
+            (0x1cb3, "Quadro P400"),
+            (0x1cb6, "Quadro P620"),
+        ] {
+            let prod = admit_pci_device(0x10de, dev).expect("GP107 SKU must be admitted");
+            assert_eq!(prod.name, expected_name);
+            assert_eq!(prod.family, ArchFamily::Pascal);
+            assert_eq!(prod.route, Route::PreGsp);
+            assert!(pci_admitted(0x03, 0x00, 0x10de, dev));
+            assert!(pci_admitted(0x03, 0x02, 0x10de, dev));
+        }
+
+        // Exact HP Omen 17 GTX 1050 Ti Mobile (PCI\VEN_10DE&DEV_1C8C&SUBSYS_8392103C) probe path.
+        struct Gp107Mmio;
+        impl MmioAccess for Gp107Mmio {
+            fn read32(&self, offset: u32) -> u32 {
+                match offset {
+                    0x0000_0000 => 0x1370_00a1, // NV_PMC_BOOT_0: GP107 A1
+                    0x0000_0a00 => 0x1370_00a1, // NV_PMC_BOOT_42: GP107 A1
+                    _ => 0,
+                }
+            }
+            fn write32(&mut self, _offset: u32, _value: u32) {}
+        }
+
+        let mut cfg = [0u8; 256];
+        cfg[0x00..0x02].copy_from_slice(&0x10deu16.to_le_bytes());
+        cfg[0x02..0x04].copy_from_slice(&0x1c8cu16.to_le_bytes());
+        cfg[0x2c..0x2e].copy_from_slice(&0x103cu16.to_le_bytes());
+        cfg[0x2e..0x30].copy_from_slice(&0x8392u16.to_le_bytes());
+
+        let bar0 = PciResourceBar {
+            bar_index: 0,
+            flags: 0,
+            physical_address: 0xde00_0000,
+            size: 0x0100_0000,
+        };
+        let bar1 = PciResourceBar {
+            bar_index: 1,
+            flags: 0,
+            physical_address: 0xc000_0000,
+            size: 0x1000_0000,
+        };
+        let bar2 = PciResourceBar {
+            bar_index: 2,
+            flags: 0,
+            physical_address: 0xd000_0000,
+            size: 0x0200_0000,
+        };
+        let mut adapter = GpuAdapter::new_added();
+        let id = adapter
+            .start_with_pci(bar0, bar1, bar2, &Gp107Mmio, Some(&cfg))
+            .expect("GP107 0x1c8c StartDevice probe must succeed");
+        assert_eq!(id.arch_family, ArchFamily::Pascal);
+        assert_eq!(id.boot_id.chip_id, 0x137);
+        assert_eq!(id.pci_device_id, 0x1c8c);
+        assert_eq!(id.pci_subsys_id, 0x8392_103c);
     }
 }

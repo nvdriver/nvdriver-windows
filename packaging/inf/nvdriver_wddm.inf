@@ -42,18 +42,21 @@ nvdriver_wddm.sys = 1
 ; Hopper (GH100) & Ada Lovelace (AD102)
 %NV_H100_DESC%      = NvDriver_WDDM_Install, PCI\VEN_10DE&DEV_2330
 %NV_RTX4090_DESC%   = NvDriver_WDDM_Install, PCI\VEN_10DE&DEV_2684
-; Ampere (GA100 / GA102) & Turing (TU102 / TU104)
+; Ampere (GA100 / GA102 / GA104 / GA107) & Turing (TU102 / TU104)
 %NV_A100_DESC%      = NvDriver_WDDM_Install, PCI\VEN_10DE&DEV_20B0
 %NV_RTX3090_DESC%   = NvDriver_WDDM_Install, PCI\VEN_10DE&DEV_2204
+%NV_RTX3070M_DESC%  = NvDriver_WDDM_Install, PCI\VEN_10DE&DEV_24DD
+%NV_RTX3050TIM_DESC% = NvDriver_WDDM_Install, PCI\VEN_10DE&DEV_25A0
 %NV_T4_DESC%        = NvDriver_WDDM_Install, PCI\VEN_10DE&DEV_1EB8
 %NV_RTX2080TI_DESC% = NvDriver_WDDM_Install, PCI\VEN_10DE&DEV_1E04
-; Pre-GSP: Volta (GV100), Pascal (GP100 / GP102), Maxwell 2 (GM200)
+; Pre-GSP: Volta (GV100), Pascal (GP100 / GP102 / GP107), Maxwell 2 (GM200)
 %NV_V100_32GB_DESC%      = NvDriver_WDDM_Install, PCI\VEN_10DE&DEV_1DB5
 %NV_V100_PCIE32_DESC%    = NvDriver_WDDM_Install, PCI\VEN_10DE&DEV_1DB6
 %NV_V100_SXM2_16GB_DESC% = NvDriver_WDDM_Install, PCI\VEN_10DE&DEV_1DB1
 %NV_V100_16GB_DESC%      = NvDriver_WDDM_Install, PCI\VEN_10DE&DEV_1DB4
 %NV_P100_DESC%      = NvDriver_WDDM_Install, PCI\VEN_10DE&DEV_15F8
 %NV_GTX1080TI_DESC% = NvDriver_WDDM_Install, PCI\VEN_10DE&DEV_1B06
+%NV_GTX1050TIM_DESC% = NvDriver_WDDM_Install, PCI\VEN_10DE&DEV_1C8C
 %NV_GTX980TI_DESC%  = NvDriver_WDDM_Install, PCI\VEN_10DE&DEV_17C8
 
 [NvDriver_WDDM_Install]
@@ -119,13 +122,16 @@ NV_B200_DESC      = "NVIDIA B200 (nvdriver-windows)"
 NV_H100_DESC      = "NVIDIA H100 (nvdriver-windows)"
 NV_RTX4090_DESC   = "NVIDIA GeForce RTX 4090 (nvdriver-windows)"
 NV_A100_DESC      = "NVIDIA A100 (nvdriver-windows)"
-NV_RTX3090_DESC   = "NVIDIA GeForce RTX 3090 (nvdriver-windows)"
-NV_T4_DESC        = "NVIDIA Tesla T4 (nvdriver-windows)"
-NV_RTX2080TI_DESC = "NVIDIA GeForce RTX 2080 Ti (nvdriver-windows)"
+NV_RTX3090_DESC    = "NVIDIA GeForce RTX 3090 (nvdriver-windows)"
+NV_RTX3070M_DESC   = "NVIDIA GeForce RTX 3070 Laptop GPU (nvdriver-windows)"
+NV_RTX3050TIM_DESC = "NVIDIA GeForce RTX 3050 Ti Laptop GPU (nvdriver-windows)"
+NV_T4_DESC         = "NVIDIA Tesla T4 (nvdriver-windows)"
+NV_RTX2080TI_DESC  = "NVIDIA GeForce RTX 2080 Ti (nvdriver-windows)"
 NV_V100_32GB_DESC      = "NVIDIA Tesla V100-SXM2-32GB (nvdriver-windows)"
 NV_V100_PCIE32_DESC    = "NVIDIA Tesla V100-PCIE-32GB (nvdriver-windows)"
 NV_V100_SXM2_16GB_DESC = "NVIDIA Tesla V100-SXM2-16GB (nvdriver-windows)"
 NV_V100_16GB_DESC      = "NVIDIA Tesla V100-PCIE-16GB (nvdriver-windows)"
-NV_P100_DESC      = "NVIDIA Tesla P100-PCIE-16GB (nvdriver-windows)"
-NV_GTX1080TI_DESC = "NVIDIA GeForce GTX 1080 Ti (nvdriver-windows)"
-NV_GTX980TI_DESC  = "NVIDIA GeForce GTX 980 Ti (nvdriver-windows)"
+NV_P100_DESC       = "NVIDIA Tesla P100-PCIE-16GB (nvdriver-windows)"
+NV_GTX1080TI_DESC  = "NVIDIA GeForce GTX 1080 Ti (nvdriver-windows)"
+NV_GTX1050TIM_DESC = "NVIDIA GeForce GTX 1050 Ti Mobile (nvdriver-windows)"
+NV_GTX980TI_DESC   = "NVIDIA GeForce GTX 980 Ti (nvdriver-windows)"
