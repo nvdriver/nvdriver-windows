@@ -2137,6 +2137,16 @@ impl RmServer {
                 params,
             );
         }
+        if cmd == gpu::CMD_PMGR_PWR_POLICY_IDX_INFO_GET
+            && self.vbios_pwr_policy_table.is_valid()
+            && !(params.len() != nvml_ctrl::LEN_PMGR_PWR_POLICY_IDX_INFO_GET
+                && identity.is_some_and(|id| id.gsp_firmware.is_some()))
+        {
+            return nvml_ctrl::pmgr_pwr_policy_idx_info_with_vbios(
+                &self.vbios_pwr_policy_table,
+                params,
+            );
+        }
         if cmd == caps_v1::cmd::NV0080_CTRL_CMD_NVDEC_GET_CAPS_V2 {
             if let Some(table) = self.vbios_nvdec_caps {
                 if params.len() < 12 {
@@ -9530,6 +9540,20 @@ pub(crate) mod tests {
         assert_eq!(crate::le::idx::u32(&out, 0x0004), 0x1);
         assert_eq!(crate::le::idx::u32(&out, 0x0060), 26_500);
         assert_eq!(crate::le::idx::u32(&out, 0x0064), 53_000);
+
+        let mut idx_out = std::vec![0u8; nvml_ctrl::LEN_PMGR_PWR_POLICY_IDX_INFO_GET];
+        idx_out[0] = 1;
+        assert_eq!(
+            srv.dispatch_control_params(
+                None,
+                c,
+                s,
+                gpu::CMD_PMGR_PWR_POLICY_IDX_INFO_GET,
+                &mut idx_out
+            ),
+            NvStatus::OK
+        );
+        assert_eq!(&idx_out[4..], &out[0x58..0x58 + 0xe4]);
 
         srv.unregister_gpu();
         let mut after_stop = std::vec![0x55u8; nvml_ctrl::LEN_PMGR_PWR_POLICY_GET_INFO];

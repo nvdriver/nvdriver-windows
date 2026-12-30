@@ -17474,10 +17474,16 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 crate::rmapi::nvml_ctrl::gp100_pcie_pwr_policy_idx_info(gpu.pwr_limits(), params)
             }
             CMD_PMGR_PWR_POLICY_IDX_INFO_GET => {
-                crate::rmapi::nvml_ctrl::pmgr_pwr_policy_idx_info_for_limits(
-                    gpu.pwr_limits(),
-                    params,
-                )
+                let explicit = gpu.vbios_pwr_policy_table.filter(|t| t.is_valid());
+                let limits = gpu.pwr_limits();
+                match explicit.or_else(|| self.gpus.pwr_policy_table(entry.gpu_id)) {
+                    Some(table) => {
+                        crate::rmapi::nvml_ctrl::pmgr_pwr_policy_idx_info_with_vbios(table, params)
+                    }
+                    None => {
+                        crate::rmapi::nvml_ctrl::pmgr_pwr_policy_idx_info_for_limits(limits, params)
+                    }
+                }
             }
             CMD_PMGR_PWR_POLICY_GET_CONTROL if is_gp100_recorded_board(gpu) => {
                 crate::rmapi::nvml_ctrl::gp100_pcie_pwr_policy_control(

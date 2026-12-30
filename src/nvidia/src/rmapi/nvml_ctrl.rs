@@ -10678,6 +10678,51 @@ pub fn try_read_prom_vbios_pwr_policy_table_into(
     false
 }
 
+fn write_vbios_pwr_policy_entry(
+    table: &VbiosPwrPolicyTable,
+    slot: usize,
+    s: &mut [u8; PWR_POLICY_ENTRY_STRIDE],
+) {
+    use crate::le::idx::{put_u16, put_u32};
+    let ew = |w: usize| crate::le::idx::u32(&table.entries, slot * 32 + 4 * w);
+    let (e0, p0, p1) = (ew(0), ew(4), ew(5));
+    let (rm_type, f0) = (e0 as u8, (e0 >> 24) as u8);
+    let (b0, b1, b2) = (p0 as u8, (p0 >> 8) as u8, ((p0 >> 16) & 1) as u8);
+    s[0] = table.version;
+    (s[4], s[5], s[6]) = (rm_type, (e0 >> 8) as u8, (e0 >> 16) as u8);
+    for i in 0..3 {
+        put_u32(s, 8 + 4 * i, ew(1 + i));
+        put_u32(s, 0x14 + 4 * i, u32::MAX);
+    }
+    put_u32(s, 0x20, ew(6));
+    put_u16(s, 0x24, ew(7) as u16);
+    match rm_type {
+        0x00 => {
+            (s[0x65], s[0x66]) = (b0, b1);
+            put_u32(s, 0x84, p1);
+            let inf = (f0 & 0x20) != 0;
+            s[0x68] = u8::from(inf);
+            put_u16(s, 0x6a, if inf { (p0 >> 16) as u8 as u16 } else { !0 });
+            put_u16(s, 0x6c, if inf { (p0 >> 24) as u16 } else { !0 });
+            put_u32(s, 0xb0, u32::MAX);
+            s[0xd4] = 1;
+        }
+        0x01 | 0x02 => {
+            s[0x28] = (f0 >> 5) & 1;
+            put_u16(s, 0x34, p0 as u16);
+        }
+        0x03 => (s[0x28], s[0x29], s[0x2a]) = (b0, b1, b2),
+        0x04 => {
+            (s[0x28], s[0x2a]) = (b0, b2);
+            if b2 != 0 {
+                s[0x29] = b1;
+                put_u16(s, 0x2c, p1 as u16);
+            }
+        }
+        _ => {}
+    }
+}
+
 /// Serves `0x2080a618` (`_nv058593rm` -> `_nv051701rm`, 8,620 B) from a decoded
 /// [`VbiosPwrPolicyTable`].
 #[inline(never)]
@@ -10702,43 +10747,9 @@ pub fn pmgr_pwr_policy_info_with_vbios(table: &VbiosPwrPolicyTable, params: &mut
         if (pm >> slot) & 1 == 0 {
             continue;
         }
-        let ew = |w: usize| crate::le::idx::u32(&table.entries, slot * 32 + 4 * w);
-        let s = &mut params[PWR_POLICY_ENTRY_BASE + slot * PWR_POLICY_ENTRY_STRIDE..];
-        let (e0, p0, p1) = (ew(0), ew(4), ew(5));
-        let (rm_type, f0) = (e0 as u8, (e0 >> 24) as u8);
-        let (b0, b1, b2) = (p0 as u8, (p0 >> 8) as u8, ((p0 >> 16) & 1) as u8);
-        s[0] = table.version;
-        put_u32(s, 4, e0 & 0x00ff_ffff);
-        for i in 0..3 {
-            put_u32(s, 8 + 4 * i, ew(1 + i));
-            put_u32(s, 0x14 + 4 * i, u32::MAX);
-        }
-        put_u32(s, 0x20, ew(6));
-        put_u16(s, 0x24, ew(7) as u16);
-        match rm_type {
-            0x00 => {
-                (s[0x65], s[0x66]) = (b0, b1);
-                put_u32(s, 0x84, p1);
-                let inf = (f0 & 0x20) != 0;
-                s[0x68] = u8::from(inf);
-                put_u16(s, 0x6a, if inf { (p0 >> 16) as u8 as u16 } else { !0 });
-                put_u16(s, 0x6c, if inf { (p0 >> 24) as u16 } else { !0 });
-                put_u32(s, 0xb0, u32::MAX);
-                s[0xd4] = 1;
-            }
-            0x01 | 0x02 => {
-                s[0x28] = (f0 >> 5) & 1;
-                put_u16(s, 0x34, p0 as u16);
-            }
-            0x03 => (s[0x28], s[0x29], s[0x2a]) = (b0, b1, b2),
-            0x04 => {
-                (s[0x28], s[0x2a]) = (b0, b2);
-                if b2 != 0 {
-                    s[0x29] = b1;
-                    put_u16(s, 0x2c, p1 as u16);
-                }
-            }
-            _ => {}
+        let off = PWR_POLICY_ENTRY_BASE + slot * PWR_POLICY_ENTRY_STRIDE;
+        if let Some(s) = params[off..].first_chunk_mut::<PWR_POLICY_ENTRY_STRIDE>() {
+            write_vbios_pwr_policy_entry(table, slot, s);
         }
     }
     for r in 0..32 {
@@ -10748,6 +10759,43 @@ pub fn pmgr_pwr_policy_info_with_vbios(table: &VbiosPwrPolicyTable, params: &mut
             put_u16(params, 0x1ce2 + r * 36, (rel >> 16) as u16);
         }
     }
+    status::OK
+}
+
+/// Serves `0x2080a61c` (`_nv058595rm`, 232 B) from the same decoded [`VbiosPwrPolicyTable`]
+/// that backs `0x2080a618`, preserving `params[0..4]` and untouched C-struct padding/union bytes.
+#[inline(never)]
+pub fn pmgr_pwr_policy_idx_info_with_vbios(
+    table: &VbiosPwrPolicyTable,
+    params: &mut [u8],
+) -> NvStatus {
+    if params.len() < LEN_PMGR_PWR_POLICY_IDX_INFO_GET {
+        return status::INVALID_PARAM_STRUCT;
+    }
+    if !table.is_valid() {
+        return status::NOT_SUPPORTED;
+    }
+    let idx = params[0];
+    if idx > PWR_POLICY_IDX_MAX {
+        return status::NOT_SUPPORTED;
+    }
+    let slot = usize::from(table.policy_idxs[usize::from(idx)]);
+    if slot >= 32 || (table.masks[0] >> slot) & 1 == 0 {
+        return status::NOT_SUPPORTED;
+    }
+    let Some(dst) = params[4..].first_chunk_mut::<PWR_POLICY_ENTRY_STRIDE>() else {
+        return status::INVALID_PARAM_STRUCT;
+    };
+    let rm_type = table.entries[slot * 32];
+    zero_pwr_policy_idx_written(dst, table.version, rm_type, 0);
+    if matches!(rm_type, 0x01 | 0x02) {
+        dst[0x28] = 0;
+        crate::le::idx::zero(&mut dst[0x34..0x36]);
+    } else if rm_type == 0x04 {
+        crate::le::idx::zero(&mut dst[0x28..0x2b]);
+        crate::le::idx::zero(&mut dst[0x2c..0x2e]);
+    }
+    write_vbios_pwr_policy_entry(table, slot, dst);
     status::OK
 }
 

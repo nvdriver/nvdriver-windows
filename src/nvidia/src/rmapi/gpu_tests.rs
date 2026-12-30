@@ -41947,6 +41947,38 @@ fn control_node_attaches_vbios_pwr_policy_table_0x2080a618() {
     assert_eq!(word(&out, 0x0004), 0x1);
     assert_eq!(word(&out, 0x0060), 26_500);
     assert_eq!(word(&out, 0x0064), 53_000);
+
+    // 0x2080a61c resolves from the same attached VBIOS Power Policy Table (index 1 -> slot 0).
+    let mut idx_ok = std::vec![0u8; super::nvml_ctrl::LEN_PMGR_PWR_POLICY_IDX_INFO_GET];
+    idx_ok[0] = 1;
+    assert_eq!(
+        sub.control(CMD_PMGR_PWR_POLICY_IDX_INFO_GET, &mut idx_ok),
+        0
+    );
+    assert_eq!(&idx_ok[4..], &out[0x58..0x58 + 0xe4]);
+    assert_eq!((idx_ok[4], idx_ok[8]), (0x20, 0x00));
+
+    // Sentinel-filled 0x2080a61c preserves untouched version 0x20 TOTAL_GPU padding bytes.
+    let mut idx_pad = std::vec![0xa5u8; super::nvml_ctrl::LEN_PMGR_PWR_POLICY_IDX_INFO_GET];
+    idx_pad[0..4].copy_from_slice(&[1, 0x11, 0x22, 0x33]);
+    assert_eq!(
+        sub.control(CMD_PMGR_PWR_POLICY_IDX_INFO_GET, &mut idx_pad),
+        0
+    );
+    assert_eq!(&idx_pad[0..4], &[1, 0x11, 0x22, 0x33]);
+    assert_eq!((idx_pad[4], idx_pad[5], idx_pad[11]), (0x20, 0xa5, 0xa5));
+    assert_eq!(word(&idx_pad, 4 + 0x08), 26_500);
+    assert_eq!(word(&idx_pad, 4 + 0x0c), 53_000);
+
+    // Unmapped semantic index returns NOT_SUPPORTED without falling back to GV100 slot 15.
+    let mut idx_miss = std::vec![0x5au8; super::nvml_ctrl::LEN_PMGR_PWR_POLICY_IDX_INFO_GET];
+    idx_miss[0] = 4;
+    let miss_before = idx_miss.clone();
+    assert_eq!(
+        sub.control(CMD_PMGR_PWR_POLICY_IDX_INFO_GET, &mut idx_miss),
+        status::NOT_SUPPORTED.0
+    );
+    assert_eq!(idx_miss, miss_before);
 }
 
 #[test]
