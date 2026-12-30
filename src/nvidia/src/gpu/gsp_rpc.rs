@@ -5,7 +5,7 @@
 //! Pure `#![no_std]`, `#![forbid(unsafe_code)]`, zero-allocation wire codecs for
 //! Turing–Blackwell (`GB202` RTX 5090)–Rubin.
 
-use crate::le::idx::{copy as copy_slice, zero as zero_slice};
+use crate::le::idx::{self, copy as copy_slice, zero as zero_slice};
 use nv_win_abi::NvStatus;
 
 #[path = "gsp_init.rs"]
@@ -245,13 +245,8 @@ impl RmControlHeader {
             0,
             0,
         ];
-        for (field, value) in out[..RM_CONTROL_HEADER_BYTES]
-            .as_chunks_mut::<4>()
-            .0
-            .iter_mut()
-            .zip(words)
-        {
-            field.copy_from_slice(&value.to_le_bytes());
+        for (i, &value) in words.iter().enumerate() {
+            idx::put_u32(out, i * 4, value);
         }
         copy_slice(&mut out[RM_CONTROL_HEADER_BYTES..total], params);
         Ok(total)
@@ -263,16 +258,14 @@ impl RmControlHeader {
         if bytes.len() < RM_CONTROL_HEADER_BYTES {
             return Err(Error::BufferTooSmall);
         }
-        let rd =
-            |o: usize| u32::from_le_bytes([bytes[o], bytes[o + 1], bytes[o + 2], bytes[o + 3]]);
         Ok(Self {
-            client: rd(0),
-            object: rd(4),
-            cmd: rd(8),
-            status: rd(12),
-            params_size: rd(16),
-            flags: rd(20),
-            metadata: [rd(24), rd(28)],
+            client: idx::u32(bytes, 0),
+            object: idx::u32(bytes, 4),
+            cmd: idx::u32(bytes, 8),
+            status: idx::u32(bytes, 12),
+            params_size: idx::u32(bytes, 16),
+            flags: idx::u32(bytes, 20),
+            metadata: [idx::u32(bytes, 24), idx::u32(bytes, 28)],
         })
     }
 
@@ -339,16 +332,14 @@ impl RmAllocHeader {
         if out.len() < total || self.params_size as usize != params.len() {
             return Err(Error::BufferTooSmall);
         }
-        for b in &mut out[..RM_ALLOC_HEADER_BYTES] {
-            *b = core::hint::black_box(0);
-        }
-        out[0x00..0x04].copy_from_slice(&self.client.to_le_bytes());
-        out[0x04..0x08].copy_from_slice(&self.parent.to_le_bytes());
-        out[0x08..0x0c].copy_from_slice(&self.object.to_le_bytes());
-        out[0x0c..0x10].copy_from_slice(&self.class.to_le_bytes());
-        out[0x10..0x14].copy_from_slice(&self.status.to_le_bytes());
-        out[0x14..0x18].copy_from_slice(&self.params_size.to_le_bytes());
-        out[RM_ALLOC_HEADER_BYTES..total].copy_from_slice(params);
+        zero_slice(&mut out[..RM_ALLOC_HEADER_BYTES]);
+        idx::put_u32(out, 0x00, self.client);
+        idx::put_u32(out, 0x04, self.parent);
+        idx::put_u32(out, 0x08, self.object);
+        idx::put_u32(out, 0x0c, self.class);
+        idx::put_u32(out, 0x10, self.status);
+        idx::put_u32(out, 0x14, self.params_size);
+        copy_slice(&mut out[RM_ALLOC_HEADER_BYTES..total], params);
         Ok(total)
     }
 
@@ -356,15 +347,13 @@ impl RmAllocHeader {
         if bytes.len() < RM_ALLOC_HEADER_BYTES {
             return Err(Error::BufferTooSmall);
         }
-        let rd =
-            |o: usize| u32::from_le_bytes([bytes[o], bytes[o + 1], bytes[o + 2], bytes[o + 3]]);
         let hdr = Self {
-            client: rd(0x00),
-            parent: rd(0x04),
-            object: rd(0x08),
-            class: rd(0x0c),
-            status: rd(0x10),
-            params_size: rd(0x14),
+            client: idx::u32(bytes, 0x00),
+            parent: idx::u32(bytes, 0x04),
+            object: idx::u32(bytes, 0x08),
+            class: idx::u32(bytes, 0x0c),
+            status: idx::u32(bytes, 0x10),
+            params_size: idx::u32(bytes, 0x14),
         };
         let total = RM_ALLOC_HEADER_BYTES
             .checked_add(hdr.params_size as usize)
@@ -390,10 +379,10 @@ impl FreePayload {
         if out.len() < FREE_PAYLOAD_BYTES {
             return Err(Error::BufferTooSmall);
         }
-        out[0x00..0x04].copy_from_slice(&self.client.to_le_bytes());
-        out[0x04..0x08].copy_from_slice(&self.parent.to_le_bytes());
-        out[0x08..0x0c].copy_from_slice(&self.object.to_le_bytes());
-        out[0x0c..0x10].copy_from_slice(&self.status.to_le_bytes());
+        idx::put_u32(out, 0x00, self.client);
+        idx::put_u32(out, 0x04, self.parent);
+        idx::put_u32(out, 0x08, self.object);
+        idx::put_u32(out, 0x0c, self.status);
         Ok(FREE_PAYLOAD_BYTES)
     }
 }
@@ -650,14 +639,12 @@ impl RecoveryEvent {
             return Err(Error::BadLength);
         }
         let payload = &body[RPC_HEADER_BYTES..n];
-        let read =
-            |i| u32::from_le_bytes([payload[i], payload[i + 1], payload[i + 2], payload[i + 3]]);
         Ok(Some(Self {
-            engine: read(0),
-            channel: read(4),
-            exception: read(16),
-            address: u64::from(read(28)) | u64::from(read(32)) << 32,
-            fault_type: read(36),
+            engine: idx::u32(payload, 0),
+            channel: idx::u32(payload, 4),
+            exception: idx::u32(payload, 16),
+            address: u64::from(idx::u32(payload, 28)) | u64::from(idx::u32(payload, 32)) << 32,
+            fault_type: idx::u32(payload, 36),
         }))
     }
 }
@@ -698,14 +685,14 @@ impl RpcHeader {
         if out.len() < RPC_HEADER_BYTES {
             return Err(Error::BufferTooSmall);
         }
-        out[0..4].copy_from_slice(&self.header_version.to_le_bytes());
-        out[4..8].copy_from_slice(&self.signature.to_le_bytes());
-        out[8..12].copy_from_slice(&self.length.to_le_bytes());
-        out[12..16].copy_from_slice(&self.function.to_le_bytes());
-        out[16..20].copy_from_slice(&self.rpc_result.to_le_bytes());
-        out[20..24].copy_from_slice(&self.rpc_result_private.to_le_bytes());
-        out[24..28].copy_from_slice(&self.sequence.to_le_bytes());
-        out[28..32].copy_from_slice(&self.cpu_rm_gfid.to_le_bytes());
+        idx::put_u32(out, 0, self.header_version);
+        idx::put_u32(out, 4, self.signature);
+        idx::put_u32(out, 8, self.length);
+        idx::put_u32(out, 12, self.function);
+        idx::put_u32(out, 16, self.rpc_result);
+        idx::put_u32(out, 20, self.rpc_result_private);
+        idx::put_u32(out, 24, self.sequence);
+        idx::put_u32(out, 28, self.cpu_rm_gfid);
         Ok(())
     }
 
@@ -731,17 +718,15 @@ impl RpcHeader {
     /// Stock `GspMsgQueueReceiveStatus` (`_nv000342rm`) and `_kgspRpcDrainOneEvent` do not check
     /// `header_version` or `signature` on received status elements. Panics if `bytes.len() < 32`.
     pub fn read(bytes: &[u8]) -> Self {
-        let rd =
-            |o: usize| u32::from_le_bytes([bytes[o], bytes[o + 1], bytes[o + 2], bytes[o + 3]]);
         Self {
-            header_version: rd(0),
-            signature: rd(4),
-            length: rd(8),
-            function: rd(12),
-            rpc_result: rd(16),
-            rpc_result_private: rd(20),
-            sequence: rd(24),
-            cpu_rm_gfid: rd(28),
+            header_version: idx::u32(bytes, 0),
+            signature: idx::u32(bytes, 4),
+            length: idx::u32(bytes, 8),
+            function: idx::u32(bytes, 12),
+            rpc_result: idx::u32(bytes, 16),
+            rpc_result_private: idx::u32(bytes, 20),
+            sequence: idx::u32(bytes, 24),
+            cpu_rm_gfid: idx::u32(bytes, 28),
         }
     }
 
@@ -791,11 +776,11 @@ impl GmcApiHeader {
         if out.len() < GMCAPI_HEADER_BYTES {
             return Err(Error::BufferTooSmall);
         }
-        out[0x00..0x04].copy_from_slice(&self.command.to_le_bytes());
-        out[0x04..0x08].copy_from_slice(&self.size.to_le_bytes());
-        out[0x08..0x10].copy_from_slice(&self.sequence.to_le_bytes());
-        out[0x10..0x14].copy_from_slice(&self.param.to_le_bytes());
-        crate::le::idx::zero(&mut out[0x14..GMCAPI_HEADER_BYTES]);
+        idx::put_u32(out, 0x00, self.command);
+        idx::put_u32(out, 0x04, self.size);
+        idx::put_u64(out, 0x08, self.sequence);
+        idx::put_u32(out, 0x10, self.param);
+        idx::zero(&mut out[0x14..GMCAPI_HEADER_BYTES]);
         Ok(())
     }
 
@@ -804,13 +789,10 @@ impl GmcApiHeader {
             return Err(Error::BufferTooSmall);
         }
         Ok(Self {
-            command: u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]),
-            size: u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]),
-            sequence: u64::from_le_bytes([
-                bytes[8], bytes[9], bytes[10], bytes[11], bytes[12], bytes[13], bytes[14],
-                bytes[15],
-            ]),
-            param: u32::from_le_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]),
+            command: idx::u32(bytes, 0x00),
+            size: idx::u32(bytes, 0x04),
+            sequence: idx::u64(bytes, 0x08),
+            param: idx::u32(bytes, 0x10),
         })
     }
 }
@@ -818,10 +800,12 @@ impl GmcApiHeader {
 /// 32-bit folded 64-bit XOR checksum used by R580 `GSP_MSG_QUEUE_ELEMENT`.
 pub fn message_checksum(bytes: &[u8]) -> u32 {
     let mut acc = 0u64;
-    let (chunks, rem) = bytes.as_chunks::<8>();
-    for chunk in chunks {
-        acc ^= u64::from_le_bytes(*chunk);
+    let mut off = 0usize;
+    while off + 8 <= bytes.len() {
+        acc ^= idx::u64(bytes, off);
+        off += 8;
     }
+    let rem = &bytes[off..];
     if !rem.is_empty() {
         let mut tail = 0u64;
         for (i, &b) in rem.iter().enumerate() {
@@ -856,8 +840,8 @@ pub fn pack_message(
     }
     zero_slice(&mut frame[..MSG_ELEM_HEADER_BYTES]);
     let elem_count = total.div_ceil(MSG_PAGE_BYTES) as u32;
-    frame[0x24..0x28].copy_from_slice(&seq_num.to_le_bytes());
-    frame[0x28..0x2c].copy_from_slice(&elem_count.to_le_bytes());
+    idx::put_u32(frame, 0x24, seq_num);
+    idx::put_u32(frame, 0x28, elem_count);
     rpc.encode(&mut frame[MSG_ELEM_HEADER_BYTES..MSG_ELEM_HEADER_BYTES + RPC_HEADER_BYTES])?;
     copy_slice(
         &mut frame[MSG_ELEM_HEADER_BYTES + RPC_HEADER_BYTES..total],
@@ -868,7 +852,7 @@ pub fn pack_message(
         zero_slice(&mut frame[total..aligned_total]);
     }
     let csum = message_checksum(&frame[0..total]);
-    frame[0x20..0x24].copy_from_slice(&csum.to_le_bytes());
+    idx::put_u32(frame, 0x20, csum);
     Ok((total, elem_count))
 }
 
@@ -892,7 +876,7 @@ pub fn unpack_message(frame: &[u8]) -> Result<(u32, RpcHeader, &[u8]), Error> {
     if message_checksum(&frame[0..total]) != 0 {
         return Err(Error::BadChecksum);
     }
-    let seq_num = u32::from_le_bytes([frame[0x24], frame[0x25], frame[0x26], frame[0x27]]);
+    let seq_num = idx::u32(frame, 0x24);
     Ok((
         seq_num,
         rpc,
@@ -936,18 +920,18 @@ pub fn pack_message_620(
     if frame.len() < total {
         return Err(Error::BufferTooSmall);
     }
-    crate::le::idx::zero(&mut frame[..hdr_bytes]);
-    frame[0x00..0x04].copy_from_slice(&MCTP_MAGIC.to_le_bytes());
-    frame[0x04..0x08].copy_from_slice(&(mctp_payload_size as u32).to_le_bytes());
-    frame[0x08..0x0c].copy_from_slice(&mctp_create_transport_header(1, 1, 0, 0, 0).to_le_bytes());
-    frame[0x0c..0x10].copy_from_slice(&mctp_create_nvdm_header(nvdm_type).to_le_bytes());
+    idx::zero(&mut frame[..hdr_bytes]);
+    idx::put_u32(frame, 0x00, MCTP_MAGIC);
+    idx::put_u32(frame, 0x04, mctp_payload_size as u32);
+    idx::put_u32(frame, 0x08, mctp_create_transport_header(1, 1, 0, 0, 0));
+    idx::put_u32(frame, 0x0c, mctp_create_nvdm_header(nvdm_type));
     if encrypted {
         if let Some(tag) = auth_tag {
-            frame[0x10..0x20].copy_from_slice(tag);
+            copy_slice(&mut frame[0x10..0x20], tag);
         }
-        frame[0x20..0x24].copy_from_slice(&(rpc_len as u32).to_le_bytes());
+        idx::put_u32(frame, 0x20, rpc_len as u32);
     } else {
-        frame[0x10..0x14].copy_from_slice(&(rpc_len as u32).to_le_bytes());
+        idx::put_u32(frame, 0x10, rpc_len as u32);
     }
     rpc.encode(&mut frame[hdr_bytes..hdr_bytes + RPC_HEADER_BYTES])?;
     copy_slice(&mut frame[hdr_bytes + RPC_HEADER_BYTES..total], payload);
@@ -990,16 +974,19 @@ pub fn pack_gmcapi_620(
     if frame.len() < total {
         return Err(Error::BufferTooSmall);
     }
-    crate::le::idx::zero(&mut frame[..MSG_ELEM_HDR_620_NO_ENC]);
-    frame[0x00..0x04].copy_from_slice(&MCTP_MAGIC.to_le_bytes());
-    frame[0x04..0x08].copy_from_slice(&(total as u32).to_le_bytes());
-    frame[0x08..0x0c].copy_from_slice(&mctp_create_transport_header(1, 1, 0, 0, 0).to_le_bytes());
-    frame[0x0c..0x10].copy_from_slice(&mctp_create_nvdm_header(NVDM_TYPE_GMCAPI).to_le_bytes());
-    frame[0x10..0x14].copy_from_slice(&(gmc_len as u32).to_le_bytes());
+    idx::zero(&mut frame[..MSG_ELEM_HDR_620_NO_ENC]);
+    idx::put_u32(frame, 0x00, MCTP_MAGIC);
+    idx::put_u32(frame, 0x04, total as u32);
+    idx::put_u32(frame, 0x08, mctp_create_transport_header(1, 1, 0, 0, 0));
+    idx::put_u32(frame, 0x0c, mctp_create_nvdm_header(NVDM_TYPE_GMCAPI));
+    idx::put_u32(frame, 0x10, gmc_len as u32);
     header.encode(
         &mut frame[MSG_ELEM_HDR_620_NO_ENC..MSG_ELEM_HDR_620_NO_ENC + GMCAPI_HEADER_BYTES],
     )?;
-    frame[MSG_ELEM_HDR_620_NO_ENC + GMCAPI_HEADER_BYTES..total].copy_from_slice(payload);
+    copy_slice(
+        &mut frame[MSG_ELEM_HDR_620_NO_ENC + GMCAPI_HEADER_BYTES..total],
+        payload,
+    );
     Ok((total, elem_count))
 }
 
@@ -1109,39 +1096,27 @@ impl QueueRing {
 }
 
 fn rd_u16(bytes: &[u8], off: usize) -> u16 {
-    u16::from_le_bytes([bytes[off], bytes[off + 1]])
+    idx::u16(bytes, off)
 }
 
 fn rd_u32(bytes: &[u8], off: usize) -> u32 {
-    u32::from_le_bytes([bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]])
+    idx::u32(bytes, off)
 }
 
 fn rd_u64(bytes: &[u8], off: usize) -> u64 {
-    u64::from_le_bytes([
-        bytes[off],
-        bytes[off + 1],
-        bytes[off + 2],
-        bytes[off + 3],
-        bytes[off + 4],
-        bytes[off + 5],
-        bytes[off + 6],
-        bytes[off + 7],
-    ])
+    idx::u64(bytes, off)
 }
 
 fn wr_u16(out: &mut [u8], off: usize, v: u16) {
-    let b = v.to_le_bytes();
-    out[off..off + 2].copy_from_slice(&b);
+    idx::put_u16(out, off, v);
 }
 
 fn wr_u32(out: &mut [u8], off: usize, v: u32) {
-    let b = v.to_le_bytes();
-    out[off..off + 4].copy_from_slice(&b);
+    idx::put_u32(out, off, v);
 }
 
 fn wr_u64(out: &mut [u8], off: usize, v: u64) {
-    let b = v.to_le_bytes();
-    out[off..off + 8].copy_from_slice(&b);
+    idx::put_u64(out, off, v);
 }
 
 /// Fixed payload byte size of `GSP_SET_SYSTEM_INFO` (`func::GSP_SET_SYSTEM_INFO = 0x48`, `_nv054780rm`).

@@ -54,6 +54,7 @@ use super::{
     pmu_reply::{self, firmware_status},
     pmu_volt,
 };
+use crate::le::idx;
 use core::sync::atomic::{AtomicU64, Ordering};
 use nv_win_abi::NvStatus;
 
@@ -440,9 +441,9 @@ impl InitMessage {
             return None;
         }
         Some(Self {
-            memory_offset: u16::from_le_bytes([bytes[0x20], bytes[0x21]]),
-            memory_bytes: u16::from_le_bytes([bytes[0x22], bytes[0x23]]),
-            falcon_value: u16::from_le_bytes([bytes[0x24], bytes[0x25]]),
+            memory_offset: idx::u16(bytes, 0x20),
+            memory_bytes: idx::u16(bytes, 0x22),
+            falcon_value: idx::u16(bytes, 0x24),
             status: bytes[0x26],
         })
     }
@@ -465,21 +466,20 @@ pub struct MessageElement {
 
 impl MessageElement {
     pub fn parse(element: &[u8; MESSAGE_ELEMENT as usize]) -> Self {
-        let length = u16::from_le_bytes([element[0xa], element[0xb]]);
+        let length = idx::u16(element, 0xa);
         let covered = ((usize::from(length) + 7) & !3).min(element.len());
-        let sum = element[..covered]
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .fold(0u16, |sum, word| {
-                sum.wrapping_add(u16::from_le_bytes(*word))
-            });
-        let class = u32::from_le_bytes([element[4], element[5], element[6], element[7]]);
+        let mut sum = 0u16;
+        let mut off = 0usize;
+        while off + 2 <= covered {
+            sum = sum.wrapping_add(idx::u16(element, off));
+            off += 2;
+        }
+        let class = idx::u32(element, 4);
         Self {
             unit: element[0],
             bytes: element[1],
             length,
-            number: u16::from_le_bytes([element[0xc], element[0xd]]),
+            number: idx::u16(element, 0xc),
             checksum_ok: sum == 0,
             is_reply: class & 0x00ff_ff00 == 0x0004_0f00,
             sequence: element[0x14],
@@ -513,9 +513,9 @@ pub fn command_header_with_scratch(
         return None;
     }
     let mut element = [0u8; REQUEST_OFFSET as usize];
-    element[..4].copy_from_slice(&index.to_le_bytes());
-    element[4..6].copy_from_slice(&(heap_bytes as u16).to_le_bytes());
-    element[6..8].copy_from_slice(&heap_offset.to_le_bytes());
+    idx::put_u32(&mut element, 0, index);
+    idx::put_u16(&mut element, 4, heap_bytes as u16);
+    idx::put_u16(&mut element, 6, heap_offset);
     // The 12-byte command: unit, size, control flags, sequence; flags byte of
     // the request; the request's address in command memory.
     element[8] = request[1];
@@ -523,7 +523,7 @@ pub fn command_header_with_scratch(
     element[0xa] = 1;
     element[0xb] = sequence;
     element[0xd] = request[0];
-    element[0x10..0x14].copy_from_slice(&(u32::from(heap_offset) + REQUEST_OFFSET).to_le_bytes());
+    idx::put_u32(&mut element, 0x10, u32::from(heap_offset) + REQUEST_OFFSET);
     Some((element, heap_bytes as u16))
 }
 
@@ -539,9 +539,12 @@ pub fn write_command_element_into(
     request: &[u8],
 ) -> Option<u16> {
     let (header, heap_bytes) = command_header(index, heap_offset, sequence, request)?;
-    crate::le::idx::zero(out);
-    out[..REQUEST_OFFSET as usize].copy_from_slice(&header);
-    out[REQUEST_OFFSET as usize..REQUEST_OFFSET as usize + request.len()].copy_from_slice(request);
+    idx::zero(out);
+    idx::copy(&mut out[..REQUEST_OFFSET as usize], &header);
+    idx::copy(
+        &mut out[REQUEST_OFFSET as usize..REQUEST_OFFSET as usize + request.len()],
+        request,
+    );
     Some(heap_bytes)
 }
 
@@ -563,8 +566,8 @@ pub fn region_request(region: u32, offset: u32) -> [u8; ACR_REQUEST_BYTES] {
     let mut request = [0u8; ACR_REQUEST_BYTES];
     request[1] = UNIT_ACR;
     request[2] = ACR_FUNCTION_REGION;
-    request[0x10..0x14].copy_from_slice(&region.to_le_bytes());
-    request[0x14..0x18].copy_from_slice(&offset.to_le_bytes());
+    idx::put_u32(&mut request, 0x10, region);
+    idx::put_u32(&mut request, 0x14, offset);
     request
 }
 
@@ -573,7 +576,7 @@ pub fn bootstrap_request(falcon: u32, reset: bool) -> [u8; ACR_REQUEST_BYTES] {
     let mut request = [0u8; ACR_REQUEST_BYTES];
     request[1] = UNIT_ACR;
     request[2] = ACR_FUNCTION_BOOTSTRAP;
-    request[0x10..0x14].copy_from_slice(&falcon.to_le_bytes());
+    idx::put_u32(&mut request, 0x10, falcon);
     request[0x14] = u8::from(reset);
     request
 }
@@ -1145,7 +1148,7 @@ impl Transport {
         }
         let mut bytes = [0u8; INIT_MESSAGE_BYTES];
         io.surface_read(MSGQ_OFFSET, &mut bytes)?;
-        self.message[..INIT_MESSAGE_BYTES].copy_from_slice(&bytes);
+        idx::copy(&mut self.message[..INIT_MESSAGE_BYTES], &bytes);
         let Some(message) = InitMessage::parse(&bytes) else {
             return Ok(INVALID_STATE);
         };
@@ -1287,7 +1290,7 @@ impl Transport {
                 Self::check_msgq_head_nonempty(io, position)
                     .map_err(|status| self.keep_queued(before, status))?;
             }
-            crate::le::idx::copy(&mut self.message[..taken], &element[..taken]);
+            idx::copy(&mut self.message[..taken], &element[..taken]);
             let declared = usize::from(message.length) + 4;
             if declared > taken {
                 self.store_msgq_tail(io, position, before)?;
