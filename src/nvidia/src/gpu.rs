@@ -304,6 +304,8 @@ pub mod pmu_unload;
 pub mod pmu_vfe;
 pub mod pmu_volt;
 pub mod pmu_wait;
+#[cfg(test)]
+mod power_provenance_tests;
 pub mod pramin_plan;
 pub mod pre_gsp;
 pub mod prom_vbios;
