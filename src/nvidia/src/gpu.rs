@@ -92,6 +92,7 @@ pub mod ga10x_gsp_rpc;
 pub mod gddr5x_timings;
 pub mod gk104_gr;
 mod gk104_gr_data;
+pub mod gk104_vpll;
 pub mod gm107_clock;
 pub mod gm107_clock_gating;
 pub mod gm107_p0_boost;
