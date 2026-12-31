@@ -1421,6 +1421,9 @@ impl SystemView for GpuTable {
         // first. Otherwise reserve the first exact-width LCE, the first
         // narrower LCE, or the largest remaining LCE, in that order.
         let links = self.nvlink_link_mask(local_gpu, remote_gpu).count_ones();
+        if links == 0 {
+            return Some(0);
+        }
         let peers = &self.nvlink_ce_peers[slot];
         let mut exact = None;
         let mut narrower = None;
@@ -1935,6 +1938,66 @@ mod tests {
         assert_eq!(table.nvlink_optimal_ce_mask(A, B), None);
         table.invalidate_ce_for_gpu(A);
         assert_eq!(table.nvlink_optimal_ce_mask(A, B), None);
+    }
+
+    #[test]
+    fn gv100_disconnected_peer_does_not_reserve_peer_lce() {
+        use crate::gpu::nvlink::NvlinkLiveLinkInfo;
+        use crate::rmapi::client::SystemView;
+        const A: u32 = 0x0400;
+        const B: u32 = 0x0600;
+        const C: u32 = 0x0700;
+        let down = NvlinkLiveLinkInfo::default();
+        let to_c = NvlinkLiveLinkInfo {
+            active: true,
+            remote_gpu_id: C,
+            remote_link: 0,
+        };
+        let to_a = NvlinkLiveLinkInfo {
+            active: true,
+            remote_gpu_id: A,
+            remote_link: 0,
+        };
+        let mut table = GpuTable::new();
+        for (minor, (bus, links, mask)) in [
+            (4u8, [to_c, down, down, down, down, down], 0x01u32),
+            (6u8, [down; 6], 0u32),
+            (7u8, [to_a, down, down, down, down, down], 0x01u32),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut facts = GpuFacts::new(0x1400_00a1, 0x1db5_10de, 0x1249_10de, 0xa1);
+            facts.nvlink_links = links;
+            facts.active_nvlink_mask = mask;
+            table
+                .add(Gpu {
+                    card: card(bus, minor as u32),
+                    extra: 0,
+                    excluded: false,
+                    attached: None,
+                    facts: Some(facts),
+                    opens: 0,
+                })
+                .unwrap();
+        }
+        // Only one peer LCE (LCE 4) has a PCE mapped.
+        let mut words = [0; REGISTERS.len()];
+        words[0] = 4;
+        assert!(table.try_refresh_ce_map(A, Some(&words)));
+
+        // Querying disconnected peer B (and self A) must return Some(0) and leave
+        // the sole peer LCE slot unreserved.
+        assert_eq!(table.nvlink_optimal_ce_mask(A, B), Some(0));
+        assert_eq!(table.nvlink_optimal_ce_mask(A, A), Some(0));
+        assert_eq!(
+            table.nvlink_ce_peers[0][0].load(Ordering::Relaxed),
+            INVALID_ID
+        );
+
+        // Connected peer C still claims LCE 4 cleanly.
+        assert_eq!(table.nvlink_optimal_ce_mask(A, C), Some(1 << 4));
+        assert_eq!(table.nvlink_ce_peers[0][0].load(Ordering::Relaxed), C);
     }
 
     #[test]

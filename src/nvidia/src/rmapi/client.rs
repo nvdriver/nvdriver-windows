@@ -2740,6 +2740,9 @@ pub(crate) mod tests {
                     0
                 }
             }
+            fn nvlink_optimal_ce_mask(&self, _: u32, _: u32) -> Option<u32> {
+                panic!("3-GPU P2P caps must not query per-pair optimal CE mask")
+            }
         }
         let mut buf = [0u8; 176];
         put(&mut buf, 0, 0x0100);
