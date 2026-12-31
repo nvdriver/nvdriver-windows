@@ -3236,7 +3236,7 @@ pub struct GpuFacts {
     /// GM107: the maximum clocks (`nvml_ctrl::read_prom_max_clocks`), for the replies only. `None`
     /// elsewhere or when not read: the replies then keep the boost clock and a constant.
     pub vbios_max_clocks: Option<crate::rmapi::nvml_ctrl::MaxClocks>,
-    /// GM107: the VBIOS names no virtual P-state for NVML's "Max Customer Boost"
+    /// GM107 and GP102..GP108: the VBIOS names no virtual P-state for NVML's "Max Customer Boost"
     /// (`nvml_ctrl::read_prom_no_customer_boost`). `false` elsewhere or when not read.
     pub vbios_no_customer_boost: bool,
     /// GM107: word `+0x0c` of `0x2080a080` (`nvml_ctrl::read_prom_perf_points`). `None`
@@ -19091,6 +19091,25 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                     params,
                 )
             }
+            ctrl_ext4::CMD_PERF_A0B3
+                if let Some(clocks) = gpu.tesla_clocks().filter(|c| c.vfe_vars_read) =>
+            {
+                crate::rmapi::nvml_ctrl::perf_vfe_vars_control_tesla(clocks, params)
+            }
+            ctrl_ext4::CMD_CLK_9027
+                if let Some(clocks) = gpu.tesla_clocks().filter(|c| c.freq_ctrl_read) =>
+            {
+                crate::rmapi::nvml_ctrl::clk_freq_controllers_control_tesla(
+                    clocks,
+                    gpu.tesla_gpc_mask(),
+                    params,
+                )
+            }
+            ctrl_ext2::CMD_PERF_A0B5
+                if let Some(clocks) = gpu.tesla_clocks().filter(|c| c.vfe_equs_read) =>
+            {
+                crate::rmapi::nvml_ctrl::perf_vfe_equs_info_tesla(clocks, params)
+            }
             CMD_PERF_GET_CLOCKS_THROTTLE_REASONS_COUNTERS => {
                 crate::rmapi::nvml_ctrl::perf_clocks_throttle_reasons_counters(
                     gpu.clock_reasons,
@@ -19112,17 +19131,18 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             CMD_PERF_PSTATES_GET_STATUS if gpu.is_gp100() => {
                 crate::rmapi::nvml_ctrl::perf_pstates_status_gp100(params)
             }
-            CMD_PERF_VPSTATES_GET_INFO if gpu.vbios_no_customer_boost => {
-                use crate::rmapi::nvml_ctrl as nvml;
-                nvml::perf_vpstates_info_no_customer_boost(gpu.vbios_clocks, params)
-            }
             CMD_PERF_VPSTATES_GET_INFO | CMD_PERF_VPSTATES_GET_CONTROL => {
-                crate::rmapi::nvml_ctrl::perf_vpstates_with_clocks(
+                let info = method.id == CMD_PERF_VPSTATES_GET_INFO;
+                let st = crate::rmapi::nvml_ctrl::perf_vpstates_with_clocks(
                     gpu.vbios_clocks,
-                    method.id == CMD_PERF_VPSTATES_GET_INFO,
-                    gpu.is_gv100(),
+                    info,
+                    gpu.is_gv100() || (info && gpu.arch()[0] == 0x130),
                     params,
-                )
+                );
+                if info && st == status::OK && gpu.vbios_no_customer_boost {
+                    params[0x3f] = 0xff;
+                }
+                st
             }
             CMD_PERF_PSTATES_GET_INFO | CMD_PERF_PSTATES_GET_STATUS
                 if gpu.is_gv100()
@@ -19212,10 +19232,11 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             CMD_PMGR_PWR_POLICY_GET_INFO => {
                 let explicit = gpu.vbios_pwr_policy_table.filter(|t| t.is_valid());
                 let limits = gpu.pwr_limits();
+                let mobile = gpu.mobile;
                 match explicit.or_else(|| self.gpus.pwr_policy_table(entry.gpu_id)) {
-                    Some(table) => {
-                        crate::rmapi::nvml_ctrl::pmgr_pwr_policy_info_with_vbios(table, params)
-                    }
+                    Some(table) => crate::rmapi::nvml_ctrl::pmgr_pwr_policy_info_with_vbios(
+                        table, mobile, params,
+                    ),
                     None => {
                         crate::rmapi::nvml_ctrl::pmgr_pwr_policy_info_for_limits(limits, params)
                     }

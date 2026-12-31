@@ -2365,6 +2365,7 @@ impl RmServer {
         {
             return nvml_ctrl::pmgr_pwr_policy_info_with_vbios(
                 &self.vbios_pwr_policy_table,
+                false,
                 params,
             );
         }
