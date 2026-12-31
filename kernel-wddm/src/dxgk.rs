@@ -4130,6 +4130,9 @@ unsafe fn adapter_perf_data(ctx: &WddmAdapterContext) -> nv_win_core::rmapi::Ada
         if let Some((_, memory, _)) = gsp.shared_clocks() {
             data.memory_khz = memory;
         }
+        if let Some(power) = gsp.shared_power_deci_pct() {
+            data.power_deci_pct = power;
+        }
         if let Some(temp) = gsp.shared_temperature() {
             data.temp_deci_c = temp;
             return data;

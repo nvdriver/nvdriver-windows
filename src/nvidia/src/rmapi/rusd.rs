@@ -618,6 +618,37 @@ pub fn wddm_temperature(access: &mut impl SectionAccess) -> Option<u32> {
     )?))
 }
 
+/// 621.47 1419536d2: `DXGK_ADAPTER_PERFDATA::Power` in 0.1% units, scaled
+/// from R620 RUSD `inst_power.gpu_mw` (`0x9c0` + 8) against
+/// `power_limit.enforced_mw` (`0x8f8` + 12).
+pub fn wddm_power_deci_pct(access: &mut impl SectionAccess) -> Option<u32> {
+    let layout = RusdTelemetryLayout::R620;
+    let mut inst = [0; RusdTelemetryLayout::R620.inst_power_bytes as usize];
+    if !read_section(access, layout.inst_power.into(), &mut inst) {
+        return None;
+    }
+    let gpu_mw = rd32(
+        &inst,
+        (layout.inst_power_gpu_mw - layout.inst_power) as usize,
+    )?;
+    power_uw(gpu_mw)?;
+
+    let mut limit = [0; RusdTelemetryLayout::R620.power_limit_bytes as usize];
+    if !read_section(access, layout.power_limit.into(), &mut limit) {
+        return None;
+    }
+    let enforced_mw = rd32(
+        &limit,
+        (layout.power_limit_enforced_mw - layout.power_limit) as usize,
+    )?;
+    power_cap_uw(enforced_mw)?;
+
+    Some(super::AdapterPerfData::scale_power_deci_pct(
+        gpu_mw,
+        enforced_mw,
+    ))
+}
+
 /// Per-section freshness tracker for [`sample_from_rusd`].
 ///
 /// A section GSP-RM stopped updating retains a valid timestamp forever. Each section is served
@@ -1960,6 +1991,45 @@ mod tests {
         assert_eq!(wddm_temperature(&mut a), None);
         a.put_u64(0x908, SEQ_START + 2);
         assert_eq!(wddm_temperature(&mut a), Some(429));
+    }
+
+    #[test]
+    fn wddm_power_deci_pct_reads_r620_inst_power_and_enforced_limit() {
+        let mut a = MemAccess::new(SHARED_DATA_BYTES_620);
+        // Unwritten page -> None.
+        assert_eq!(wddm_power_deci_pct(&mut a), None);
+
+        // Only inst_power written (power_limit unwritten) -> None.
+        a.put_u64(0x9c0, SEQ_START);
+        a.put_u32(0x9c8, 150_000);
+        assert_eq!(wddm_power_deci_pct(&mut a), None);
+
+        // Odd in-progress sequence on power_limit -> None.
+        a.put_u64(0x8f8, SEQ_START + 1);
+        a.put_u32(0x904, 575_000);
+        assert_eq!(wddm_power_deci_pct(&mut a), None);
+
+        // Complete valid pair (RTX 5090 load: 150 W / 575 W -> 26.0% = 260) with transient race.
+        a.put_u64(0x8f8, SEQ_START + 2);
+        a.race_copies = 1;
+        assert_eq!(wddm_power_deci_pct(&mut a), Some(260));
+
+        // RTX 5090 idle: 3.7 W / 575 W -> 0.6% = 6.
+        a.put_u32(0x9c8, 3_700);
+        assert_eq!(wddm_power_deci_pct(&mut a), Some(6));
+
+        // Zero, sentinel, and out-of-range power draw rejected.
+        for bad_gpu_mw in [0u32, 2_000_001, u32::MAX] {
+            a.put_u32(0x9c8, bad_gpu_mw);
+            assert_eq!(wddm_power_deci_pct(&mut a), None);
+        }
+        a.put_u32(0x9c8, 150_000);
+
+        // Zero, sub-1W, and out-of-range enforced limit rejected.
+        for bad_limit_mw in [0u32, 999, 2_000_001, u32::MAX] {
+            a.put_u32(0x904, bad_limit_mw);
+            assert_eq!(wddm_power_deci_pct(&mut a), None);
+        }
     }
 
     #[test]

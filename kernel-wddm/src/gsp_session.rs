@@ -3748,6 +3748,10 @@ impl GspRuntimeSession {
         rusd::wddm_temperature(&mut self.readings()?)
     }
 
+    pub(crate) fn shared_power_deci_pct(&self) -> Option<u32> {
+        rusd::wddm_power_deci_pct(&mut self.readings()?)
+    }
+
     /// Queries live GPU temperature in deci-Celsius (`1 = 0.1 C`, matching `DXGK_ADAPTER_PERFDATA`)
     /// from the live RTX 5090 GSP-RM via `NV2080_CTRL_CMD_THERM_POLICY_GET_STATUS` (`0x2080_852b`,
     /// `0xcfc` B). Uses caller-provided NonPagedPool `params_buf` to keep stack usage minimal.

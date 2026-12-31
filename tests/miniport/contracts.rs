@@ -7519,11 +7519,17 @@ fn adapter_perf_data_uses_shared_memory_clock_even_if_temperature_fallback_canno
         gsp.mock_shared_readings(1);
         crate::host::fail_next_allocation();
         let data = unsafe { adapter_perf_data(ctx) };
-        assert_eq!((data.memory_khz, data.temp_deci_c), (405_000, 420));
+        assert_eq!(
+            (data.memory_khz, data.temp_deci_c, data.power_deci_pct),
+            (405_000, 420, 260)
+        );
         // The first query must have left the allocation failure for the fallback.
         unsafe { (*session).mock_shared_readings(0) };
         let data = unsafe { adapter_perf_data(ctx) };
-        assert_eq!((data.memory_khz, data.temp_deci_c), (405_000, 0));
+        assert_eq!(
+            (data.memory_khz, data.temp_deci_c, data.power_deci_pct),
+            (405_000, 0, 260)
+        );
         assert_eq!(unsafe { (*session).rpc_seq }, 0);
         unsafe { (*session).mock_shared_readings(1) };
         crate::host::set_irql(2);

@@ -77,8 +77,12 @@ impl GspRuntimeSession {
         buf[0x54..0x58].copy_from_slice(&180_000u32.to_le_bytes());
         buf[0x5c..0x60].copy_from_slice(&405_000u32.to_le_bytes());
         buf[0x64..0x68].copy_from_slice(&600_000u32.to_le_bytes());
+        buf[0x8f8..0x900].copy_from_slice(&1u64.to_le_bytes());
+        buf[0x904..0x908].copy_from_slice(&575_000u32.to_le_bytes());
         buf[0x908..0x910].copy_from_slice(&temp_stamp.to_le_bytes());
         buf[0x910..0x914].copy_from_slice(&(42u32 << 8).to_le_bytes());
+        buf[0x9c0..0x9c8].copy_from_slice(&1u64.to_le_bytes());
+        buf[0x9c8..0x9cc].copy_from_slice(&150_000u32.to_le_bytes());
     }
 }
 
@@ -115,6 +119,7 @@ fn shared_readings_require_the_whole_subscription_and_a_live_session() {
             rejected.map_or(Ok(()), |_| Err(NvStatus::NOT_SUPPORTED))
         );
         assert_eq!(s.shared_temperature(), None);
+        assert_eq!(s.shared_power_deci_pct(), None);
         let dma = s.rusd_dma.as_ref().unwrap().phys_addr();
         s.mock_shared_readings(1);
         let commands = unsafe { s.shm_dma.as_mut().unwrap().as_bytes_mut() };
@@ -132,10 +137,12 @@ fn shared_readings_require_the_whole_subscription_and_a_live_session() {
             assert_eq!(commands[p..p + 16], expected);
         }
         assert_eq!(s.shared_temperature(), rejected.is_none().then_some(420));
+        assert_eq!(s.shared_power_deci_pct(), rejected.is_none().then_some(260));
         f.bar.write32(NV_PGSP_QUEUE_TAIL_0, count + 1);
         s.stop_readings(&mut f.bar);
         assert!(s.rusd_dma.is_some());
         assert_eq!(s.shared_temperature(), None);
+        assert_eq!(s.shared_power_deci_pct(), None);
         let off = s.queues.cmdq_entry(count) as usize + MSG_ELEM_HDR_620_NO_ENC + RPC_HEADER_BYTES;
         let commands = unsafe { s.shm_dma.as_mut().unwrap().as_bytes_mut() };
         let p = off + RM_CONTROL_HEADER_BYTES;
@@ -146,6 +153,7 @@ fn shared_readings_require_the_whole_subscription_and_a_live_session() {
         assert_eq!(commands[p..p + 16], [0; 16]);
         s.ready = false;
         assert_eq!(s.shared_temperature(), None);
+        assert_eq!(s.shared_power_deci_pct(), None);
         s.release_inactive();
         assert!(s.rusd_dma.is_none());
     }
