@@ -277,16 +277,18 @@ Assert-Eq $pfFailed $true 'preflight-empty-inventory-throws'
 $installerPath = Join-Path $PSScriptRoot 'install_driver.ps1'
 $tokens = $null
 $parseErrors = $null
-$null = [System.Management.Automation.Language.Parser]::ParseFile($installerPath, [ref]$tokens, [ref]$parseErrors)
+$ast = [System.Management.Automation.Language.Parser]::ParseFile($installerPath, [ref]$tokens, [ref]$parseErrors)
 Assert-Eq $parseErrors.Count 0 'installer-parses-cleanly'
-$installerText = Get-Content -Raw -LiteralPath $installerPath
-$buildPreflightPos = $installerText.IndexOf('Invoke-NvPreflightOrThrow -TargetInfPath $SourceInf')
-$validatePos = $installerText.IndexOf('& $Validate')
-$certCreatePos = $installerText.IndexOf('New-SelfSignedCertificate')
-$pkgPreflightPos = $installerText.IndexOf('Invoke-NvPreflightOrThrow -TargetInfPath $InfPath')
-$certImportPos = $installerText.IndexOf('Import-Certificate')
-$pnpAddPos = $installerText.IndexOf('pnputil /add-driver')
-Assert-Eq ($buildPreflightPos -gt 0 -and $buildPreflightPos -lt $validatePos -and $validatePos -lt $certCreatePos) $true 'preflight-before-build-and-cert-creation'
-Assert-Eq ($pkgPreflightPos -gt $certCreatePos -and $pkgPreflightPos -lt $certImportPos -and $certImportPos -lt $pnpAddPos) $true 'preflight-before-cert-import-and-pnputil'
+$commands = @($ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.CommandAst] }, $true))
+$buildPreflightCmd = $commands | Where-Object { $_.GetCommandName() -eq 'Invoke-NvPreflightOrThrow' -and $_.Extent.Text -like '*-TargetInfPath $SourceInf*' } | Select-Object -First 1
+$validateCmd = $commands | Where-Object { $_.Extent.Text -eq '& $Validate' } | Select-Object -First 1
+$certCreateCmd = $commands | Where-Object { $_.GetCommandName() -eq 'New-SelfSignedCertificate' } | Select-Object -First 1
+$pkgPreflightCmd = $commands | Where-Object { $_.GetCommandName() -eq 'Invoke-NvPreflightOrThrow' -and $_.Extent.Text -like '*-TargetInfPath $InfPath*' } | Select-Object -First 1
+$certImportCmd = $commands | Where-Object { $_.GetCommandName() -eq 'Import-Certificate' } | Select-Object -First 1
+$pnpAddCmd = $commands | Where-Object { $_.GetCommandName() -eq 'pnputil' -and $_.Extent.Text -like '* /add-driver *' } | Select-Object -First 1
+Assert-Eq ($null -ne $buildPreflightCmd -and $null -ne $validateCmd -and $null -ne $certCreateCmd) $true 'installer-build-commands-present'
+Assert-Eq ($null -ne $pkgPreflightCmd -and $null -ne $certImportCmd -and $null -ne $pnpAddCmd) $true 'installer-install-commands-present'
+Assert-Eq ($buildPreflightCmd.Extent.StartOffset -lt $validateCmd.Extent.StartOffset -and $validateCmd.Extent.StartOffset -lt $certCreateCmd.Extent.StartOffset) $true 'preflight-before-build-and-cert-creation'
+Assert-Eq ($pkgPreflightCmd.Extent.StartOffset -gt $certCreateCmd.Extent.StartOffset -and $pkgPreflightCmd.Extent.StartOffset -lt $certImportCmd.Extent.StartOffset -and $certImportCmd.Extent.StartOffset -lt $pnpAddCmd.Extent.StartOffset) $true 'preflight-before-cert-import-and-pnputil'
 
 Write-Host 'PASS install_driver bind/start, retry, package-binding, absent-GPU and preflight tests (28 cases)'
