@@ -77,6 +77,9 @@ impl<'a> AcrFirmware<'a> {
         let non_secure_code = segment(u32_at(load, 0)?, u32_at(load, 4)?, code.image.len())?;
         let secure_code = segment(u32_at(load, 20)?, u32_at(load, 24)?, code.image.len())?;
         let dmem = segment(u32_at(load, 8)?, u32_at(load, 12)?, code.image.len())?;
+        if !dmem.start.is_multiple_of(256) {
+            return Err(Error::Firmware);
+        }
         // Reject pairwise overlap between code/data segments so that prepare_load writing the
         // region descriptor into DMEM can never land inside executable bytes. Secure code is
         // measured at its rounded start, which is the offset the hardware actually runs.
@@ -657,12 +660,12 @@ mod tests {
     fn parse_rejects_rounded_secure_tail_overlapping_dmem() {
         let (mut uc, bl) = fixture();
         uc[60..64].copy_from_slice(&384u32.to_le_bytes()); // non_secure = 0..384
-        uc[64..68].copy_from_slice(&900u32.to_le_bytes()); // dmem start 900
-        uc[68..72].copy_from_slice(&500u32.to_le_bytes()); // dmem 900..1400
+        uc[64..68].copy_from_slice(&1024u32.to_le_bytes()); // dmem start 1024 (256-byte aligned)
+        uc[68..72].copy_from_slice(&512u32.to_le_bytes()); // dmem 1024..1536
         uc[76..80].copy_from_slice(&384u32.to_le_bytes()); // secure start 384 -> rounded 512
-        uc[80..84].copy_from_slice(&512u32.to_le_bytes()); // secure len 512 -> measured 512..1024
-        uc[84..88].copy_from_slice(&1000u32.to_le_bytes()); // signature inside dmem (1000+16<=1400)
-                                                            // secure_code.end = 896 does not reach dmem (900..), but the measured tail [896, 1024) does.
+        uc[80..84].copy_from_slice(&600u32.to_le_bytes()); // secure len 600 -> unshifted end 984, measured 512..1112
+        uc[84..88].copy_from_slice(&1100u32.to_le_bytes()); // signature inside dmem (1100+16<=1536)
+                                                            // secure_code.end = 984 does not reach dmem (1024..), but the measured tail [984, 1112) does.
         assert_eq!(
             AcrFirmware::parse(&uc, &bl).err(),
             Some(Error::Firmware),
@@ -685,6 +688,20 @@ mod tests {
         assert!(
             AcrFirmware::parse(&uc, &bl).is_ok(),
             "rounded secure ending exactly at dmem.start (1024) must not count as overlap"
+        );
+    }
+
+    // ------------------------------------------------------------------------ 12
+    /// parse rejects a dmem.start that is not 256-byte aligned (Falcon DMA boundary).
+    #[test]
+    fn parse_rejects_unaligned_dmem_start() {
+        let (mut uc, bl) = fixture();
+        uc[64..68].copy_from_slice(&513u32.to_le_bytes()); // dmem start 513 (unaligned)
+        uc[68..72].copy_from_slice(&1023u32.to_le_bytes()); // dmem 513..1536
+        assert_eq!(
+            AcrFirmware::parse(&uc, &bl).err(),
+            Some(Error::Firmware),
+            "unaligned dmem.start must be rejected for Falcon 256-byte DMA alignment"
         );
     }
 }
