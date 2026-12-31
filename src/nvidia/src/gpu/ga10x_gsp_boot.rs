@@ -624,7 +624,7 @@ pub struct FbLayout {
 
 /// Decodes Turing's `NV_PFB_PRI_MMU_LOCAL_MEMORY_RANGE` (`0x100ce0`) into usable FB MiB.
 pub fn local_memory_range_mb(reg: u32) -> u32 {
-    if is_pri_error(reg) || reg == u32::MAX {
+    if super::bar0_poll::is_pri_fault_word(reg) {
         return 0;
     }
     let bytes = u64::from((reg >> 4) & 0x3f) << ((reg & 0xf) + 20);
@@ -647,7 +647,7 @@ pub fn fb_layout_for_family(
     vga_workspace: u32,
     has_frts: bool,
 ) -> Result<FbLayout> {
-    if usable_fb_mb == 0 || usable_fb_mb == u32::MAX || is_pri_error(usable_fb_mb) {
+    if usable_fb_mb == 0 || super::bar0_poll::is_pri_fault_word(usable_fb_mb) {
         return Err(Error::BadLayout);
     }
     let fb_size = u64::from(usable_fb_mb) << 20;
@@ -1249,6 +1249,12 @@ mod tests {
         assert_eq!(ga100.wpr2_end(), ga100.vga_addr - 0x40_0000);
 
         // RTX 3090 24 GiB layout with WPR2 placement + GspFwWprMeta
+        assert!(fb_layout(0, 1).is_err());
+        assert!(fb_layout(u32::MAX, 1).is_err());
+        assert!(fb_layout(0xbad0_0000, 1).is_err());
+        assert!(fb_layout(0xbadf_5040, 1).is_err());
+        // Non-PRI words that merely have the 0xbad0_0000 bits set must not match as PRI errors.
+        assert!(fb_layout(0xbfd0_0000, 1).is_ok());
         let mut l = fb_layout(24_576, 0).unwrap();
         let heap = FwHeapSizeParams::for_fw_family(GspFirmwareChipFamily::Ga10x);
         l.place_wpr2(0x1_0000, 0x200_0000, &heap, Some(256 << 20))

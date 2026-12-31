@@ -177,7 +177,7 @@ pub fn display_fused_off(family: GspFirmwareChipFamily, mut read: impl FnMut(u32
         crate::gpu::display::REG_FUSE_STATUS_OPT_DISPLAY_GA100
     };
     let v = read(reg);
-    v >> 20 != 0xbad && v & 1 != 0
+    !super::bar0_poll::is_pri_error_word(v) && v & 1 != 0
 }
 
 /// Whether `family` is an integrated `ZERO_FB` Blackwell SoC (`GB10B`/`GB20B`/`GB20C`,
