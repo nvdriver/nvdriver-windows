@@ -164,8 +164,18 @@ pub fn load_clock_gating<S: ClockGatingServices>(
     services: &mut S,
     inputs: ClockGatingInputs,
 ) -> Result<(), NvStatus> {
-    clock_gating::load_blcg(services, inputs, NVDEC_TABLE)?;
-    clock_gating::load_slcg(services, inputs, NVDEC_TABLE)
+    clock_gating::load_blcg_for(
+        services,
+        clock_gating::ChipTable::Gp104,
+        inputs,
+        NVDEC_TABLE,
+    )?;
+    clock_gating::load_slcg_for(
+        services,
+        clock_gating::ChipTable::Gp104,
+        inputs,
+        NVDEC_TABLE,
+    )
 }
 
 /// Enables/disables `FALCON_ITFEN` (`CTXEN | MTHDEN`), suppressing no-op writes.
@@ -617,9 +627,22 @@ mod tests {
         };
         let mut cg = MockIo::default();
         load_clock_gating(&mut cg, cg_in).unwrap();
-        let w: Vec<u32> = cg.ops.iter().filter(|o| o.0).map(|o| o.1).collect();
-        assert_eq!(w.first(), Some(&0x8_5320));
-        assert!(w.iter().skip(1).any(|&addr| addr == 0x8_4134));
+        let writes: Vec<(u32, u32)> = cg.ops.iter().filter(|o| o.0).map(|o| (o.1, o.2)).collect();
+        let mut expected: Vec<(u32, u32)> = super::super::clock_gating_gp104_tables::BLCG
+            .iter()
+            .find(|&&(id, _)| id == NVDEC_TABLE)
+            .expect("GP104 NVDEC BLCG table")
+            .1
+            .to_vec();
+        for &(reg, prod, _disabled) in super::super::clock_gating_gp104_tables::SLCG
+            .iter()
+            .find(|&&(id, _)| id == NVDEC_TABLE)
+            .expect("GP104 NVDEC SLCG table")
+            .1
+        {
+            expected.push((reg, prod));
+        }
+        assert_eq!(writes, expected);
         let mut cg_err = MockIo {
             fail_w: Some(0x8_5320),
             ..MockIo::default()

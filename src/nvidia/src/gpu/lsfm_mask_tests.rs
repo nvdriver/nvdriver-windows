@@ -291,6 +291,20 @@ fn gp104_acr_slot_108_masks_bits_23_20_and_orders_errors() {
         Err(Error::Provider(NvStatus::INVALID_ARGUMENT))
     );
 
+    // PCIe bus-loss (`u32::MAX`) and PRI-error (`0xbadf_*`) words fail closed as INVALID_STATE.
+    for fault in [u32::MAX, 0xbadf_000e] {
+        model.registers.insert(GP104_ACR_108_REGISTER, fault);
+        assert_eq!(
+            gp104_acr_slot_108(&mut model),
+            Err(crate::rmapi::status::INVALID_STATE)
+        );
+        assert_eq!(
+            acr_pre_init_locked_gp104(&mut model, &mut acr, None),
+            Err(Error::Provider(crate::rmapi::status::INVALID_STATE))
+        );
+        assert!(!acr.byte_37b);
+    }
+
     // Bits outside 23:20 do not set OBJACR+0x383; missing PMU disables ACR.
     model.registers.insert(GP104_ACR_108_REGISTER, 0xff0f_ffff);
     assert_eq!(gp104_acr_slot_108(&mut model), Ok(false));

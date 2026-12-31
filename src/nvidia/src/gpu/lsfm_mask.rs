@@ -443,7 +443,10 @@ pub fn acr_pre_init_locked(acr: &mut Acr, pmu: Option<&Pmu>) -> Result<bool, Err
 /// bits `23:20` ([`GP104_ACR_108_MASK`]) are non-zero. Stock stores that bit in
 /// `OBJACR+0x383`; this model has no such `Acr` field and only returns it.
 pub fn gp104_acr_slot_108<S: RegisterIo>(services: &mut S) -> Result<bool, NvStatus> {
-    Ok(services.read32(GP104_ACR_108_REGISTER)? & GP104_ACR_108_MASK != 0)
+    Ok(
+        super::bar0_poll::read32_checked(services, GP104_ACR_108_REGISTER)? & GP104_ACR_108_MASK
+            != 0,
+    )
 }
 
 /// GP104 `OBJACR PreInitLocked` (`_nv016961rm`) as far as `OBJACR+0x37b` is
