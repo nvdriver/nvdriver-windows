@@ -33,6 +33,7 @@ pub mod clock_gating_feature_tables;
 pub mod clock_gating_gm200_tables;
 #[cfg(test)]
 mod clock_gating_gm200_tests;
+pub mod clock_gating_gp104_tables;
 pub mod clock_gating_providers;
 pub mod clock_gating_tables;
 pub mod clock_inputs;
@@ -234,6 +235,7 @@ pub mod msgq_gmc;
 pub mod msix;
 pub mod multi_gpu;
 pub mod nafll_clock;
+pub mod nvdec_gp104;
 pub mod nvdec_hs_inputs;
 pub mod nvdec_hs_run;
 pub mod nvkv;
