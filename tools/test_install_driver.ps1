@@ -237,4 +237,39 @@ foreach ($case in @(
     }
 }
 
-Write-Host 'PASS install_driver bind/start, retry, package-binding and absent-GPU tests (22 cases)'
+# 23. Issue #704: unmatched GPU (e.g. RTX 4070 DEV_2786) is refused BEFORE staging or pnputil /install.
+$rtx4070 = $off + @('PCI\VEN_10DE&DEV_2786&SUBSYS_40C61458&REV_A1\4&29C98C66&0&0030')
+$pf = Test-NvInstallPreflight -PresentInstanceIds $rtx4070 -InfText $inf
+Assert-Eq $pf.Action 'RefuseNoMatchingGpu' 'preflight-unmatched-4070-refuse'
+Assert-Eq $pf.MatchedDevices.Count 0 'preflight-unmatched-4070-matched-count'
+Assert-Eq ($pf.UnmatchedNvidia -contains 'VEN_10DE&DEV_2786') $true 'preflight-unmatched-4070-reported'
+
+# 24. -AllowAbsentGpu with only unmatched or no listed GPUs stages without /install (no device restart).
+$pf = Test-NvInstallPreflight -PresentInstanceIds $rtx4070 -InfText $inf -AllowAbsentGpu
+Assert-Eq $pf.Action 'StageOnly' 'preflight-unmatched-4070-allow-absent'
+$pf = Test-NvInstallPreflight -PresentInstanceIds $off -InfText $inf -AllowAbsentGpu
+Assert-Eq $pf.Action 'StageOnly' 'preflight-no-nvidia-allow-absent'
+Assert-Eq $pf.PresentNvidia.Count 0 'preflight-no-nvidia-count'
+
+# 25. No NVIDIA GPUs present without -AllowAbsentGpu refuses cleanly.
+$pf = Test-NvInstallPreflight -PresentInstanceIds $off -InfText $inf
+Assert-Eq $pf.Action 'RefuseNoMatchingGpu' 'preflight-no-nvidia-refuse'
+Assert-Eq $pf.UnmatchedNvidia.Count 0 'preflight-no-nvidia-unmatched-empty'
+
+# 26. Present listed GPU (alone or alongside an unmatched GPU) proceeds to Install.
+$pf = Test-NvInstallPreflight -PresentInstanceIds $on -InfText $inf
+Assert-Eq $pf.Action 'Install' 'preflight-matched-5090'
+Assert-Eq $pf.MatchedDevices.Count 1 'preflight-matched-5090-count'
+$mixed = $rtx4070 + @('PCI\VEN_10DE&DEV_2B85&SUBSYS_41B61458&REV_A1\6&2')
+$pf = Test-NvInstallPreflight -PresentInstanceIds $mixed -InfText $inf -AllowAbsentGpu
+Assert-Eq $pf.Action 'Install' 'preflight-mixed-gpus-still-installs'
+Assert-Eq $pf.MatchedDevices.Count 1 'preflight-mixed-matched-count'
+Assert-Eq ($pf.UnmatchedNvidia -contains 'VEN_10DE&DEV_2786') $true 'preflight-mixed-reports-unmatched'
+
+# 27. Incomplete device inventory fails preflight closed (throws, never stages or installs).
+$pfFailed = $false
+try { Test-NvInstallPreflight -PresentInstanceIds @() -InfText $inf | Out-Null }
+catch { $pfFailed = $_.Exception.Message -like 'Cannot determine GPU presence:*' }
+Assert-Eq $pfFailed $true 'preflight-empty-inventory-throws'
+
+Write-Host 'PASS install_driver bind/start, retry, package-binding, absent-GPU and preflight tests (27 cases)'

@@ -226,16 +226,61 @@ function Find-NvPresentInfDevices {
     return @($found)
 }
 
+# Enumerates present PnP device instance IDs, failing closed on any provider error.
 # A provider can return part of the inventory before it reports an error.
+function Get-NvPresentDeviceIds {
+    [CmdletBinding()]
+    param()
+
+    if (Get-Command Get-PnpDevice -ErrorAction SilentlyContinue) {
+        return @(Get-PnpDevice -PresentOnly -ErrorAction Stop | ForEach-Object { $_.InstanceId })
+    }
+    return @(Get-CimInstance -ClassName Win32_PnPEntity -Filter 'Present=TRUE' -ErrorAction Stop | ForEach-Object { $_.PNPDeviceID })
+}
+
+# Pure preflight decision helper for install_driver.ps1 (Issue #704): decides BEFORE touching
+# certificates or calling pnputil whether to Install (matching GPU present), StageOnly
+# (-AllowAbsentGpu with no matching GPU present -> pnputil /add-driver without /install), or
+# RefuseNoMatchingGpu (no matching GPU present -> fail cleanly without staging or restarting).
+function Test-NvInstallPreflight {
+    [CmdletBinding()]
+    param(
+        [AllowEmptyCollection()][AllowNull()][string[]]$PresentInstanceIds = @(),
+        [AllowEmptyString()][string]$InfText = '',
+        [switch]$AllowAbsentGpu
+    )
+
+    $infIds = @(Get-NvInfDeviceIds -InfText $InfText)
+    $matched = @(Find-NvPresentInfDevices -PresentInstanceIds $PresentInstanceIds -InfDeviceIds $infIds)
+    $presentNvidiaList = foreach ($id in $PresentInstanceIds) {
+        $m = [regex]::Match($id, '(?i)^PCI\\(VEN_10DE&DEV_[0-9A-F]{4})')
+        if ($m.Success) { $m.Groups[1].Value.ToUpperInvariant() }
+    }
+    $presentNvidia = @($presentNvidiaList | Select-Object -Unique)
+    $unmatchedNvidia = @($presentNvidia | Where-Object { $infIds -notcontains $_ })
+
+    $action = if ($matched.Count -gt 0) {
+        'Install'
+    } elseif ($AllowAbsentGpu) {
+        'StageOnly'
+    } else {
+        'RefuseNoMatchingGpu'
+    }
+
+    return [pscustomobject]@{
+        Action          = $action
+        MatchedDevices  = $matched
+        PresentNvidia   = $presentNvidia
+        UnmatchedNvidia = $unmatchedNvidia
+        InfDeviceIds    = $infIds
+    }
+}
+
 function Test-NvInfGpuAbsent {
     [CmdletBinding()]
     param([string]$InfText)
 
-    $presentIds = if (Get-Command Get-PnpDevice -ErrorAction SilentlyContinue) {
-        Get-PnpDevice -PresentOnly -ErrorAction Stop | ForEach-Object { $_.InstanceId }
-    } else {
-        Get-CimInstance -ClassName Win32_PnPEntity -Filter 'Present=TRUE' -ErrorAction Stop | ForEach-Object { $_.PNPDeviceID }
-    }
+    $presentIds = Get-NvPresentDeviceIds
     $infIds = Get-NvInfDeviceIds -InfText $InfText
     return @(Find-NvPresentInfDevices -PresentInstanceIds $presentIds -InfDeviceIds $infIds).Count -eq 0
 }
