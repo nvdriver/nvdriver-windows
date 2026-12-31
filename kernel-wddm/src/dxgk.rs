@@ -3014,6 +3014,8 @@ unsafe fn start_runtime(
             nv_win_core::rmapi::prom_copy::PromMmio::new(&ctx.bar0_map, prom_buf.copy());
         ctx.adapter.probe_vbios_version(&prom_mmio);
         ctx.rm_server
+            .probe_vbios_mobile(ctx.adapter.bar0.size, &prom_mmio);
+        ctx.rm_server
             .probe_vbios_volt_devices(ctx.adapter.bar0.size, &prom_mmio);
         ctx.rm_server
             .probe_vbios_volt_policies(ctx.adapter.bar0.size, &prom_mmio);

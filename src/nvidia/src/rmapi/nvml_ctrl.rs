@@ -525,6 +525,31 @@ pub fn read_prom_boost_caps(arch: [u32; 2], prom: impl FnMut(u64) -> Option<u32>
     status.finish(caps)
 }
 
+/// Reads the VBIOS mobile flag from `BIT 'i'` version 2 (`Features` byte `+5`, bit 4 = `0x10`,
+/// matching Nouveau `FEATURE_MOBILE` and envytools `BIT 'i'` `MOBILE`) in BAR0 PROM
+/// (`0x0030_0000`). Validates the BIT header checksum and fails closed (`None`) on any
+/// read/PRI fault or missing, short, or out-of-bounds `'i'` token.
+#[inline(never)]
+pub fn try_read_prom_vbios_is_mobile(
+    pri: bool,
+    mut rd: impl FnMut(u64) -> Option<u32>,
+) -> Option<bool> {
+    const MIN_INFO_BYTES: u32 = 6;
+    const FEATURE_MOBILE: u8 = 0x10;
+    let mut s = PromReadStatus::default();
+    let header = s.find_bit(&mut rd, pri, true)?;
+    let mobile = {
+        let mut r = s.pri(pri, &mut rd);
+        prom_last_bit_info_in(&mut r, header).and_then(|(size, info)| {
+            if size < MIN_INFO_BYTES || info == 0 || info > PROM_BYTES - size {
+                return None;
+            }
+            Some(prom_u8(&mut r, info + 5) & FEATURE_MOBILE != 0)
+        })
+    };
+    s.finish(mobile)
+}
+
 #[cfg(test)]
 /// Finds the BIT header when its 8-bit checksum
 /// (`sum(bytes[0..hdr_sz]) == 0 mod 256`) passes, skipping unusable candidates.

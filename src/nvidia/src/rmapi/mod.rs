@@ -768,6 +768,30 @@ impl RmServer {
         self.vbios_pwr_policy_table.reset();
     }
 
+    /// Decodes the VBIOS `BIT 'i'` v2 mobile flag (`Features` byte `+5`, bit 4 `0x10`)
+    /// from BAR0 PROM (`0x0030_0000`) during adapter start so pre-GSP Maxwell/Pascal laptop
+    /// adapters propagate `mobile` to `0x2080_a618`. Fails closed to `false` on any read/PRI
+    /// fault or missing/malformed `'i'` token.
+    #[inline(never)]
+    pub fn probe_vbios_mobile(
+        &mut self,
+        bar0_size: u64,
+        mmio: &impl crate::gpu::MmioAccess,
+    ) -> bool {
+        self.mobile = false;
+        if bar0_size < crate::gpu::prom_vbios::PROM_MIN_BAR0_BYTES {
+            return false;
+        }
+        let mobile = nvml_ctrl::try_read_prom_vbios_is_mobile(true, |addr| {
+            let end = addr.checked_add(4)?;
+            let off = u32::try_from(addr).ok()?;
+            (end <= bar0_size).then(|| mmio.read32(off))
+        })
+        .unwrap_or(false);
+        self.mobile = mobile;
+        mobile
+    }
+
     /// Decodes VBIOS Fan Policy Table 1.0 (`BIT 'P'` v2 `+0x5c`) from BAR0 PROM
     /// (`0x0030_0000`) during adapter start so `0x2080_8532` serves the decoded table.
     /// Fails closed and resets the cached table on read or format error.
@@ -9753,9 +9777,11 @@ pub(crate) mod tests {
         }
 
         let mut rom = [0u8; 0x1000];
-        rom[0x100..0x10c].copy_from_slice(&[0xff, 0xb8, b'B', b'I', b'T', 0, 0, 1, 12, 6, 1, 0]);
+        // Two BIT tokens: 'P' (v2, size 0x9c, ptr 0x200) and 'i' (v2, size 0x10, ptr 0x300).
+        rom[0x100..0x10c].copy_from_slice(&[0xff, 0xb8, b'B', b'I', b'T', 0, 0, 1, 12, 6, 2, 0]);
         rom[0x10b] = 0u8.wrapping_sub(rom[0x100..0x10b].iter().copied().fold(0, u8::wrapping_add));
         rom[0x10c..0x112].copy_from_slice(&[b'P', 2, 0x9c, 0, 0, 2]);
+        rom[0x112..0x118].copy_from_slice(&[b'i', 2, 0x10, 0, 0, 3]);
         rom[0x22c..0x230].copy_from_slice(&0x0400u32.to_le_bytes());
         // Minimal valid Power Policy Table 2.0: header (31 B), 1 TOTAL_GPU entry (41 B), 0 rels.
         // Header +14 (`policy_idxs[3]`) points to slot 0 so desktop vs mobile `extPower` binding
@@ -9776,6 +9802,9 @@ pub(crate) mod tests {
         }
 
         let mmio = PromMmio(rom);
+        let mut mobile_rom = rom;
+        mobile_rom[0x305] = 0x10; // BIT 'i' v2 Features bit 4 (FEATURE_MOBILE)
+        let mobile_mmio = PromMmio(mobile_rom);
         let mut srv = std::boxed::Box::new(RmServer::new());
         let c = srv
             .alloc_object(0, 0, 0, rm_class::NV01_ROOT_CLIENT)
@@ -9794,6 +9823,7 @@ pub(crate) mod tests {
         );
         assert!(out.iter().all(|&b| b == 0xa5));
 
+        assert!(!srv.probe_vbios_mobile(0x40_0000, &mmio));
         assert!(srv.probe_vbios_pwr_policy_table(0x40_0000, &mmio));
         assert_eq!(
             srv.dispatch_control_params(None, c, s, gpu::CMD_PMGR_PWR_POLICY_GET_INFO, &mut out),
@@ -9813,8 +9843,9 @@ pub(crate) mod tests {
             assert_eq!(crate::le::idx::u32(&out, 0x2160 + i * 8), expected_lim);
         }
 
-        // Mobile (`mobile == true`) leaves all four extPower slots unbound (`0xff`) with raw limits.
-        srv.set_mobile(true);
+        // Mobile Maxwell/Pascal PROM (`BIT 'i'` +5 bit 4 set) leaves all four extPower slots
+        // unbound (`0xff`) with raw limits.
+        assert!(srv.probe_vbios_mobile(0x40_0000, &mobile_mmio));
         let mut mobile_out = std::vec![0x5au8; nvml_ctrl::LEN_PMGR_PWR_POLICY_GET_INFO];
         assert_eq!(
             srv.dispatch_control_params(
