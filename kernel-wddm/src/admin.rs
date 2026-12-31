@@ -754,13 +754,18 @@ pub(crate) unsafe fn admin_set_msa_properties(
                 let _gsp_guard = crate::dxgk::GspLockGuard::acquire(unsafe {
                     &*(&raw const (*ctx_ptr).gsp_lock)
                 });
-                let _state_guard =
-                    unsafe { (&*(&raw const (*ctx_ptr).state_lock)).lock_raise_to_dpc() };
-                let gsp_ptr = unsafe { (&raw const (*ctx_ptr).gsp_session).read() };
-                let rm_server = unsafe { &mut *(&raw mut (*ctx_ptr).rm_server) };
-                if let Err(st) = rm_server.check_control_handles(h_client, h_object) {
-                    return st.0;
+                // Brief `state_lock` scope for handle verification only; drop before the
+                // GSP-RM round trip so firmware waits run at PASSIVE_LEVEL under `gsp_lock`
+                // only and never block `dxgk_ddi_dpc_routine` at DISPATCH_LEVEL.
+                {
+                    let _state_guard =
+                        unsafe { (&*(&raw const (*ctx_ptr).state_lock)).lock_raise_to_dpc() };
+                    let rm_server = unsafe { &*(&raw const (*ctx_ptr).rm_server) };
+                    if let Err(st) = rm_server.check_control_handles(h_client, h_object) {
+                        return st.0;
+                    }
                 }
+                let gsp_ptr = unsafe { (&raw const (*ctx_ptr).gsp_session).read() };
                 if !gsp_ptr.is_null()
                     && gsp_pointer_controls::forwards_flat(abi, v2_cmd)
                     && !nv_win_core::rmapi::stock_local::keeps_local_for(identity, v2_cmd)
@@ -778,6 +783,12 @@ pub(crate) unsafe fn admin_set_msa_properties(
                             Err(_) => {}
                         }
                     }
+                }
+                let _state_guard =
+                    unsafe { (&*(&raw const (*ctx_ptr).state_lock)).lock_raise_to_dpc() };
+                let rm_server = unsafe { &mut *(&raw mut (*ctx_ptr).rm_server) };
+                if let Err(st) = rm_server.check_control_handles(h_client, h_object) {
+                    return st.0;
                 }
                 rm_server
                     .dispatch_control_params(identity, h_client, h_object, v2_cmd, v2_params)
