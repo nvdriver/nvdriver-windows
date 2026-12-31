@@ -2428,6 +2428,10 @@ pub const MAX_DEVICE_INSTANCE: u32 = 0x1f;
 const DEVICE_FLAG_RETRY_PTE_ALLOC_IN_SYS: u32 = 0x4;
 const DEVICE_FLAG_VASPACE_SIZE: u32 = 0x8;
 const DEVICE_FLAG_RESTRICT_RANGE: u32 = 0x800;
+/// `NV_DEVICE_ALLOCATION_FLAGS_MAP_PTE_AS_NEEDED` / `0x1000` (Stock 580.178.04 `_nv022268rm`
+/// at `0x5d2175`: sets internal VA flag `0x4000` when the chip supports it; does not change
+/// the 192-byte `0x0080_1806` VA caps reply, verified live on GM206GLM).
+const DEVICE_FLAG_1000: u32 = 0x1000;
 const DEVICE_FLAG_2000: u32 = 0x2000;
 const DEVICE_FLAG_4000: u32 = 0x4000;
 
@@ -5811,9 +5815,12 @@ fn bus_info_lookup(
         0xf => bus,     // BUS_NUMBER
         0x10 => slot,   // DEVICE_NUMBER
         0x2c => domain, // DOMAIN_NUMBER
-        0x2d => link_caps
+        // Stock 580.178.04 `_nv039105rm` (`0x123660 -> 0x123521`) routes index `0x14`
+        // (`PCIE_GEN2_INFO`, queried by Xorg `nvidia_drv.so`) to `_nv017456rm`, the same
+        // handler as `0x2d` (`PCIE_GEN_INFO`).
+        0x14 | 0x2d => link_caps
             .and_then(pcie_gen_info_from_caps)
-            .unwrap_or(0x0022_2000), // PCIE_GEN_INFO
+            .unwrap_or(0x0022_2000), // PCIE_GEN2_INFO / PCIE_GEN_INFO
         _ => return cpu_rm_info::bus_gart_info(idx, family),
     })
 }
@@ -14706,7 +14713,25 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         }
         let no_bounds = va_size == 0 && va_start == 0 && va_limit == 0;
         let va_plain = flags == 0 && no_bounds;
-        let default_geometry = no_bounds && flags & !DEVICE_FLAG_RETRY_PTE_ALLOC_IN_SYS == 0;
+        let chip_va_size = self
+            .gpus
+            .facts(gpu_id)
+            .map_or(vaspace::VaSpace::DEVICE_DEFAULT, GpuFacts::default_space)
+            .limit
+            .saturating_add(1);
+        let default_va_size = if flags & DEVICE_FLAG_VASPACE_SIZE != 0 {
+            va_size == chip_va_size
+        } else {
+            va_size == 0
+        };
+        let default_geometry = va_start == 0
+            && va_limit == 0
+            && default_va_size
+            && flags
+                & !(DEVICE_FLAG_RETRY_PTE_ALLOC_IN_SYS
+                    | DEVICE_FLAG_VASPACE_SIZE
+                    | DEVICE_FLAG_1000)
+                == 0;
         let (default_space_id, default_pdb, default_va_geometry) =
             if share != 0 && share != object.client {
                 self.classes

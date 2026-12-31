@@ -1149,6 +1149,11 @@ fn device_default_va_caps_with_pte_retry() {
     // Both 192-byte replies are identical in the stock GV100 instruction oracle.
     let expected = (0, ordinary);
     assert_eq!(caps(&mut node, client, client, 0x4, 0), expected);
+    // GLX/Vulkan pass flags=0x100c with vaSpaceSize = 1 << va_bits (1 << 49 on GV100);
+    // stock 580.178.04 `_nv022268rm` yields the identical 192-byte VA caps reply.
+    assert_eq!(caps(&mut node, client, client, 0x1000, 0), expected);
+    assert_eq!(caps(&mut node, client, client, 0x100c, 1 << 49), expected);
+    assert_eq!(caps(&mut node, client, client, 0x000c, 1 << 49), expected);
     let second = root(&mut node, &who);
     assert_eq!(caps(&mut node, second, client, 0x4, 0), expected);
     assert_eq!(
@@ -1160,13 +1165,17 @@ fn device_default_va_caps_with_pte_retry() {
         caps(&mut node, client, 0, 0x4, 0).0,
         status::NOT_SUPPORTED.0
     );
-    // A requested 128 KiB page size or a configured VA size needs its own geometry.
+    // A requested 128 KiB page size or a non-default VA size needs its own geometry.
     assert_eq!(
         caps(&mut node, client, client, 0x404, 0).0,
         status::NOT_SUPPORTED.0
     );
     assert_eq!(
         caps(&mut node, client, client, 0x0c, 1 << 32).0,
+        status::NOT_SUPPORTED.0
+    );
+    assert_eq!(
+        caps(&mut node, client, client, 0x100c, 1 << 40).0,
         status::NOT_SUPPORTED.0
     );
     let mut invalid_size = [0; 56];
@@ -1176,6 +1185,47 @@ fn device_default_va_caps_with_pte_retry() {
         alloc(&mut node, &who, client, CLASS_DEVICE, &invalid_size).0,
         status::INVALID_ARGUMENT.0
     );
+}
+
+#[test]
+fn device_default_va_caps_gm206_explicit_chip_va_size() {
+    let mut node = Box::new(Node::new());
+    let mut gm206 = v100(0);
+    gm206.card.pci_info.device_id = 0x1436;
+    gm206.facts = Some(GpuFacts::new(0x1260_00a1, 0x1436_10de, 0x8275_103c, 0xa1));
+    node.gpus.add(gm206).unwrap();
+    node.gpu_open(0).unwrap();
+    let who = caller(0, false, 1);
+    let client = root(&mut node, &who);
+    let call = Call {
+        caller: who,
+        escape: escape::RM_CONTROL,
+        control_node: true,
+    };
+    let caps = |node: &mut Node, flags: u32, va_size: u64| {
+        let mut device_params = [0; 56];
+        device_params[4..8].copy_from_slice(&client.to_le_bytes());
+        device_params[16..20].copy_from_slice(&flags.to_le_bytes());
+        device_params[24..32].copy_from_slice(&va_size.to_le_bytes());
+        let (st, device) =
+            alloc_for_client(node, &who, client, client, CLASS_DEVICE, &device_params);
+        assert_eq!(st, 0);
+        let mut request = [0u8; 32];
+        request[0..4].copy_from_slice(&client.to_le_bytes());
+        request[4..8].copy_from_slice(&device.to_le_bytes());
+        request[8..12].copy_from_slice(&super::vaspace::CMD_VA_CAPS.to_le_bytes());
+        request[16..24].copy_from_slice(&0x1000u64.to_le_bytes());
+        request[24..28].copy_from_slice(&(super::vaspace::VA_CAPS_BYTES as u32).to_le_bytes());
+        let mut buf = std::vec![0; super::vaspace::VA_CAPS_BYTES];
+        let (rc, reply) = escape_call(node, &call, &request, &mut buf);
+        assert_eq!(rc, 0);
+        (word(&reply, 28), buf)
+    };
+    let (rc, plain) = caps(&mut node, 0, 0);
+    assert_eq!(rc, 0);
+    assert_eq!(word(&plain, 0), 40);
+    assert_eq!(caps(&mut node, 0x100c, 1 << 40), (0, plain));
+    assert_eq!(caps(&mut node, 0x100c, 1 << 49).0, status::NOT_SUPPORTED.0);
 }
 
 #[test]
@@ -40548,6 +40598,54 @@ fn pcie_gen_info_follows_stocks_strap_words() {
     assert_eq!(lnk(gm107, 0x1001, 1, 0x0012_0032), before);
     assert_eq!(lnk(ArchFamily::Turing, 0x1001, 0, 0x0012_0032), before);
     assert_eq!(PcieGenRegs::read_with(Some(gm107), |_| None), None);
+
+    // Index 0x14 (PCIE_GEN2_INFO, queried by Xorg nvidia_drv.so) shares _nv017456rm with 0x2d.
+    sub.facts().pcie_link_caps = Some(LinkCaps {
+        gpu: 0x0045_3d03,
+        gpu_ctrl_status: 0x1042 << 16,
+        irq: 137,
+        gen_regs: PcieGenRegs::read_with(Some(gm107), |off| match off {
+            0x8_8610 => Some(0x1001),
+            0x2_1250 => Some(0),
+            0x8_c1c0 => Some(0x0012_0032),
+            _ => None,
+        }),
+        ..LinkCaps::default()
+    });
+    let mut v2 = std::vec![0u8; 420];
+    v2[0..4].copy_from_slice(&3u32.to_le_bytes());
+    v2[4..8].copy_from_slice(&0x03u32.to_le_bytes());
+    v2[12..16].copy_from_slice(&0x14u32.to_le_bytes());
+    v2[20..24].copy_from_slice(&0x01u32.to_le_bytes());
+    let call = Call {
+        caller: sub.who,
+        escape: escape::RM_CONTROL,
+        control_node: true,
+    };
+    let mut engine = super::channel_rm_tests::RecordingEngine::default();
+    engine.irq = Some(137);
+    let st = capability_control(
+        &mut sub.node,
+        &mut engine,
+        &call,
+        [sub.client, sub.subdevice],
+        CMD_BUS_INFO_V2,
+        &mut v2,
+        &mut [],
+    );
+    assert_eq!(st, 0);
+    assert_eq!(word(&v2, 8), 0x0045_3d03);
+    assert_eq!(word(&v2, 16), 0x0021_1000);
+    assert_eq!(word(&v2, 24), 137);
+    // Fallback without link_caps also answers 0x14 identically to 0x2d.
+    sub.facts().pcie_link_caps = None;
+    let mut fb = std::vec![0u8; 420];
+    fb[0..4].copy_from_slice(&2u32.to_le_bytes());
+    fb[4..8].copy_from_slice(&0x14u32.to_le_bytes());
+    fb[12..16].copy_from_slice(&0x2du32.to_le_bytes());
+    assert_eq!(sub.control(CMD_BUS_INFO_V2, &mut fb), 0);
+    assert_eq!(word(&fb, 8), 0x0022_2000);
+    assert_eq!(word(&fb, 16), 0x0022_2000);
 }
 
 /// `0x20809004` (`CMD_CLK_GET_INFO_V2`) writes the domain frequency to actualFreq (+0x08),

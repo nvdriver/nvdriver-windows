@@ -103,6 +103,7 @@ pub mod providers;
 pub mod r620_translate;
 #[cfg(test)]
 mod replay_tests;
+pub(crate) mod resource_lookup;
 #[cfg(test)]
 mod scrub_glue_tests;
 pub mod server;
