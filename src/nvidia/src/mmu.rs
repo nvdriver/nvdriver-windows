@@ -26,6 +26,7 @@ pub mod gp106_sec2;
 pub mod gp106_sec2_remove;
 pub mod gr_fault;
 pub mod group_recovery;
+pub mod gsp_bar2;
 pub mod gv100;
 pub mod gv100_channel;
 pub mod host_aperture;
