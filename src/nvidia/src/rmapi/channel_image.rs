@@ -299,6 +299,9 @@ pub fn ramfc_pre_volta_slots(
     {
         return Err(status::INVALID_ARGUMENT);
     }
+    if parameters.gpfifo_va >= (1u64 << 40) {
+        return Err(status::INVALID_ADDRESS);
+    }
     let mask = if parameters.device_mask == 0 {
         1u32 << parameters.default_device
     } else {
@@ -479,5 +482,48 @@ mod mmu_v1_tests {
             PdbWords::new_v1(ChipId::Gm107, &unaligned, false, 0x00ff_ffff_ffff),
             Err(status::INVALID_ARGUMENT)
         );
+    }
+
+    #[test]
+    fn ramfc_pre_volta_rejects_gpfifo_va_above_40_bit() {
+        let base = RamfcParameters {
+            gpfifo_va: 0x00ff_ffff_f000,
+            gpfifo_entries: 128,
+            channel_id: 3,
+            veid: 0,
+            default_device: 0,
+            device_mask: 0,
+            privileged: false,
+            flag_3f9: false,
+            engine_mode_84c: None,
+            method_buffer: None,
+            acquire_timeout_enabled: false,
+            acquire_timeout_ms: 0,
+        };
+        for layout in [PreVoltaRamfc::Maxwell, PreVoltaRamfc::Pascal] {
+            let (slots, len) = ramfc_pre_volta_slots(&base, layout).expect("max 40-bit VA");
+            let gp_lo = slots[..len].iter().find(|&&(o, _)| o == 0x48).unwrap().1;
+            let gp_hi = slots[..len].iter().find(|&&(o, _)| o == 0x4c).unwrap().1;
+            assert_eq!(gp_lo, 0xffff_f000);
+            assert_eq!(gp_hi & 0xff, 0xff);
+
+            for bad_va in [1u64 << 40, 0x100_0000_1000, u64::MAX] {
+                let mut bad = base;
+                bad.gpfifo_va = bad_va;
+                assert_eq!(
+                    ramfc_pre_volta_slots(&bad, layout),
+                    Err(status::INVALID_ADDRESS)
+                );
+                let mut called = false;
+                assert_eq!(
+                    ramfc_words_pre_volta(&bad, layout, &mut |_| {
+                        called = true;
+                        status::OK
+                    }),
+                    status::INVALID_ADDRESS
+                );
+                assert!(!called);
+            }
+        }
     }
 }

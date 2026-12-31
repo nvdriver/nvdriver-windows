@@ -10987,6 +10987,98 @@ fn pascal_pre_volta_channel_instance_uses_pre_volta_ramfc_and_skips_subcontext()
     assert_ne!(volta.engine.word(v_inst, 0x2a0).unwrap_or(0), 0);
 }
 
+#[test]
+fn maxwell_gm107_combines_v1_pdb_pre_volta_ramfc_and_single_subcontext() {
+    use crate::gpu::legacy_hal::chip::ChipId;
+    use crate::rmapi::channel_image::PreVoltaRamfc;
+
+    let mut world = World::new();
+    world.engine.mmu_v1_chip = Some(ChipId::Gm107);
+    world.engine.pre_volta_ramfc = Some(PreVoltaRamfc::Maxwell);
+    world.engine.max_subcontexts = 1;
+    world.engine.policy.flag_3f9 = true;
+    assert_eq!(
+        world
+            .alloc(
+                DEVICE,
+                TSG,
+                channel::CLASS_GROUP,
+                &group_params(NOTIFIER, SPACE, channel::ENGINE_GR0),
+            )
+            .0,
+        0
+    );
+    // Single-subcontext limit: first share succeeds with VEID 0, second fails NO_MEMORY.
+    let (st, reply) = world.alloc(
+        TSG,
+        SHARE,
+        channel::CLASS_SHARE,
+        &share_params(SPACE, channel::SHARE_ASYNC, 0),
+    );
+    assert_eq!(st, 0);
+    assert_eq!(u32::from_le_bytes(reply[8..12].try_into().unwrap()), 0);
+    assert_eq!(
+        world
+            .alloc(
+                TSG,
+                SHARE + 1,
+                channel::CLASS_SHARE,
+                &share_params(SPACE, channel::SHARE_SYNC, 0),
+            )
+            .0,
+        status::NO_MEMORY.0
+    );
+
+    // Over-40-bit gpfifo_va is rejected by pre-Volta RAMFC before silently aliasing.
+    let mut bad_va = ChannelParams::workload(0, NOTIFIER, SHARE);
+    bad_va.gpfifo = 0x100_0000_1000;
+    assert_eq!(
+        world.channel(TSG, CH0, &bad_va).0,
+        status::INVALID_ADDRESS.0
+    );
+
+    // Valid 40-bit Maxwell channel combines MMU v1 PDB + Maxwell pre-Volta RAMFC.
+    assert_eq!(
+        world
+            .channel(TSG, CH0, &ChannelParams::workload(0, NOTIFIER, SHARE))
+            .0,
+        0
+    );
+    let inst = world
+        .node
+        .classes
+        .channels
+        .channel(world.client, CH0)
+        .expect("allocated Maxwell channel")
+        .instance
+        .address;
+    // MMU v1 PDB words (`_nv040835rm`).
+    assert_eq!(world.engine.word(inst, 0x200), Some(0xfdf6_4000));
+    assert_eq!(world.engine.word(inst, 0x204), Some(0x7));
+    assert_eq!(world.engine.word(inst, 0x208), Some(0xffff_ffff));
+    assert_eq!(world.engine.word(inst, 0x20c), Some(0xff));
+    // Maxwell pre-Volta RAMFC (`_nv027966rm` omits 0xf4 even when flag_3f9 is true).
+    assert_eq!(world.engine.word(inst, 0x10), Some(0xface));
+    assert_eq!(world.engine.word(inst, 0x84), Some(0x2040_0000));
+    assert_eq!(world.engine.word(inst, 0x9c), Some(0x100));
+    assert_eq!(world.engine.word(inst, 0xf4), Some(0));
+    assert_eq!(world.engine.word(inst, 0xf8), Some(0x1000_3080));
+    for zero_ramfc in [0xac, 0xb8, 0xfc] {
+        assert_eq!(world.engine.word(inst, zero_ramfc), Some(0));
+    }
+    for volta_only in [0x218, 0x220, 0x224, 0x298, 0x2a0] {
+        assert_eq!(world.engine.word(inst, volta_only), None);
+    }
+    assert!(
+        !world
+            .engine
+            .words
+            .keys()
+            .any(|&(addr, off)| addr == inst && (0x298..0x6a0).contains(&off)),
+        "combined Maxwell GM107 channel must not write Volta subcontext table"
+    );
+}
+
 fn delayed_params(index: u64, share: u32) -> ChannelParams {
     ChannelParams {
         flags: 1 << 6,
