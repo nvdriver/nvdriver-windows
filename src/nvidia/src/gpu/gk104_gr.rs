@@ -403,8 +403,41 @@ fn init_csdata<I: Io>(
     if temp > star {
         star = temp;
     }
-    let ctl = 0x0100_0000u32.checked_add(star).ok_or(INVALID_STATE)?;
-    io.write32(falcon + 0x1c0, ctl);
+    // Falcon DMEMC(0) bits 23:2 hold a 4-byte-aligned DMEM offset; bits 24/25 are AINCW/AINCR.
+    const FALCON_DMEM_ADDR_LIMIT: u32 = 0x0100_0000;
+    if (star & 3) != 0 || star >= FALCON_DMEM_ADDR_LIMIT {
+        return Err(INVALID_STATE);
+    }
+    // Verify the full table plus the final `star + 4` write stays within encodable DMEM bounds
+    // before issuing any DMEM write.
+    let mut words_needed = 1u32;
+    {
+        let mut prev_chk = u32::MAX;
+        let mut xfer_chk = 0u32;
+        for e in entries {
+            let mut head = e.addr.wrapping_sub(base);
+            let tail = head.wrapping_add(u32::from(e.count) * u32::from(e.pitch));
+            while head < tail {
+                if head != prev_chk.wrapping_add(4) || xfer_chk >= 32 {
+                    if xfer_chk != 0 {
+                        words_needed = words_needed.checked_add(1).ok_or(INVALID_STATE)?;
+                    }
+                    xfer_chk = 0;
+                }
+                prev_chk = head;
+                xfer_chk += 1;
+                head = head.wrapping_add(u32::from(e.pitch));
+            }
+        }
+    }
+    let bytes_needed = words_needed.checked_mul(4).ok_or(INVALID_STATE)?;
+    if star
+        .checked_add(bytes_needed)
+        .is_none_or(|end| end > FALCON_DMEM_ADDR_LIMIT)
+    {
+        return Err(INVALID_STATE);
+    }
+    io.write32(falcon + 0x1c0, 0x0100_0000 | star);
 
     let mut addr = u32::MAX;
     let mut prev = u32::MAX;
@@ -633,24 +666,28 @@ struct GoldenProgress {
     halt: Option<u32>,
 }
 
+const VA_LIMIT_40BIT: u64 = 1u64 << 40;
+
+#[inline]
+fn within_40bit_range(base: u64, size: u64, align_mask: u64) -> bool {
+    base != 0
+        && (base & align_mask) == 0
+        && base
+            .checked_add(size)
+            .is_some_and(|end| end <= VA_LIMIT_40BIT)
+}
+
 fn validate_golden_addrs(
+    topo: &Gk104GrTopology,
     inst_phys: u64,
     bundle_va: u64,
     pagepool_va: u64,
     attrib_va: u64,
 ) -> Result<(), NvStatus> {
-    if inst_phys == 0
-        || inst_phys & 0xfff != 0
-        || inst_phys >> 40 != 0
-        || bundle_va == 0
-        || bundle_va & 0xff != 0
-        || bundle_va >> 40 != 0
-        || pagepool_va == 0
-        || pagepool_va & 0xff != 0
-        || pagepool_va >> 40 != 0
-        || attrib_va == 0
-        || attrib_va & 0xfff != 0
-        || attrib_va >> 40 != 0
+    if !within_40bit_range(inst_phys, 0x1000, 0xfff)
+        || !within_40bit_range(bundle_va, u64::from(GK104_BUNDLE_SIZE), 0xff)
+        || !within_40bit_range(pagepool_va, u64::from(GK104_PAGEPOOL_SIZE), 0xff)
+        || !within_40bit_range(attrib_va, u64::from(topo.attrib_cb_size()), 0xfff)
     {
         return Err(NvStatus::INVALID_ARGUMENT);
     }
@@ -698,10 +735,21 @@ fn validate_topology(topo: &Gk104GrTopology) -> Result<(), NvStatus> {
     if sum_tpc != topo.tpc_total || topo.sm_nr != topo.tpc_total {
         return Err(NvStatus::INVALID_ARGUMENT);
     }
+    let mut seen_tpc = [0u8; MAX_GPC];
     for sm in 0..topo.sm_nr {
         let gpc = usize::from(topo.sm_gpc[sm]);
         let tpc = usize::from(topo.sm_tpc[sm]);
         if gpc >= topo.gpc_nr || tpc >= usize::from(topo.tpc_nr[gpc]) {
+            return Err(NvStatus::INVALID_ARGUMENT);
+        }
+        let bit = 1u8 << tpc;
+        if (seen_tpc[gpc] & bit) != 0 {
+            return Err(NvStatus::INVALID_ARGUMENT);
+        }
+        seen_tpc[gpc] |= bit;
+    }
+    for &tile_gpc in &topo.tile[..topo.tpc_total] {
+        if usize::from(tile_gpc) >= topo.gpc_nr {
             return Err(NvStatus::INVALID_ARGUMENT);
         }
     }
@@ -722,13 +770,13 @@ pub fn generate_golden_context<I: Io>(
     pagepool_va: u64,
     attrib_va: u64,
 ) -> Result<(), GoldenContextError> {
-    if let Err(status) = validate_golden_addrs(inst_phys, bundle_va, pagepool_va, attrib_va) {
+    if let Err(status) = validate_topology(topo) {
         return Err(GoldenContextError {
             status,
             unload_failed: false,
         });
     }
-    if let Err(status) = validate_topology(topo) {
+    if let Err(status) = validate_golden_addrs(topo, inst_phys, bundle_va, pagepool_va, attrib_va) {
         return Err(GoldenContextError {
             status,
             unload_failed: false,
@@ -1185,24 +1233,49 @@ mod tests {
         }
     }
 
-    struct FixedRead(u32);
+    struct FixedRead {
+        val: u32,
+        writes: Vec<(u32, u32)>,
+    }
 
     impl Io for FixedRead {
         fn read32(&mut self, _reg: u32) -> u32 {
-            self.0
+            self.val
         }
-        fn write32(&mut self, _reg: u32, _val: u32) {}
+        fn write32(&mut self, reg: u32, val: u32) {
+            self.writes.push((reg, val));
+        }
         fn delay_us(&mut self, _us: u32) {}
     }
 
     #[test]
     fn csdata_refuses_pri_and_overflowing_dmem_words() {
-        for word in [0xbadf_1100, u32::MAX, 0xff00_0000] {
-            let mut io = FixedRead(word);
+        for word in [
+            0xbadf_1100,
+            u32::MAX,
+            0xff00_0000,
+            0x0200_0000,
+            0x0100_0000,
+            0x00ff_fffc,
+            0x1,
+            0x2,
+            0x3,
+            0x102,
+        ] {
+            let mut io = FixedRead {
+                val: word,
+                writes: Vec::new(),
+            };
             assert_eq!(
                 init_csdata(&mut io, GK104_GRCTX_HUB, FECS_FALCON_BASE, 0, 0),
                 Err(INVALID_STATE),
                 "word {word:#x}"
+            );
+            // Only the initial AINCR DMEMC read-setup write may occur; no DMEM write is issued.
+            assert_eq!(
+                io.writes,
+                [(FECS_FALCON_BASE + 0x1c0, 0x0200_0000)],
+                "word {word:#x} must not write DMEMC/DMEMD"
             );
         }
     }
@@ -1298,7 +1371,9 @@ mod tests {
     #[test]
     fn golden_refuses_unencodable_va_before_any_write() {
         let mut io = MockBar0::new();
-        let topo = Gk104GrTopology::empty();
+        let mut topo = Gk104GrTopology::empty();
+        topo.probe_into(&mut io).expect("probe_into");
+        let attrib_aligned_size = (u64::from(topo.attrib_cb_size()) + 0xfff) & !0xfff;
         let cases = [
             (0, 0x1_0000_6000, 0x1_0020_0000, 0x1_0100_0000),
             (0x20_0100, 0x1_0000_6000, 0x1_0020_0000, 0x1_0100_0000),
@@ -1306,9 +1381,35 @@ mod tests {
             (0x20_0000, 0, 0x1_0020_0000, 0x1_0100_0000),
             (0x20_0000, 0x1_0000_6004, 0x1_0020_0000, 0x1_0100_0000),
             (0x20_0000, 1u64 << 40, 0x1_0020_0000, 0x1_0100_0000),
+            // Bundle VA starts below 2^40 but base + GK104_BUNDLE_SIZE crosses 2^40.
+            (
+                0x20_0000,
+                (1u64 << 40) - 0x100,
+                0x1_0020_0000,
+                0x1_0100_0000,
+            ),
+            (
+                0x20_0000,
+                (1u64 << 40) - u64::from(GK104_BUNDLE_SIZE) + 0x100,
+                0x1_0020_0000,
+                0x1_0100_0000,
+            ),
             (0x20_0000, 0x1_0000_6000, 0, 0x1_0100_0000),
             (0x20_0000, 0x1_0000_6000, 0x1_0020_0080, 0x1_0100_0000),
             (0x20_0000, 0x1_0000_6000, 1u64 << 40, 0x1_0100_0000),
+            // Pagepool VA starts below 2^40 but base + GK104_PAGEPOOL_SIZE crosses 2^40.
+            (
+                0x20_0000,
+                0x1_0000_6000,
+                (1u64 << 40) - 0x100,
+                0x1_0100_0000,
+            ),
+            (
+                0x20_0000,
+                0x1_0000_6000,
+                (1u64 << 40) - u64::from(GK104_PAGEPOOL_SIZE) + 0x100,
+                0x1_0100_0000,
+            ),
             (0x20_0000, 0x1_0000_6000, 0x1_0020_0000, 0),
             (0x20_0000, 0x1_0000_6000, 0x1_0020_0000, 0x1_0100_0100),
             (
@@ -1316,6 +1417,19 @@ mod tests {
                 0x1_0000_6000,
                 0x1_0020_0000,
                 0x1_0100_0000 | (1 << 40),
+            ),
+            // Attrib CB VA starts below 2^40 but base + attrib_cb_size() crosses 2^40.
+            (
+                0x20_0000,
+                0x1_0000_6000,
+                0x1_0020_0000,
+                (1u64 << 40) - 0x1000,
+            ),
+            (
+                0x20_0000,
+                0x1_0000_6000,
+                0x1_0020_0000,
+                (1u64 << 40) - attrib_aligned_size + 0x1000,
             ),
         ];
         for (inst, b, p, a) in cases {
@@ -1325,6 +1439,17 @@ mod tests {
             assert!(!err.unload_failed);
             assert!(io.writes.is_empty());
         }
+        // Exact 40-bit ceiling (base + size == 2^40) is accepted.
+        assert_eq!(
+            validate_golden_addrs(
+                &topo,
+                (1u64 << 40) - 0x1000,
+                (1u64 << 40) - u64::from(GK104_BUNDLE_SIZE),
+                (1u64 << 40) - u64::from(GK104_PAGEPOOL_SIZE),
+                (1u64 << 40) - attrib_aligned_size,
+            ),
+            Ok(())
+        );
     }
 
     #[test]
@@ -1393,6 +1518,13 @@ mod tests {
         bad_sm_gpc.sm_gpc[0] = valid.gpc_nr as u8;
         let mut bad_sm_tpc = valid;
         bad_sm_tpc.sm_tpc[0] = valid.tpc_nr[0];
+        let mut bad_dup_sm = valid;
+        bad_dup_sm.sm_gpc[1] = valid.sm_gpc[0];
+        bad_dup_sm.sm_tpc[1] = valid.sm_tpc[0];
+        let mut bad_tile_oob = valid;
+        bad_tile_oob.tile[0] = valid.gpc_nr as u8;
+        let mut bad_tile_uninit = valid;
+        bad_tile_uninit.tile[valid.tpc_total - 1] = 0xff;
 
         let bad_cases = [
             Gk104GrTopology::empty(),
@@ -1405,6 +1537,9 @@ mod tests {
             bad_sm_nr,
             bad_sm_gpc,
             bad_sm_tpc,
+            bad_dup_sm,
+            bad_tile_oob,
+            bad_tile_uninit,
         ];
         for topo in bad_cases {
             io.writes.clear();
