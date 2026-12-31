@@ -688,13 +688,13 @@ impl RetiredPages {
 /// Top-of-VRAM reservation stock 580.178.04 takes on a 24 GiB ECC-enabled GP102 Tesla P40
 /// (`10de:1b38`, `LOCAL_MEMORY_RANGE` usable size 23,040 MiB = `0x5_a000_0000` B): stock CUDA
 /// `cuDeviceTotalMem` is 24,018,616,320 B = 23,040 MiB - `0x0861_0000` (23,455,680 KiB,
-/// reported as 22,906 MiB free / 135 MiB reserved) [O].
+/// reported as 22,906 MiB free / 135 MiB reserved on stock Linux 580.178.04).
 pub const STOCK_GP102_23040M_RESERVED_BYTES: u64 = 0x0861_0000;
 
-/// Top-of-VRAM reservation stock 580.178.04 takes on an 11 GiB GP102 GeForce GTX 1080 Ti
+/// Top-of-VRAM reservation stock Linux 580.178.04 takes on an 11 GiB GP102 GeForce GTX 1080 Ti
 /// (`10de:1b06`, `LOCAL_MEMORY_RANGE` usable size 11,264 MiB = `0x2_c000_0000` B): stock CUDA
 /// `cuDeviceTotalMem` is 11,707,809,792 B = 11 GiB - `0x0629_0000` (11,433,408 KiB,
-/// reported as 11,166 MiB free / 99 MiB reserved on two bare-metal cards) [O].
+/// reported as 11,166 MiB free / 99 MiB reserved on two bare-metal Linux cards).
 pub const STOCK_GP102_11G_RESERVED_BYTES: u64 = 0x0629_0000;
 
 /// Top-of-VRAM reservation stock 580.178.04 takes on an 8 GiB ECC-enabled GP104 Tesla P4
@@ -1936,30 +1936,25 @@ mod tests {
             ChipId::Gp106,
             ChipId::Gp107,
         ] {
-            for bytes in [p40_usable, ti_usable] {
-                assert_eq!(
-                    legacy_internal_reserve_bytes(chip, bytes),
-                    512 << 20,
-                    "{chip:?} {bytes:#x}"
-                );
+            for (pci_device, bytes) in [(TESLA_P40_PCI_DEVICE, p40_usable), (0x1b06, ti_usable)] {
+                let (_, floor, _) = legacy_board_vram_window(chip, pci_device, Some(bytes), bytes);
+                assert_eq!(bytes - floor, 512 << 20, "{chip:?} {bytes:#x}");
             }
         }
         // Unmeasured GP102 sizes (including non-ECC 24 GiB and clamped neighbours) keep
         // the heuristic until stock measurements exist for them.
-        for (bytes, expected) in [
-            (512u64 << 20, 64 << 20),
-            (ti_usable - (1 << 20), 512 << 20),
-            (ti_usable + (1 << 20), 512 << 20),
-            (12u64 << 30, 512 << 20),
-            (p40_usable - (1 << 20), 512 << 20),
-            (p40_usable + (1 << 20), 512 << 20),
-            (24u64 << 30, 512 << 20),
+        for (pci_device, bytes, expected) in [
+            (TESLA_P40_PCI_DEVICE, 512u64 << 20, 64 << 20),
+            (0x1b06, ti_usable - (1 << 20), 512 << 20),
+            (0x1b06, ti_usable + (1 << 20), 512 << 20),
+            (0x1b06, 12u64 << 30, 512 << 20),
+            (TESLA_P40_PCI_DEVICE, p40_usable - (1 << 20), 512 << 20),
+            (TESLA_P40_PCI_DEVICE, p40_usable + (1 << 20), 512 << 20),
+            (TESLA_P40_PCI_DEVICE, 24u64 << 30, 512 << 20),
         ] {
-            assert_eq!(
-                legacy_internal_reserve_bytes(ChipId::Gp102, bytes),
-                expected,
-                "{bytes:#x}"
-            );
+            let (_, floor, _) =
+                legacy_board_vram_window(ChipId::Gp102, pci_device, Some(bytes), bytes);
+            assert_eq!(bytes - floor, expected, "{pci_device:#x} {bytes:#x}");
         }
     }
 

@@ -1,23 +1,17 @@
-//! GK104 pixel clock (VPLL) programming from the VBIOS PLL limits table.
+//! GK104 pixel clock (VPLL) VBIOS table parser and coefficient calculator.
 //!
 //! Offline clean-room module — nothing calls it yet, and Kepler runtime
 //! admission remains fail-closed (`-EOPNOTSUPP`).
 //!
-//! Register layout (`PLL_COEFF` `+0x04`, `PLL_CONTROL` `+0x0c` bit 8 SDM enable,
-//! `PLL_FRACTION` `+0x10` bits `31:16` signed 16-bit `sdm_din`) and the
-//! fractional VCO equation `refclk * (N * 8192 + 4096 + sdm_din) / (M * 8192)`
-//! match the 580.178.04 SDM PLL layout REA-verified in `gpu::maxwell_clock`
-//! (`_nv021016rm` / `_nv021066rm`). Kepler R470 (`470.256.02`) VPLL programming
-//! REA has not yet been performed; the VBIOS table parsing and programming
-//! sequence here follow MIT-licensed `nouveau` (`subdev/bios/pll.c`,
-//! `subdev/clk/pllgt215.c`, `subdev/devinit/gf100.c`).
-
-use nv_win_abi::NvStatus;
+//! The fractional VCO equation `refclk * (N * 8192 + 4096 + sdm_din) / (M * 8192)`
+//! matches the 580.178.04 SDM PLL layout REA-verified in `gpu::maxwell_clock`
+//! (`_nv021016rm` / `_nv021066rm`), and the BIT Clock / PLL v0x40 table parser
+//! decodes the VBIOS limits block. Hardware BAR0 MMIO programming (`program`)
+//! is intentionally deferred until Kepler R470 (`470.256.02`) VPLL register
+//! sequencing is REA-verified against stock per `AGENTS.md`.
 
 use crate::le;
 
-use super::bar0_poll::read32_checked;
-use super::registers::RegisterIo;
 use super::rom_bit::{self, BitClockPtrs, BitTokenId};
 
 /// PLL table type of VPLL0; head `n` is `+ n`.
@@ -27,9 +21,6 @@ const PLL_TABLE_MIN_HEADER: usize = 4;
 const PLL_TABLE_MIN_ENTRY: usize = 11;
 const PLL_LIMITS_BYTES: usize = 14;
 const VPLL_HEADS: u8 = 4;
-const PLL_COEFF: u32 = 0x04;
-const PLL_CONTROL: u32 = 0x0c;
-const PLL_CONTROL_SDM_ENABLE: u32 = 0x0000_0100;
 const PLL_FRACTION: u32 = 0x10;
 
 /// Limits of one VPLL, frequencies in kHz.
@@ -92,7 +83,7 @@ pub fn vpll_limits(rom: &[u8], head: u8) -> Option<VpllLimits> {
         return None;
     }
     let reg = le::get::u32(rom, entry.checked_add(3)?)?;
-    if reg == 0 || reg.checked_add(PLL_FRACTION).is_none() {
+    if reg == 0 || (reg & 3) != 0 || reg.checked_add(PLL_FRACTION).is_none() {
         return None;
     }
     let mhz_to_khz = |at| le::get::u16(rom, at).map(|v| u32::from(v) * 1000);
@@ -190,33 +181,9 @@ pub fn calculate(limits: &VpllLimits, khz: u32) -> Option<VpllCoefficients> {
     None
 }
 
-/// Programs a GK104 VPLL (`nouveau` `gf100_devinit_pll_set`), validating register
-/// bounds and calculating coefficients before any MMIO access.
-pub fn program(
-    io: &mut impl RegisterIo,
-    limits: &VpllLimits,
-    khz: u32,
-) -> Result<VpllCoefficients, NvStatus> {
-    let inv = NvStatus::INVALID_ARGUMENT;
-    if limits.reg == 0 {
-        return Err(inv);
-    }
-    let coeff_reg = limits.reg.checked_add(PLL_COEFF).ok_or(inv)?;
-    let ctrl_reg = limits.reg.checked_add(PLL_CONTROL).ok_or(inv)?;
-    let frac_reg = limits.reg.checked_add(PLL_FRACTION).ok_or(inv)?;
-    let c = calculate(limits, khz).ok_or(inv)?;
-    let ctrl = read32_checked(io, ctrl_reg)?;
-    io.write32(ctrl_reg, ctrl | PLL_CONTROL_SDM_ENABLE)?;
-    let coefficients = (u32::from(c.p) << 16) | (u32::from(c.n) << 8) | u32::from(c.m);
-    io.write32(coeff_reg, coefficients)?;
-    io.write32(frac_reg, u32::from(c.fraction) << 16)?;
-    Ok(c)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::rmapi::status::INVALID_STATE;
 
     /// The VPLL0 limits of the Quadro K4200.
     const K4200: VpllLimits = VpllLimits {
@@ -236,38 +203,6 @@ mod tests {
         let fraction = i64::from(c.fraction as i16);
         let n = (i64::from(c.n) * 8192 + 4096 + fraction) as u64;
         27_000 * n / 8192 / u64::from(c.m) / u64::from(c.p)
-    }
-
-    struct MockIo {
-        read_val: u32,
-        writes: [(u32, u32); 4],
-        count: usize,
-    }
-
-    impl MockIo {
-        fn new(read_val: u32) -> Self {
-            Self {
-                read_val,
-                writes: [(0, 0); 4],
-                count: 0,
-            }
-        }
-
-        fn written(&self) -> &[(u32, u32)] {
-            &self.writes[..self.count]
-        }
-    }
-
-    impl RegisterIo for MockIo {
-        fn read32(&mut self, _: u32) -> Result<u32, NvStatus> {
-            Ok(self.read_val)
-        }
-
-        fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
-            self.writes[self.count] = (offset, value);
-            self.count += 1;
-            Ok(())
-        }
     }
 
     /// Builds a minimal checksum-valid BIT + Clock V1 + PLL v0x40 ROM carrying
@@ -463,42 +398,6 @@ mod tests {
     }
 
     #[test]
-    fn programming_enables_the_fraction_then_writes_both_words() {
-        let mut io = MockIo::new(0x0000_0011);
-        program(&mut io, &K4200, 154_000).unwrap();
-        assert_eq!(
-            io.written(),
-            [
-                (0xe80c, 0x0000_0111),
-                (0xe804, 0x000a_3801),
-                (0xe810, 4399 << 16),
-            ]
-        );
-    }
-
-    #[test]
-    fn programming_refuses_bad_registers_and_pri_faults_before_writing() {
-        for bad_reg in [0, u32::MAX] {
-            let bad = VpllLimits {
-                reg: bad_reg,
-                ..K4200
-            };
-            let mut io = MockIo::new(0);
-            assert_eq!(
-                program(&mut io, &bad, 154_000),
-                Err(NvStatus::INVALID_ARGUMENT)
-            );
-            assert!(io.written().is_empty());
-        }
-
-        for pri in [u32::MAX, 0xbadf_1100] {
-            let mut io = MockIo::new(pri);
-            assert_eq!(program(&mut io, &K4200, 154_000), Err(INVALID_STATE));
-            assert!(io.written().is_empty());
-        }
-    }
-
-    #[test]
     fn synthetic_rom_vpll_limits_parse_and_reject_malformed_tables() {
         let rom = synthetic_k4200_rom();
         assert_eq!(vpll_limits(&rom, 0), Some(K4200));
@@ -520,9 +419,11 @@ mod tests {
         // Truncated limits block is rejected.
         assert_eq!(vpll_limits(&rom[..0x65], 0), None);
 
-        // Zero register base is rejected.
-        let mut zero_reg = rom;
-        zero_reg[0x47..0x4b].copy_from_slice(&0u32.to_le_bytes());
-        assert_eq!(vpll_limits(&zero_reg, 0), None);
+        // Zero, unaligned, and overflowing register bases are rejected.
+        for bad_reg in [0u32, 0xe801, 0xe802, 0xe803, 0xffff_fff4, u32::MAX] {
+            let mut bad_rom = rom;
+            bad_rom[0x47..0x4b].copy_from_slice(&bad_reg.to_le_bytes());
+            assert_eq!(vpll_limits(&bad_rom, 0), None, "bad_reg {bad_reg:#x}");
+        }
     }
 }
