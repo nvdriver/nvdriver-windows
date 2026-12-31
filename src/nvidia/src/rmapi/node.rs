@@ -7974,6 +7974,78 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         })
     }
 
+    /// Discovers GR0's partner copy engines from a GV100's live FIFO table
+    /// (`mmu::engine_discovery::gr_copy_partners`) and publishes them on the GPU's facts
+    /// so `0x20800147` (`CMD_GPU_0147`) answers GR0 queries. Non-GV100 GPUs or unreadable
+    /// tables leave `gv100_gr_partners = None` (`NOT_SUPPORTED`).
+    #[inline(never)]
+    pub fn discover_gv100_gr_partners(
+        &mut self,
+        gpu_id: u32,
+        scratch: &mut crate::mmu::engine_discovery::Topology,
+        io: &mut impl crate::gpu::registers::RegisterIo,
+    ) -> Option<[u32; 2]> {
+        let facts = self.gpus.facts_mut(gpu_id)?;
+        if !facts.is_gv100() {
+            facts.gv100_gr_partners = None;
+            return None;
+        }
+        let partners = crate::mmu::engine_discovery::gr_copy_partners(scratch, io);
+        facts.gv100_gr_partners = partners;
+        partners
+    }
+
+    /// Refreshes legacy FBPA ECC state for `gpu_id` using `facts.ecc_control_register()`
+    /// (`0x9a_0470` on GP102 per `_nv044321rm`, `0x9a_050c` on other chips), retrying once
+    /// on read/PRI fault. On GP102, probes `nvml_ctrl::read_gp102_ecc_units` with the same
+    /// validated `0x9a_0470` sample and commits `facts.apply_gp102_ecc_state` so `0x2080012f`
+    /// reports enabled/disabled units consistently with `ecc_enabled` and `ecc_report_disabled`.
+    #[inline(never)]
+    pub fn refresh_legacy_ecc_state(
+        &mut self,
+        gpu_id: u32,
+        report_disabled: bool,
+        mut try_rd: impl FnMut(u64) -> Option<u32>,
+    ) {
+        let Some(facts) = self.gpus.facts_mut(gpu_id) else {
+            return;
+        };
+        let prev_ecc = facts.known_ecc_enabled();
+        let reg = u64::from(facts.ecc_control_register());
+        let mut ecc_ctl = None;
+        for _ in 0..2 {
+            if let Some(word) = try_rd(reg)
+                && !crate::gpu::bar0_poll::is_pri_fault_word(word)
+            {
+                facts.update_ecc_enabled(word);
+                facts.update_raw_ecc_enabled(word);
+                ecc_ctl = Some(word);
+                break;
+            }
+        }
+        if !facts.is_gp102() {
+            return;
+        }
+        facts.ecc_report_disabled = report_disabled;
+        if report_disabled {
+            facts.gv100_ecc_units = None;
+            return;
+        }
+        let Some(word) = ecc_ctl else {
+            if facts.known_ecc_enabled().is_none() {
+                facts.gv100_ecc_units = None;
+            }
+            return;
+        };
+        match crate::rmapi::nvml_ctrl::read_gp102_ecc_units(word, try_rd) {
+            Some(state) => facts.apply_gp102_ecc_state(state),
+            None if prev_ecc != Some(facts.ecc_enabled) => {
+                facts.gv100_ecc_units = None;
+            }
+            None => {}
+        }
+    }
+
     /// A file of the device node was released. With the last one the GPU is detached and
     /// every device bound to it is freed, whichever client owns it (the public
     /// `RmShutdownAdapter` deletes the devices of all clients before detaching the GPU).

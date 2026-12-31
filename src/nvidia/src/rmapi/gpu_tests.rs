@@ -50865,3 +50865,154 @@ fn vbios_volt_policies_control_0x2080b211_matches_stock() {
     assert_eq!(gp104.control(CMD, &mut retired), status::NOT_SUPPORTED.0);
     assert_eq!(retired, retired_before);
 }
+
+#[test]
+fn gv100_discover_gr_partners_populates_0x20800147_from_fifo_table() {
+    use crate::gpu::registers::RegisterIo;
+    use crate::mmu::engine_discovery::Topology;
+    use crate::rmapi::ctrl_ext3::CMD_GPU_0147;
+    use crate::rmapi::gpu::CeState;
+    use crate::rmapi::providers::kernel_ce::CeMapping;
+
+    struct MapIo {
+        entries: std::vec::Vec<(u32, u32)>,
+    }
+    impl RegisterIo for MapIo {
+        fn read32(&mut self, offset: u32) -> Result<u32, nv_win_abi::NvStatus> {
+            Ok(self
+                .entries
+                .iter()
+                .rev()
+                .find(|&&(k, _)| k == offset)
+                .map_or(0, |&(_, v)| v))
+        }
+        fn write32(&mut self, _offset: u32, _value: u32) -> Result<(), nv_win_abi::NvStatus> {
+            Ok(())
+        }
+    }
+
+    let table = [
+        0x8006_183e,
+        0x8000_0003,
+        0x0040_0205,
+        0xb402_8c3e,
+        0x8000_004f,
+        0x0010_407d,
+        0xb803_0e3e,
+        0x8000_004f,
+        0x0410_4085,
+    ];
+    let mut entries: std::vec::Vec<(u32, u32)> = (0..14u32)
+        .map(|i| (0x2390 + 4 * i, 1u32 << i.saturating_sub(1)))
+        .chain((0..).map(|i| 0x22700 + 4 * i).zip(table))
+        .chain([(0x2004, 0x20_000e)])
+        .collect();
+
+    let mut gv100 = Gp100Subdevice::with_chip(0x1400_00a1, 0x1db1_10de);
+    gv100.facts().ce = CeState::Loaded(CeMapping {
+        pce2lce: [2, 3, 0xf, 0xf, 0xf, 0xf, 0xf, 0xf, 0xf],
+        grce: [0x4000_0002, 0x4000_0003],
+    });
+
+    let ask = |sub: &mut Gp100Subdevice, runqueue: u32| {
+        let mut params = std::vec![0u8; 144];
+        crate::le::idx::put_u32(&mut params, 0, 1);
+        crate::le::idx::put_u32(&mut params, 4, 0xc36f);
+        crate::le::idx::put_u32(&mut params, 8, runqueue);
+        let st = sub.control(CMD_GPU_0147, &mut params);
+        (st, word(&params, 12), word(&params, 16))
+    };
+
+    // Before discovery: NOT_SUPPORTED.
+    gv100.facts().gv100_gr_static_info_loaded = true;
+    assert_eq!(ask(&mut gv100, 0), (status::NOT_SUPPORTED.0, 0, 0));
+
+    // After live FIFO discovery: CE0 (9) for runqueue 0, CE1 (10) for runqueue 1.
+    let mut scratch = std::boxed::Box::new(Topology::EMPTY);
+    let mut io = MapIo {
+        entries: entries.clone(),
+    };
+    assert_eq!(
+        gv100
+            .node
+            .discover_gv100_gr_partners(gv100.gpu_id, &mut scratch, &mut io),
+        Some([9, 10])
+    );
+    assert_eq!(ask(&mut gv100, 0), (status::OK.0, 1, 9));
+    assert_eq!(ask(&mut gv100, 1), (status::OK.0, 1, 10));
+
+    // Unreadable FIFO table word clears `gv100_gr_partners` back to `None`.
+    entries.push((0x22704, 0xbadf_000e));
+    let mut bad_io = MapIo { entries };
+    assert_eq!(
+        gv100
+            .node
+            .discover_gv100_gr_partners(gv100.gpu_id, &mut scratch, &mut bad_io),
+        None
+    );
+    assert_eq!(ask(&mut gv100, 0), (status::NOT_SUPPORTED.0, 0, 0));
+}
+
+#[test]
+fn gp102_refresh_legacy_ecc_state_drives_0x2080012f() {
+    use crate::gpu::gp100_inforom::Gp100InfoRom;
+    use crate::rmapi::nvml_ctrl::tests::{prom_reader, prom_with_token};
+
+    static EEN: Gp100InfoRom = Gp100InfoRom {
+        found: true,
+        een_valid: true,
+        een_on: Some(false),
+        ..Gp100InfoRom::EMPTY
+    };
+
+    let open_prom = prom_with_token(b'i', 2, 0x44, 0x01);
+    let mut p40 = Gp100Subdevice::with_chip(0x1320_00a1, 0x1b38_10de);
+    p40.facts().gp100_inforom = Some(&EEN);
+
+    // ECC disabled (`0x9a_0470` bit 0 clear) with open VBIOS gate commits `Some(false)` so
+    // `0x2080012f` succeeds with units 3..6 supported=1, enabled=0 and FBPA/L2 zeroed.
+    p40.node.refresh_legacy_ecc_state(p40.gpu_id, false, |off| {
+        if off == 0x9a_0470 {
+            Some(0x2000_0020)
+        } else {
+            Some(prom_reader(&open_prom)(off))
+        }
+    });
+    assert!(!p40.facts().ecc_enabled);
+    assert_eq!(p40.facts().gv100_ecc_units, Some(false));
+    let mut reply = std::vec![0u8; 1464];
+    assert_eq!(p40.control(CMD_GPU_ECC_STATUS, &mut reply), status::OK.0);
+    for off in [0x00usize, 0x28] {
+        assert_eq!(word(&reply, off), 0);
+    }
+    for off in [0x78usize, 0xa0, 0xc8, 0xf0] {
+        assert_eq!(word(&reply, off), 0x0001_0000);
+    }
+
+    // Transient PROM failure with unchanged ECC-off `0x9a_0470` preserves `Some(false)`.
+    p40.node.refresh_legacy_ecc_state(p40.gpu_id, false, |off| {
+        (off == 0x9a_0470).then_some(0x2000_0020)
+    });
+    assert_eq!(p40.facts().gv100_ecc_units, Some(false));
+
+    // Flipping `0x9a_0470` to ECC-on with failed PROM/scrub read updates `ecc_enabled = true`
+    // and clears stale `gv100_ecc_units = None`.
+    p40.node.refresh_legacy_ecc_state(p40.gpu_id, false, |off| {
+        (off == 0x9a_0470).then_some(0x2000_0021)
+    });
+    assert!(p40.facts().ecc_enabled);
+    assert_eq!(p40.facts().gv100_ecc_units, None);
+
+    // `report_disabled = true` (`disable_ecc=1`) suppresses `0x2080012f` while preserving hw `ecc_enabled`.
+    p40.node.refresh_legacy_ecc_state(p40.gpu_id, true, |off| {
+        (off == 0x9a_0470).then_some(0x2000_0021)
+    });
+    assert!(p40.facts().ecc_enabled);
+    assert!(p40.facts().ecc_report_disabled);
+    assert_eq!(p40.facts().gv100_ecc_units, None);
+    let mut suppressed = std::vec![0u8; 1464];
+    assert_eq!(
+        p40.control(CMD_GPU_ECC_STATUS, &mut suppressed),
+        status::NOT_SUPPORTED.0
+    );
+}
