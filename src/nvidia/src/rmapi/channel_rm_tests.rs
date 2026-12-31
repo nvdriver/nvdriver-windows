@@ -9692,6 +9692,56 @@ fn rm_managed_graphics_channel_joins_scheduled_group_and_skips_external_siblings
         "unexpected join order: {log:?}"
     );
 
+    // A channel joining an *unscheduled* group after an RM-managed GR object was already
+    // allocated on sibling A must also receive `gr_object_alloc` so scheduling the group
+    // starts B with the shared GR binding installed (and rolls back cleanly if it fails).
+    let pre_tsg = 0x5c00_0050;
+    let pre_ch_a = 0x5c00_0051;
+    let pre_ch_b = 0x5c00_0052;
+    let pre_obj = 0x5c00_0053;
+    assert_eq!(
+        world
+            .alloc(
+                DEVICE,
+                pre_tsg,
+                channel::CLASS_GROUP,
+                &group_params(0, rm_space, 1)
+            )
+            .0,
+        0
+    );
+    assert_eq!(
+        world
+            .channel(pre_tsg, pre_ch_a, &ChannelParams::workload(0, 0, 0))
+            .0,
+        0
+    );
+    assert_eq!(
+        world
+            .alloc(pre_ch_a, pre_obj, channel::CLASS_3D_VOLTA, &[])
+            .0,
+        0
+    );
+    world.engine.take();
+    assert_eq!(
+        world
+            .channel(pre_tsg, pre_ch_b, &ChannelParams::workload(1, 0, 0))
+            .0,
+        0
+    );
+    let pre_log = world.engine.take();
+    assert!(
+        pre_log
+            .iter()
+            .any(|l| l.starts_with("gr-alloc ") && l.ends_with("first=0")),
+        "late sibling joining before schedule must receive gr_object_alloc: {pre_log:?}"
+    );
+    assert_eq!(
+        world.control(pre_tsg, channel::CMD_SCHEDULE, &[1, 0, 0]).0,
+        0
+    );
+    assert_eq!(world.free(pre_tsg), 0);
+
     // An external-space graphics channel joining a scheduled nonlegacy group (whose shares are
     // created before its channels) is rejected with `NOT_SUPPORTED` (`channel.rs:3293-3294`).
     let nonlegacy_tsg = 0x5c00_0070;

@@ -4025,6 +4025,27 @@ impl<A: RmAlloc> Table<A> {
                 self.channel_free(engine, request.client, request.handle);
                 return result;
             }
+        } else if !space.space.externally_owned
+            && self.has_group_rm_gr_object(request.client, group_handle)
+        {
+            if let Some(channel) = self.channel(request.client, request.handle) {
+                if Self::is_graphics(engine, &channel, channel.runlist) == Some(true) {
+                    let gr_obj = Self::sibling_gr_object(
+                        channel.group_id,
+                        &channel,
+                        false,
+                        true,
+                        false,
+                        group.in_use,
+                    );
+                    engine.retry_retained_rm_gr_ctxs(channel.gpu, self);
+                    let result = engine.gr_object_alloc(channel.gpu, &gr_obj);
+                    if result != status::OK {
+                        self.channel_free(engine, request.client, request.handle);
+                        return result;
+                    }
+                }
+            }
         }
         if request.admin {
             // kernel_channel.c:291: NVOS04_FLAGS_PRIVILEGED_CHANNEL_TRUE (bit 5).

@@ -2494,12 +2494,17 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
             }
         }
         let keep = self.unstopped_gpus >> gpu & 1 != 0;
+        let mut all_channels_detached = true;
         for index in 0..self.channels.len() {
             if self.channels[index]
                 .as_ref()
                 .is_some_and(|channel| channel.gpu == gpu)
             {
-                note(self.detach_channel(backend, index, keep));
+                let detached = self.detach_channel(backend, index, keep);
+                if detached.is_err() {
+                    all_channels_detached = false;
+                }
+                note(detached);
             }
         }
         // A kept tree may still be walked: its mappings keep their memory.
@@ -2566,16 +2571,22 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
             }
         }
         let backing_safe = if keep {
-            let kept = backend.keep_gpu_va_space(token);
-            let safe = hold_ok && kept.is_ok();
-            if safe {
-                self.unstopped_gpus &= !(1 << gpu);
+            if !all_channels_detached {
+                // Keep the GPU VA space entry live so a retry or later release can finish
+                // handing off remaining unconfirmed-stop channel tokens without leaking them.
+                false
+            } else {
+                let kept = backend.keep_gpu_va_space(token);
+                let safe = hold_ok && kept.is_ok();
+                if safe {
+                    self.unstopped_gpus &= !(1 << gpu);
+                }
+                note(kept);
+                safe
             }
-            note(kept);
-            safe
-        } else if !all_pins_deferred {
+        } else if !all_pins_deferred || !all_channels_detached {
             // Keep the GPU VA space token live so a retry or later release can finish
-            // transferring the remaining pins and destroy the tree without leaking them.
+            // transferring remaining pins/channels and destroy the tree without leaking them.
             false
         } else {
             let destroyed = backend.destroy_gpu_va_space(token);
@@ -3799,7 +3810,13 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
         // VA inside the caller's window a buffer receives.
         Self::sort_channel_resources(backend, token, &mut info.resources[..count]);
         let (slot, mut result) = if result == status::OK {
-            self.prepare_channel_slot(backend, token, gpu.id, &rm)?
+            match self.prepare_channel_slot(backend, token, gpu.id, &rm) {
+                Ok(prepared) => prepared,
+                Err(err) => {
+                    let _ = backend.release_channel(info.token);
+                    return Err(err);
+                }
+            }
         } else {
             (None, result)
         };
@@ -4114,6 +4131,11 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
         else {
             return Ok(());
         };
+        if keep && !stop_confirmed {
+            if let Some(va_token) = self.gpu_va_space(gpu) {
+                backend.keep_channel_on_va_space(va_token, token)?;
+            }
+        }
         for slot in 0..count {
             let start = self.channels[index].as_ref().unwrap().ranges[slot];
             let Some(range_idx) = self.find(start) else {
@@ -4141,9 +4163,6 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
         }
         self.channels[index] = None;
         if keep && !stop_confirmed {
-            if let Some(va_token) = self.gpu_va_space(gpu) {
-                backend.keep_channel_on_va_space(va_token, token)?;
-            }
             return Ok(());
         }
         // a registered channel's GPU VA space outlives it (`remove_gpu_va_space` detaches with
