@@ -701,6 +701,7 @@ impl K2200ClockPoint {
 }
 
 /// Saved Quadro K2200 clock/voltage state to restore cleanly on teardown.
+#[must_use = "retain this state until the graphics clocks are restored"]
 #[derive(Debug, PartialEq, Eq)]
 pub struct SavedK2200Clock {
     inner: SavedGraphicsClock,
