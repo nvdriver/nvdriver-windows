@@ -2216,22 +2216,14 @@ pub mod pre_gsp_boot {
         base: u32,
         data: &[u8],
     ) -> Result<(), Gm107FecsError> {
-        io.write32(base + FALCON_IMEMC_BASE, FALCON_MEMC_AINCW)
-            .map_err(Gm107FecsError::Register)?;
-        let words = data.len().div_ceil(4);
-        let mut tag = 0u32;
-        let mut i = 0usize;
-        while i < words || (i & 0x3f) != 0 {
-            if (i & 0x3f) == 0 {
-                io.write32(base + FALCON_IMEMT_BASE, tag)
-                    .map_err(Gm107FecsError::Register)?;
-                tag += 1;
-            }
-            io.write32(base + FALCON_IMEMD_BASE, crate::le::u32(data, 4 * i))
-                .map_err(Gm107FecsError::Register)?;
-            i += 1;
-        }
-        Ok(())
+        crate::gpu::falcon_imem::load_blocks(
+            &mut crate::gpu::falcon_imem::Relative { io, base },
+            data,
+            0,
+            false,
+            0,
+        )
+        .map_err(Gm107FecsError::Register)
     }
 
     fn verify_falcon_prefix(

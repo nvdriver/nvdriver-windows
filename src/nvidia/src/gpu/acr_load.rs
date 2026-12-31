@@ -1284,11 +1284,7 @@ fn launch<S: Services>(
         flcn::wr(io, falcon, flcn::MAILBOX0, 0xfe)?;
         flcn::wr(io, falcon, flcn::BOOTVEC, entry << 8)?;
         // Falcon+1c8, _nv028764rm.
-        if flcn::rd(io, falcon, flcn::CPUCTL)? & flcn::CPUCTL_ALIAS_EN != 0 {
-            flcn::wr(io, falcon, flcn::CPUCTL_ALIAS, flcn::CPUCTL_STARTCPU)?;
-        } else {
-            flcn::wr(io, falcon, flcn::CPUCTL, flcn::CPUCTL_STARTCPU)?;
-        }
+        super::falcon_cpu::start(io, falcon.base)?;
         retained.sec2_running = true;
         state.byte_3b1 = true;
         // Falcon+268, _nv028781rm.
