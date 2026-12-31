@@ -90,6 +90,8 @@ pub mod ga10x_gsp;
 pub mod ga10x_gsp_boot;
 pub mod ga10x_gsp_rpc;
 pub mod gddr5x_timings;
+pub mod gk104_gr;
+mod gk104_gr_data;
 pub mod gm107_clock;
 pub mod gm107_clock_gating;
 pub mod gm107_p0_boost;
