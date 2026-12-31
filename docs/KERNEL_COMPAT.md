@@ -3,7 +3,7 @@
 ## Target OS & WDDM Levels
 
 - **Primary test target:** Windows 11 24H2/25H2+ x64 (Build `26100` / `26300`), WDDM 3.2 (`FeatureScore = CF`).
-- **Minimum supported target:** Windows 10 x64 (WDDM 2.7+), AMD64 (`x86_64-pc-windows-msvc`).
+- **Minimum supported target:** Windows 10 x64 **build `19041`** (20H1), AMD64 (`x86_64-pc-windows-msvc`), WDDM 2.7+. The image imports `ExAllocatePool2`, which `ntoskrnl.exe` only exports from build `19041`; on `17763`–`18363` (including Windows Server 2019 / LTSC 2019) the driver cannot load even where the INF offers it. See [#711](https://github.com/nvdriver/nvdriver-windows/issues/711) for the export-table evidence and [#707](https://github.com/nvdriver/nvdriver-windows/pull/707) for aligning the INF offer floor.
 
 ## Pure-Rust `.sys` Build Without C/C++
 
