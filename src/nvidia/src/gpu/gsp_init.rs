@@ -65,6 +65,11 @@ impl R620StaticConfig {
         self.data[0x5cf] != 0
     }
 
+    /// True when `branding_is_mobile` (bit 6 of `0x1000`) is set in the decoded static config.
+    pub fn is_mobile(&self) -> bool {
+        self.data[0x5d0] != 0
+    }
+
     /// Builds the CPU-RM side of `NV2080_CTRL_CMD_FB_STATS_GET` (`0x2080_132f`) directly from
     /// the decoded R620 FB region table and `fb_length`.
     #[inline(never)]

@@ -576,6 +576,11 @@ impl GspRuntimeSession {
         }
     }
 
+    /// `branding_is_mobile` (bit 6 of `0x1000`) from this session's negotiated static config.
+    pub(crate) fn is_mobile(&self) -> bool {
+        self.ready && self.phase == BootPhase::Ready && self.config.is_mobile()
+    }
+
     /// 621.47 1401ba91d refuses a send to a GSP-RM marked fatal, and
     /// 1401ba10e..86 ends a wait on a GPU that is gone. `None` while
     /// requests may be sent.

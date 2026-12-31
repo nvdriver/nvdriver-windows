@@ -404,6 +404,8 @@ pub struct RmServer {
     vbios_fan_tests_ready: bool,
     vbios_nvdec_caps: Option<[u8; providers::nvdec_caps::TABLE_BYTES]>,
     gm107_rated_khz: Option<u32>,
+    /// Whether this adapter is a mobile GPU (`PDB_PROP_GPU_IS_MOBILE`, `pGpu+0x970 != 0`).
+    mobile: bool,
     clients: [RmClient; MAX_CLIENTS],
     objects: [RmObjectEntry; MAX_OBJECTS],
     heap_owners: [Option<memory::objects::Owner>; MAX_OBJECTS],
@@ -467,6 +469,7 @@ impl RmServer {
             vbios_fan_tests_ready: false,
             vbios_nvdec_caps: None,
             gm107_rated_khz: None,
+            mobile: false,
             clients: [RmClient::EMPTY; MAX_CLIENTS],
             objects: [RmObjectEntry::empty(); MAX_OBJECTS],
             heap_owners: [const { None }; MAX_OBJECTS],
@@ -478,6 +481,11 @@ impl RmServer {
     /// firmware `RECOVERY_ACTION` events for host-side `0x2080_01b2` queries (#208).
     pub fn set_recovery_action(&mut self, action: u32) {
         self.recovery_action = action;
+    }
+
+    /// Records whether this adapter is a mobile GPU (`PDB_PROP_GPU_IS_MOBILE`, `pGpu+0x970 != 0`).
+    pub fn set_mobile(&mut self, mobile: bool) {
+        self.mobile = mobile;
     }
 
     /// Initializes a zero-filled `RmServer` in-place with zero stack allocation.
@@ -521,6 +529,7 @@ impl RmServer {
         self.vbios_fan_tests_ready = false;
         self.vbios_nvdec_caps = None;
         self.gm107_rated_khz = None;
+        self.mobile = false;
     }
 
     /// Registers an OS-managed per-PID resident VRAM enumerator (such as the WDDM
@@ -988,6 +997,7 @@ impl RmServer {
         self.reset_vbios_fan_tests();
         self.vbios_nvdec_caps = None;
         self.gm107_rated_khz = None;
+        self.mobile = false;
         self.registration.remove();
     }
 
@@ -2365,7 +2375,7 @@ impl RmServer {
         {
             return nvml_ctrl::pmgr_pwr_policy_info_with_vbios(
                 &self.vbios_pwr_policy_table,
-                false,
+                self.mobile,
                 params,
             );
         }
@@ -9748,8 +9758,13 @@ pub(crate) mod tests {
         rom[0x10c..0x112].copy_from_slice(&[b'P', 2, 0x9c, 0, 0, 2]);
         rom[0x22c..0x230].copy_from_slice(&0x0400u32.to_le_bytes());
         // Minimal valid Power Policy Table 2.0: header (31 B), 1 TOTAL_GPU entry (41 B), 0 rels.
+        // Header +14 (`policy_idxs[3]`) points to slot 0 so desktop vs mobile `extPower` binding
+        // is exercised directly through `RmServer::dispatch_control_params`.
         rom[0x400..0x40f]
-            .copy_from_slice(&[0x20, 31, 41, 1, 0, 0, 0, 4, 0, 0, 0xff, 0, 0, 0xff, 0xff]);
+            .copy_from_slice(&[0x20, 31, 41, 1, 0, 0, 0, 4, 0, 0, 0xff, 0, 0, 0xff, 0]);
+        for (i, lim) in [0u32, 75_000, 0, 150_000].into_iter().enumerate() {
+            crate::le::idx::put_u32(&mut rom, 0x400 + 15 + 4 * i, lim);
+        }
         let e = 0x400 + 31;
         rom[e] = 0x01; // class 1 (TOTAL_GPU)
         rom[e + 1] = 2; // chIdx
@@ -9788,6 +9803,36 @@ pub(crate) mod tests {
         assert_eq!(crate::le::idx::u32(&out, 0x0004), 0x1);
         assert_eq!(crate::le::idx::u32(&out, 0x0060), 26_500);
         assert_eq!(crate::le::idx::u32(&out, 0x0064), 53_000);
+        // Desktop (`mobile == false`) binds all four extPower slots to `policy_idxs[3]` (0)
+        // and replaces zero limits with `u32::MAX`.
+        for (i, expected_lim) in [u32::MAX, 75_000, u32::MAX, 150_000]
+            .into_iter()
+            .enumerate()
+        {
+            assert_eq!(out[0x215c + i * 8], 0);
+            assert_eq!(crate::le::idx::u32(&out, 0x2160 + i * 8), expected_lim);
+        }
+
+        // Mobile (`mobile == true`) leaves all four extPower slots unbound (`0xff`) with raw limits.
+        srv.set_mobile(true);
+        let mut mobile_out = std::vec![0x5au8; nvml_ctrl::LEN_PMGR_PWR_POLICY_GET_INFO];
+        assert_eq!(
+            srv.dispatch_control_params(
+                None,
+                c,
+                s,
+                gpu::CMD_PMGR_PWR_POLICY_GET_INFO,
+                &mut mobile_out
+            ),
+            NvStatus::OK
+        );
+        for (i, expected_lim) in [0u32, 75_000, 0, 150_000].into_iter().enumerate() {
+            assert_eq!(mobile_out[0x215c + i * 8], 0xff);
+            assert_eq!(
+                crate::le::idx::u32(&mobile_out, 0x2160 + i * 8),
+                expected_lim
+            );
+        }
 
         let mut idx_out = std::vec![0u8; nvml_ctrl::LEN_PMGR_PWR_POLICY_IDX_INFO_GET];
         idx_out[0] = 1;
@@ -9816,6 +9861,20 @@ pub(crate) mod tests {
             NvStatus::NOT_SUPPORTED
         );
         assert!(after_stop.iter().all(|&b| b == 0x55));
+        // Re-probing after `unregister_gpu` starts cleanly as desktop (`mobile == false`).
+        assert!(srv.probe_vbios_pwr_policy_table(0x40_0000, &mmio));
+        assert_eq!(
+            srv.dispatch_control_params(
+                None,
+                c,
+                s,
+                gpu::CMD_PMGR_PWR_POLICY_GET_INFO,
+                &mut after_stop
+            ),
+            NvStatus::OK
+        );
+        assert_eq!(after_stop[0x215c], 0);
+        assert_eq!(crate::le::idx::u32(&after_stop, 0x2160), u32::MAX);
     }
 
     #[test]

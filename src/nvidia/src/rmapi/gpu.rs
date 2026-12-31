@@ -19136,7 +19136,7 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 let st = crate::rmapi::nvml_ctrl::perf_vpstates_with_clocks(
                     gpu.vbios_clocks,
                     info,
-                    gpu.is_gv100() || (info && gpu.arch()[0] == 0x130),
+                    gpu.is_gv100() || (info && gpu.arch()[0] == 0x130 && !gpu.is_gp100()),
                     params,
                 );
                 if info && st == status::OK && gpu.vbios_no_customer_boost {
