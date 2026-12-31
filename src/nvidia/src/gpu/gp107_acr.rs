@@ -97,6 +97,9 @@ impl<'a> AcrFirmware<'a> {
             ..rounded_secure_start
                 .checked_add(secure_len)
                 .ok_or(Error::Firmware)?;
+        if rounded_secure.end as usize > code.image.len() {
+            return Err(Error::Firmware);
+        }
         let overlaps = |a: &Range<u32>, b: &Range<u32>| a.start < b.end && b.start < a.end;
         if overlaps(&non_secure_code, &rounded_secure)
             || overlaps(&non_secure_code, &dmem)
@@ -104,8 +107,12 @@ impl<'a> AcrFirmware<'a> {
         {
             return Err(Error::Firmware);
         }
-        let signature = |offset| {
+        let signature = |offset, size_offset| {
+            let block_size = u32_at(code.header, size_offset)?;
             let index = u32_at(ucode, u32_at(code.header, 20)? as usize)?;
+            if index.checked_add(16).is_none_or(|end| end > block_size) {
+                return Err(Error::Firmware);
+            }
             let base = u32_at(code.header, offset)?
                 .checked_add(index)
                 .ok_or(Error::Firmware)?;
@@ -131,8 +138,8 @@ impl<'a> AcrFirmware<'a> {
             dmem,
             image: code.image,
             signature_offset,
-            production: signature(8)?,
-            debug: signature(0)?,
+            production: signature(8, 12)?,
+            debug: signature(0, 4)?,
         })
     }
 
@@ -703,5 +710,59 @@ mod tests {
             Some(Error::Firmware),
             "unaligned dmem.start must be rejected for Falcon 256-byte DMA alignment"
         );
+    }
+
+    // ------------------------------------------------------------------------ 13
+    /// parse rejects a signature index whose 16-byte slice exceeds the declared 16-byte block.
+    #[test]
+    fn parse_rejects_signature_index_past_declared_block() {
+        for bad_index in [1u32, 16, u32::MAX] {
+            let (mut uc, bl) = fixture();
+            uc[88..92].copy_from_slice(&bad_index.to_le_bytes());
+            assert_eq!(
+                AcrFirmware::parse(&uc, &bl).err(),
+                Some(Error::Firmware),
+                "signature index {bad_index} must not read past declared 16-byte signature block"
+            );
+        }
+    }
+
+    // ------------------------------------------------------------------------ 14
+    /// parse rejects when rounding secure_code.start up to 0x100 pushes the measured span past
+    /// code.image.len().
+    #[test]
+    fn parse_rejects_rounded_secure_exceeding_image() {
+        let (mut uc, bl) = fixture();
+        uc[76..80].copy_from_slice(&1537u32.to_le_bytes()); // secure start 1537 -> rounded 1792
+        uc[80..84].copy_from_slice(&511u32.to_le_bytes()); // unshifted end 2048, rounded end 2303 > 2048
+        assert_eq!(
+            AcrFirmware::parse(&uc, &bl).err(),
+            Some(Error::Firmware),
+            "rounded secure span exceeding code.image.len() must be rejected in parse"
+        );
+    }
+
+    // ------------------------------------------------------------------------ 15
+    /// prepare_unload copies the image verbatim with the selected production/debug signature,
+    /// and prepare_load installs the debug signature when debug_device is true.
+    #[test]
+    fn prepare_unload_and_debug_signature_selection() {
+        let (uc, bl) = fixture();
+        let fw = AcrFirmware::parse(&uc, &bl).expect("fixture must parse");
+
+        let mut out_prod = vec![0u8; fw.image_size()];
+        fw.prepare_unload(false, &mut out_prod).unwrap();
+        assert_eq!(&out_prod[1000..1016], &[0xBB; 16]);
+        // Unload must not overwrite the region descriptor at dmem.start + 0x210 (0x410).
+        assert_eq!(out_prod[512 + 0x210], ((512 + 0x210) & 0xff) as u8);
+
+        let mut out_dbg = vec![0u8; fw.image_size()];
+        fw.prepare_unload(true, &mut out_dbg).unwrap();
+        assert_eq!(&out_dbg[1000..1016], &[0xCC; 16]);
+
+        let mut out_load_dbg = vec![0u8; fw.image_size()];
+        fw.prepare_load(0x40000, 0x80000, 0x40000, true, &mut out_load_dbg)
+            .unwrap();
+        assert_eq!(&out_load_dbg[1000..1016], &[0xCC; 16]);
     }
 }
