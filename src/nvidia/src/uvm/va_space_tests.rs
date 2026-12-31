@@ -5557,6 +5557,26 @@ fn gv11b_dma_bits_and_volta_properties() {
     assert!(props.replayable_faults_supported);
 }
 
+#[test]
+fn mmu_v1_kepler_and_maxwell_dma_bits_capped_at_40() {
+    for arch in [0x0e0, 0x0f0, 0x100, 0x110, 0x120] {
+        assert_eq!(GpuProperties::dma_bits_for_arch(arch), 40);
+    }
+    assert_eq!(GpuProperties::dma_bits_for_arch(0x130), 47);
+    for boot0 in [
+        0x0e43_40a2u32, // GK104 (Quadro K4200)
+        0x0f00_00a1u32, // GK110
+        0x1080_00a1u32, // GK208
+        0x1170_00a2u32, // GM107
+        0x1240_00a1u32, // GM204
+    ] {
+        let arch = (boot0 >> 20) & 0x1f0;
+        assert_eq!(GpuProperties::dma_bits_for_arch(arch), 40);
+    }
+    let pascal_arch = (0x1340_00a1u32 >> 20) & 0x1f0;
+    assert_eq!(GpuProperties::dma_bits_for_arch(pascal_arch), 47);
+}
+
 /// GB202 (`NV2080_CTRL_MC_ARCH_INFO` architecture `0x1b0`, implementation 2)
 /// reports `mmu_v3::NUM_VA_BITS` and the Blackwell channel limit
 /// `1 << NUM_VA_BITS`. Ampere stays on the Volta window.
@@ -5577,6 +5597,59 @@ fn blackwell2_uvm_va_matches_the_57_bit_mmu() {
     assert_eq!(ampere.va_bits, 49);
     assert_eq!(ampere.max_channel_va, 1 << 40);
     assert_eq!(ampere.page_sizes, 0x1000 | 0x1_0000 | 0x20_0000);
+}
+
+#[test]
+fn maxwell_uvm_properties_match_40_bit_mmu_v1() {
+    assert_eq!(GpuProperties::dma_bits_for_arch(0x110), 40);
+    assert_eq!(GpuProperties::dma_bits_for_arch(0x120), 40);
+
+    let gm10x = GpuProperties::for_arch(0, UUID_A, 0x110);
+    assert_eq!(gm10x.va_bits, 40);
+    assert_eq!(gm10x.max_channel_va, 1 << 40);
+    assert_eq!(gm10x.page_sizes, 0x1000 | 0x2_0000);
+    assert!(!gm10x.scoped_atomics_supported);
+    assert!(!gm10x.replayable_faults_supported);
+
+    let gm20x = GpuProperties::for_arch(0, UUID_A, 0x120);
+    assert_eq!(gm20x.va_bits, 40);
+    assert_eq!(gm20x.max_channel_va, 1 << 40);
+    assert_eq!(gm20x.page_sizes, 0x1000 | 0x1_0000);
+    assert!(!gm20x.scoped_atomics_supported);
+    assert!(!gm20x.replayable_faults_supported);
+
+    let (mut file, mut mock) = (
+        TestFile::open(),
+        Mock {
+            arch: 0x120,
+            ..Mock::default()
+        },
+    );
+    assert_eq!(call(&mut file, &mut mock, ioctl::UVM_INITIALIZE, &[]).0, 0);
+    assert_eq!(register_gpu(&mut file, &mut mock, &UUID_A).0, 0);
+    assert_eq!(register_va_space(&mut file, &mut mock, &UUID_A), 0);
+    let default = [attributes(&UUID_A, [0; 5])];
+    for (base, expected) in [
+        ((1u64 << 40) - 0x1000, 0u32),
+        (1u64 << 40, status::OUT_OF_RANGE.0),
+    ] {
+        assert_eq!(
+            range(
+                &mut file,
+                &mut mock,
+                ioctl::UVM_CREATE_EXTERNAL_RANGE,
+                base,
+                0x1000
+            ),
+            0,
+            "{base:x} create"
+        );
+        assert_eq!(
+            map(&mut file, &mut mock, base, 0x1000, &default, 1),
+            expected,
+            "{base:x} map"
+        );
+    }
 }
 
 /// 57-bit `can_address` on arch `0x1b0`: the lower half ends at `1 << 56`, and
