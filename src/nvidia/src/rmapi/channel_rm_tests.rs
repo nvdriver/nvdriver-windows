@@ -9936,6 +9936,50 @@ fn mixed_external_and_rm_tsg_binds_and_retires_rm_siblings_independently() {
     assert!(world.engine.rm_bound_channels.contains(&(gid, id_a)));
     assert!(world.engine.rm_bound_channels.contains(&(gid, id_c)));
 
+    // Recovery predicate must include RM siblings A and C and exclude external sibling B.
+    let rec_a = world
+        .node
+        .classes
+        .channels
+        .channel(world.client, ch_a)
+        .unwrap();
+    let rec_b = world
+        .node
+        .classes
+        .channels
+        .channel(world.client, ch_b)
+        .unwrap();
+    let rec_c = world
+        .node
+        .classes
+        .channels
+        .channel(world.client, ch_c)
+        .unwrap();
+    assert!(channel::RunlistOwner::channel_instance_needs_rm_gr_binding(
+        &world.node.classes.channels,
+        GPU,
+        gid,
+        rec_a.id,
+        rec_a.instance.address,
+    ));
+    assert!(channel::RunlistOwner::channel_instance_needs_rm_gr_binding(
+        &world.node.classes.channels,
+        GPU,
+        gid,
+        rec_c.id,
+        rec_c.instance.address,
+    ));
+    assert!(
+        !channel::RunlistOwner::channel_instance_needs_rm_gr_binding(
+            &world.node.classes.channels,
+            GPU,
+            gid,
+            rec_b.id,
+            rec_b.instance.address,
+        ),
+        "external-space sibling in a mixed TSG must not request an RM GR binding"
+    );
+
     // Freeing A (the last RM GR object) while B (external) remains evicts A & C's RM bindings
     // while keeping the TSG GR context reserved until B (the last live GR object) is freed.
     assert_eq!(world.free(obj_a), 0);

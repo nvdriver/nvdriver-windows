@@ -2289,6 +2289,8 @@ pub struct Channel {
     pub share: u32,
     /// The address space object (0: default space of the device).
     pub space: u32,
+    /// True when the channel's VA space is externally owned (UVM-managed rather than RM-managed).
+    pub external_space: bool,
     /// The page directories the channel was built with, as `(address, sysmem)` ([`Table::root_in_use`]).
     pub(crate) roots: Option<usize>,
     pub notifier: Option<Notifier>,
@@ -3981,6 +3983,7 @@ impl<A: RmAlloc> Table<A> {
             veid,
             share: share_handle,
             space: space.handle,
+            external_space: space.space.externally_owned,
             roots,
             notifier,
             pending_xid: None,
@@ -7887,6 +7890,7 @@ impl<A: RmAlloc> RunlistOwner for Table<A> {
     ) -> bool {
         self.channels.iter().flatten().any(|ch| {
             !ch.retire_pending
+                && !ch.external_space
                 && ch.gpu == gpu
                 && ch.id == chid
                 && ch.instance.address == instance_addr
@@ -8158,6 +8162,7 @@ mod unit_tests {
                 context_bound: false,
                 rm_group: 0,
                 retire_pending: false,
+                external_space: false,
                 fault_rc_queued: None,
             });
         }
@@ -8532,6 +8537,7 @@ mod unit_tests {
             context_bound: false,
             rm_group: 0,
             retire_pending: false,
+            external_space: false,
             fault_rc_queued: None,
         });
     }
@@ -8869,6 +8875,7 @@ mod unit_tests {
             context_bound: false,
             rm_group: 0,
             retire_pending: false,
+            external_space: false,
             fault_rc_queued: None,
         });
 
@@ -9113,6 +9120,7 @@ mod unit_tests {
                 context_bound: false,
                 rm_group: 0,
                 retire_pending: false,
+                external_space: false,
                 fault_rc_queued: None,
             });
         }
@@ -9369,6 +9377,7 @@ mod unit_tests {
             context_bound: false,
             rm_group: 0,
             retire_pending: false,
+            external_space: false,
             fault_rc_queued: None,
         });
 
@@ -9456,6 +9465,7 @@ mod unit_tests {
             context_bound: false,
             rm_group: 0,
             retire_pending: false,
+            external_space: false,
             fault_rc_queued: None,
         });
         eng.pending_blocked = true;
@@ -9818,6 +9828,7 @@ mod unit_tests {
             context_bound: false,
             rm_group: 0,
             retire_pending: false,
+            external_space: false,
             fault_rc_queued: None,
         });
         let c2 = table.channels.alloc_slot().unwrap();
@@ -9870,6 +9881,7 @@ mod unit_tests {
             context_bound: false,
             rm_group: 0,
             retire_pending: false,
+            external_space: false,
             fault_rc_queued: None,
         });
 
@@ -10002,6 +10014,7 @@ mod unit_tests {
                     context_bound: true,
                     rm_group: 0,
                     retire_pending: false,
+                    external_space: false,
                     fault_rc_queued: None,
                     roots: None,
                 });
