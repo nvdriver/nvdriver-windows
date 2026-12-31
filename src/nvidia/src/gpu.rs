@@ -39,6 +39,7 @@ pub mod clock_inputs;
 pub mod clock_level;
 pub mod clock_level_memory;
 pub mod clock_objects;
+pub mod clock_order;
 pub mod clock_owned;
 pub mod clock_pool;
 pub mod clock_preinit;

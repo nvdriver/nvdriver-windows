@@ -2313,6 +2313,12 @@ impl RmServer {
                 params,
             );
         }
+        if cmd == ctrl_ext2::CMD_VOLT_B2_B211 {
+            return nvml_ctrl::volt_policies_get_control(
+                (self.vbios_volt_policies.obj_mask != 0).then_some(&self.vbios_volt_policies),
+                params,
+            );
+        }
         if cmd == ctrl_ext2::CMD_VOLT_B2_B213 {
             return nvml_ctrl::volt_rails_get_control(self.vbios_volt_rail_mask, params);
         }
@@ -9947,6 +9953,12 @@ pub(crate) mod tests {
             NvStatus::NOT_SUPPORTED
         );
         assert!(out.iter().all(|&b| b == 0xa5));
+        let mut ctrl_out = std::vec![0x3cu8; nvml_ctrl::LEN_VOLT_POLICIES_GET_CONTROL];
+        put_u32(&mut ctrl_out, 4, 1);
+        assert_eq!(
+            srv.dispatch_control_params(None, c, s, ctrl_ext2::CMD_VOLT_B2_B211, &mut ctrl_out),
+            NvStatus::NOT_SUPPORTED
+        );
 
         assert!(srv.probe_vbios_volt_policies(0x40_0000, &mmio));
         out.fill(0);
@@ -9959,6 +9971,14 @@ pub(crate) mod tests {
         assert_eq!(crate::le::idx::u32(&out, 0x0c), 0x0303);
         assert_eq!(crate::le::idx::u32(&out, 0x10), 0x0100);
         assert_eq!(crate::le::idx::u32(&out, 0x14), 1);
+        assert_eq!(
+            srv.dispatch_control_params(None, c, s, ctrl_ext2::CMD_VOLT_B2_B211, &mut ctrl_out),
+            NvStatus::OK
+        );
+        assert_eq!(ctrl_out[0], 0xff);
+        assert_eq!(ctrl_out[0x08], 3);
+        assert_eq!(crate::le::idx::u32(&ctrl_out, 0x0c), 0);
+        assert_eq!(crate::le::idx::u32(&ctrl_out, 0x10), 0);
 
         srv.unregister_gpu();
         let mut after_stop = std::vec![0x55u8; len];
@@ -9967,6 +9987,18 @@ pub(crate) mod tests {
             NvStatus::NOT_SUPPORTED
         );
         assert!(after_stop.iter().all(|&b| b == 0x55));
+        let mut ctrl_after_stop = std::vec![0x55u8; nvml_ctrl::LEN_VOLT_POLICIES_GET_CONTROL];
+        put_u32(&mut ctrl_after_stop, 4, 1);
+        assert_eq!(
+            srv.dispatch_control_params(
+                None,
+                c,
+                s,
+                ctrl_ext2::CMD_VOLT_B2_B211,
+                &mut ctrl_after_stop
+            ),
+            NvStatus::NOT_SUPPORTED
+        );
     }
 
     #[test]
