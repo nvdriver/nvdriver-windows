@@ -244,6 +244,13 @@ pub fn restore_gm107_gddr5<I: RegisterIo>(
     }
 }
 
+fn config0_violates_trc_floor(config0: u32) -> bool {
+    let min_trc = config0_tras(config0)
+        .saturating_add(config0_trp(config0))
+        .saturating_sub(2);
+    config0_trc(config0) < min_trc
+}
+
 /// Validates board identity, GDDR5 mode, and refresh/`tRFC` guards, captures
 /// the factory snapshot, applies `profile`, verifies readbacks, and rolls back
 /// automatically on any failure.
@@ -265,7 +272,7 @@ pub fn apply_gm107_gddr5<I: RegisterIo>(
     }
     let timing1 = read_checked(io, FBPA_TIMING1_REFRESH)?;
     let config0 = read_checked(io, FBPA_CONFIG0)?;
-    if timing1 == 0 || config0_trfc(config0) == 0 {
+    if timing1 == 0 || config0_trfc(config0) == 0 || config0_violates_trc_floor(config0) {
         return Err(Gm107Gddr5Error::UnsafeBaseline);
     }
     let config3 = read_checked(io, FBPA_CONFIG3)?;
@@ -277,6 +284,9 @@ pub fn apply_gm107_gddr5<I: RegisterIo>(
         touched: 0,
     };
     let (target_config0, target_config3, target_config4) = compute_targets(snap, profile);
+    if target_config0 != config0 && config0_violates_trc_floor(target_config0) {
+        return Err(Gm107Gddr5Error::UnsafeBaseline);
+    }
     if target_config0 == config0 && target_config3 == config3 && target_config4 == config4 {
         return Ok(None);
     }
@@ -635,5 +645,38 @@ mod tests {
             })
         ));
         assert_eq!((io.config0, io.config3, io.config4), orig);
+    }
+
+    #[test]
+    fn inconsistent_trc_baseline_is_rejected_with_zero_writes() {
+        let mut io = MockFbpa::k2200();
+        // tRP=20, tRC=60, tRAS=55 -> tRC (60) < tRAS + tRP - 2 (73).
+        io.config0 = 0x143c_7e37;
+        for profile in [
+            Gm107Gddr5Profile::Mild,
+            Gm107Gddr5Profile::Tight,
+            Gm107Gddr5Profile::Aggressive,
+        ] {
+            assert_eq!(
+                apply_gm107_gddr5(&mut io, K2200_DEVICE_ID, K2200_SUBSYSTEM_ID, profile),
+                Err(Gm107Gddr5Error::UnsafeBaseline)
+            );
+        }
+        assert_eq!(io.writes, 0);
+    }
+
+    #[test]
+    fn stock_profile_returns_none_with_zero_writes() {
+        let mut io = MockFbpa::k2200();
+        assert_eq!(
+            apply_gm107_gddr5(
+                &mut io,
+                K2200_DEVICE_ID,
+                K2200_SUBSYSTEM_ID,
+                Gm107Gddr5Profile::Stock
+            ),
+            Ok(None)
+        );
+        assert_eq!(io.writes, 0);
     }
 }
