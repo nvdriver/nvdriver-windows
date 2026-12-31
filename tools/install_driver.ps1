@@ -76,6 +76,34 @@ if ($Uninstall) {
     exit 0
 }
 
+$UmdRegistry = Join-Path $PSScriptRoot 'umd_registry.ps1'
+if (-not (Test-Path -LiteralPath $UmdRegistry)) {
+    throw "Missing $UmdRegistry (ships next to install_driver.ps1). Nothing was installed."
+}
+. $UmdRegistry
+
+function Invoke-NvPreflightOrThrow {
+    param(
+        [Parameter(Mandatory)] [string]$TargetInfPath,
+        [switch]$AllowAbsent
+    )
+    $infText = Get-Content -Raw -LiteralPath $TargetInfPath
+    $presentInstanceIds = Get-NvPresentDeviceIds
+    $result = Test-NvInstallPreflight -PresentInstanceIds $presentInstanceIds -InfText $infText -AllowAbsentGpu:$AllowAbsent
+    if ($result.Action -eq 'RefuseNoMatchingGpu') {
+        $seen = if ($result.UnmatchedNvidia.Count -gt 0) {
+            " Present NVIDIA PCI device(s) not listed in nvdriver_wddm.inf: $($result.UnmatchedNvidia -join ', ')."
+        } else {
+            " No NVIDIA PCI devices were detected."
+        }
+        throw "No present GPU matches any PCI ID in nvdriver_wddm.inf.$seen Nothing was staged or changed, and no device was restarted. Pass -AllowAbsentGpu only if you intentionally want to stage the driver for a disconnected eGPU."
+    }
+    return [pscustomobject]@{
+        Preflight = $result
+        InfText = $infText
+    }
+}
+
 # Resolve package directory (supports running from unzipped release dir OR from repo tools/)
 if ([string]::IsNullOrWhiteSpace($PackageDir)) {
     if ($BuildFromSource) {
@@ -92,9 +120,15 @@ if ($BuildFromSource) {
     $RepoRoot = Split-Path -Parent $PSScriptRoot
     $Validate = Join-Path $RepoRoot "tools\validate_all.ps1"
     $Packager = Join-Path $RepoRoot "tools\package_driver.ps1"
-    if (-not (Test-Path $Validate) -or -not (Test-Path $Packager)) {
+    $SourceInf = Join-Path $RepoRoot "packaging\inf\nvdriver_wddm.inf"
+    if (-not (Test-Path $Validate) -or -not (Test-Path $Packager) -or -not (Test-Path $SourceInf)) {
         throw "-BuildFromSource must be run from a cloned nvdriver-windows repository."
     }
+
+    # Fail closed on unsupported GPUs BEFORE building or creating a self-signed certificate
+    # in Cert:\LocalMachine\My (Issue #704).
+    $null = Invoke-NvPreflightOrThrow -TargetInfPath $SourceInf -AllowAbsent:$AllowAbsentGpu
+
     Write-Host "==> Running full Rust build & 6/6 kernel hygiene validation..." -ForegroundColor Cyan
     & $Validate
     if ($LASTEXITCODE -ne 0) { throw "validate_all.ps1 failed ($LASTEXITCODE)" }
@@ -164,27 +198,13 @@ if (-not $SkipTestSigningCheck) {
     }
 }
 
-$UmdRegistry = Join-Path $PSScriptRoot 'umd_registry.ps1'
-if (-not (Test-Path -LiteralPath $UmdRegistry)) {
-    throw "Missing $UmdRegistry (ships next to install_driver.ps1). Nothing was installed."
-}
-. $UmdRegistry
-
 # Preflight GPU PCI-ID match BEFORE importing certificates or calling pnputil (Issue #704).
 # Without a matching PCI ID in nvdriver_wddm.inf, pnputil /add-driver /install can still
 # stage the package and trigger an unnecessary PnP device restart on an unsupported GPU.
-$infText = Get-Content -Raw -LiteralPath $InfPath
+$preflightCheck = Invoke-NvPreflightOrThrow -TargetInfPath $InfPath -AllowAbsent:$AllowAbsentGpu
+$infText = $preflightCheck.InfText
 $packageVersion = Get-NvInfDriverVersion -InfText $infText
-$presentInstanceIds = Get-NvPresentDeviceIds
-$preflight = Test-NvInstallPreflight -PresentInstanceIds $presentInstanceIds -InfText $infText -AllowAbsentGpu:$AllowAbsentGpu
-if ($preflight.Action -eq 'RefuseNoMatchingGpu') {
-    $seen = if ($preflight.UnmatchedNvidia.Count -gt 0) {
-        " Present NVIDIA PCI device(s) not listed in nvdriver_wddm.inf: $($preflight.UnmatchedNvidia -join ', ')."
-    } else {
-        " No NVIDIA PCI devices were detected."
-    }
-    throw "No present GPU matches any PCI ID in nvdriver_wddm.inf.$seen Nothing was staged or changed, and no device was restarted. Pass -AllowAbsentGpu only if you intentionally want to stage the driver for a disconnected eGPU."
-}
+$preflight = $preflightCheck.Preflight
 
 # Trust test-signing certificate
 if (Test-Path $CerPath) {

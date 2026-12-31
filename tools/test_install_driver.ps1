@@ -272,4 +272,21 @@ try { Test-NvInstallPreflight -PresentInstanceIds @() -InfText $inf | Out-Null }
 catch { $pfFailed = $_.Exception.Message -like 'Cannot determine GPU presence:*' }
 Assert-Eq $pfFailed $true 'preflight-empty-inventory-throws'
 
-Write-Host 'PASS install_driver bind/start, retry, package-binding, absent-GPU and preflight tests (27 cases)'
+# 28. install_driver.ps1 parses cleanly and runs preflight before BuildFromSource cert creation,
+#     Import-Certificate, and pnputil /add-driver.
+$installerPath = Join-Path $PSScriptRoot 'install_driver.ps1'
+$tokens = $null
+$parseErrors = $null
+$null = [System.Management.Automation.Language.Parser]::ParseFile($installerPath, [ref]$tokens, [ref]$parseErrors)
+Assert-Eq $parseErrors.Count 0 'installer-parses-cleanly'
+$installerText = Get-Content -Raw -LiteralPath $installerPath
+$buildPreflightPos = $installerText.IndexOf('Invoke-NvPreflightOrThrow -TargetInfPath $SourceInf')
+$validatePos = $installerText.IndexOf('& $Validate')
+$certCreatePos = $installerText.IndexOf('New-SelfSignedCertificate')
+$pkgPreflightPos = $installerText.IndexOf('Invoke-NvPreflightOrThrow -TargetInfPath $InfPath')
+$certImportPos = $installerText.IndexOf('Import-Certificate')
+$pnpAddPos = $installerText.IndexOf('pnputil /add-driver')
+Assert-Eq ($buildPreflightPos -gt 0 -and $buildPreflightPos -lt $validatePos -and $validatePos -lt $certCreatePos) $true 'preflight-before-build-and-cert-creation'
+Assert-Eq ($pkgPreflightPos -gt $certCreatePos -and $pkgPreflightPos -lt $certImportPos -and $certImportPos -lt $pnpAddPos) $true 'preflight-before-cert-import-and-pnputil'
+
+Write-Host 'PASS install_driver bind/start, retry, package-binding, absent-GPU and preflight tests (28 cases)'
