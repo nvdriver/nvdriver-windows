@@ -961,7 +961,7 @@ pub fn read_discovery_token<R: RegisterIo, D: FnMut(u32)>(
 }
 
 /// Returns the GV100 HSHUB configuration after changing one peer's route.
-/// `None` routes the peer over PCIe. The peer ID must be in `0..8`.
+/// `None` routes the peer over PCIe. Returns the unmodified configuration when `peer_id >= 8`.
 pub fn hshub_peer_config<R: RegisterIo>(
     regs: &mut R,
     peer_id: u8,
@@ -972,6 +972,9 @@ pub fn hshub_peer_config<R: RegisterIo>(
         rd(regs, HSHUB_CONFIG1),
         rd(regs, HSHUB_CONFIG2),
     ];
+    if peer_id >= 8 {
+        return config;
+    }
     let peer_bit = 1 << (16 + u32::from(peer_id));
     if link_mask.is_some() {
         config[0] &= !peer_bit;
@@ -1002,6 +1005,9 @@ pub fn use_nvlink_peer_bits(cfg0: u32) -> u32 {
 
 /// Direct fallback for `_nv044684rm`: change one FBHUB peer bit and update HSHUB.
 fn set_use_nvlink_peer<R: RegisterIo>(regs: &mut R, peer_id: u8, cfg0: u32) {
+    if peer_id >= 8 {
+        return;
+    }
     let bit = 1u32 << (16 + u32::from(peer_id));
     let fbhub = rd(regs, FBHUB_NUM_ACTIVE_LTCS);
     if readable_u32(fbhub) {
@@ -1038,7 +1044,11 @@ pub fn sync_gpc_mmu_num_active_ltcs<R: RegisterIo>(regs: &mut R) {
 }
 
 /// Programs GV100 HSHUB routing when the PMU update is unavailable.
+/// No-op when `peer_id >= 8`.
 pub fn program_hshub_peer<R: RegisterIo>(regs: &mut R, peer_id: u8, [c0, c1, c2]: [u32; 3]) {
+    if peer_id >= 8 {
+        return;
+    }
     wr(regs, HSHUB_CONFIG0, c0);
     wr(regs, HSHUB_CONFIG1, c1);
     wr(regs, HSHUB_CONFIG2, c2);
@@ -2479,5 +2489,55 @@ mod tests {
         };
         assert_eq!(read_discovery_token(&mut regs, 0, |_| {}), Some(tok));
         assert!(regs.cleared_lo && regs.cleared_hi);
+    }
+
+    #[test]
+    fn hshub_peer_helpers_ignore_out_of_range_peer_ids() {
+        struct GuardRegs {
+            c0: u32,
+            c1: u32,
+            c2: u32,
+            writes: Vec<(u32, u32)>,
+        }
+        impl RegisterIo for GuardRegs {
+            fn read32(&mut self, offset: u32) -> Result<u32, nv_win_abi::NvStatus> {
+                Ok(match offset {
+                    HSHUB_CONFIG0 => self.c0,
+                    HSHUB_CONFIG1 => self.c1,
+                    HSHUB_CONFIG2 => self.c2,
+                    _ => 0,
+                })
+            }
+            fn write32(&mut self, offset: u32, value: u32) -> Result<(), nv_win_abi::NvStatus> {
+                self.writes.push((offset, value));
+                Ok(())
+            }
+        }
+        let initial = [0xffff_0000, 0x1122_3344, 0x5566_7788];
+        for peer_id in [8u8, 15, 16, 255] {
+            let mut regs = GuardRegs {
+                c0: initial[0],
+                c1: initial[1],
+                c2: initial[2],
+                writes: Vec::new(),
+            };
+            assert_eq!(
+                hshub_peer_config(&mut regs, peer_id, Some(0x3f)),
+                initial,
+                "peer_id={peer_id}"
+            );
+            assert_eq!(
+                hshub_peer_config(&mut regs, peer_id, None),
+                initial,
+                "peer_id={peer_id}"
+            );
+            program_hshub_peer(&mut regs, peer_id, [0x00ff_0000, 0xdead_beef, 0xcafe_babe]);
+            clear_hshub_peer(&mut regs, peer_id);
+            assert!(
+                regs.writes.is_empty(),
+                "expected no register writes for out-of-range peer_id={peer_id}, got {:?}",
+                regs.writes
+            );
+        }
     }
 }

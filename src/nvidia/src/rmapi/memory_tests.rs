@@ -818,6 +818,150 @@ fn sysmem_cache_type_is_fixed_at_allocation_coherency() {
     assert_eq!(super::memory::sysmem_cache(0), 1); // uncached -> UNCACHED
     assert_eq!(super::memory::sysmem_cache(1), 0); // cached -> CACHED
     assert_eq!(super::memory::sysmem_cache(2), 2); // write-combined -> WRITECOMBINED
+
+    // Verify system_for_geom propagates attr[31:29] coherency into System::cache.
+    for (coherency, expected_cache) in [(0u32, 1u32), (1, 0), (2, 2)] {
+        let mut block = [0u8; 168];
+        block[0..4].copy_from_slice(&1u32.to_le_bytes()); // owner
+                                                          // LOCATION=PCI (1 << 25), PHYSICALITY=NONCONTIGUOUS (1 << 27), COHERENCY=coherency << 29
+        let attr = (1u32 << 25) | (1u32 << 27) | (coherency << 29);
+        block[24..28].copy_from_slice(&attr.to_le_bytes());
+        block[64..72].copy_from_slice(&0x1000u64.to_le_bytes()); // size = 4 KiB
+        let req = super::memory::system_for_geom(
+            &mut block,
+            true,
+            super::memory::PageGeometry::V2_DEFAULT,
+        )
+        .expect("system_for_geom");
+        assert_eq!(req.cache, expected_cache, "coherency={coherency}");
+    }
+
+    // End-to-end through Node RM_ALLOC (class 0x3e) + RM_MAP_MEMORY (NVOS33) with
+    // conflicting mmap cache flags: both alloc-pages and MappingContext.caching stay at
+    // the allocation's coherency-derived cache type.
+    let mut node = Box::new(Node::new());
+    let mut os = Recorder::default();
+    node.gpus.add(v100()).unwrap();
+    node.gpu_open(0).unwrap();
+    let who = Caller {
+        owner: 0x1000,
+        pid: 0,
+        admin: false,
+        gpu_access: 1,
+        pinned: false,
+    };
+    let call = |escape| Call {
+        caller: who,
+        escape,
+        control_node: true,
+    };
+    let (rc, top) = run(
+        &mut node,
+        &mut os,
+        &call(escape::RM_ALLOC),
+        &[0u8; 0x30],
+        &mut Vec::new(),
+    );
+    assert_eq!((rc, word(&top, 40)), (0, 0));
+    let client = word(&top, 8);
+
+    let mut dev_params = [0u8; 0x30].to_vec();
+    let mut dev_req = [0u8; 0x30];
+    dev_req[0..4].copy_from_slice(&client.to_le_bytes());
+    dev_req[4..8].copy_from_slice(&client.to_le_bytes());
+    dev_req[12..16].copy_from_slice(&0x80u32.to_le_bytes());
+    dev_req[16..24].copy_from_slice(&0x1000u64.to_le_bytes());
+    let (rc, top) = run(
+        &mut node,
+        &mut os,
+        &call(escape::RM_ALLOC),
+        &dev_req,
+        &mut dev_params,
+    );
+    assert_eq!((rc, word(&top, 40)), (0, 0));
+    let device = word(&top, 8);
+
+    for (coherency, expected_cache, conflicting_nvos33_flags) in [
+        (0u32, 1u32, 0u32), // uncached alloc mapped with NVOS33 CACHING_TYPE=CACHED (0 << 23)
+        (1u32, 0u32, 2u32 << 23), // cached alloc mapped with NVOS33 CACHING_TYPE=WRITECOMBINED (2 << 23)
+        (2u32, 2u32, 1u32 << 23), // write-combined alloc mapped with NVOS33 CACHING_TYPE=UNCACHED (1 << 23)
+    ] {
+        os.events.clear();
+        let mut params = [0u8; 168].to_vec();
+        params[0..4].copy_from_slice(&client.to_le_bytes());
+        let attr = (1u32 << 25) | (1u32 << 27) | (coherency << 29);
+        params[24..28].copy_from_slice(&attr.to_le_bytes());
+        params[64..72].copy_from_slice(&0x1000u64.to_le_bytes());
+        let mut req = [0u8; 0x30];
+        req[0..4].copy_from_slice(&client.to_le_bytes());
+        req[4..8].copy_from_slice(&device.to_le_bytes());
+        req[12..16].copy_from_slice(&0x3eu32.to_le_bytes());
+        req[16..24].copy_from_slice(&0x1000u64.to_le_bytes());
+        let (rc, top) = run(
+            &mut node,
+            &mut os,
+            &call(escape::RM_ALLOC),
+            &req,
+            &mut params,
+        );
+        assert_eq!((rc, word(&top, 40)), (0, status::OK.0));
+        let mem = word(&top, 8);
+        assert!(
+            os.events.iter().any(|e| e.starts_with(&format!(
+                "os alloc-pages 1 1000 0 {expected_cache:x} 1 0 "
+            ))),
+            "expected alloc-pages with cache={expected_cache} for coherency={coherency}, got {:?}",
+            os.events
+        );
+
+        let mut map = [0u8; 0x38];
+        map[0..4].copy_from_slice(&client.to_le_bytes());
+        map[4..8].copy_from_slice(&device.to_le_bytes());
+        map[8..12].copy_from_slice(&mem.to_le_bytes());
+        map[24..32].copy_from_slice(&0x1000u64.to_le_bytes());
+        map[44..48].copy_from_slice(&conflicting_nvos33_flags.to_le_bytes());
+        map[48..52].copy_from_slice(&10u32.to_le_bytes());
+        let (rc, map_out) = run(
+            &mut node,
+            &mut os,
+            &call(escape::RM_MAP_MEMORY),
+            &map,
+            &mut Vec::new(),
+        );
+        assert_eq!((rc, word(&map_out, 40)), (0, status::OK.0));
+        // NVOS33 normalizes caller CACHING_TYPE bits [25:23] to DEFAULT (6), leaving the
+        // allocation's fixed cache type authoritative on the OS pages.
+        assert_eq!((word(&map_out, 44) >> 23) & 7, 6);
+        assert!(
+            os.events
+                .iter()
+                .any(|e| e.starts_with("os context ctl a ") && e.contains(" 0 0 0 1 6 - ")),
+            "expected MappingContext.caching=6 (DEFAULT) despite NVOS33 flags={conflicting_nvos33_flags:#x}, got {:?}",
+            os.events
+        );
+
+        // Freeing the object must pass back the same allocation-fixed cache value.
+        os.events.clear();
+        let mut free = [0u8; 16];
+        free[0..4].copy_from_slice(&client.to_le_bytes());
+        free[4..8].copy_from_slice(&device.to_le_bytes());
+        free[8..12].copy_from_slice(&mem.to_le_bytes());
+        let (rc, free_out) = run(
+            &mut node,
+            &mut os,
+            &call(escape::RM_FREE),
+            &free,
+            &mut Vec::new(),
+        );
+        assert_eq!((rc, word(&free_out, 12)), (0, status::OK.0));
+        assert!(
+            os.events
+                .iter()
+                .any(|e| e.ends_with(&format!(" 1 0 {expected_cache:x}"))),
+            "expected free-pages with cache={expected_cache} for coherency={coherency}, got {:?}",
+            os.events
+        );
+    }
 }
 /// RUSD (`rmapi::rusd`): every `0xde` object of a GPU with a buffer maps that one buffer (no pages of its own),
 /// `sizeof(NV00DE_SHARED_DATA)` long and read-only whatever the caller asked; freeing the objects keeps it, the
