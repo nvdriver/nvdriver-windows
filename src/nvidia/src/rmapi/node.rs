@@ -62,6 +62,25 @@ pub const MAX_PARAMS: usize = 0x4_0000;
 const MIRRORED_DEVICE: (u32, u32) = (crate::rmapi::gpu::CLASS_DEVICE, 0xe0ac20);
 const MIRRORED_SUBDEVICE: (u32, u32) = (crate::rmapi::gpu::CLASS_SUBDEVICE, 0x4b01b3);
 
+/// `NV_PNVL_LINK_STATE` BAR0 offsets for NVLink links `0..6` (GP100 / GV100).
+pub const NVLINK_STATE_REGISTERS: [u32; 6] = [
+    0xa1_0000, 0xa1_8000, 0xa2_0000, 0xa2_8000, 0xa3_0000, 0xa3_8000,
+];
+
+/// Decodes active NVLink link bitmask (`(word & 0xff) == 3`) from link-state
+/// register reads, preserving `previous` bits for links whose read faulted.
+pub fn active_nvlink_mask_from_link_states(words: &[u32], previous: u32) -> u32 {
+    let mut mask = 0u32;
+    for (link, &val) in words.iter().take(6).enumerate() {
+        if crate::gpu::bar0_poll::is_pri_fault_word(val) {
+            mask |= previous & (1u32 << link);
+        } else if (val & 0xff) == 3 {
+            mask |= 1u32 << link;
+        }
+    }
+    mask
+}
+
 /// BAR0 registers the kernel adapter reads, read-only, at the first open of a GV100's
 /// device node, in this order: the two words of the original's attach-time display fuse
 /// query (`class_db::REGISTERS`), the PCE-LCE words of the copy-engine class update
@@ -98,12 +117,12 @@ pub const ATTACH_REGISTERS: [u32; 48] = [
     0x21c48,
     0x21c4c,
     0x9a_050c,
-    0xa1_0000,
-    0xa1_8000,
-    0xa2_0000,
-    0xa2_8000,
-    0xa3_0000,
-    0xa3_8000,
+    NVLINK_STATE_REGISTERS[0],
+    NVLINK_STATE_REGISTERS[1],
+    NVLINK_STATE_REGISTERS[2],
+    NVLINK_STATE_REGISTERS[3],
+    NVLINK_STATE_REGISTERS[4],
+    NVLINK_STATE_REGISTERS[5],
     0x2_0400,
     super::gpu::FbGeometry::REGISTERS[0],
     super::gpu::FbGeometry::REGISTERS[1],
@@ -1848,6 +1867,10 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         {
             return status::INSUFFICIENT_RESOURCES;
         }
+        // The legacy shares of a channel group, by its GPU. Read here: `rollback` holds the engine.
+        let group = self.classes.channels.group(src_client, src_handle);
+        let shares =
+            channel::legacy_share_count(group.map_or(0, |group| engine.max_subcontexts(group.gpu)));
         let obj = match self.server.commit_dup(validated, &mut dst_handle) {
             Ok(obj) => obj,
             Err(st) => return st,
@@ -1918,7 +1941,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             return st;
         }
         if src_entry.kind == Kind::ChannelGroup {
-            let st = self.copy_channel_group(src_client, src_handle, &obj, same_device);
+            let st = self.copy_channel_group(src_client, src_handle, &obj, same_device, shares);
             if st != status::OK {
                 rollback(self);
                 return st;
@@ -1939,7 +1962,8 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
     }
 
     /// `kchangrpapiCopyConstruct_IMPL` (`_nv039886rm`): `copy` refers to the same group, with its own
-    /// internal children. After a failure the caller frees `copy`, and with it what is made here.
+    /// internal children. After a failure the caller frees `copy`, and with it what is made here. `shares`: how many
+    /// legacy shares a handle has on the group's chip.
     #[inline(never)]
     fn copy_channel_group(
         &mut self,
@@ -1947,6 +1971,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         handle: u32,
         copy: &server::ObjectRef,
         same_device: bool,
+        shares: usize,
     ) -> NvStatus {
         let Some(source) = self.classes.channels.group(client, handle) else {
             return status::INVALID_STATE;
@@ -1956,8 +1981,10 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             return status::NOT_SUPPORTED;
         }
         // Stock copies the two legacy shares too, and one that the client freed is not there. So no copy
-        // makes its own shares with an id that a share of the client took.
-        if source.legacy_shares.is_some_and(|own| own.contains(&0)) {
+        // makes its own shares with an id that a share of the client took. An ASYNC share that the chip does not have
+        // is not missing: "Some chips won't have an ASYNC kctxshare" (kernel_channel_group_api.c, 580.178.04).
+        let mut own = source.legacy_shares.into_iter().flatten().take(shares);
+        if own.any(|share| share == 0) {
             return status::OBJECT_NOT_FOUND;
         }
         let mut children = [0; 2];
@@ -2090,12 +2117,19 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 } else {
                     if channel.userd_aperture != Aperture::Video
                         || (!channel.internal_userd && channel.userd == 0)
-                        || self
-                            .gpus
-                            .facts(channel.gpu)
-                            .is_some_and(|gpu| matches!(gpu.arch(), [0x130, 0 | 4, _]))
+                        || (channel.internal_userd
+                            && self.gpus.facts(channel.gpu).is_some_and(|gpu| {
+                                crate::gpu::legacy_hal::fifo::arch_supports_pascal_userd_bar1(
+                                    gpu.arch(),
+                                )
+                            }))
                     {
-                        // Only the driver-owned Pascal pool has an established BAR1 route.
+                        // Internal Pascal USERD on GP100/GP104/GP106/GP107 requires the driver-owned
+                        // BAR1 pool (`pascal_bar1_userd`). Caller-owned contiguous video USERD
+                        // (`!channel.internal_userd`) proceeds through object extent validation
+                        // to `os.map_video_with_cookie`, which maps through BAR1 when BAR1
+                        // takeover is inactive and returns `NOT_SUPPORTED` while
+                        // `runtime_engines=1` owns BAR1 (`rmapi_node.c`).
                         return status::NOT_SUPPORTED;
                     }
                     if channel.internal_userd {
@@ -8042,14 +8076,8 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         facts.gpc_mask = gpc_mask.or(facts.gpc_mask);
         facts.update_ecc_enabled(values[22]);
         facts.update_raw_ecc_enabled(raw_ecc_ctl);
-        let mut active_nvlink_mask = 0u32;
-        for (link, &val) in values[23..29].iter().enumerate() {
-            if failed(val) {
-                active_nvlink_mask |= facts.active_nvlink_mask & (1u32 << link);
-            } else if (val & 0xff) == 3 {
-                active_nvlink_mask |= 1u32 << link;
-            }
-        }
+        let active_nvlink_mask =
+            active_nvlink_mask_from_link_states(&values[23..29], facts.active_nvlink_mask);
         facts.active_nvlink_mask = active_nvlink_mask;
         let arch = facts.arch();
         let mapping = if facts.pci_device_id == 0x15f8_10de

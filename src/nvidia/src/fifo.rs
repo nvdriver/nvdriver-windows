@@ -85,7 +85,7 @@ fn service(result: Result<NvStatus, NvStatus>) -> Result<NvStatus, FifoError> {
     result.map_err(FifoError::Unavailable)
 }
 
-fn acquire_word(p: RamfcParameters) -> u32 {
+pub(crate) fn acquire_word(p: RamfcParameters) -> u32 {
     if p.acquire_timeout_ms == 0 && !p.acquire_timeout_enabled {
         return 0x7fff_f902;
     }
