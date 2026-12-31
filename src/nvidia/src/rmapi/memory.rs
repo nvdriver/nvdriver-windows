@@ -43,7 +43,7 @@ pub use table::{
     FLAG_WPR2, FRAME, KIND_SMSKED_MESSAGE_VOLTA, MAPPINGS, OBJECTS, OS_DESCRIPTOR_PARAMS,
     PAGE_128K, PAGE_2M, PAGE_4K, PAGE_64K, PARAMS, PIN_HANDLES, SURFACE_PHYS_ATTR_PARAMS,
 };
-pub(crate) use table::{space_pdb_key, space_sid_key};
+pub(crate) use table::{default_physicality, space_pdb_key, space_sid_key};
 
 pub type Packet = [u8; 184];
 
