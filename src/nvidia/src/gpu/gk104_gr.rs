@@ -998,7 +998,8 @@ mod tests {
     use std::vec::Vec;
 
     struct MockBar0 {
-        fecs_ready: bool,
+        fecs_mailbox0: u32,
+        ack_bind: bool,
         ctx_bound: bool,
         unloaded: bool,
         sm_report_mask: u32,
@@ -1016,7 +1017,8 @@ mod tests {
     impl MockBar0 {
         fn new() -> Self {
             Self {
-                fecs_ready: false,
+                fecs_mailbox0: 0,
+                ack_bind: true,
                 ctx_bound: false,
                 unloaded: false,
                 sm_report_mask: 0,
@@ -1055,16 +1057,7 @@ mod tests {
                 0x50_0c30 => self.ppc_override.unwrap_or(0x1),
                 0x50_8c30 | 0x51_0c30 | 0x51_8c30 => 0x3,
                 GR_STATUS => self.gr_status_override.unwrap_or(0),
-                FECS_MAILBOX0 => {
-                    if let Some(v) = self.mailbox_override {
-                        return v;
-                    }
-                    if self.fecs_ready {
-                        0x8000_0000
-                    } else {
-                        0
-                    }
-                }
+                FECS_MAILBOX0 => self.mailbox_override.unwrap_or(self.fecs_mailbox0),
                 0x40_9804 => 0x0004_8000,
                 PMC_ENABLE => PMC_ENABLE_GR,
                 FE_CTXSW_HALT_REG => self.halt_value,
@@ -1079,10 +1072,16 @@ mod tests {
         fn write32(&mut self, reg: u32, val: u32) {
             self.writes.push((reg, val));
             if reg == 0x40_9100 && val == 2 {
-                self.fecs_ready = true;
+                self.fecs_mailbox0 |= 0x8000_0000;
+            }
+            if reg == FECS_MAILBOX0_CLEAR {
+                self.fecs_mailbox0 &= !val;
             }
             if reg == FECS_METHOD_PUSH && val == 1 {
                 self.ctx_bound = true;
+                if self.ack_bind {
+                    self.fecs_mailbox0 |= 0x8000_0000;
+                }
             }
             if reg == SM_ESR_REPORT_MASK {
                 self.sm_report_mask = val;
@@ -1467,5 +1466,31 @@ mod tests {
         // with TIMEOUT via gr_golden::wait_gr_idle.
         assert_eq!(err.status, TIMEOUT);
         assert!(err.unload_failed);
+    }
+
+    #[test]
+    fn bind_without_fecs_ack_times_out_after_boot_ready() {
+        let mut io = MockBar0::new();
+        io.ack_bind = false;
+        let mut topo = Gk104GrTopology::empty();
+        // Firmware boot still sets FECS_MAILBOX0 bit 31 and succeeds.
+        init_pgraph_and_fecs(&mut io, 0x10_0000, &mut topo).expect("init_pgraph_and_fecs");
+        assert_eq!(io.fecs_mailbox0 & 0x8000_0000, 0x8000_0000);
+
+        // Golden context clears FECS_MAILBOX0 via FECS_MAILBOX0_CLEAR and pushes the bind;
+        // without FECS re-setting bit 31, the bind poll must time out and report unload_failed.
+        let err = generate_golden_context(
+            &mut io,
+            &topo,
+            0x20_0000,
+            0x1_0000_6000,
+            0x1_0020_0000,
+            0x1_0100_0000,
+        )
+        .unwrap_err();
+        assert_eq!(err.status, TIMEOUT);
+        assert!(err.unload_failed);
+        assert_eq!(io.fecs_mailbox0 & 0x8000_0000, 0);
+        assert!(io.unloaded);
     }
 }
