@@ -322,6 +322,8 @@ mod tests {
         config4: u32,
         writes: usize,
         corrupt_readback_reg: Option<u32>,
+        corrupt_readback_once_reg: Option<u32>,
+        fail_write_once_reg: Option<(u32, NvStatus)>,
     }
 
     impl MockFbpa {
@@ -334,6 +336,8 @@ mod tests {
                 config4: 0x4363_0033,
                 writes: 0,
                 corrupt_readback_reg: None,
+                corrupt_readback_once_reg: None,
+                fail_write_once_reg: None,
             }
         }
     }
@@ -348,6 +352,10 @@ mod tests {
                 FBPA_CONFIG4 => self.config4,
                 _ => return Err(NvStatus::INVALID_ARGUMENT),
             };
+            if self.corrupt_readback_once_reg == Some(offset) && self.writes > 0 {
+                self.corrupt_readback_once_reg = None;
+                return Ok(v ^ 1);
+            }
             if self.corrupt_readback_reg == Some(offset) && self.writes > 0 {
                 return Ok(v ^ 1);
             }
@@ -356,6 +364,12 @@ mod tests {
 
         fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
             self.writes += 1;
+            if let Some((reg, status)) = self.fail_write_once_reg
+                && reg == offset
+            {
+                self.fail_write_once_reg = None;
+                return Err(status);
+            }
             match offset {
                 FBPA_CONFIG0 => self.config0 = value,
                 FBPA_CONFIG3 => self.config3 = value,
@@ -586,5 +600,40 @@ mod tests {
         assert_eq!(config3_t0(c3_mild), 26);
         assert_eq!(config3_t0(c3_tight), 22);
         assert_eq!(config3_t0(c3_agg), 20);
+    }
+
+    #[test]
+    fn transient_write_and_readback_errors_roll_back_cleanly() {
+        // 1) One-shot write failure on CONFIG0 after CONFIG3 and CONFIG4 succeeded.
+        let mut io = MockFbpa::k2200();
+        let orig = (io.config0, io.config3, io.config4);
+        io.fail_write_once_reg = Some((FBPA_CONFIG0, NvStatus(0x40)));
+        let res = apply_gm107_gddr5(
+            &mut io,
+            K2200_DEVICE_ID,
+            K2200_SUBSYSTEM_ID,
+            Gm107Gddr5Profile::Tight,
+        );
+        assert_eq!(res, Err(Gm107Gddr5Error::Io(NvStatus(0x40))));
+        assert_eq!((io.config0, io.config3, io.config4), orig);
+
+        // 2) One-shot readback mismatch on CONFIG4 after CONFIG3 and CONFIG4 were written.
+        let mut io = MockFbpa::k2200();
+        let orig = (io.config0, io.config3, io.config4);
+        io.corrupt_readback_once_reg = Some(FBPA_CONFIG4);
+        let res = apply_gm107_gddr5(
+            &mut io,
+            K2200_DEVICE_ID,
+            K2200_SUBSYSTEM_ID,
+            Gm107Gddr5Profile::Tight,
+        );
+        assert!(matches!(
+            res,
+            Err(Gm107Gddr5Error::ReadbackMismatch {
+                reg: FBPA_CONFIG4,
+                ..
+            })
+        ));
+        assert_eq!((io.config0, io.config3, io.config4), orig);
     }
 }
