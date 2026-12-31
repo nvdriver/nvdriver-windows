@@ -46,20 +46,18 @@ class Pe64Image:
     imports: Dict[str, List[str]]
 
 
-def _rva_to_offset(rva: int, sections: List[PeSection]) -> Optional[int]:
+def _bytes_at(data: bytes, rva: int, sections: List[PeSection]) -> bytes:
+    """What the file holds from `rva` to the end of its section, and nothing behind that."""
     for sec in sections:
-        span = max(sec.virtual_size, sec.raw_size)
-        if sec.virtual_address <= rva < sec.virtual_address + span:
-            off = sec.raw_offset + (rva - sec.virtual_address)
-            return off
-    return None
+        start, end = rva - sec.virtual_address, min(sec.virtual_size, sec.raw_size)
+        if 0 <= start < end:
+            return data[sec.raw_offset + start : sec.raw_offset + end]
+    return b""
 
 
-def _read_cstr(data: bytes, offset: int) -> str:
-    end = data.find(b"\x00", offset)
-    if end == -1:
-        end = len(data)
-    return data[offset:end].decode("ascii", errors="replace")
+def _name_at(data: bytes, rva: int, sections: List[PeSection]) -> Optional[str]:
+    name, end, _ = _bytes_at(data, rva, sections).partition(b"\x00")
+    return name.decode("ascii", errors="replace") if end else None
 
 
 def parse_pe64(path: Path) -> Pe64Image:
@@ -101,33 +99,27 @@ def parse_pe64(path: Path) -> Pe64Image:
     if num_rva_and_sizes > 1:
         imp_rva, imp_size = struct.unpack_from("<II", data, opt_off + 112 + 8)
         if imp_rva != 0 and imp_size != 0:
-            imp_off = _rva_to_offset(imp_rva, sections)
-            if imp_off is not None:
-                cur = imp_off
-                while cur + 20 <= len(data):
-                    ilt_rva, _, _, name_rva, iat_rva = struct.unpack_from("<IIIII", data, cur)
-                    if ilt_rva == 0 and name_rva == 0 and iat_rva == 0:
+            rows = _bytes_at(data, imp_rva, sections)
+            for cur in range(0, len(rows) - 19, 20):
+                ilt_rva, _, _, name_rva, iat_rva = struct.unpack_from("<IIIII", rows, cur)
+                if ilt_rva == 0 and name_rva == 0 and iat_rva == 0:
+                    break
+                dll_name = _name_at(data, name_rva, sections) or "<unknown>"
+                funcs = imports.setdefault(dll_name, [])  # a DLL can have more than one import table
+                thunks = _bytes_at(data, ilt_rva if ilt_rva != 0 else iat_rva, sections)
+                for t in range(0, len(thunks) - 7, 8):
+                    entry = struct.unpack_from("<Q", thunks, t)[0]
+                    if entry == 0:
                         break
-                    dll_name_off = _rva_to_offset(name_rva, sections)
-                    dll_name = _read_cstr(data, dll_name_off) if dll_name_off is not None else "<unknown>"
-                    funcs: List[str] = []
-                    thunk_rva = ilt_rva if ilt_rva != 0 else iat_rva
-                    thunk_off = _rva_to_offset(thunk_rva, sections)
-                    if thunk_off is not None:
-                        t = thunk_off
-                        while t + 8 <= len(data):
-                            entry = struct.unpack_from("<Q", data, t)[0]
-                            if entry == 0:
-                                break
-                            if (entry & (1 << 63)) != 0:
-                                funcs.append(f"ordinal#{entry & 0xFFFF}")
-                            else:
-                                hint_off = _rva_to_offset(entry & 0xFFFFFFFF, sections)
-                                if hint_off is not None and hint_off + 2 < len(data):
-                                    funcs.append(_read_cstr(data, hint_off + 2))
-                            t += 8
-                    imports[dll_name] = funcs
-                    cur += 20
+                    if (entry & (1 << 63)) != 0:
+                        funcs.append(f"ordinal#{entry & 0xFFFF}")
+                    else:
+                        # Keep an entry without a readable name, so that no check mistakes it for no import.
+                        funcs.append(_name_at(data, entry + 2, sections) or f"unmapped#{entry:#x}")
+                else:
+                    raise ValueError(f"{path}: cannot read an import table of {dll_name} to its end")
+            else:
+                raise ValueError(f"{path}: cannot read the import directory to its end")
 
     return Pe64Image(
         path=path,

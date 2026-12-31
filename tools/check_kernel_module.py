@@ -82,8 +82,8 @@ def audit_import_floor(
 ) -> List[str]:
     """Every import must be exported by the oldest Windows build the INF installs on.
 
-    Fails closed on a missing or empty import list. Known gap: `parse_pe64` leaves out an entry
-    whose name it cannot map to a file offset, so such an entry is not reported here.
+    Fails closed on a missing or empty import list and on an entry whose name `parse_pe64` could not
+    read (`unmapped#...`). Delay imports are not read; the driver image has none.
     """
     errors: List[str] = []
     if not any(dll.lower() == "ntoskrnl.exe" and funcs for dll, funcs in imports.items()):
@@ -95,6 +95,8 @@ def audit_import_floor(
             build = floor.get((dll.lower(), name))
             if name.startswith("ordinal#"):
                 errors.append(f"import by ordinal {dll}!{name} cannot be checked against a Windows build")
+            elif name.startswith("unmapped#"):
+                errors.append(f"import {dll}!{name} has a name that cannot be read from the image")
             elif build is None:
                 errors.append(f"import {dll}!{name} has no row in kernel-wddm/defs/import-floor.csv")
             elif build > target_build:
@@ -201,6 +203,8 @@ def audit_pe_image(
     if forbidden_dlls:
         errors.append(f"forbidden non-kernel PE import DLL(s): {', '.join(sorted(forbidden_dlls))}")
 
+    if (import_floor is None) != (target_build is None):
+        raise ValueError("import_floor and target_build belong together: pass both or neither")
     if import_floor is not None and target_build is not None:
         errors.extend(audit_import_floor(img.imports, import_floor, target_build))
 

@@ -79,6 +79,12 @@ class PeKernelGateTests(unittest.TestCase):
             ):
                 self.assertEqual(check_kernel_module.main(["check_kernel_module.py", "x.sys"]), code)
 
+    def test_refuses_an_import_floor_without_a_target_build(self):
+        floor = {("ntoskrnl.exe", "ExAllocatePool2"): 19041}
+        for pair in ((floor, None), (None, 19041)):
+            with self.subTest(pair), self.assertRaisesRegex(ValueError, "both or neither"):
+                audit_pe_image(make_clean_image(), CLEAN_DISASM, *pair)
+
     def test_rejects_non_native_subsystem(self):
         report = audit_pe_image(make_clean_image(subsystem=3), CLEAN_DISASM)
         self.assertFalse(report["passed"])
