@@ -366,7 +366,7 @@ mod flush_address_tests {
         }
     }
 
-    /// Stock 580.178.04 on a Tesla M10 [T] finds the last driver's 0xff2240 and writes 0xff3790.
+    /// Stock Linux 580.178.04 trace on a Tesla M10 finds the last driver's 0xff2240 and writes 0xff3790.
     #[test]
     fn the_flush_address_replaces_the_last_drivers_and_is_confirmed() {
         let mut io = Io {

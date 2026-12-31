@@ -917,7 +917,7 @@ impl FlipLockTable {
             let mut h = 0usize;
             while h < MAX_API_HEADS {
                 if (head_mask & (1u32 << h)) != 0 {
-                    if !disp.api_heads[h].active {
+                    if !disp.api_heads[h].active || disp.api_heads[h].hw_head_mask == 0 {
                         return Err(FlipLockError::InactiveHead);
                     }
                     // `_nv000020kms`: OR active API heads' hardware masks (`+0x13f0`).
@@ -1584,5 +1584,70 @@ mod tests {
             table.submit(&forged, &mut env),
             Err(FlipLockError::TooManyMembers)
         );
+    }
+
+    #[test]
+    fn active_head_with_zero_hw_head_mask_is_rejected_for_enable_and_disable() {
+        let mut env = MockEnv::two_device_fixture(Some(17));
+        // Mark API head 1 on device 0's display as active but with zero hardware mask.
+        env.devices[0].as_mut().unwrap().disps[0]
+            .as_mut()
+            .unwrap()
+            .api_heads[1] = ApiHeadState {
+            active: true,
+            hw_head_mask: 0,
+        };
+        let mut table = FlipLockTable::EMPTY;
+
+        // Selecting the zero-mask active head alone fails on both enable and disable
+        // (via parsed and raw paths) without consuming slots or issuing idle queries.
+        let enable_zero = make_req_buf(true, &[(1, 1, &[0x2])]);
+        let disable_zero = make_req_buf(false, &[(1, 1, &[0x2])]);
+        assert_eq!(
+            table.submit(&parse_request_580(&enable_zero).unwrap(), &mut env),
+            Err(FlipLockError::InactiveHead)
+        );
+        assert_eq!(
+            table.submit_raw_580(&enable_zero, &mut env),
+            Err(FlipLockError::InactiveHead)
+        );
+        assert_eq!(
+            table.submit(&parse_request_580(&disable_zero).unwrap(), &mut env),
+            Err(FlipLockError::InactiveHead)
+        );
+        assert_eq!(
+            table.submit_raw_580(&disable_zero, &mut env),
+            Err(FlipLockError::InactiveHead)
+        );
+
+        // Combining a valid active head (bit 0) with a zero-mask active head (bit 1)
+        // is also rejected during validation.
+        let enable_mixed = make_req_buf(true, &[(1, 1, &[0x3])]);
+        assert_eq!(
+            table.submit_raw_580(&enable_mixed, &mut env),
+            Err(FlipLockError::InactiveHead)
+        );
+        assert!(table.is_empty());
+        assert!(env.idle_queries.is_empty());
+
+        // Selecting only the valid non-zero active head (bit 0) still enables and disables cleanly.
+        let enable_ok = make_req_buf(true, &[(1, 1, &[0x1])]);
+        let disable_ok = make_req_buf(false, &[(1, 1, &[0x1])]);
+        assert_eq!(
+            table
+                .submit_raw_580(&enable_ok, &mut env)
+                .unwrap()
+                .saved_slot,
+            Some(0)
+        );
+        assert_eq!(table.len(), 1);
+        assert_eq!(
+            table
+                .submit_raw_580(&disable_ok, &mut env)
+                .unwrap()
+                .removed_overlapping,
+            1
+        );
+        assert!(table.is_empty());
     }
 }
