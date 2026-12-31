@@ -44,6 +44,7 @@ pub const CMD_GPU_GET_SKYLINE_INFO: u32 = 0x2080_019f;
 pub const CMD_GPU_GET_FABRIC_PROBE_INFO: u32 = 0x2080_01a3;
 pub const CMD_GR_GET_GLOBAL_SM_ORDER: u32 = 0x2080_121b;
 pub const CMD_FB_GET_REMAPPED_BANKS: u32 = 0x2080_1361;
+pub const CMD_NVLINK_GET_CAPS: u32 = 0x2080_3001;
 pub const CMD_NVLINK_GET_STATUS: u32 = 0x2080_3002;
 pub const CMD_NVLINK_GET_PLATFORM_INFO: u32 = 0x2080_3083;
 pub const CMD_FAN_COOLER_GET_INFO: u32 = 0x2080_852e;
@@ -295,6 +296,58 @@ pub const SIZE_610_PMGR_PWR_POLICY_GET_CONTROL: usize = 13_840;
 pub const SIZE_620_PMGR_PWR_POLICY_GET_CONTROL: usize = 13_876;
 pub const SIZE_595_PMGR_PWR_POLICY_GET_CONTROL: usize = 6_356;
 
+/// `0x2080_901b` and `0x2080_d01c`, GET_CONTROL and SET_CONTROL of the clock-domain group that `0x2080_9019`
+/// ([`CMD_CLK_DOMAINS_GET_INFO`]) describes: the RM handlers of all three reach the same group object and call its
+/// interface at `+0x08` (`0x2080_9019`), `+0x18` (`0x2080_901b`) and `+0x28` (`0x2080_d01c`) (620 `gsp_ga10x.bin`
+/// RM task image VA `0x10adc44`, `0x10adf40`, `0x10ae02c`; 580 `0x10e6180` for `0x2080_901b`). The open headers have
+/// no layout. Both are 1,980 B (`0x7bc`) in 580.178.04 and 2,108 B (`0x83c`) in 620.85.02: the RM export tables of both
+/// `gsp_ga10x.bin` (method entries at file offsets `0xdbc9f0`/`0xdbeb50` and `0xca7738`/`0xca9c78`).
+/// - Layout: a `0x3c`-byte header (domain mask at `+0x04`), then 32 domain records, `0x3c` B apart in 580 and `0x40`
+///   B apart in 620, from `+0x3c`. 580 `libnvidia-api.so.1` reads the records at `+0x3c + i * 0x3c` (stride at
+///   `0x2c854`), 620's at `+0x3c + i * 0x40` (`0x33494`, set `0x337d4`); both read and write the same header fields
+///   (`+0x08..+0x0c`, `+0x0c`, `+0x10`, `+0x14..+0x27`) and the same record fields (`+0x00`, `+0x08`,
+///   `+0x0c..+0x1f`, `+0x30..+0x3b`). NVML reads the header byte `+0x0d` in both (`0x10eac3`, `0x1254d2`), and
+///   each GSP-RM's own caller sets the header byte `+0x09` (580 VA `0x16754b0`, 620 `0x1580330`).
+/// - The 4 bytes 620 adds at the end of each record: 620 NVAPI reads and writes `+0x3c` and `+0x3d` only for records of
+///   type `0x10` (`0x33525`, `0x33857`), and of 620 GSP-RM's per-domain control exporters only one writes them, from
+///   its object's `+0x352`/`+0x353` (VA `0x10c6d90`; its importer reads them back at `0x10c7202`), while the other
+///   stops at `+0x3b` (`0x10c6bd0`) as both 580 ones do (`0x1101dc0`, `0x1102500`). 580 GSP-RM has no field for
+///   them: a reply has them zero and a SET that sets them is refused (stock divergence SD-3315). The GA102's domains
+///   are of types `0x0b` and `0x03` (stock `0x2080_9019` answer on an RTX 3090).
+pub const CMD_CLK_DOMAINS_GET_CONTROL: u32 = crate::rmapi::ctrl_ext2::CMD_CLK_901B;
+pub const CMD_CLK_DOMAINS_SET_CONTROL: u32 = crate::rmapi::ctrl_ext2::CMD_CLK_D0_D01C;
+pub const SIZE_580_CLK_DOMAINS_CONTROL: usize = 1_980;
+pub const SIZE_620_CLK_DOMAINS_CONTROL: usize = 2_108;
+/// The header both layouts share.
+pub const CLK_DOMAINS_CONTROL_HEADER: usize = 0x3c;
+/// The part of a 620 record that the 580 record holds; the rest (`+0x3c..+0x40`) is 620-only (SD-3315).
+pub const CLK_DOMAIN_CONTROL_580_BYTES: usize = 0x3c;
+const CLK_DOMAIN_CONTROL_580: Records = Records {
+    start: CLK_DOMAINS_CONTROL_HEADER,
+    stride: CLK_DOMAIN_CONTROL_580_BYTES,
+};
+const CLK_DOMAIN_CONTROL_620: Records = Records {
+    start: CLK_DOMAINS_CONTROL_HEADER,
+    stride: 0x40,
+};
+
+/// Whether `r620`/`v580` are a 620 and a 580 block of `0x2080_901b` / `0x2080_d01c`.
+const fn clk_domains_control_sizes(cmd: u32, r620: usize, v580: usize) -> bool {
+    (cmd == CMD_CLK_DOMAINS_GET_CONTROL || cmd == CMD_CLK_DOMAINS_SET_CONTROL)
+        && r620 == SIZE_620_CLK_DOMAINS_CONTROL
+        && v580 == SIZE_580_CLK_DOMAINS_CONTROL
+}
+
+/// Copies the header and each record's 580 part between a 580 and a 620 clock-domain control block. The 620-only
+/// record bytes of `to` are not touched.
+fn clk_domains_control_copy(from: &[u8], from_rec: Records, to: &mut [u8], to_rec: Records) {
+    copy(
+        &mut to[..CLK_DOMAINS_CONTROL_HEADER],
+        &from[..CLK_DOMAINS_CONTROL_HEADER],
+    );
+    widen_records(from, to, from_rec, to_rec, CLK_DOMAIN_CONTROL_580_BYTES);
+}
+
 /// `0x208090b0`, of which the open headers have no layout: 1,056 bytes in 595.112.07, recorded
 /// from its stock driver on a Quadro RTX 6000.
 pub const CMD_CLK_90B0: u32 = crate::rmapi::ctrl_ext4::CMD_CLK_90B0;
@@ -444,6 +497,28 @@ pub const SIZE_580_GPU_FABRIC_PROBE_INFO: usize = 56;
 pub const SIZE_620_GPU_FABRIC_PROBE_INFO: usize = 320;
 /// `NV2080_CTRL_FB_GET_REMAPPED_BANKS_PARAMS`: 16 B (`NOT_SUPPORTED`) in 580, 8,208 B in 620.
 pub const SIZE_620_FB_REMAPPED_BANKS: usize = 8_208;
+/// `NV2080_CTRL_CMD_NVLINK_GET_NVLINK_CAPS_PARAMS` (`ctrl2080nvlink.h` 580.178.04 :66-79, 620.85.02 :68-81): the
+/// same 16-byte head (`capsTbl`, the four versions, the two `NvU32` masks), then `discoveredLinks` and `enabledLinks`
+/// as `NV2080_CTRL_NVLINK_LINK_MASK`, whose `masks` array has one word in 580 and two in 620.
+pub const SIZE_580_NVLINK_CAPS: usize = 48;
+pub const SIZE_620_NVLINK_CAPS: usize = 64;
+const NVLINK_CAPS_HEAD: usize = 16;
+
+/// Copies the head and both link masks of a `GET_NVLINK_CAPS` block between the 580 (`from_words` or `to_words` 1) and
+/// 620 (2) layouts: `lenMasks` becomes the target array's length unless it was 0 (stock's `convertBitVectorToLinkMasks`
+/// always writes the array's length; a zero one is a cleared mask), word 0 is copied and a 620 word 1 is 0.
+fn nvlink_caps_convert(src: &[u8], from_words: usize, dst: &mut [u8], to_words: usize) {
+    zero(dst);
+    copy(&mut dst[..NVLINK_CAPS_HEAD], &src[..NVLINK_CAPS_HEAD]);
+    for m in 0..2 {
+        let s = NVLINK_CAPS_HEAD + m * (8 + 8 * from_words);
+        let d = NVLINK_CAPS_HEAD + m * (8 + 8 * to_words);
+        if rd32(src, s) != 0 {
+            idx::put_u32(dst, d, to_words as u32);
+        }
+        copy(&mut dst[d + 8..d + 16], &src[s + 8..s + 16]);
+    }
+}
 /// `NV2080_CTRL_NVLINK_GET_PLATFORM_INFO_PARAMS` (`ctrl2080nvlink.h:3239-3249` vs `2754-2765`):
 /// identical first 39 bytes (`ibGuid`..`lanesPerLink`/`linksPerSpigot`), +1 trailing `NvU8 flags`.
 pub const SIZE_580_NVLINK_PLATFORM_INFO: usize = 39;
@@ -653,6 +728,7 @@ pub const fn target_580_size(cmd: u32, params_len: usize) -> Option<usize> {
             Some(SIZE_580_SKYLINE_INFO)
         }
         (CMD_GR_GET_GLOBAL_SM_ORDER, SIZE_620_GLOBAL_SM_ORDER) => Some(SIZE_580_GLOBAL_SM_ORDER),
+        (CMD_NVLINK_GET_CAPS, SIZE_620_NVLINK_CAPS) => Some(SIZE_580_NVLINK_CAPS),
         (CMD_NVLINK_GET_STATUS, SIZE_620_NVLINK_STATUS | SIZE_595_NVLINK_STATUS) => {
             Some(SIZE_580_NVLINK_STATUS)
         }
@@ -696,6 +772,10 @@ pub const fn target_580_size(cmd: u32, params_len: usize) -> Option<usize> {
         (CMD_CLK_CLIENT_DOMAINS_GET_INFO, SIZE_620_CLK_CLIENT_DOMAINS_INFO) => {
             Some(SIZE_580_CLK_CLIENT_DOMAINS_INFO)
         }
+        (
+            CMD_CLK_DOMAINS_GET_CONTROL | CMD_CLK_DOMAINS_SET_CONTROL,
+            SIZE_620_CLK_DOMAINS_CONTROL,
+        ) => Some(SIZE_580_CLK_DOMAINS_CONTROL),
         (CMD_CLK_90B0, SIZE_595_CLK_90B0) => Some(SIZE_580_CLK_90B0),
         (CMD_PERF_PSTATES_GET_STATUS, SIZE_595_PERF_PSTATES_GET_STATUS) => {
             Some(SIZE_580_PERF_PSTATES_GET_STATUS)
@@ -1087,6 +1167,30 @@ pub fn encode_single_req(cmd: u32, r620_in: &[u8], v580_out: &mut [u8]) -> Resul
             // Output-only control.
             Ok(())
         }
+        _ if clk_domains_control_sizes(cmd, r620_in.len(), v580_out.len()) => {
+            // GET takes the domain mask at +0x04, SET the whole block; the 620-only record bytes have no 580 field
+            // (stock divergence SD-3315). A SET that gives them a value is refused rather than half applied, as a
+            // power-policy mask without a 580 place is above.
+            if cmd == CMD_CLK_DOMAINS_SET_CONTROL {
+                let r = CLK_DOMAIN_CONTROL_620;
+                let mut i = 0usize;
+                while i < RECORDS_580 {
+                    let tail =
+                        &r620_in[r.start + i * r.stride + CLK_DOMAIN_CONTROL_580_BYTES..][..4];
+                    if tail.iter().any(|&b| b != 0) {
+                        return Err(status::NOT_SUPPORTED.0);
+                    }
+                    i += 1;
+                }
+            }
+            clk_domains_control_copy(
+                r620_in,
+                CLK_DOMAIN_CONTROL_620,
+                v580_out,
+                CLK_DOMAIN_CONTROL_580,
+            );
+            Ok(())
+        }
         CMD_CLK_90B0
             if r620_in.len() == SIZE_595_CLK_90B0 && v580_out.len() == SIZE_580_CLK_90B0 =>
         {
@@ -1118,6 +1222,12 @@ pub fn encode_single_req(cmd: u32, r620_in: &[u8], v580_out: &mut [u8]) -> Resul
             ) && v580_out.len() == SIZE_580_THERMAL_CHANNEL_INFO =>
         {
             // Output-only control.
+            Ok(())
+        }
+        CMD_NVLINK_GET_CAPS
+            if r620_in.len() == SIZE_620_NVLINK_CAPS && v580_out.len() == SIZE_580_NVLINK_CAPS =>
+        {
+            nvlink_caps_convert(r620_in, 2, v580_out, 1);
             Ok(())
         }
         CMD_THERMAL_CHANNEL_GET_STATUS
@@ -1193,6 +1303,12 @@ pub fn decode_single_reply(cmd: u32, v580_in: &[u8], r620_out: &mut [u8]) -> Res
                     [DP_GET_CAPS_DSC_OFF_620..DP_GET_CAPS_DSC_OFF_620 + DP_GET_CAPS_DSC_BYTES],
                 &v580_in[DP_GET_CAPS_DSC_OFF_580..DP_GET_CAPS_DSC_OFF_580 + DP_GET_CAPS_DSC_BYTES],
             );
+            Ok(())
+        }
+        CMD_NVLINK_GET_CAPS
+            if v580_in.len() == SIZE_580_NVLINK_CAPS && r620_out.len() == SIZE_620_NVLINK_CAPS =>
+        {
+            nvlink_caps_convert(v580_in, 1, r620_out, 2);
             Ok(())
         }
         CMD_NVLINK_GET_PLATFORM_INFO
@@ -1652,6 +1768,26 @@ pub fn decode_single_reply(cmd: u32, v580_in: &[u8], r620_out: &mut [u8]) -> Res
                 CLK_DOMAIN_610,
                 CLK_DOMAIN_KNOWN,
             );
+            Ok(())
+        }
+        _ if clk_domains_control_sizes(cmd, r620_out.len(), v580_in.len()) => {
+            clk_domains_control_copy(
+                v580_in,
+                CLK_DOMAIN_CONTROL_580,
+                r620_out,
+                CLK_DOMAIN_CONTROL_620,
+            );
+            // A GET answers the 620-only record bytes as zero, 580 GSP-RM having nothing for them; a SET's copyback
+            // keeps the caller's own (stock divergence SD-3315).
+            if cmd == CMD_CLK_DOMAINS_GET_CONTROL {
+                let r = CLK_DOMAIN_CONTROL_620;
+                let mut i = 0usize;
+                while i < RECORDS_580 {
+                    let record = &mut r620_out[r.start + i * r.stride..][..r.stride];
+                    zero(&mut record[CLK_DOMAIN_CONTROL_580_BYTES..]);
+                    i += 1;
+                }
+            }
             Ok(())
         }
         CMD_PERF_PSTATES_GET_INFO
@@ -2999,6 +3135,34 @@ mod tests {
         assert!(r620.iter().all(|&b| b == 0xa5));
     }
 
+    /// GSP-RM without KernelNvlink answers CAPS with the masks cleared; a 580 reply with masks keeps word 0 and gets
+    /// 620's `lenMasks`.
+    #[test]
+    fn nvlink_caps_translate_between_one_and_two_mask_words() {
+        assert_eq!(target_580_size(CMD_NVLINK_GET_CAPS, 64), Some(48));
+        assert_eq!(target_580_size(CMD_NVLINK_GET_CAPS, 48), None);
+        let mut r620 = vec![0xa5u8; SIZE_620_NVLINK_CAPS];
+        let mut v580 = vec![0u8; SIZE_580_NVLINK_CAPS];
+        encode_single_req(CMD_NVLINK_GET_CAPS, &r620, &mut v580).unwrap();
+        assert_eq!(&v580[..16], &[0xa5; 16]);
+        assert_eq!(&v580[16..20], &[1, 0, 0, 0]);
+        assert_eq!(&v580[24..32], &[0xa5; 8]);
+        // the reply of a GPU without KernelNvlink: capsTbl and versions as sent, masks cleared
+        let mut reply = vec![0u8; SIZE_580_NVLINK_CAPS];
+        decode_single_reply(CMD_NVLINK_GET_CAPS, &reply, &mut r620).unwrap();
+        assert_eq!(r620, vec![0u8; SIZE_620_NVLINK_CAPS]);
+        // one with four links
+        reply[..16].copy_from_slice(&[0x9f, 0x15, 0, 0, 6, 6, 6, 6, 0xf, 0, 0, 0, 0xf, 0, 0, 0]);
+        reply[16] = 1;
+        reply[24] = 0xf;
+        reply[32] = 1;
+        reply[40] = 0xf;
+        decode_single_reply(CMD_NVLINK_GET_CAPS, &reply, &mut r620).unwrap();
+        assert_eq!(&r620[..16], &reply[..16]);
+        assert_eq!((r620[16], r620[24], r620[32]), (2, 0xf, 0));
+        assert_eq!((r620[40], r620[48], r620[56]), (2, 0xf, 0));
+    }
+
     #[test]
     fn nvlink_status_expands_64_to_128_links_and_updates_mask_len() {
         let mut r620 = vec![0u8; SIZE_620_NVLINK_STATUS];
@@ -3381,6 +3545,96 @@ mod tests {
         assert_eq!(rd32(&r620_status, 0x18), 0x4ccd);
         assert_eq!(rd32(&r620_status, 0x40), 0x202);
         assert_eq!(rd32(&r620_status, 0x48), 1171);
+    }
+
+    /// Fills a block whose records are `stride` apart from `+0x3c` with a pattern that names each record's byte.
+    fn clk_domains_control_block(len: usize, stride: usize) -> std::vec::Vec<u8> {
+        let mut b = vec![0u8; len];
+        for (i, v) in b[..0x3c].iter_mut().enumerate() {
+            *v = 0x80 | i as u8;
+        }
+        for rec in 0..32 {
+            for off in 0..stride {
+                b[0x3c + rec * stride + off] = (rec as u8) ^ (off as u8).wrapping_mul(3);
+            }
+        }
+        b
+    }
+
+    #[test]
+    fn clk_domains_control_moves_records_between_the_0x3c_and_0x40_strides() {
+        for cmd in [CMD_CLK_DOMAINS_GET_CONTROL, CMD_CLK_DOMAINS_SET_CONTROL] {
+            assert_eq!(target_580_size(cmd, 2_108), Some(1_980));
+            assert_eq!(target_580_size(cmd, 1_980), None);
+            assert_eq!(target_580_size(cmd, 2_112), None);
+        }
+        assert_eq!(target_580_size(CMD_CLK_DOMAINS_GET_INFO, 2_108), None);
+
+        // 620 -> 580: the header (GET's domain mask at +0x04) and the first 0x3c bytes of each 0x40 record land on
+        // the 0x3c stride (580 `libnvidia-api.so.1` 0x2c854, 620 0x33494); the 620-only bytes are dropped.
+        let r620 = clk_domains_control_block(SIZE_620_CLK_DOMAINS_CONTROL, 0x40);
+        // a SET that gives the 620-only bytes a value is refused, not half applied (SD-3315)
+        let mut v580 = vec![0xeeu8; SIZE_580_CLK_DOMAINS_CONTROL];
+        assert_eq!(
+            encode_single_req(CMD_CLK_DOMAINS_SET_CONTROL, &r620, &mut v580),
+            Err(status::NOT_SUPPORTED.0)
+        );
+        let mut zero_tails = r620.clone();
+        for rec in 0..32 {
+            zero_tails[0x3c + rec * 0x40 + 0x3c..][..4].fill(0);
+        }
+        let mut one_tail = zero_tails.clone();
+        one_tail[0x3c + 7 * 0x40 + 0x3d] = 1;
+        assert_eq!(
+            encode_single_req(CMD_CLK_DOMAINS_SET_CONTROL, &one_tail, &mut v580),
+            Err(status::NOT_SUPPORTED.0)
+        );
+        for (cmd, r620) in [
+            (CMD_CLK_DOMAINS_GET_CONTROL, &r620),
+            (CMD_CLK_DOMAINS_SET_CONTROL, &zero_tails),
+        ] {
+            let mut v580 = vec![0xeeu8; SIZE_580_CLK_DOMAINS_CONTROL];
+            encode_single_req(cmd, r620, &mut v580).unwrap();
+            assert_eq!(&v580[..0x3c], &r620[..0x3c]);
+            for rec in 0..32 {
+                assert_eq!(
+                    &v580[0x3c + rec * 0x3c..][..0x3c],
+                    &r620[0x3c + rec * 0x40..][..0x3c],
+                    "record {rec}"
+                );
+            }
+        }
+
+        // 580 -> 620: a GA102-like GET answer (mask of 10 domains, type 0x0b records) widens with the 620-only bytes
+        // zero; the same reply as a SET copyback keeps the caller's bytes there.
+        let mut v580 = clk_domains_control_block(SIZE_580_CLK_DOMAINS_CONTROL, 0x3c);
+        wr32(&mut v580, 0x04, 0x3ff);
+        v580[0x3c] = 0x0b;
+        wr32(&mut v580, 0x3c + 31 * 0x3c + 0x38, 0x1234_5678);
+        for cmd in [CMD_CLK_DOMAINS_GET_CONTROL, CMD_CLK_DOMAINS_SET_CONTROL] {
+            let mut out = r620.clone();
+            decode_single_reply(cmd, &v580, &mut out).unwrap();
+            assert_eq!(&out[..0x3c], &v580[..0x3c]);
+            assert_eq!(rd32(&out, 0x04), 0x3ff);
+            assert_eq!(out[0x3c], 0x0b);
+            assert_eq!(rd32(&out, 0x3c + 31 * 0x40 + 0x38), 0x1234_5678);
+            for rec in 0..32 {
+                let at = 0x3c + rec * 0x40;
+                assert_eq!(&out[at..][..0x3c], &v580[0x3c + rec * 0x3c..][..0x3c]);
+                let tail = &out[at + 0x3c..at + 0x40];
+                if cmd == CMD_CLK_DOMAINS_GET_CONTROL {
+                    assert_eq!(tail, &[0; 4], "GET record {rec} (SD-3315)");
+                } else {
+                    assert_eq!(tail, &r620[at + 0x3c..at + 0x40], "SET record {rec}");
+                }
+            }
+        }
+
+        // Wrong sizes are refused, not half-translated.
+        let mut short = vec![0u8; SIZE_580_CLK_DOMAINS_CONTROL];
+        assert!(decode_single_reply(CMD_CLK_DOMAINS_GET_CONTROL, &v580, &mut short).is_err());
+        let mut v580_short = vec![0u8; 1_976];
+        assert!(encode_single_req(CMD_CLK_DOMAINS_SET_CONTROL, &r620, &mut v580_short).is_err());
     }
 
     #[test]
