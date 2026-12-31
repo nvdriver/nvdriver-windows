@@ -30,6 +30,7 @@ pub(crate) fn device(header: [u8; 256]) -> *mut DeviceObject {
 }
 
 fn start(fault: u32, mode: u32, callbacks: u32, count: u32, bus: u32, address: u32) {
+    HEADER.set(None);
     DEVICE.with_borrow_mut(|d| {
         *d = TestBus {
             fault,
@@ -166,7 +167,9 @@ unsafe extern "system" fn read(c: Pvoid, space: u32, out: Pvoid, off: u32, n: u3
     DEVICE.with_borrow_mut(|d| {
         d.operations.push("read");
         for i in 0..n.min(d.count) {
-            let byte = HEADER.get().map_or(i as u8, |h| h[(off + i) as usize]);
+            let byte = HEADER.get().map_or(i as u8, |h| {
+                h.get((off + i) as usize).copied().unwrap_or(0xff)
+            });
             unsafe { *out.cast::<u8>().add(i as usize) = byte };
         }
         if !SURVEY.get().is_null() && n == 256 && d.count == 256 {

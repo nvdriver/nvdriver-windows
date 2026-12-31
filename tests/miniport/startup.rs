@@ -589,7 +589,8 @@ fn only_a_shutdown_d3_on_the_adapter_ends_the_session() {
 
 /// GTX 1080 (GP104, PCI `10de:1b80`) through `dxgk_ddi_start_device`, twice: STATUS_NOT_SUPPORTED,
 /// no BAR0 write, everything unwound, no output set and the adapter not published. The reason and
-/// the read-only probe reach the kernel log. Register values are constructed, not recorded.
+/// the read-only probe of each start reach the kernel log. Register values are constructed, not
+/// recorded.
 #[test]
 fn gtx_1080_start_is_refused_without_bar0_writes_and_unwinds() {
     const LOG: [&str; 5] = [
@@ -618,7 +619,7 @@ no pre-GSP StartDevice path; failing StartDevice\n",
     let _switches = crate::host::trial_switches();
     let _active = crate::host::lock_active_adapter_ctx();
     with_adapter(|ctx| {
-        crate::host::script_registers(&[
+        let _registers = crate::host::script_registers(&[
             (0, 0x1340_00a1),
             (0xa00, 0x134a_1000),
             (0x2240c, 2),
@@ -640,19 +641,21 @@ no pre-GSP StartDevice path; failing StartDevice\n",
         let device = from_mut(ctx);
         let initial = pool_balance();
         let mut log = std::vec![0; 1 << 14];
-        let mut logged = false;
-        // More than two starts only if records of other tests pushed these lines out of the
-        // shared log before the read (see `the_fault_notice_is_recorded_and_changes_nothing`).
+        let mut logged = 0;
+        // Two starts whose records are read back. The log is shared: if other tests pushed the
+        // marker of a start out of it before the read, that start does not count and another one
+        // follows (see `the_fault_notice_is_recorded_and_changes_nothing`).
         for round in 0..200 {
-            if round > 1 && logged {
+            if logged == 2 {
                 break;
             }
+            let start = std::format!("start {round}");
+            crate::klog::record_str(b"Gtx1080Test", start.as_bytes());
             let status = unsafe {
                 dxgk_ddi_start_device(device.cast(), &si, &os, &mut sources, &mut children)
             };
             let n = crate::klog::read_into(&mut log);
             let text = std::string::String::from_utf8_lossy(&log[..n]);
-            logged |= LOG.iter().all(|line| text.contains(line));
             let published = crate::admin::active_adapter_ctx() == device;
             if status >= 0 || published {
                 // Withdraw a wrongly started adapter before the test fails.
@@ -665,8 +668,17 @@ no pre-GSP StartDevice path; failing StartDevice\n",
             assert!(!ctx.access.bound() && !ctx.bar0_map.contains32(0));
             // Only the session object stays, for the next start.
             assert_eq!(pool_balance(), initial + 1);
+            if let Some(at) = text.rfind(&std::format!("Gtx1080Test {start}\n")) {
+                for line in LOG {
+                    assert!(text[at..].contains(line), "{start} did not log {line:?}");
+                }
+                logged += 1;
+            }
         }
-        assert!(logged, "the refusal lines never appeared together");
+        assert_eq!(
+            logged, 2,
+            "the shared log never kept the records of two starts"
+        );
         unsafe { GspRuntimeSession::destroy((*device).gsp_session) };
         assert_eq!(pool_balance(), initial);
     });

@@ -230,7 +230,8 @@ unsafe extern "system" fn MmMapIoSpace(_: u64, n: usize, _: u32) -> crate::nt::P
     let p = unsafe { ExAllocatePool2(0, n, 0) };
     if !p.is_null() {
         for &(offset, value) in REGISTERS.get() {
-            assert!(offset + 4 <= n);
+            assert!(offset % 4 == 0 && offset.checked_add(4).is_some_and(|end| end <= n));
+            // SAFETY: an aligned word inside this mapping, which is 16-byte aligned.
             unsafe { p.byte_add(offset).cast::<u32>().write(value) };
         }
     }
@@ -239,9 +240,23 @@ unsafe extern "system" fn MmMapIoSpace(_: u64, n: usize, _: u32) -> crate::nt::P
     p
 }
 
-/// Later register mappings of this thread start with these `(offset, value)` words.
-pub fn script_registers(words: &'static [(usize, u32)]) {
-    REGISTERS.set(words)
+/// The scripted registers of this thread. Dropping it, also when a test fails, removes them.
+#[must_use]
+pub struct ScriptedRegisters(core::marker::PhantomData<*const ()>);
+
+impl Drop for ScriptedRegisters {
+    fn drop(&mut self) {
+        REGISTERS.set(&[]);
+    }
+}
+
+/// Later register mappings of this thread start with these `(offset, value)` words, and
+/// [`register_writes`] counts from zero.
+pub fn script_registers(words: &'static [(usize, u32)]) -> ScriptedRegisters {
+    assert!(REGISTERS.get().is_empty(), "registers are scripted already");
+    REGISTERS.set(words);
+    REGISTER_WRITES.set(0);
+    ScriptedRegisters(core::marker::PhantomData)
 }
 
 /// Every BAR0 write of the driver (`pci.rs`), also one outside the mapping.
@@ -249,7 +264,7 @@ pub fn count_register_write() {
     REGISTER_WRITES.set(REGISTER_WRITES.get() + 1)
 }
 
-/// BAR0 writes of this thread so far.
+/// BAR0 writes of this thread since [`script_registers`].
 pub fn register_writes() -> usize {
     REGISTER_WRITES.get()
 }
