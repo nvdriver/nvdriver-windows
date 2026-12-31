@@ -39599,6 +39599,15 @@ mod pr10_tests {
         for (o, v) in [(0, 1u32), (4, 0x301), (12, 0x305), (16, 7)] {
             p32(&mut exp2, o, v);
         }
+        // Second-pin failure (max_backing pin fails after sem_backing pin succeeds) must
+        // roll back the sem_backing pin so final close still frees both backings cleanly.
+        r.0.classes.fail_sem_surf_max_pin = true;
+        assert_eq!(
+            r.call(c1, CT, &[cl3, cl3, 0x0000_3d05, 0], &mut exp2),
+            status::INSUFFICIENT_RESOURCES.0
+        );
+        assert_eq!(r.0.classes.find_semsurf(sid2).unwrap().refcount, 1);
+        r.0.classes.fail_sem_surf_max_pin = false;
         r.ok(c1, CT, &[cl3, cl3, 0x0000_3d05, 0], &mut exp2);
         r.0.classes.remove_gpu_except(0x0100, |_| false);
         r.0.classes.reap_semsurfs(&mut r.1, &mut r.2);
@@ -39608,6 +39617,25 @@ mod pr10_tests {
         r.0.close_full(&mut r.1, &mut r.2, 0x700);
         assert!(r.0.classes.find_semsurf(sid2).is_none());
         assert_eq!(r.1.freed_pages.len(), 2);
+
+        // A 64-bit semaphore surface with max_backing == None on a non-zero GPU (0x0100)
+        // must only match its sem_gpu (0x0100), never GPU 0 (or any other GPU).
+        let cl4 = root(&mut r.0, &c1);
+        let mut d4 = device_block(cl4);
+        r.ok(c1, AL, &[cl4, cl4, 0x401, CLASS_DEVICE], &mut d4);
+        r.ok(c1, AL, &[cl4, 0x401, 0x402, CLASS_SUBDEVICE], &mut d2);
+        r.ok(c1, AL, &[cl4, 0x401, 0x403, memory::CLASS_SYSTEM], &mut sys);
+        let mut ss3 = [0u8; 16];
+        p32(&mut ss3, 0, 0x403); // hMaxSubmittedSemaphoreMem == 0 -> max_backing == None
+        r.ok(c1, AL, &[cl4, 0x402, 0x404, SS], &mut ss3);
+        let alias = r.0.classes.sem_surf(cl4, 0x404).unwrap();
+        assert!(alias.max_backing.is_none());
+        assert_eq!(alias.sem_gpu, 0x0100);
+        assert_eq!(alias.max_gpu, 0);
+        assert!(r.0.classes.has_client_gpu_backing_ref(cl4, 0x0100));
+        assert!(!r.0.classes.has_client_gpu_backing_ref(cl4, 0));
+        assert!(!r.0.classes.has_client_gpu_backing_ref(cl4, 0x0200));
+        r.ok(c1, FR, &[cl4, cl4, cl4], &mut []);
     }
 }
 

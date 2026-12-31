@@ -7533,7 +7533,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             if sem.sem_gpu != 0 {
                 self.server.record_client_gpu(client, sem.sem_gpu);
             }
-            if sem.max_gpu != 0 {
+            if sem.max_backing.is_some() && sem.max_gpu != 0 {
                 self.server.record_client_gpu(client, sem.max_gpu);
             }
         }

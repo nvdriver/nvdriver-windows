@@ -9763,6 +9763,9 @@ pub struct GpuClasses<const N: usize, A: RmAlloc = DefaultAlloc> {
     /// Test-only fault injector: [`Self::pin_semsurf_backings`] fails, so the pin is refused.
     #[cfg(test)]
     pub fail_sem_surf_pin: bool,
+    /// Test-only fault injector: [`Self::pin_semsurf_backings`] fails on the second (`max_backing`) pin.
+    #[cfg(test)]
+    pub fail_sem_surf_max_pin: bool,
     /// Test-only counter incremented at entry to [`Self::alloc_dma_va`].
     #[cfg(test)]
     pub alloc_dma_va_calls: usize,
@@ -9931,6 +9934,8 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         fail_sem_surf_copy: false,
         #[cfg(test)]
         fail_sem_surf_pin: false,
+        #[cfg(test)]
+        fail_sem_surf_max_pin: false,
         #[cfg(test)]
         alloc_dma_va_calls: 0,
     };
@@ -10578,7 +10583,11 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
             return false;
         }
         if let Some(max_b) = max_backing {
-            if !self.memory.pin_export(max_gpu, max_b) {
+            #[cfg(test)]
+            let max_pin_ok = !self.fail_sem_surf_max_pin && self.memory.pin_export(max_gpu, max_b);
+            #[cfg(not(test))]
+            let max_pin_ok = self.memory.pin_export(max_gpu, max_b);
+            if !max_pin_ok {
                 self.memory.unpin_export(sem_gpu, sem_backing);
                 return false;
             }
@@ -14625,7 +14634,9 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
                 .flatten()
                 .any(|(source, _)| source.client == client && source.gpu == gpu_id)
             || self.sem_surfs.iter().flatten().any(|entry| {
-                entry.client == client && (entry.sem_gpu == gpu_id || entry.max_gpu == gpu_id)
+                entry.client == client
+                    && (entry.sem_gpu == gpu_id
+                        || (entry.max_backing.is_some() && entry.max_gpu == gpu_id))
             })
     }
     pub fn remove_client(&mut self, os: &mut dyn OsMemory, client: u32) {
