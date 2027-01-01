@@ -291,4 +291,89 @@ Assert-Eq ($null -ne $pkgPreflightCmd -and $null -ne $certImportCmd -and $null -
 Assert-Eq ($buildPreflightCmd.Extent.StartOffset -lt $validateCmd.Extent.StartOffset -and $validateCmd.Extent.StartOffset -lt $certCreateCmd.Extent.StartOffset) $true 'preflight-before-build-and-cert-creation'
 Assert-Eq ($pkgPreflightCmd.Extent.StartOffset -gt $certCreateCmd.Extent.StartOffset -and $pkgPreflightCmd.Extent.StartOffset -lt $certImportCmd.Extent.StartOffset -and $certImportCmd.Extent.StartOffset -lt $pnpAddCmd.Extent.StartOffset) $true 'preflight-before-cert-import-and-pnputil'
 
-Write-Host 'PASS install_driver bind/start, retry, package-binding, absent-GPU and preflight tests (28 cases)'
+# 29. A Windows older than the INF's lowest OS target is named; every other one passes.
+$targets = "[Manufacturer]`r`n%P% = M,NTamd64.10.0...22000,NTamd64.10.0...19041,NTamd64.10.0...26100`r`n" +
+    "[M.NTamd64.10.0...22000]`r`n[M.NTamd64.10.0...19041]`r`n[M.NTamd64.10.0...26100]`r`n"
+Assert-Eq (Get-NvInfMinBuild -InfText $targets) 19041 'inf-min-build-lowest'
+Assert-Eq (Get-NvInfMinBuild -InfText "; [M.NTamd64.10.0...17763]`r`n[Version]") $null 'inf-min-build-none'
+Assert-Eq (Get-NvOldWindowsMessage -InfText '[Version]' -WindowsBuild 10240) $null 'inf-without-os-target'
+foreach ($build in 19041, 19045, 26100) {
+    Assert-Eq (Get-NvOldWindowsMessage -InfText $targets -WindowsBuild $build) $null "windows-$build"
+}
+foreach ($build in 9600, 18363) {
+    Assert-Eq (Get-NvOldWindowsMessage -InfText $targets -WindowsBuild $build) `
+        "This driver needs Windows 10 version 2004 (build 19041) or later. This PC runs build $build. The driver was not installed." "windows-$build"
+}
+
+# 30. The installer's own steps refuse an old Windows first, with every switch: before they look for
+# GPUs, build, switch on test signing, import a certificate or call pnputil. They run here from after
+# -Uninstall, which has to work on every Windows, to the test-signing step. The build and the commands
+# for boot settings, certificates and drivers throw instead, and so does exit.
+$repoRoot = Split-Path -Parent $PSScriptRoot
+$shippedInf = Get-Content -Raw -LiteralPath (Join-Path $repoRoot 'packaging/inf/nvdriver_wddm.inf')
+$limit = Get-NvInfMinBuild -InfText $shippedInf
+$steps = @(); $started = $false
+foreach ($statement in $ast.EndBlock.Statements) {
+    if ($started) { $steps += $statement.Extent.Text }
+    if ($statement.Extent.Text -match '^if \(\$Uninstall\)') { $started = $true }
+    if ($started -and $statement.Extent.Text -match '^if \(-not \$SkipTestSigningCheck\)') { break }
+}
+Assert-Eq ("$($steps | Select-Object -Last 1)" -match '^if \(-not \$SkipTestSigningCheck\)') $true 'installer-steps-found'
+Assert-Eq ($ast.Extent.Text.IndexOf('CurrentBuildNumber') -gt $ast.Extent.Text.IndexOf('if ($Uninstall) {')) $true 'uninstall-has-no-windows-check'
+$steps = ($steps -join "`n").Replace('$PSScriptRoot', '$ToolsDir').Replace('& $Validate', "throw 'reached the build'")
+$steps = [scriptblock]::Create(($steps -replace '\bexit (\d)', 'throw "exit $1"'))
+foreach ($flag in '', 'AllowAbsentGpu', 'SkipTestSigningCheck', 'EnableTestSigning') {
+    foreach ($fromSource in $true, $false) {
+        # A package is checked against its own INF, which can have another limit than the repository's.
+        $testInf = if ($fromSource) { $shippedInf } else { $shippedInf.Replace("10.0...$limit", "10.0...$($limit + 500)") }
+        foreach ($build in 9600, ($limit - 1), $limit, 99999) {
+            $want = Get-NvOldWindowsMessage -InfText $testInf -WindowsBuild $build
+            $isOld = $null -ne $want
+            if (-not $isOld) { $want = if ($fromSource) { 'reached the build' } elseif ($flag -ne 'SkipTestSigningCheck') { 'reached bcdedit' } }
+            $said = $null
+            try {
+                & {
+                    param($BuildFromSource, $PackageDir, $ToolsDir)
+                    if ($flag) { Set-Variable $flag $true }
+                    function Write-Host { }
+                    function Test-Path { $true }
+                    function Get-Content {
+                        param([switch]$Raw, $LiteralPath)
+                        $wanted = if ($fromSource) { '*packaging?inf?nvdriver_wddm.inf' } else { 'release?nvdriver_wddm.inf' }
+                        if ($LiteralPath -notlike $wanted) { throw "read $LiteralPath" }
+                        $testInf
+                    }
+                    function Get-ItemProperty {
+                        param($LiteralPath)
+                        if ($LiteralPath -ne 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion') { throw "read $LiteralPath" }
+                        [pscustomobject]@{ CurrentBuildNumber = "$build" }
+                    }
+                    function Get-PnpDevice {
+                        if ($isOld) { throw 'looked for GPUs' }
+                        [pscustomobject]@{ InstanceId = 'PCI\VEN_10DE&DEV_2B85&SUBSYS_41B61458&REV_A1\6&2' }
+                    }
+                    foreach ($command in 'bcdedit', 'pnputil', 'certutil', 'Import-Certificate', 'New-SelfSignedCertificate') {
+                        Set-Item "function:$command" ([scriptblock]::Create("throw 'reached $command'"))
+                    }
+                    . $steps
+                } $fromSource $(if ($fromSource) { '' } else { 'release' }) $PSScriptRoot
+            } catch { $said = $_.Exception.Message }
+            Assert-Eq $said $want "installer-$flag-from-source-$fromSource-windows-$build"
+        }
+    }
+}
+
+# 31. The MSI refuses the same builds with the same sentence. MSI property names are case-sensitive.
+# Secure: otherwise the build that a standard user's wizard reads does not reach the elevated side.
+$product = ([xml](Get-Content -Raw -LiteralPath (Join-Path $repoRoot 'packaging/msi/nvdriver_wddm.wxs'))).Wix.Product
+$rule = @($product.Condition | Where-Object { $_.InnerText -match 'WINDOWSBUILDNUMBER' })
+Assert-Eq $rule.Count 1 'msi-one-build-condition'
+Assert-Eq ($rule[0].InnerText.Trim() -ceq "Installed OR WINDOWSBUILDNUMBER >= $limit") $true 'msi-min-build'
+$sentence = (Get-NvOldWindowsMessage -InfText $shippedInf -WindowsBuild 1).Replace('runs build 1.', 'runs build [WINDOWSBUILDNUMBER].')
+Assert-Eq ($rule[0].Message -ceq $sentence) $true 'msi-message'
+$property = @($product.Property | Where-Object { $_.Id -ceq 'WINDOWSBUILDNUMBER' })[0]
+Assert-Eq $property.Secure 'yes' 'msi-build-secure'
+$search = $property.RegistrySearch
+Assert-Eq "$($search.Root)\$($search.Key)\$($search.Name) $($search.Type)" 'HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\CurrentBuildNumber raw' 'msi-build-search'
+
+Write-Host 'PASS install_driver bind/start, retry, package-binding, absent-GPU, preflight and Windows version tests (31 cases)'

@@ -88,6 +88,9 @@ function Invoke-NvPreflightOrThrow {
         [switch]$AllowAbsent
     )
     $infText = Get-Content -Raw -LiteralPath $TargetInfPath
+    $windowsBuild = (Get-ItemProperty -LiteralPath 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion').CurrentBuildNumber
+    $oldWindows = Get-NvOldWindowsMessage -InfText $infText -WindowsBuild $windowsBuild
+    if ($oldWindows) { throw $oldWindows }
     $presentInstanceIds = Get-NvPresentDeviceIds
     $result = Test-NvInstallPreflight -PresentInstanceIds $presentInstanceIds -InfText $infText -AllowAbsentGpu:$AllowAbsent
     if ($result.Action -eq 'RefuseNoMatchingGpu') {
@@ -125,7 +128,7 @@ if ($BuildFromSource) {
         throw "-BuildFromSource must be run from a cloned nvdriver-windows repository."
     }
 
-    # Fail closed on unsupported GPUs BEFORE building or creating a self-signed certificate
+    # Fail closed on an old Windows or an unsupported GPU BEFORE building or creating a self-signed certificate
     # in Cert:\LocalMachine\My (Issue #704).
     $null = Invoke-NvPreflightOrThrow -TargetInfPath $SourceInf -AllowAbsent:$AllowAbsentGpu
 
@@ -175,6 +178,15 @@ if (-not (Test-Path $InfPath) -or -not (Test-Path $SysFile)) {
     throw "Driver package files not found in $PackageDir (expected nvdriver_wddm.inf and nvdriver_wddm.sys). Download a release zip or pass -BuildFromSource."
 }
 
+# Preflight Windows version and GPU PCI-ID match BEFORE switching on test signing, importing
+# certificates or calling pnputil (Issue #704).
+# Without a matching PCI ID in nvdriver_wddm.inf, pnputil /add-driver /install can still
+# stage the package and trigger an unnecessary PnP device restart on an unsupported GPU.
+$preflightCheck = Invoke-NvPreflightOrThrow -TargetInfPath $InfPath -AllowAbsent:$AllowAbsentGpu
+$infText = $preflightCheck.InfText
+$packageVersion = Get-NvInfDriverVersion -InfText $infText
+$preflight = $preflightCheck.Preflight
+
 # Check Windows Test-Signing status
 if (-not $SkipTestSigningCheck) {
     $bcd = bcdedit /enum "{current}" 2>&1 | Out-String
@@ -197,14 +209,6 @@ if (-not $SkipTestSigningCheck) {
         }
     }
 }
-
-# Preflight GPU PCI-ID match BEFORE importing certificates or calling pnputil (Issue #704).
-# Without a matching PCI ID in nvdriver_wddm.inf, pnputil /add-driver /install can still
-# stage the package and trigger an unnecessary PnP device restart on an unsupported GPU.
-$preflightCheck = Invoke-NvPreflightOrThrow -TargetInfPath $InfPath -AllowAbsent:$AllowAbsentGpu
-$infText = $preflightCheck.InfText
-$packageVersion = Get-NvInfDriverVersion -InfText $infText
-$preflight = $preflightCheck.Preflight
 
 # Trust test-signing certificate
 if (Test-Path $CerPath) {
