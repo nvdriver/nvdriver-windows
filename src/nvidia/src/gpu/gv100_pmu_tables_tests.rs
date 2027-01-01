@@ -2482,16 +2482,18 @@ fn pcie_input_rails_require_proven_mask_relationships_and_shunts() {
 
 #[test]
 fn pcie_input_rail_copy_out_distinguishes_missing_slots_and_valid_zero() {
-    for (rail, channel, word) in [
-        (PcieInputRail::Slot, 3, 3u32),
-        (PcieInputRail::External, 6, 1),
+    // Independent recorded GV100 super-surface offsets (COPY_OUT base 0x3_8690 + 0x10 header +
+    // channel * 0x60 stride, power mW at +0x0c): channel 3 -> 0x3_87c0/0x3_87cc,
+    // channel 6 -> 0x3_88e0/0x3_88ec.
+    for (rail, slot_offset, power_offset, word) in [
+        (PcieInputRail::Slot, 0x3_87c0u32, 0x3_87ccu32, 3u32),
+        (PcieInputRail::External, 0x3_88e0, 0x3_88ec, 1),
     ] {
-        assert_eq!(rail.copy_out_offset(), copy_out_power_at(channel) - 12);
+        assert_eq!(rail.copy_out_offset(), slot_offset);
         assert_eq!(
             rail.decode_mw(|at| {
                 assert_eq!(
-                    at,
-                    rail.copy_out_offset(),
+                    at, slot_offset,
                     "unwritten slot must stop before power read"
                 );
                 Some(0)
@@ -2504,26 +2506,34 @@ fn pcie_input_rail_copy_out_distinguishes_missing_slots_and_valid_zero() {
             (Some(1), Some(1)),
             (Some(u32::MAX), None),
         ] {
-            assert_eq!(replay_pcie_input(rail, channel, word, mw), expected);
+            assert_eq!(
+                replay_pcie_input(rail, slot_offset, power_offset, word, mw),
+                expected
+            );
         }
     }
     // Replay stock 580.178.04 Quadro GV100 / Tesla V100 PCIe slot & external power pairs.
     for (slot_mw, ext_mw) in [(33_694u32, 70_190u32), (20_523, 63_453), (11_727, 25_648)] {
         assert_eq!(
-            replay_pcie_input(PcieInputRail::Slot, 3, 3, Some(slot_mw)),
+            replay_pcie_input(PcieInputRail::Slot, 0x3_87c0, 0x3_87cc, 3, Some(slot_mw)),
             Some(slot_mw)
         );
         assert_eq!(
-            replay_pcie_input(PcieInputRail::External, 6, 1, Some(ext_mw)),
+            replay_pcie_input(PcieInputRail::External, 0x3_88e0, 0x3_88ec, 1, Some(ext_mw)),
             Some(ext_mw)
         );
     }
 }
 
-fn replay_pcie_input(rail: PcieInputRail, channel: u8, word: u32, mw: Option<u32>) -> Option<u32> {
-    let power_offset = copy_out_power_at(channel);
+fn replay_pcie_input(
+    rail: PcieInputRail,
+    slot_offset: u32,
+    power_offset: u32,
+    word: u32,
+    mw: Option<u32>,
+) -> Option<u32> {
     rail.decode_mw(|at| {
-        if at == power_offset - 12 {
+        if at == slot_offset {
             Some(word)
         } else {
             assert_eq!(at, power_offset);

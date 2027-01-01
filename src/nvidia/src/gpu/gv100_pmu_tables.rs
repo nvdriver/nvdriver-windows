@@ -2376,7 +2376,7 @@ fn pwr_sensor<S: FnMut(u32, u8)>(
                     let fxp8_8 = u16::from(row[2] & 1);
                     for c in 0..3 {
                         o.u16(e + 0x0e + 4 * c, fxp8_8)?;
-                        o.u16(e + 0x10 + 4 * c, le::idx::u16(row, 5 + 2 * c))?;
+                        o.u16(e + 0x10 + 4 * c, pwr_sensor_shunt(row, c))?;
                     }
                     o.u16(e + 0x1a, le::idx::u16(row, 11))?;
                     if row.len() >= 17 {
