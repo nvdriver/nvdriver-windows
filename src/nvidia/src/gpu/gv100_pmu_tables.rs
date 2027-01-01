@@ -192,6 +192,12 @@ pub struct Vbios<'a> {
 }
 
 impl<'a> Vbios<'a> {
+    fn pwr_sensor_rows(&self) -> Option<(usize, u8, RomRows<'a>)> {
+        let offset = self.table(0x28)?;
+        let table = self.rom.get(offset..)?;
+        Some((offset, *table.first()?, RomRows::new(table, 3, 2, 4, 13)?))
+    }
+
     /// `bit`: offset of the BIT header (`rom_bit::locate`).
     pub fn new(rom: &'a [u8], bit: u32, base: u32, expansion: u32) -> Option<Self> {
         let directory =
@@ -2317,17 +2323,19 @@ fn pwr_sensor_class(raw_type: u8) -> u8 {
     raw_type & 0x0f
 }
 
+fn pwr_sensor_shunt(row: &[u8], channel: usize) -> u16 {
+    le::idx::u16(row, 5 + 2 * channel)
+}
+
 fn pwr_sensor<S: FnMut(u32, u8)>(
     vb: &Vbios<'_>,
     support: PmgrSensorSupport,
     o: &mut Out<'_, S>,
 ) -> Option<()> {
-    let t = vb.table(0x28)?;
-    let table = vb.rom.get(t..)?;
-    let rows = RomRows::new(table, 3, 2, 4, 13)?;
+    let (t, version, rows) = vb.pwr_sensor_rows()?;
     // _nv000252rm dispatches by major version. This encodes the v2
     // 1b3d, 1b4d and 1b5d families (stock divergence SD-54).
-    if t == 0 || table[0] & 0xf0 != 0x20 || rows.stride > 44 || rows.iter().len() > 32 {
+    if t == 0 || version & 0xf0 != 0x20 || rows.stride > 44 || rows.iter().len() > 32 {
         return None;
     }
     let dcb = vb.pmgr_dcb()?;
@@ -2424,6 +2432,16 @@ struct PwrDevices {
     /// VBIOS `PWR_CHRELATIONSHIP` table; for synthetic tables without one, true only
     /// when type-2 `(a, b)` input pairs do not collide).
     subgroup_safe: bool,
+}
+
+impl PwrDevices {
+    fn channel_offset(&self, channel: usize) -> usize {
+        self.t + self.hs + channel * self.es
+    }
+
+    fn relationship_offset(&self, relationship: usize) -> usize {
+        self.channel_offset(self.n) + relationship * self.rel_es
+    }
 }
 
 fn pwr_devices(vb: &Vbios<'_>) -> Option<PwrDevices> {
@@ -3400,10 +3418,136 @@ pub const COPY_OUT: Group = Group {
     region: 0xe20,
 };
 
+const COPY_OUT_SLOT_POWER: u32 = 0x0c;
+
+fn copy_out_slot_at(channel: u8) -> u32 {
+    COPY_OUT.surface + 0x10 + 0x60 * u32::from(channel)
+}
+
 /// Where in the super-surface the PMU puts the power of a `channel` (0..=31) in mW, then its current
 /// in mA: one record of 0x60 bytes for each channel.
 pub fn copy_out_power_at(channel: u8) -> u32 {
-    COPY_OUT.surface + 0x1c + 0x60 * u32::from(channel)
+    copy_out_slot_at(channel) + COPY_OUT_SLOT_POWER
+}
+
+/// The two aggregate input readings identified by the Quadro GV100 and Tesla V100 PCIe ROMs.
+#[derive(Clone, Copy)]
+#[repr(u32)]
+pub enum PcieInputRail {
+    Slot,
+    External,
+}
+
+impl PcieInputRail {
+    pub const ALL: [Self; 2] = [Self::Slot, Self::External];
+
+    const fn channel(self) -> u8 {
+        match self {
+            Self::Slot => 3,
+            Self::External => 6,
+        }
+    }
+
+    const fn rom_identity(self) -> [u8; 2] {
+        match self {
+            Self::Slot => [1, 0xff],
+            Self::External => [2, 0xfb],
+        }
+    }
+
+    pub fn copy_out_offset(self) -> u32 {
+        copy_out_slot_at(self.channel())
+    }
+
+    /// Decode a completed, already-qualified COPY_OUT slot. A matching type word is required
+    /// even at zero power because the host zeroes these slots before asking the firmware.
+    pub fn decode_mw(self, mut read: impl FnMut(u32) -> Option<u32>) -> Option<u32> {
+        let expected_type = match self {
+            Self::Slot => 3,
+            Self::External => 1,
+        };
+        if read(self.copy_out_offset())? != expected_type {
+            return None;
+        }
+        let mw = read(copy_out_power_at(self.channel()))?;
+        (mw <= super::thermal_power::VALID_POWER_MW_MAX).then_some(mw)
+    }
+}
+
+/// Qualifies the label-to-slot mapping using the same ROM as the PMU SET and COPY_OUT
+/// shape. The two observed layouts differ by a polled sensor at Quadro channel 10,
+/// which shares the external subtotal's rail code but has a different type.
+#[inline(never)]
+pub fn verified_pcie_input_rails(vb: &Vbios<'_>, request_mask: u32) -> bool {
+    verified_pcie_input_layout(vb, request_mask).is_some()
+}
+
+fn verified_pcie_input_layout(vb: &Vbios<'_>, request_mask: u32) -> Option<()> {
+    let expected_poll = match request_mask {
+        0x83ff => 0xff,
+        0x87ff => 0x4ff,
+        _ => return None,
+    };
+    let d = pwr_devices(vb)?;
+    if vb.b(d.t)? != 0x20
+        || d.es != 22
+        || !d.has_rel_table
+        || d.rel_n < 3
+        || d.mask != request_mask
+        || pwr_channel_poll_mask(vb, &d)? != expected_poll
+    {
+        return None;
+    }
+
+    for rail in PcieInputRail::ALL {
+        for other in 0..d.n {
+            if other != usize::from(rail.channel()) && e32_contains(expected_poll, other as u8) {
+                let at = d.channel_offset(other);
+                if [vb.b(at)?, vb.b(at + 1)?] == rail.rom_identity() {
+                    return None;
+                }
+            }
+        }
+    }
+    // The slot and the two external inputs are ports 0, 1 and 2 of the same
+    // polled INA3221. The expected input calibration is unsigned 8.8 mΩ.
+    let (_, version, sensors) = vb.pwr_sensor_rows()?;
+    let sensor = sensors.at(0)?;
+    if version != 0x20 || pwr_sensor_class(sensor[0]) != 1 || sensor[2] & 1 == 0 {
+        return None;
+    }
+    for (provider, identity) in [PcieInputRail::Slot.rom_identity(), [1, 0xfc], [1, 0xfa]]
+        .into_iter()
+        .enumerate()
+    {
+        let channel = usize::from(PcieInputRail::Slot.channel()) + provider;
+        let at = d.channel_offset(channel);
+        if [vb.b(at)?, vb.b(at + 1)?] != identity
+            || [vb.b(at + 14)?, vb.b(at + 15)?] != [0, provider as u8]
+            || vb.u16(at + 6)? != 0x1000
+            || pwr_sensor_shunt(sensor, provider) != 0x0500
+        {
+            return None;
+        }
+        // The board sum includes the slot and both auxiliary shunts once. The external
+        // sum uses only the two auxiliary shunts, at unit weight.
+        let link = d.relationship_offset(provider);
+        if [vb.b(link)?, vb.b(link + 1)?] != [1, channel as u8] || vb.u32(link + 2)? != 0x1000 {
+            return None;
+        }
+    }
+    let board = d.channel_offset(0);
+    let external = d.channel_offset(usize::from(PcieInputRail::External.channel()));
+    if [vb.b(external)?, vb.b(external + 1)?] != PcieInputRail::External.rom_identity()
+        || [vb.b(board)?, vb.b(board + 1)?] != [2, 0xf5]
+        || [vb.b(board + 14)?, vb.b(board + 15)?] != [0, 2]
+        || [vb.b(external + 14)?, vb.b(external + 15)?] != [1, 2]
+        || vb.u16(external + 6)? != 0x1000
+        || vb.u16(board + 6)? != 0x1000
+    {
+        return None;
+    }
+    Some(())
 }
 
 /// Index of the copy-out in [`request_len`] / [`request_byte`] (0..=8 are the SETs).
