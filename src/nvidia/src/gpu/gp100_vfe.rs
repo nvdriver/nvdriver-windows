@@ -1029,4 +1029,57 @@ mod tests {
         assert_eq!(crate::le::idx::u32(&image.rom[at..], 17), 4096);
         assert_eq!(crate::le::idx::u32(&image.rom[at..], 21), 100);
     }
+
+    #[test]
+    fn gp100_vfe_quadratic_terms_positive_negative_and_small_coeff() {
+        let mut image = Image::new();
+        super::super::gp100_perf_tables::tests::install(&mut image, 0x10);
+        install_voltage(&mut image);
+        let mut equations = base_equations().to_vec();
+        let range = [0.0, 2_000_000.0];
+        // Eq 12: positive quadratic on temperature (var 0): 800_000 + 100*T + 2.5*T^2.
+        let pos_temp = equations.len() as u8;
+        equations.push(quadratic(0, NO_EQUATION, range, [800_000.0, 100.0, 2.5], 2));
+        // Eq 13: negative quadratic on temperature (var 0): 1_100_000 + 50*T - 3.25*T^2.
+        let neg_temp = equations.len() as u8;
+        equations.push(quadratic(
+            0,
+            NO_EQUATION,
+            range,
+            [1_100_000.0, 50.0, -3.25],
+            2,
+        ));
+        // Eq 14 & 15: small positive/negative quadratic coefficients (2^-26) on large voltage
+        // input (var 2 = 800_000 uV): 800_000^2 / 2^26 = 9_536.7431640625 uV.
+        let small_coeff = 1.0_f32 / 67_108_864.0_f32;
+        let pos_volt = equations.len() as u8;
+        equations.push(quadratic(
+            2,
+            NO_EQUATION,
+            range,
+            [500_000.0, 0.0, small_coeff],
+            2,
+        ));
+        let neg_volt = equations.len() as u8;
+        equations.push(quadratic(
+            2,
+            NO_EQUATION,
+            range,
+            [500_000.0, 0.0, -small_coeff],
+            2,
+        ));
+        install_vfe_with(&mut image, &equations);
+
+        with_tables(&image, |vfe, _| {
+            // At T = 50 C: 800_000 + 5_000 + 2.5 * 2_500 = 811_250 uV.
+            let inputs_50 = defaults(vfe, 50);
+            assert_eq!(evaluate_uv(vfe, pos_temp, &inputs_50), Ok(811_250));
+            // At T = 60 C: 1_100_000 + 3_000 - 3.25 * 3_600 = 1_091_300 uV.
+            let inputs_60 = defaults(vfe, 60);
+            assert_eq!(evaluate_uv(vfe, neg_temp, &inputs_60), Ok(1_091_300));
+            // At V = 800_000 uV: 500_000 +/- 9_536.743... -> 509_537 / 490_463 uV.
+            assert_eq!(evaluate_uv(vfe, pos_volt, &inputs_50), Ok(509_537));
+            assert_eq!(evaluate_uv(vfe, neg_volt, &inputs_50), Ok(490_463));
+        });
+    }
 }
