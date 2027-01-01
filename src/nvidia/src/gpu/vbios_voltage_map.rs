@@ -155,18 +155,6 @@ fn entry_fields(entry: &[u8]) -> Option<VoltageMapEntry> {
     })
 }
 
-fn entry_at(
-    rom: &[u8],
-    table: usize,
-    header: &VoltageMapHeader,
-    index: u8,
-) -> Option<VoltageMapEntry> {
-    let entry = table
-        .checked_add(usize::from(header.header_size))?
-        .checked_add(usize::from(header.entry_size) * usize::from(index))?;
-    entry_fields(rom.get(entry..entry.checked_add(entry_read_len(header))?)?)
-}
-
 /// The header of the version `0x20` table at `table` in `rom`.
 ///
 /// `None` for a table that fails one of the stock parser's layout checks: a pointer of 0 or
@@ -229,10 +217,28 @@ pub fn voltage_map20_entry(
     header: &VoltageMapHeader,
     index: u8,
 ) -> Option<VoltageMapEntry> {
+    voltage_map20_entry_with(table, header, index, |at| {
+        rom.get(usize::try_from(at).ok()?).copied()
+    })
+}
+
+/// [`voltage_map20_entry`] over a byte reader, for a ROM that is not in memory.
+pub fn voltage_map20_entry_with(
+    table: u32,
+    header: &VoltageMapHeader,
+    index: u8,
+    mut byte: impl FnMut(u32) -> Option<u8>,
+) -> Option<VoltageMapEntry> {
     if index >= header.entry_count {
         return None;
     }
-    entry_at(rom, usize::try_from(table).ok()?, header, index)
+    let at = table
+        .checked_add(u32::from(header.header_size))?
+        .checked_add(u32::from(index).checked_mul(u32::from(header.entry_size))?)?;
+    let mut raw = [0u8; MAX_ENTRY_READ];
+    let raw = &mut raw[..entry_read_len(header)];
+    read_window(raw, at, &mut byte)?;
+    entry_fields(raw)
 }
 
 #[cfg(test)]

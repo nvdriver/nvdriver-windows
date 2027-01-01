@@ -200,6 +200,39 @@ pub fn pstate40_clock(
     })
 }
 
+/// The header of the table from a [`crate::gpu::vbios_image::VbiosImage`]:
+/// the sizes of the base part and of the clock entries.
+pub fn pstate40(
+    image: &mut crate::gpu::vbios_image::VbiosImage<impl FnMut(u32) -> Option<u32>>,
+    perf: &crate::gpu::vbios_image::Token,
+) -> Result<crate::gpu::vbios_image::Table, crate::gpu::vbios_image::VbiosError> {
+    let at = image.pointer(perf, 0)?;
+    image.header(at, crate::gpu::vbios_image::Shape::CountLast, |v| {
+        (v == 0x40).then_some((6, 1))
+    })
+}
+
+/// The voltage map entry of the minimum voltage of the P-state at `row`: with bit 11 set, the
+/// word at byte 2 names it (`_nv000258rm`). Without bit 11, bits 9:0 are a number in a form that
+/// is not derived; only 0, no minimum, is taken.
+pub fn pstate40_min_entry(
+    image: &mut crate::gpu::vbios_image::VbiosImage<impl FnMut(u32) -> Option<u32>>,
+    table: crate::gpu::vbios_image::Table,
+    row: u32,
+) -> Result<Option<u8>, crate::gpu::vbios_image::VbiosError> {
+    if table.entry_size < 4 {
+        return Err(crate::gpu::vbios_image::VbiosError::Version);
+    }
+    let word = image.u16(row + 2)?;
+    if word & 0x0800 != 0 {
+        Ok(Some(word as u8))
+    } else if word & 0x3ff == 0 {
+        Ok(None)
+    } else {
+        Err(crate::gpu::vbios_image::VbiosError::Version)
+    }
+}
+
 #[cfg(test)]
 #[path = "pstate40_table_tests.rs"]
 mod tests;

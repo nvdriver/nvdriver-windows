@@ -1,9 +1,21 @@
 #![allow(dead_code)]
 
-use super::super::vbios_voltage_map::voltage_map20_header;
+use super::super::vbios_voltage_map::{voltage_map20_entry, voltage_map20_header};
 use super::*;
 
 include!("vbios_voltage_map_eval_vectors.rs");
+
+fn slice_map<'a>(
+    rom: &'a [u8],
+    table: u32,
+    header: VoltageMapHeader,
+    calibration: VoltageMapCalibration,
+    mode2_enabled: bool,
+) -> Option<VoltageMap<impl FnMut(u8) -> Option<VoltageMapEntry> + 'a>> {
+    VoltageMap::new(&header, calibration, mode2_enabled, move |index| {
+        voltage_map20_entry(rom, table, &header, index)
+    })
+}
 
 fn temperature(select: u8, reading: i32) -> Temperature {
     match select {
@@ -20,10 +32,9 @@ fn synthetic_entries_fall_back_to_midpoint_when_fuse_version_differs() {
     // Header byte 4 is 1, fuse version is 0, and header word 10 is 0 -> midpoint fallback.
     let calibration = VoltageMapCalibration::new(&header, 1609, 0);
     assert!(!calibration.evaluates());
-    let map = VoltageMap::new(&rom, 4, header, calibration, false).unwrap();
+    let mut map = slice_map(&rom, 4, header, calibration, false).unwrap();
     for index in 0..SYNTH_COUNT as u8 {
-        let entry =
-            super::super::vbios_voltage_map::voltage_map20_entry(&rom, 4, &header, index).unwrap();
+        let entry = voltage_map20_entry(&rom, 4, &header, index).unwrap();
         let expected = entry.min.wrapping_add(entry.max) / 2;
         assert_eq!(
             map.entry_uv(index, Temperature::Reading(30 * 256)),
@@ -61,7 +72,7 @@ fn synthetic_entries_match_original_instructions() {
     let header = voltage_map20_header(&rom, 4).unwrap();
     for case in SYNTH_CASES {
         let calibration = VoltageMapCalibration::new(&header, case.speedo, 1);
-        let map = VoltageMap::new(&rom, 4, header, calibration, case.gate == Some(true)).unwrap();
+        let mut map = slice_map(&rom, 4, header, calibration, case.gate == Some(true)).unwrap();
         let t = temperature(case.select, case.temperature);
         for index in 0..SYNTH_COUNT as u8 {
             let i = usize::from(index);
@@ -104,16 +115,16 @@ fn long_or_open_chains_are_refused() {
     link(&mut rom, 4, 0);
     link(&mut rom, 0, 5);
     link(&mut rom, 5, 8);
-    assert!(VoltageMap::new(&rom, 4, header, calibration, false).is_some());
+    assert!(slice_map(&rom, 4, header, calibration, false).is_some());
     // A sixth entry is refused, as stock refuses the table.
     link(&mut rom, 8, 1);
-    assert!(VoltageMap::new(&rom, 4, header, calibration, false).is_none());
+    assert!(slice_map(&rom, 4, header, calibration, false).is_none());
     // So is a cycle.
     link(&mut rom, 8, 3);
-    assert!(VoltageMap::new(&rom, 4, header, calibration, false).is_none());
+    assert!(slice_map(&rom, 4, header, calibration, false).is_none());
     // A link past the entry count names no entry.
     link(&mut rom, 8, SYNTH_COUNT as u8);
-    assert!(VoltageMap::new(&rom, 4, header, calibration, false).is_none());
+    assert!(slice_map(&rom, 4, header, calibration, false).is_none());
 }
 
 #[test]
@@ -123,7 +134,7 @@ fn mode3_nesting_is_bounded() {
     let calibration = VoltageMapCalibration::new(&header, 1609, 1);
     // Entry 6 (mode 3) names itself: stock would recurse without end.
     rom[17 + 6 * 0x22 + 10] = 6;
-    let map = VoltageMap::new(&rom, 4, header, calibration, false).unwrap();
+    let mut map = slice_map(&rom, 4, header, calibration, false).unwrap();
     assert_eq!(map.entry_uv(6, Temperature::None), None);
 }
 
@@ -177,7 +188,7 @@ fn mode3_evaluation_work_is_bounded() {
     let rom = nested_rom(2);
     let header = voltage_map20_header(&rom, 4).unwrap();
     let calibration = VoltageMapCalibration::new(&header, 1609, 1);
-    let map = VoltageMap::new(&rom, 4, header, calibration, false).unwrap();
+    let mut map = slice_map(&rom, 4, header, calibration, false).unwrap();
     assert!(map.entry_uv(0, Temperature::None).is_some());
     assert!(map.chain_uv(0, Temperature::None).is_some());
     // Three levels nest well within the depth bound but need 1 + 10 * 111 = 1,111 evaluations:
@@ -188,7 +199,7 @@ fn mode3_evaluation_work_is_bounded() {
         let rom = nested_rom(levels);
         let header = voltage_map20_header(&rom, 4).unwrap();
         assert_eq!(usize::from(header.entry_count), entries);
-        let map = VoltageMap::new(&rom, 4, header, calibration, false).unwrap();
+        let mut map = slice_map(&rom, 4, header, calibration, false).unwrap();
         assert_eq!(map.entry_uv(0, Temperature::None), None, "{levels} levels");
         assert_eq!(map.chain_uv(0, Temperature::None), None, "{levels} levels");
     }

@@ -9837,6 +9837,79 @@ fn prom_gp102_low_sys_board(rd32: &mut impl FnMut(u64) -> u32) -> Option<bool> {
     prom_board_listed(rd32, h, &BOARDS)
 }
 
+/// [`prom_board_listed`] over a shared [`VbiosImage`]. An image without an `'i'` token is an error.
+pub(crate) fn bit_board_listed(
+    image: &mut crate::gpu::vbios_image::VbiosImage<impl FnMut(u32) -> Option<u32>>,
+    boards: &[(&[u8], u32)],
+) -> Result<bool, crate::gpu::vbios_image::VbiosError> {
+    prom_board_listed_image(image, boards)?.ok_or(crate::gpu::vbios_image::VbiosError::Unread)
+}
+
+fn prom_last_bit_info_image<R: FnMut(u32) -> Option<u32>>(
+    image: &mut crate::gpu::vbios_image::VbiosImage<R>,
+) -> Result<Option<(u32, u32)>, crate::gpu::vbios_image::VbiosError> {
+    let mut last = None;
+    image.each_token(b'i', 0..=2, 0, |_, token| {
+        let size = if token.version == 2 {
+            u32::from(token.size)
+        } else {
+            0
+        };
+        last = Some((size, token.at));
+        Ok(true)
+    })?;
+    Ok(last)
+}
+
+fn prom_board_listed_image<R: FnMut(u32) -> Option<u32>>(
+    image: &mut crate::gpu::vbios_image::VbiosImage<R>,
+    boards: &[(&[u8], u32)],
+) -> Result<Option<bool>, crate::gpu::vbios_image::VbiosError> {
+    let Some((size, info)) = prom_last_bit_info_image(image)? else {
+        return Ok(None);
+    };
+    if info == 0 || info > PROM_BYTES - size.max(0xb) {
+        return Ok(None);
+    }
+    if size <= 0x40 {
+        return Ok(Some(false));
+    }
+    let build = image.u32(info + 7)?;
+    Ok(board_listed_fields(info, build, boards, |at| {
+        image.u8(at).ok()
+    }))
+}
+
+fn board_listed_fields(
+    info: u32,
+    build: u32,
+    boards: &[(&[u8], u32)],
+    mut read: impl FnMut(u32) -> Option<u8>,
+) -> Option<bool> {
+    for &(name, too_new) in boards {
+        if build >= too_new {
+            continue;
+        }
+        let mut same = true;
+        for (index, expected) in name.iter().enumerate() {
+            let at = info
+                + if index < 8 {
+                    0x34 + index as u32
+                } else {
+                    0x30 + (index - 8) as u32
+                };
+            if read(at)? != *expected {
+                same = false;
+                break;
+            }
+        }
+        if same {
+            return Some(true);
+        }
+    }
+    Some(false)
+}
+
 /// Whether the board is in one of stock's lists (`_nv060129rm`): project and board SKU and, where the
 /// name goes on, the chip SKU in BIT `'i'`, and a VBIOS build number below the one listed.
 fn prom_board_listed(
