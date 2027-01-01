@@ -316,6 +316,41 @@ fn gr_pmc_bit_and_sw_nonctx_are_validated_before_mmio() {
 }
 
 #[test]
+fn scrub_accepts_either_falcon_clearing_on_the_last_poll() {
+    let list = sw_nonctx(&[0x40_80a0, 7]);
+    for (slow, busy) in [(FECS_DMACTL, 2), (GPCCS_DMACTL, 4)] {
+        let mut fake = Fake::new(&P100_A);
+        fake.registers.insert(slow, busy);
+        // Override just the last permitted sample. Any extra poll sees busy again.
+        fake.fault_at = Some((slow, MAX_POLLS as usize, 0));
+        run(&mut fake, GR_BIT, &list, true).unwrap();
+        assert_eq!(fake.read_count(FECS_DMACTL), MAX_POLLS as usize);
+        assert_eq!(fake.read_count(GPCCS_DMACTL), MAX_POLLS as usize);
+        assert_eq!(fake.write_count(FB_FLUSH), 1);
+    }
+}
+
+#[test]
+fn scrub_fault_on_last_poll_stops_before_init() {
+    let list = sw_nonctx(&[0x40_80a0, 7]);
+    for failed in [FECS_DMACTL, GPCCS_DMACTL] {
+        let mut fake = Fake::new(&P100_A);
+        fake.registers.insert(failed, FALCON_DMACTL_SCRUBBING);
+        fake.fault_at = Some((failed, MAX_POLLS as usize, 0xbadf_1100));
+        assert_eq!(run(&mut fake, GR_BIT, &list, true), Err(TIMEOUT));
+        assert_eq!(fake.ops.last(), Some(&Op::Read(failed)));
+        assert_eq!(fake.read_count(FECS_DMACTL), MAX_POLLS as usize);
+        // A failed FECS read must short-circuit its paired GPCCS read.
+        assert_eq!(
+            fake.read_count(GPCCS_DMACTL),
+            MAX_POLLS as usize - usize::from(failed == FECS_DMACTL)
+        );
+        assert_eq!(fake.delays(), MAX_POLLS as usize + 1);
+        assert!(fake.writes().all(|(_, register, _)| register == PMC_ENABLE));
+    }
+}
+
+#[test]
 fn scrub_timeout_is_bounded_and_leaves_post_init_untouched() {
     for stuck in [FECS_DMACTL, GPCCS_DMACTL] {
         let mut fake = Fake::new(&P100_A);
