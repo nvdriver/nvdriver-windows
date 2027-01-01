@@ -70,12 +70,12 @@ fn synthetic_entries_match_original_instructions() {
             let chain = map.chain_uv(index, t).unwrap();
             assert_eq!(chain, case.chain[i], "{at:?}");
             assert_eq!(
-                round_up_to_level(chain, &SYNTH_LEVELS, true),
+                round_up_to_level(chain, SYNTH_LEVELS, true),
                 case.bounded[i],
                 "{at:?}"
             );
             assert_eq!(
-                round_up_to_level(chain, &SYNTH_LEVELS, false),
+                round_up_to_level(chain, SYNTH_LEVELS, false),
                 case.unbounded[i],
                 "{at:?}"
             );
@@ -196,9 +196,13 @@ fn mode3_evaluation_work_is_bounded() {
 
 #[test]
 fn round_up_without_levels_keeps_the_value() {
-    assert_eq!(round_up_to_level(123, &[], true), 123);
-    assert_eq!(round_up_to_level(150, &[100, 200], true), 200);
-    assert_eq!(round_up_to_level(200, &[100, 200], true), 200);
-    assert_eq!(round_up_to_level(250, &[100, 200], true), 200);
-    assert_eq!(round_up_to_level(50, &[100, 200], true), 100);
+    assert_eq!(round_up_to_level(123, [], true), 123);
+    assert_eq!(round_up_to_level(150, [100, 200], true), 200);
+    assert_eq!(round_up_to_level(200, [100, 200], true), 200);
+    assert_eq!(round_up_to_level(250, [100, 200], true), 200);
+    assert_eq!(round_up_to_level(50, [100, 200], true), 100);
+    // Unsorted levels still pick the smallest level >= uv (or max when above all).
+    assert_eq!(round_up_to_level(150, [300, 100, 200], true), 200);
+    assert_eq!(round_up_to_level(50, [300, 100, 200], false), 50);
+    assert_eq!(round_up_to_level(350, [300, 100, 200], false), 350);
 }

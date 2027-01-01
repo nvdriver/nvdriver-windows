@@ -284,24 +284,23 @@ impl<'a> VoltageMap<'a> {
     }
 }
 
-/// `_nv016578rm` as `_nv060919rm` calls it (round up): the first of `levels` at or above `uv`,
-/// else the last level. With `bound` clear a value below the first or above the last level is
+/// `_nv016578rm` as `_nv060919rm` calls it (round up): the lowest of `levels` at or above `uv`,
+/// else the highest one. With `bound` clear a value below the lowest or above the highest level is
 /// returned unchanged; with no levels the value is returned unchanged.
 ///
-/// `levels` are the device's voltages in its own order (for a PWM device, stock builds them from
-/// the voltage device table, duty 0 upwards). The search follows that order and assumes it rises.
-pub fn round_up_to_level(uv: u32, levels: &[u32], bound: bool) -> u32 {
-    let (Some(&first), Some(&last)) = (levels.first(), levels.last()) else {
-        return uv;
-    };
-    if !bound && (uv < first || uv > last) {
+/// `levels` are the device's voltages in any order. Stock searches them in rising order.
+pub fn round_up_to_level(uv: u32, levels: impl IntoIterator<Item = u32>, bound: bool) -> u32 {
+    let (mut low, mut high, mut next) = (u32::MAX, 0, None::<u32>);
+    for level in levels {
+        (low, high) = (low.min(level), high.max(level));
+        if level >= uv && next.is_none_or(|next| level < next) {
+            next = Some(level);
+        }
+    }
+    if low > high || !bound && (uv < low || uv > high) {
         return uv;
     }
-    levels
-        .iter()
-        .copied()
-        .find(|&level| uv <= level)
-        .unwrap_or(last)
+    next.unwrap_or(high)
 }
 
 #[cfg(test)]
