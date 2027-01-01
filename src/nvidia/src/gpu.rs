@@ -159,6 +159,7 @@ pub mod gp107_voltage;
 pub mod gp10x_boost3_governor;
 pub mod gp10x_gr_buffers;
 pub mod gp10x_lpwr;
+pub mod gp10x_mclk_p0;
 pub mod gpu_arch;
 pub mod gr_fecs_start;
 pub mod gr_global_buffers;
