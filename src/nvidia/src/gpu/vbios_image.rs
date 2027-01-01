@@ -930,4 +930,73 @@ mod tests {
             Err(VbiosError::Unread)
         );
     }
+
+    #[test]
+    fn open_identity_skips_checksum_and_chain_reads() {
+        let mut r = rom();
+        image_chain(&mut r);
+        // Corrupt the BIT header checksum: `open` rejects it, `open_identity` accepts it.
+        r[0x10b] ^= 1;
+        assert_eq!(
+            VbiosImage::open(words(&r, None), false).err(),
+            Some(VbiosError::Absent)
+        );
+        // Fail reads at the second expansion-ROM image header (0x200): `open_identity` must not
+        // scan the ROM chain or relocate pointers.
+        let image = VbiosImage::open_identity(words(&r, Some(0x200)), false).unwrap();
+        assert_eq!(image.bit_header().offset, 0x100);
+        assert_eq!(image.relocate(0x200), Ok(0x200));
+    }
+
+    #[test]
+    fn each_token_skips_unrelated_pointers_and_stops_on_false() {
+        let mut r = rom();
+        r[0x10a] = 5; // 5 eight-byte tokens starting at 0x10c
+                      // Token 0 (0x10c): wrong ID -> pointer word 0x110 must not be read.
+        r[0x10c..0x114].copy_from_slice(&[b'M', 2, 8, 0, 0x00, 0x03, 0, 0]);
+        // Token 1 (0x114): right ID, wrong version -> pointer word 0x118 must not be read.
+        r[0x114..0x11c].copy_from_slice(&[b'P', 1, 8, 0, 0x00, 0x03, 0, 0]);
+        // Token 2 (0x11c): right ID & version, size < min_size -> pointer word 0x120 must not be read.
+        r[0x11c..0x124].copy_from_slice(&[b'P', 2, 4, 0, 0x00, 0x03, 0, 0]);
+        // Token 3 (0x124): matching token -> visited, callback returns false.
+        r[0x124..0x12c].copy_from_slice(&[b'P', 2, 8, 0, 0x00, 0x03, 0, 0]);
+        // Token 4 (0x12c): trailing token -> header word 0x12c must not be read after early stop.
+        r[0x12c..0x134].copy_from_slice(&[b'P', 2, 8, 0, 0x80, 0x03, 0, 0]);
+        let sum = r[0x100..0x10b].iter().fold(0u8, |a, b| a.wrapping_add(*b));
+        r[0x10b] = 0u8.wrapping_sub(sum);
+
+        let forbidden = [0x110u32, 0x118, 0x120, 0x12c];
+        let mut image = VbiosImage::open_identity(
+            |at| {
+                if forbidden.contains(&at) {
+                    return None;
+                }
+                let a = at as usize;
+                Some(u32::from_le_bytes([
+                    *r.get(a)?,
+                    *r.get(a + 1)?,
+                    *r.get(a + 2)?,
+                    *r.get(a + 3)?,
+                ]))
+            },
+            false,
+        )
+        .unwrap();
+
+        let mut visited = std::vec::Vec::new();
+        image
+            .each_token(b'P', 2..=2, 8, |_, tok| {
+                visited.push(tok);
+                Ok(false)
+            })
+            .unwrap();
+        assert_eq!(
+            visited,
+            std::vec![IdentityToken {
+                version: 2,
+                at: 0x300,
+                size: 8,
+            }]
+        );
+    }
 }
