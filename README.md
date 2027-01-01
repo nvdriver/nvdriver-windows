@@ -75,6 +75,8 @@ Every screenshot below was captured during the warm-up run of that benchmark on 
 
 ## Quick Install
 
+Needs 64-bit Windows 10 version 2004 (build 19041) or later, or Windows 11.
+
 ### Option A — Windows Installer (`.msi`) (Recommended · No WDK Required)
 
 1. Enable Windows Test-Signing (required for pre-WHQL alpha builds; requires Secure Boot disabled in UEFI) and reboot once:

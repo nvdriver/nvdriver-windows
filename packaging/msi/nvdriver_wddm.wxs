@@ -32,6 +32,18 @@
       <![CDATA[Installed OR VersionNT64 >= 603]]>
     </Condition>
 
+    <!-- Refuses a Windows older than the INF installs on. VersionNT64 is 603 on every Windows 10 and
+         11, so the build of this PC comes from the registry. The wizard reads it as the user. Without
+         Secure, a standard user's wizard does not hand it to the elevated side, which then refuses
+         every Windows. -->
+    <Property Id="WINDOWSBUILDNUMBER" Secure="yes">
+      <RegistrySearch Id="WindowsBuildSearch" Root="HKLM" Win64="yes" Type="raw"
+                      Key="SOFTWARE\Microsoft\Windows NT\CurrentVersion" Name="CurrentBuildNumber" />
+    </Property>
+    <Condition Message="This driver needs Windows 10 version 2004 (build 19041) or later. This PC runs build [WINDOWSBUILDNUMBER]. The driver was not installed.">
+      <![CDATA[Installed OR WINDOWSBUILDNUMBER >= 19041]]>
+    </Condition>
+
     <!-- Add/Remove Programs metadata -->
     <Property Id="ARPURLINFOABOUT" Value="https://github.com/nvdriver/nvdriver-windows" />
     <Property Id="ARPHELPLINK" Value="https://github.com/nvdriver/nvdriver-windows/issues" />

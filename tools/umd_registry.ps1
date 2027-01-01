@@ -336,6 +336,29 @@ function Get-NvInfDriverVersion {
     return $null
 }
 
+# The lowest build among an INF's "NTamd64.10.0...<build>" Models sections, or $null without one.
+function Get-NvInfMinBuild {
+    [CmdletBinding()]
+    param([AllowNull()][AllowEmptyString()][string]$InfText)
+
+    if ([string]::IsNullOrEmpty($InfText)) { return $null }
+    $m = [regex]::Matches($InfText, '(?im)^\s*\[[^\]\r\n]+\.NTamd64\.10\.0\.\.\.(\d+)\]')
+    if ($m.Count -eq 0) { return $null }
+    return [int]($m | ForEach-Object { [int]$_.Groups[1].Value } | Measure-Object -Minimum).Minimum
+}
+
+# What install_driver.ps1 tells the user when this Windows is older than the INF allows, or $null.
+# Without this, pnputil binds no device and the error blames the GPU.
+function Get-NvOldWindowsMessage {
+    [CmdletBinding()]
+    param([AllowNull()][AllowEmptyString()][string]$InfText, [int]$WindowsBuild)
+
+    $min = Get-NvInfMinBuild -InfText $InfText
+    if ($null -eq $min -or $WindowsBuild -ge $min) { return $null }
+    $needs = if ($min -eq 19041) { 'Windows 10 version 2004 (build 19041)' } else { "Windows build $min" }
+    return "This driver needs $needs or later. This PC runs build $WindowsBuild. The driver was not installed."
+}
+
 # Pure decision helper for install_driver.ps1: is each present adapter on service
 # 'nvdriver_wddm' bound to the package that was just installed, or still to an older one?
 # A device is compared by published INF name when both sides are known, else by driver
