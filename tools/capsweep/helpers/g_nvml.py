@@ -125,14 +125,46 @@ def call(name, *args):
     return f(h, *args)
 
 
+OPTIONAL_NVML_MOBILE = {
+    "nvmlDeviceGetSerial",
+    "threshold_mem_max",
+    "threshold_acoustic_min",
+    "threshold_acoustic_curr",
+    "threshold_acoustic_max",
+    "nvmlDeviceGetPowerManagementLimit",
+    "nvmlDeviceGetNumFans",
+    "nvmlDeviceGetFanSpeed",
+}
+
+def is_mobile_gpu_name(name):
+    u = (name or "").upper()
+    return any(k in u for k in ("LAPTOP", "MOBILE", "MAX-Q"))
+
+def classify_nvml_results(rcs, is_mobile=False):
+    allowed = OPTIONAL_NVML_MOBILE if is_mobile else set()
+    def is_opt(k):
+        return k in allowed or (is_mobile and k.startswith("nvmlDeviceGetFanSpeed_v2["))
+    bad = [k for k, v in rcs if v != 0 and not (v == 3 and is_opt(k))]
+    unsup = [k for k, v in rcs if v == 3 and is_opt(k)]
+    passed = [k for k, v in rcs if v == 0]
+    if bad:
+        return "FAIL", bad, unsup, passed
+    if unsup and not passed:
+        return "NOT TESTABLE HERE", bad, unsup, passed
+    return "PASS", bad, unsup, passed
+
 def q(cid, fn):
-    """fn(t) returns list of (label, rc); PASS only if every rc is 0."""
     with R.test(cid) as t:
         rcs = fn(t)
         t.ev["return_codes"] = {k: (v if v == 0 else "%d (%s)" % (v, estr(v))) for k, v in rcs}
-        bad = [k for k, v in rcs if v != 0]
-        if bad:
+        _, gname = s_get("nvmlDeviceGetName")
+        st_name, bad, unsup, passed = classify_nvml_results(rcs, is_mobile=is_mobile_gpu_name(gname))
+        if st_name == "FAIL":
             t.fail("non-zero NVML return: " + ", ".join("%s=%s" % (k, t.ev["return_codes"][k]) for k in bad))
+        elif st_name == "NOT TESTABLE HERE":
+            t.nt("NVML_ERROR_NOT_SUPPORTED (3) on this SKU: " + ", ".join(unsup))
+        elif unsup:
+            t.ok("passed (%s); optional SKU-unsupported: %s" % (", ".join(passed), ", ".join(unsup)))
 
 
 def s_get(name, size=96):

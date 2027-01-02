@@ -290,5 +290,56 @@ class CapsweepCleanupTests(unittest.TestCase):
                 self.assertEqual(ctypes.get_last_error(), 87)
 
 
+
+    def test_shipped_helper_classifiers(self):
+        import ast, pathlib, re, types
+        base = pathlib.Path(__file__).resolve().parent
+        def load_defs(rel, names):
+            path = base / rel
+            tree = ast.parse(path.read_text())
+            ns = {"re": re, "ModuleNotFoundError": ModuleNotFoundError, "isinstance": isinstance, "set": set, "bool": bool, "any": any}
+            for n in tree.body:
+                if (isinstance(n, ast.Assign) and any(isinstance(t, ast.Name) and t.id.startswith("OPTIONAL_") for t in n.targets)) or (isinstance(n, ast.FunctionDef) and n.name in names):
+                    exec(compile(ast.Module(body=[n], type_ignores=[]), str(path), "exec"), ns)
+            return ns
+
+        adesc = lambda vid, desc, flags=0, vmem=0: (0, None, types.SimpleNamespace(VendorId=vid, Description=desc, Flags=flags, VMem=vmem))
+        gl = load_defs("helpers/g_opengl.py", {"_norm_gpu_name", "is_igpu_name", "classify_opengl_vendor"})["classify_opengl_vendor"]
+        hyb_amd = [adesc(0x10DE, "NVIDIA GeForce RTX 4050 Laptop GPU", 0, 6*1024**3), adesc(0x1002, "AMD Radeon(TM) Graphics", 0, 4*1024**3)]
+        hyb_780m = [adesc(0x10DE, "NVIDIA GeForce RTX 4060 Laptop GPU"), adesc(0x1002, "AMD Radeon 780M Graphics")]
+        hyb_arc = [adesc(0x10DE, "NVIDIA GeForce RTX 4070 Laptop GPU"), adesc(0x8086, "Intel(R) Arc(TM) Graphics")]
+        self.assertEqual(gl("NVIDIA Corporation", "RTX 4050", hyb_amd), (True, False))
+        self.assertEqual(gl("ATI Technologies Inc.", "AMD Radeon(TM) Graphics", hyb_amd), (False, True))
+        self.assertEqual(gl("ATI Technologies Inc.", "AMD Radeon 780M Graphics", hyb_780m), (False, True))
+        self.assertEqual(gl("ATI Technologies Inc.", "AMD Radeon(TM) 780M Graphics", hyb_780m), (False, True))
+        self.assertEqual(gl("ATI Technologies Inc.", "AMD Radeon 610M Graphics", hyb_780m), (False, False))
+        self.assertEqual(gl("ATI Technologies Inc.", "AMD Radeon(TM) Vega 8 Graphics", [adesc(0x10DE, "GTX 1650"), adesc(0x1002, "AMD Radeon Vega 8 Graphics")]), (False, True))
+        self.assertEqual(gl("ATI Technologies Inc.", "Radeon RX Vega 64", [adesc(0x10DE, "RTX 4090"), adesc(0x1002, "Radeon RX Vega 64")]), (False, False))
+        self.assertEqual(gl("Intel", "Intel(R) Arc(TM) Graphics", hyb_arc), (False, True))
+        self.assertEqual(gl("Intel", "Intel(R) Arc(TM) 140V GPU", [adesc(0x10DE, "RTX 4060"), adesc(0x8086, "Intel(R) Arc(TM) 140V GPU")]), (False, True))
+        self.assertEqual(gl("ATI Technologies Inc.", "AMD Radeon(TM) Vega 5 Graphics", [adesc(0x10DE, "GTX 1650"), adesc(0x1002, "AMD Radeon Vega 5 Graphics")]), (False, True))
+        self.assertEqual(gl("ATI Technologies Inc.", "AMD Radeon RX 7900 XTX", [adesc(0x10DE, "RTX 4090"), adesc(0x1002, "AMD Radeon RX 7900 XTX")]), (False, False))
+        self.assertEqual(gl("Intel", "Intel(R) Arc(TM) A770 Graphics", [adesc(0x10DE, "RTX 4090"), adesc(0x8086, "Intel(R) Arc(TM) A770 Graphics")]), (False, False))
+        self.assertEqual(gl("Intel", "Intel(R) Iris(R) Xe MAX Graphics", [adesc(0x10DE, "RTX 3060"), adesc(0x8086, "Intel(R) Iris(R) Xe MAX Graphics")]), (False, False))
+        self.assertEqual(gl("ATI Technologies Inc.", "AMD Radeon(TM) Graphics", [adesc(0x10DE, "RTX 4050", flags=2), adesc(0x1002, "AMD Radeon(TM) Graphics")]), (False, False))
+        self.assertEqual(gl("Intel", "Intel(R) UHD Graphics", hyb_amd), (False, False))
+        self.assertEqual(gl("Microsoft Corporation", "GDI Generic", hyb_amd), (False, False))
+
+        nvml = load_defs("helpers/g_nvml.py", {"is_mobile_gpu_name", "classify_nvml_results"})
+        self.assertTrue(nvml["is_mobile_gpu_name"]("NVIDIA GeForce RTX 4050 Laptop GPU"))
+        self.assertFalse(nvml["is_mobile_gpu_name"]("NVIDIA GeForce RTX 4090"))
+        self.assertEqual(nvml["classify_nvml_results"]([("nvmlDeviceGetNumFans", 3), ("nvmlDeviceGetFanSpeed_v2[0]", 3)], is_mobile=True)[0], "NOT TESTABLE HERE")
+        self.assertEqual(nvml["classify_nvml_results"]([("nvmlDeviceGetUUID", 0), ("nvmlDeviceGetSerial", 3)], is_mobile=False)[0], "FAIL")
+
+        nvapi = load_defs("helpers/g_nvapi.py", {"is_mobile_nvapi_name", "classify_nvapi_results"})
+        self.assertTrue(nvapi["is_mobile_nvapi_name"]("NVIDIA GeForce RTX 4050 Laptop GPU"))
+        self.assertEqual(nvapi["classify_nvapi_results"]([("NvAPI_GPU_GetTachReading", -104)], is_mobile=True)[0], "NOT TESTABLE HERE")
+        self.assertEqual(nvapi["classify_nvapi_results"]([("NvAPI_GPU_GetTachReading", -104)], is_mobile=False)[0], "FAIL")
+
+        dml = load_defs("helpers/g_directml.py", {"is_missing_optional_dml_pkg"})["is_missing_optional_dml_pkg"]
+        self.assertTrue(dml(ModuleNotFoundError(name="numpy")))
+        self.assertTrue(dml(ModuleNotFoundError(name="onnxruntime")))
+        self.assertFalse(dml(ImportError("DLL load failed")))
+
 if __name__ == "__main__":
     unittest.main()

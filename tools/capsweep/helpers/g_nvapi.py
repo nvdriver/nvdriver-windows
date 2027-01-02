@@ -92,13 +92,36 @@ if gpu is None:
     R.done(); sys.exit(0)
 
 
+OPTIONAL_NVAPI_MOBILE = {"NvAPI_GPU_GetTachReading"}
+
+def is_mobile_nvapi_name(name):
+    u = (name or "").upper()
+    return any(k in u for k in ("LAPTOP", "MOBILE", "MAX-Q"))
+
+def classify_nvapi_results(rcs, is_mobile=False):
+    allowed = OPTIONAL_NVAPI_MOBILE if is_mobile else set()
+    bad = [k for k, v in rcs if v != 0 and not (v == -104 and k in allowed)]
+    unsup = [k for k, v in rcs if v == -104 and k in allowed]
+    passed = [k for k, v in rcs if v == 0]
+    if bad:
+        return "FAIL", bad, unsup, passed
+    if unsup and not passed:
+        return "NOT TESTABLE HERE", bad, unsup, passed
+    return "PASS", bad, unsup, passed
+
 def simple(cid, body):
     with R.test(cid) as t:
         rcs = body(t)
         t.ev["status"] = {k: st(v) for k, v in rcs}
-        bad = [k for k, v in rcs if v != 0]
-        if bad:
+        nb = C.create_string_buffer(64)
+        is_mob = (fn("NvAPI_GPU_GetFullName", vp, vp)(gpu, nb) == 0 and is_mobile_nvapi_name(nb.value.decode(errors="replace")))
+        st_name, bad, unsup, passed = classify_nvapi_results(rcs, is_mobile=is_mob)
+        if st_name == "FAIL":
             t.fail("; ".join("%s = %s" % (k, t.ev["status"][k]) for k in bad))
+        elif st_name == "NOT TESTABLE HERE":
+            t.nt("NVAPI_NOT_SUPPORTED (-104) on mobile SKU: " + ", ".join(unsup))
+        elif unsup:
+            t.ok("passed (%s); optional SKU-unsupported: %s" % (", ".join(passed), ", ".join(unsup)))
 
 
 def b_name(t):

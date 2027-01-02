@@ -1,7 +1,8 @@
+import re
 # OpenGL group: hidden window + WGL context, GL strings, core-profile context via WGL_ARB_create_context, FBO smoke.
 import ctypes
 from ctypes import wintypes as W
-from common import Results, hx
+from common import Results, dxgi_adapters, hx
 
 R = Results("opengl")
 u32, g32, k32 = ctypes.windll.user32, ctypes.windll.gdi32, ctypes.windll.kernel32
@@ -34,7 +35,34 @@ class PFD(ctypes.Structure):
 
 
 wndproc = WNDPROC(lambda h, m, w, l: u32.DefWindowProcW(h, m, w, l))
+def _norm_gpu_name(name):
+    u = re.sub(r"\((?:TM|R)\)", "", (name or "").upper())
+    return " ".join(u.split())
+
+def is_igpu_name(name):
+    u = (name or "").upper()
+    if re.search(r"\b(?:RX|PRO)\b|ARC(?:\(TM\))?\s+(?:PRO\s+)?[AB]\d{3}\b|IRIS(?:\(R\))?\s+XE\s+MAX\b|VEGA\s+(?:56|64|FRONTIER)\b", u):
+        return False
+    return bool(re.search(r"RADEON(?:\(TM\))?\s+(?:GRAPHICS|\d{3}M\b|VEGA\s+(?:[1-9]|1[01])\b)|ARC(?:\(TM\))?\s+(?:GRAPHICS|\d{3}[VT]\b)|(?:UHD|HD)\s+GRAPHICS|\bIRIS\b", u))
+
+def classify_opengl_vendor(ven, ren, adapters=None):
+    vu, ru = (ven or "").upper(), (ren or "").upper()
+    is_nv = "NVIDIA" in vu
+    if is_nv or "MICROSOFT" in vu or "GDI GENERIC" in ru:
+        return is_nv, False
+    exp_vid = 0x1002 if re.search(r"\b(?:ATI|AMD)\b", vu) else (0x8086 if re.search(r"\bINTEL\b", vu) else None)
+    if exp_vid is None or not is_igpu_name(ru) or not adapters:
+        return False, False
+    hw = [a[2] for a in adapters if not (a[2].Flags & 2)]
+    has_nv = any(d.VendorId == 0x10DE for d in hw)
+    norm_ren = _norm_gpu_name(ren)
+    has_igpu = any(d.VendorId == exp_vid and is_igpu_name(d.Description) and _norm_gpu_name(d.Description) == norm_ren for d in hw)
+    return False, (has_nv and has_igpu)
+
 hdc = hglrc = None
+is_nvidia = is_hw_igpu = False
+ven = ""
+
 with R.test("opengl.context") as t:
     ogl = ctypes.windll.opengl32
     ogl.wglCreateContext.restype = ctypes.c_void_p
@@ -74,12 +102,30 @@ with R.test("opengl.context") as t:
         s = ogl.glGetString(e)
         t.ev[name] = s.decode(errors="replace") if s else None
     ven = (t.ev.get("GL_VENDOR") or "")
-    if "NVIDIA" not in ven.upper():
-        t.fail("context created but GL_VENDOR is %r (not the NVIDIA ICD)" % ven)
+    ren = (t.ev.get("GL_RENDERER") or "")
+    try:
+        adapters = dxgi_adapters()
+    except Exception:
+        adapters = None
+    is_nvidia, is_hw_igpu = classify_opengl_vendor(ven, ren, adapters)
+    if not is_nvidia:
+        if is_hw_igpu:
+            t.nt("hybrid GPU routed opengl32.dll to primary iGPU (%s / %s)" % (ven, ren))
+        else:
+            t.fail("context created but GL_VENDOR is %r (not the NVIDIA ICD)" % ven)
     else:
-        t.ok("%s / %s" % (t.ev["GL_VERSION"], t.ev["GL_RENDERER"]))
+        t.ok("%s / %s" % (t.ev["GL_VERSION"], ren))
 
-if hglrc:
+if hglrc and not is_nvidia:
+    for follow_cid in ("opengl.core_profile_context", "opengl.fbo_smoke"):
+        with R.test(follow_cid) as t:
+            if is_hw_igpu:
+                t.nt("skipped because opengl32.dll routed to hybrid iGPU (%s)" % ven)
+            else:
+                t.fail("skipped because opengl32.dll routed to non-NVIDIA vendor (%s)" % ven)
+    ogl.wglMakeCurrent(None, None)
+
+if hglrc and is_nvidia:
     def proc(name, restype, *argtypes):
         p = ogl.wglGetProcAddress(name)
         if not p:
