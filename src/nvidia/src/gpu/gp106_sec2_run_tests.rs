@@ -70,7 +70,6 @@ struct Bus {
     request: bool,
     checks: u32,
     fail: Option<usize>,
-    partial_space: SpaceStages,
 }
 impl Bus {
     fn new(case: Case) -> Self {
@@ -98,7 +97,6 @@ impl Bus {
             request: false,
             checks: 0,
             fail: None,
-            partial_space: SpaceStages::default(),
         }
     }
     fn event(&mut self, kind: &str, address: u32, value: u32) -> Result<(), NvStatus> {
@@ -178,14 +176,8 @@ impl control::Retire for Bus {
     }
 }
 impl Services for Bus {
-    fn create_space(&mut self, acquired: &mut SpaceStages) -> Result<NvStatus, NvStatus> {
-        *acquired = self.partial_space;
+    fn create_space(&mut self) -> Result<NvStatus, NvStatus> {
         self.event("create", 0, self.case.create)?;
-        if self.case.create == 0 {
-            acquired.instance = true;
-            acquired.space = true;
-            acquired.pinned = true;
-        }
         Ok(NvStatus(self.case.create))
     }
     fn map_image(&mut self) -> Result<NvStatus, NvStatus> {
@@ -537,143 +529,152 @@ fn retire_resources_success_then_restore_irq_failure_retries_to_ok() {
 }
 
 #[test]
-fn partial_create_space_failure_retires_only_acquired_stages_in_finish() {
+fn prepare_mc_pri_fault_and_bus_loss_fail_closed_without_writes() {
+    let invalid = Error::Service(crate::rmapi::status::INVALID_STATE);
     let loader = boot::Loader::new(&[0; 256], 0, 64).unwrap();
 
-    // Case 1: executed error after acquiring instance + space (not pinned).
-    let mut bus = Bus::new(CASES[2]);
-    bus.partial_space = SpaceStages {
-        instance: true,
-        space: true,
-        pinned: false,
+    let assert_prepare_mc_fault = |case: Case,
+                                   reg: u32,
+                                   bad: u32,
+                                   expected_events: &[(String, u32, u32)],
+                                   check_reg_unchanged: bool| {
+        let mut bus = Bus::new(case);
+        bus.registers.insert(reg, bad);
+        let mut state = State::new();
+        assert_eq!(
+            run(
+                &mut bus,
+                &mut state,
+                &mut control::ResetFields::default(),
+                inputs(),
+                &mapping(),
+                &descriptor(),
+                &loader
+            ),
+            Err(invalid)
+        );
+        assert_eq!(bus.events.as_slice(), expected_events);
+        if check_reg_unchanged {
+            assert_eq!(bus.registers[&reg], bad);
+        }
+        assert!(state.submitted);
+        assert!(state.saved_irq.is_none());
+        assert!(!state.irq_restored);
+        assert_eq!(state.reset, [None; 3]);
+        assert_eq!(state.finish(&mut bus), Err(Error::State));
+        assert_eq!(bus.events.len(), expected_events.len());
     };
+
+    // `0x80` branch decision: `0xbadf_5070` passes `(v ^ 0x70) & 0x70 == 0` raw.
+    for bad in [0xbadf_5070, 0xbad0_0000, u32::MAX] {
+        assert_prepare_mc_fault(
+            CASES[0],
+            0x80,
+            bad,
+            &[(String::from("r"), 0x80, bad)],
+            false,
+        );
+    }
+
+    // `0x20c` RMW branch (`0x80 = 0x70`): must never write fault word | 0x2000_000c.
+    for bad in [0xbadf_5040, 0xbad0_0001, u32::MAX] {
+        assert_prepare_mc_fault(
+            CASES[0],
+            0x20c,
+            bad,
+            &[
+                (String::from("r"), 0x80, 0x70),
+                (String::from("r"), 0x20c, bad),
+            ],
+            true,
+        );
+    }
+
+    // `0x20c` else/diagnostic branch (`0x80 = 0`): PRI fault and bus-loss fail closed.
+    for bad in [0xbadf_5040, 0xbad0_0002, u32::MAX] {
+        assert_prepare_mc_fault(
+            CASES[1],
+            0x20c,
+            bad,
+            &[
+                (String::from("r"), 0x80, 0),
+                (String::from("r"), 0x20c, bad),
+            ],
+            false,
+        );
+    }
+
+    // Unexpected valid `0x20c` value in the else branch does not abort `prepare_mc`.
+    let mut bus = Bus::new(CASES[1]);
+    bus.registers.insert(0x20c, 0xdead_beef);
     let mut state = State::new();
-    let res = run(
-        &mut bus,
-        &mut state,
-        &mut control::ResetFields::default(),
-        inputs(),
-        &mapping(),
-        &descriptor(),
-        &loader,
+    assert_eq!(
+        run(
+            &mut bus,
+            &mut state,
+            &mut control::ResetFields::default(),
+            inputs(),
+            &mapping(),
+            &descriptor(),
+            &loader
+        ),
+        Ok(NvStatus::OK)
     );
-    assert_eq!(res, Err(Error::Executed(NvStatus(0x51))));
-    assert!(state.resources.instance && state.resources.space);
-    assert!(!state.resources.pinned && !state.resources.mapped && !state.resources.running);
-
-    let before = bus.events.len();
-    assert_eq!(state.finish(&mut bus), Ok(NvStatus::OK));
-    let retry = &bus.events[before..];
-    let destroy_pos = retry.iter().position(|e| e.0 == "destroy").unwrap();
-    let release_pos = retry.iter().position(|e| e.0 == "release").unwrap();
-    let irq_pos = retry
-        .iter()
-        .position(|e| *e == ("w".into(), boot::BASE + 4, 0x200))
-        .unwrap();
-    assert!(destroy_pos < release_pos && release_pos < irq_pos);
-    assert!(!retry.iter().any(|e| e.0 == "unpin" || e.0 == "unmap"));
-    assert!(!state.resources.instance && !state.resources.space);
-    assert_eq!(state.completion, Some(NvStatus::OK));
+    assert_eq!(
+        bus.events[..3],
+        [
+            (String::from("r"), 0x80, 0),
+            (String::from("r"), 0x20c, 0xdead_beef),
+            (String::from("r"), 0x200, 0x100),
+        ]
+    );
     assert!(state.irq_restored);
-
-    // Case 2: transport error inside create_space after acquiring instance only;
-    // run() restores the IRQ mask, and finish() still retires the leaked instance.
-    let mut probe = Bus::new(CASES[2]);
-    let mut probe_state = State::new();
-    let _ = run(
-        &mut probe,
-        &mut probe_state,
-        &mut control::ResetFields::default(),
-        inputs(),
-        &mapping(),
-        &descriptor(),
-        &loader,
-    );
-    let create_step = probe.events.iter().position(|e| e.0 == "create").unwrap() + 1;
-
-    let mut bus = Bus::new(CASES[0]);
-    bus.partial_space = SpaceStages {
-        instance: true,
-        space: false,
-        pinned: false,
-    };
-    bus.fail = Some(create_step);
-    let mut state = State::new();
-    let res = run(
-        &mut bus,
-        &mut state,
-        &mut control::ResetFields::default(),
-        inputs(),
-        &mapping(),
-        &descriptor(),
-        &loader,
-    );
-    assert_eq!(res, Err(Error::Service(NvStatus(0x40))));
-    assert!(state.resources.instance);
-    assert!(!state.resources.space && !state.resources.pinned && !state.resources.mapped);
-    assert!(state.irq_restored);
-
-    bus.fail = None;
-    let before = bus.events.len();
-    assert_eq!(state.finish(&mut bus), Ok(NvStatus::OK));
-    let retry = &bus.events[before..];
-    assert!(retry.iter().any(|e| e.0 == "release"));
-    assert!(!retry.iter().any(|e| e.0 == "destroy" || e.0 == "unpin"));
-    assert!(!state.resources.instance);
-    assert_eq!(state.completion, Some(NvStatus::OK));
 }
 
 #[test]
-fn early_service_error_with_restored_irq_completes_recovery_in_finish() {
+fn saved_irq_pri_fault_and_bus_loss_leave_saved_irq_none_and_skip_restore() {
+    let invalid = Error::Service(crate::rmapi::status::INVALID_STATE);
     let loader = boot::Loader::new(&[0; 256], 0, 64).unwrap();
+    for bad in [0xbadf_5040, 0xbad0_0000, u32::MAX] {
+        let mut bus = Bus::new(CASES[0]);
+        bus.registers.insert(boot::BASE + 4, bad);
+        let mut state = State::new();
+        assert_eq!(
+            run(
+                &mut bus,
+                &mut state,
+                &mut control::ResetFields::default(),
+                inputs(),
+                &mapping(),
+                &descriptor(),
+                &loader
+            ),
+            Err(invalid)
+        );
+        assert_eq!(
+            bus.events.last(),
+            Some(&(String::from("r"), boot::BASE + 4, bad))
+        );
+        assert!(state.submitted);
+        assert!(state.saved_irq.is_none());
+        assert!(!state.irq_restored);
+        assert!(state.binding.is_none());
+        assert!(state.completion.is_none());
+        assert!(!state.resources.running);
+        assert!(!state.resources.mapped);
+        assert!(!state.resources.pinned);
+        assert!(!state.resources.space);
+        assert!(!state.resources.instance);
+        assert_eq!(bus.registers[&(boot::BASE + 4)], bad);
+        assert!(!bus.events.iter().any(|e| e.0 == "create" || e.0 == "map"));
+        assert!(!bus
+            .events
+            .iter()
+            .any(|e| e.0 == "w" && e.1 == boot::BASE + 4));
 
-    // Unsubmitted state still rejects finish() with Error::State.
-    let mut idle_bus = Bus::new(CASES[0]);
-    let mut unsubmitted = State::new();
-    assert_eq!(unsubmitted.finish(&mut idle_bus), Err(Error::State));
-
-    // Find the event index of create_space and fail it with zero acquired stages.
-    let mut probe = Bus::new(CASES[2]);
-    let mut probe_state = State::new();
-    let _ = run(
-        &mut probe,
-        &mut probe_state,
-        &mut control::ResetFields::default(),
-        inputs(),
-        &mapping(),
-        &descriptor(),
-        &loader,
-    );
-    let create_step = probe.events.iter().position(|e| e.0 == "create").unwrap() + 1;
-
-    let mut bus = Bus::new(CASES[0]);
-    bus.fail = Some(create_step);
-    let mut state = State::new();
-    let res = run(
-        &mut bus,
-        &mut state,
-        &mut control::ResetFields::default(),
-        inputs(),
-        &mapping(),
-        &descriptor(),
-        &loader,
-    );
-    assert_eq!(res, Err(Error::Service(NvStatus(0x40))));
-    assert!(state.submitted);
-    assert!(state.irq_restored);
-    assert!(state.completion.is_none());
-    assert!(
-        !state.resources.instance
-            && !state.resources.space
-            && !state.resources.pinned
-            && !state.resources.mapped
-            && !state.resources.running
-    );
-
-    // Calling finish() recognizes this submitted, resource-free, mask-restored state
-    // as completed recovery instead of looping on Error::State.
-    bus.fail = None;
-    assert_eq!(state.finish(&mut bus), Ok(NvStatus::OK));
-    assert_eq!(state.completion, Some(NvStatus::OK));
-    assert_eq!(state.finish(&mut bus), Ok(NvStatus::OK));
+        let before = bus.events.len();
+        assert_eq!(state.finish(&mut bus), Err(Error::State));
+        assert_eq!(state.restore_irq(&mut bus), Ok(()));
+        assert_eq!(bus.events.len(), before);
+    }
 }

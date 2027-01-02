@@ -6,19 +6,8 @@
 //!   `0x630` `_nv017819rm` (`0x88a10` substate timing + `0x88a20[0]` trigger/poll).
 //! - OBJFB (`_nv005936rm`): `0x6d0` `_nv045584rm` (unicast `0x900000 + fbp*0x4000`,
 //!   broadcast `0x9a0000`), `0x790` `_nv045532rm` (per-active-FBP `0x50` rank `[12:8]`).
-//!
-//! ## Failure recovery (SD-5070)
-//!
-//! Stock sets the trigger unconditionally and leaves partial writes in place on failure.
-//! Here a busy trigger is rejected before writing the timing register, so the journal
-//! cannot save and later reassert an active trigger. On failure we attempt to restore
-//! saved register values in reverse first-touch order and report failed restorations.
-//! Restoring those words does not re-trigger a completed latch. Whether it cancels a
-//! pending handshake or restores the previous hardware timings is unverified.
-//!
-//! See the [shared core SD-5070 record](https://github.com/nvdriver/nvdriver/blob/3c8a46f5a75d86f0e4883e4a68c7f191528983e7/docs/STOCK_DIVERGENCES.md#sd-5070-gp104-mclk-substate-busy-trigger-guard-and-reverse-order-rollback).
 
-use super::bar0_poll::{read32_checked, Wait, WaitError};
+use super::bar0_poll::{poll_register, read32_checked};
 use super::gp106_mclk::{
     latch_rmw, substate_timing_value, CLOCK_LATCH_RMW, CLOCK_RESTORE_RMW, LATCH_SUBSTATE_88A10,
     LATCH_SUBSTATE_88A20, SUBSTATE_TIMING_FIELDS, SUBSTATE_TIMING_P8_FIELDS,
@@ -201,7 +190,7 @@ impl RollbackLog {
 
     fn rollback<R: RegisterIo>(&self, io: &mut R, orig: NvStatus) -> Gp104LatchError {
         // stock divergence SD-5070: stock keeps partial writes on failure; this restores
-        // journaled writes in reverse order. See the module notes on failure recovery.
+        // journaled writes in reverse order. See docs/STOCK_DIVERGENCES.md.
         let mut err = Gp104LatchError::clean(orig);
         for &(addr, prev) in self.entries.iter().take(self.len).rev() {
             if let Err(status) = io.write32(addr, prev) {
@@ -290,13 +279,14 @@ fn validate_substate_cfg(cfg: &Gp104LatchConfig) -> Result<(), NvStatus> {
 }
 
 // stock divergence SD-5070: stock `_nv017819rm` writes `0x88a20 | 1` without a busy check;
-// this fails closed with `INVALID_STATE` when `0x88a20[0]` is already set. See the module notes on SD-5070.
+// this fails closed with `INVALID_STATE` when `0x88a20[0]` is already set. See
+// docs/STOCK_DIVERGENCES.md.
 fn substate_step<R: RegisterIo, D: FnMut(u32)>(
     io: &mut R,
     log: &mut RollbackLog,
     cfg: &Gp104LatchConfig,
     f: (u32, u32, u32, u32),
-    mut delay: D,
+    delay: D,
 ) -> Result<u32, NvStatus> {
     let ctrl_before = read32_checked(io, LATCH_SUBSTATE_88A20)?;
     if (ctrl_before & SUBSTATE_TRIGGER_BIT) != 0 {
@@ -312,27 +302,20 @@ fn substate_step<R: RegisterIo, D: FnMut(u32)>(
         0,
         SUBSTATE_TRIGGER_BIT,
     )?;
-    Wait {
-        tries: cfg.poll_max_iters,
-        step_us: cfg.poll_delay_us,
-    }
-    .until(
+    poll_register(
         io,
-        |io| read32_checked(io, LATCH_SUBSTATE_88A20).map_err(WaitError::from),
-        |_, us| delay(us),
-        |w| w & SUBSTATE_TRIGGER_BIT == 0,
+        LATCH_SUBSTATE_88A20,
+        cfg.poll_max_iters,
+        cfg.poll_delay_us,
+        delay,
+        |w| (w & SUBSTATE_TRIGGER_BIT) == 0,
     )
-    .map_err(|err| match err {
-        WaitError::TimeOver(_) => crate::rmapi::status::TIMEOUT,
-        WaitError::Status(status) => status,
-        WaitError::ReadFailed(_) | WaitError::GpuGone => INVALID_STATE,
-    })
 }
 
 /// `_nv017819rm` (`0x10a330`, GP104 slot `0x630`): write `0x88a10`, trigger `0x88a20[0]`, and poll.
 ///
 /// Unlike stock `_nv017819rm`, this port first checks that `0x88a20[0]` is idle and rolls back
-/// journaled writes on failure (see SD-5070 in the module documentation).
+/// journaled writes on failure (stock divergence SD-5070; see `docs/STOCK_DIVERGENCES.md`).
 pub fn program_substate_timing<R: RegisterIo, D: FnMut(u32)>(
     io: &mut R,
     cfg: &Gp104LatchConfig,

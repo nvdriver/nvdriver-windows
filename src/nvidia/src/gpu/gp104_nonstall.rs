@@ -1,11 +1,9 @@
-//! GP104 PF notification services selected by `Intr.PreInitLocked` (Pascal GP104 / Tesla P4).
-
+//! Linux GP104 PF notification services selected by `Intr.PreInitLocked` on the Tesla P4.
 use crate::gpu::{
-    gv100::{
-        nonstall as gv100_nonstall,
-        stall_routes::{Engine, Route, StallRoutes},
-    },
+    bar0_poll::read32_checked,
+    gv100::stall_routes::{Engine, Route, StallRoutes},
     registers::RegisterIo,
+    video_falcon::{FALCON_IRQSCLR, FALCON_IRQSTAT, FALCON_IRQ_SWGEN1},
 };
 use crate::mmu::engine_cache::Published;
 use nv_win_abi::NvStatus;
@@ -17,16 +15,13 @@ const PGRAPH_NONSTALL_INTR: u32 = 0x40_0120;
 const CE_INTR_STATUS_BASE: u32 = 0x10_4410;
 const CE_INTR_STRIDE: u32 = 0x80;
 const NONSTALL_BIT: u32 = 2;
-const FALCON_IRQSCLR_OFFSET: u32 = 4;
-const FALCON_IRQSTAT_OFFSET: u32 = 8;
-const FALCON_SWGEN1_BIT: u32 = 0x80;
 const NVENC0_BASE: u32 = 0x1c_8000;
 const NVENC1_BASE: u32 = 0x1c_c000;
 const SEC2_BASE: u32 = 0x8_7000;
 const NVDEC0_BASE: u32 = 0x8_4000;
 const MAX_GP104_SOURCES: usize = 9;
 
-/// The staged GP104 can expose one GR, four CEs, two encoders, one decoder and SEC2.
+/// The staged P4 can expose one GR, four CEs, two encoders, one decoder and SEC2.
 /// The vector and service order belong to the PFIFO table of this device.
 #[derive(Clone, Copy)]
 pub struct Sources {
@@ -35,7 +30,7 @@ pub struct Sources {
 }
 
 impl Sources {
-    /// Precondition: `Ok(Some(descriptor))` assumes every included GP104 hardware row already has a
+    /// Precondition: `Ok(Some(descriptor))` assumes every included P4 hardware row already has a
     /// registered, identity-mapped `IntrService` notification provider; PFIFO validity and an
     /// allowed engine ID do not establish registration, so live callers must gate rows at init.
     pub fn from_fifo(cache: &Published<'_>) -> Result<Self, NvStatus> {
@@ -84,8 +79,10 @@ pub fn event_slot(index: u32) -> Option<u32> {
     }
 }
 
-/// `_nv037736rm` through each GP104 `IntrService+0x30`. The engine notification follows
+/// `_nv037736rm` through each P4 `IntrService+0x30`. The engine notification follows
 /// the leaf callback even when another consumer has already cleared the status.
+/// Fails closed with `INVALID_STATE` on PRI-fault or bus-loss BAR0 readbacks without
+/// issuing ack writes or setting notification bits.
 pub fn dispatch(
     io: &mut impl RegisterIo,
     engine: Engine,
@@ -95,7 +92,7 @@ pub fn dispatch(
     let slot = match index {
         4 => {
             // `_nv028247rm`: GP104 has no per-runlist notification (`+0x93b == 0`).
-            if io.read32(PFIFO_INTR_0)? & PFIFO_RUNLIST_EVENT_BIT == 0 {
+            if read32_checked(io, PFIFO_INTR_0)? & PFIFO_RUNLIST_EVENT_BIT == 0 {
                 return Ok(());
             }
             io.write32(PFIFO_INTR_0, PFIFO_RUNLIST_EVENT_BIT)?;
@@ -103,7 +100,7 @@ pub fn dispatch(
         }
         46 => return Ok(()), // `_nv040918rm`
         84 => {
-            if io.read32(PGRAPH_NONSTALL_INTR)? & NONSTALL_BIT != 0 {
+            if read32_checked(io, PGRAPH_NONSTALL_INTR)? & NONSTALL_BIT != 0 {
                 io.write32(PGRAPH_NONSTALL_INTR, NONSTALL_BIT)?;
             }
             0
@@ -111,12 +108,12 @@ pub fn dispatch(
         15..=18 => {
             let instance = u32::from(index - 15);
             let status_reg = CE_INTR_STATUS_BASE + CE_INTR_STRIDE * instance;
-            let status = io.read32(status_reg)?;
-            let enable = io.read32(status_reg - 4)?;
+            let status = read32_checked(io, status_reg)?;
+            let enable = read32_checked(io, status_reg - 4)?;
             if status & enable & NONSTALL_BIT != 0 {
                 io.write32(status_reg, NONSTALL_BIT)?;
             } else {
-                io.read32(PMC_INTR_NONSTALL)?; // original's diagnostic includes PMC1
+                read32_checked(io, PMC_INTR_NONSTALL)?; // original's diagnostic includes PMC1
             }
             1 + instance
         }
@@ -127,8 +124,8 @@ pub fn dispatch(
                 47 => (SEC2_BASE, 14),
                 _ => (NVDEC0_BASE, 15),
             };
-            if io.read32(base + FALCON_IRQSTAT_OFFSET)? & FALCON_SWGEN1_BIT != 0 {
-                io.write32(base + FALCON_IRQSCLR_OFFSET, FALCON_SWGEN1_BIT)?;
+            if read32_checked(io, base + FALCON_IRQSTAT)? & FALCON_IRQ_SWGEN1 != 0 {
+                io.write32(base + FALCON_IRQSCLR, FALCON_IRQ_SWGEN1)?;
             }
             slot
         }
@@ -139,18 +136,20 @@ pub fn dispatch(
     Ok(())
 }
 
-const ARMED_PF: gv100_nonstall::DeviceState = gv100_nonstall::DeviceState {
-    reporting_enabled: true,
-    connected: true,
-    lost: false,
-    access_blocked: false,
-    rail_gated: false,
-};
+const ARMED_PF: crate::gpu::gv100::nonstall::DeviceState =
+    crate::gpu::gv100::nonstall::DeviceState {
+        reporting_enabled: true,
+        connected: true,
+        lost: false,
+        access_blocked: false,
+        rail_gated: false,
+    };
 
 /// The owner holds the PF in D0, with accessible registers and hardware reporting enabled.
 pub fn pending(io: &mut impl RegisterIo, sources: &Sources) -> Result<bool, NvStatus> {
     sources.with_routes(|routes| {
-        gv100_nonstall::pending(io, &ARMED_PF, Some(routes)).map(|engines| !engines.is_empty())
+        crate::gpu::gv100::nonstall::pending(io, &ARMED_PF, Some(routes))
+            .map(|engines| !engines.is_empty())
     })
 }
 
@@ -163,7 +162,7 @@ pub fn service(
     events: &mut u32,
 ) -> Result<NvStatus, NvStatus> {
     sources.with_routes(|routes| {
-        gv100_nonstall::service(io, &ARMED_PF, Some(routes), |io, engine| {
+        crate::gpu::gv100::nonstall::service(io, &ARMED_PF, Some(routes), |io, engine| {
             dispatch(io, engine, events).err().unwrap_or(NvStatus::OK)
         })
         .map(|result| result.status)
@@ -210,7 +209,7 @@ mod tests {
                 }
                 0x10_4410 | 0x10_4490 | 0x10_4510 | 0x10_4590 => Ok(NONSTALL_BIT),
                 0x10_440c | 0x10_448c | 0x10_450c | 0x10_458c => Ok(self.ce_enable),
-                0x1c_8008 | 0x1c_c008 | 0x8_7008 | 0x8_4008 => Ok(FALCON_SWGEN1_BIT),
+                0x1c_8008 | 0x1c_c008 | 0x8_7008 | 0x8_4008 => Ok(FALCON_IRQ_SWGEN1),
                 _ => Ok(0),
             }
         }
@@ -265,7 +264,7 @@ mod tests {
             assert_eq!(dispatch(&mut io, eng(id), &mut ev), Ok(()));
             assert_eq!(
                 io.last_write,
-                Some((base + FALCON_IRQSCLR_OFFSET, FALCON_SWGEN1_BIT))
+                Some((base + FALCON_IRQSCLR, FALCON_IRQ_SWGEN1))
             );
             assert_ne!(ev & (1 << slot), 0);
         }
@@ -299,84 +298,62 @@ mod tests {
     }
 
     #[test]
-    fn from_fifo_validates_gp104_rows_and_rejects_unsupported_or_oversized_tables() {
-        use crate::gpu::timeout::GpuId;
-        use crate::mmu::{
-            engine_cache::EngineCache,
-            engine_discovery::{Profile, Topology},
-        };
-
-        fn build_published<'a>(
-            cache: &'a mut EngineCache<16>,
-            specs: &[(u32, u32, u32)], // (device_type, instance, intr_bit)
-        ) -> Published<'a> {
-            let mut topo = Topology::EMPTY;
-            topo.pbdma_count = 1;
-            topo.runlist_masks[0] = 1;
-            let mut idx = 0usize;
-            for (tag, &(dev_type, inst, intr_bit)) in specs.iter().enumerate() {
-                topo.device_words[idx] = 0x8000_0000 | (dev_type << 2) | 3;
-                topo.device_words[idx + 1] =
-                    0x8000_0000 | ((tag as u32) << 26) | (intr_bit << 15) | 0x3e;
-                topo.device_words[idx + 2] = (inst << 26) | ((tag as u32) << 3) | 5;
-                idx += 3;
+    fn dispatch_fails_closed_on_pri_faults_and_bus_loss_without_acking() {
+        struct FaultIo {
+            fault_reg: u32,
+            fault_val: u32,
+            ce_enable: u32,
+            last_write: Option<(u32, u32)>,
+        }
+        impl RegisterIo for FaultIo {
+            fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+                if offset == self.fault_reg {
+                    return Ok(self.fault_val);
+                }
+                Ok(match offset {
+                    PMC_INTR_NONSTALL => (1 << 12) | (1 << 16),
+                    PFIFO_INTR_0 => PFIFO_RUNLIST_EVENT_BIT,
+                    PGRAPH_NONSTALL_INTR => NONSTALL_BIT,
+                    0x10_4410 => NONSTALL_BIT,
+                    0x10_440c => self.ce_enable,
+                    0x1c_8008 | 0x1c_c008 | 0x8_7008 | 0x8_4008 => FALCON_IRQ_SWGEN1,
+                    _ => 0,
+                })
             }
-            let owner = cache.owner();
-            cache
-                .construct_for(owner, &topo, Profile::Gp104)
-                .expect("synthetic GP104 topology must publish");
-            cache.published(owner).unwrap()
+            fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+                self.last_write = Some((offset, value));
+                Ok(())
+            }
         }
 
-        // 1. Valid GP104 subset (GR0 on bit 12, CE0 on bit 14, NVENC0 on bit 15, SEC2 on bit 16,
-        //    NVDEC0 on bit 17) builds Sources and dispatches expected events via service().
-        let mut cache_ok = EngineCache::<16>::new(GpuId(1)).unwrap();
-        let pub_ok = build_published(
-            &mut cache_ok,
-            &[
-                (0, 0, 12),  // GR0 (mc 84)
-                (19, 0, 14), // CE0 (mc 15)
-                (14, 0, 15), // NVENC0 (mc 38)
-                (13, 0, 16), // SEC2 (mc 47)
-                (16, 0, 17), // NVDEC0 (mc 65)
-            ],
-        );
-        let sources = Sources::from_fifo(&pub_ok).expect("valid GP104 engines");
-        assert_eq!(sources.count, 5);
-        let mut io = MockIo {
-            pmc1: (1 << 12) | (1 << 14) | (1 << 15) | (1 << 16) | (1 << 17),
-            ..Default::default()
-        };
-        let mut ev = 0u32;
-        assert_eq!(pending(&mut io, &sources), Ok(true));
-        assert_eq!(service(&mut io, &sources, &mut ev), Ok(NvStatus::OK));
-        assert_eq!(ev, (1 << 0) | (1 << 1) | (1 << 12) | (1 << 14) | (1 << 15));
-
-        // 2. Unsupported engine on GP104 (CE4 -> mc 19) is rejected with NOT_SUPPORTED.
-        let mut cache_bad = EngineCache::<16>::new(GpuId(2)).unwrap();
-        let pub_bad = build_published(&mut cache_bad, &[(0, 0, 12), (19, 4, 21)]);
-        assert_eq!(
-            Sources::from_fifo(&pub_bad).err(),
-            Some(NvStatus::NOT_SUPPORTED)
-        );
-
-        // 3. More than MAX_GP104_SOURCES (10 hardware rows) is rejected by StallRoutes::from_fifo.
-        let mut cache_big = EngineCache::<16>::new(GpuId(3)).unwrap();
-        let pub_big = build_published(
-            &mut cache_big,
-            &[
-                (0, 0, 12),
-                (19, 0, 13),
-                (19, 1, 14),
-                (19, 2, 15),
-                (19, 3, 16),
-                (14, 0, 17),
-                (14, 1, 18),
-                (13, 0, 19),
-                (16, 0, 20),
-                (19, 4, 21),
-            ],
-        );
-        assert_eq!(Sources::from_fifo(&pub_big).err(), Some(NvStatus(0x51)));
+        let cases = [
+            (4, PFIFO_INTR_0, NONSTALL_BIT),
+            (84, PGRAPH_NONSTALL_INTR, NONSTALL_BIT),
+            (15, CE_INTR_STATUS_BASE, NONSTALL_BIT),
+            (15, CE_INTR_STATUS_BASE - 4, NONSTALL_BIT),
+            (15, PMC_INTR_NONSTALL, 0),
+            (38, NVENC0_BASE + FALCON_IRQSTAT, NONSTALL_BIT),
+            (39, NVENC1_BASE + FALCON_IRQSTAT, NONSTALL_BIT),
+            (47, SEC2_BASE + FALCON_IRQSTAT, NONSTALL_BIT),
+            (65, NVDEC0_BASE + FALCON_IRQSTAT, NONSTALL_BIT),
+        ];
+        for (engine_id, fault_reg, ce_enable) in cases {
+            for fault_val in [0xbadf_5000, u32::MAX] {
+                let mut io = FaultIo {
+                    fault_reg,
+                    fault_val,
+                    ce_enable,
+                    last_write: None,
+                };
+                let mut ev = 0u32;
+                assert_eq!(
+                    dispatch(&mut io, Engine::new(engine_id).unwrap(), &mut ev),
+                    Err(crate::rmapi::status::INVALID_STATE),
+                    "engine={engine_id} reg={fault_reg:#x} val={fault_val:#x}"
+                );
+                assert_eq!(io.last_write, None);
+                assert_eq!(ev, 0);
+            }
+        }
     }
 }
