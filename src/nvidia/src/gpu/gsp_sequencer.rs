@@ -3,7 +3,9 @@
 //!
 //! Ported from `nvdriver/src/nvidia/src/gpu/gsp_sequencer.rs` (`#![no_std]`, `#![forbid(unsafe_code)]`).
 
+use crate::gpu::bar0_poll::is_pri_fault_word;
 use crate::gpu::MmioAccess;
+use crate::rmapi::status::INVALID_STATE;
 use nv_win_abi::NvStatus;
 
 /// `rpc_run_cpu_sequencer_v17_00` fixed header size (`0x28` bytes, verified in `_nv041260rm` `[A]`).
@@ -130,9 +132,10 @@ fn execute_command(host: &mut impl SequencerHost, cmd: Command) -> Result<(), Nv
         Command::RegWrite { addr, val } => host.write32(addr, val),
         Command::RegModify { addr, mask, val } => {
             // Exact `_nv041260rm` semantics: `(~mask & cur) | val` (val is not masked).
+            // Fail closed on PRI faults / bus loss so corrupted words are never written back.
             let cur = host.read32(addr);
-            if cur == u32::MAX {
-                return Err(NvStatus::INSUFFICIENT_RESOURCES);
+            if is_pri_fault_word(cur) {
+                return Err(INVALID_STATE);
             }
             host.write32(addr, (cur & !mask) | val);
         }
@@ -154,8 +157,8 @@ fn execute_command(host: &mut impl SequencerHost, cmd: Command) -> Result<(), Nv
             let mut matched = false;
             loop {
                 let cur = host.read32(addr);
-                if cur == u32::MAX {
-                    return Err(NvStatus::INSUFFICIENT_RESOURCES);
+                if is_pri_fault_word(cur) {
+                    return Err(INVALID_STATE);
                 }
                 if (cur & mask) == val {
                     matched = true;
@@ -178,10 +181,8 @@ fn execute_command(host: &mut impl SequencerHost, cmd: Command) -> Result<(), Nv
             if index as usize >= REG_SAVE_AREA_LEN {
                 return Err(NvStatus::INVALID_ARGUMENT);
             }
+            // Keep raw read for `regSaveArea`: saved BAR0 words may legitimately equal any 32-bit pattern.
             let v = host.read32(addr);
-            if v == u32::MAX {
-                return Err(NvStatus::INSUFFICIENT_RESOURCES);
-            }
             host.store_reg(index, v)?;
         }
         Command::CoreReset => host.core_op(opcode::CORE_RESET)?,
@@ -373,5 +374,98 @@ mod tests {
             execute_stream(&mut host, &bad_store, 1),
             Err(NvStatus::INVALID_ARGUMENT)
         );
+    }
+
+    #[test]
+    fn reg_modify_and_reg_poll_fail_closed_on_pri_fault_and_bus_loss() {
+        use core::cell::Cell;
+
+        struct CountingHost {
+            read_val: u32,
+            writes: Vec<(u32, u32)>,
+            stored: [u32; REG_SAVE_AREA_LEN],
+            reads: Cell<u32>,
+            delays: u32,
+        }
+
+        impl MmioAccess for CountingHost {
+            fn read32(&self, _offset: u32) -> u32 {
+                self.reads.set(self.reads.get() + 1);
+                self.read_val
+            }
+            fn write32(&mut self, offset: u32, value: u32) {
+                self.writes.push((offset, value));
+            }
+        }
+
+        impl SequencerHost for CountingHost {
+            fn delay_us(&mut self, us: u32) {
+                self.delays += us;
+            }
+            fn store_reg(&mut self, index: u32, value: u32) -> Result<(), NvStatus> {
+                self.stored[index as usize] = value;
+                Ok(())
+            }
+            fn core_op(&mut self, _op: u32) -> Result<(), NvStatus> {
+                Ok(())
+            }
+        }
+
+        let push = |v: &mut Vec<u8>, w: u32| v.extend_from_slice(&w.to_le_bytes());
+
+        for bad in [u32::MAX, 0xbad0_0000, 0xbadf_5040] {
+            // 1. REG_MODIFY must return INVALID_STATE and issue zero BAR0 writes.
+            let mut modify_buf = Vec::new();
+            for w in [opcode::REG_MODIFY, 0x110040, 0x0000_00ff, 0x0000_005a] {
+                push(&mut modify_buf, w);
+            }
+            let mut host = CountingHost {
+                read_val: bad,
+                writes: Vec::new(),
+                stored: [0; REG_SAVE_AREA_LEN],
+                reads: Cell::new(0),
+                delays: 0,
+            };
+            assert_eq!(
+                execute_stream(&mut host, &modify_buf, 1),
+                Err(INVALID_STATE)
+            );
+            assert_eq!(host.reads.get(), 1);
+            assert!(host.writes.is_empty());
+
+            // 2. REG_POLL must fail immediately with INVALID_STATE and zero delay even when
+            // `(bad & mask) == val` (would falsely succeed) or when it differs (would spin until timeout).
+            for (mask, val) in [(0x0000_00ff, bad & 0x0000_00ff), (0x0000_00ff, 0x0000_005a)] {
+                let mut poll_buf = Vec::new();
+                for w in [opcode::REG_POLL, 0x110040, mask, val, 10_000, 0x65] {
+                    push(&mut poll_buf, w);
+                }
+                let mut host = CountingHost {
+                    read_val: bad,
+                    writes: Vec::new(),
+                    stored: [0; REG_SAVE_AREA_LEN],
+                    reads: Cell::new(0),
+                    delays: 0,
+                };
+                assert_eq!(execute_stream(&mut host, &poll_buf, 1), Err(INVALID_STATE));
+                assert_eq!(host.reads.get(), 1);
+                assert_eq!(host.delays, 0);
+            }
+
+            // 3. REG_STORE preserves raw values verbatim into regSaveArea.
+            let mut store_buf = Vec::new();
+            for w in [opcode::REG_STORE, 0x110040, 3] {
+                push(&mut store_buf, w);
+            }
+            let mut host = CountingHost {
+                read_val: bad,
+                writes: Vec::new(),
+                stored: [0; REG_SAVE_AREA_LEN],
+                reads: Cell::new(0),
+                delays: 0,
+            };
+            assert_eq!(execute_stream(&mut host, &store_buf, 1), Ok(1));
+            assert_eq!(host.stored[3], bad);
+        }
     }
 }

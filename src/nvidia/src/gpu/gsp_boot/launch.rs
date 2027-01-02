@@ -222,12 +222,23 @@ impl Launch<'_> {
         services.submit(io)?;
         // 140bb5340 and 140bb3250. Reporting is once per driver
         // lifetime, but scratch must still be read on every iteration.
+        let mut release_err = None;
         let release = wait(clock, self.interval_ns, || {
             if io.read32(FMC_ERROR) != 0 && !self.reported.swap(true, Ordering::Relaxed) {
                 Self::scratch(io, services);
             }
-            fsp::gsp_released(io)
+            match fsp::gsp_released(io) {
+                Ok(done) => done,
+                Err(status) => {
+                    release_err = Some(status);
+                    true
+                }
+            }
         });
+        let release = match release_err {
+            Some(status) => Err(status),
+            None => release,
+        };
         if let Err(status) = release {
             Self::scratch(io, services);
             if self.collect_on_timeout {

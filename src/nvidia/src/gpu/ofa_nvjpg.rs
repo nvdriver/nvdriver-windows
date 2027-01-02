@@ -4,6 +4,7 @@
 //! multi-instance `NVJPG` engine context & LS Falcon readiness for Ampere–Blackwell
 //! hardware optical flow and `nvJPEG` / DALI decode pipelines.
 
+use crate::gpu::bar0_poll::read32_checked_gpu_lost;
 use crate::gpu::registers::RegisterIo;
 use nv_win_abi::NvStatus;
 
@@ -54,11 +55,8 @@ impl MediaAccelState {
         if !self.ofa_enabled {
             return Ok(());
         }
-        let sctl = io.read32(NV_POFA_FALCON_BASE + FALCON_SCTL_OFF)?;
-        let idle = io.read32(NV_POFA_FALCON_BASE + FALCON_IDLESTATE_OFF)?;
-        if sctl == u32::MAX || idle == u32::MAX {
-            return Err(NvStatus(0x0f)); // NV_ERR_GPU_IS_LOST
-        }
+        let sctl = read32_checked_gpu_lost(io, NV_POFA_FALCON_BASE + FALCON_SCTL_OFF)?;
+        let idle = read32_checked_gpu_lost(io, NV_POFA_FALCON_BASE + FALCON_IDLESTATE_OFF)?;
         self.ofa_ls_ready = (sctl & FALCON_SCTL_LSMODE) != 0 && idle == 0;
         Ok(())
     }
@@ -150,5 +148,48 @@ mod tests {
         state.ofa_enabled = false;
         state.probe_hw(&mut regs).unwrap();
         assert!(!state.ofa_ls_ready);
+    }
+
+    #[test]
+    fn ofa_probe_fails_closed_on_bus_loss_and_pri_errors() {
+        struct ConstMediaRegs {
+            sctl: u32,
+            idle: u32,
+        }
+        impl RegisterIo for ConstMediaRegs {
+            fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+                match offset {
+                    x if x == NV_POFA_FALCON_BASE + FALCON_SCTL_OFF => Ok(self.sctl),
+                    x if x == NV_POFA_FALCON_BASE + FALCON_IDLESTATE_OFF => Ok(self.idle),
+                    _ => Ok(0),
+                }
+            }
+            fn write32(&mut self, _offset: u32, _value: u32) -> Result<(), NvStatus> {
+                Ok(())
+            }
+        }
+
+        let mut state = MediaAccelState::new();
+        for (word, expected) in [
+            (u32::MAX, crate::gpu::stage::GPU_IS_LOST),
+            (0xbad0_0000, crate::rmapi::status::INVALID_STATE),
+            (0xbadf_5040, crate::rmapi::status::INVALID_STATE),
+        ] {
+            state.ofa_ls_ready = true;
+            let mut sctl_fault = ConstMediaRegs {
+                sctl: word,
+                idle: 0,
+            };
+            assert_eq!(state.probe_hw(&mut sctl_fault), Err(expected));
+            assert!(!state.ofa_ls_ready);
+
+            state.ofa_ls_ready = true;
+            let mut idle_fault = ConstMediaRegs {
+                sctl: FALCON_SCTL_LSMODE,
+                idle: word,
+            };
+            assert_eq!(state.probe_hw(&mut idle_fault), Err(expected));
+            assert!(!state.ofa_ls_ready);
+        }
     }
 }

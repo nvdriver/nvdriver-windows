@@ -362,7 +362,7 @@ pub fn boot_gb202_fsp_and_gsp_rm<H: GspBootHost>(
 
     // 2. Program FBHUB sysmem flush & verify FSP boot complete, then submit FSP CoT packet.
     fsp::program_sysmem_flush(host, cfg.sysmem_flush_dma);
-    if !fsp::boot_complete(host) || !fsp::can_send(host) {
+    if !fsp::boot_complete(host)? || !fsp::can_send(host)? {
         return Err(NvStatus::STATE_IN_USE);
     }
 
@@ -391,7 +391,7 @@ pub fn boot_gb202_fsp_and_gsp_rm<H: GspBootHost>(
         host.step_device(cmdq_ring, msgq_ring);
     }
     let reply = fsp_reply.ok_or(NvStatus(0x65))?;
-    if reply.error != 0 || !fsp::gsp_released(host) {
+    if reply.error != 0 || !fsp::gsp_released(host)? {
         return Err(NvStatus::INVALID_DATA);
     }
 
