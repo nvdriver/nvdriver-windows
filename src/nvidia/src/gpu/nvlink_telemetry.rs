@@ -74,17 +74,32 @@ impl NvlinkLinkTelemetry {
 }
 
 /// Reads a 64-bit hardware counter (`HI`/`LO`) without 32-bit rollover tearing.
-/// Counter words are kept raw because live 32-bit halves can legitimately equal any bit pattern.
-fn read_counter64(io: &mut impl RegisterIo, lo_reg: u32, hi_reg: u32) -> Result<u64, NvStatus> {
+/// Counter words are kept raw because live 32-bit halves can legitimately equal any bit pattern;
+/// if a sampled word matches a PRI-fault or bus-loss pattern, `status_reg` is rechecked so a
+/// mid-read bus loss or PRI error fails closed without rejecting healthy traffic counters.
+fn read_counter64(
+    io: &mut impl RegisterIo,
+    lo_reg: u32,
+    hi_reg: u32,
+    status_reg: u32,
+) -> Result<u64, NvStatus> {
+    use super::bar0_poll::is_pri_fault_word;
     let hi1 = io.read32(hi_reg)?;
     let lo1 = io.read32(lo_reg)?;
     let hi2 = io.read32(hi_reg)?;
-    if hi1 == hi2 {
-        Ok(((hi1 as u64) << 32) | (lo1 as u64))
+    let (hi, lo) = if hi1 == hi2 {
+        (hi1, lo1)
     } else {
-        let lo2 = io.read32(lo_reg)?;
-        Ok(((hi2 as u64) << 32) | (lo2 as u64))
+        (hi2, io.read32(lo_reg)?)
+    };
+    if is_pri_fault_word(hi1)
+        || is_pri_fault_word(lo1)
+        || is_pri_fault_word(hi2)
+        || is_pri_fault_word(lo)
+    {
+        read32_checked_gpu_lost(io, status_reg)?;
     }
+    Ok(((hi as u64) << 32) | (lo as u64))
 }
 
 /// Reads live state, TX/RX throughput counters, and replay/CRC errors for GV100 link `0..6`.
@@ -96,10 +111,21 @@ pub fn read_gv100_link_telemetry(
         return Err(NvStatus(0x1f)); // NV_ERR_INVALID_ARGUMENT
     }
     let base = GV100_NVLDL_BASE + (link_id as u32) * GV100_NVLDL_STRIDE;
-    let state_word = read32_checked_gpu_lost(io, base + NVLDL_TOP_LINK_STATE)?;
+    let status_reg = base + NVLDL_TOP_LINK_STATE;
+    let state_word = read32_checked_gpu_lost(io, status_reg)?;
     let state_raw = (state_word & 0xff) as u8;
-    let tx_kib = read_counter64(io, base + NVLDL_TP_TX_DATA_LO, base + NVLDL_TP_TX_DATA_HI)?;
-    let rx_kib = read_counter64(io, base + NVLDL_TP_RX_DATA_LO, base + NVLDL_TP_RX_DATA_HI)?;
+    let tx_kib = read_counter64(
+        io,
+        base + NVLDL_TP_TX_DATA_LO,
+        base + NVLDL_TP_TX_DATA_HI,
+        status_reg,
+    )?;
+    let rx_kib = read_counter64(
+        io,
+        base + NVLDL_TP_RX_DATA_LO,
+        base + NVLDL_TP_RX_DATA_HI,
+        status_reg,
+    )?;
     let tx_err = read32_checked_gpu_lost(io, base + NVLDL_TX_ERROR_COUNT)?;
     let rx_err = read32_checked_gpu_lost(io, base + NVLDL_RX_ERROR_COUNT)?;
 

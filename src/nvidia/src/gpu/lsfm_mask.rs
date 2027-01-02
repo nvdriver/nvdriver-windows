@@ -451,7 +451,10 @@ pub fn acr_pre_init_locked(acr: &mut Acr, pmu: Option<&Pmu>) -> Result<bool, Err
 /// bits `23:20` ([`GP104_ACR_108_MASK`]) are non-zero. Stock stores that bit in
 /// `OBJACR+0x383`; this model has no such `Acr` field and only returns it.
 pub fn gp104_acr_slot_108<S: RegisterIo>(services: &mut S) -> Result<bool, NvStatus> {
-    Ok(services.read32(GP104_ACR_108_REGISTER)? & GP104_ACR_108_MASK != 0)
+    Ok(
+        super::bar0_poll::read32_checked(services, GP104_ACR_108_REGISTER)? & GP104_ACR_108_MASK
+            != 0,
+    )
 }
 
 /// GP104 `OBJACR+0x118` (`_nv016737rm`), the display-fuse gate stock's
@@ -469,13 +472,16 @@ pub fn gp104_acr_slot_108<S: RegisterIo>(services: &mut S) -> Result<bool, NvSta
 /// returns the word instead of the store (stock divergence SD-5144).
 pub fn gp104_acr_slot_118<S: RegisterIo>(services: &mut S) -> Result<Option<u32>, NvStatus> {
     if GP104_JTAG_108 {
-        services.read32(JTAG_REGISTER)?;
+        super::bar0_poll::read32_checked(services, JTAG_REGISTER)?;
     }
-    let fuse = services.read32(GP104_DISPLAY_FUSE_REGISTER)?;
+    let fuse = super::bar0_poll::read32_checked(services, GP104_DISPLAY_FUSE_REGISTER)?;
     if fuse & 1 != 0 {
         return Ok(None);
     }
-    Ok(Some(services.read32(GP104_DPU_BAR0_REGISTER)?))
+    Ok(Some(super::bar0_poll::read32_checked(
+        services,
+        GP104_DPU_BAR0_REGISTER,
+    )?))
 }
 
 /// GP104 `OBJACR PreInitLocked` (`_nv016961rm`) as far as `OBJACR+0x37b` is

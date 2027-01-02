@@ -305,6 +305,20 @@ fn gp104_acr_slot_108_masks_bits_23_20_and_orders_errors() {
         Err(Error::Provider(NvStatus::INVALID_ARGUMENT))
     );
 
+    // PCIe bus-loss (`u32::MAX`) and PRI-error (`0xbadf_*`) words fail closed as INVALID_STATE.
+    for fault in [u32::MAX, 0xbadf_000e] {
+        model.registers.insert(GP104_ACR_108_REGISTER, fault);
+        assert_eq!(
+            gp104_acr_slot_108(&mut model),
+            Err(crate::rmapi::status::INVALID_STATE)
+        );
+        assert_eq!(
+            acr_pre_init_locked_gp104(&mut model, &mut acr, None),
+            Err(Error::Provider(crate::rmapi::status::INVALID_STATE))
+        );
+        assert!(!acr.byte_37b);
+    }
+
     // Bits outside 23:20 do not set OBJACR+0x383; missing PMU disables ACR.
     // The headless display fuse lets the +0x118 gate pass without a DPU read.
     model.registers.insert(GP104_ACR_108_REGISTER, 0xff0f_ffff);
@@ -433,6 +447,36 @@ fn gp104_acr_slot_118_display_fuse_gate_and_dpu_read() {
             GP104_DPU_BAR0_REGISTER,
         ]
     );
+
+    // PRI-fault and bus-loss words on JTAG, display fuse, or DPU fail closed as INVALID_STATE.
+    for fault in [u32::MAX, 0xbadf_0001, 0xbad0_0000] {
+        let mut bad_jtag = Model::default();
+        bad_jtag.registers.insert(JTAG_REGISTER, fault);
+        bad_jtag.registers.insert(GP104_DISPLAY_FUSE_REGISTER, 1);
+        assert_eq!(
+            gp104_acr_slot_118(&mut bad_jtag),
+            Err(crate::rmapi::status::INVALID_STATE)
+        );
+
+        let mut bad_fuse = Model::default();
+        bad_fuse.registers.insert(JTAG_REGISTER, 0xa);
+        bad_fuse
+            .registers
+            .insert(GP104_DISPLAY_FUSE_REGISTER, fault);
+        assert_eq!(
+            gp104_acr_slot_118(&mut bad_fuse),
+            Err(crate::rmapi::status::INVALID_STATE)
+        );
+
+        let mut bad_dpu = Model::default();
+        bad_dpu.registers.insert(JTAG_REGISTER, 0xa);
+        bad_dpu.registers.insert(GP104_DISPLAY_FUSE_REGISTER, 0);
+        bad_dpu.registers.insert(GP104_DPU_BAR0_REGISTER, fault);
+        assert_eq!(
+            gp104_acr_slot_118(&mut bad_dpu),
+            Err(crate::rmapi::status::INVALID_STATE)
+        );
+    }
 }
 
 #[test]

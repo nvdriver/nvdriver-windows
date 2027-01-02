@@ -360,6 +360,33 @@ pub fn boot_selected_video_engines(
     boot_selected_video_engines_for_arch(io, 0x140, present)
 }
 
+/// Unrestricted concurrent NVENC sessions (no consumer GeForce 3/5/8 session cap).
+pub const NVENC_MAX_CONCURRENT_SESSIONS: u32 = 0xFFFF;
+
+/// Unrestricted NVENC concurrent session tracker (removes consumer GeForce 3/5/8 limit).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct NvencSessionTracker {
+    pub active_sessions: u32,
+}
+
+impl NvencSessionTracker {
+    pub const fn new() -> Self {
+        Self { active_sessions: 0 }
+    }
+
+    pub fn open_session(&mut self) -> Result<u32, NvStatus> {
+        if self.active_sessions >= NVENC_MAX_CONCURRENT_SESSIONS {
+            return Err(NvStatus::INSUFFICIENT_RESOURCES);
+        }
+        self.active_sessions += 1;
+        Ok(self.active_sessions)
+    }
+
+    pub fn close_session(&mut self) {
+        self.active_sessions = self.active_sessions.saturating_sub(1);
+    }
+}
+
 /// Structured outcome of servicing one host-routed Falcon interrupt
 /// (`_nv028741rm` -> `_nv028663rm`, shared by `gp104_nvenc` and `nvdec_gp104`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1025,5 +1052,16 @@ mod tests {
             }
             assert_eq!(io.writes.len(), 2);
         }
+    }
+
+    #[test]
+    fn nvenc_session_tracker_has_no_consumer_limit() {
+        let mut tracker = NvencSessionTracker::new();
+        for expected in 1..=64u32 {
+            assert_eq!(tracker.open_session(), Ok(expected));
+        }
+        assert_eq!(tracker.active_sessions, 64);
+        tracker.close_session();
+        assert_eq!(tracker.active_sessions, 63);
     }
 }
