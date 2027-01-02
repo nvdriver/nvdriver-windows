@@ -113,6 +113,7 @@ pub mod gp100_inforom;
 pub mod gp100_nonstall;
 pub mod gp100_operating_point;
 pub mod gp100_perf_tables;
+pub mod gp100_power_sensor;
 #[cfg(test)]
 mod gp100_rails_rom_tests;
 pub mod gp100_secure_boot;
@@ -128,6 +129,7 @@ pub mod gp104_ce;
 pub mod gp104_framebuffer;
 pub mod gp104_gr_boot;
 pub mod gp104_mclk;
+pub mod gp104_mclk_check;
 pub mod gp104_mclk_latch;
 pub mod gp104_nonstall;
 pub mod gp104_nvenc;
