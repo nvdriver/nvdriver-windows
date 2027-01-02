@@ -1,4 +1,5 @@
 //! Closed 580 PCI MSI-X admission before the GPU object is constructed.
+use crate::gpu::bar0_poll::is_pri_fault_word;
 use crate::gpu::registry_options::{assignments, parse_number, parse_pci_address, strip_spaces};
 use crate::hypervisor::HypervisorType;
 use crate::{gpu::gv100::load::access::PciAddress, hardware::BootRegisters};
@@ -40,10 +41,6 @@ pub trait Io {
     fn read32(&mut self, offset: u32) -> Result<u32, NvStatus>;
     fn delay_1ms(&mut self) -> Result<(), NvStatus>;
     fn boot_timeout(&mut self, last_progress: u8) -> Result<(), NvStatus>;
-}
-
-fn is_pri_fault_word(word: u32) -> bool {
-    word == u32::MAX || (word & 0xfff0_0000) == 0xbad0_0000
 }
 
 /// Original _nv031457rm and _nv030942rm. The caller supplies the actual

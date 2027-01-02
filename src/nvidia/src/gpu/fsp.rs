@@ -6,9 +6,11 @@
 
 pub mod transport;
 
+use super::bar0_poll::is_pri_fault_word;
 use crate::gpu::chip_arch::{ArchFamily, BootId};
 use crate::gpu::gsp_rpc::mctp_create_nvdm_header;
 use crate::gpu::MmioAccess;
+use crate::rmapi::status::INVALID_STATE;
 use nv_win_abi::NvStatus;
 
 /// `NV_THERM_I2CS_SCRATCH_FSP_BOOT_COMPLETE` (GB202).
@@ -465,17 +467,26 @@ pub struct FspReply {
 }
 
 impl CotChannel {
+    fn read32_checked(io: &impl MmioAccess, offset: u32) -> Result<u32, NvStatus> {
+        let v = io.read32(offset);
+        if is_pri_fault_word(v) {
+            return Err(INVALID_STATE);
+        }
+        Ok(v)
+    }
+
     /// Checks whether the COT peer (FSP on `GB20x`, FWSEC/SEC2 on `GB20B`/`GB20C`) finished secure boot.
-    pub fn boot_complete(&self, io: &impl MmioAccess) -> bool {
-        io.read32(self.boot_complete_reg) == self.boot_complete_val
+    pub fn boot_complete(&self, io: &impl MmioAccess) -> Result<bool, NvStatus> {
+        Ok(Self::read32_checked(io, self.boot_complete_reg)? == self.boot_complete_val)
     }
 
     /// Checks whether both EMEM queues are empty and the GPU still responds.
-    pub fn can_send(&self, io: &impl MmioAccess) -> bool {
-        let head = io.read32(self.queue_head);
-        head != u32::MAX
-            && head == io.read32(self.queue_tail)
-            && io.read32(self.msgq_head) == io.read32(self.msgq_tail)
+    pub fn can_send(&self, io: &impl MmioAccess) -> Result<bool, NvStatus> {
+        let head = Self::read32_checked(io, self.queue_head)?;
+        let tail = Self::read32_checked(io, self.queue_tail)?;
+        let msg_head = Self::read32_checked(io, self.msgq_head)?;
+        let msg_tail = Self::read32_checked(io, self.msgq_tail)?;
+        Ok(head == tail && msg_head == msg_tail)
     }
 
     /// Writes one packet into channel 0 EMEM and rings `QUEUE_TAIL` strictly before `QUEUE_HEAD`.
@@ -498,8 +509,8 @@ impl CotChannel {
     /// The caller must serialize receives. A refill with identical cursors and
     /// identical response words cannot be distinguished from the original reply.
     pub fn take_reply(&self, io: &mut impl MmioAccess) -> Result<Option<FspReply>, NvStatus> {
-        let head = io.read32(self.msgq_head);
-        let tail = io.read32(self.msgq_tail);
+        let head = Self::read32_checked(io, self.msgq_head)?;
+        let tail = Self::read32_checked(io, self.msgq_tail)?;
         if head == tail {
             return Ok(None);
         }
@@ -507,6 +518,7 @@ impl CotChannel {
         let mut w = [0u32; 5];
         if (20..=FSP_CHANNEL_BYTES).contains(&bytes) {
             io.write32(self.ememc, EMEMC_AINCR);
+            // Keep raw reads: EMEM carries binary NVDM/MCTP reply words that may equal any u32.
             for v in &mut w {
                 *v = io.read32(self.ememd);
             }
@@ -514,21 +526,24 @@ impl CotChannel {
         // Recheck the snapshot before acknowledging. A reset or a refill can
         // change the reply while we read EMEM, even with the same queue offsets.
         // NV_ERR_INVALID_STATE leaves the replacement available to the caller.
-        let stale = NvStatus(0x40);
-        if io.read32(self.msgq_head) != head || io.read32(self.msgq_tail) != tail {
-            return Err(stale);
+        if Self::read32_checked(io, self.msgq_head)? != head
+            || Self::read32_checked(io, self.msgq_tail)? != tail
+        {
+            return Err(INVALID_STATE);
         }
         if (20..=FSP_CHANNEL_BYTES).contains(&bytes) {
             io.write32(self.ememc, EMEMC_AINCR);
             for expected in w {
                 if io.read32(self.ememd) != expected {
-                    return Err(stale);
+                    return Err(INVALID_STATE);
                 }
             }
             // A refill can move either cursor during the second EMEM
             // pass even when all five response words are unchanged.
-            if io.read32(self.msgq_head) != head || io.read32(self.msgq_tail) != tail {
-                return Err(stale);
+            if Self::read32_checked(io, self.msgq_head)? != head
+                || Self::read32_checked(io, self.msgq_tail)? != tail
+            {
+                return Err(INVALID_STATE);
             }
         }
         // TAIL = HEAD: the packet was received (TAIL strictly before HEAD).
@@ -547,11 +562,11 @@ impl CotChannel {
     }
 }
 
-pub fn boot_complete(io: &impl MmioAccess) -> bool {
+pub fn boot_complete(io: &impl MmioAccess) -> Result<bool, NvStatus> {
     FSP_CHANNEL.boot_complete(io)
 }
 
-pub fn can_send(io: &impl MmioAccess) -> bool {
+pub fn can_send(io: &impl MmioAccess) -> Result<bool, NvStatus> {
     FSP_CHANNEL.can_send(io)
 }
 
@@ -563,9 +578,18 @@ pub fn take_reply(io: &mut impl MmioAccess) -> Result<Option<FspReply>, NvStatus
     FSP_CHANNEL.take_reply(io)
 }
 
-pub fn gsp_released(io: &impl MmioAccess) -> bool {
+/// `_kfspIsGspTargetMaskReleased`: the GSP's registers answer the CPU again (`0xbadf41xx` or 0
+/// while they are the FSP's alone). Other PRI errors and PCIe bus loss (`0xffff_ffff`) fail
+/// closed with `INVALID_STATE`.
+pub fn gsp_released(io: &impl MmioAccess) -> Result<bool, NvStatus> {
     let v = io.read32(NV_PGSP_FALCON_HWCFG2);
-    v != 0 && (v & 0xffff_ff00) != 0xbadf_4100
+    if v == 0 || (v & 0xffff_ff00) == 0xbadf_4100 {
+        return Ok(false);
+    }
+    if is_pri_fault_word(v) {
+        return Err(INVALID_STATE);
+    }
+    Ok(true)
 }
 
 #[cfg(test)]
@@ -968,13 +992,13 @@ mod tests {
         let ch = SEC2_GB20B_CHANNEL;
         let mut io = MockChannel::new(ch);
 
-        assert!(!ch.boot_complete(&io));
+        assert_eq!(ch.boot_complete(&io), Ok(false));
         io.regs.insert(PMC_SCRATCH_RESET_PLUS_2, 0xfe);
-        assert!(!ch.boot_complete(&io));
+        assert_eq!(ch.boot_complete(&io), Ok(false));
         io.regs.insert(PMC_SCRATCH_RESET_PLUS_2, FSP_BOOT_SUCCESS);
-        assert!(ch.boot_complete(&io));
+        assert_eq!(ch.boot_complete(&io), Ok(true));
 
-        assert!(ch.can_send(&io));
+        assert_eq!(ch.can_send(&io), Ok(true));
         let packet: Vec<u8> = (0..COT_PACKET_BYTES as u32).map(|b| b as u8).collect();
         ch.send(&mut io, &packet).unwrap();
         assert_eq!(io.regs[&SEC2_QUEUE_TAIL], COT_PACKET_BYTES as u32 - 4);
@@ -983,7 +1007,7 @@ mod tests {
             io.order[io.order.len() - 2..],
             [SEC2_QUEUE_TAIL, SEC2_QUEUE_HEAD]
         );
-        assert!(!ch.can_send(&io));
+        assert_eq!(ch.can_send(&io), Ok(false));
 
         // Nonzero msgq_head with u32 wraparound: head=0xffff_fff8, tail=0x8 => 20 bytes.
         io.emem = vec![
@@ -1074,5 +1098,40 @@ mod tests {
         let ad102 = BootId::decode(0x1920_00a1, 0x1920_00a1);
         assert!(!boots_through_cot(&ad102));
         assert_eq!(cot_channel_for_boot_id(&ad102), None);
+    }
+
+    #[test]
+    fn cot_channel_and_gsp_released_fail_closed_on_pri_fault_and_bus_loss() {
+        for bad in [u32::MAX, 0xbad0_0000, 0xbadf_5040] {
+            let mut io = MockChannel::new(FSP_CHANNEL);
+            io.regs.insert(THERM_FSP_BOOT_COMPLETE, bad);
+            assert_eq!(boot_complete(&io), Err(INVALID_STATE));
+
+            // Even when all 4 cursors match the same PRI error word, can_send must fail closed.
+            for reg in [FSP_QUEUE_HEAD, FSP_QUEUE_TAIL, FSP_MSGQ_HEAD, FSP_MSGQ_TAIL] {
+                io.regs.insert(reg, bad);
+            }
+            assert_eq!(can_send(&io), Err(INVALID_STATE));
+
+            // take_reply must fail closed on PRI fault cursors without acknowledging.
+            io.order.clear();
+            assert_eq!(take_reply(&mut io), Err(INVALID_STATE));
+            assert!(io.order.is_empty());
+
+            // gsp_released fails closed on non-target-mask PRI faults and bus loss.
+            io.regs.insert(NV_PGSP_FALCON_HWCFG2, bad);
+            assert_eq!(gsp_released(&io), Err(INVALID_STATE));
+        }
+
+        // Target-mask hold (0xbadf_41xx) and zero remain Ok(false); valid HWCFG2 returns Ok(true).
+        let mut io = MockChannel::new(FSP_CHANNEL);
+        io.regs.insert(NV_PGSP_FALCON_HWCFG2, 0);
+        assert_eq!(gsp_released(&io), Ok(false));
+        io.regs.insert(NV_PGSP_FALCON_HWCFG2, 0xbadf_4100);
+        assert_eq!(gsp_released(&io), Ok(false));
+        io.regs.insert(NV_PGSP_FALCON_HWCFG2, 0xbadf_41fe);
+        assert_eq!(gsp_released(&io), Ok(false));
+        io.regs.insert(NV_PGSP_FALCON_HWCFG2, 0x2000_0001);
+        assert_eq!(gsp_released(&io), Ok(true));
     }
 }

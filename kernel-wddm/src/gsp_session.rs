@@ -2192,34 +2192,66 @@ impl GspRuntimeSession {
     ) -> Result<(), NvStatus> {
         // 10. Wait for FSP secure boot complete & queue idle, then submit 868B `NVDM_TYPE_COT`.
         let dl_fsp = now_us().saturating_add(5_000_000);
-        while !fsp::boot_complete(bar0) {
-            if now_us() >= dl_fsp {
-                klog::record(
-                    b"GspFspTo",
-                    u64::from(bar0.read32(fsp::THERM_FSP_BOOT_COMPLETE)),
-                    0,
-                    0,
-                    0,
-                );
-                self.release_dma();
-                return Err(NvStatus::TIMEOUT);
+        loop {
+            match fsp::boot_complete(bar0) {
+                Ok(true) => break,
+                Ok(false) => {
+                    if now_us() >= dl_fsp {
+                        klog::record(
+                            b"GspFspTo",
+                            u64::from(bar0.read32(fsp::THERM_FSP_BOOT_COMPLETE)),
+                            0,
+                            0,
+                            0,
+                        );
+                        self.release_dma();
+                        return Err(NvStatus::TIMEOUT);
+                    }
+                    sleep_us(2_000);
+                }
+                Err(e) => {
+                    klog::record(
+                        b"GspFspErr",
+                        u64::from(e.0),
+                        u64::from(bar0.read32(fsp::THERM_FSP_BOOT_COMPLETE)),
+                        0,
+                        0,
+                    );
+                    self.release_dma();
+                    return Err(e);
+                }
             }
-            sleep_us(2_000);
         }
         let dl_can = now_us().saturating_add(1_000_000);
-        while !fsp::can_send(bar0) {
-            if now_us() >= dl_can {
-                klog::record(
-                    b"GspFspBsy",
-                    u64::from(bar0.read32(fsp::FSP_QUEUE_HEAD)),
-                    u64::from(bar0.read32(fsp::FSP_QUEUE_TAIL)),
-                    u64::from(bar0.read32(fsp::FSP_MSGQ_HEAD)),
-                    u64::from(bar0.read32(fsp::FSP_MSGQ_TAIL)),
-                );
-                self.release_dma();
-                return Err(NvStatus::STATE_IN_USE);
+        loop {
+            match fsp::can_send(bar0) {
+                Ok(true) => break,
+                Ok(false) => {
+                    if now_us() >= dl_can {
+                        klog::record(
+                            b"GspFspBsy",
+                            u64::from(bar0.read32(fsp::FSP_QUEUE_HEAD)),
+                            u64::from(bar0.read32(fsp::FSP_QUEUE_TAIL)),
+                            u64::from(bar0.read32(fsp::FSP_MSGQ_HEAD)),
+                            u64::from(bar0.read32(fsp::FSP_MSGQ_TAIL)),
+                        );
+                        self.release_dma();
+                        return Err(NvStatus::STATE_IN_USE);
+                    }
+                    sleep_us(1_000);
+                }
+                Err(e) => {
+                    klog::record(
+                        b"GspFspBsy",
+                        u64::from(e.0),
+                        u64::from(bar0.read32(fsp::FSP_QUEUE_HEAD)),
+                        u64::from(bar0.read32(fsp::FSP_MSGQ_HEAD)),
+                        0,
+                    );
+                    self.release_dma();
+                    return Err(e);
+                }
             }
-            sleep_us(1_000);
         }
 
         // 621.01 `kfspCreateAndPopulateCotPayload_GB202` (`0x140bb4218` + `0x140bb426f`):
@@ -2252,14 +2284,27 @@ impl GspRuntimeSession {
                 );
                 if r16.error == 0 {
                     let dl_c2 = now_us().saturating_add(1_000_000);
-                    while !fsp::can_send(bar0) && now_us() < dl_c2 {
-                        sleep_us(1_000);
+                    let mut c2_ready = false;
+                    while now_us() < dl_c2 {
+                        match fsp::can_send(bar0) {
+                            Ok(true) => {
+                                c2_ready = true;
+                                break;
+                            }
+                            Ok(false) => sleep_us(1_000),
+                            Err(e) => {
+                                self.release_dma();
+                                return Err(e);
+                            }
+                        }
                     }
-                    if let Ok(len20) = fsp::write_nvdm_byte_packet(
-                        &mut self.wire_buf[..16],
-                        fsp::NVDM_TYPE_FSP_R620_INIT,
-                        1,
-                    ) && fsp::send(bar0, &self.wire_buf[..len20]).is_ok()
+                    if c2_ready
+                        && let Ok(len20) = fsp::write_nvdm_byte_packet(
+                            &mut self.wire_buf[..16],
+                            fsp::NVDM_TYPE_FSP_R620_INIT,
+                            1,
+                        )
+                        && fsp::send(bar0, &self.wire_buf[..len20]).is_ok()
                     {
                         let dl20 = now_us().saturating_add(1_000_000);
                         while now_us() < dl20 {
@@ -2283,8 +2328,15 @@ impl GspRuntimeSession {
             }
         }
         let dl_can_cot = now_us().saturating_add(1_000_000);
-        while !fsp::can_send(bar0) && now_us() < dl_can_cot {
-            sleep_us(1_000);
+        while now_us() < dl_can_cot {
+            match fsp::can_send(bar0) {
+                Ok(true) => break,
+                Ok(false) => sleep_us(1_000),
+                Err(e) => {
+                    self.release_dma();
+                    return Err(e);
+                }
+            }
         }
 
         // 621.01 `kfspCreateAndPopulateCotPayload_GB202` (`0x140bb43f7..0x140bb4607`):
@@ -2369,12 +2421,21 @@ impl GspRuntimeSession {
 
         // 11. Wait for GSP target mask release & FMC BCR boot completion.
         let dl_rel = now_us().saturating_add(5_000_000);
-        while !fsp::gsp_released(bar0) {
-            if now_us() >= dl_rel {
-                self.log_hw_state(b"GspRelTo", bar0);
-                return Err(NvStatus::TIMEOUT);
+        loop {
+            match fsp::gsp_released(bar0) {
+                Ok(true) => break,
+                Ok(false) => {
+                    if now_us() >= dl_rel {
+                        self.log_hw_state(b"GspRelTo", bar0);
+                        return Err(NvStatus::TIMEOUT);
+                    }
+                    sleep_us(1_000);
+                }
+                Err(e) => {
+                    self.log_hw_state(b"GspRelErr", bar0);
+                    return Err(e);
+                }
             }
-            sleep_us(1_000);
         }
         let t_rel = now_us();
         let rel_mb0 = bar0.read32(NV_PGSP_FALCON_MAILBOX0);

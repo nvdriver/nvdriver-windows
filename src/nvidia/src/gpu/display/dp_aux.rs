@@ -2,7 +2,9 @@
 //!
 //! Ported from `nvdriver/src/nvidia/src/gpu/dp_aux.rs` (`#![no_std]`, `#![forbid(unsafe_code)]`).
 
+use crate::gpu::bar0_poll::is_pri_fault_word;
 use crate::gpu::MmioAccess;
+use crate::rmapi::status::INVALID_STATE;
 use nv_win_abi::NvStatus;
 
 pub const NV_PMGR_DP_AUX_BASE: u32 = 0x0000_e400;
@@ -40,23 +42,31 @@ impl DpcdCaps {
 }
 
 fn dp_aux_wait_complete(io: &impl MmioAccess, base: u32) -> Result<(), NvStatus> {
+    let mut completed = false;
     for _ in 0..256 {
         let ctrl = io.read32(base + DP_AUX_CTRL);
-        if ctrl == u32::MAX {
-            return Err(NvStatus::INSUFFICIENT_RESOURCES);
+        if is_pri_fault_word(ctrl) {
+            return Err(INVALID_STATE);
         }
         if (ctrl & DP_AUX_CTRL_TRANSACTREQ) == 0 {
-            let stat = io.read32(base + DP_AUX_STAT);
-            if (stat & DP_AUX_STAT_TIMEOUT) != 0 {
-                return Err(NvStatus::TIMEOUT);
-            }
-            if (stat & DP_AUX_STAT_REPLY_MASK) != DP_AUX_STAT_REPLY_ACK {
-                return Err(NvStatus::INVALID_DATA);
-            }
-            return Ok(());
+            completed = true;
+            break;
         }
     }
-    Err(NvStatus::TIMEOUT)
+    if !completed {
+        return Err(NvStatus::TIMEOUT);
+    }
+    let stat = io.read32(base + DP_AUX_STAT);
+    if is_pri_fault_word(stat) {
+        return Err(INVALID_STATE);
+    }
+    if (stat & DP_AUX_STAT_TIMEOUT) != 0 {
+        return Err(NvStatus::TIMEOUT);
+    }
+    if (stat & DP_AUX_STAT_REPLY_MASK) != DP_AUX_STAT_REPLY_ACK {
+        return Err(NvStatus::INVALID_DATA);
+    }
+    Ok(())
 }
 
 pub fn dp_aux_read(
@@ -125,5 +135,73 @@ pub fn is_link_trained(lane_count: u8, lane0_1: u8, lane2_3: u8, align_status: u
                 && ((lane2_3 >> 4) & mask) == mask
         }
         _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use core::cell::Cell;
+
+    struct FaultMmio {
+        ctrl: u32,
+        stat: u32,
+        data: u32,
+        ctrl_reads: Cell<u32>,
+        stat_reads: Cell<u32>,
+        data_reads: Cell<u32>,
+    }
+
+    impl MmioAccess for FaultMmio {
+        fn read32(&self, offset: u32) -> u32 {
+            match offset {
+                x if x == NV_PMGR_DP_AUX_BASE + DP_AUX_CTRL => {
+                    self.ctrl_reads.set(self.ctrl_reads.get() + 1);
+                    self.ctrl
+                }
+                x if x == NV_PMGR_DP_AUX_BASE + DP_AUX_STAT => {
+                    self.stat_reads.set(self.stat_reads.get() + 1);
+                    self.stat
+                }
+                x if x == NV_PMGR_DP_AUX_BASE + DP_AUX_DATA_IN_0 => {
+                    self.data_reads.set(self.data_reads.get() + 1);
+                    self.data
+                }
+                _ => 0,
+            }
+        }
+        fn write32(&mut self, _offset: u32, _value: u32) {}
+    }
+
+    #[test]
+    fn display_dp_aux_fails_closed_on_pri_fault_and_bus_loss() {
+        for bad in [u32::MAX, 0xbad0_0000, 0xbadf_5000, 0xbadf_5040] {
+            let mut io = FaultMmio {
+                ctrl: bad,
+                stat: DP_AUX_STAT_REPLY_ACK,
+                data: 0x1234_5678,
+                ctrl_reads: Cell::new(0),
+                stat_reads: Cell::new(0),
+                data_reads: Cell::new(0),
+            };
+            let mut out = [0u8; 4];
+            assert_eq!(dp_aux_read(&mut io, 0, 0, &mut out), Err(INVALID_STATE));
+            assert_eq!(io.ctrl_reads.get(), 1);
+            assert_eq!(io.stat_reads.get(), 0);
+            assert_eq!(io.data_reads.get(), 0);
+
+            let mut io = FaultMmio {
+                ctrl: 0,
+                stat: bad,
+                data: 0x1234_5678,
+                ctrl_reads: Cell::new(0),
+                stat_reads: Cell::new(0),
+                data_reads: Cell::new(0),
+            };
+            assert_eq!(dp_aux_read(&mut io, 0, 0, &mut out), Err(INVALID_STATE));
+            assert_eq!(io.ctrl_reads.get(), 1);
+            assert_eq!(io.stat_reads.get(), 1);
+            assert_eq!(io.data_reads.get(), 0);
+        }
     }
 }
