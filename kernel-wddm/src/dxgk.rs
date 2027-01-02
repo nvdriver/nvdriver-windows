@@ -3012,8 +3012,8 @@ unsafe fn start_runtime(
         #[inline(never)]
         fn ensure_ad10x_erot_grant(chip_id: u32, bar0: &mut MappedBar0) -> bool {
             use nv_win_core::gpu::ga10x_gsp::{
-                ad10x_erot_grant_wired, request_ad10x_erot_grant, ErotGrantError,
-                ErotGrantOutcome, EROT_GRANT_TIMEOUT_US,
+                ad10x_erot_grant_wired, request_ad10x_erot_grant, ErotGrantError, ErotGrantOutcome,
+                EROT_GRANT_TIMEOUT_US,
             };
             use nv_win_core::gpu::MmioAccess;
             if !ad10x_erot_grant_wired(chip_id) {
@@ -3100,8 +3100,11 @@ unsafe fn start_runtime(
                 ctx.adapter.bar0.size,
                 &prom_mmio,
             );
-            ctx.rm_server
-                .probe_gm107_rated_khz(identity.boot_id, ctx.adapter.bar0.size, &prom_mmio);
+            ctx.rm_server.probe_gm107_rated_khz(
+                identity.boot_id,
+                ctx.adapter.bar0.size,
+                &prom_mmio,
+            );
         } else {
             ctx.rm_server.reset_vbios_pwr_topology();
             ctx.rm_server.reset_vbios_pwr_equations();
