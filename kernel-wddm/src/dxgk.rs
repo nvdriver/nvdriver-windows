@@ -3019,9 +3019,10 @@ unsafe fn start_runtime(
             if !ad10x_erot_grant_wired(chip_id) {
                 return true;
             }
+            let bar0 = core::cell::RefCell::new(bar0);
             match request_ad10x_erot_grant(
-                |off| bar0.read32(off),
-                |off, val| bar0.write32(off, val),
+                |off| bar0.borrow().read32(off),
+                |off, val| bar0.borrow_mut().write32(off, val),
                 |cond| {
                     let dl = crate::gsp_session::now_us().saturating_add(EROT_GRANT_TIMEOUT_US);
                     loop {
