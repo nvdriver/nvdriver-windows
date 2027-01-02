@@ -30,6 +30,7 @@ use super::gp104_mclk::{
 use super::gp104_mclk_latch::{FBPA_RANK_FIELD_MASK, FBPA_RANK_P0_VALUE, FBPA_RANK_SAFE_VALUE};
 use super::gp106_mclk::LATCH_SUBSTATE_88A20;
 use super::registers::RegisterIo;
+use crate::rmapi::status::BUSY_RETRY;
 use nv_win_abi::NvStatus;
 
 /// BAR0 mirror of PCI config word 0 (`device << 16 | vendor`).
@@ -73,8 +74,10 @@ pub struct Snapshot {
 }
 
 impl Snapshot {
-    /// Reads every word once. A failed read fails the whole snapshot; PRI-fault words
-    /// are kept as read and refused later by [`preflight`].
+    /// Reads the snapshot and rechecks [`CLOCK_REGS`] so a concurrent clock switch
+    /// cannot mix words from two states. A failed read or mid-snapshot clock change
+    /// fails the whole snapshot; PRI-fault words are kept as read and refused later
+    /// by [`preflight`].
     pub fn read<R: RegisterIo>(io: &mut R) -> Result<Self, NvStatus> {
         let mut snap = Self {
             pci_id: io.read32(PCI_ID_MIRROR)?,
@@ -96,6 +99,11 @@ impl Snapshot {
             snap.fbpa_050[fbp] = io.read32(rank)?;
         }
         snap.substate_ctrl = io.read32(LATCH_SUBSTATE_88A20)?;
+        for (&reg, &first) in CLOCK_REGS.iter().zip(snap.clock.iter()) {
+            if io.read32(reg)? != first {
+                return Err(BUSY_RETRY);
+            }
+        }
         Ok(snap)
     }
 
@@ -107,13 +115,11 @@ impl Snapshot {
     }
 
     /// The live decode of the captured words ([`gm107_clock::live_mclk_state`]). The
-    /// decoder does not read the mux and PLL lock words, so a PRI-fault or bus-loss value
-    /// in either one refuses the sample here.
+    /// decoder does not read every captured word (such as `0x132034`, the mux, or the
+    /// PLL lock register, and on P8 the bypassed memory PLL), so a PRI-fault or
+    /// bus-loss value in any captured clock word refuses the sample here.
     pub fn clock_state(&self) -> Option<MemoryClockState> {
-        if [MEMORY_MUX, PLL_LOCK_STATUS]
-            .iter()
-            .any(|&reg| self.clock_reg(reg).is_none_or(is_pri_fault_word))
-        {
+        if self.clock.iter().any(|&word| is_pri_fault_word(word)) {
             return None;
         }
         gm107_clock::live_mclk_state(|reg| self.clock_reg(reg))
@@ -485,6 +491,9 @@ mod tests {
             (&[(PCI_ID_MIRROR, 0x1b80_10de)][..], Refusal::NotTeslaP4),
             (&[(0x13_2020, 0x2003_0000)], Refusal::ClockUndecodable),
             (&[(0x13_73f4, 0xbadf_1100)], Refusal::ClockUndecodable),
+            (&[(0x13_2034, 0xbadf_1100)], Refusal::ClockUndecodable),
+            (&[(0x13_2034, u32::MAX)], Refusal::ClockUndecodable),
+            (&[(0x13_2000, u32::MAX)], Refusal::ClockUndecodable),
             (&[(MEMORY_MUX, 0xbadf_1100)], Refusal::ClockUndecodable),
             (&[(PLL_LOCK_STATUS, u32::MAX)], Refusal::ClockUndecodable),
             (&[(0x90_4974, 0x31)], Refusal::TrainingNotClean),
@@ -513,8 +522,13 @@ mod tests {
         }
         let mut io = card(TESLA_P4_P0_PLL, FBPA_RANK_SAFE_VALUE);
         assert_eq!(check(&mut io, Ok(&t)).refusal, Some(Refusal::RankMismatch));
-        // At P0 too, an unreadable mux or lock word is no clear "already at P0".
-        for (reg, bad) in [(MEMORY_MUX, 0xbadf_1100), (PLL_LOCK_STATUS, u32::MAX)] {
+        // At P0 too, an unreadable SDM, mux or lock word is no clear "already at P0".
+        for (reg, bad) in [
+            (0x13_2034, 0xbadf_1100),
+            (0x13_2034, u32::MAX),
+            (MEMORY_MUX, 0xbadf_1100),
+            (PLL_LOCK_STATUS, u32::MAX),
+        ] {
             let mut io = card(TESLA_P4_P0_PLL, FBPA_RANK_P0_VALUE);
             io.regs.insert(reg, bad);
             let p = check(&mut io, Ok(&t));
@@ -580,6 +594,52 @@ mod tests {
         let mut end = start;
         end.substate_ctrl ^= 0x100;
         assert_eq!(end.first_difference(&start), Some(WORDS - 1));
+    }
+
+    #[test]
+    fn torn_clock_read_fails_the_snapshot() {
+        struct SwitchingIo {
+            inner: Io,
+            trigger_reg: u32,
+            trigger_hits: usize,
+            new_value: u32,
+        }
+
+        impl RegisterIo for SwitchingIo {
+            fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+                if offset == self.trigger_reg {
+                    self.trigger_hits += 1;
+                    if self.trigger_hits >= 2 {
+                        return Ok(self.new_value);
+                    }
+                }
+                self.inner.read32(offset)
+            }
+
+            fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+                self.inner.write32(offset, value)
+            }
+        }
+
+        let mut base = card(TESLA_P4_P8_PLL, FBPA_RANK_SAFE_VALUE);
+        let start = Snapshot::read(&mut base).unwrap();
+
+        for (reg, switched) in [
+            (0x13_73f4, TESLA_P4_P0_PLL.memory_source),
+            (0x13_2024, TESLA_P4_P0_PLL.reference_pll_coeff),
+            (0x13_2034, 0x0000_0001),
+            (MEMORY_MUX, 0x0000_0002),
+        ] {
+            let mut io = SwitchingIo {
+                inner: card(TESLA_P4_P8_PLL, FBPA_RANK_SAFE_VALUE),
+                trigger_reg: reg,
+                trigger_hits: 0,
+                new_value: switched,
+            };
+            let res = Snapshot::read(&mut io);
+            assert_eq!(res, Err(BUSY_RETRY), "{reg:#x}");
+            assert_eq!(teardown_note(&start, res), u32::MAX, "{reg:#x}");
+        }
     }
 
     #[test]
