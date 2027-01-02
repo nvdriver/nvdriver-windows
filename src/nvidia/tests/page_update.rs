@@ -1,5 +1,5 @@
 //! Offline traces for the 621.01 CPU update workers. No DMA or hardware.
-use nv_win_core::mmu::update::*;
+use nv_win_core::mmu::{pool::PoolPages, update::*};
 
 #[derive(Debug, Eq, PartialEq)]
 enum Event {
@@ -346,4 +346,94 @@ fn segment_resolution_keeps_the_extra_leaf_selector_distinct() {
     assert!(Segment::resolve(3, 2, 2, 1, 1).directory_local);
     assert_eq!(Segment::resolve(3, 2, 2, 1, 1).base, 0);
     assert!(!Segment::resolve(1, 2, 15, 1, 0).leaf_local);
+}
+
+/// The memory of an image as Vulkan maps it: 10000011h first, then 10000015h for colours and 10000005h for depth.
+#[test]
+fn images_of_vulkan_are_compressed_on_a_card() {
+    let image = |special| Placement {
+        kind: 6,
+        alternate_kind: 8,
+        alternate: true,
+        special,
+        ..Placement::default()
+    };
+    for special in [false, true] {
+        for (protection, kind) in [
+            (0, 8),
+            (0x1000_0005, 8),
+            (0x1000_0015, 8),
+            (0x1000_0001, 9),
+            (0x1000_0011, 9),
+            (0x1000_0009, 9),
+        ] {
+            let kind_of = |local| image(special).kind(Policy::CARD, local, 65536, protection);
+            assert_eq!(kind_of(true), kind, "{protection:x}");
+            assert_eq!(kind_of(false), 6, "{protection:x}");
+        }
+    }
+    let plain = Placement {
+        alternate: false,
+        ..image(true)
+    };
+    assert_eq!(plain.kind(Policy::CARD, true, 65536, 0x1000_0015), 6);
+}
+
+/// One pool of Vulkan with an image that is only sampled (10000011h) and a compressed one (10000015h), then a second view of both.
+#[test]
+fn a_pool_of_vulkan_has_plain_and_compressed_pages() {
+    let a = Placement {
+        kind: 6,
+        alternate_kind: 8,
+        alternate: true,
+        special: true,
+        ..Placement::default()
+    };
+    let (pages, pool) = (PoolPages::default(), Policy::CARD);
+    // Segment 2 is video memory.
+    let kinds = |u: Update, policy: Policy, pages: Option<&PoolPages>| {
+        let mut m = Memory {
+            primary: vec![p(0x41, 0x10)],
+            secondary: vec![p(0x441, 0x200)],
+            ..Memory::default()
+        };
+        u.write_pages(&mut m, 512, policy, Some(a), pages).unwrap();
+        m.events
+            .iter()
+            .filter_map(|e| match e {
+                Write(_, v) if v & 1 != 0 => Some(v >> 8 & 15),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    let leaf = |offset: u64, protection: u64| Update {
+        flags: 9,
+        allocation_offset: offset,
+        protection,
+        ..update(Level::Leaf, 2)
+    };
+    let (plain, packed, view) = (0x1000_0011, 0x1000_0015, 0x1000_0009);
+    assert_eq!(kinds(leaf(0, plain), pool, Some(&pages)), [6, 6]);
+    assert_eq!(kinds(leaf(0x1_0000, packed), pool, Some(&pages)), [8, 8]);
+    assert_eq!(kinds(leaf(0, view), pool, Some(&pages)), [6, 6]);
+    assert_eq!(kinds(leaf(0x1_0000, view), pool, Some(&pages)), [9, 9]);
+    // Where Windows moves memory, all of it is mapped alike, and that decides nothing.
+    let windows = Policy {
+        system: true,
+        ..pool
+    };
+    assert_eq!(kinds(leaf(0x2_0000, 0), windows, Some(&pages)), [9, 9]);
+    assert_eq!(kinds(leaf(0x2_0000, plain), pool, Some(&pages)), [6, 6]);
+    // Without page states nothing is compressed.
+    assert_eq!(kinds(leaf(0x1_0000, packed), pool, None), [6, 6]);
+    // A page of 2 MiB.
+    let large = |offset: u64, protection: u64| Update {
+        flags: 1,
+        allocation_offset: offset,
+        protection,
+        ..update(Level::Middle, 1)
+    };
+    assert_eq!(kinds(large(0x20_0000, packed), pool, Some(&pages)), [8]);
+    assert_eq!(kinds(leaf(0x3f_0000, view), pool, Some(&pages)), [9, 9]);
+    assert_eq!(kinds(large(0x40_0000, plain), pool, Some(&pages)), [6]);
 }

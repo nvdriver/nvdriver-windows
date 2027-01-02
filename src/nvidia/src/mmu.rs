@@ -47,6 +47,7 @@ pub mod mmu_recovery;
 pub mod nbsi_prefix;
 pub mod page_table;
 pub mod placement;
+pub mod pool;
 pub mod pramin;
 pub mod process;
 pub mod progress;
