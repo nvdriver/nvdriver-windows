@@ -2879,6 +2879,45 @@ pub(crate) mod tests {
             assert_eq!(buf[0x99..0x9c], [0xa5; 3], "nvlink {nvlink} count {count}");
         }
 
+        // Allowed PCIe BAR1 P2P with and without atomics: status byte +0x93 clears to 0
+        // when FORCE_P2P_ATOMICS_BIT is set, and padding +0x99..+0x9c stays untouched.
+        struct TwoGpusPcieAllowed {
+            force_p2p: u32,
+        }
+        impl SystemView for TwoGpusPcieAllowed {
+            fn probed(&self, index: usize) -> Option<ProbedGpu> {
+                TwoGpusNoPcie { nvlink: false }.probed(index)
+            }
+            fn attached(&self, index: usize) -> Option<AttachedGpu> {
+                TwoGpusNoPcie { nvlink: false }.attached(index)
+            }
+            fn imex_channel_count(&self) -> u32 {
+                0
+            }
+            fn force_p2p(&self) -> u32 {
+                self.force_p2p
+            }
+            fn pcie_p2p_status(&self, _local: u32, _remote: u32) -> PcieP2pStatus {
+                PcieP2pStatus::Allowed
+            }
+        }
+        for (force_p2p, expect_caps, expect_atomics_status) in
+            [(0u32, 0x47u32, 5u8), (FORCE_P2P_ATOMICS_BIT, 0x57u32, 0u8)]
+        {
+            let mut buf = [0xa5u8; 8348];
+            put(&mut buf, 0, 0x0100);
+            put(&mut buf, 4, 0x0200);
+            put(&mut buf, 0x80, 2);
+            assert_eq!(
+                p2p_get_caps_v2(&TwoGpusPcieAllowed { force_p2p }, &mut buf),
+                status::OK
+            );
+            assert_eq!(get(&buf, 0x84), expect_caps);
+            assert_eq!(buf[0x93], expect_atomics_status);
+            assert!(buf[0x90..0x99].iter().all(|&byte| byte != 0xa5));
+            assert_eq!(buf[0x99..0x9c], [0xa5; 3], "force_p2p {force_p2p:#x}");
+        }
+
         let mut mat = [0u8; 1352];
         put(&mut mat, 0, 2);
         put(&mut mat, 4, 0);

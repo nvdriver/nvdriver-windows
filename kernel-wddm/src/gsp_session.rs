@@ -72,7 +72,7 @@ pub static REPLY_SPIN_US: AtomicU32 = AtomicU32::new(nv_win_core::gpu::reply_wai
 /// IRQL-safe microsecond delay: uses `ntoskrnl.exe!KeDelayExecutionThread` at `PASSIVE_LEVEL`
 /// and a bounded timestamp spin-wait at `>= DISPATCH_LEVEL`.
 #[inline(never)]
-fn sleep_us(us: u64) {
+pub(crate) fn sleep_us(us: u64) {
     if us <= 500 || crate::sync::SpinLock::at_or_above_dpc() {
         let mut rem = us.min(500) as u32;
         while rem > 0 {
@@ -90,7 +90,7 @@ fn sleep_us(us: u64) {
 
 /// Returns current kernel interrupt time in microseconds (`ntoskrnl.exe!KeQueryUnbiasedInterruptTime`).
 #[inline]
-fn now_us() -> u64 {
+pub(crate) fn now_us() -> u64 {
     unsafe { KeQueryUnbiasedInterruptTime() / 10 }
 }
 

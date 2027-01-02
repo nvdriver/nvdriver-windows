@@ -3009,36 +3009,98 @@ unsafe fn start_runtime(
             }
         }
 
-        let mut prom_buf = PromPoolBuf::alloc();
-        let prom_mmio =
-            nv_win_core::rmapi::prom_copy::PromMmio::new(&ctx.bar0_map, prom_buf.copy());
-        ctx.adapter.probe_vbios_version(&prom_mmio);
-        ctx.rm_server
-            .probe_vbios_mobile(ctx.adapter.bar0.size, &prom_mmio);
-        ctx.rm_server
-            .probe_vbios_volt_devices(ctx.adapter.bar0.size, &prom_mmio);
-        ctx.rm_server
-            .probe_vbios_volt_policies(ctx.adapter.bar0.size, &prom_mmio);
-        ctx.rm_server
-            .probe_vbios_volt_rail_mask(ctx.adapter.bar0.size, &prom_mmio);
-        ctx.rm_server
-            .probe_vbios_pwr_devices(ctx.adapter.bar0.size, &prom_mmio);
-        if matches!(
-            identity.arch_family,
-            nv_win_core::gpu::chip_arch::ArchFamily::Maxwell1
-                | nv_win_core::gpu::chip_arch::ArchFamily::Maxwell2
-                | nv_win_core::gpu::chip_arch::ArchFamily::Pascal
-        ) {
+        #[inline(never)]
+        fn ensure_ad10x_erot_grant(chip_id: u32, bar0: &mut MappedBar0) -> bool {
+            use nv_win_core::gpu::ga10x_gsp::{
+                ad10x_erot_grant_wired, request_ad10x_erot_grant, ErotGrantError,
+                ErotGrantOutcome, EROT_GRANT_TIMEOUT_US,
+            };
+            use nv_win_core::gpu::MmioAccess;
+            if !ad10x_erot_grant_wired(chip_id) {
+                return true;
+            }
+            match request_ad10x_erot_grant(
+                |off| bar0.read32(off),
+                |off, val| bar0.write32(off, val),
+                |cond| {
+                    let dl = crate::gsp_session::now_us().saturating_add(EROT_GRANT_TIMEOUT_US);
+                    loop {
+                        if cond() {
+                            return true;
+                        }
+                        if crate::gsp_session::now_us() >= dl {
+                            return false;
+                        }
+                        crate::gsp_session::sleep_us(1_000);
+                    }
+                },
+            ) {
+                Ok(outcome) => {
+                    let code = match outcome {
+                        ErotGrantOutcome::NoErot => 0u64,
+                        ErotGrantOutcome::AlreadyAllowed => 1u64,
+                        ErotGrantOutcome::Granted => 2u64,
+                    };
+                    klog::record(b"ErotGrnt", u64::from(chip_id), code, 0, 0);
+                    true
+                }
+                Err(ErotGrantError::PriFault(word)) => {
+                    klog::record(b"ErotFlt", u64::from(chip_id), u64::from(word), 0, 0);
+                    false
+                }
+                Err(ErotGrantError::Timeout(last)) => {
+                    klog::record(b"ErotTmo", u64::from(chip_id), u64::from(last), 0, 0);
+                    false
+                }
+            }
+        }
+
+        if ensure_ad10x_erot_grant(identity.boot_id.chip_id, &mut ctx.bar0_map) {
+            let mut prom_buf = PromPoolBuf::alloc();
+            let prom_mmio =
+                nv_win_core::rmapi::prom_copy::PromMmio::new(&ctx.bar0_map, prom_buf.copy());
+            ctx.adapter.probe_vbios_version(&prom_mmio);
             ctx.rm_server
-                .probe_vbios_pwr_topology(ctx.adapter.bar0.size, &prom_mmio);
+                .probe_vbios_mobile(ctx.adapter.bar0.size, &prom_mmio);
             ctx.rm_server
-                .probe_vbios_pwr_equations(ctx.adapter.bar0.size, &prom_mmio);
+                .probe_vbios_volt_devices(ctx.adapter.bar0.size, &prom_mmio);
             ctx.rm_server
-                .probe_vbios_pwr_policy_table(ctx.adapter.bar0.size, &prom_mmio);
+                .probe_vbios_volt_policies(ctx.adapter.bar0.size, &prom_mmio);
             ctx.rm_server
-                .probe_vbios_fan_policies(ctx.adapter.bar0.size, &prom_mmio);
+                .probe_vbios_volt_rail_mask(ctx.adapter.bar0.size, &prom_mmio);
             ctx.rm_server
-                .probe_vbios_fan_tests(false, ctx.adapter.bar0.size, &prom_mmio);
+                .probe_vbios_pwr_devices(ctx.adapter.bar0.size, &prom_mmio);
+            if matches!(
+                identity.arch_family,
+                nv_win_core::gpu::chip_arch::ArchFamily::Maxwell1
+                    | nv_win_core::gpu::chip_arch::ArchFamily::Maxwell2
+                    | nv_win_core::gpu::chip_arch::ArchFamily::Pascal
+            ) {
+                ctx.rm_server
+                    .probe_vbios_pwr_topology(ctx.adapter.bar0.size, &prom_mmio);
+                ctx.rm_server
+                    .probe_vbios_pwr_equations(ctx.adapter.bar0.size, &prom_mmio);
+                ctx.rm_server
+                    .probe_vbios_pwr_policy_table(ctx.adapter.bar0.size, &prom_mmio);
+                ctx.rm_server
+                    .probe_vbios_fan_policies(ctx.adapter.bar0.size, &prom_mmio);
+                ctx.rm_server
+                    .probe_vbios_fan_tests(false, ctx.adapter.bar0.size, &prom_mmio);
+            } else {
+                ctx.rm_server.reset_vbios_pwr_topology();
+                ctx.rm_server.reset_vbios_pwr_equations();
+                ctx.rm_server.reset_vbios_pwr_policy_table();
+                ctx.rm_server.reset_vbios_fan_policies();
+                ctx.rm_server.reset_vbios_fan_tests();
+            }
+            ctx.rm_server.probe_vbios_nvdec_caps(
+                identity.boot0,
+                identity.pci_device_id,
+                ctx.adapter.bar0.size,
+                &prom_mmio,
+            );
+            ctx.rm_server
+                .probe_gm107_rated_khz(identity.boot_id, ctx.adapter.bar0.size, &prom_mmio);
         } else {
             ctx.rm_server.reset_vbios_pwr_topology();
             ctx.rm_server.reset_vbios_pwr_equations();
@@ -3046,14 +3108,6 @@ unsafe fn start_runtime(
             ctx.rm_server.reset_vbios_fan_policies();
             ctx.rm_server.reset_vbios_fan_tests();
         }
-        ctx.rm_server.probe_vbios_nvdec_caps(
-            identity.boot0,
-            identity.pci_device_id,
-            ctx.adapter.bar0.size,
-            &prom_mmio,
-        );
-        ctx.rm_server
-            .probe_gm107_rated_khz(identity.boot_id, ctx.adapter.bar0.size, &prom_mmio);
     }
 
     // The live session implementation supports Blackwell2. A terminal
