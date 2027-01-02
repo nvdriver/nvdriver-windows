@@ -2540,4 +2540,50 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn has_nvlink_ioctrl_rejects_zero_errors_and_all_pri_fault_words() {
+        // Valid discovery word reports IOCTRL present.
+        let mut ok_regs = MockRegs::new();
+        ok_regs.ioctrl = 0x0000_0041;
+        assert!(has_nvlink_ioctrl(&mut ok_regs));
+
+        // Zero, bus-loss, and every 0xbad0_0000..=0xbadf_ffff PRI fault word fail closed.
+        for bad in [
+            0u32,
+            u32::MAX,
+            0xbad0_0000,
+            0xbad0_cafe,
+            0xbad7_1234,
+            0xbadf_0000,
+            0xbadf_5040,
+        ] {
+            let mut regs = MockRegs::new();
+            regs.ioctrl = bad;
+            assert!(
+                !has_nvlink_ioctrl(&mut regs),
+                "IOCTRL_BASE={bad:#010x} must fail closed"
+            );
+        }
+
+        // Transport read error fails closed.
+        struct ErrRegs;
+        impl RegisterIo for ErrRegs {
+            fn read32(&mut self, _offset: u32) -> Result<u32, NvStatus> {
+                Err(NvStatus(0x40))
+            }
+            fn write32(&mut self, _offset: u32, _value: u32) -> Result<(), NvStatus> {
+                Ok(())
+            }
+        }
+        assert!(!has_nvlink_ioctrl(&mut ErrRegs));
+
+        // boot_minion also refuses to proceed when IOCTRL_BASE returns a non-0xbadf PRI fault.
+        let mut pri_regs = MockRegs::new();
+        pri_regs.ioctrl = 0xbad0_0001;
+        let (ok, status) = boot_minion(&mut pri_regs, &[], &[], |_| {});
+        assert!(!ok);
+        assert_eq!(status, 0);
+        assert!(pri_regs.writes.is_empty());
+    }
 }

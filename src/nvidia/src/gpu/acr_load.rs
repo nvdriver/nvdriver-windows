@@ -56,7 +56,9 @@
 //! descriptor is placed or mapped. `acr_load_bar2` implements them on BAR0
 //! and BAR2 for a GV100 as the physical trace shows them.
 use super::{
-    acr_wpr_region, clock_gating, falcon_dmem, falcon_imem,
+    acr_wpr_region,
+    bar0_poll::read32_checked,
+    clock_gating, falcon_dmem, falcon_imem,
     firmware_pack::Pack,
     firmware_signature,
     firmware_unpack::Workspace,
@@ -593,7 +595,7 @@ pub fn write_region_image<S: Services>(
             let lookups =
                 lookups(placed.falcon_id, used.nvdec_select_word.is_some()).ok_or(Error::Layout)?;
             for _ in 0..lookups {
-                let value = io.read32(flcn::REG_10AC08)?;
+                let value = read32_checked(io, flcn::REG_10AC08)?;
                 if (value ^ used.pmu_debug_word) >> 20 & 1 != 0 {
                     return Err(Error::Changed(flcn::REG_10AC08));
                 }
@@ -605,7 +607,9 @@ pub fn write_region_image<S: Services>(
                 _ => (0, None),
             };
             if let Some(expected) = expected {
-                if wpr_blob::dmem_bytes(io.read32(register)?) != wpr_blob::dmem_bytes(expected) {
+                if wpr_blob::dmem_bytes(read32_checked(io, register)?)
+                    != wpr_blob::dmem_bytes(expected)
+                {
                     return Err(Error::Changed(register));
                 }
             }
@@ -749,7 +753,7 @@ fn prepare_image<'a, S: Services>(
     workspace: &mut Workspace,
     scratch: &'a mut [u8],
 ) -> Result<Result<HsImage<'a>, NvStatus>, Error> {
-    let debug = io.read32(flcn::REG_10AC08)? >> 20 & 1 != 0;
+    let debug = read32_checked(io, flcn::REG_10AC08)? >> 20 & 1 != 0;
     let bytes = flcn::image_tags(pack, BUNDLE_HS, debug)
         .and_then(|tags| flcn::tagged(pack, BUNDLE_HS, tags.0))
         .map(|record| record.header.decoded_size)
@@ -760,7 +764,7 @@ fn prepare_image<'a, S: Services>(
         Ok(prepared) => prepared,
         Err(status) => return Ok(Err(status)),
     };
-    let debug_fuse = io.read32(flcn::REG_10AC08)? >> 20 & 1 != 0;
+    let debug_fuse = read32_checked(io, flcn::REG_10AC08)? >> 20 & 1 != 0;
     firmware_signature::apply(
         prepared.image,
         &prepared.production_signature[..prepared.signature_bytes as usize],
@@ -992,13 +996,15 @@ pub(super) fn put_u64(target: &mut [u8], offset: usize, value: u64) {
 /// OBJMC+198, _nv043581rm. Compared by execution only for a 0x80 value whose
 /// bits 6:4 are not all set (0x8f on the traced V100); the other branch and
 /// GPU+997 follow the pseudocode.
+/// stock divergence SD-5331: a PRI or bus-loss word read from PMC_DEVICE or
+/// PMC_20C fails closed here instead of being used.
 pub(super) fn mc_gate<S: Services>(io: &mut S, gpu_997: bool) -> Result<(), Error> {
-    if (io.read32(PMC_DEVICE)? ^ 0x70) & 0x70 == 0 {
-        let value = io.read32(PMC_20C)?;
+    if (read32_checked(io, PMC_DEVICE)? ^ 0x70) & 0x70 == 0 {
+        let value = read32_checked(io, PMC_20C)?;
         io.write32(PMC_20C, value | 0x2000_000c)?;
         io.delay_us(2)?;
     } else if !gpu_997 {
-        io.read32(PMC_20C)?;
+        read32_checked(io, PMC_20C)?;
     }
     Ok(())
 }
@@ -1173,7 +1179,14 @@ fn launch<S: Services>(
     falcon.byte_3a7 = false;
     state.byte_3aa = false;
     falcon.byte_3a5 = true;
-    mc_gate(io, inputs.gpu_997)?;
+    if let Err(error) = mc_gate(io, inputs.gpu_997) {
+        // The Falcon has not been reset yet; restore saved flags and let `run_hs`
+        // release `image` once while preserving the original read error.
+        falcon.byte_3a5 = saved.0;
+        falcon.byte_3a7 = saved.1;
+        state.byte_3aa = saved.2;
+        return Err(error);
+    }
     let reset = flcn::Inputs {
         nvdec: None,
         gpu: inputs.gpu,
@@ -1181,6 +1194,7 @@ fn launch<S: Services>(
             gpu_22c8: None,
             gpu_6d41: false,
         },
+        clock_table: clock_gating::ChipTable::Gv100,
         load_flags: 0,
         max_imem_words: inputs.max_imem_words,
         max_vpr_index_writes: 0,
@@ -1366,6 +1380,7 @@ pub fn stop_sec2<S: Services>(
             gpu_22c8: None,
             gpu_6d41: false,
         },
+        clock_table: clock_gating::ChipTable::Gv100,
         load_flags: 0,
         max_imem_words: inputs.max_imem_words,
         max_vpr_index_writes: 0,

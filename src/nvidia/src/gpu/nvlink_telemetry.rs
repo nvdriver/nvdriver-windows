@@ -4,6 +4,7 @@
 //! registers on GV100 (6× NVLink 2.0 `NVLDL` blocks at `0x00a0_0000 + link * 0x4_0000`)
 //! for `nvidia-smi nvlink -g 0` and `nvidia-smi nvlink -e`.
 
+use crate::gpu::bar0_poll::read32_checked_gpu_lost;
 use crate::gpu::registers::RegisterIo;
 use nv_win_abi::NvStatus;
 
@@ -73,18 +74,16 @@ impl NvlinkLinkTelemetry {
 }
 
 /// Reads a 64-bit hardware counter (`HI`/`LO`) without 32-bit rollover tearing.
-///
-/// Counter registers hold full-width traffic totals that may legitimately pass through
-/// words such as `0xbad0_0000` or `0xffff_ffff`. If any sampled word matches a PRI fault
-/// pattern, device loss is confirmed through `status_reg` (`NVLDL_TOP_LINK_STATE`) rather
-/// than reserving values inside the counter itself.
+/// Counter words are kept raw because live 32-bit halves can legitimately equal any bit pattern;
+/// if a sampled word matches a PRI-fault or bus-loss pattern, `status_reg` is rechecked so a
+/// mid-read bus loss or PRI error fails closed without rejecting healthy traffic counters.
 fn read_counter64(
     io: &mut impl RegisterIo,
     lo_reg: u32,
     hi_reg: u32,
     status_reg: u32,
 ) -> Result<u64, NvStatus> {
-    use crate::gpu::bar0_poll::is_pri_fault_word;
+    use super::bar0_poll::is_pri_fault_word;
     let hi1 = io.read32(hi_reg)?;
     let lo1 = io.read32(lo_reg)?;
     let hi2 = io.read32(hi_reg)?;
@@ -98,9 +97,7 @@ fn read_counter64(
         || is_pri_fault_word(hi2)
         || is_pri_fault_word(lo)
     {
-        if is_pri_fault_word(io.read32(status_reg)?) {
-            return Err(crate::gpu::stage::GPU_IS_LOST);
-        }
+        read32_checked_gpu_lost(io, status_reg)?;
     }
     Ok(((hi as u64) << 32) | (lo as u64))
 }
@@ -110,16 +107,12 @@ pub fn read_gv100_link_telemetry(
     io: &mut impl RegisterIo,
     link_id: u8,
 ) -> Result<NvlinkLinkTelemetry, NvStatus> {
-    use crate::gpu::bar0_poll::is_pri_fault_word;
     if (link_id as usize) >= GV100_MAX_LINKS {
         return Err(NvStatus(0x1f)); // NV_ERR_INVALID_ARGUMENT
     }
     let base = GV100_NVLDL_BASE + (link_id as u32) * GV100_NVLDL_STRIDE;
     let status_reg = base + NVLDL_TOP_LINK_STATE;
-    let state_word = io.read32(status_reg)?;
-    if is_pri_fault_word(state_word) {
-        return Err(crate::gpu::stage::GPU_IS_LOST);
-    }
+    let state_word = read32_checked_gpu_lost(io, status_reg)?;
     let state_raw = (state_word & 0xff) as u8;
     let tx_kib = read_counter64(
         io,
@@ -133,11 +126,8 @@ pub fn read_gv100_link_telemetry(
         base + NVLDL_TP_RX_DATA_HI,
         status_reg,
     )?;
-    let tx_err = io.read32(base + NVLDL_TX_ERROR_COUNT)?;
-    let rx_err = io.read32(base + NVLDL_RX_ERROR_COUNT)?;
-    if is_pri_fault_word(tx_err) || is_pri_fault_word(rx_err) {
-        return Err(crate::gpu::stage::GPU_IS_LOST);
-    }
+    let tx_err = read32_checked_gpu_lost(io, base + NVLDL_TX_ERROR_COUNT)?;
+    let rx_err = read32_checked_gpu_lost(io, base + NVLDL_RX_ERROR_COUNT)?;
 
     Ok(NvlinkLinkTelemetry {
         link_id,
@@ -246,26 +236,22 @@ mod tests {
     }
 
     #[test]
-    fn healthy_counter_containing_bad_prefix_succeeds_when_link_status_is_healthy() {
-        struct HighTrafficRegs {
-            link_lost: bool,
+    fn nvlink_telemetry_fails_closed_on_pri_errors_and_preserves_counter_words() {
+        struct FaultRegs {
+            state: u32,
+            tx_lo: u32,
+            tx_err: u32,
+            rx_err: u32,
         }
-        impl RegisterIo for HighTrafficRegs {
+
+        impl RegisterIo for FaultRegs {
             fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
                 let rel = offset.wrapping_sub(GV100_NVLDL_BASE) % GV100_NVLDL_STRIDE;
                 match rel {
-                    NVLDL_TOP_LINK_STATE => {
-                        if self.link_lost {
-                            Ok(0xbadf_1100)
-                        } else {
-                            Ok(3)
-                        }
-                    }
-                    NVLDL_TP_TX_DATA_HI => Ok(0x0000_0005),
-                    NVLDL_TP_TX_DATA_LO => Ok(0xbad0_0000),
-                    NVLDL_TP_RX_DATA_HI => Ok(0x0000_0001),
-                    NVLDL_TP_RX_DATA_LO => Ok(u32::MAX),
-                    NVLDL_TX_ERROR_COUNT | NVLDL_RX_ERROR_COUNT => Ok(0),
+                    NVLDL_TOP_LINK_STATE => Ok(self.state),
+                    NVLDL_TP_TX_DATA_LO => Ok(self.tx_lo),
+                    NVLDL_TX_ERROR_COUNT => Ok(self.tx_err),
+                    NVLDL_RX_ERROR_COUNT => Ok(self.rx_err),
                     _ => Ok(0),
                 }
             }
@@ -274,12 +260,54 @@ mod tests {
             }
         }
 
-        let mut regs = HighTrafficRegs { link_lost: false };
-        let t = read_gv100_link_telemetry(&mut regs, 0).unwrap();
-        assert_eq!(t.tx_kib, (5u64 << 32) | 0xbad0_0000);
-        assert_eq!(t.rx_kib, (1u64 << 32) | u64::from(u32::MAX));
+        let inv = crate::rmapi::status::INVALID_STATE;
+        for pri in [0xbad0_0003, 0xbadf_5003] {
+            // Link state PRI error with low byte 0x03 must NOT decode as NvlinkState::Active.
+            let mut regs = FaultRegs {
+                state: pri,
+                tx_lo: 0,
+                tx_err: 0,
+                rx_err: 0,
+            };
+            assert_eq!(read_gv100_link_telemetry(&mut regs, 0), Err(inv));
 
-        regs.link_lost = true;
+            // TX/RX error count PRI errors must fail with INVALID_STATE.
+            let mut regs = FaultRegs {
+                state: 3,
+                tx_lo: 0,
+                tx_err: pri,
+                rx_err: 0,
+            };
+            assert_eq!(read_gv100_link_telemetry(&mut regs, 0), Err(inv));
+
+            let mut regs = FaultRegs {
+                state: 3,
+                tx_lo: 0,
+                tx_err: 0,
+                rx_err: pri,
+            };
+            assert_eq!(read_gv100_link_telemetry(&mut regs, 0), Err(inv));
+        }
+
+        // Bus loss on TX/RX error count continues to report NV_ERR_GPU_IS_LOST (0x0f).
+        let mut regs = FaultRegs {
+            state: 3,
+            tx_lo: 0,
+            tx_err: u32::MAX,
+            rx_err: 0,
+        };
         assert_eq!(read_gv100_link_telemetry(&mut regs, 0), Err(NvStatus(0x0f)));
+
+        // Legitimate 32-bit throughput counter words matching 0xffff_ffff / 0xbadf_5003 pass.
+        for counter in [u32::MAX, 0xbadf_5003] {
+            let mut regs = FaultRegs {
+                state: 3,
+                tx_lo: counter,
+                tx_err: 0,
+                rx_err: 0,
+            };
+            let t = read_gv100_link_telemetry(&mut regs, 0).unwrap();
+            assert_eq!(t.tx_kib, u64::from(counter));
+        }
     }
 }
