@@ -308,4 +308,4 @@ A report like these, with what was run and what was not, is as welcome as code.
 
 ## License
 
-Released under the [MIT License](LICENSE).
+Released under the [MIT + No Capture License (MITNC-1.1)](LICENSE).
