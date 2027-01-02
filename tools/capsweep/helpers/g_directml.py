@@ -64,20 +64,30 @@ def build_model():
     return fv(1, 8) + fb(2, "capsweep") + fb(8, fb(1, "") + fv(2, 13)) + fb(7, g)
 
 
+def is_missing_optional_dml_pkg(exc):
+    return isinstance(exc, ModuleNotFoundError) and exc.name in ('numpy', 'onnxruntime')
+
 ort = np = None
 with R.test("directml.runtime") as t:
     p = os.path.join(TOOLS, "ort_dml")
     t.ev["package_dir_present"] = os.path.isdir(os.path.join(p, "onnxruntime"))
     sys.path.insert(0, p)
-    import numpy as np
-    import onnxruntime as ort
-    t.ev["onnxruntime_version"] = ort.__version__
-    t.ev["numpy_version"] = np.__version__
-    t.ev["available_providers"] = ort.get_available_providers()
-    dml = os.path.join(p, "onnxruntime", "capi", "DirectML.dll")
-    t.ev["bundled_DirectML_dll"] = os.path.exists(dml)
-    if "DmlExecutionProvider" not in ort.get_available_providers():
-        t.fail("DmlExecutionProvider not in onnxruntime.get_available_providers()")
+    try:
+        import numpy as np
+        import onnxruntime as ort
+    except ModuleNotFoundError as exc:
+        if not is_missing_optional_dml_pkg(exc):
+            raise
+        ort = np = None
+        t.nt(f"DirectML dependency missing: {exc}")
+    if ort is not None and np is not None:
+        t.ev["onnxruntime_version"] = ort.__version__
+        t.ev["numpy_version"] = np.__version__
+        t.ev["available_providers"] = ort.get_available_providers()
+        dml = os.path.join(p, "onnxruntime", "capi", "DirectML.dll")
+        t.ev["bundled_DirectML_dll"] = os.path.exists(dml)
+        if "DmlExecutionProvider" not in ort.get_available_providers():
+            t.fail("DmlExecutionProvider not in onnxruntime.get_available_providers()")
 
 if ort is not None and np is not None:
     with R.test("directml.inference") as t:
