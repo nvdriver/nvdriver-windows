@@ -1472,6 +1472,12 @@ impl HbmSession {
         if self.write_inhibited() {
             return Some((HbmUnlockStatus::Skipped, None));
         }
+        if self.raises_refused
+            && target_ndiv != 0
+            && target_ndiv.clamp(MIN_STOCK_NDIV, MAX_SAFE_NDIV) > self.baseline_or_stock_ndiv()
+        {
+            return Some((HbmUnlockStatus::Skipped, None));
+        }
         // Downward safety steps (live ECC backoff or sysfs return to baseline) fall back to
         // the cached static silicon floorsweep mask on a transient fuse-read glitch so an
         // elevated clock can always be lowered while the GPU stays in service. Upward steps
@@ -6025,6 +6031,12 @@ pub(crate) mod tests {
         session.refuse_raises_without_ecc();
         assert!(session.raises_refused());
         assert_eq!(session.start_outcome(st), HbmOutcome::EccOff);
+        // Direct step_to() must also refuse raises above baseline with zero PLL writes.
+        assert_eq!(
+            session.step_to(&mut io, 82, |_| {}),
+            HbmUnlockStatus::Skipped
+        );
+        assert_eq!(session.backoff.active_ndiv, STOCK_V100_NDIV);
         let mut deferred = HbmDeferredStep::new();
         for ndiv in [82, 67, 0] {
             assert!(!deferred.record_user_write(ndiv, &mut session), "{ndiv}");
@@ -6035,6 +6047,17 @@ pub(crate) mod tests {
             assert!(session.on_user_write(&mut io, ndiv, |_| {}).is_none());
         }
         assert_eq!((io.writes, session.current_khz), (0, 877_500));
+        // Direct step_to() still permits lowering below baseline and returning to baseline.
+        let lower = session.step_to(&mut io, 60, |_| {});
+        assert!(matches!(
+            lower,
+            HbmUnlockStatus::Unlocked { to, .. } if to.ndiv() == 60
+        ));
+        let restore = session.step_to(&mut io, STOCK_V100_NDIV, |_| {});
+        assert!(matches!(
+            restore,
+            HbmUnlockStatus::Unlocked { to, .. } if to.ndiv() == STOCK_V100_NDIV
+        ));
 
         // Found raised: any request, a raise too, brings it down to the factory clock.
         for ndiv in [70, 82] {
