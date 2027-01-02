@@ -51,6 +51,8 @@ try {
             if ($LASTEXITCODE -ne 0) { return }
             python (Join-Path $RepoRoot "tools\test_stage_gsp_firmware.py")
             if ($LASTEXITCODE -ne 0) { return }
+            python (Join-Path $RepoRoot "tools\test_classify_build_changes.py")
+            if ($LASTEXITCODE -ne 0) { return }
             python (Join-Path $RepoRoot "tools\capsweep\test_capsweep.py")
             if ($LASTEXITCODE -ne 0) { return }
             python (Join-Path $RepoRoot "tests\stage-pascal-firmware\test_stage_pascal_firmware.py")
