@@ -428,6 +428,10 @@ impl DisplayProfile {
         ) {
             return true;
         }
+        // Kepler EVO Base/Core are recognized for numbering only, not admitted here.
+        if matches!(rm_class, 0x917c | 0x917d) {
+            return false;
+        }
         display_channels::DispChannelClass::from_rm_class(rm_class).is_ok()
     }
 
@@ -1153,6 +1157,10 @@ mod tests {
         assert!(!DisplayProfile::is_display_rm_class(0x9171));
         assert!(!DisplayProfile::is_display_rm_class(0x9270));
         assert!(!DisplayProfile::is_display_rm_class(0x9271));
+        assert!(!DisplayProfile::is_display_rm_class(0x917c));
+        assert!(!DisplayProfile::is_display_rm_class(0x917d));
+        assert!(!gk208b.supports_rm_class(0x917c));
+        assert!(!gk208b.supports_rm_class(0x917d));
     }
 
     #[test]
