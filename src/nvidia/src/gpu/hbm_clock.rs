@@ -1472,11 +1472,15 @@ impl HbmSession {
         if self.write_inhibited() {
             return Some((HbmUnlockStatus::Skipped, None));
         }
-        if self.raises_refused
-            && target_ndiv != 0
-            && target_ndiv.clamp(MIN_STOCK_NDIV, MAX_SAFE_NDIV) > self.baseline_or_stock_ndiv()
-        {
-            return Some((HbmUnlockStatus::Skipped, None));
+        if self.raises_refused && target_ndiv != 0 {
+            let clamped = target_ndiv.clamp(MIN_STOCK_NDIV, MAX_SAFE_NDIV);
+            if clamped > self.baseline_or_stock_ndiv() && clamped > saved_backoff.active_ndiv {
+                self.backoff = HbmAutoBackoff {
+                    user_ndiv: self.backoff.user_ndiv,
+                    ..saved_backoff
+                };
+                return Some((HbmUnlockStatus::Skipped, None));
+            }
         }
         // Downward safety steps (live ECC backoff or sysfs return to baseline) fall back to
         // the cached static silicon floorsweep mask on a transient fuse-read glitch so an
@@ -6058,6 +6062,27 @@ pub(crate) mod tests {
             restore,
             HbmUnlockStatus::Unlocked { to, .. } if to.ndiv() == STOCK_V100_NDIV
         ));
+
+        // Found raised (stranded 78, factory baseline capped at 65): on_instability() safety
+        // decrease still steps down while a direct step_to() raise above 78 is refused.
+        let mut io_stranded = MockGv100::new(78);
+        let (mut sess_stranded, _) = HbmSession::begin(&mut io_stranded, 0, |_| {});
+        assert!(sess_stranded.set_backoff_device_id(Some(0x1db4)));
+        sess_stranded.refuse_raises_without_ecc();
+        assert_eq!(
+            sess_stranded.step_to(&mut io_stranded, 82, |_| {}),
+            HbmUnlockStatus::Skipped
+        );
+        assert_eq!(
+            (io_stranded.writes, sess_stranded.backoff.active_ndiv),
+            (0, 78)
+        );
+        let step_down = sess_stranded.on_instability(&mut io_stranded, |_| {});
+        assert!(matches!(
+            step_down,
+            Some(HbmUnlockStatus::Unlocked { to, .. }) if to.ndiv() < 78
+        ));
+        assert!(sess_stranded.backoff.active_ndiv < 78);
 
         // Found raised: any request, a raise too, brings it down to the factory clock.
         for ndiv in [70, 82] {
