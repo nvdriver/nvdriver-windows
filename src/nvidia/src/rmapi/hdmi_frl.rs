@@ -2,6 +2,7 @@
 //! Offsets follow ctrl0073specific.h. R580 uses software binary32 for
 //! clocks and times. Keep the operation order, including intermediate
 //! roundings and 32-bit wrap in the packet and line counts.
+use crate::binary32::Scalar;
 use crate::le::idx::{put_u32, u32 as u32_at, zero};
 use nv_win_abi::NvStatus;
 
@@ -12,8 +13,6 @@ pub const CMD_HDMI_FRL_CAPACITY_COMPUTATION: u32 = 0x0073_02a8;
 /// `sizeof(NV0073_CTRL_SPECIFIC_HDMI_FRL_CAPACITY_COMPUTATION_PARAMS)`.
 pub const HDMI_FRL_CAPACITY_BYTES: usize = 132;
 
-mod scalar;
-use scalar::Scalar;
 #[cfg(test)]
 mod tests;
 
