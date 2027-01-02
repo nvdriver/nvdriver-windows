@@ -5414,13 +5414,41 @@ pub fn thermal_channel_info_for_gpu(
     params: &mut [u8],
 ) -> NvStatus {
     with_gpu_vbios_thermal_channel(gpu, |vc| {
-        thermal_channel_info_with_tables(
+        let rc = thermal_channel_info_with_tables(
             vc,
             gpu.vbios_thermal_device,
             gpu.thermal_event_regs.as_ref(),
             params,
-        )
+        );
+        if let (status::OK, Some(vc), 0x110 | 0x120) = (rc, vc, gpu.arch()[0]) {
+            put_maxwell_channel_ranges(vc, gpu.vbios_thermal_device, params);
+        }
+        rc
     })
+}
+
+/// Stock picks the range of the GPU's own sensor by chip (`_nv006048rm`, slot `0x1b8`). GM107 to GM206 have
+/// `_nv059293rm`: provider 0 covers all of FXP8.8. [`raw_provider_temp_bounds`] has the range of GP100 to GP108
+/// (`_nv059294rm`).
+fn put_maxwell_channel_ranges(
+    vc: &VbiosThermalChannel,
+    vbios_device: Option<&VbiosThermalDevice>,
+    params: &mut [u8],
+) {
+    for (ch, e) in vc.entries.iter().enumerate() {
+        if (vc.channel_mask & (1u32 << ch)) == 0
+            || e.therm_dev_prov_idx != 0
+            || !is_local_gpu_die_channel(e, vbios_device)
+        {
+            continue;
+        }
+        // Without an adjustment row the scaling is 1.0 and the offset 0.
+        let base = 0x030 + ch * 0x2c;
+        for (offset, raw) in [(0x08, -256 << 8), (0x0c, 0xfff8)] {
+            let limit = apply_channel_hw_scaling(raw, e.scaling, e.offset_hw_fxp as i16);
+            put(params, base + offset, limit as u32);
+        }
+    }
 }
 
 /// 0x2080853c `_nv058637rm` -> `_nv059424rm` -> `_nv017919rm`
@@ -9880,7 +9908,8 @@ fn prom_board_listed_image<R: FnMut(u32) -> Option<u32>>(
     }))
 }
 
-fn board_listed_fields(
+/// The rule of [`prom_board_listed`] for a BIT `'i'` token at `info`. A `?` in a name is any character.
+pub(crate) fn board_listed_fields(
     info: u32,
     build: u32,
     boards: &[(&[u8], u32)],
@@ -9892,6 +9921,9 @@ fn board_listed_fields(
         }
         let mut same = true;
         for (index, expected) in name.iter().enumerate() {
+            if *expected == b'?' {
+                continue;
+            }
             let at = info
                 + if index < 8 {
                     0x34 + index as u32
