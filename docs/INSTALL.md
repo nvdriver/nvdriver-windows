@@ -1,13 +1,13 @@
 # Installation & Build Guide (`nvdriver-windows` / `nvdriver_wddm.sys`)
 
-> **Project Status: Early Architecture & Planning (Not Yet Installable)**
-> `nvdriver-windows` is in Phase 1 foundation work. There is **no installable `.sys` driver release yet**. Do not uninstall your working stock NVIDIA Windows driver on a daily-driver PC.
+> **Project Status: Alpha Release ([`v0.3.0`](https://github.com/nvdriver/nvdriver-windows/releases/tag/v0.3.0)) — test-signed, verified on one RTX 5090 (`GB202`)**
+> An installable `.msi` exists, but the driver binds **only** the PCI device IDs listed in [`packaging/inf/nvdriver_wddm.inf`](../packaging/inf/nvdriver_wddm.inf). On GPUs without an INF match the package does not offer a working driver — check the INF before installing, and do not uninstall your working stock NVIDIA Windows driver on a daily-driver PC.
 
-This guide documents the planned developer prerequisites, build toolchain, test-VM installation workflow, and safe rollback to stock `nvlddmkm.sys`.
+This guide documents the developer prerequisites, build toolchain, test-VM installation workflow, and safe rollback to stock `nvlddmkm.sys`.
 
 ---
 
-## 1. Planned Developer Prerequisites (Windows `x86_64`)
+## 1. Developer Prerequisites (Windows `x86_64`)
 
 - **Windows 11 (23H2 / 24H2+)** or **Windows 10 (22H2)** (`x86_64`)
 - **Visual Studio 2022 Build Tools** (Desktop development with C++ linker/SDK tools required by the WDK)
@@ -19,7 +19,7 @@ This guide documents the planned developer prerequisites, build toolchain, test-
 
 ## 2. Offline Verification (Safe on Any Machine)
 
-Once the Cargo workspace is initialized in Phase 1, all host checks run completely offline without Administrator privileges or loading a kernel driver:
+All host checks run completely offline without Administrator privileges or loading a kernel driver:
 
 ```sh
 cargo fmt --all -- --check
@@ -29,7 +29,7 @@ cargo test --workspace
 
 ---
 
-## 3. Planned Test-VM Driver Installation (Phase 2+)
+## 3. Test-VM Driver Installation
 
 Never install early-bring-up kernel drivers on a primary machine. Use a disposable VFIO Windows VM (see [GPU_BRINGUP_GUIDE.md](GPU_BRINGUP_GUIDE.md)):
 
