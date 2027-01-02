@@ -1112,6 +1112,10 @@ pub fn attach_ids<S: SystemView>(system: &S, params: &mut [u8]) -> NvStatus {
     status::OK
 }
 
+/// `NV0000_CTRL_P2P_CAPS_INDEX_TABLE_SIZE`: the bytes of `p2pCapsStatus` (+0x90). Stock leaves the three bytes of padding
+/// behind them as the caller sent them [O].
+const P2P_CAPS_STATUS_SIZE: usize = 9;
+
 /// 0x127 `NV0000_CTRL_CMD_P2P_GET_CAPS_V2` (`_nv019707rm` [A][O], 176 bytes).
 pub fn p2p_get_caps_v2<S: SystemView>(system: &S, params: &mut [u8]) -> NvStatus {
     if params.len() < 176 {
@@ -1136,8 +1140,11 @@ pub fn p2p_get_caps_v2<S: SystemView>(system: &S, params: &mut [u8]) -> NvStatus
     if gpu_count == 1 {
         // Observed on stock Tesla V100 (`0000:1a:00.0`): caps=0x67, status[2,3,7,8]=5.
         put(params, 0x84, 0x67);
-        const SINGLE_STATUS: [u8; 12] = [0, 0, 5, 5, 0, 0, 0, 5, 5, 0, 0, 0];
-        crate::le::idx::copy(&mut params[0x90..0x9c], &SINGLE_STATUS);
+        const SINGLE_STATUS: [u8; P2P_CAPS_STATUS_SIZE] = [0, 0, 5, 5, 0, 0, 0, 5, 5];
+        crate::le::idx::copy(
+            &mut params[0x90..0x90 + P2P_CAPS_STATUS_SIZE],
+            &SINGLE_STATUS,
+        );
     } else {
         let mut all_nvlink = true;
         let mut pcie_status = PcieP2pStatus::Allowed;
@@ -1174,8 +1181,11 @@ pub fn p2p_get_caps_v2<S: SystemView>(system: &S, params: &mut [u8]) -> NvStatus
             };
             put(params, 0x88, ce_mask); // p2pOptimalReadCEs
             put(params, 0x8c, ce_mask); // p2pOptimalWriteCEs
-            const NVLINK_STATUS: [u8; 12] = [0, 0, 0, 0, 0, 5, 0, 5, 5, 0, 0, 0];
-            crate::le::idx::copy(&mut params[0x90..0x9c], &NVLINK_STATUS);
+            const NVLINK_STATUS: [u8; P2P_CAPS_STATUS_SIZE] = [0, 0, 0, 0, 0, 5, 0, 5, 5];
+            crate::le::idx::copy(
+                &mut params[0x90..0x90 + P2P_CAPS_STATUS_SIZE],
+                &NVLINK_STATUS,
+            );
         } else if pcie_status == PcieP2pStatus::Allowed {
             // Exact `_nv000117rm` PCIe BAR1 P2P path (`p2p_type == 1`):
             // READ (0x1) | WRITE (0x2) | PCI (0x4) | BAR1 (0x40) = 0x47; no LOOPBACK (0x20).
@@ -1188,13 +1198,19 @@ pub fn p2p_get_caps_v2<S: SystemView>(system: &S, params: &mut [u8]) -> NvStatus
                     0
                 };
             put(params, 0x84, peer_caps);
-            const PEER_STATUS: [u8; 12] = [0, 0, 5, 5, 0, 5, 0, 5, 5, 0, 0, 0];
-            crate::le::idx::copy(&mut params[0x90..0x9c], &PEER_STATUS);
+            let mut peer_status: [u8; P2P_CAPS_STATUS_SIZE] = [0, 0, 5, 5, 0, 5, 0, 5, 5];
+            if atomics {
+                peer_status[3] = 0; // NV0000_CTRL_SYSTEM_GET_P2P_CAPS_ATOMICS_INDEX
+            }
+            crate::le::idx::copy(&mut params[0x90..0x90 + P2P_CAPS_STATUS_SIZE], &peer_status);
         } else {
             // Report the reason in read/write status, as _nv000117rm does.
             put(params, 0x84, 0);
-            const NO_P2P_STATUS: [u8; 12] = [5; 12];
-            crate::le::idx::copy(&mut params[0x90..0x9c], &NO_P2P_STATUS);
+            const NO_P2P_STATUS: [u8; P2P_CAPS_STATUS_SIZE] = [5; P2P_CAPS_STATUS_SIZE];
+            crate::le::idx::copy(
+                &mut params[0x90..0x90 + P2P_CAPS_STATUS_SIZE],
+                &NO_P2P_STATUS,
+            );
             params[0x90] = pcie_status as u8;
             params[0x91] = pcie_status as u8;
         }
@@ -2838,7 +2854,7 @@ pub(crate) mod tests {
             }
         }
         // Without NVLink and with force_p2p=0 (or translating IOMMU), PCIe P2P reports 0 caps.
-        let mut buf = [0u8; 8348];
+        let mut buf = [0xa5u8; 8348];
         put(&mut buf, 0, 0x0100);
         put(&mut buf, 4, 0x0200);
         put(&mut buf, 0x80, 2);
@@ -2848,6 +2864,59 @@ pub(crate) mod tests {
         );
         assert_eq!(get(&buf, 0x84), 0);
         assert_eq!(buf[0x90], 5);
+
+        // Every answer writes the nine status bytes and not the padding behind them, as stock 580.196.11 does [O].
+        for (nvlink, count) in [(false, 2), (true, 2), (false, 1)] {
+            let mut buf = [0xa5u8; 8348];
+            put(&mut buf, 0, 0x0100);
+            put(&mut buf, 4, 0x0200);
+            put(&mut buf, 0x80, count);
+            assert_eq!(
+                p2p_get_caps_v2(&TwoGpusNoPcie { nvlink }, &mut buf),
+                status::OK
+            );
+            assert!(buf[0x90..0x99].iter().all(|&byte| byte != 0xa5));
+            assert_eq!(buf[0x99..0x9c], [0xa5; 3], "nvlink {nvlink} count {count}");
+        }
+
+        // Allowed PCIe BAR1 P2P with and without atomics: status byte +0x93 clears to 0
+        // when FORCE_P2P_ATOMICS_BIT is set, and padding +0x99..+0x9c stays untouched.
+        struct TwoGpusPcieAllowed {
+            force_p2p: u32,
+        }
+        impl SystemView for TwoGpusPcieAllowed {
+            fn probed(&self, index: usize) -> Option<ProbedGpu> {
+                TwoGpusNoPcie { nvlink: false }.probed(index)
+            }
+            fn attached(&self, index: usize) -> Option<AttachedGpu> {
+                TwoGpusNoPcie { nvlink: false }.attached(index)
+            }
+            fn imex_channel_count(&self) -> u32 {
+                0
+            }
+            fn force_p2p(&self) -> u32 {
+                self.force_p2p
+            }
+            fn pcie_p2p_status(&self, _local: u32, _remote: u32) -> PcieP2pStatus {
+                PcieP2pStatus::Allowed
+            }
+        }
+        for (force_p2p, expect_caps, expect_atomics_status) in
+            [(0u32, 0x47u32, 5u8), (FORCE_P2P_ATOMICS_BIT, 0x57u32, 0u8)]
+        {
+            let mut buf = [0xa5u8; 8348];
+            put(&mut buf, 0, 0x0100);
+            put(&mut buf, 4, 0x0200);
+            put(&mut buf, 0x80, 2);
+            assert_eq!(
+                p2p_get_caps_v2(&TwoGpusPcieAllowed { force_p2p }, &mut buf),
+                status::OK
+            );
+            assert_eq!(get(&buf, 0x84), expect_caps);
+            assert_eq!(buf[0x93], expect_atomics_status);
+            assert!(buf[0x90..0x99].iter().all(|&byte| byte != 0xa5));
+            assert_eq!(buf[0x99..0x9c], [0xa5; 3], "force_p2p {force_p2p:#x}");
+        }
 
         let mut mat = [0u8; 1352];
         put(&mut mat, 0, 2);
